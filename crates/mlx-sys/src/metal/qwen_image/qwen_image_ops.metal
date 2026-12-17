@@ -177,16 +177,16 @@ struct QwenImage21LnModParams {
   uint  has_prefix;  // 0 or 1
   uint  batch_flags; // bit0: scale_t batched, bit1: scale_0 batched
   float eps;
-  uint  _pad0;
+  uint  precomputed; // 0 = raw T scale (+1.0f in kernel), 1 = precomputed f32 (scale + 1.0f)
 };
 
 // sizeof = 32 bytes
 struct QwenImage21LnMod4096I8Params {
-  uint  S;           // actual sequence length (>= 1, B == 1, C == 4096)
-  uint  M_pad;       // ((S + 31) / 32) * 32
+  uint  B;           // batch size (>= 1)
+  uint  S;           // sequence length per batch item (>= 1, C == 4096)
+  uint  M_pad;       // ((B * S + 31) / 32) * 32
   uint  prefix_len;  // prefix cutoff (tokens s < prefix_len use scale_0)
-  uint  has_prefix;  // 0 or 1
-  uint  emit_m_out;  // 0 = skip writing BF16 out_m, non-zero = write out_m
+  uint  flags;       // bit0: has_prefix, bit1: emit_m_out, bit2: precomputed, bit8: scale_t batched, bit9: scale_0 batched
   float eps;
   uint  _pad0;
   uint  _pad1;
@@ -203,21 +203,21 @@ struct QwenImage21TanhGatedAddLnModParams {
   uint  emit_norm;   // 0 or 1
   uint  batch_flags; // bit0: gate_t, bit1: gate_0, bit2: scale_t, bit3: scale_0
   float eps;
-  uint  _pad0;
+  uint  precomputed; // 0 = raw T gate/scale, 1 = precomputed f32 tanh(gate) & (scale + 1.0f)
   uint  _pad1;
   uint  _pad2;
 };
 
 // sizeof = 32 bytes
 struct QwenImage21TanhGatedAddLnMod4096I8Params {
-  uint  S;           // actual sequence length (>= 1, B == 1, C == 4096)
-  uint  M_pad;       // ((S + 31) / 32) * 32
+  uint  B;           // batch size (>= 1)
+  uint  S;           // sequence length per batch item (>= 1, C == 4096)
+  uint  M_pad;       // ((B * S + 31) / 32) * 32
   uint  prefix_len;  // prefix cutoff (tokens s < prefix_len use *_0)
-  uint  has_prefix;  // 0 or 1
-  uint  emit_h_out;  // 0 or 1
-  uint  emit_m_out;  // 0 or 1
+  uint  flags;       // bit0: has_prefix, bit1: emit_h_out, bit2: emit_m_out, bit3: precomputed, bit8..11: batch_flags
   float eps;
   uint  _pad0;
+  uint  _pad1;
 };
 
 // sizeof = 32 bytes
@@ -232,15 +232,19 @@ struct QwenImage21QkvNormRopeParams {
   uint  _pad1;
 };
 
-// sizeof = 16 bytes
+// sizeof = 32 bytes
 struct QwenImage21BhsdToI8Params {
+  uint B;
   uint H;
   uint S;
   uint M_pad;
+  uint flags; // bit0: x0_is_bshd, bit1: has_x1 (pair mode), bit2: x1_is_bshd
   uint _pad0;
+  uint _pad1;
+  uint _pad2;
 };
 
-// sizeof = 32 bytes
+// sizeof = 48 bytes
 struct QwenImage21LmQkNormMropeParams {
   uint  B;
   uint  L;
@@ -250,6 +254,10 @@ struct QwenImage21LmQkNormMropeParams {
   uint  cos_batched;
   uint  cos_row_stride;
   float eps;
+  uint  q_row_stride;
+  uint  k_row_stride;
+  uint  v_row_stride;
+  uint  _pad0;
 };
 
 // ============================================================================
@@ -421,6 +429,7 @@ inline void qwen_image_quantize_4lane_bf16(
     bfloat4 o1,
     bfloat4 o2,
     bfloat4 o3,
+    bool is_leader,
     thread uint4& xq_out,
     thread uint& sa_bits_out) {
   const ushort4 u0 = as_type<ushort4>(o0);
@@ -461,7 +470,6 @@ inline void qwen_image_quantize_4lane_bf16(
 
   const bool coded = (!any_nf) && (amax > 0x1p-100f);
   const float inv = coded ? metal::precise::divide(127.0f, amax) : 0.0f;
-  const float scale = coded ? metal::precise::divide(amax, 127.0f) : 0.0f;
   const char4 q0 = coded
       ? char4(
             int(clamp(rint(f0.x * inv), -127.0f, 127.0f)),
@@ -491,7 +499,10 @@ inline void qwen_image_quantize_4lane_bf16(
             int(clamp(rint(f3.w * inv), -127.0f, 127.0f)))
       : char4(0);
   xq_out = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
-  sa_bits_out = any_nf ? 0x7fc00000u : as_type<uint>(scale);
+  if (is_leader) {
+    const float scale = coded ? metal::precise::divide(amax, 127.0f) : 0.0f;
+    sa_bits_out = any_nf ? 0x7fc00000u : as_type<uint>(scale);
+  }
 }
 
 // ============================================================================
@@ -2534,6 +2545,79 @@ qwen_image_vae_rmsnorm_silu_bf16(
     return;
   }
 
+  // Fast Path 3B: 512 < C <= 1152 && C % 8 == 0 (covers Qwen-Image 2.1 VAE C = 576, 768, 1152).
+  // 1-pass uint4 register-cached path: packs rounded BF16 h into uint4[5] (20 regs/lane) and
+  // streams gamma/bias from L1 cache, eliminating pass-2 DRAM re-reads completely.
+  if (p.C <= 1152u && (p.C & 7u) == 0u) {
+    const uint C8 = p.C >> 3u; // 65..144 -> at most 5 uint4s/lane across 32 lanes
+    const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+    const device uint4* g8 = reinterpret_cast<const device uint4*>(gamma);
+    const device uint4* b8 = reinterpret_cast<const device uint4*>(bias);
+    const device uint4* r8 = reinterpret_cast<const device uint4*>(residual);
+    device uint4* h8_out = reinterpret_cast<device uint4*>(h_out);
+    device uint4* out8 = reinterpret_cast<device uint4*>(out);
+
+    for (ulong row = row_start; row < p.N_pix; row += row_step) {
+      const ulong base = row * ulong(C8);
+      uint4 h_pack[5];
+      float sq = 0.0f;
+#pragma unroll
+      for (uint k = 0u; k < 5u; ++k) {
+        const uint idx = lane + k * 32u;
+        if (idx < C8) {
+          const uint4 ux = x8[base + ulong(idx)];
+          uint4 uh = ux;
+          float4 h0 = float4(as_type<bfloat4>(ux.xy));
+          float4 h1 = float4(as_type<bfloat4>(ux.zw));
+          if (has_bias) {
+            const uint4 ub = b8[idx];
+            h0 += float4(as_type<bfloat4>(ub.xy));
+            h1 += float4(as_type<bfloat4>(ub.zw));
+          }
+          if (has_res) {
+            const uint4 ur = r8[base + ulong(idx)];
+            h0 += float4(as_type<bfloat4>(ur.xy));
+            h1 += float4(as_type<bfloat4>(ur.zw));
+          }
+          if (has_bias || has_res) {
+            const bfloat4 ht0 = bfloat4(h0);
+            const bfloat4 ht1 = bfloat4(h1);
+            uh = uint4(as_type<uint2>(ht0), as_type<uint2>(ht1));
+            h0 = float4(ht0);
+            h1 = float4(ht1);
+          }
+          if (emit_h) {
+            h8_out[base + ulong(idx)] = uh;
+          }
+          h_pack[k] = uh;
+          const float4 s0 = h0 * h0;
+          const float4 s1 = h1 * h1;
+          sq += ((s0.x + s0.y) + (s0.z + s0.w)) + ((s1.x + s1.y) + (s1.z + s1.w));
+        }
+      }
+      sq = simd_sum(sq);
+      const float inv_rms = metal::precise::rsqrt(sq * inv_c + p.eps);
+
+#pragma unroll
+      for (uint k = 0u; k < 5u; ++k) {
+        const uint idx = lane + k * 32u;
+        if (idx < C8) {
+          const uint4 uh = h_pack[k];
+          const uint4 ug = g8[idx];
+          float4 y0 = (float4(as_type<bfloat4>(uh.xy)) * inv_rms) * float4(as_type<bfloat4>(ug.xy));
+          float4 y1 = (float4(as_type<bfloat4>(uh.zw)) * inv_rms) * float4(as_type<bfloat4>(ug.zw));
+          if (do_silu) {
+            y0 = qwen_image_silu4(y0);
+            y1 = qwen_image_silu4(y1);
+          }
+          out8[base + ulong(idx)] =
+              uint4(as_type<uint2>(bfloat4(y0)), as_type<uint2>(bfloat4(y1)));
+        }
+      }
+    }
+    return;
+  }
+
   // Fallback 4: odd multiples of 4 (C <= 384, C % 4 == 0) register-cached vec4 path.
   if (p.C <= 384u && (p.C & 3u) == 0u) {
     const uint C4 = p.C >> 2u;
@@ -2842,7 +2926,61 @@ qwen_image_vae_rmsnorm_silu_impl(
     return;
   }
 
-  // General 2-pass scalar fallback for C > 384 or C % 4 != 0.
+  // Register-cached 1-pass vec4 fast path for 384 < C <= 1152 and C % 4 == 0
+  // (covers Qwen-Image 2.1 VAE decoder C = 576, 768, 1152 with 1-pass DRAM reads and <= 36 regs).
+  if (p.C <= 1152u && (p.C & 3u) == 0u) {
+    const uint C4 = p.C >> 2u; // 97..288 -> at most 9 vec4s/lane across 32 lanes
+    const device T4* x4 = reinterpret_cast<const device T4*>(x);
+    const device T4* g4 = reinterpret_cast<const device T4*>(gamma);
+    const device T4* b4 = reinterpret_cast<const device T4*>(bias);
+    const device T4* r4 = reinterpret_cast<const device T4*>(residual);
+    device T4* h4_out = reinterpret_cast<device T4*>(h_out);
+    device T4* out4 = reinterpret_cast<device T4*>(out);
+
+    for (ulong row = row_start; row < p.N_pix; row += row_step) {
+      const ulong base = row * ulong(C4);
+      T4 v_buf[9];
+      float sq = 0.0f;
+
+#pragma unroll
+      for (uint k = 0u; k < 9u; ++k) {
+        const uint idx = lane + k * 32u;
+        if (idx < C4) {
+          const T4 ux = x4[base + idx];
+          float4 h = float4(ux);
+          if (has_bias) h += float4(b4[idx]);
+          if (has_res) h += float4(r4[base + idx]);
+          T4 ht = ux;
+          if (has_bias || has_res) {
+            ht = T4(h);
+            h = float4(ht);
+          }
+          if (emit_h) {
+            h4_out[base + idx] = ht;
+          }
+          v_buf[k] = ht;
+          const float4 s = h * h;
+          sq += (s.x + s.y) + (s.z + s.w);
+        }
+      }
+
+      sq = simd_sum(sq);
+      const float inv_rms = metal::precise::rsqrt(sq * inv_c + p.eps);
+
+#pragma unroll
+      for (uint k = 0u; k < 9u; ++k) {
+        const uint idx = lane + k * 32u;
+        if (idx < C4) {
+          float4 y = (float4(v_buf[k]) * inv_rms) * float4(g4[idx]);
+          if (do_silu) y = qwen_image_silu4(y);
+          out4[base + idx] = T4(y);
+        }
+      }
+    }
+    return;
+  }
+
+  // General 2-pass scalar fallback for C > 1152 or C % 4 != 0.
   for (ulong row = row_start; row < p.N_pix; row += row_step) {
     const ulong base = row * ulong(p.C);
     float sq = 0.0f;
@@ -2971,17 +3109,24 @@ qwen_image_21_ln_mod_4096_bf16(
   threadgroup float sg_vars[8];
 
   const bool has_prefix = (p.has_prefix != 0u);
+  const bool precomputed = (p.precomputed != 0u);
   const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+  const ulong fb_off = ulong(b) * 1024ul;
 
   const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
   const device uint4* sc_t8 =
       reinterpret_cast<const device uint4*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
   const device uint4* sc_08 =
       reinterpret_cast<const device uint4*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+  const device float4* sc_tf4 =
+      reinterpret_cast<const device float4*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? fb_off : 0ul);
+  const device float4* sc_0f4 =
+      reinterpret_cast<const device float4*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? fb_off : 0ul);
   device uint4* out8 = reinterpret_cast<device uint4*>(out);
 
   const uint i0 = lid * 2u;
   const uint i1 = i0 + 1u;
+  const uint f0 = lid * 4u;
 
   for (uint s = tgid.x; s < p.S; s += tpg.x) {
     const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(kVec8PerRow);
@@ -3022,14 +3167,22 @@ qwen_image_21_ln_mod_4096_bf16(
     const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
 
     const bool use_prefix = has_prefix && (s < p.prefix_len);
-    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
-    const uint4 usc0 = sc8[i0];
-    const uint4 usc1 = sc8[i1];
-
-    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
-    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
-    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
-    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    float4 sc0, sc1, sc2, sc3;
+    if (precomputed) {
+      const device float4* scf = use_prefix ? sc_0f4 : sc_tf4;
+      sc0 = scf[f0 + 0u];
+      sc1 = scf[f0 + 1u];
+      sc2 = scf[f0 + 2u];
+      sc3 = scf[f0 + 3u];
+    } else {
+      const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
+      const uint4 usc0 = sc8[i0];
+      const uint4 usc1 = sc8[i1];
+      sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+      sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+      sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+      sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    }
 
     const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
     const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
@@ -3047,7 +3200,7 @@ qwen_image_21_ln_mod_4096_bf16(
 
 // ============================================================================
 // 9A-i8. Qwen-Image-2.1 Fast Path: Scale-Only AdaLN + LN + Per-64 INT8 Quantize
-//        (B == 1, C == 4096, BF16)
+//        (B >= 1, C == 4096, BF16)
 //        Grid: (min(M_pad, 1048576), 1, 1), TG: (256, 1, 1) (8 SGs x 16 contiguous elems).
 //        4 consecutive lanes = 64 contiguous elems = 1 exact g64 group (64 groups total).
 // ============================================================================
@@ -3077,32 +3230,40 @@ qwen_image_21_ln_mod_4096_i8_bf16(
   threadgroup float sg_sums[8];
   threadgroup float sg_vars[8];
 
-  const bool has_prefix = (p.has_prefix != 0u);
-  const bool emit_m = (p.emit_m_out != 0u);
+  const uint M = p.B * p.S;
+  const bool has_prefix = (p.flags & 1u) != 0u;
+  const bool emit_m = (p.flags & 2u) != 0u;
+  const bool precomputed = (p.flags & 4u) != 0u;
+  const uint batch_flags = (p.flags >> 8u);
 
   const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
-  const device uint4* sc_t8 = reinterpret_cast<const device uint4*>(scale_t);
-  const device uint4* sc_08 = reinterpret_cast<const device uint4*>(scale_0);
+  const device uint4* sc_t8_base = reinterpret_cast<const device uint4*>(scale_t);
+  const device uint4* sc_08_base = reinterpret_cast<const device uint4*>(scale_0);
+  const device float4* sc_tf4_base = reinterpret_cast<const device float4*>(scale_t);
+  const device float4* sc_0f4_base = reinterpret_cast<const device float4*>(scale_0);
   device uint4* out_m8 = reinterpret_cast<device uint4*>(out_m);
   device uint4* xq16 = reinterpret_cast<device uint4*>(out_xq);
   device uint* sa_out = reinterpret_cast<device uint*>(out_x_sa);
 
   const uint i0 = lid * 2u;
   const uint i1 = i0 + 1u;
+  const uint f0 = lid * 4u;
   const uint g64 = lid >> 2u; // 0..63
   const bool is_leader = ((lane & 3u) == 0u);
   const ulong sa_off = ulong(g64) * ulong(p.M_pad);
 
-  for (uint s = tgid; s < p.M_pad; s += tpg) {
-    if (s >= p.S) {
-      xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = uint4(0u);
+  for (uint m = tgid; m < p.M_pad; m += tpg) {
+    if (m >= M) {
+      xq16[ulong(m) * ulong(kVec16PerRow) + ulong(lid)] = uint4(0u);
       if (is_leader) {
-        sa_out[sa_off + ulong(s)] = 0u;
+        sa_out[sa_off + ulong(m)] = 0u;
       }
       continue;
     }
 
-    const ulong row_base8 = ulong(s) * ulong(kVec8PerRow);
+    const uint b = (p.B == 1u) ? 0u : (m / p.S);
+    const uint s = (p.B == 1u) ? m : (m - b * p.S);
+    const ulong row_base8 = ulong(m) * ulong(kVec8PerRow);
     const uint4 ux0 = x8[row_base8 + ulong(i0)];
     const uint4 ux1 = x8[row_base8 + ulong(i1)];
 
@@ -3140,14 +3301,28 @@ qwen_image_21_ln_mod_4096_i8_bf16(
     const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
 
     const bool use_prefix = has_prefix && (s < p.prefix_len);
-    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
-    const uint4 usc0 = sc8[i0];
-    const uint4 usc1 = sc8[i1];
-
-    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
-    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
-    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
-    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    float4 sc0, sc1, sc2, sc3;
+    if (precomputed) {
+      const ulong fb_off = ulong(b) * 1024ul;
+      const device float4* scf = use_prefix
+          ? (sc_0f4_base + (((batch_flags & 2u) != 0u) ? fb_off : 0ul))
+          : (sc_tf4_base + (((batch_flags & 1u) != 0u) ? fb_off : 0ul));
+      sc0 = scf[f0 + 0u];
+      sc1 = scf[f0 + 1u];
+      sc2 = scf[f0 + 2u];
+      sc3 = scf[f0 + 3u];
+    } else {
+      const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+      const device uint4* sc8 = use_prefix
+          ? (sc_08_base + (((batch_flags & 2u) != 0u) ? b_off : 0ul))
+          : (sc_t8_base + (((batch_flags & 1u) != 0u) ? b_off : 0ul));
+      const uint4 usc0 = sc8[i0];
+      const uint4 usc1 = sc8[i1];
+      sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+      sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+      sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+      sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    }
 
     const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
     const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
@@ -3160,14 +3335,14 @@ qwen_image_21_ln_mod_4096_i8_bf16(
     }
 
     uint4 xq_val;
-    uint sa_bits;
-    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, xq_val, sa_bits);
-    xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = xq_val;
+    uint sa_bits = 0u;
+    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, is_leader, xq_val, sa_bits);
+    xq16[ulong(m) * ulong(kVec16PerRow) + ulong(lid)] = xq_val;
     if (is_leader) {
-      sa_out[sa_off + ulong(s)] = sa_bits;
+      sa_out[sa_off + ulong(m)] = sa_bits;
     }
 
-    if (s + tpg < p.S) {
+    if (m + tpg < M) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
@@ -3200,6 +3375,7 @@ qwen_image_21_ln_mod_impl(
   threadgroup float sg_vars[8];
 
   const bool has_prefix = (p.has_prefix != 0u);
+  const bool precomputed = (p.precomputed != 0u);
   const float inv_c = 1.0f / float(p.C);
 
   if (p.C <= 4096u && (p.C & 3u) == 0u) {
@@ -3219,6 +3395,10 @@ qwen_image_21_ln_mod_impl(
         reinterpret_cast<const device T4*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
     const device T4* sc_04 =
         reinterpret_cast<const device T4*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+    const device float4* sc_tf4 =
+        reinterpret_cast<const device float4*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+    const device float4* sc_0f4 =
+        reinterpret_cast<const device float4*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
     device T4* out4 = reinterpret_cast<device T4*>(out);
 
     for (uint s = tgid.x; s < p.S; s += tpg.x) {
@@ -3285,12 +3465,19 @@ qwen_image_21_ln_mod_impl(
       const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
 
       const bool use_prefix = has_prefix && (s < p.prefix_len);
-      const device T4* sc4 = use_prefix ? sc_04 : sc_t4;
-
-      if (e0) out4[row_base + i0] = T4((v0 * inv_std) * (float4(sc4[i0]) + 1.0f));
-      if (e1) out4[row_base + i1] = T4((v1 * inv_std) * (float4(sc4[i1]) + 1.0f));
-      if (e2) out4[row_base + i2] = T4((v2 * inv_std) * (float4(sc4[i2]) + 1.0f));
-      if (e3) out4[row_base + i3] = T4((v3 * inv_std) * (float4(sc4[i3]) + 1.0f));
+      if (precomputed) {
+        const device float4* scf = use_prefix ? sc_0f4 : sc_tf4;
+        if (e0) out4[row_base + i0] = T4((v0 * inv_std) * scf[i0]);
+        if (e1) out4[row_base + i1] = T4((v1 * inv_std) * scf[i1]);
+        if (e2) out4[row_base + i2] = T4((v2 * inv_std) * scf[i2]);
+        if (e3) out4[row_base + i3] = T4((v3 * inv_std) * scf[i3]);
+      } else {
+        const device T4* sc4 = use_prefix ? sc_04 : sc_t4;
+        if (e0) out4[row_base + i0] = T4((v0 * inv_std) * (float4(sc4[i0]) + 1.0f));
+        if (e1) out4[row_base + i1] = T4((v1 * inv_std) * (float4(sc4[i1]) + 1.0f));
+        if (e2) out4[row_base + i2] = T4((v2 * inv_std) * (float4(sc4[i2]) + 1.0f));
+        if (e3) out4[row_base + i3] = T4((v3 * inv_std) * (float4(sc4[i3]) + 1.0f));
+      }
 
       if (s + tpg.x < p.S) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3303,6 +3490,10 @@ qwen_image_21_ln_mod_impl(
   const ulong b_off = ulong(b) * ulong(p.C);
   const device T* sc_t = scale_t + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
   const device T* sc_0 = scale_0 + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+  const device float* sc_tf =
+      reinterpret_cast<const device float*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+  const device float* sc_0f =
+      reinterpret_cast<const device float*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
 
   for (uint s = tgid.x; s < p.S; s += tpg.x) {
     const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(p.C);
@@ -3332,11 +3523,18 @@ qwen_image_21_ln_mod_impl(
     const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
 
     const bool use_prefix = has_prefix && (s < p.prefix_len);
-    const device T* sc = use_prefix ? sc_0 : sc_t;
-
-    for (uint c = lid; c < p.C; c += 256u) {
-      const float v = float(x[row_base + c]);
-      out[row_base + c] = T(((v - mean) * inv_std) * (float(sc[c]) + 1.0f));
+    if (precomputed) {
+      const device float* scf = use_prefix ? sc_0f : sc_tf;
+      for (uint c = lid; c < p.C; c += 256u) {
+        const float v = float(x[row_base + c]);
+        out[row_base + c] = T(((v - mean) * inv_std) * scf[c]);
+      }
+    } else {
+      const device T* sc = use_prefix ? sc_0 : sc_t;
+      for (uint c = lid; c < p.C; c += 256u) {
+        const float v = float(x[row_base + c]);
+        out[row_base + c] = T(((v - mean) * inv_std) * (float(sc[c]) + 1.0f));
+      }
     }
 
     if (s + tpg.x < p.S) {
@@ -3397,7 +3595,9 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_bf16(
   const bool has_prefix = (p.has_prefix != 0u);
   const bool emit_h = (p.emit_h_out != 0u);
   const bool emit_norm = (p.emit_norm != 0u);
+  const bool precomputed = (p.precomputed != 0u);
   const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+  const ulong fb_off = ulong(b) * 1024ul;
 
   const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
   const device uint4* d8 = reinterpret_cast<const device uint4*>(delta);
@@ -3409,36 +3609,55 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_bf16(
       reinterpret_cast<const device uint4*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
   const device uint4* sc_08 =
       reinterpret_cast<const device uint4*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
+  const device float4* gtf4 =
+      reinterpret_cast<const device float4*>(gate_t) + (((p.batch_flags & 1u) != 0u) ? fb_off : 0ul);
+  const device float4* g0f4 =
+      reinterpret_cast<const device float4*>(gate_0) + (((p.batch_flags & 2u) != 0u) ? fb_off : 0ul);
+  const device float4* sc_tf4 =
+      reinterpret_cast<const device float4*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? fb_off : 0ul);
+  const device float4* sc_0f4 =
+      reinterpret_cast<const device float4*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? fb_off : 0ul);
   device uint4* h8_out = reinterpret_cast<device uint4*>(h_out);
   device uint4* n8_out = reinterpret_cast<device uint4*>(norm_out);
 
   const uint i0 = lid * 2u;
   const uint i1 = i0 + 1u;
+  const uint f0 = lid * 4u;
 
   for (uint s = tgid.x; s < p.S; s += tpg.x) {
     const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(kVec8PerRow);
     const bool use_prefix = has_prefix && (s < p.prefix_len);
-    const device uint4* g8 = use_prefix ? g08 : gt8;
 
     const uint4 ux0 = x8[row_base + ulong(i0)];
     const uint4 ux1 = x8[row_base + ulong(i1)];
     const uint4 ud0 = d8[row_base + ulong(i0)];
     const uint4 ud1 = d8[row_base + ulong(i1)];
-    const uint4 ug0 = g8[i0];
-    const uint4 ug1 = g8[i1];
+
+    float4 gv0, gv1, gv2, gv3;
+    if (precomputed) {
+      const device float4* gf = use_prefix ? g0f4 : gtf4;
+      gv0 = gf[f0 + 0u];
+      gv1 = gf[f0 + 1u];
+      gv2 = gf[f0 + 2u];
+      gv3 = gf[f0 + 3u];
+    } else {
+      const device uint4* g8 = use_prefix ? g08 : gt8;
+      const uint4 ug0 = g8[i0];
+      const uint4 ug1 = g8[i1];
+      gv0 = metal::precise::tanh(float4(as_type<bfloat4>(ug0.xy)));
+      gv1 = metal::precise::tanh(float4(as_type<bfloat4>(ug0.zw)));
+      gv2 = metal::precise::tanh(float4(as_type<bfloat4>(ug1.xy)));
+      gv3 = metal::precise::tanh(float4(as_type<bfloat4>(ug1.zw)));
+    }
 
     const bfloat4 ht0 = bfloat4(
-        float4(as_type<bfloat4>(ux0.xy)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug0.xy))) * float4(as_type<bfloat4>(ud0.xy)));
+        float4(as_type<bfloat4>(ux0.xy)) + gv0 * float4(as_type<bfloat4>(ud0.xy)));
     const bfloat4 ht1 = bfloat4(
-        float4(as_type<bfloat4>(ux0.zw)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug0.zw))) * float4(as_type<bfloat4>(ud0.zw)));
+        float4(as_type<bfloat4>(ux0.zw)) + gv1 * float4(as_type<bfloat4>(ud0.zw)));
     const bfloat4 ht2 = bfloat4(
-        float4(as_type<bfloat4>(ux1.xy)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug1.xy))) * float4(as_type<bfloat4>(ud1.xy)));
+        float4(as_type<bfloat4>(ux1.xy)) + gv2 * float4(as_type<bfloat4>(ud1.xy)));
     const bfloat4 ht3 = bfloat4(
-        float4(as_type<bfloat4>(ux1.zw)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug1.zw))) * float4(as_type<bfloat4>(ud1.zw)));
+        float4(as_type<bfloat4>(ux1.zw)) + gv3 * float4(as_type<bfloat4>(ud1.zw)));
 
     if (emit_h) {
       h8_out[row_base + ulong(i0)] = uint4(as_type<uint2>(ht0), as_type<uint2>(ht1));
@@ -3482,14 +3701,22 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_bf16(
     vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
     const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
 
-    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
-    const uint4 usc0 = sc8[i0];
-    const uint4 usc1 = sc8[i1];
-
-    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
-    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
-    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
-    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    float4 sc0, sc1, sc2, sc3;
+    if (precomputed) {
+      const device float4* scf = use_prefix ? sc_0f4 : sc_tf4;
+      sc0 = scf[f0 + 0u];
+      sc1 = scf[f0 + 1u];
+      sc2 = scf[f0 + 2u];
+      sc3 = scf[f0 + 3u];
+    } else {
+      const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
+      const uint4 usc0 = sc8[i0];
+      const uint4 usc1 = sc8[i1];
+      sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+      sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+      sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+      sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    }
 
     const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
     const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
@@ -3507,7 +3734,7 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_bf16(
 
 // ============================================================================
 // 10A-i8. Qwen-Image-2.1 Fast Path: Tanh-Gated Residual Add + Scale-Only AdaLN +
-//         LayerNorm + Per-64 INT8 Quantize (B == 1, C == 4096, BF16)
+//         LayerNorm + Per-64 INT8 Quantize (B >= 1, C == 4096, BF16)
 //         Grid: (min(M_pad, 1048576), 1, 1), TG: (256, 1, 1) (8 SGs x 16 elems).
 // ============================================================================
 
@@ -3540,16 +3767,23 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_bf16(
   threadgroup float sg_sums[8];
   threadgroup float sg_vars[8];
 
-  const bool has_prefix = (p.has_prefix != 0u);
-  const bool emit_h = (p.emit_h_out != 0u);
-  const bool emit_m = (p.emit_m_out != 0u);
+  const uint M = p.B * p.S;
+  const bool has_prefix = (p.flags & 1u) != 0u;
+  const bool emit_h = (p.flags & 2u) != 0u;
+  const bool emit_m = (p.flags & 4u) != 0u;
+  const bool precomputed = (p.flags & 8u) != 0u;
+  const uint batch_flags = (p.flags >> 8u);
 
   const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
   const device uint4* d8 = reinterpret_cast<const device uint4*>(delta);
-  const device uint4* gt8 = reinterpret_cast<const device uint4*>(gate_t);
-  const device uint4* g08 = reinterpret_cast<const device uint4*>(gate_0);
-  const device uint4* sc_t8 = reinterpret_cast<const device uint4*>(scale_t);
-  const device uint4* sc_08 = reinterpret_cast<const device uint4*>(scale_0);
+  const device uint4* gt8_base = reinterpret_cast<const device uint4*>(gate_t);
+  const device uint4* g08_base = reinterpret_cast<const device uint4*>(gate_0);
+  const device uint4* sc_t8_base = reinterpret_cast<const device uint4*>(scale_t);
+  const device uint4* sc_08_base = reinterpret_cast<const device uint4*>(scale_0);
+  const device float4* gtf4_base = reinterpret_cast<const device float4*>(gate_t);
+  const device float4* g0f4_base = reinterpret_cast<const device float4*>(gate_0);
+  const device float4* sc_tf4_base = reinterpret_cast<const device float4*>(scale_t);
+  const device float4* sc_0f4_base = reinterpret_cast<const device float4*>(scale_0);
   device uint4* h8_out = reinterpret_cast<device uint4*>(h_out);
   device uint4* out_m8 = reinterpret_cast<device uint4*>(out_m);
   device uint4* xq16 = reinterpret_cast<device uint4*>(out_xq);
@@ -3557,42 +3791,61 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_bf16(
 
   const uint i0 = lid * 2u;
   const uint i1 = i0 + 1u;
+  const uint f0 = lid * 4u;
   const uint g64 = lid >> 2u; // 0..63
   const bool is_leader = ((lane & 3u) == 0u);
   const ulong sa_off = ulong(g64) * ulong(p.M_pad);
 
-  for (uint s = tgid; s < p.M_pad; s += tpg) {
-    if (s >= p.S) {
-      xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = uint4(0u);
+  for (uint m = tgid; m < p.M_pad; m += tpg) {
+    if (m >= M) {
+      xq16[ulong(m) * ulong(kVec16PerRow) + ulong(lid)] = uint4(0u);
       if (is_leader) {
-        sa_out[sa_off + ulong(s)] = 0u;
+        sa_out[sa_off + ulong(m)] = 0u;
       }
       continue;
     }
 
-    const ulong row_base8 = ulong(s) * ulong(kVec8PerRow);
+    const uint b = (p.B == 1u) ? 0u : (m / p.S);
+    const uint s = (p.B == 1u) ? m : (m - b * p.S);
+    const ulong row_base8 = ulong(m) * ulong(kVec8PerRow);
     const bool use_prefix = has_prefix && (s < p.prefix_len);
-    const device uint4* g8 = use_prefix ? g08 : gt8;
 
     const uint4 ux0 = x8[row_base8 + ulong(i0)];
     const uint4 ux1 = x8[row_base8 + ulong(i1)];
     const uint4 ud0 = d8[row_base8 + ulong(i0)];
     const uint4 ud1 = d8[row_base8 + ulong(i1)];
-    const uint4 ug0 = g8[i0];
-    const uint4 ug1 = g8[i1];
+
+    float4 gv0, gv1, gv2, gv3;
+    if (precomputed) {
+      const ulong fb_off = ulong(b) * 1024ul;
+      const device float4* gf = use_prefix
+          ? (g0f4_base + (((batch_flags & 2u) != 0u) ? fb_off : 0ul))
+          : (gtf4_base + (((batch_flags & 1u) != 0u) ? fb_off : 0ul));
+      gv0 = gf[f0 + 0u];
+      gv1 = gf[f0 + 1u];
+      gv2 = gf[f0 + 2u];
+      gv3 = gf[f0 + 3u];
+    } else {
+      const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+      const device uint4* g8 = use_prefix
+          ? (g08_base + (((batch_flags & 2u) != 0u) ? b_off : 0ul))
+          : (gt8_base + (((batch_flags & 1u) != 0u) ? b_off : 0ul));
+      const uint4 ug0 = g8[i0];
+      const uint4 ug1 = g8[i1];
+      gv0 = metal::precise::tanh(float4(as_type<bfloat4>(ug0.xy)));
+      gv1 = metal::precise::tanh(float4(as_type<bfloat4>(ug0.zw)));
+      gv2 = metal::precise::tanh(float4(as_type<bfloat4>(ug1.xy)));
+      gv3 = metal::precise::tanh(float4(as_type<bfloat4>(ug1.zw)));
+    }
 
     const bfloat4 ht0 = bfloat4(
-        float4(as_type<bfloat4>(ux0.xy)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug0.xy))) * float4(as_type<bfloat4>(ud0.xy)));
+        float4(as_type<bfloat4>(ux0.xy)) + gv0 * float4(as_type<bfloat4>(ud0.xy)));
     const bfloat4 ht1 = bfloat4(
-        float4(as_type<bfloat4>(ux0.zw)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug0.zw))) * float4(as_type<bfloat4>(ud0.zw)));
+        float4(as_type<bfloat4>(ux0.zw)) + gv1 * float4(as_type<bfloat4>(ud0.zw)));
     const bfloat4 ht2 = bfloat4(
-        float4(as_type<bfloat4>(ux1.xy)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug1.xy))) * float4(as_type<bfloat4>(ud1.xy)));
+        float4(as_type<bfloat4>(ux1.xy)) + gv2 * float4(as_type<bfloat4>(ud1.xy)));
     const bfloat4 ht3 = bfloat4(
-        float4(as_type<bfloat4>(ux1.zw)) +
-        metal::precise::tanh(float4(as_type<bfloat4>(ug1.zw))) * float4(as_type<bfloat4>(ud1.zw)));
+        float4(as_type<bfloat4>(ux1.zw)) + gv3 * float4(as_type<bfloat4>(ud1.zw)));
 
     if (emit_h) {
       h8_out[row_base8 + ulong(i0)] = uint4(as_type<uint2>(ht0), as_type<uint2>(ht1));
@@ -3632,14 +3885,28 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_bf16(
     vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
     const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
 
-    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
-    const uint4 usc0 = sc8[i0];
-    const uint4 usc1 = sc8[i1];
-
-    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
-    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
-    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
-    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    float4 sc0, sc1, sc2, sc3;
+    if (precomputed) {
+      const ulong fb_off = ulong(b) * 1024ul;
+      const device float4* scf = use_prefix
+          ? (sc_0f4_base + (((batch_flags & 8u) != 0u) ? fb_off : 0ul))
+          : (sc_tf4_base + (((batch_flags & 4u) != 0u) ? fb_off : 0ul));
+      sc0 = scf[f0 + 0u];
+      sc1 = scf[f0 + 1u];
+      sc2 = scf[f0 + 2u];
+      sc3 = scf[f0 + 3u];
+    } else {
+      const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+      const device uint4* sc8 = use_prefix
+          ? (sc_08_base + (((batch_flags & 8u) != 0u) ? b_off : 0ul))
+          : (sc_t8_base + (((batch_flags & 4u) != 0u) ? b_off : 0ul));
+      const uint4 usc0 = sc8[i0];
+      const uint4 usc1 = sc8[i1];
+      sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+      sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+      sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+      sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+    }
 
     const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
     const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
@@ -3652,14 +3919,14 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_bf16(
     }
 
     uint4 xq_val;
-    uint sa_bits;
-    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, xq_val, sa_bits);
-    xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = xq_val;
+    uint sa_bits = 0u;
+    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, is_leader, xq_val, sa_bits);
+    xq16[ulong(m) * ulong(kVec16PerRow) + ulong(lid)] = xq_val;
     if (is_leader) {
-      sa_out[sa_off + ulong(s)] = sa_bits;
+      sa_out[sa_off + ulong(m)] = sa_bits;
     }
 
-    if (s + tpg < p.S) {
+    if (m + tpg < M) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
@@ -3698,6 +3965,7 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
   const bool has_prefix = (p.has_prefix != 0u);
   const bool emit_h = (p.emit_h_out != 0u);
   const bool emit_norm = (p.emit_norm != 0u);
+  const bool precomputed = (p.precomputed != 0u);
   const float inv_c = 1.0f / float(p.C);
 
   if (p.C <= 4096u && (p.C & 3u) == 0u) {
@@ -3722,6 +3990,14 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
         reinterpret_cast<const device T4*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
     const device T4* sc_04 =
         reinterpret_cast<const device T4*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
+    const device float4* gtf4 =
+        reinterpret_cast<const device float4*>(gate_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+    const device float4* g0f4 =
+        reinterpret_cast<const device float4*>(gate_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+    const device float4* sc_tf4 =
+        reinterpret_cast<const device float4*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
+    const device float4* sc_0f4 =
+        reinterpret_cast<const device float4*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
     device T4* h4_out = reinterpret_cast<device T4*>(h_out);
     device T4* n4_out = reinterpret_cast<device T4*>(norm_out);
 
@@ -3729,6 +4005,7 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
       const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(C4);
       const bool use_prefix = has_prefix && (s < p.prefix_len);
       const device T4* g4 = use_prefix ? g04 : gt4;
+      const device float4* gf4 = use_prefix ? g0f4 : gtf4;
 
       float4 v0 = float4(0.0f);
       float4 v1 = float4(0.0f);
@@ -3737,9 +4014,8 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
       float sum = 0.0f;
 
       if (e0) {
-        const T4 ht = T4(
-            float4(x4[row_base + i0]) +
-            metal::precise::tanh(float4(g4[i0])) * float4(d4[row_base + i0]));
+        const float4 gv = precomputed ? gf4[i0] : metal::precise::tanh(float4(g4[i0]));
+        const T4 ht = T4(float4(x4[row_base + i0]) + gv * float4(d4[row_base + i0]));
         if (emit_h) h4_out[row_base + i0] = ht;
         if (emit_norm) {
           v0 = float4(ht);
@@ -3747,9 +4023,8 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
         }
       }
       if (e1) {
-        const T4 ht = T4(
-            float4(x4[row_base + i1]) +
-            metal::precise::tanh(float4(g4[i1])) * float4(d4[row_base + i1]));
+        const float4 gv = precomputed ? gf4[i1] : metal::precise::tanh(float4(g4[i1]));
+        const T4 ht = T4(float4(x4[row_base + i1]) + gv * float4(d4[row_base + i1]));
         if (emit_h) h4_out[row_base + i1] = ht;
         if (emit_norm) {
           v1 = float4(ht);
@@ -3757,9 +4032,8 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
         }
       }
       if (e2) {
-        const T4 ht = T4(
-            float4(x4[row_base + i2]) +
-            metal::precise::tanh(float4(g4[i2])) * float4(d4[row_base + i2]));
+        const float4 gv = precomputed ? gf4[i2] : metal::precise::tanh(float4(g4[i2]));
+        const T4 ht = T4(float4(x4[row_base + i2]) + gv * float4(d4[row_base + i2]));
         if (emit_h) h4_out[row_base + i2] = ht;
         if (emit_norm) {
           v2 = float4(ht);
@@ -3767,9 +4041,8 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
         }
       }
       if (e3) {
-        const T4 ht = T4(
-            float4(x4[row_base + i3]) +
-            metal::precise::tanh(float4(g4[i3])) * float4(d4[row_base + i3]));
+        const float4 gv = precomputed ? gf4[i3] : metal::precise::tanh(float4(g4[i3]));
+        const T4 ht = T4(float4(x4[row_base + i3]) + gv * float4(d4[row_base + i3]));
         if (emit_h) h4_out[row_base + i3] = ht;
         if (emit_norm) {
           v3 = float4(ht);
@@ -3819,11 +4092,19 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
       vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
       const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
 
-      const device T4* sc4 = use_prefix ? sc_04 : sc_t4;
-      if (e0) n4_out[row_base + i0] = T4((v0 * inv_std) * (float4(sc4[i0]) + 1.0f));
-      if (e1) n4_out[row_base + i1] = T4((v1 * inv_std) * (float4(sc4[i1]) + 1.0f));
-      if (e2) n4_out[row_base + i2] = T4((v2 * inv_std) * (float4(sc4[i2]) + 1.0f));
-      if (e3) n4_out[row_base + i3] = T4((v3 * inv_std) * (float4(sc4[i3]) + 1.0f));
+      if (precomputed) {
+        const device float4* scf = use_prefix ? sc_0f4 : sc_tf4;
+        if (e0) n4_out[row_base + i0] = T4((v0 * inv_std) * scf[i0]);
+        if (e1) n4_out[row_base + i1] = T4((v1 * inv_std) * scf[i1]);
+        if (e2) n4_out[row_base + i2] = T4((v2 * inv_std) * scf[i2]);
+        if (e3) n4_out[row_base + i3] = T4((v3 * inv_std) * scf[i3]);
+      } else {
+        const device T4* sc4 = use_prefix ? sc_04 : sc_t4;
+        if (e0) n4_out[row_base + i0] = T4((v0 * inv_std) * (float4(sc4[i0]) + 1.0f));
+        if (e1) n4_out[row_base + i1] = T4((v1 * inv_std) * (float4(sc4[i1]) + 1.0f));
+        if (e2) n4_out[row_base + i2] = T4((v2 * inv_std) * (float4(sc4[i2]) + 1.0f));
+        if (e3) n4_out[row_base + i3] = T4((v3 * inv_std) * (float4(sc4[i3]) + 1.0f));
+      }
 
       if (s + tpg.x < p.S) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3838,15 +4119,25 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
   const device T* g0 = gate_0 + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
   const device T* sc_t = scale_t + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
   const device T* sc_0 = scale_0 + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
+  const device float* gtf =
+      reinterpret_cast<const device float*>(gate_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+  const device float* g0f =
+      reinterpret_cast<const device float*>(gate_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+  const device float* sc_tf =
+      reinterpret_cast<const device float*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
+  const device float* sc_0f =
+      reinterpret_cast<const device float*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
 
   for (uint s = tgid.x; s < p.S; s += tpg.x) {
     const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(p.C);
     const bool use_prefix = has_prefix && (s < p.prefix_len);
     const device T* g = use_prefix ? g0 : gt;
+    const device float* gf = use_prefix ? g0f : gtf;
 
     float sum = 0.0f;
     for (uint c = lid; c < p.C; c += 256u) {
-      const T ht = T(float(x[row_base + c]) + metal::precise::tanh(float(g[c])) * float(delta[row_base + c]));
+      const float gv = precomputed ? gf[c] : metal::precise::tanh(float(g[c]));
+      const T ht = T(float(x[row_base + c]) + gv * float(delta[row_base + c]));
       if (emit_h) {
         h_out[row_base + c] = ht;
       }
@@ -3873,7 +4164,8 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
       if (emit_h) {
         hf = float(h_out[row_base + c]);
       } else {
-        hf = float(T(float(x[row_base + c]) + metal::precise::tanh(float(g[c])) * float(delta[row_base + c])));
+        const float gv = precomputed ? gf[c] : metal::precise::tanh(float(g[c]));
+        hf = float(T(float(x[row_base + c]) + gv * float(delta[row_base + c])));
       }
       const float d = hf - mean;
       vsq += d * d;
@@ -3887,14 +4179,17 @@ qwen_image_21_tanh_gated_add_ln_mod_impl(
     const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
 
     const device T* sc = use_prefix ? sc_0 : sc_t;
+    const device float* scf = use_prefix ? sc_0f : sc_tf;
     for (uint c = lid; c < p.C; c += 256u) {
       float hf;
       if (emit_h) {
         hf = float(h_out[row_base + c]);
       } else {
-        hf = float(T(float(x[row_base + c]) + metal::precise::tanh(float(g[c])) * float(delta[row_base + c])));
+        const float gv = precomputed ? gf[c] : metal::precise::tanh(float(g[c]));
+        hf = float(T(float(x[row_base + c]) + gv * float(delta[row_base + c])));
       }
-      norm_out[row_base + c] = T(((hf - mean) * inv_std) * (float(sc[c]) + 1.0f));
+      const float scv = precomputed ? scf[c] : (float(sc[c]) + 1.0f);
+      norm_out[row_base + c] = T(((hf - mean) * inv_std) * scv);
     }
 
     if (s + tpg.x < p.S) {
@@ -3968,9 +4263,18 @@ qwen_image_21_qkv_norm_rope_impl(
     const device T* pk_in = prefix_k + pre_off;
     const device T* pv_in = prefix_v + pre_off;
     if (D == 128u) {
-      const uint d0 = lane * 4u;
-      *reinterpret_cast<device T4*>(k_out + d0) = *reinterpret_cast<const device T4*>(pk_in + d0);
-      *reinterpret_cast<device T4*>(v_out + d0) = *reinterpret_cast<const device T4*>(pv_in + d0);
+      if (sizeof(T) == 2u) {
+        if (lane < 16u) {
+          reinterpret_cast<device uint4*>(k_out)[lane] =
+              reinterpret_cast<const device uint4*>(pk_in)[lane];
+          reinterpret_cast<device uint4*>(v_out)[lane] =
+              reinterpret_cast<const device uint4*>(pv_in)[lane];
+        }
+      } else {
+        const uint d0 = lane * 4u;
+        *reinterpret_cast<device T4*>(k_out + d0) = *reinterpret_cast<const device T4*>(pk_in + d0);
+        *reinterpret_cast<device T4*>(v_out + d0) = *reinterpret_cast<const device T4*>(pv_in + d0);
+      }
     } else {
       for (uint d = lane; d < D; d += 32u) {
         k_out[d] = pk_in[d];
@@ -4111,9 +4415,11 @@ kernel void qwen_image_21_qkv_norm_rope_impl<float, float4>(
     constant QwenImage21QkvNormRopeParams&, uint3, uint, uint);
 
 // ============================================================================
-// 12. Qwen-Image-2.1 Fused SDPA BHSD [1, H, S, 128] -> Per-64 INT8
+// 12. Qwen-Image-2.1 Fused SDPA BHSD/BSHD [B, H, S, 128] -> Per-64 INT8
 //     `(out_xq [M_pad, H * 128] int8, out_x_sa [H * 2, M_pad] f32)`
 //     Zero TG mem, zero barriers: 4 lanes per g64 group (64 groups / 256t TG).
+//     Supports zero-copy physical BSHD (`flags & 1u`), `B >= 1`, and optional
+//     pair mode (`flags & 2u`, reading `x` for `m < S` and `x1` for `m >= S`).
 //     Grid: (min(M_pad, 1048576), ceil((H * 2) / 64), 1), TG: (256, 1, 1).
 // ============================================================================
 
@@ -4123,6 +4429,7 @@ qwen_image_21_bhsd_to_i8_bf16(
     device int8_t* out_xq [[buffer(1)]],
     device float* out_x_sa [[buffer(2)]],
     constant QwenImage21BhsdToI8Params& p [[buffer(3)]],
+    const device bfloat* x1 [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tpg [[threadgroups_per_grid]],
     uint lid [[thread_index_in_threadgroup]],
@@ -4134,10 +4441,17 @@ qwen_image_21_bhsd_to_i8_bf16(
   }
 
   const uint sub = lane & 3u;
+  const bool is_leader = (sub == 0u);
   const uint h = g_idx >> 1u;
   const uint half_idx = g_idx & 1u;
 
+  const bool x0_is_bshd = (p.flags & 1u) != 0u;
+  const bool has_x1 = (p.flags & 2u) != 0u;
+  const bool x1_is_bshd = (p.flags & 4u) != 0u;
+  const uint M = has_x1 ? (p.S * 2u) : (p.B * p.S);
+
   const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+  const device uint4* x1_8 = reinterpret_cast<const device uint4*>(x1);
   device uint4* xq16 = reinterpret_cast<device uint4*>(out_xq);
   device uint* sa_out = reinterpret_cast<device uint*>(out_x_sa);
 
@@ -4147,19 +4461,42 @@ qwen_image_21_bhsd_to_i8_bf16(
   const ulong d_u4_off = ulong(half_idx * 8u + sub * 2u); // 16 uint4s per (h, s) row
   const ulong sa_base = ulong(g_idx) * ulong(p.M_pad);
 
-  for (uint s = tgid.x; s < p.M_pad; s += tpg.x) {
-    const ulong dst_u4 = ulong(s) * xq_row_u4 + xq_col_u4;
-    if (s >= p.S) {
+  for (uint m = tgid.x; m < p.M_pad; m += tpg.x) {
+    const ulong dst_u4 = ulong(m) * xq_row_u4 + xq_col_u4;
+    if (m >= M) {
       xq16[dst_u4] = uint4(0u);
-      if (sub == 0u) {
-        sa_out[sa_base + ulong(s)] = 0u;
+      if (is_leader) {
+        sa_out[sa_base + ulong(m)] = 0u;
       }
       continue;
     }
 
-    const ulong src_u4 = (h_head_base + ulong(s)) * 16ul + d_u4_off;
-    const uint4 ux0 = x8[src_u4];
-    const uint4 ux1 = x8[src_u4 + 1ul];
+    uint4 ux0;
+    uint4 ux1;
+    if (has_x1) {
+      const bool use_x1 = (m >= p.S);
+      const uint s = use_x1 ? (m - p.S) : m;
+      const device uint4* src = use_x1 ? x1_8 : x8;
+      const bool bshd = use_x1 ? x1_is_bshd : x0_is_bshd;
+      const ulong src_u4 = bshd
+          ? ((ulong(s) * ulong(p.H) + ulong(h)) * 16ul + d_u4_off)
+          : ((h_head_base + ulong(s)) * 16ul + d_u4_off);
+      ux0 = src[src_u4];
+      ux1 = src[src_u4 + 1ul];
+    } else {
+      ulong src_u4;
+      if (x0_is_bshd) {
+        src_u4 = (ulong(m) * ulong(p.H) + ulong(h)) * 16ul + d_u4_off;
+      } else if (p.B == 1u) {
+        src_u4 = (h_head_base + ulong(m)) * 16ul + d_u4_off;
+      } else {
+        const uint b = m / p.S;
+        const uint s = m - b * p.S;
+        src_u4 = ((ulong(b) * ulong(p.H) + ulong(h)) * ulong(p.S) + ulong(s)) * 16ul + d_u4_off;
+      }
+      ux0 = x8[src_u4];
+      ux1 = x8[src_u4 + 1ul];
+    }
 
     const bfloat4 o0 = as_type<bfloat4>(ux0.xy);
     const bfloat4 o1 = as_type<bfloat4>(ux0.zw);
@@ -4167,11 +4504,11 @@ qwen_image_21_bhsd_to_i8_bf16(
     const bfloat4 o3 = as_type<bfloat4>(ux1.zw);
 
     uint4 xq_val;
-    uint sa_bits;
-    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, xq_val, sa_bits);
+    uint sa_bits = 0u;
+    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, is_leader, xq_val, sa_bits);
     xq16[dst_u4] = xq_val;
-    if (sub == 0u) {
-      sa_out[sa_base + ulong(s)] = sa_bits;
+    if (is_leader) {
+      sa_out[sa_base + ulong(m)] = sa_bits;
     }
   }
 }
@@ -4220,8 +4557,11 @@ qwen_image_21_lm_qk_norm_mrope_impl(
   const uint h_local = is_q ? h_idx : (h_idx - p.H_q);
   const uint H_stream = is_q ? p.H_q : p.H_kv;
 
-  const ulong in_off =
-      ((ulong(b) * ulong(p.L) + ulong(l)) * ulong(H_stream) + ulong(h_local)) * ulong(D);
+  const ulong tok_idx = ulong(b) * ulong(p.L) + ulong(l);
+  const uint qk_row_stride = is_q
+      ? ((p.q_row_stride != 0u) ? p.q_row_stride : (p.H_q * D))
+      : ((p.k_row_stride != 0u) ? p.k_row_stride : (p.H_kv * D));
+  const ulong in_off = tok_idx * ulong(qk_row_stride) + ulong(h_local) * ulong(D);
   const ulong out_off =
       ((ulong(b) * ulong(H_stream) + ulong(h_local)) * ulong(p.L) + ulong(l)) * ulong(D);
 
@@ -4256,9 +4596,11 @@ qwen_image_21_lm_qk_norm_mrope_impl(
     *reinterpret_cast<device T2*>(x_out + d_hi) = T2(T(o_hi0), T(o_hi1));
 
     if (!is_q) {
+      const uint v_rs = (p.v_row_stride != 0u) ? p.v_row_stride : (p.H_kv * D);
+      const ulong v_in_off = tok_idx * ulong(v_rs) + ulong(h_local) * ulong(D);
       const uint d4 = lane * 4u;
       *reinterpret_cast<device T4*>(out_v + out_off + d4) =
-          *reinterpret_cast<const device T4*>(v + in_off + d4);
+          *reinterpret_cast<const device T4*>(v + v_in_off + d4);
     }
     return;
   }
@@ -4286,7 +4628,9 @@ qwen_image_21_lm_qk_norm_mrope_impl(
   }
 
   if (!is_q) {
-    const device T* v_in = v + in_off;
+    const uint v_rs = (p.v_row_stride != 0u) ? p.v_row_stride : (p.H_kv * D);
+    const ulong v_in_off = tok_idx * ulong(v_rs) + ulong(h_local) * ulong(D);
+    const device T* v_in = v + v_in_off;
     device T* v_out = out_v + out_off;
     for (uint d = lane; d < D; d += 32u) {
       v_out[d] = v_in[d];

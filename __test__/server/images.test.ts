@@ -201,6 +201,39 @@ describe('image runs', () => {
     });
   });
 
+  it('omits onStep on non-streaming generate and edit requests so native pipelines skip step previews', async () => {
+    const unified = pipeline();
+    const { s } = await server([unified]);
+    expect((await draw(s)).status).toBe(200);
+    expect((await draw(s, { stream: false })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'brighter',
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect((await draw(s, { stream: true })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'brighter',
+          stream: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(unified.generate.mock.calls[0]![1].onStep).toBeUndefined();
+    expect(unified.generate.mock.calls[1]![1].onStep).toBeUndefined();
+    expect(typeof unified.generate.mock.calls[2]![1].onStep).toBe('function');
+    expect(unified.edit.mock.calls[0]![1].onStep).toBeUndefined();
+    expect(typeof unified.edit.mock.calls[1]![1].onStep).toBe('function');
+  });
+
   it('reuses one pipeline across fast, fine, create, and edit, enabling CFG only for non-empty negative prompts', async () => {
     const unified = pipeline();
     const { s, loads } = await server([unified]);

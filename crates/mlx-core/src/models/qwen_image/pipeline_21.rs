@@ -4,8 +4,10 @@
 //! - Native RGBA transparency: preserves 4-channel alpha through reference encoding and decodes
 //!   transparent generations as `RGBA8` PNGs (or crisp `RGB8` PNGs when opaque) with
 //!   white-composited JPEG thumbnails and step previews
-//! - Step-invariant prefix KV caching (`prefill_prefix` + `forward_step_cached_emb`), sharing
-//!   `StepMod21` and `img_in(latents)` across CFG conditional & unconditional passes
+//! - Step-invariant prefix KV caching (`prefill_prefix` + `forward_step_cached_emb` /
+//!   `forward_cached_step_batched_cfg`), sharing `StepMod21` and `img_in(latents)` across CFG
+//!   conditional & unconditional passes (with hoisted `PreparedUncachedContext21` fallback when
+//!   prefix KV cache exceeds the GPU memory budget)
 //! - Zero-bubble double-buffered denoising loop with cooperative cancellation and step previews
 //! - Resident mode (`WiredResidency` acquired after all weights load) and sequential offload mode
 //!   (`offload = true`, loading/dropping `Qwen3VlEncoder` and `QwenImage21Transformer` per stage
@@ -13,6 +15,8 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
@@ -27,21 +31,27 @@ use tracing::{info, warn};
 use crate::array::{DType, MxArray, clear_cache, synchronize_and_clear_cache};
 use crate::models::qwen3_vl::{Qwen3VlEncoder, is_qwen3_vl_gguf, validate_qwen3_vl_mmproj_gguf};
 use crate::tokenizer::load_hf_tokenizer_from_dir;
-use crate::vision::validate::validate_and_decode_image_bytes_slice;
+use crate::vision::validate::validate_and_decode_image_bytes_upright;
 
 use super::config::{FlowMatchSchedulerConfig, QwenImage21TransformerConfig};
 use super::pipeline::{
     JS_SAFE_SEED_MASK, MAX_DENOISER_IMAGE_TOKENS, MAX_IMAGE_DIM, MAX_OUTPUT_PIXELS,
     QwenImageEditParams, QwenImageGenerateParams, QwenImageOutput, QwenImagePipelineConfig,
-    SubmittedStep, VAE_IMAGE_AREA, calculate_dimensions, default_reference_size, ensure_dir_exists,
-    ensure_file_exists, resolve_optional_config, tokenize_formatted, upright,
-    validate_edit_image_buffers, validate_inference_steps, validate_prompt_bytes,
-    validate_ref_image_area, validate_true_cfg_scale,
+    SubmittedStep, VAE_IMAGE_AREA, calculate_dimensions, default_reference_size,
+    edit_decode_worker_count, ensure_dir_exists, ensure_file_exists, preflight_edit_image_headers,
+    resolve_optional_config, tokenize_formatted, validate_edit_image_buffers,
+    validate_inference_steps, validate_prompt_bytes, validate_ref_image_area,
+    validate_source_image_dimensions, validate_true_cfg_scale,
 };
 use super::rope_21::VLM_IMG_TOKENS_PER_SLOT;
-use super::run::{QwenImageRun, build_preview_21, encode_thumbnail};
+use super::run::{
+    PREVIEW_LATENT_SIDE_21, PreviewDownsampler, QwenImageRun, build_preview_21_with_downsampler,
+    encode_thumbnail,
+};
 use super::scheduler::FlowMatchEulerDiscreteScheduler;
-use super::transformer_21::QwenImage21Transformer;
+use super::transformer_21::{
+    PreparedUncachedContext21, QwenImage21PrefixKvCache, QwenImage21Transformer,
+};
 use super::vae_21::{
     AutoencoderKLQwenImage21, QwenImage21VaeConfig, is_qwen_image_21_vae_safetensors,
     pack_latents_21_nhwc, unpack_latents_21_nhwc,
@@ -203,16 +213,42 @@ pub fn compute_drop_prefix_21(tokenizer: &Tokenizer) -> Result<usize> {
     Ok(drop_prefix)
 }
 
-/// Resize `img` to `(width, height)` as `DynamicImage::ImageRgba8` using bicubic
-/// (`FilterType::CatmullRom`) filtering while preserving the alpha channel intact.
-fn resize_to_rgba8(img: &DynamicImage, width: u32, height: u32) -> DynamicImage {
+/// Resize `img` to `(width, height)` using bicubic (`FilterType::CatmullRom`) filtering:
+/// - Opaque inputs (`!img.color().has_alpha()`) stay `DynamicImage::ImageRgb8` (3-channel resize,
+///   25% smaller H2D upload to VAE with GPU alpha=1.0 append, and hits `qwen3_vl/processing.rs`'s
+///   zero-copy `ImageRgb8` fast path).
+/// - Alpha-bearing inputs stay `DynamicImage::ImageRgba8` preserving the alpha channel intact.
+fn resize_preserving_opacity(img: DynamicImage, width: u32, height: u32) -> DynamicImage {
     let (orig_w, orig_h) = img.dimensions();
+    if !img.color().has_alpha() {
+        return match img {
+            DynamicImage::ImageRgb8(rgb) if orig_w == width && orig_h == height => {
+                DynamicImage::ImageRgb8(rgb)
+            }
+            DynamicImage::ImageRgb8(rgb) => DynamicImage::ImageRgb8(image::imageops::resize(
+                &rgb,
+                width,
+                height,
+                FilterType::CatmullRom,
+            )),
+            other if orig_w == width && orig_h == height => {
+                DynamicImage::ImageRgb8(other.to_rgb8())
+            }
+            other => DynamicImage::ImageRgb8(image::imageops::resize(
+                &other.to_rgb8(),
+                width,
+                height,
+                FilterType::CatmullRom,
+            )),
+        };
+    }
+
     match img {
         DynamicImage::ImageRgba8(rgba) if orig_w == width && orig_h == height => {
-            DynamicImage::ImageRgba8(rgba.clone())
+            DynamicImage::ImageRgba8(rgba)
         }
         DynamicImage::ImageRgba8(rgba) => DynamicImage::ImageRgba8(image::imageops::resize(
-            rgba,
+            &rgba,
             width,
             height,
             FilterType::CatmullRom,
@@ -229,7 +265,32 @@ fn resize_to_rgba8(img: &DynamicImage, width: u32, height: u32) -> DynamicImage 
 
 /// Convert a `DynamicImage` into an FP32 NHWC RGBA tensor `[1, H, W, 4]` scaled to `[-1.0, 1.0]`
 /// for [`AutoencoderKLQwenImage21::encode`], preserving the alpha channel intact.
+///
+/// For opaque inputs (`!img.color().has_alpha()`), uploads 3-channel RGB8 bytes (25% smaller H2D
+/// transfer, zero CPU RGB->RGBA expansion) and appends an exact `+1.0` alpha plane on GPU.
 pub fn image_to_vae_21_nhwc(img: &DynamicImage) -> Result<MxArray> {
+    if !img.color().has_alpha() {
+        let owned_rgb;
+        let rgb: &RgbImage = match img {
+            DynamicImage::ImageRgb8(buf) => buf,
+            other => {
+                owned_rgb = other.to_rgb8();
+                &owned_rgb
+            }
+        };
+        let (w, h) = rgb.dimensions();
+        if w == 0 || h == 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!("image_to_vae_21_nhwc: image has zero dimension ({w}x{h})"),
+            ));
+        }
+        let u8_arr = MxArray::from_uint8(rgb.as_raw(), &[1, h as i64, w as i64, 3])?;
+        let rgb_f32 = u8_arr.div_scalar(127.5)?.sub_scalar(1.0)?;
+        let alpha_ones = MxArray::ones(&[1, h as i64, w as i64, 1], Some(DType::Float32))?;
+        return MxArray::concatenate(&rgb_f32, &alpha_ones, 3);
+    }
+
     let owned_rgba;
     let rgba: &RgbaImage = match img {
         DynamicImage::ImageRgba8(buf) => buf,
@@ -419,18 +480,34 @@ pub fn encode_rgba_or_rgb_png(rgba: &RgbaImage) -> Result<(Vec<u8>, bool)> {
 }
 
 /// Encode both the final PNG (`RGBA8` when transparent, `RGB8` when opaque) and the JPEG
-/// thumbnail (white-composited when transparent, direct RGB when opaque).
+/// thumbnail (white-composited before downscaling to `<= 768px` when transparent, direct RGB
+/// when opaque) concurrently.
 pub fn encode_rgba_png_and_thumbnail(rgba: &RgbaImage) -> Result<(Vec<u8>, Vec<u8>)> {
     if has_transparency(rgba) {
-        let png = encode_png_rgba(rgba)?;
-        let thumb_rgb = composite_rgba_on_white(rgba);
-        let thumbnail = encode_thumbnail(&thumb_rgb)?;
-        Ok((png, thumbnail))
+        std::thread::scope(|scope| {
+            let thumb_handle = scope.spawn(|| {
+                // Composite straight-alpha RGBA onto white BEFORE downscaling so RGB values
+                // under fully transparent (`alpha == 0`) pixels never bleed into opaque edges
+                // during resizing, and downscaling filters 3-channel RGB instead of 4-channel RGBA.
+                let composited = composite_rgba_on_white(rgba);
+                encode_thumbnail(&composited)
+            });
+            let png = encode_png_rgba(rgba)?;
+            let thumbnail = thumb_handle
+                .join()
+                .map_err(|_| Error::from_reason("Thumbnail encoding thread panicked"))??;
+            Ok((png, thumbnail))
+        })
     } else {
         let rgb = strip_alpha_to_rgb(rgba);
-        let png = encode_png_rgb(&rgb)?;
-        let thumbnail = encode_thumbnail(&rgb)?;
-        Ok((png, thumbnail))
+        std::thread::scope(|scope| {
+            let thumb_handle = scope.spawn(|| encode_thumbnail(&rgb));
+            let png = encode_png_rgb(&rgb)?;
+            let thumbnail = thumb_handle
+                .join()
+                .map_err(|_| Error::from_reason("Thumbnail encoding thread panicked"))??;
+            Ok((png, thumbnail))
+        })
     }
 }
 
@@ -599,16 +676,15 @@ fn encode_t2i_prompts_21(
     };
 
     // Always pass `apply_final_norm = false` for Qwen-Image 2.1 (pre-norm last-layer hidden state).
-    let prompt_embeds = encoder.encode_text(&ids, drop_prefix, false)?;
-    let pos_mask = vec![false; prompt_len];
-
-    let neg_encoded = match neg_ids {
+    // When CFG is active, batch pos + neg into a single `B = 2` causal forward pass.
+    let (prompt_embeds, neg_encoded) = match neg_ids {
         Some((ref n_ids, neg_len)) => {
-            let neg_embeds = encoder.encode_text(n_ids, drop_prefix, false)?;
-            Some((neg_embeds, vec![false; neg_len]))
+            let (pos_emb, neg_emb) = encoder.encode_text_pair(&ids, n_ids, drop_prefix, false)?;
+            (pos_emb, Some((neg_emb, vec![false; neg_len])))
         }
-        None => None,
+        None => (encoder.encode_text(&ids, drop_prefix, false)?, None),
     };
+    let pos_mask = vec![false; prompt_len];
 
     if let Some((ref neg_embeds, _)) = neg_encoded {
         MxArray::eval_arrays_with_context(
@@ -692,20 +768,25 @@ fn encode_edit_prompts_21(
         )?;
     }
 
-    // Encode vision once (flattening RGBA onto white internally for Qwen3-VL ViT) and reuse
-    // `Qwen3VlPrecomputedVision` across both positive and negative CFG passes.
+    // Encode vision once (flattening RGBA onto white internally for Qwen3-VL ViT). When CFG is
+    // active, compute the shared visual prefix once with a temporary KV cache and run only the
+    // short positive/negative text suffixes against it.
     let vision = encoder.encode_vision_images_exact_async(cond_images)?;
-    let (prompt_embeds, pos_mask) =
-        encoder.encode_multimodal_with_vision_and_mask(&ids, &vision, drop_prefix, false)?;
-
-    let neg_encoded = match neg_ids {
-        Some(ref n_ids) => Some(encoder.encode_multimodal_with_vision_and_mask(
-            n_ids,
-            &vision,
-            drop_prefix,
-            false,
-        )?),
-        None => None,
+    let ((prompt_embeds, pos_mask), neg_encoded) = match neg_ids {
+        Some(ref n_ids) => {
+            let (pos, neg) = encoder.encode_multimodal_pair_with_vision_and_mask(
+                &ids,
+                n_ids,
+                &vision,
+                drop_prefix,
+                false,
+            )?;
+            (pos, Some(neg))
+        }
+        None => (
+            encoder.encode_multimodal_with_vision_and_mask(&ids, &vision, drop_prefix, false)?,
+            None,
+        ),
     };
 
     let mut eval_targets: Vec<&MxArray> = Vec::with_capacity(3);
@@ -800,11 +881,85 @@ pub(crate) fn should_use_prefix_kv_cache(
     kv_bytes <= kv_budget
 }
 
+/// Minimum host physical RAM (`24 GiB`) required before Tier-2 offload may keep the DiT
+/// resident across requests. Strictly excludes 16 GiB Macs regardless of MLX's default
+/// Metal allocator limit (`min(1.5 * working_set, 0.95 * physical_memory)` ~= 15.2 GiB).
+const MIN_DIT_RESIDENT_PHYSICAL_BYTES: u64 = 24u64 << 30;
+
+/// Working-set headroom (`1.5 GiB`) reserved for activations and scratch buffers during Stage 1
+/// when deciding whether DiT can stay resident in `offload = true` mode.
+const DIT_RESIDENT_HEADROOM_BYTES: u64 = 1536u64 << 20;
+
+/// Inputs to [`should_keep_dit_resident_in_offload`], capturing host RAM, GPU working-set /
+/// allocator limits, live memory, and checkpoint sizes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OffloadResidencyInputs {
+    pub physical_memory_bytes: Option<u64>,
+    pub working_set_bytes: Option<u64>,
+    pub memory_limit_bytes: u64,
+    pub active_bytes: u64,
+    pub resident_pipeline_bytes: u64,
+    pub dit_bytes: u64,
+    pub encoder_bytes: u64,
+    pub vae_bytes: u64,
+}
+
+/// Decide whether Tier-2 offload (keep DiT + VAE resident across requests, offload only Qwen3-VL)
+/// fits safely inside the GPU working set without breaking 16 GiB Mac strict sequential offload.
+///
+/// - Requires host physical RAM `>= 24 GiB` (strictly excludes 16 GiB Macs even when MLX's
+///   allocator limit defaults to `~15.2 GiB`).
+/// - Requires a known non-zero GPU `working_set_bytes` (never guesses when unknown), bounded by
+///   `memory_limit_bytes` when non-zero.
+/// - Requires all component file sizes (`dit_bytes`, `encoder_bytes`, `vae_bytes`) to be `> 0`.
+/// - Accounts for live MLX allocations outside this pipeline's already-resident `dit` / `vae`
+///   (`other_active = active_bytes.saturating_sub(resident_pipeline_bytes)`).
+/// - Requires `other_active + dit_bytes + encoder_bytes + vae_bytes + 1.5 GiB <= effective_budget`.
+pub(crate) fn should_keep_dit_resident_in_offload(inputs: OffloadResidencyInputs) -> bool {
+    let Some(phys) = inputs.physical_memory_bytes else {
+        return false;
+    };
+    if phys < MIN_DIT_RESIDENT_PHYSICAL_BYTES {
+        return false;
+    }
+    let Some(ws) = inputs.working_set_bytes.filter(|&w| w > 0) else {
+        return false;
+    };
+    if inputs.dit_bytes == 0 || inputs.encoder_bytes == 0 || inputs.vae_bytes == 0 {
+        return false;
+    }
+    let effective_budget = if inputs.memory_limit_bytes > 0 {
+        ws.min(inputs.memory_limit_bytes)
+    } else {
+        ws
+    };
+    let other_active = inputs
+        .active_bytes
+        .saturating_sub(inputs.resident_pipeline_bytes);
+    let needed = other_active
+        .saturating_add(inputs.dit_bytes)
+        .saturating_add(inputs.encoder_bytes)
+        .saturating_add(inputs.vae_bytes)
+        .saturating_add(DIT_RESIDENT_HEADROOM_BYTES);
+    needed <= effective_budget
+}
+
 #[derive(Clone, Copy)]
 struct PreviewTarget21<'a> {
     vae: &'a AutoencoderKLQwenImage21,
     height: u32,
     width: u32,
+}
+
+enum DenoiseContext21 {
+    Cached {
+        cond_kv: QwenImage21PrefixKvCache,
+        neg_kv: Option<QwenImage21PrefixKvCache>,
+    },
+    Uncached {
+        cond_ctx: PreparedUncachedContext21,
+        neg_ctx: Option<PreparedUncachedContext21>,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -881,7 +1036,7 @@ fn denoise_latents_21(
         );
     }
 
-    let kv_caches = if use_kv_cache {
+    let denoise_ctx = if use_kv_cache {
         let cond_kv =
             transformer.prefill_prefix(prompt_embeds, ref_latents, img_shapes, &pos_img_mask)?;
         let neg_kv = match (neg_prompt, neg_img_mask.as_deref()) {
@@ -911,23 +1066,52 @@ fn denoise_latents_21(
             prefill_refs.push(&nkv.target_sin);
         }
         MxArray::async_eval_arrays_with_context(&prefill_refs, "qwen_image_21_prefill")?;
-        Some((cond_kv, neg_kv))
+        DenoiseContext21::Cached { cond_kv, neg_kv }
+    } else {
+        // Hoist step-invariant RoPE tables, projected prefix hidden states, t=0 modulation, and
+        // block-causal segment masks ONCE before the denoising loop starts.
+        let cond_ctx = transformer.prepare_uncached_context(
+            prompt_embeds,
+            ref_latents,
+            img_shapes,
+            &pos_img_mask,
+        )?;
+        let neg_ctx = match (neg_prompt, neg_img_mask.as_deref()) {
+            (Some((neg_embeds, _)), Some(neg_mask)) => Some(transformer.prepare_uncached_context(
+                neg_embeds,
+                ref_latents,
+                img_shapes,
+                neg_mask,
+            )?),
+            _ => None,
+        };
+        let mut prepare_refs = cond_ctx.eval_arrays();
+        if let Some(ref nctx) = neg_ctx {
+            prepare_refs.extend(nctx.eval_arrays());
+        }
+        MxArray::async_eval_arrays_with_context(&prepare_refs, "qwen_image_21_uncached_prepare")?;
+        DenoiseContext21::Uncached { cond_ctx, neg_ctx }
+    };
+
+    let total_steps = timesteps.len();
+    let preview_downsampler = if total_steps > 1 {
+        preview
+            .map(|target| {
+                PreviewDownsampler::new(
+                    (target.height / 16) as usize,
+                    (target.width / 16) as usize,
+                    PREVIEW_LATENT_SIDE_21,
+                )
+            })
+            .transpose()?
     } else {
         None
     };
 
     let mut submitted: Option<SubmittedStep> = None;
-    let total_steps = timesteps.len();
     run.emit(0, total_steps, None);
 
     for (step_idx, &timestep) in timesteps.iter().enumerate() {
-        // The transformer submits blocks while building a step, so deliver step `i - 1`'s
-        // preview to a watched caller before building step `i`.
-        if run.is_watched()
-            && let Some(prev) = submitted.take()
-        {
-            prev.finish(run, step_idx, total_steps)?;
-        }
         if let Err(cancelled) = run.check() {
             // Drain all in-flight GPU work so a later run never encounters this run's error.
             if let Some(prev) = submitted.take() {
@@ -941,80 +1125,113 @@ fn denoise_latents_21(
         }
 
         let t_sigma = (timestep / num_train_timesteps) as f32;
-        let noise_pred = if let Some((ref cond_kv, ref neg_kv)) = kv_caches {
-            // Share BOTH `step_mod` and `target_emb = img_in(latents)` across cond & uncond CFG.
-            let step_mod = transformer.prepare_step_modulation(t_sigma)?;
-            let target_emb = transformer.project_image_latents(&latents)?;
-            let cond_pred = transformer.forward_step_cached_emb(&target_emb, &step_mod, cond_kv)?;
-
-            if let Some(nkv) = neg_kv {
-                let neg_pred = transformer.forward_step_cached_emb(&target_emb, &step_mod, nkv)?;
-                apply_cfg_21(&cond_pred, &neg_pred, true_cfg_scale)?
-            } else {
-                cond_pred
+        // Share BOTH `step_mod` and `target_emb = img_in(latents)` across cond & uncond CFG
+        // in both cached-KV and hoisted-uncached modes.
+        let step_mod = transformer.prepare_step_modulation(t_sigma)?;
+        let target_emb = transformer.project_image_latents(&latents)?;
+        let noise_pred = match &denoise_ctx {
+            DenoiseContext21::Cached { cond_kv, neg_kv } => {
+                if let Some(nkv) = neg_kv {
+                    let (cond_pred, neg_pred) = transformer.forward_cached_step_batched_cfg(
+                        &target_emb,
+                        &step_mod,
+                        cond_kv,
+                        nkv,
+                    )?;
+                    apply_cfg_21(&cond_pred, &neg_pred, true_cfg_scale)?
+                } else {
+                    transformer.forward_step_cached_emb(&target_emb, &step_mod, cond_kv)?
+                }
             }
-        } else {
-            let cond_pred = transformer.forward_joint_uncached(
-                &latents,
-                prompt_embeds,
-                ref_latents,
-                t_sigma,
-                img_shapes,
-                &pos_img_mask,
-            )?;
-            if let (Some((neg_embeds, _)), Some(neg_mask)) = (neg_prompt, neg_img_mask.as_deref()) {
-                MxArray::async_eval_arrays_with_context(
-                    &[&cond_pred],
-                    "qwen_image_21_dit_joint_cond",
+            DenoiseContext21::Uncached { cond_ctx, neg_ctx } => {
+                let cond_pred = transformer.forward_joint_uncached_prepared_emb(
+                    &target_emb,
+                    &step_mod,
+                    cond_ctx,
                 )?;
-                let neg_pred = transformer.forward_joint_uncached(
-                    &latents,
-                    neg_embeds,
-                    ref_latents,
-                    t_sigma,
-                    img_shapes,
-                    neg_mask,
-                )?;
-                apply_cfg_21(&cond_pred, &neg_pred, true_cfg_scale)?
-            } else {
-                cond_pred
+                if let Some(nctx) = neg_ctx {
+                    MxArray::async_eval_arrays_with_context(
+                        &[&cond_pred],
+                        "qwen_image_21_dit_joint_cond",
+                    )?;
+                    let neg_pred = transformer.forward_joint_uncached_prepared_emb(
+                        &target_emb,
+                        &step_mod,
+                        nctx,
+                    )?;
+                    apply_cfg_21(&cond_pred, &neg_pred, true_cfg_scale)?
+                } else {
+                    cond_pred
+                }
             }
         };
 
-        let step_preview = preview.and_then(|target| {
-            build_preview_21(
-                target.vae,
-                &latents,
-                &noise_pred,
-                timestep / num_train_timesteps,
-                target.height,
-                target.width,
-            )
-            .inspect_err(|error| warn!(%error, "Qwen-Image 2.1 step preview failed"))
-            .ok()
-        });
+        let is_final_step = step_idx + 1 == total_steps;
+        // Skip preview VAE decode on the final step: full VAE decode runs immediately after
+        // denoising, and the final progress event carries `preview: None`.
+        let step_preview = if !is_final_step {
+            preview.and_then(|target| {
+                build_preview_21_with_downsampler(
+                    target.vae,
+                    &latents,
+                    &noise_pred,
+                    timestep / num_train_timesteps,
+                    target.height,
+                    target.width,
+                    preview_downsampler.as_ref(),
+                )
+                .inspect_err(|error| warn!(%error, "Qwen-Image 2.1 step preview failed"))
+                .ok()
+            })
+        } else {
+            None
+        };
         latents = scheduler.step(&noise_pred, step_idx, &latents)?;
         let step = SubmittedStep {
             latents: latents.clone(),
             preview: step_preview,
         };
 
-        if step_idx + 1 < total_steps {
-            // Double-buffered pipelining: submit step `i` asynchronously while waiting for
-            // step `i - 1`, keeping at most 2 steps in flight and eliminating inter-step bubbles.
+        if !is_final_step {
+            // Double-buffered pipelining: submit step `i` asynchronously FIRST so the GPU
+            // executes step `i` while the CPU reads back and JPEG-encodes step `i - 1`'s
+            // preview, keeping at most 2 steps in flight.
             MxArray::async_eval_arrays_with_context(&step.arrays(), "qwen_image_21_denoise_step")?;
-            if let Some(prev) = submitted.take() {
-                prev.finish(run, step_idx, total_steps)?;
+            if let Some(prev) = submitted.take()
+                && let Err(err) = prev.finish(run, step_idx, total_steps)
+            {
+                let _ = MxArray::eval_arrays_with_context(
+                    &step.arrays(),
+                    "qwen_image_21_denoise_error_drain",
+                );
+                let _ =
+                    crate::array::memory::synchronize_checked("qwen_image_21_denoise_error_drain");
+                return Err(err);
             }
             submitted = Some(step);
         } else {
-            // Final step: evaluate synchronously and verify stream completion so `denoise_ms`
-            // and `decode_ms` are accurately timed and any GPU error surfaces immediately.
-            MxArray::eval_arrays_with_context(&step.arrays(), "qwen_image_21_denoise_final")?;
+            // Final step: submit asynchronously before finishing step `total_steps - 1` so the
+            // GPU runs the final denoising step while the CPU encodes the previous preview, then
+            // wait and verify stream completion.
             if let Some(prev) = submitted.take() {
-                prev.finish(run, step_idx, total_steps)?;
+                MxArray::async_eval_arrays_with_context(
+                    &step.arrays(),
+                    "qwen_image_21_denoise_final",
+                )?;
+                if let Err(err) = prev.finish(run, step_idx, total_steps) {
+                    let _ = MxArray::eval_arrays_with_context(
+                        &step.arrays(),
+                        "qwen_image_21_denoise_error_drain",
+                    );
+                    let _ = crate::array::memory::synchronize_checked(
+                        "qwen_image_21_denoise_error_drain",
+                    );
+                    return Err(err);
+                }
             }
+            MxArray::eval_arrays_with_context(&step.arrays(), "qwen_image_21_denoise_final")?;
             crate::array::memory::synchronize_checked("qwen_image_21_denoise_final")?;
+            run.check()?;
             step.report(run, total_steps, total_steps);
         }
     }
@@ -1035,6 +1252,46 @@ fn decode_latents_21(
     encode_rgba_png_and_thumbnail(&rgba)
 }
 
+/// On-disk identity snapshot for invalidating a Tier-2 cached offload transformer if the
+/// checkpoint file at `transformer_path` is atomically replaced or modified between requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransformerFileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl TransformerFileIdentity {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
 /// End-to-end Qwen-Image 2.1 inference pipeline supporting unified Text-to-Image, Multi-Image
 /// Editing, native RGBA transparency, step previews, cancellation, and sequential offload.
 pub struct QwenImage21Pipeline {
@@ -1047,6 +1304,7 @@ pub struct QwenImage21Pipeline {
     text_encoder: Option<Qwen3VlEncoder>,
     vae: Option<AutoencoderKLQwenImage21>,
     transformer: Option<QwenImage21Transformer>,
+    transformer_identity: Option<TransformerFileIdentity>,
     wired: Option<std::sync::Arc<crate::stream::WiredResidency>>,
 }
 
@@ -1097,7 +1355,10 @@ impl QwenImage21Pipeline {
             ));
         }
         if let Some(ref mmproj) = config.mmproj_path {
-            validate_qwen3_vl_mmproj_gguf(mmproj)?;
+            validate_qwen3_vl_mmproj_gguf(mmproj).map_err(|err| {
+                let detail = err.reason.strip_prefix("qwen3_vl: ").unwrap_or(&err.reason);
+                Error::new(err.status, format!("QwenImage21Pipeline: {detail}"))
+            })?;
         }
 
         let tokenizer = load_hf_tokenizer_from_dir(&config.tokenizer_dir)?;
@@ -1185,13 +1446,13 @@ impl QwenImage21Pipeline {
         )?
         .unwrap_or_default();
 
-        let (wired, text_encoder, vae, transformer) = if config.offload {
+        let (wired, text_encoder, vae, transformer, transformer_identity) = if config.offload {
             info!(
                 "Initialized QwenImage21Pipeline in sequential offload mode (mmproj={}, drop_prefix={})",
                 config.mmproj_path.is_some(),
                 drop_prefix
             );
-            (None, None, None, None)
+            (None, None, None, None, None)
         } else {
             info!(
                 "Loading QwenImage21Pipeline resident models (mmproj={}, drop_prefix={})",
@@ -1204,16 +1465,29 @@ impl QwenImage21Pipeline {
             )?;
             let vae =
                 AutoencoderKLQwenImage21::from_safetensors(&config.vae_path, vae_config.clone())?;
+            let id_before = TransformerFileIdentity::from_path(&config.transformer_path);
             let transformer = QwenImage21Transformer::from_gguf(
                 &config.transformer_path,
                 transformer_config.clone(),
             )?;
+            let id_after = TransformerFileIdentity::from_path(&config.transformer_path);
+            let transformer_identity = if id_before.is_some() && id_before == id_after {
+                id_before
+            } else {
+                None
+            };
             // Acquire the resident Metal wired lease AFTER loading VLM/VAE/DiT weights so all
             // live weights batch into a single `ResidencySets::resize()` commit.
             let wired = Some(crate::stream::WiredResidency::new(
                 crate::stream::WiredResidency::working_set_minus_pools,
             ));
-            (wired, Some(encoder), Some(vae), Some(transformer))
+            (
+                wired,
+                Some(encoder),
+                Some(vae),
+                Some(transformer),
+                transformer_identity,
+            )
         };
 
         Ok(Self {
@@ -1226,6 +1500,7 @@ impl QwenImage21Pipeline {
             text_encoder,
             vae,
             transformer,
+            transformer_identity,
             wired,
         })
     }
@@ -1277,6 +1552,92 @@ impl QwenImage21Pipeline {
         self.vae
             .as_ref()
             .ok_or_else(|| Error::from_reason("QwenImage21Pipeline: VAE is not loaded"))
+    }
+
+    fn drop_cached_transformer(&mut self) {
+        if self.transformer.take().is_some() {
+            self.transformer_identity = None;
+            synchronize_and_clear_cache();
+        }
+    }
+
+    /// Drop any Tier-2 offload cached transformer whose backing file on disk changed since load.
+    fn invalidate_stale_offload_transformer(&mut self) {
+        if !self.config.offload || self.transformer.is_none() {
+            return;
+        }
+        let current = TransformerFileIdentity::from_path(&self.config.transformer_path);
+        if current.is_none() || self.transformer_identity != current {
+            self.drop_cached_transformer();
+        }
+    }
+
+    /// Lazily load `QwenImage21Transformer` into `self.transformer` (used by Tier-2 offload on
+    /// 24 GB+ Macs to avoid reloading the 7.64 GB DiT + SplashTiled64 repack on every request).
+    /// Invalidates and reloads if the checkpoint file identity on disk changed since load.
+    fn ensure_transformer(&mut self) -> Result<()> {
+        self.invalidate_stale_offload_transformer();
+        if self.transformer.is_none() {
+            let id_before = TransformerFileIdentity::from_path(&self.config.transformer_path);
+            let transformer = QwenImage21Transformer::from_gguf(
+                &self.config.transformer_path,
+                self.transformer_config.clone(),
+            )?;
+            let id_after = TransformerFileIdentity::from_path(&self.config.transformer_path);
+            self.transformer = Some(transformer);
+            self.transformer_identity = if id_before.is_some() && id_before == id_after {
+                id_before
+            } else {
+                None
+            };
+        }
+        Ok(())
+    }
+
+    fn can_keep_dit_resident_in_offload(&self, include_mmproj: bool) -> bool {
+        let physical_memory_bytes = crate::utils::host::physical_memory();
+        let working_set_bytes = crate::engine::memory_plan::effective_working_set();
+        let memory_limit_bytes = crate::array::memory::memory_limit_bytes();
+        let active_bytes = crate::array::memory::active_memory_bytes();
+        let dit_bytes = std::fs::metadata(&self.config.transformer_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let lm_bytes = std::fs::metadata(&self.config.text_encoder_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mmproj_bytes = if include_mmproj {
+            let Some(mmproj_path) = self.config.mmproj_path.as_deref() else {
+                return false;
+            };
+            let Ok(meta) = std::fs::metadata(mmproj_path) else {
+                return false;
+            };
+            if meta.len() == 0 {
+                return false;
+            }
+            meta.len()
+        } else {
+            0
+        };
+        let vae_bytes = std::fs::metadata(&self.config.vae_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let resident_pipeline_bytes = (if self.transformer.is_some() {
+            dit_bytes
+        } else {
+            0
+        })
+        .saturating_add(if self.vae.is_some() { vae_bytes } else { 0 });
+        should_keep_dit_resident_in_offload(OffloadResidencyInputs {
+            physical_memory_bytes,
+            working_set_bytes,
+            memory_limit_bytes,
+            active_bytes,
+            resident_pipeline_bytes,
+            dit_bytes,
+            encoder_bytes: lm_bytes.saturating_add(mmproj_bytes),
+            vae_bytes,
+        })
     }
 
     fn preview_target(
@@ -1343,6 +1704,18 @@ impl QwenImage21Pipeline {
             None
         };
 
+        // 3-tier offload policy:
+        // - Tier 1 (`offload == false`): VLM + DiT + VAE all resident.
+        // - Tier 2 (`offload == true`, physical RAM >= 24 GiB, and other_active+DiT+VLM+VAE+headroom
+        //   fits inside the GPU working set): offload Qwen3-VL after Stage 1, keep DiT + VAE resident.
+        // - Tier 3 (`offload == true`, 16 GiB Macs or oversized weights): strict sequential offload.
+        self.invalidate_stale_offload_transformer();
+        let keep_dit_in_offload =
+            self.config.offload && self.can_keep_dit_resident_in_offload(false);
+        if self.config.offload && !keep_dit_in_offload {
+            self.drop_cached_transformer();
+        }
+
         // Stage 1: Qwen3-VL text encoding (`apply_final_norm = false`)
         let encode_start = Instant::now();
         let ((prompt_embeds, pos_vlm_mask), neg_encoded) = if self.config.offload {
@@ -1372,7 +1745,7 @@ impl QwenImage21Pipeline {
         let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
 
         run.check()?;
-        if run.is_watched() {
+        if run.is_watched() && params.steps > 1 {
             self.ensure_vae()?;
         }
 
@@ -1385,12 +1758,16 @@ impl QwenImage21Pipeline {
 
         let init_latents = self.sample_initial_latents(params.height, params.width, seed)?;
         let scheduler = self.build_scheduler(params.steps, target_seq_len);
-        let preview = self.preview_target(run, params.height, params.width);
         let neg_ref = neg_encoded
             .as_ref()
             .map(|(emb, mask)| (emb, mask.as_slice()));
 
-        let latents = if self.config.offload {
+        if keep_dit_in_offload {
+            self.ensure_transformer()?;
+        }
+        let preview = self.preview_target(run, params.height, params.width);
+
+        let latents = if self.config.offload && !keep_dit_in_offload {
             let transformer = QwenImage21Transformer::from_gguf(
                 &self.config.transformer_path,
                 self.transformer_config.clone(),
@@ -1418,7 +1795,7 @@ impl QwenImage21Pipeline {
             let transformer = self.transformer.as_ref().ok_or_else(|| {
                 Error::from_reason("QwenImage21Pipeline: transformer is not loaded")
             })?;
-            let out = denoise_latents_21(
+            let res = denoise_latents_21(
                 transformer,
                 init_latents,
                 None,
@@ -1431,10 +1808,16 @@ impl QwenImage21Pipeline {
                 params.true_cfg_scale,
                 run,
                 preview,
-            )?;
+            );
             drop(prompt_embeds);
             drop(neg_encoded);
-            out
+            if self.config.offload {
+                synchronize_and_clear_cache();
+                if !self.can_keep_dit_resident_in_offload(false) {
+                    self.drop_cached_transformer();
+                }
+            }
+            res?
         };
         let denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1491,40 +1874,97 @@ impl QwenImage21Pipeline {
             _ => 4_400,
         };
 
-        // Stream-decode and resize each reference image preserving RGBA channels (multiples of 32).
-        let mut cond_images = Vec::with_capacity(params.images.len());
-        let mut cond_img_shapes = Vec::with_capacity(params.images.len());
+        // Fast header-only preflight over all reference images BEFORE decoding any pixels:
+        // enforces format/size, per-image axis/aspect limits, and cumulative 128 MP budget,
+        // and computes `max_preflight_pixels` to bound concurrent decode live bytes.
+        let max_preflight_pixels =
+            preflight_edit_image_headers(&params.images, "QwenImage21Pipeline::edit")?;
+
+        // Decode, EXIF-orient, and resize reference images (multiples of 32), preserving alpha
+        // when present and keeping opaque images as RGB8. Multi-image requests parallelize across
+        // up to 4 workers (capped by `MAX_CONCURRENT_DECODE_PIXELS / max_preflight_pixels`) while
+        // preserving deterministic index-order errors and post-decode pixel-budget re-verification.
+        let decode_one =
+            |idx: usize, bytes: &[u8]| -> Result<(u32, u32, u64, (usize, usize), DynamicImage)> {
+                let img = validate_and_decode_image_bytes_upright(bytes).map_err(|e| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!(
+                            "{} (QwenImage21Pipeline::edit: input image {idx})",
+                            e.reason
+                        ),
+                    )
+                })?;
+                let (w, h) = img.dimensions();
+                // Re-verify actual decoded dimensions in case an image header lied.
+                let img_pixels =
+                    validate_source_image_dimensions(w, h, idx, "QwenImage21Pipeline::edit")?;
+                let ratio = (w as f64) / (h as f64);
+
+                let (input_w, input_h) = match params.ref_image_area {
+                    Some(area) => calculate_dimensions(f64::from(area), ratio),
+                    None => default_reference_size(ratio, params.images.len(), target_tokens_est),
+                };
+                let shape = ((input_h / 16) as usize, (input_w / 16) as usize);
+                let resized = resize_preserving_opacity(img, input_w, input_h);
+                Ok((w, h, img_pixels, shape, resized))
+            };
+
+        let avail_parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let workers =
+            edit_decode_worker_count(params.images.len(), max_preflight_pixels, avail_parallelism);
+        let decoded_refs = if params.images.len() == 1 || workers <= 1 {
+            params
+                .images
+                .iter()
+                .enumerate()
+                .map(|(idx, bytes)| decode_one(idx, bytes))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let any_err = AtomicBool::new(false);
+            let slots: Vec<Mutex<Option<Result<_>>>> =
+                (0..params.images.len()).map(|_| Mutex::new(None)).collect();
+            let images_ref = &params.images;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            if any_err.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= images_ref.len() {
+                                break;
+                            }
+                            let res = decode_one(idx, &images_ref[idx]);
+                            if res.is_err() {
+                                any_err.store(true, Ordering::Relaxed);
+                            }
+                            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                    });
+                }
+            });
+            let mut ordered = Vec::with_capacity(params.images.len());
+            for (idx, slot) in slots.into_iter().enumerate() {
+                let res = slot
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|| decode_one(idx, &params.images[idx]));
+                ordered.push(res?);
+            }
+            ordered
+        };
+
+        let mut cond_images = Vec::with_capacity(decoded_refs.len());
+        let mut cond_img_shapes = Vec::with_capacity(decoded_refs.len());
         let mut total_decoded_pixels: u64 = 0;
         let mut last_dims: Option<(u32, u32)> = None;
 
-        for (idx, bytes) in params.images.iter().enumerate() {
-            let img = validate_and_decode_image_bytes_slice(bytes).map_err(|e| {
-                Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "{} (QwenImage21Pipeline::edit: input image {idx})",
-                        e.reason
-                    ),
-                )
-            })?;
-            let img = upright(img, bytes);
-            let (w, h) = img.dimensions();
-            if w == 0 || h == 0 {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "QwenImage21Pipeline::edit: input image {idx} has zero dimension ({w}x{h})"
-                    ),
-                ));
-            }
-            let img_pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
-                Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "QwenImage21Pipeline::edit: input image {idx} pixel count overflow ({w}x{h})"
-                    ),
-                )
-            })?;
+        for (w, h, img_pixels, shape, resized) in decoded_refs {
             total_decoded_pixels = total_decoded_pixels
                 .checked_add(img_pixels)
                 .filter(|&sum| sum <= super::pipeline::MAX_TOTAL_DECODED_PIXELS)
@@ -1537,26 +1977,9 @@ impl QwenImage21Pipeline {
                         ),
                     )
                 })?;
-
-            const MAX_SOURCE_IMAGE_DIM: u32 = 16_384;
-            let (max_dim, min_dim) = if w >= h { (w, h) } else { (h, w) };
-            if max_dim > MAX_SOURCE_IMAGE_DIM || u64::from(max_dim) > u64::from(min_dim) * 200 {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "QwenImage21Pipeline::edit: input image {idx} dimensions ({w}x{h}) exceed max axis {MAX_SOURCE_IMAGE_DIM} or 200:1 aspect ratio"
-                    ),
-                ));
-            }
             last_dims = Some((w, h));
-            let ratio = (w as f64) / (h as f64);
-
-            let (input_w, input_h) = match params.ref_image_area {
-                Some(area) => calculate_dimensions(f64::from(area), ratio),
-                None => default_reference_size(ratio, params.images.len(), target_tokens_est),
-            };
-            cond_img_shapes.push(((input_h / 16) as usize, (input_w / 16) as usize));
-            cond_images.push(resize_to_rgba8(&img, input_w, input_h));
+            cond_img_shapes.push(shape);
+            cond_images.push(resized);
         }
 
         // Derive omitted target width/height from the last reference image (multiples of 32).
@@ -1629,7 +2052,15 @@ impl QwenImage21Pipeline {
             }
         }
 
-        // Stage 1a: VAE encode RGBA reference images -> packed `ref_latents`
+        // 3-tier offload check for Edit (accounts for mmproj alongside Qwen3-VL LM).
+        self.invalidate_stale_offload_transformer();
+        let mut keep_dit_in_offload =
+            self.config.offload && self.can_keep_dit_resident_in_offload(true);
+        if self.config.offload && !keep_dit_in_offload {
+            self.drop_cached_transformer();
+        }
+
+        // Stage 1a: VAE encode reference images -> packed `ref_latents`
         let vae_sync_eval = self.config.offload || !crate::accelerator::supports_async_overlap();
         let ref_latents = {
             let vae = self.ensure_vae()?;
@@ -1637,6 +2068,12 @@ impl QwenImage21Pipeline {
         };
         if self.config.offload {
             synchronize_and_clear_cache();
+            // Re-check before loading Qwen3-VL + mmproj in case VAE load or another active
+            // model pushed live memory over the Tier-2 working-set budget.
+            if self.transformer.is_some() && !self.can_keep_dit_resident_in_offload(true) {
+                self.drop_cached_transformer();
+                keep_dit_in_offload = false;
+            }
         }
 
         // Stage 1b: Qwen3-VL multimodal encoding (flattens RGBA over white internally for ViT)
@@ -1691,12 +2128,16 @@ impl QwenImage21Pipeline {
         let denoise_start = Instant::now();
         let init_latents = self.sample_initial_latents(height, width, seed)?;
         let scheduler = self.build_scheduler(params.steps, target_seq_len);
-        let preview = self.preview_target(run, height, width);
         let neg_ref = neg_encoded
             .as_ref()
             .map(|(emb, mask)| (emb, mask.as_slice()));
 
-        let latents = if self.config.offload {
+        if keep_dit_in_offload {
+            self.ensure_transformer()?;
+        }
+        let preview = self.preview_target(run, height, width);
+
+        let latents = if self.config.offload && !keep_dit_in_offload {
             let transformer = QwenImage21Transformer::from_gguf(
                 &self.config.transformer_path,
                 self.transformer_config.clone(),
@@ -1725,7 +2166,7 @@ impl QwenImage21Pipeline {
             let transformer = self.transformer.as_ref().ok_or_else(|| {
                 Error::from_reason("QwenImage21Pipeline: transformer is not loaded")
             })?;
-            let out = denoise_latents_21(
+            let res = denoise_latents_21(
                 transformer,
                 init_latents,
                 Some(&ref_latents),
@@ -1738,11 +2179,17 @@ impl QwenImage21Pipeline {
                 params.true_cfg_scale,
                 run,
                 preview,
-            )?;
+            );
             drop(ref_latents);
             drop(prompt_embeds);
             drop(neg_encoded);
-            out
+            if self.config.offload {
+                synchronize_and_clear_cache();
+                if !self.can_keep_dit_resident_in_offload(true) {
+                    self.drop_cached_transformer();
+                }
+            }
+            res?
         };
         let denoise_ms = denoise_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1864,5 +2311,323 @@ mod tests {
         // Active exceeding limit saturates avail to 0 -> rejects non-zero cache.
         assert!(!should_use_prefix_kv_cache(1, 10 * GIB, 12 * GIB));
         assert!(should_use_prefix_kv_cache(0, 10 * GIB, 12 * GIB));
+    }
+
+    #[test]
+    fn test_should_keep_dit_resident_in_offload_3_tier_policy() {
+        let gib = |x: f64| (x * (GIB as f64)) as u64;
+        let dit_q4 = gib(6.6);
+        let dit_q8 = gib(7.12); // ~7.64 GB
+        let dit_q8_heavy = gib(7.64);
+        let dit_bf16 = 14 * GIB;
+        let lm_q4 = gib(4.52); // ~4.85 GB
+        let lm_q6 = gib(6.3);
+        let mmproj = gib(0.96); // ~1.03 GB
+        let mmproj_small = gib(0.8);
+        let vae = gib(0.84); // ~0.90 GB
+        let vae_small = gib(0.5);
+
+        let make = |phys: Option<u64>,
+                    ws: Option<u64>,
+                    limit: u64,
+                    active: u64,
+                    resident_pipe: u64,
+                    dit: u64,
+                    enc: u64,
+                    vae_sz: u64| OffloadResidencyInputs {
+            physical_memory_bytes: phys,
+            working_set_bytes: ws,
+            memory_limit_bytes: limit,
+            active_bytes: active,
+            resident_pipeline_bytes: resident_pipe,
+            dit_bytes: dit,
+            encoder_bytes: enc,
+            vae_bytes: vae_sz,
+        };
+
+        // Regression: 16 GiB Mac with working_set = 10.7 GiB and MLX's actual default
+        // memory_limit = min(1.5 * 10.7, 0.95 * 16) = 15.2 GiB MUST NEVER retain DiT
+        // (for Q4, Q8, or even tiny synthetic weights).
+        let ws_16g = gib(10.7);
+        let limit_16g = gib(15.2);
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(16 * GIB),
+            Some(ws_16g),
+            limit_16g,
+            0,
+            0,
+            dit_q4,
+            lm_q6,
+            vae_small
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(16 * GIB),
+            Some(ws_16g),
+            limit_16g,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            vae
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(16 * GIB),
+            Some(ws_16g),
+            limit_16g,
+            0,
+            0,
+            GIB,
+            GIB,
+            GIB
+        )));
+
+        // Unknown physical RAM, unknown/zero working set, or zero component sizes -> false.
+        assert!(!should_keep_dit_resident_in_offload(make(
+            None,
+            Some(16 * GIB),
+            16 * GIB,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            vae
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            None,
+            22 * GIB,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            vae
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(0),
+            22 * GIB,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            vae
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            22 * GIB,
+            0,
+            0,
+            0,
+            lm_q4,
+            vae
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            22 * GIB,
+            0,
+            0,
+            dit_q8,
+            0,
+            vae
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            22 * GIB,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            0
+        )));
+
+        // 24 GiB Mac (working_set = 16 GiB, MLX default memory_limit ~= 22.8 GiB):
+        // effective_budget = min(16 GiB, 22.8 GiB) = 16 GiB.
+        let limit_24g = gib(22.8);
+        // Q4 T2I (6.6 + 6.3 + 0.5 + 1.5 = 14.9 GiB <= 16 GiB) -> Tier-2.
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            0,
+            0,
+            dit_q4,
+            lm_q6,
+            vae_small
+        )));
+        // Q8 + Q4 LM (+ mmproj) + VAE + 1.5 GiB headroom (13.98 / 14.94 GiB <= 16 GiB) -> Tier-2.
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            vae
+        )));
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            0,
+            0,
+            dit_q8,
+            lm_q4 + mmproj,
+            vae
+        )));
+        // Heavy Q8 + 6.3 GiB LM: T2I (15.94 GiB <= 16 GiB) fits, Edit (+0.8 GiB mmproj = 16.74 GiB)
+        // safely falls back to strict sequential offload!
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            0,
+            0,
+            dit_q8_heavy,
+            lm_q6,
+            vae_small
+        )));
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            0,
+            0,
+            dit_q8_heavy,
+            lm_q6 + mmproj_small,
+            vae_small
+        )));
+        // Active memory headroom: another 2 GiB model live in MLX pushes 24 GiB Q4/Q8 over budget.
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            2 * GIB,
+            0,
+            dit_q4,
+            lm_q6,
+            vae_small
+        )));
+        // Already-resident DiT + VAE are not double-counted against active_bytes.
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            dit_q8 + vae,
+            dit_q8 + vae,
+            dit_q8,
+            lm_q4 + mmproj,
+            vae
+        )));
+        // Already-resident DiT + VAE PLUS another 2 GiB resident model exceeds 16 GiB -> false.
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            dit_q8 + vae + 2 * GIB,
+            dit_q8 + vae,
+            dit_q8,
+            lm_q4 + mmproj,
+            vae
+        )));
+        // Explicit MLX memory_limit below working_set caps effective_budget.
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            12 * GIB,
+            0,
+            0,
+            dit_q8,
+            lm_q4,
+            vae
+        )));
+        // 24 GiB Mac with oversized BF16 DiT (14 GiB): exceeds 16 GiB -> strict full offload.
+        assert!(!should_keep_dit_resident_in_offload(make(
+            Some(24 * GIB),
+            Some(16 * GIB),
+            limit_24g,
+            0,
+            0,
+            dit_bf16,
+            lm_q4,
+            vae
+        )));
+
+        // 32 GiB+ Mac (working_set = 24 GiB, memory_limit ~= 30.4 GiB): Q8+mmproj and BF16+Q4+mmproj fit.
+        let limit_32g = gib(30.4);
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(32 * GIB),
+            Some(24 * GIB),
+            limit_32g,
+            0,
+            0,
+            dit_q8,
+            lm_q4 + mmproj,
+            vae
+        )));
+        assert!(should_keep_dit_resident_in_offload(make(
+            Some(32 * GIB),
+            Some(24 * GIB),
+            limit_32g,
+            0,
+            0,
+            dit_bf16,
+            lm_q4 + mmproj,
+            vae
+        )));
+    }
+
+    #[test]
+    fn test_image_to_vae_21_nhwc_opaque_rgb_matches_rgba() {
+        let mut rgb = RgbImage::new(32, 16);
+        let mut rgba = RgbaImage::new(32, 16);
+        for y in 0..16u32 {
+            for x in 0..32u32 {
+                let r = (x * 8) as u8;
+                let g = (y * 16) as u8;
+                let b = ((x + y) * 5) as u8;
+                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+                rgba.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+            }
+        }
+        let from_rgb = image_to_vae_21_nhwc(&DynamicImage::ImageRgb8(rgb))
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        let from_rgba = image_to_vae_21_nhwc(&DynamicImage::ImageRgba8(rgba))
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        assert_eq!(from_rgb, from_rgba);
+    }
+
+    #[test]
+    fn test_transformer_file_identity_detects_same_size_atomic_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx_node_dit21_identity_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("model.gguf");
+        let replacement = dir.join("model.gguf.new");
+        std::fs::write(&target, b"AAAAAAAA").unwrap();
+        let id1 = TransformerFileIdentity::from_path(&target).unwrap();
+        assert_eq!(id1, TransformerFileIdentity::from_path(&target).unwrap());
+
+        // Atomic same-size replacement changes inode/ctime even when byte length is identical.
+        std::fs::write(&replacement, b"BBBBBBBB").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        let id2 = TransformerFileIdentity::from_path(&target).unwrap();
+        assert_ne!(id1, id2);
+
+        std::fs::remove_file(&target).unwrap();
+        assert!(TransformerFileIdentity::from_path(&target).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

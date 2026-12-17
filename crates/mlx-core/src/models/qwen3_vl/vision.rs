@@ -26,6 +26,27 @@ use crate::vision::rope_vision::{
 
 use super::config::Qwen3VlVisionConfig;
 
+/// Interval (in ViT blocks) between non-blocking async pipeline flushes
+/// (`flush_graph_barrier_with_context`) so Metal dispatches work early and recycles
+/// intermediate buffers without stalling CPU graph construction.
+const VIT_PIPELINE_FLUSH_INTERVAL: usize = 6;
+
+/// Apply tanh GELU approximation (`gelu_pytorch_tanh`), preferring the AOT Metal
+/// kernel when available and falling back to [`Activations::gelu`] elsewhere.
+#[inline]
+fn apply_gelu_approx_metal_or_fallback(x: &MxArray) -> Result<MxArray> {
+    if crate::accelerator::metal_ops_available() {
+        // SAFETY: `x` is a live `MxArray` handle; null bias denotes no additive bias.
+        let handle = unsafe {
+            sys::mlx_qwen_image_bias_gelu_approx(x.as_raw_ptr().cast_const(), std::ptr::null())
+        };
+        if !handle.is_null() {
+            return MxArray::from_handle(handle, "qwen3_vl_vision_gelu_approx");
+        }
+    }
+    Activations::gelu(x)
+}
+
 /// Contiguous run of equal-length attention segments in `cu_seqlens`,
 /// batched into a single `[count, num_heads, seg_len, head_dim]` SDPA call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,7 +407,7 @@ impl Qwen3VlVisionMlp {
     pub fn forward(&self, x: &MxArray) -> Result<MxArray> {
         let h = self.fc1.forward(x)?;
         // Qwen3-VL ViT blocks use `hidden_act = "gelu_pytorch_tanh"`.
-        let act = Activations::gelu(&h)?;
+        let act = apply_gelu_approx_metal_or_fallback(&h)?;
         self.fc2.forward(&act)
     }
 }
@@ -498,6 +519,22 @@ pub fn fast_pos_embed_interpolate(
     num_grid_per_side: usize,
     spatial_merge_size: usize,
 ) -> Result<MxArray> {
+    fast_pos_embed_interpolate_as(
+        pos_embed,
+        grid_thw,
+        num_grid_per_side,
+        spatial_merge_size,
+        DType::Float32,
+    )
+}
+
+fn fast_pos_embed_interpolate_as(
+    pos_embed: &MxArray,
+    grid_thw: &[[i32; 3]],
+    num_grid_per_side: usize,
+    spatial_merge_size: usize,
+    target_dtype: DType,
+) -> Result<MxArray> {
     if grid_thw.is_empty() {
         return Err(Error::new(
             Status::InvalidArg,
@@ -557,105 +594,116 @@ pub fn fast_pos_embed_interpolate(
             .ok_or_else(|| Error::from_reason("fast_pos_embed_interpolate total patch overflow"))?;
     }
 
+    let total_quad = total_patches
+        .checked_mul(4)
+        .ok_or_else(|| Error::from_reason("fast_pos_embed_interpolate corner count overflow"))?;
+
     let side_i32 = num_grid_per_side as i32;
     let side_max_i32 = side_i32 - 1;
     let side_max_f64 = side_max_i32 as f64;
     let side_max_f32 = side_max_i32 as f32;
 
-    let mut idx00 = Vec::with_capacity(total_patches);
-    let mut idx01 = Vec::with_capacity(total_patches);
-    let mut idx10 = Vec::with_capacity(total_patches);
-    let mut idx11 = Vec::with_capacity(total_patches);
+    // Fill all 4 corner quadrants directly in-place (no 8 intermediate Vecs + copies).
+    let mut all_idx = vec![0i32; total_quad];
+    let mut all_wt = vec![0.0f32; total_quad];
+    {
+        let (idx00, rest) = all_idx.split_at_mut(total_patches);
+        let (idx01, rest) = rest.split_at_mut(total_patches);
+        let (idx10, idx11) = rest.split_at_mut(total_patches);
 
-    let mut wt00 = Vec::with_capacity(total_patches);
-    let mut wt01 = Vec::with_capacity(total_patches);
-    let mut wt10 = Vec::with_capacity(total_patches);
-    let mut wt11 = Vec::with_capacity(total_patches);
+        let (wt00, rest) = all_wt.split_at_mut(total_patches);
+        let (wt01, rest) = rest.split_at_mut(total_patches);
+        let (wt10, wt11) = rest.split_at_mut(total_patches);
 
-    for &[grid_t, grid_h, grid_w] in grid_thw {
-        let t = grid_t as usize;
-        let h = grid_h as usize;
-        let w = grid_w as usize;
-        let mh_count = h / spatial_merge_size;
-        let mw_count = w / spatial_merge_size;
+        let mut h_taps: Vec<(i32, i32, f32)> = Vec::new();
+        let mut w_taps: Vec<(i32, i32, f32)> = Vec::new();
+        let mut out_pos = 0usize;
 
-        let h_denom = (h - 1).max(1) as f64;
-        let w_denom = (w - 1).max(1) as f64;
+        for &[grid_t, grid_h, grid_w] in grid_thw {
+            let t = grid_t as usize;
+            let h = grid_h as usize;
+            let w = grid_w as usize;
+            let mh_count = h / spatial_merge_size;
+            let mw_count = w / spatial_merge_size;
 
-        let mut h_taps = Vec::with_capacity(h);
-        for row in 0..h {
-            let src = if h == 1 {
-                0.0_f32
-            } else {
-                (((row as f64) * side_max_f64 / h_denom) as f32).clamp(0.0, side_max_f32)
-            };
-            let fl = (src.floor() as i32).clamp(0, side_max_i32);
-            let cl = (fl + 1).min(side_max_i32);
-            let dh = src - (fl as f32);
-            h_taps.push((fl * side_i32, cl * side_i32, dh));
-        }
+            let h_denom = (h - 1).max(1) as f64;
+            let w_denom = (w - 1).max(1) as f64;
 
-        let mut w_taps = Vec::with_capacity(w);
-        for col in 0..w {
-            let src = if w == 1 {
-                0.0_f32
-            } else {
-                (((col as f64) * side_max_f64 / w_denom) as f32).clamp(0.0, side_max_f32)
-            };
-            let fl = (src.floor() as i32).clamp(0, side_max_i32);
-            let cl = (fl + 1).min(side_max_i32);
-            let dw = src - (fl as f32);
-            w_taps.push((fl, cl, dw));
-        }
+            h_taps.clear();
+            h_taps.reserve(h);
+            for row in 0..h {
+                let src = if h == 1 {
+                    0.0_f32
+                } else {
+                    (((row as f64) * side_max_f64 / h_denom) as f32).clamp(0.0, side_max_f32)
+                };
+                let fl = (src.floor() as i32).clamp(0, side_max_i32);
+                let cl = (fl + 1).min(side_max_i32);
+                let dh = src - (fl as f32);
+                h_taps.push((fl * side_i32, cl * side_i32, dh));
+            }
 
-        for _ in 0..t {
-            for mh in 0..mh_count {
-                for mw in 0..mw_count {
-                    for sh in 0..spatial_merge_size {
-                        let (base_h0, base_h1, dh) = h_taps[mh * spatial_merge_size + sh];
-                        let one_minus_dh = 1.0_f32 - dh;
-                        for sw in 0..spatial_merge_size {
-                            let (w0, w1, dw) = w_taps[mw * spatial_merge_size + sw];
-                            let one_minus_dw = 1.0_f32 - dw;
+            w_taps.clear();
+            w_taps.reserve(w);
+            for col in 0..w {
+                let src = if w == 1 {
+                    0.0_f32
+                } else {
+                    (((col as f64) * side_max_f64 / w_denom) as f32).clamp(0.0, side_max_f32)
+                };
+                let fl = (src.floor() as i32).clamp(0, side_max_i32);
+                let cl = (fl + 1).min(side_max_i32);
+                let dw = src - (fl as f32);
+                w_taps.push((fl, cl, dw));
+            }
 
-                            idx00.push(base_h0 + w0);
-                            idx01.push(base_h0 + w1);
-                            idx10.push(base_h1 + w0);
-                            idx11.push(base_h1 + w1);
+            for _ in 0..t {
+                for mh in 0..mh_count {
+                    for mw in 0..mw_count {
+                        for sh in 0..spatial_merge_size {
+                            let (base_h0, base_h1, dh) = h_taps[mh * spatial_merge_size + sh];
+                            let one_minus_dh = 1.0_f32 - dh;
+                            for sw in 0..spatial_merge_size {
+                                let (w0, w1, dw) = w_taps[mw * spatial_merge_size + sw];
+                                let one_minus_dw = 1.0_f32 - dw;
 
-                            wt00.push(one_minus_dh * one_minus_dw);
-                            wt01.push(one_minus_dh * dw);
-                            wt10.push(dh * one_minus_dw);
-                            wt11.push(dh * dw);
+                                idx00[out_pos] = base_h0 + w0;
+                                idx01[out_pos] = base_h0 + w1;
+                                idx10[out_pos] = base_h1 + w0;
+                                idx11[out_pos] = base_h1 + w1;
+
+                                wt00[out_pos] = one_minus_dh * one_minus_dw;
+                                wt01[out_pos] = one_minus_dh * dw;
+                                wt10[out_pos] = dh * one_minus_dw;
+                                wt11[out_pos] = dh * dw;
+                                out_pos += 1;
+                            }
                         }
                     }
                 }
             }
         }
+        debug_assert_eq!(out_pos, total_patches);
     }
 
     let n = total_patches as i64;
-    let mut all_idx = Vec::with_capacity(4 * total_patches);
-    all_idx.extend_from_slice(&idx00);
-    all_idx.extend_from_slice(&idx01);
-    all_idx.extend_from_slice(&idx10);
-    all_idx.extend_from_slice(&idx11);
-
-    let mut all_wt = Vec::with_capacity(4 * total_patches);
-    all_wt.extend_from_slice(&wt00);
-    all_wt.extend_from_slice(&wt01);
-    all_wt.extend_from_slice(&wt10);
-    all_wt.extend_from_slice(&wt11);
-
-    let pos_f32 = if pos_embed.dtype()? == DType::Float32 {
+    // Cast the small `[num_grid_per_side^2, hidden_size]` table (and tiny `[4, n, 1]`
+    // weights) before the `[4, n, hidden_size]` gather to avoid allocating an FP32
+    // 4-corner gather buffer when running in BF16/FP16.
+    let pos_cast = if pos_embed.dtype()? == target_dtype {
         pos_embed.clone()
     } else {
-        pos_embed.astype(DType::Float32)?
+        pos_embed.astype(target_dtype)?
     };
     let idx_arr = MxArray::from_int32(&all_idx, &[4 * n])?;
-    let wt_arr = MxArray::from_float32(&all_wt, &[4, n, 1])?;
+    let wt_f32 = MxArray::from_float32(&all_wt, &[4, n, 1])?;
+    let wt_arr = if target_dtype == DType::Float32 {
+        wt_f32
+    } else {
+        wt_f32.astype(target_dtype)?
+    };
 
-    let gathered = pos_f32.take(&idx_arr, 0)?.reshape(&[4, n, hidden_size])?;
+    let gathered = pos_cast.take(&idx_arr, 0)?.reshape(&[4, n, hidden_size])?;
     gathered.mul(&wt_arr)?.sum(Some(&[0]), None)
 }
 
@@ -839,19 +887,16 @@ impl Qwen3VlVisionModel {
         let patch_embeds = self.patch_embed.forward(&pv)?;
         let seq_len = patch_embeds.shape_at(0)?;
 
-        // 2. Interpolate learned 2D position embeddings in FP32 (`align_corners = true`,
-        //    spatial-merge-block order), cast to compute dtype (BF16), and add.
-        let pos_embeds_f32 = fast_pos_embed_interpolate(
+        // 2. Interpolate learned 2D position embeddings (`align_corners = true`,
+        //    spatial-merge-block order) directly in `compute_dtype` to avoid an FP32
+        //    4-corner gather buffer on BF16 models, then add.
+        let pos_embeds = fast_pos_embed_interpolate_as(
             &self.pos_embed,
             grid_thw,
             self.config.num_grid_per_side(),
             self.config.spatial_merge_size,
+            compute_dtype,
         )?;
-        let pos_embeds = if compute_dtype == DType::Float32 {
-            pos_embeds_f32
-        } else {
-            pos_embeds_f32.astype(compute_dtype)?
-        };
         let hidden_states = patch_embeds.add(&pos_embeds)?;
 
         // 3. 2D vision RoPE frequencies [N_patches, 36] (FP32).
@@ -906,6 +951,7 @@ impl Qwen3VlVisionModel {
             let mut normed1 = self.blocks[0].norm1.forward(&h)?;
             let last_block_idx = self.blocks.len() - 1;
             let mut final_merged: Option<MxArray> = None;
+            let mut pending_ds_flush: Vec<usize> = Vec::new();
 
             for (layer_idx, block) in self.blocks.iter().enumerate() {
                 let (h_after_attn, mlp_out) =
@@ -925,9 +971,27 @@ impl Qwen3VlVisionModel {
                     {
                         deepstack_slots[ds_pos] =
                             Some(self.deepstack_mergers[ds_pos].forward(&next_h)?);
+                        pending_ds_flush.push(ds_pos);
                     }
                     h = next_h;
                     normed1 = next_normed1;
+
+                    if (layer_idx + 1).is_multiple_of(VIT_PIPELINE_FLUSH_INTERVAL) {
+                        let mut flush_refs: Vec<&MxArray> =
+                            Vec::with_capacity(2 + pending_ds_flush.len());
+                        flush_refs.push(&h);
+                        flush_refs.push(&normed1);
+                        for &ds_pos in &pending_ds_flush {
+                            if let Some(ref feat) = deepstack_slots[ds_pos] {
+                                flush_refs.push(feat);
+                            }
+                        }
+                        MxArray::flush_graph_barrier_with_context(
+                            &flush_refs,
+                            "qwen3_vl_vit_pipeline",
+                        )?;
+                        pending_ds_flush.clear();
+                    }
                 } else if !self.merger.use_postshuffle_norm {
                     let (h_final, normed_final) =
                         add_residual_layer_norm(&self.merger.norm, &mlp_out, &h_after_attn)?;

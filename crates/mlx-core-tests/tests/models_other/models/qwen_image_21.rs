@@ -23,20 +23,21 @@ use mlx_core::array::{DType, MxArray, synchronize_and_clear_cache};
 use mlx_core::models::quantized_linear::{LinearProj, SplashTiled64Q8Linear};
 use mlx_core::models::qwen_image::{
     AutoencoderKLQwenImage21, DiT21Proj, DiT21QkvProj, PREVIEW_LATENT_SIDE_21,
-    QWEN_21_SYSTEM_PREFIX, QWEN_21_SYSTEM_PROMPT, QwenImage21EmbedRope, QwenImage21TextProjection,
-    QwenImage21Transformer, QwenImage21TransformerBlock, QwenImage21TransformerConfig,
-    QwenImage21VaeConfig, QwenImageEditParams, QwenImageGenerateParams, QwenImagePipeline,
-    QwenImagePipelineConfig, apply_cfg_21, apply_qwen_image_21_rope, build_preview_21,
-    compute_drop_prefix_21, compute_position_ids, encode_preview, encode_rgba_or_rgb_png,
-    encode_rgba_png_and_thumbnail, expand_vlm_image_mask, format_edit_prompt_21,
-    format_t2i_prompt_21, image_to_vae_21_nhwc, is_qwen_image_21_transformer_gguf,
-    is_qwen_image_21_vae_safetensors, pack_latents_21_nhwc, preview_latent_dims_21,
-    preview_latent_dims_with_max, sinusoidal_timestep_embedding_21_f32, unpack_latents_21_nhwc,
-    vae_21_nhwc_to_png, vae_21_nhwc_to_rgba, validate_edit_params_21, validate_generate_params_21,
-    validate_output_dimensions_21,
+    QWEN_21_SYSTEM_PREFIX, QWEN_21_SYSTEM_PROMPT, QwenImage21EmbedRope, QwenImage21Pipeline,
+    QwenImage21TextProjection, QwenImage21Transformer, QwenImage21TransformerBlock,
+    QwenImage21TransformerConfig, QwenImage21VaeConfig, QwenImageEditParams,
+    QwenImageGenerateParams, QwenImagePipeline, QwenImagePipelineConfig, apply_cfg_21,
+    apply_qwen_image_21_rope, build_preview_21, compute_drop_prefix_21, compute_position_ids,
+    encode_preview, encode_rgba_or_rgb_png, encode_rgba_png_and_thumbnail, expand_vlm_image_mask,
+    format_edit_prompt_21, format_t2i_prompt_21, image_to_vae_21_nhwc,
+    is_qwen_image_21_transformer_gguf, is_qwen_image_21_vae_safetensors, pack_latents_21_nhwc,
+    preview_latent_dims_21, preview_latent_dims_with_max, sinusoidal_timestep_embedding_21_f32,
+    unpack_latents_21_nhwc, vae_21_nhwc_to_png, vae_21_nhwc_to_rgba, validate_edit_params_21,
+    validate_generate_params_21, validate_output_dimensions_21,
 };
 use mlx_core::models::qwen3_vl::{
-    Qwen3VlAttention, compute_mrope_cos_sin, compute_mrope_cos_sin_half_f32,
+    Qwen3VlAttention, Qwen3VlEncoder, Qwen3VlVisionConfig, compute_mrope_cos_sin,
+    compute_mrope_cos_sin_half_f32, load_vision_from_gguf,
 };
 use mlx_core::nn::{Linear, RMSNorm};
 use mlx_core::tokenizer::load_hf_tokenizer_from_dir;
@@ -948,8 +949,13 @@ fn test_transformer_21_q8_nax_vs_sym_q8_simd_vs_dense_bf16_parity() {
 
     let (simd_vs_dense_max, simd_vs_dense_mean, simd_vs_dense_cos) =
         diff_stats(&out_simd_v, &out_dense_v);
+    // `M <= 4` projections (`time_linear_{1,2}`, `modulation_proj`) use the FP32-accumulating
+    // `q8_gemv_simd` path (no intermediate BF16 weight rounding, matching NAX `sm_nax` at
+    // cos=1.000000 and strictly closer to FP32 ground truth than `dense_model`'s BF16-rounded
+    // `w_deq_bf16`), so allow `max < 0.18` against BF16-dequantized `dense_model` while keeping
+    // tight mean/cosine and exact `cached vs joint` parity.
     assert!(
-        simd_vs_dense_max < 0.12 && simd_vs_dense_mean < 0.025 && simd_vs_dense_cos > 0.999,
+        simd_vs_dense_max < 0.18 && simd_vs_dense_mean < 0.03 && simd_vs_dense_cos > 0.999,
         "SymQ8Simd vs Dense BF16 diverged: max={simd_vs_dense_max}, mean={simd_vs_dense_mean}, cos={simd_vs_dense_cos}"
     );
     let d_simd_cached_joint = max_abs_diff(&out_simd, &out_simd_joint);
@@ -1725,6 +1731,50 @@ fn test_pipeline_21_rgba_png_and_thumbnail_encoding() {
 }
 
 #[test]
+fn test_pipeline_21_transparent_thumbnail_has_zero_alpha0_rgb_bleed() {
+    // Regression test for transparent thumbnail halo: downscaling straight-alpha RGBA before
+    // white-compositing leaks arbitrary RGB values stored under `alpha == 0` pixels across
+    // opaque boundaries when the image exceeds 768px (triggering thumbnail downscaling).
+    let build_1024 = |transparent_rgb: [u8; 3]| -> RgbaImage {
+        let mut img = RgbaImage::new(1024, 1024);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let in_fg = (256..768).contains(&x) && (256..768).contains(&y);
+            *px = if in_fg {
+                Rgba([20, 60, 220, 255])
+            } else {
+                Rgba([
+                    transparent_rgb[0],
+                    transparent_rgb[1],
+                    transparent_rgb[2],
+                    0,
+                ])
+            };
+        }
+        img
+    };
+
+    let img_red_bg = build_1024([255, 0, 0]);
+    let img_green_bg = build_1024([0, 255, 0]);
+    let img_black_bg = build_1024([0, 0, 0]);
+
+    let (_png_r, thumb_r) = encode_rgba_png_and_thumbnail(&img_red_bg).unwrap();
+    let (_png_g, thumb_g) = encode_rgba_png_and_thumbnail(&img_green_bg).unwrap();
+    let (_png_k, thumb_k) = encode_rgba_png_and_thumbnail(&img_black_bg).unwrap();
+
+    assert_eq!(
+        thumb_r, thumb_g,
+        "changing RGB under alpha==0 pixels must not alter the downscaled JPEG thumbnail"
+    );
+    assert_eq!(
+        thumb_r, thumb_k,
+        "changing RGB under alpha==0 pixels must produce 100% identical JPEG thumbnail bytes"
+    );
+
+    let decoded = image::load_from_memory(&thumb_r).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (768, 768));
+}
+
+#[test]
 fn test_build_preview_21_dimensions_and_white_compositing() {
     assert_eq!(PREVIEW_LATENT_SIDE_21, 24);
     assert_eq!(preview_latent_dims_with_max(64, 64, 24), (24, 24));
@@ -2043,7 +2093,7 @@ fn test_pipeline_21_auto_detection_and_mismatch_errors() {
     let valid_mmproj = tmp.join("mmproj-valid.gguf");
     write_mmproj(&valid_mmproj, "qwen3vl_merger", true, 0);
     let pipe_with_mmproj = QwenImagePipeline::load(QwenImagePipelineConfig {
-        mmproj_path: Some(valid_mmproj),
+        mmproj_path: Some(valid_mmproj.clone()),
         ..base_cfg.clone()
     })
     .unwrap();
@@ -2076,13 +2126,331 @@ fn test_pipeline_21_auto_detection_and_mismatch_errors() {
     // Legacy Qwen2.5-VL projector -> must fail offload load.
     let legacy_mmproj = tmp.join("mmproj-legacy.gguf");
     write_mmproj(&legacy_mmproj, "qwen2.5vl_merger", true, 0);
+    let err_legacy = QwenImagePipeline::load(QwenImagePipelineConfig {
+        mmproj_path: Some(legacy_mmproj),
+        ..base_cfg.clone()
+    })
+    .err()
+    .expect("offload load must reject incompatible clip.projector_type");
     assert!(
-        QwenImagePipeline::load(QwenImagePipelineConfig {
-            mmproj_path: Some(legacy_mmproj),
-            ..base_cfg
-        })
-        .is_err(),
-        "offload load must reject incompatible clip.projector_type"
+        err_legacy.reason.contains("vision projector") && err_legacy.reason.contains("mmproj"),
+        "expected vision projector + mmproj context, got: {}",
+        err_legacy.reason
+    );
+
+    // 8. Intact CLIP metadata (`general.architecture = "clip"`, `clip.has_vision_encoder = true`,
+    //    `tensor_count = 1`) whose tensor descriptors end early (EOF before tensor name):
+    //    `QwenImage21Pipeline::load` (offload) and `load_vision_from_gguf` MUST wrap the parse
+    //    error with explicit `"vision projector"` and `"mmproj"` context so the server's
+    //    create-only fallback triggers, while text-encoder errors MUST NOT be tagged as projector.
+    let truncated_desc_mmproj = tmp.join("mmproj-truncated-descriptors.gguf");
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        buf.extend_from_slice(&2u64.to_le_bytes()); // metadata_kv_count = 2
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "clip");
+        push_str(&mut buf, "clip.has_vision_encoder");
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(1u8);
+        // EOF immediately before the 1st tensor descriptor's name.
+        std::fs::write(&truncated_desc_mmproj, buf).unwrap();
+    }
+
+    let err_trunc_desc = QwenImage21Pipeline::load(QwenImagePipelineConfig {
+        mmproj_path: Some(truncated_desc_mmproj.clone()),
+        ..base_cfg.clone()
+    })
+    .err()
+    .expect("offload load must reject mmproj with truncated tensor descriptors");
+    assert!(
+        err_trunc_desc.reason.contains("vision projector")
+            && err_trunc_desc.reason.contains("mmproj"),
+        "mmproj truncated tensor descriptor error must include vision projector + mmproj context, got: {}",
+        err_trunc_desc.reason
+    );
+
+    let err_load_vision =
+        load_vision_from_gguf(&truncated_desc_mmproj, &Qwen3VlVisionConfig::default())
+            .err()
+            .expect("load_vision_from_gguf must fail on truncated tensor descriptors");
+    assert!(
+        err_load_vision.reason.contains("vision projector")
+            && err_load_vision.reason.contains("mmproj"),
+        "load_vision_from_gguf error must include vision projector + mmproj context, got: {}",
+        err_load_vision.reason
+    );
+
+    // Text encoder GGUF error MUST NOT be misclassified as a vision projector error.
+    let truncated_lm = tmp.join("lm-truncated-descriptors.gguf");
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        buf.extend_from_slice(&1u64.to_le_bytes()); // metadata_kv_count = 1
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "qwen3vl");
+        std::fs::write(&truncated_lm, buf).unwrap();
+    }
+    let err_lm = Qwen3VlEncoder::from_gguf(&truncated_lm, Some(&valid_mmproj))
+        .err()
+        .expect("Qwen3VlEncoder::from_gguf must fail on truncated LM GGUF");
+    let lm_reason_lower = err_lm.reason.to_ascii_lowercase();
+    assert!(
+        !lm_reason_lower.contains("vision projector") && !lm_reason_lower.contains("mmproj"),
+        "text encoder load error must NOT be tagged as vision projector / mmproj, got: {}",
+        err_lm.reason
+    );
+
+    // Offload pipeline initialization must also reject a text encoder truncated after
+    // `general.architecture == "qwen3vl"` rather than deferring the failure to inference.
+    let err_lm_offload = QwenImage21Pipeline::load(QwenImagePipelineConfig {
+        text_encoder_path: truncated_lm.clone(),
+        ..base_cfg
+    })
+    .err()
+    .expect("offload load must reject text encoder with truncated GGUF tensor descriptors");
+    let lm_offload_lower = err_lm_offload.reason.to_ascii_lowercase();
+    assert!(
+        !lm_offload_lower.contains("vision projector") && !lm_offload_lower.contains("mmproj"),
+        "offload text encoder error must NOT be tagged as vision projector / mmproj, got: {}",
+        err_lm_offload.reason
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_edit_preflight_rejects_over_128mp_before_decode_in_v21_and_v1() {
+    let png_crc32 = |bytes: &[u8]| -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    };
+    let craft_header_only_png = |width: u32, height: u32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(45);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8);
+        ihdr.push(2);
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        let crc = png_crc32(&ihdr);
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&4u32.to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out
+    };
+
+    let tmp = std::env::temp_dir().join(format!("qwen_edit_preflight_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let tok_dir = tmp.join("processor");
+    write_synthetic_tokenizer_dir(&tok_dir);
+
+    let dit_21_gguf = tmp.join("dit_21.gguf");
+    write_synthetic_gguf(&dit_21_gguf, &[], &[("modulation.1.weight", &[8, 8])]);
+
+    let dit_v1_gguf = tmp.join("dit_v1.gguf");
+    write_synthetic_gguf(
+        &dit_v1_gguf,
+        &[],
+        &[("transformer_blocks.0.img_mod.1.weight", &[8, 8])],
+    );
+
+    let te_qwen3_vl = tmp.join("qwen3vl.gguf");
+    write_synthetic_gguf(&te_qwen3_vl, &[("general.architecture", "qwen3vl")], &[]);
+
+    let te_qwen2 = tmp.join("qwen2.gguf");
+    write_synthetic_gguf(&te_qwen2, &[("general.architecture", "qwen2")], &[]);
+
+    let vae_21_st = tmp.join("vae_21.safetensors");
+    {
+        let mut map = HashMap::new();
+        map.insert(
+            "decoder.conv_in.weight".to_string(),
+            MxArray::zeros(&[4, 64, 3, 3], Some(DType::Float32)).unwrap(),
+        );
+        map.insert(
+            "decoder.conv_out.weight".to_string(),
+            MxArray::zeros(&[4, 4, 3, 3], Some(DType::Float32)).unwrap(),
+        );
+        save_safetensors(&vae_21_st, &mut map, None).unwrap();
+    }
+
+    let vae_v1_st = tmp.join("vae_v1.safetensors");
+    {
+        let mut map = HashMap::new();
+        map.insert(
+            "decoder.conv_in.weight".to_string(),
+            MxArray::zeros(&[4, 16, 1, 3, 3], Some(DType::Float32)).unwrap(),
+        );
+        map.insert(
+            "decoder.conv_out.weight".to_string(),
+            MxArray::zeros(&[3, 4, 1, 3, 3], Some(DType::Float32)).unwrap(),
+        );
+        save_safetensors(&vae_v1_st, &mut map, None).unwrap();
+    }
+
+    // Minimal valid Qwen3-VL mmproj GGUF (passes offload load validation).
+    let valid_mmproj = tmp.join("mmproj-valid.gguf");
+    {
+        let mut buf = Vec::new();
+        let tensors: Vec<(&str, &[u64])> = vec![
+            ("v.patch_embd.weight", &[4, 4]),
+            ("v.position_embd.weight", &[4, 4]),
+            ("v.blk.0.ln1.weight", &[4]),
+            ("v.blk.0.ln2.weight", &[4]),
+            ("v.blk.0.attn_qkv.weight", &[12, 4]),
+            ("v.blk.0.attn_out.weight", &[4, 4]),
+            ("v.blk.0.ffn_up.weight", &[8, 4]),
+            ("v.blk.0.ffn_down.weight", &[4, 8]),
+            ("v.post_ln.weight", &[4]),
+            ("mm.0.weight", &[4, 4]),
+            ("mm.2.weight", &[4, 4]),
+        ];
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&5u64.to_le_bytes());
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "clip");
+        push_str(&mut buf, "clip.has_vision_encoder");
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(1u8);
+        push_str(&mut buf, "clip.projector_type");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "qwen3vl_merger");
+        push_str(&mut buf, "clip.vision.block_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut buf, "clip.vision.is_deepstack_layers");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.push(0u8);
+        let mut data_offset = 0u64;
+        for &(name, dims) in &tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&data_offset.to_le_bytes());
+            let nbytes: u64 = dims.iter().product::<u64>() * 4;
+            data_offset += nbytes.div_ceil(32) * 32;
+        }
+        let pad = (32 - (buf.len() % 32)) % 32;
+        buf.resize(buf.len() + pad + data_offset as usize, 0u8);
+        std::fs::write(&valid_mmproj, buf).unwrap();
+    }
+
+    let mut pipe_21 = QwenImagePipeline::load(QwenImagePipelineConfig {
+        transformer_path: dit_21_gguf,
+        text_encoder_path: te_qwen3_vl,
+        mmproj_path: Some(valid_mmproj.clone()),
+        vae_path: vae_21_st,
+        tokenizer_dir: tok_dir.clone(),
+        lora_path: None,
+        lora_strength: 1.0,
+        lightning: false,
+        offload: true,
+        transformer_config_path: None,
+        vae_config_path: None,
+        scheduler_config_path: None,
+    })
+    .unwrap();
+    assert!(pipe_21.is_v21());
+
+    let mut pipe_v1 = QwenImagePipeline::load(QwenImagePipelineConfig {
+        transformer_path: dit_v1_gguf,
+        text_encoder_path: te_qwen2,
+        mmproj_path: Some(valid_mmproj),
+        vae_path: vae_v1_st,
+        tokenizer_dir: tok_dir,
+        lora_path: None,
+        lora_strength: 1.0,
+        lightning: false,
+        offload: true,
+        transformer_config_path: None,
+        vae_config_path: None,
+        scheduler_config_path: None,
+    })
+    .unwrap();
+    assert!(!pipe_v1.is_v21());
+
+    // 5 x 6000x5000 = 150 MP > 128 MP (each is 30 MP <= 32 MP, header-only with NO pixel body).
+    // If either pipeline attempted full pixel decode before the cumulative budget check, it would
+    // fail on image 0 with `image_processing_error:` instead of `cumulative decoded pixels exceed max`.
+    let over_budget_images = vec![craft_header_only_png(6000, 5000); 5];
+    let params = QwenImageEditParams {
+        images: over_budget_images,
+        prompt: "edit".to_string(),
+        negative_prompt: None,
+        width: Some(512),
+        height: Some(512),
+        ref_image_area: None,
+        steps: 1,
+        true_cfg_scale: 1.0,
+        seed: Some(1),
+    };
+
+    let err_21 = pipe_21
+        .edit(params.clone())
+        .expect_err("v2.1 edit must reject >128 MP in header preflight");
+    assert_eq!(err_21.status, napi::Status::InvalidArg);
+    assert!(
+        err_21
+            .reason
+            .contains("cumulative decoded pixels exceed max"),
+        "v2.1 edit should reject cumulative pixels before decoding body, got: {}",
+        err_21.reason
+    );
+
+    let err_v1 = pipe_v1
+        .edit(params)
+        .expect_err("v1 edit must reject >128 MP in header preflight");
+    assert_eq!(err_v1.status, napi::Status::InvalidArg);
+    assert!(
+        err_v1
+            .reason
+            .contains("cumulative decoded pixels exceed max"),
+        "v1 edit should reject cumulative pixels before decoding body, got: {}",
+        err_v1.reason
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -463,6 +463,55 @@ describe('the pictures of an edit', () => {
     expect(edit.parentId).toBe(edit.sourceIds[0]);
   });
 
+  it('fails with source_missing when a newly uploaded source file is deleted while the edit is queued', async () => {
+    const service = open();
+    const { until } = follow(service);
+    await service.run(words({ prompt: 'First' }));
+    const firstEngine = await nextDrawing();
+
+    const uploaded = png(64, 64, 'original');
+    await service.run(words({ prompt: 'Queued edit', sources: [given(uploaded, 'upload.png')] }));
+    const { images } = await service.state();
+    const imported = images.find((image) => image.kind === 'import')!;
+    const savedPath = await service.pathOf(imported.id);
+
+    // Delete the saved file on disk while the edit job is still waiting in the queue.
+    await rm(savedPath);
+
+    // Finish the first job so the queued edit starts.
+    firstEngine.done(png(1024, 1024));
+    const failed = await until((event) => idle(event) && event.failures.length === 1);
+    expect(failed.failures[0]).toMatchObject({
+      code: 'source_missing',
+      job: { prompt: 'Queued edit' },
+    });
+    expect(drawings).toEqual([]);
+  });
+
+  it('reads updated bytes from disk when a newly uploaded source file is replaced while the edit is queued', async () => {
+    const service = open();
+    const { until } = follow(service);
+    await service.run(words({ prompt: 'First' }));
+    const firstEngine = await nextDrawing();
+
+    const original = png(64, 64, 'original');
+    const replacement = png(64, 64, 'replaced-on-disk');
+    await service.run(words({ prompt: 'Queued edit', sources: [given(original, 'upload.png')] }));
+    const { images } = await service.state();
+    const imported = images.find((image) => image.kind === 'import')!;
+    const savedPath = await service.pathOf(imported.id);
+
+    // Overwrite the saved file on disk while the edit job is still waiting in the queue.
+    await writeFile(savedPath, replacement);
+
+    firstEngine.done(png(1024, 1024));
+    const editEngine = await nextDrawing();
+    expect(editEngine.path).toBe('/v1/images/edits');
+    expect(editEngine.body.images).toEqual([{ b64_json: replacement.toString('base64') }]);
+    editEngine.done(png(1024, 1024));
+    await until(idle);
+  });
+
   it('draws a variation from the request of its parent with a new seed', async () => {
     const seeds = [11, 22, 33];
     const service = open({ randomSeed: () => seeds.shift()! });
@@ -863,6 +912,16 @@ describe('the state', () => {
     const linux = await open({ host: { platform: 'linux', arch: 'arm64', memoryBytes: 128 * GIB } }).state();
     expect(linux).toMatchObject({ supported: false, parts: [] });
     expect((await open({ host: { ...MAC, arch: 'x64' } }).state()).supported).toBe(false);
+  });
+
+  it('reuses keep-alive connections across state probes and recovers if the server drops an idle socket', async () => {
+    const service = open();
+    resident = 'Qwen-Image-2.1';
+    expect((await service.state()).models.create.loaded).toBe(true);
+    expect((await service.state()).models.create.loaded).toBe(true);
+    // Simulate the engine's keep-alive idle timeout closing pooled sockets between probes.
+    server.closeIdleConnections();
+    expect((await service.state()).models.create.loaded).toBe(true);
   });
 
   it('frees the memory through the engine, but not under a run', async () => {

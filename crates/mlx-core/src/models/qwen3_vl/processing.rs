@@ -2,6 +2,8 @@
 //! 3D M-RoPE position IDs matching HuggingFace `Qwen2VLImageProcessor` / `Qwen3VLModel`
 //! and `diffusers` `QwenImage21Pipeline`.
 
+use std::sync::Mutex;
+
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, RgbImage};
 use napi::bindgen_prelude::*;
@@ -164,9 +166,9 @@ pub fn smart_resize(
     Ok((h_out, w_out))
 }
 
-/// Extract normalized merge-grouped patch tensors from an `RgbImage` whose dimensions
-/// are already positive multiples of `cfg.resize_factor()` (`patch_size * spatial_merge_size`).
-fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result<ProcessedImage> {
+/// Validate vision patch/normalization config and return
+/// `(patch_size, merge_size, temporal_patch_size, patch_dim)`.
+fn validate_vision_patch_config(cfg: &Qwen3VlVisionConfig) -> Result<(usize, usize, usize, usize)> {
     let patch_size = cfg.patch_size;
     let merge_size = cfg.spatial_merge_size;
     let temporal_patch_size = cfg.temporal_patch_size;
@@ -175,16 +177,6 @@ fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result
             Status::InvalidArg,
             format!(
                 "invalid vision config geometry: patch_size={patch_size}, merge_size={merge_size}, temporal_patch_size={temporal_patch_size}"
-            ),
-        ));
-    }
-    let factor = cfg.resize_factor();
-    let (w_u32, h_u32) = rgb.dimensions();
-    if w_u32 == 0 || h_u32 == 0 || !w_u32.is_multiple_of(factor) || !h_u32.is_multiple_of(factor) {
-        return Err(Error::new(
-            Status::InvalidArg,
-            format!(
-                "image dimensions ({w_u32}x{h_u32}) must be positive multiples of resize_factor ({factor})"
             ),
         ));
     }
@@ -202,8 +194,15 @@ fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result
             ));
         }
     }
+    let patch_dim = 3usize
+        .checked_mul(temporal_patch_size)
+        .and_then(|n| n.checked_mul(patch_size))
+        .and_then(|n| n.checked_mul(patch_size))
+        .ok_or_else(|| Error::from_reason("vision patch_dim overflow"))?;
+    Ok((patch_size, merge_size, temporal_patch_size, patch_dim))
+}
 
-    // Precompute per-channel u8 -> normalized f32 LUT (exact scalar arithmetic).
+fn build_f32_lut(cfg: &Qwen3VlVisionConfig) -> [[f32; 256]; 3] {
     let mut lut = [[0.0f32; 256]; 3];
     for c in 0..3 {
         let mean = cfg.image_mean[c];
@@ -212,35 +211,50 @@ fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result
             *slot = ((i as f32) / 255.0 - mean) / std;
         }
     }
+    lut
+}
 
-    let height = h_u32 as usize;
-    let width = w_u32 as usize;
-    let grid_h = height / patch_size;
-    let grid_w = width / patch_size;
-    let mh_count = grid_h / merge_size;
-    let mw_count = grid_w / merge_size;
-    let num_patches = grid_h * grid_w;
+fn build_bf16_lut(cfg: &Qwen3VlVisionConfig) -> [[u16; 256]; 3] {
+    let mut lut = [[0u16; 256]; 3];
+    for c in 0..3 {
+        let mean = cfg.image_mean[c];
+        let std = cfg.image_std[c];
+        for (i, slot) in lut[c].iter_mut().enumerate() {
+            *slot = half::bf16::from_f32(((i as f32) / 255.0 - mean) / std).to_bits();
+        }
+    }
+    lut
+}
+
+fn write_rgb_bands_with_lut<T: Copy>(
+    raw: &[u8],
+    row_stride: usize,
+    mh_start: usize,
+    mh_end: usize,
+    mw_count: usize,
+    patch_size: usize,
+    merge_size: usize,
+    temporal_patch_size: usize,
+    lut: &[[T; 256]; 3],
+    out: &mut [T],
+) {
     let patch_area = patch_size * patch_size;
     let channel_stride = temporal_patch_size * patch_area;
     let patch_dim = 3 * channel_stride;
-
-    let mut data = vec![0.0f32; num_patches * patch_dim];
-    let raw = rgb.as_raw();
-    let row_stride = width * 3;
     let [lut_r, lut_g, lut_b] = lut;
 
     // Outer order: (grid_t=1, grid_h/merge, grid_w/merge, merge_h, merge_w)
     // Inner order: (C=3, temporal_patch_size, patch_h, patch_w)
-    let mut patch_iter = data.chunks_exact_mut(patch_dim);
-    for mh in 0..mh_count {
+    let mut patch_iter = out.chunks_exact_mut(patch_dim);
+    for mh in mh_start..mh_end {
         for mw in 0..mw_count {
             for sh in 0..merge_size {
                 let y_base = (mh * merge_size + sh) * patch_size;
                 for sw in 0..merge_size {
                     let x_base = (mw * merge_size + sw) * patch_size;
-                    let dst = patch_iter.next().ok_or_else(|| {
-                        Error::from_reason("patch buffer exhausted during image preprocessing")
-                    })?;
+                    let Some(dst) = patch_iter.next() else {
+                        return;
+                    };
                     let (dst_r, rest) = dst.split_at_mut(channel_stride);
                     let (dst_g, dst_b) = rest.split_at_mut(channel_stride);
 
@@ -268,6 +282,149 @@ fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result
             }
         }
     }
+    debug_assert!(patch_iter.next().is_none());
+}
+
+fn write_rgb_patches_with_lut<T: Copy + Send + Sync>(
+    rgb: &RgbImage,
+    patch_size: usize,
+    merge_size: usize,
+    temporal_patch_size: usize,
+    lut: &[[T; 256]; 3],
+    out: &mut [T],
+    parallelize_bands: bool,
+) {
+    let (w_u32, h_u32) = rgb.dimensions();
+    let width = w_u32 as usize;
+    let height = h_u32 as usize;
+    let grid_h = height / patch_size;
+    let grid_w = width / patch_size;
+    let mh_count = grid_h / merge_size;
+    let mw_count = grid_w / merge_size;
+    let num_patches = grid_h * grid_w;
+    let patch_dim = 3 * temporal_patch_size * patch_size * patch_size;
+    debug_assert_eq!(out.len(), num_patches * patch_dim);
+
+    let raw = rgb.as_raw();
+    let row_stride = width * 3;
+
+    let workers = if parallelize_bands && mh_count >= 8 && num_patches >= 1024 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(mh_count)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        write_rgb_bands_with_lut(
+            raw,
+            row_stride,
+            0,
+            mh_count,
+            mw_count,
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            lut,
+            out,
+        );
+        return;
+    }
+
+    let band_elems = mw_count * merge_size * merge_size * patch_dim;
+    let bands_per_worker = mh_count.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rem = out;
+        let mut mh_start = 0usize;
+        while mh_start < mh_count {
+            let mh_end = (mh_start + bands_per_worker).min(mh_count);
+            let slice_elems = (mh_end - mh_start) * band_elems;
+            let (chunk, rest) = rem.split_at_mut(slice_elems);
+            rem = rest;
+            scope.spawn(move || {
+                write_rgb_bands_with_lut(
+                    raw,
+                    row_stride,
+                    mh_start,
+                    mh_end,
+                    mw_count,
+                    patch_size,
+                    merge_size,
+                    temporal_patch_size,
+                    lut,
+                    chunk,
+                );
+            });
+            mh_start = mh_end;
+        }
+    });
+}
+
+fn prepare_rgb_for_target<'a>(
+    img: &'a DynamicImage,
+    target_width: u32,
+    target_height: u32,
+    owned_slot: &'a mut Option<RgbImage>,
+) -> &'a RgbImage {
+    let (orig_w, orig_h) = img.dimensions();
+    match img {
+        DynamicImage::ImageRgb8(rgb_buf) if orig_w == target_width && orig_h == target_height => {
+            rgb_buf
+        }
+        DynamicImage::ImageRgb8(rgb_buf) => owned_slot.insert(image::imageops::resize(
+            rgb_buf,
+            target_width,
+            target_height,
+            FilterType::CatmullRom,
+        )),
+        other => {
+            let flat = flatten_rgba_on_white(other);
+            let resized = if orig_w == target_width && orig_h == target_height {
+                flat
+            } else {
+                image::imageops::resize(&flat, target_width, target_height, FilterType::CatmullRom)
+            };
+            owned_slot.insert(resized)
+        }
+    }
+}
+
+/// Extract normalized merge-grouped patch tensors from an `RgbImage` whose dimensions
+/// are already positive multiples of `cfg.resize_factor()` (`patch_size * spatial_merge_size`).
+fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result<ProcessedImage> {
+    let (patch_size, merge_size, temporal_patch_size, patch_dim) =
+        validate_vision_patch_config(cfg)?;
+    let factor = cfg.resize_factor();
+    let (w_u32, h_u32) = rgb.dimensions();
+    if w_u32 == 0 || h_u32 == 0 || !w_u32.is_multiple_of(factor) || !h_u32.is_multiple_of(factor) {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "image dimensions ({w_u32}x{h_u32}) must be positive multiples of resize_factor ({factor})"
+            ),
+        ));
+    }
+
+    let lut = build_f32_lut(cfg);
+    let grid_h = (h_u32 as usize) / patch_size;
+    let grid_w = (w_u32 as usize) / patch_size;
+    let mh_count = grid_h / merge_size;
+    let mw_count = grid_w / merge_size;
+    let num_patches = grid_h * grid_w;
+
+    let mut data = vec![0.0f32; num_patches * patch_dim];
+    write_rgb_patches_with_lut(
+        rgb,
+        patch_size,
+        merge_size,
+        temporal_patch_size,
+        &lut,
+        &mut data,
+        true,
+    );
 
     let pixel_values = MxArray::from_float32(&data, &[num_patches as i64, patch_dim as i64])?;
     let num_merged_tokens = mh_count * mw_count;
@@ -277,6 +434,194 @@ fn extract_patches_from_rgb(rgb: &RgbImage, cfg: &Qwen3VlVisionConfig) -> Result
         grid_thw: [1, grid_h as i32, grid_w as i32],
         num_merged_tokens,
     })
+}
+
+fn pack_images_into_slice<T: Copy + Send + Sync>(
+    images: &[DynamicImage],
+    targets: &[(u32, u32, usize)],
+    patch_size: usize,
+    merge_size: usize,
+    temporal_patch_size: usize,
+    patch_dim: usize,
+    lut: &[[T; 256]; 3],
+    buf: &mut [T],
+) {
+    if images.len() == 1 {
+        let (target_h, target_w, _) = targets[0];
+        let mut owned = None;
+        let rgb = prepare_rgb_for_target(&images[0], target_w, target_h, &mut owned);
+        write_rgb_patches_with_lut(
+            rgb,
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            lut,
+            buf,
+            true,
+        );
+        return;
+    }
+
+    let mut jobs: Vec<(usize, &mut [T])> = Vec::with_capacity(images.len());
+    let mut rem = buf;
+    for (idx, &(_, _, num_patches)) in targets.iter().enumerate() {
+        let (chunk, rest) = rem.split_at_mut(num_patches * patch_dim);
+        jobs.push((idx, chunk));
+        rem = rest;
+    }
+    debug_assert!(rem.is_empty());
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(images.len());
+
+    if workers <= 1 {
+        for (idx, chunk) in jobs {
+            let (target_h, target_w, _) = targets[idx];
+            let mut owned = None;
+            let rgb = prepare_rgb_for_target(&images[idx], target_w, target_h, &mut owned);
+            write_rgb_patches_with_lut(
+                rgb,
+                patch_size,
+                merge_size,
+                temporal_patch_size,
+                lut,
+                chunk,
+                false,
+            );
+        }
+        return;
+    }
+
+    let queue = Mutex::new(jobs.into_iter());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let job = {
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.next()
+                    };
+                    let Some((idx, chunk)) = job else {
+                        break;
+                    };
+                    let (target_h, target_w, _) = targets[idx];
+                    let mut owned = None;
+                    let rgb = prepare_rgb_for_target(&images[idx], target_w, target_h, &mut owned);
+                    write_rgb_patches_with_lut(
+                        rgb,
+                        patch_size,
+                        merge_size,
+                        temporal_patch_size,
+                        lut,
+                        chunk,
+                        false,
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// Preprocess one or more condition images directly into a single contiguous `[total_patches, patch_dim]`
+/// `MxArray` (either `BFloat16` when `as_bf16` is true, or `Float32` otherwise), parallelizing across
+/// images (or vertical merge bands for a single large image) and avoiding per-image GPU concatenation
+/// and FP32->BF16 conversion copies.
+pub(crate) fn preprocess_condition_images_packed(
+    images: &[DynamicImage],
+    exact_size: bool,
+    as_bf16: bool,
+    cfg: &Qwen3VlVisionConfig,
+) -> Result<(MxArray, Vec<[i32; 3]>)> {
+    if images.is_empty() {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "preprocess_condition_images_packed: images cannot be empty",
+        ));
+    }
+    let (patch_size, merge_size, temporal_patch_size, patch_dim) =
+        validate_vision_patch_config(cfg)?;
+    let factor = cfg.resize_factor();
+    if factor == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "invalid vision config: resize_factor is 0",
+        ));
+    }
+
+    let mut targets: Vec<(u32, u32, usize)> = Vec::with_capacity(images.len());
+    let mut grids_thw: Vec<[i32; 3]> = Vec::with_capacity(images.len());
+    let mut total_patches = 0usize;
+
+    for img in images {
+        let (orig_w, orig_h) = img.dimensions();
+        let (target_h, target_w) = if exact_size {
+            if orig_h == 0
+                || orig_w == 0
+                || !orig_h.is_multiple_of(factor)
+                || !orig_w.is_multiple_of(factor)
+            {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "preprocess_condition_image_to_size: target ({orig_w}x{orig_h}) must be positive multiples of {factor}"
+                    ),
+                ));
+            }
+            (orig_h, orig_w)
+        } else {
+            smart_resize(orig_h, orig_w, factor, cfg.min_pixels, cfg.max_pixels)?
+        };
+        let grid_h = (target_h as usize) / patch_size;
+        let grid_w = (target_w as usize) / patch_size;
+        let num_patches = grid_h
+            .checked_mul(grid_w)
+            .ok_or_else(|| Error::from_reason("vision image patch count overflow"))?;
+        total_patches = total_patches
+            .checked_add(num_patches)
+            .ok_or_else(|| Error::from_reason("vision total patch count overflow"))?;
+        targets.push((target_h, target_w, num_patches));
+        grids_thw.push([1, grid_h as i32, grid_w as i32]);
+    }
+
+    let total_elems = total_patches
+        .checked_mul(patch_dim)
+        .ok_or_else(|| Error::from_reason("vision packed patch buffer size overflow"))?;
+    let shape = [total_patches as i64, patch_dim as i64];
+
+    let pixel_values = if as_bf16 {
+        let lut = build_bf16_lut(cfg);
+        let mut buf = vec![0u16; total_elems];
+        pack_images_into_slice(
+            images,
+            &targets,
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            patch_dim,
+            &lut,
+            &mut buf,
+        );
+        MxArray::from_bfloat16(&buf, &shape)?
+    } else {
+        let lut = build_f32_lut(cfg);
+        let mut buf = vec![0.0f32; total_elems];
+        pack_images_into_slice(
+            images,
+            &targets,
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            patch_dim,
+            &lut,
+            &mut buf,
+        );
+        MxArray::from_float32(&buf, &shape)?
+    };
+
+    Ok((pixel_values, grids_thw))
 }
 
 /// Preprocess a condition image to an explicit `(target_height, target_width)` (each a positive
@@ -309,32 +654,8 @@ pub fn preprocess_condition_image_to_size(
         ));
     }
 
-    let (orig_w, orig_h) = img.dimensions();
-    let owned_rgb: RgbImage;
-    let rgb: &RgbImage = match img {
-        DynamicImage::ImageRgb8(rgb_buf) if orig_w == target_width && orig_h == target_height => {
-            rgb_buf
-        }
-        DynamicImage::ImageRgb8(rgb_buf) => {
-            owned_rgb = image::imageops::resize(
-                rgb_buf,
-                target_width,
-                target_height,
-                FilterType::CatmullRom,
-            );
-            &owned_rgb
-        }
-        other => {
-            let flat = flatten_rgba_on_white(other);
-            owned_rgb = if orig_w == target_width && orig_h == target_height {
-                flat
-            } else {
-                image::imageops::resize(&flat, target_width, target_height, FilterType::CatmullRom)
-            };
-            &owned_rgb
-        }
-    };
-
+    let mut owned_rgb = None;
+    let rgb = prepare_rgb_for_target(img, target_width, target_height, &mut owned_rgb);
     extract_patches_from_rgb(rgb, cfg)
 }
 
@@ -490,6 +811,26 @@ pub fn compute_mrope_position_ids(
     image_token_id: u32,
     merge_size: i32,
 ) -> Result<MxArray> {
+    compute_mrope_position_ids_with_next_st(
+        input_ids,
+        image_grids,
+        vision_start_id,
+        image_token_id,
+        merge_size,
+    )
+    .map(|(ids, _)| ids)
+}
+
+/// Same as [`compute_mrope_position_ids`], also returning the next 1D text position `st_idx`
+/// immediately following `input_ids` so a trailing text-only suffix can continue exact M-RoPE
+/// positions without recomputing the prefix.
+pub(crate) fn compute_mrope_position_ids_with_next_st(
+    input_ids: &[u32],
+    image_grids: &[[i32; 3]],
+    vision_start_id: u32,
+    image_token_id: u32,
+    merge_size: i32,
+) -> Result<(MxArray, i32)> {
     let seq_len = input_ids.len();
     if seq_len == 0 {
         return Err(Error::new(
@@ -510,7 +851,8 @@ pub fn compute_mrope_position_ids(
         flat.extend_from_slice(&pos);
         flat.extend_from_slice(&pos);
         flat.extend_from_slice(&pos);
-        return MxArray::from_int32(&flat, &[3, 1, seq_len as i64]);
+        let ids = MxArray::from_int32(&flat, &[3, 1, seq_len as i64])?;
+        return Ok((ids, seq_len as i32));
     }
 
     // Collect contiguous runs of `image_token_id`.
@@ -647,5 +989,6 @@ pub fn compute_mrope_position_ids(
     flat.extend_from_slice(&pos_t);
     flat.extend_from_slice(&pos_h);
     flat.extend_from_slice(&pos_w);
-    MxArray::from_int32(&flat, &[3, 1, seq_len as i64])
+    let ids = MxArray::from_int32(&flat, &[3, 1, seq_len as i64])?;
+    Ok((ids, st_idx))
 }

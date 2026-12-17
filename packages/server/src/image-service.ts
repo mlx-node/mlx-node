@@ -15,7 +15,7 @@ import { decodeBase64Strict } from './base64.js';
 import { modelNotFoundText } from './errors.js';
 import type { PublicModelEntry } from './handler.js';
 import type { IdleSweeper } from './idle-sweeper.js';
-import { ImageQueueFullError, imageSupportsTask, imageTasksOf } from './image-registry.js';
+import { ImageQueueFullError, type ImageRunControl, imageSupportsTask, imageTasksOf } from './image-registry.js';
 import type { ModelWorkCoordinator } from './model-work-coordinator.js';
 import type { ModelRegistry } from './registry.js';
 import { beginSSE, endSSE, writeSSEEvent } from './streaming.js';
@@ -146,7 +146,7 @@ function imageError(error: unknown): ImageError {
 /** What a run tells its caller while it waits, loads and draws. */
 interface Progress {
   status: (status: 'waiting' | 'loading' | 'encoding') => void;
-  step: (step: QwenImageStep) => void;
+  step?: (step: QwenImageStep) => void;
 }
 
 /** One request without its words and pictures, for the request log. */
@@ -276,18 +276,22 @@ export class ImageService {
           }
           const finished = await this.run(name, task, request, place, signal, {
             status: (status) => send('image_generation.status', { status }),
-            step: ({ step, total, preview, previewWidth, previewHeight }) =>
-              send('image_generation.step', {
-                step,
-                total_steps: total,
-                ...(preview === undefined || previewWidth === undefined || previewHeight === undefined
-                  ? {}
-                  : {
-                      preview_b64: preview.toString('base64'),
-                      preview_width: previewWidth,
-                      preview_height: previewHeight,
+            ...(streaming
+              ? {
+                  step: ({ step, total, preview, previewWidth, previewHeight }) =>
+                    send('image_generation.step', {
+                      step,
+                      total_steps: total,
+                      ...(preview === undefined || previewWidth === undefined || previewHeight === undefined
+                        ? {}
+                        : {
+                            preview_b64: preview.toString('base64'),
+                            preview_width: previewWidth,
+                            preview_height: previewHeight,
+                          }),
                     }),
-              }),
+                }
+              : {}),
           });
           const { width, height, steps } = finished.result;
           Object.assign(record, { state: 'completed', width, height, steps, timings: timingsOf(finished) });
@@ -397,7 +401,10 @@ export class ImageService {
             ...(request.width === undefined ? {} : { width: request.width, height: request.height! }),
             ...(request.seed === undefined ? {} : { seed: request.seed }),
           };
-          const control = { signal, onStep: progress.step };
+          // Omit `onStep` for non-streaming requests so the native pipeline skips per-step VAE preview decodes.
+          const control = (
+            request.stream && progress.step !== undefined ? { signal, onStep: progress.step } : { signal }
+          ) as ImageRunControl;
           return task === 'edit'
             ? await resident.pipeline.edit({ ...options, images: request.images }, control)
             : await resident.pipeline.generate(options, control);

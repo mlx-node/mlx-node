@@ -14,6 +14,7 @@ import {
 import { imageModelEntry, type ImagePipeline } from '../image-registry.js';
 import { ImageError } from '../image-service.js';
 import type { ModelRegistry } from '../registry.js';
+import { isMemoryRefusal } from '../weight-residency.js';
 import type { CapabilityAdapter } from './capability-models.js';
 
 const GIB = 1024 ** 3;
@@ -80,17 +81,43 @@ const isAbsent = (error: unknown): boolean => {
   return code === 'ENOENT' || code === 'ENOTDIR';
 };
 
+const isMemoryFailure = (error: unknown): boolean => {
+  const text = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return text.includes('insufficient memory') || text.includes('outofmemory') || isMemoryRefusal(error);
+};
+
+/** Whether a native pipeline load error is specific to the optional vision projector (`mmproj`). */
+function isVisionProjectorLoadError(error: unknown, mmprojPath: string): boolean {
+  if (isMemoryFailure(error)) return false;
+  const text = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  const fullPath = mmprojPath.toLowerCase();
+  return (
+    text.includes('mmproj') ||
+    text.includes('vision projector') ||
+    text.includes('clip.vision') ||
+    text.includes('clip projector') ||
+    ((fullPath.includes('/') || fullPath.includes('\\')) && text.includes(fullPath)) ||
+    text.includes('v.patch_embd') ||
+    text.includes('v.position_embd') ||
+    text.includes('v.post_ln') ||
+    text.includes('v.deepstack') ||
+    text.includes('v.blk.')
+  );
+}
+
 const fileSizes = async (entry: DiscoveredImageModel): Promise<Partial<Record<ImageFileRole, number>>> => {
   const sizes: Partial<Record<ImageFileRole, number>> = {};
-  for (const [role, path] of Object.entries(entry.files) as [ImageFileRole, string][]) {
-    if (role === 'tokenizer') continue;
-    try {
-      sizes[role] = (await stat(path)).size;
-    } catch (error) {
-      if (role === 'visionProjector' && isAbsent(error)) continue;
-      throw error;
-    }
-  }
+  const roles = (Object.entries(entry.files) as [ImageFileRole, string][]).filter(([role]) => role !== 'tokenizer');
+  await Promise.all(
+    roles.map(async ([role, path]) => {
+      try {
+        sizes[role] = (await stat(path)).size;
+      } catch (error) {
+        if (role === 'visionProjector' && isAbsent(error)) return;
+        throw error;
+      }
+    }),
+  );
   return sizes;
 };
 
@@ -124,7 +151,8 @@ export async function loadImagePipeline(
   if (files.visionProjector !== undefined) {
     try {
       model = await loadQwenImage({ ...baseOptions, mmprojPath: files.visionProjector });
-    } catch {
+    } catch (error) {
+      if (!isVisionProjectorLoadError(error, files.visionProjector)) throw error;
       model = await loadQwenImage(baseOptions);
       createOnlyFallback = true;
     }

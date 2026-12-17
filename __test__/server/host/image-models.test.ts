@@ -1,8 +1,40 @@
-import { chmod, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
+
+const fsProbeHook = vi.hoisted(() => ({
+  onOpen: null as null | ((path: string) => Error | null),
+  onRead: null as null | ((path: string) => Error | null),
+  onStat: null as null | ((path: string) => Error | null),
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs/promises')>();
+  const open: typeof real.open = async (path, ...rest) => {
+    const target = String(path);
+    const openErr = fsProbeHook.onOpen?.(target);
+    if (openErr !== null && openErr !== undefined) throw openErr;
+    const fh = await real.open(path, ...rest);
+    if (fsProbeHook.onRead === null) return fh;
+    const origRead = fh.read.bind(fh);
+    fh.read = (async (...args: Parameters<typeof fh.read>) => {
+      const readErr = fsProbeHook.onRead?.(target);
+      if (readErr !== null && readErr !== undefined) throw readErr;
+      return origRead(...args);
+    }) as typeof fh.read;
+    return fh;
+  };
+  const stat: typeof real.stat = (async (path: Parameters<typeof real.stat>[0], ...rest: unknown[]) => {
+    const target = String(path);
+    const statErr = fsProbeHook.onStat?.(target);
+    if (statErr !== null && statErr !== undefined) throw statErr;
+    return (real.stat as (...args: unknown[]) => ReturnType<typeof real.stat>)(path, ...rest);
+  }) as typeof real.stat;
+  const mocked = { ...real, open, stat };
+  return { ...mocked, default: mocked };
+});
 
 const imageModuleMocks = vi.hoisted(() => ({
   loadQwenImage: vi.fn(),
@@ -40,7 +72,12 @@ vi.mock('@mlx-node/lm', () => ({
   supportsAutomaticDFlash2: () => false,
 }));
 
-import { discoverImageModels, findImageFiles, missingImageRoles } from '../../../packages/image/src/catalog.js';
+import {
+  discoverImageModels,
+  findImageFiles,
+  isValidVisionProjectorGguf,
+  missingImageRoles,
+} from '../../../packages/image/src/catalog.js';
 import { loadImagePipeline, planImageLoad, type ImageMemory } from '../../../packages/server/src/host/image-models.js';
 import { createInferenceHost } from '../../../packages/server/src/host/index.js';
 import type { ImagePipeline } from '../../../packages/server/src/image-registry.js';
@@ -48,6 +85,9 @@ import type { ImagePipeline } from '../../../packages/server/src/image-registry.
 const GIB = 1024 ** 3;
 const roots: string[] = [];
 afterEach(async () => {
+  fsProbeHook.onOpen = null;
+  fsProbeHook.onRead = null;
+  fsProbeHook.onStat = null;
   imageModuleMocks.loadQwenImage.mockReset();
   imageModuleMocks.generateImage.mockReset();
   imageModuleMocks.editImages.mockReset();
@@ -296,6 +336,278 @@ describe('the image model finder', () => {
       }
     }
   });
+
+  it('caches repeated scans and immediately picks up hot-installed, replaced, chmodded, and deleted files', async () => {
+    const root = await folder([...CREATE_FILES]);
+    const first = await findImageFiles(root);
+    expect(first.visionProjector).toBeUndefined();
+    // Mutating caller's returned object must not affect subsequent cached calls.
+    first.visionProjector = 'tampered';
+    expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+
+    // Hot-installing a valid projector invalidates cache immediately.
+    const projectorFull = join(root, PROJECTOR);
+    await writeFile(projectorFull, VALID_MMPROJ_GGUF);
+    expect((await findImageFiles(root)).visionProjector).toBe(projectorFull);
+
+    // Replacing projector in-place with corrupt bytes invalidates cache immediately.
+    await writeFile(projectorFull, Buffer.from('corrupt-bytes'));
+    expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+
+    // Restoring valid projector + chmod 000 -> 644 invalidates immediately on permission change.
+    await writeFile(projectorFull, VALID_MMPROJ_GGUF);
+    expect((await findImageFiles(root)).visionProjector).toBe(projectorFull);
+    if (process.getuid?.() !== 0) {
+      await chmod(projectorFull, 0o000);
+      try {
+        expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+      } finally {
+        await chmod(projectorFull, 0o644);
+      }
+      expect((await findImageFiles(root)).visionProjector).toBe(projectorFull);
+    }
+
+    // Deleting the projector invalidates cache immediately.
+    await rm(projectorFull);
+    expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+
+    // Replacing a legacy 2512 VAE config in-place with a 2.1 RGBA config invalidates immediately.
+    const vaeConfig = join(root, 'base/vae/config.json');
+    await writeFile(vaeConfig, VAE_2512_CONFIG);
+    expect((await findImageFiles(root)).vae).toBeUndefined();
+    await writeFile(vaeConfig, VAE_21_CONFIG);
+    expect((await findImageFiles(root)).vae).toBe(join(root, 'base/vae/diffusion_pytorch_model.safetensors'));
+
+    // Filling a previously empty transformer file in-place invalidates immediately.
+    const ditPath = join(root, 'dit/qwen-image-2.1-Q8_0.gguf');
+    await writeFile(ditPath, '');
+    expect((await findImageFiles(root)).transformer).toBeUndefined();
+    await writeFile(ditPath, 'weights');
+    expect((await findImageFiles(root)).transformer).toBe(ditPath);
+  });
+
+  it('does not cache degraded discovery when projector open or read hits a transient I/O failure', async () => {
+    const root = await folder(ALL_FILES);
+    const projectorFull = join(root, PROJECTOR);
+    const beforeStamp = await stat(projectorFull, { bigint: true });
+
+    // Scan 1: transient `open` EBUSY on the projector still discovers create-only without calling onFailure.
+    let failOpen = true;
+    fsProbeHook.onOpen = (target) => {
+      if (failOpen && target === projectorFull) {
+        return Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY', errno: -16 });
+      }
+      return null;
+    };
+    const openFailures: unknown[] = [];
+    const scan1 = await findImageFiles(root, (err) => openFailures.push(err));
+    expect(openFailures).toEqual([]);
+    expect(scan1.visionProjector).toBeUndefined();
+    expect(scan1.textEncoder).toBe(join(root, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+    expect(scan1.transformer).toBe(join(root, 'dit/qwen-image-2.1-Q8_0.gguf'));
+
+    // Scan 2: once the transient failure clears (with identical file stamps on disk), edit discovery recovers.
+    failOpen = false;
+    fsProbeHook.onOpen = null;
+    const afterOpenStamp = await stat(projectorFull, { bigint: true });
+    expect(afterOpenStamp.mtimeNs).toBe(beforeStamp.mtimeNs);
+    expect(afterOpenStamp.ctimeNs).toBe(beforeStamp.ctimeNs);
+    expect(afterOpenStamp.ino).toBe(beforeStamp.ino);
+    const scan2 = await findImageFiles(root);
+    expect(scan2.visionProjector).toBe(projectorFull);
+    expect((await discoverImageModels(root)).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create', 'edit']],
+    ]);
+
+    // Repeat with a fresh folder for a transient `fh.read` EIO failure after `open` succeeds.
+    const readRoot = await folder(ALL_FILES);
+    const readProjector = join(readRoot, PROJECTOR);
+    const readBeforeStamp = await stat(readProjector, { bigint: true });
+    let failRead = true;
+    fsProbeHook.onRead = (target) => {
+      if (failRead && target === readProjector) {
+        return Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO', errno: -5 });
+      }
+      return null;
+    };
+    const readFailures: unknown[] = [];
+    const readScan1 = await findImageFiles(readRoot, (err) => readFailures.push(err));
+    expect(readFailures).toEqual([]);
+    expect(readScan1.visionProjector).toBeUndefined();
+    expect(readScan1.transformer).toBe(join(readRoot, 'dit/qwen-image-2.1-Q8_0.gguf'));
+
+    failRead = false;
+    fsProbeHook.onRead = null;
+    const readAfterStamp = await stat(readProjector, { bigint: true });
+    expect(readAfterStamp.mtimeNs).toBe(readBeforeStamp.mtimeNs);
+    expect(readAfterStamp.ctimeNs).toBe(readBeforeStamp.ctimeNs);
+    expect(readAfterStamp.ino).toBe(readBeforeStamp.ino);
+    const readScan2 = await findImageFiles(readRoot);
+    expect(readScan2.visionProjector).toBe(readProjector);
+
+    // Direct `isValidVisionProjectorGguf` also does not cache transient I/O errors under unchanged stamps.
+    const directRoot = await folder(ALL_FILES);
+    const directProjector = join(directRoot, PROJECTOR);
+    fsProbeHook.onOpen = (target) =>
+      target === directProjector
+        ? Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE', errno: -24 })
+        : null;
+    expect(await isValidVisionProjectorGguf(directProjector)).toBe(false);
+    fsProbeHook.onOpen = null;
+    expect(await isValidVisionProjectorGguf(directProjector)).toBe(true);
+    expect(await isValidVisionProjectorGguf(join(directRoot, 'missing-mmproj.gguf'))).toBe(false);
+  });
+
+  it('does not cache mismatched projector pairing when text-encoder header probe hits a transient I/O failure', async () => {
+    const encoder8b = buildGguf([
+      ['general.architecture', 'qwen3vl'],
+      ['qwen3vl.embedding_length', 4096],
+    ]);
+    const proj4b = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen3vl_merger'],
+      ['clip.vision.projection_dim', 2560],
+    ]);
+    const proj8b = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen3vl_merger'],
+      ['clip.vision.projection_dim', 4096],
+    ]);
+    const root = await folder([
+      'dit/qwen-image-2.1-Q8_0.gguf',
+      ['vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', encoder8b],
+      ['vl/mmproj-A-4B.gguf', proj4b],
+      ['vl/mmproj-B-8B.gguf', proj8b],
+      'base/vae/config.json',
+      'base/vae/diffusion_pytorch_model.safetensors',
+      'base/processor/vocab.json',
+      'base/processor/merges.txt',
+    ]);
+    const encoderPath = join(root, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf');
+    const beforeStamp = await stat(encoderPath, { bigint: true });
+
+    fsProbeHook.onOpen = (target) =>
+      target === encoderPath ? Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO', errno: -5 }) : null;
+    const failures: unknown[] = [];
+    const scan1 = await findImageFiles(root, (err) => failures.push(err));
+    expect(failures).toEqual([]);
+    expect(scan1.visionProjector).toBeUndefined();
+
+    fsProbeHook.onOpen = null;
+    const afterStamp = await stat(encoderPath, { bigint: true });
+    expect(afterStamp.mtimeNs).toBe(beforeStamp.mtimeNs);
+    const scan2 = await findImageFiles(root);
+    expect(scan2.visionProjector).toBe(join(root, 'vl/mmproj-B-8B.gguf'));
+
+    // An unreadable spare sibling encoder must not trigger `onFailure` or block pairing the healthy encoder.
+    const multiRoot = await folder([
+      'dit/qwen-image-2.1-Q8_0.gguf',
+      ['vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', encoder8b],
+      ['vl/Qwen3-VL-8B-Instruct-Q8_0.gguf', encoder8b],
+      ['vl/mmproj-B-8B.gguf', proj8b],
+      'base/vae/config.json',
+      'base/vae/diffusion_pytorch_model.safetensors',
+      'base/processor/vocab.json',
+      'base/processor/merges.txt',
+    ]);
+    const brokenSpare = join(multiRoot, 'vl/Qwen3-VL-8B-Instruct-Q8_0.gguf');
+    fsProbeHook.onOpen = (target) =>
+      target === brokenSpare ? Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO', errno: -5 }) : null;
+    const multiFailures: unknown[] = [];
+    const multiScan = await findImageFiles(multiRoot, (err) => multiFailures.push(err));
+    expect(multiFailures).toEqual([]);
+    expect(multiScan.textEncoder).toBe(join(multiRoot, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+    expect(multiScan.visionProjector).toBe(join(multiRoot, 'vl/mmproj-B-8B.gguf'));
+  });
+
+  it('preserves processor-first discovery when tokenizer/ has I/O errors and recovers processor after transient fallback', async () => {
+    // 1. Valid processor/ + unreadable tokenizer/ (EIO on stat inside tokenizer/):
+    //    processor/ wins immediately without touching tokenizer/ or reporting a failure.
+    const root = await folder([...CREATE_FILES, 'base/tokenizer/vocab.json', 'base/tokenizer/merges.txt']);
+    const tokenizerPrefix = `${join(root, 'base/tokenizer')}${sep}`;
+    const touchedTokenizerPaths: string[] = [];
+    fsProbeHook.onStat = (target) => {
+      if (target.startsWith(tokenizerPrefix)) {
+        touchedTokenizerPaths.push(target);
+        return Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO', errno: -5 });
+      }
+      return null;
+    };
+
+    const failures: unknown[] = [];
+    const scan1 = await findImageFiles(root, (err) => failures.push(err));
+    expect(failures).toEqual([]);
+    expect(touchedTokenizerPaths).toEqual([]);
+    expect(scan1.vae).toBe(join(root, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(scan1.tokenizer).toBe(join(root, 'base/processor'));
+    expect((await discoverImageModels(root, (err) => failures.push(err))).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create']],
+    ]);
+
+    // Unchanged stamps on disk still discover the model cleanly without touching tokenizer/.
+    const scan2 = await findImageFiles(root, (err) => failures.push(err));
+    expect(failures).toEqual([]);
+    expect(touchedTokenizerPaths).toEqual([]);
+    expect(scan2.vae).toBe(join(root, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(scan2.tokenizer).toBe(join(root, 'base/processor'));
+
+    // 2. Transient EIO inside processor/ falls back to valid tokenizer/ without failing discovery or caching,
+    //    then recovers processor/ once the transient error clears under unchanged stamps.
+    const fallbackRoot = await folder([...CREATE_FILES, 'base/tokenizer/vocab.json', 'base/tokenizer/merges.txt']);
+    const processorVocab = join(fallbackRoot, 'base/processor/vocab.json');
+    fsProbeHook.onStat = null;
+    const beforeStamp = await stat(processorVocab, { bigint: true });
+
+    fsProbeHook.onStat = (target) =>
+      target === processorVocab ? Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO', errno: -5 }) : null;
+    const fallbackFailures: unknown[] = [];
+    const degraded = await findImageFiles(fallbackRoot, (err) => fallbackFailures.push(err));
+    expect(fallbackFailures).toEqual([]);
+    expect(degraded.vae).toBe(join(fallbackRoot, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(degraded.tokenizer).toBe(join(fallbackRoot, 'base/tokenizer'));
+
+    fsProbeHook.onStat = null;
+    const afterStamp = await stat(processorVocab, { bigint: true });
+    expect(afterStamp.mtimeNs).toBe(beforeStamp.mtimeNs);
+    expect(afterStamp.ctimeNs).toBe(beforeStamp.ctimeNs);
+    expect(afterStamp.ino).toBe(beforeStamp.ino);
+    const recovered = await findImageFiles(fallbackRoot, (err) => fallbackFailures.push(err));
+    expect(fallbackFailures).toEqual([]);
+    expect(recovered.tokenizer).toBe(join(fallbackRoot, 'base/processor'));
+
+    // 3. When processor/ hits an I/O error and no valid fallback tokenizer exists, report the failure.
+    const brokenRoot = await folder([...CREATE_FILES, 'base/tokenizer/vocab.json']);
+    const brokenVocab = join(brokenRoot, 'base/processor/vocab.json');
+    fsProbeHook.onStat = (target) =>
+      target === brokenVocab ? Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO', errno: -5 }) : null;
+    const brokenFailures: unknown[] = [];
+    const broken = await findImageFiles(brokenRoot, (err) => brokenFailures.push(err));
+    expect(brokenFailures).toHaveLength(1);
+    expect(broken.vae).toBeUndefined();
+    expect(broken.tokenizer).toBeUndefined();
+  });
+
+  it('invalidates the discovery cache when a symlinked regular file target is replaced by a model directory', async () => {
+    const root = await folder(CREATE_FILES.filter((file) => !file.startsWith('dit/')));
+    const targetParent = await mkdtemp(join(tmpdir(), 'mlx-image-symlink-target-'));
+    roots.push(targetParent);
+    const targetPath = join(targetParent, 'payload');
+    await writeFile(targetPath, 'placeholder');
+    await symlink(targetPath, join(root, 'linked-dit'));
+
+    const scan1 = await findImageFiles(root);
+    expect(scan1.transformer).toBeUndefined();
+
+    // Replace the symlink target itself without modifying `root` or the symlink entry.
+    await rm(targetPath);
+    await mkdir(targetPath, { recursive: true });
+    await writeFile(join(targetPath, 'qwen-image-2.1-Q8_0.gguf'), 'x');
+
+    const scan2 = await findImageFiles(root);
+    expect(scan2.transformer).toBe(join(root, 'linked-dit/qwen-image-2.1-Q8_0.gguf'));
+  });
 });
 
 describe('loadImagePipeline vision projector fallback', () => {
@@ -354,6 +666,66 @@ describe('loadImagePipeline vision projector fallback', () => {
 
     await expect(loadImagePipeline(entry!, 'fast', false)).rejects.toThrow('corrupt transformer');
     expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to create-only when a truncated projector fails with native vision projector (mmproj) context', async () => {
+    const root = await folder(ALL_FILES);
+    const [entry] = await discoverImageModels(root);
+    const fakeModel = {
+      dispose: vi.fn(async () => {}),
+      isModelThreadHealthy: () => true,
+      modelThreadPanicReason: () => null,
+    };
+    imageModuleMocks.loadQwenImage
+      .mockRejectedValueOnce(
+        new Error(
+          `Failed to load vision projector (mmproj) ${entry!.files.visionProjector}: Failed to read tensor name: failed to fill whole buffer`,
+        ),
+      )
+      .mockResolvedValueOnce(fakeModel);
+
+    const loaded = await loadImagePipeline(entry!, 'fast', false);
+    expect(loaded.tasks).toEqual(['create']);
+    expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(2);
+    expect(imageModuleMocks.loadQwenImage.mock.calls[0]![0]).toMatchObject({
+      mmprojPath: entry!.files.visionProjector,
+    });
+    expect(imageModuleMocks.loadQwenImage.mock.calls[1]![0]).not.toHaveProperty('mmprojPath');
+  });
+
+  it('does not retry create-only on non-projector errors such as DiT OOM or corrupt transformer', async () => {
+    const root = await folder(ALL_FILES);
+    const [entry] = await discoverImageModels(root);
+    for (const message of [
+      '[METAL] Command buffer execution failed: Insufficient Memory',
+      '[METAL] Insufficient Memory while loading vision weights',
+      `[METAL] Insufficient Memory while loading vision projector (mmproj) ${entry!.files.visionProjector}`,
+      'Failed to read tensor name: failed to fill whole buffer',
+      'corrupt transformer GGUF header',
+      'VAE safetensors file not found',
+    ]) {
+      imageModuleMocks.loadQwenImage.mockReset();
+      imageModuleMocks.loadQwenImage.mockRejectedValueOnce(new Error(message));
+      await expect(loadImagePipeline(entry!, 'fast', false)).rejects.toThrow(message);
+      expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(1);
+    }
+
+    // A generic projector basename (e.g. `model.gguf`) must not false-positive on a transformer error
+    // naming a sibling file with the same basename in a different directory.
+    imageModuleMocks.loadQwenImage.mockReset();
+    const genericEntry = {
+      ...entry!,
+      files: {
+        ...entry!.files,
+        transformer: '/models/dit/model.gguf',
+        visionProjector: '/models/vl/model.gguf',
+      },
+    };
+    imageModuleMocks.loadQwenImage.mockRejectedValueOnce(
+      new Error('Failed to parse GGUF /models/dit/model.gguf: Failed to read tensor name: failed to fill whole buffer'),
+    );
+    await expect(loadImagePipeline(genericEntry, 'fast', false)).rejects.toThrow('/models/dit/model.gguf');
+    expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(1);
   });
 });
 

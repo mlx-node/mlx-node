@@ -15,7 +15,7 @@
 //!   and preserves `v.position_embd.weight` in `Float32`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -32,8 +32,8 @@ use crate::models::quant_dispatch::{
 use crate::models::quantized_linear::LinearProj;
 use crate::nn::{Embedding, LayerNorm, Linear, RMSNorm};
 use crate::utils::gguf::{
-    GgufFile, GgufMetaValue, GgufTensorType, parse_gguf_reader, source_file_identity_digest,
-    symmetric_zero_point,
+    GgufFile, GgufMetaValue, GgufTensorInfo, GgufTensorType, parse_gguf_reader,
+    source_file_identity_digest, symmetric_zero_point,
 };
 use crate::utils::gguf_gpu::CudaDeviceBudget;
 use crate::utils::gguf_import::{
@@ -53,6 +53,579 @@ use super::vision::{
 };
 
 const FAMILY: &str = "qwen3_vl";
+
+/// Maximum lazy merged-weight bytes per batched eval chunk during LM GGUF load (512 MiB).
+/// Flushing in bounded chunks lets MLX release unmerged Q/K/V and gate/up source buffers
+/// incrementally instead of retaining ~1.65× LM weight peak RAM across all 36 layers.
+const MERGE_EVAL_BATCH_BYTES: usize = 512 << 20;
+
+const GGUF_MAGIC: u32 = 0x4655_4747;
+const GGUF_VERSION_3: u32 = 3;
+const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
+const GGUF_MAX_HEADER_COUNT: u64 = 16_384;
+const MAX_GGUF_ALLOC: usize = 256 * 1024 * 1024;
+const MAX_GGUF_ARRAY_DEPTH: usize = 4;
+
+/// Special vision token IDs discovered via zero-allocation scan of `tokenizer.ggml.tokens`.
+#[derive(Default)]
+struct ExtractedVisionTokenIds {
+    vision_start: Option<u32>,
+    vision_end: Option<u32>,
+    image_pad: Option<u32>,
+}
+
+fn gguf_tensor_type_from_u32(v: u32) -> Option<GgufTensorType> {
+    match v {
+        0 => Some(GgufTensorType::F32),
+        1 => Some(GgufTensorType::F16),
+        2 => Some(GgufTensorType::Q4_0),
+        3 => Some(GgufTensorType::Q4_1),
+        6 => Some(GgufTensorType::Q5_0),
+        7 => Some(GgufTensorType::Q5_1),
+        8 => Some(GgufTensorType::Q8_0),
+        10 => Some(GgufTensorType::Q2K),
+        11 => Some(GgufTensorType::Q3K),
+        12 => Some(GgufTensorType::Q4K),
+        13 => Some(GgufTensorType::Q5K),
+        14 => Some(GgufTensorType::Q6K),
+        16 => Some(GgufTensorType::IQ2XXS),
+        17 => Some(GgufTensorType::IQ2XS),
+        18 => Some(GgufTensorType::IQ3XXS),
+        19 => Some(GgufTensorType::IQ1S),
+        20 => Some(GgufTensorType::IQ4NL),
+        21 => Some(GgufTensorType::IQ3S),
+        22 => Some(GgufTensorType::IQ2S),
+        23 => Some(GgufTensorType::IQ4XS),
+        29 => Some(GgufTensorType::IQ1M),
+        30 => Some(GgufTensorType::BF16),
+        39 => Some(GgufTensorType::MXFP4),
+        40 => Some(GgufTensorType::NVFP4),
+        43 => Some(GgufTensorType::MXFP8),
+        142 => Some(GgufTensorType::PQ2_0),
+        _ => None,
+    }
+}
+
+fn gguf_read_u8(r: &mut impl Read) -> std::io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn gguf_read_u16(r: &mut impl Read) -> std::io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn gguf_read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn gguf_read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn gguf_read_string(r: &mut impl Read) -> std::io::Result<String> {
+    let len_u64 = gguf_read_u64(r)?;
+    if len_u64 > MAX_GGUF_ALLOC as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("GGUF string length {len_u64} exceeds maximum ({MAX_GGUF_ALLOC})"),
+        ));
+    }
+    let mut buf = vec![0u8; len_u64 as usize];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn gguf_skip_bytes(
+    r: &mut BufReader<&std::fs::File>,
+    n: u64,
+    file_len: u64,
+) -> std::io::Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let offset = i64::try_from(n).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("GGUF skip offset {n} exceeds i64::MAX"),
+        )
+    })?;
+    // Advance in-memory buffer with zero syscalls when inside buffered window; check bounds
+    // before seeking past the buffer so truncated files still fail deterministically.
+    if n > r.buffer().len() as u64 {
+        let pos = r.stream_position()?;
+        let target = pos.checked_add(n).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GGUF skip position overflow",
+            )
+        })?;
+        if target > file_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "GGUF truncated while skipping metadata value",
+            ));
+        }
+    }
+    r.seek_relative(offset)
+}
+
+fn gguf_scalar_byte_width(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => Some(1), // Uint8, Int8, Bool
+        2 | 3 => Some(2),     // Uint16, Int16
+        4..=6 => Some(4),     // Uint32, Int32, Float32
+        10..=12 => Some(8),   // Uint64, Int64, Float64
+        _ => None,
+    }
+}
+
+fn gguf_skip_meta_value(
+    r: &mut BufReader<&std::fs::File>,
+    vtype: u32,
+    file_len: u64,
+    depth: usize,
+) -> std::io::Result<()> {
+    if let Some(w) = gguf_scalar_byte_width(vtype) {
+        return gguf_skip_bytes(r, w, file_len);
+    }
+    match vtype {
+        8 => {
+            let slen = gguf_read_u64(r)?;
+            if slen > MAX_GGUF_ALLOC as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("GGUF string length {slen} exceeds maximum ({MAX_GGUF_ALLOC})"),
+                ));
+            }
+            gguf_skip_bytes(r, slen, file_len)
+        }
+        9 => {
+            if depth >= MAX_GGUF_ARRAY_DEPTH {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "GGUF nested array exceeds maximum depth",
+                ));
+            }
+            let elem_type = gguf_read_u32(r)?;
+            let len = gguf_read_u64(r)?;
+            if len > MAX_GGUF_ALLOC as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("GGUF array length {len} exceeds maximum ({MAX_GGUF_ALLOC})"),
+                ));
+            }
+            if let Some(w) = gguf_scalar_byte_width(elem_type) {
+                let total = len.checked_mul(w).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "GGUF array byte length overflow",
+                    )
+                })?;
+                return gguf_skip_bytes(r, total, file_len);
+            }
+            match elem_type {
+                8 => {
+                    for _ in 0..len {
+                        let slen = gguf_read_u64(r)?;
+                        if slen > MAX_GGUF_ALLOC as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "GGUF string length {slen} exceeds maximum ({MAX_GGUF_ALLOC})"
+                                ),
+                            ));
+                        }
+                        gguf_skip_bytes(r, slen, file_len)?;
+                    }
+                    Ok(())
+                }
+                9 => {
+                    for _ in 0..len {
+                        gguf_skip_meta_value(r, 9, file_len, depth + 1)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Unknown GGUF array element type: {elem_type}"),
+                )),
+            }
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unknown GGUF metadata value type: {vtype}"),
+        )),
+    }
+}
+
+fn gguf_read_meta_value(
+    r: &mut BufReader<&std::fs::File>,
+    vtype: u32,
+    file_len: u64,
+) -> std::io::Result<GgufMetaValue> {
+    match vtype {
+        0 => Ok(GgufMetaValue::Uint8(gguf_read_u8(r)?)),
+        1 => Ok(GgufMetaValue::Int8(gguf_read_u8(r)? as i8)),
+        2 => Ok(GgufMetaValue::Uint16(gguf_read_u16(r)?)),
+        3 => Ok(GgufMetaValue::Int16(gguf_read_u16(r)? as i16)),
+        4 => Ok(GgufMetaValue::Uint32(gguf_read_u32(r)?)),
+        5 => Ok(GgufMetaValue::Int32(gguf_read_u32(r)? as i32)),
+        6 => Ok(GgufMetaValue::Float32(f32::from_bits(gguf_read_u32(r)?))),
+        7 => Ok(GgufMetaValue::Bool(gguf_read_u8(r)? != 0)),
+        8 => Ok(GgufMetaValue::String(gguf_read_string(r)?)),
+        10 => Ok(GgufMetaValue::Uint64(gguf_read_u64(r)?)),
+        11 => Ok(GgufMetaValue::Int64(gguf_read_u64(r)? as i64)),
+        12 => Ok(GgufMetaValue::Float64(f64::from_bits(gguf_read_u64(r)?))),
+        9 => {
+            let elem_type = gguf_read_u32(r)?;
+            let len_u64 = gguf_read_u64(r)?;
+            if len_u64 > MAX_GGUF_ALLOC as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("GGUF array length {len_u64} exceeds maximum ({MAX_GGUF_ALLOC})"),
+                ));
+            }
+            let len = len_u64 as usize;
+            match elem_type {
+                4 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(gguf_read_u32(r)?);
+                    }
+                    Ok(GgufMetaValue::ArrayU32(v))
+                }
+                5 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(gguf_read_u32(r)? as i32);
+                    }
+                    Ok(GgufMetaValue::ArrayI32(v))
+                }
+                10 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(gguf_read_u64(r)?);
+                    }
+                    Ok(GgufMetaValue::ArrayU64(v))
+                }
+                11 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(gguf_read_u64(r)? as i64);
+                    }
+                    Ok(GgufMetaValue::ArrayI64(v))
+                }
+                6 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(f32::from_bits(gguf_read_u32(r)?));
+                    }
+                    Ok(GgufMetaValue::ArrayF32(v))
+                }
+                7 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(gguf_read_u8(r)? != 0);
+                    }
+                    Ok(GgufMetaValue::ArrayBool(v))
+                }
+                8 => {
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        v.push(gguf_read_string(r)?);
+                    }
+                    Ok(GgufMetaValue::ArrayString(v))
+                }
+                other => {
+                    for _ in 0..len {
+                        gguf_skip_meta_value(r, other, file_len, 1)?;
+                    }
+                    Ok(GgufMetaValue::ArrayU32(Vec::new()))
+                }
+            }
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unknown GGUF metadata value type: {vtype}"),
+        )),
+    }
+}
+
+/// Scan `tokenizer.ggml.tokens` string array in-place with zero heap allocations, extracting
+/// only `<|vision_start|>`, `<|vision_end|>`, and `<|image_pad|>` token IDs.
+fn scan_vision_token_ids_from_tokens_array(
+    r: &mut BufReader<&std::fs::File>,
+    file_len: u64,
+) -> std::io::Result<ExtractedVisionTokenIds> {
+    let elem_type = gguf_read_u32(r)?;
+    let len = gguf_read_u64(r)?;
+    if len > MAX_GGUF_ALLOC as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("GGUF array length {len} exceeds maximum ({MAX_GGUF_ALLOC})"),
+        ));
+    }
+    let mut ids = ExtractedVisionTokenIds::default();
+    if elem_type != 8 {
+        if let Some(w) = gguf_scalar_byte_width(elem_type) {
+            let total = len.checked_mul(w).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "GGUF array byte length overflow",
+                )
+            })?;
+            gguf_skip_bytes(r, total, file_len)?;
+        } else {
+            for _ in 0..len {
+                gguf_skip_meta_value(r, elem_type, file_len, 1)?;
+            }
+        }
+        return Ok(ids);
+    }
+    let mut buf = [0u8; 16];
+    for idx in 0..len {
+        let slen = gguf_read_u64(r)?;
+        if slen > MAX_GGUF_ALLOC as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("GGUF string length {slen} exceeds maximum ({MAX_GGUF_ALLOC})"),
+            ));
+        }
+        match slen {
+            13 | 14 | 16 => {
+                let n = slen as usize;
+                r.read_exact(&mut buf[..n])?;
+                if let Ok(tok_id) = u32::try_from(idx) {
+                    match &buf[..n] {
+                        b"<|vision_start|>" => {
+                            ids.vision_start.get_or_insert(tok_id);
+                        }
+                        b"<|vision_end|>" => {
+                            ids.vision_end.get_or_insert(tok_id);
+                        }
+                        b"<|image_pad|>" => {
+                            ids.image_pad.get_or_insert(tok_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => gguf_skip_bytes(r, slen, file_len)?,
+        }
+    }
+    Ok(ids)
+}
+
+#[inline]
+fn align_gguf_offset(offset: u64, alignment: u64) -> u64 {
+    let rem = offset % alignment;
+    if rem == 0 {
+        offset
+    } else {
+        offset + (alignment - rem)
+    }
+}
+
+/// Open a Qwen3-VL LM GGUF once, stat it on the same handle, and parse its header while
+/// skipping the ~151,936-entry `tokenizer.ggml.{tokens,merges,scores,token_type}` arrays
+/// (zero heap allocations for vocab/merges strings, while still scanning for custom vision
+/// special token IDs in-place).
+fn open_and_parse_lm_gguf(
+    path: &Path,
+) -> Result<(
+    std::fs::File,
+    std::fs::Metadata,
+    GgufFile,
+    ExtractedVisionTokenIds,
+)> {
+    let file = open_file(path).map_err(|e| {
+        Error::from_reason(format!(
+            "{FAMILY}: failed to open GGUF '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        Error::from_reason(format!(
+            "{FAMILY}: failed to stat GGUF '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let file_len = meta.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, &file);
+
+    let magic = gguf_read_u32(&mut reader)
+        .map_err(|e| Error::from_reason(format!("Failed to read GGUF magic: {e}")))?;
+    if magic != GGUF_MAGIC {
+        return Err(Error::from_reason(format!(
+            "Not a GGUF file (magic: 0x{magic:08X}, expected: 0x{GGUF_MAGIC:08X})"
+        )));
+    }
+    let version = gguf_read_u32(&mut reader)
+        .map_err(|e| Error::from_reason(format!("Failed to read GGUF version: {e}")))?;
+    if version < GGUF_VERSION_3 {
+        return Err(Error::from_reason(format!(
+            "Unsupported GGUF version {version} (only v3+ supported)"
+        )));
+    }
+    let tensor_count = gguf_read_u64(&mut reader)
+        .map_err(|e| Error::from_reason(format!("Failed to read tensor count: {e}")))?;
+    let metadata_kv_count = gguf_read_u64(&mut reader)
+        .map_err(|e| Error::from_reason(format!("Failed to read metadata count: {e}")))?;
+    if tensor_count > GGUF_MAX_HEADER_COUNT || metadata_kv_count > GGUF_MAX_HEADER_COUNT {
+        return Err(Error::from_reason(format!(
+            "implausible GGUF header counts: {tensor_count} tensors, {metadata_kv_count} keys"
+        )));
+    }
+
+    let mut metadata = HashMap::new();
+    let mut seen_keys = HashSet::with_capacity(metadata_kv_count as usize);
+    let mut extracted_ids = ExtractedVisionTokenIds::default();
+
+    for _ in 0..metadata_kv_count {
+        let key = gguf_read_string(&mut reader)
+            .map_err(|e| Error::from_reason(format!("Failed to read metadata key: {e}")))?;
+        let vtype = gguf_read_u32(&mut reader)
+            .map_err(|e| Error::from_reason(format!("Failed to read metadata value type: {e}")))?;
+        if !seen_keys.insert(key.clone()) {
+            return Err(Error::from_reason(format!(
+                "duplicate GGUF metadata key: {key}"
+            )));
+        }
+        if key == "tokenizer.ggml.tokens" && vtype == 9 {
+            extracted_ids = scan_vision_token_ids_from_tokens_array(&mut reader, file_len)
+                .map_err(|e| {
+                    Error::from_reason(format!("Failed to scan metadata value for '{key}': {e}"))
+                })?;
+        } else if key.starts_with("tokenizer.ggml.") && vtype == 9 {
+            gguf_skip_meta_value(&mut reader, vtype, file_len, 0).map_err(|e| {
+                Error::from_reason(format!("Failed to skip metadata value for '{key}': {e}"))
+            })?;
+        } else {
+            let value = gguf_read_meta_value(&mut reader, vtype, file_len).map_err(|e| {
+                Error::from_reason(format!("Failed to read metadata value for '{key}': {e}"))
+            })?;
+            metadata.insert(key, value);
+        }
+    }
+
+    let alignment = match metadata.get("general.alignment") {
+        None => GGUF_DEFAULT_ALIGNMENT,
+        Some(value) => value
+            .as_u64()
+            .filter(|a| a.is_power_of_two() && *a <= 65536)
+            .ok_or_else(|| Error::from_reason("invalid GGUF alignment"))?,
+    };
+
+    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    let mut names = HashSet::with_capacity(tensor_count as usize);
+    for _ in 0..tensor_count {
+        let name = gguf_read_string(&mut reader)
+            .map_err(|e| Error::from_reason(format!("Failed to read tensor name: {e}")))?;
+        let n_dims = gguf_read_u32(&mut reader)
+            .map_err(|e| Error::from_reason(format!("Failed to read tensor n_dims: {e}")))?;
+        if n_dims == 0 || n_dims > 4 {
+            return Err(Error::from_reason(format!(
+                "invalid tensor rank for {name}"
+            )));
+        }
+        let mut dims = Vec::with_capacity(n_dims as usize);
+        for _ in 0..n_dims {
+            let dim = gguf_read_u64(&mut reader)
+                .map_err(|e| Error::from_reason(format!("Failed to read tensor dim: {e}")))?;
+            if dim == 0 && n_dims != 1 {
+                return Err(Error::from_reason(format!(
+                    "zero tensor dimension for {name}"
+                )));
+            }
+            dims.push(dim);
+        }
+        if dims
+            .iter()
+            .try_fold(1u64, |n, &d| n.checked_mul(d))
+            .is_none()
+        {
+            return Err(Error::from_reason(format!(
+                "GGUF tensor '{name}' size overflows u64"
+            )));
+        }
+        let type_u32 = gguf_read_u32(&mut reader)
+            .map_err(|e| Error::from_reason(format!("Failed to read tensor type: {e}")))?;
+        let offset = gguf_read_u64(&mut reader)
+            .map_err(|e| Error::from_reason(format!("Failed to read tensor offset: {e}")))?;
+        if !offset.is_multiple_of(alignment) {
+            return Err(Error::from_reason(format!(
+                "tensor data is misaligned: {name}"
+            )));
+        }
+        let tensor_type = match gguf_tensor_type_from_u32(type_u32) {
+            Some(t) => t,
+            None if type_u32 == 15 => {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}' is stored as GGUF Q8_K, which this GGUF loader cannot load \
+                     (f32 block scales; Splash refuses it as well). Choose another quant variant, \
+                     e.g. UD-Q6_K_XL or Q8_0."
+                )));
+            }
+            None => {
+                return Err(Error::from_reason(format!(
+                    "Tensor '{name}' has unsupported GGUF type {type_u32}"
+                )));
+            }
+        };
+        if dims[0] == 0 && tensor_type.block_size() > 1 {
+            return Err(Error::from_reason(format!(
+                "zero tensor dimension for {name}"
+            )));
+        }
+        if !dims[0].is_multiple_of(tensor_type.block_size() as u64) {
+            return Err(Error::from_reason(format!(
+                "tensor row is not block aligned: {name}"
+            )));
+        }
+        if !names.insert(name.clone()) {
+            return Err(Error::from_reason(format!("duplicate GGUF tensor: {name}")));
+        }
+        tensors.push(GgufTensorInfo {
+            name,
+            n_dims,
+            dims,
+            tensor_type,
+            offset,
+        });
+    }
+
+    let current_pos = reader
+        .stream_position()
+        .map_err(|e| Error::from_reason(format!("Failed to get stream position: {e}")))?;
+    let ends_at_header = tensors.is_empty()
+        && reader
+            .seek(SeekFrom::End(0))
+            .map_err(|e| Error::from_reason(format!("Failed to seek GGUF end: {e}")))?
+            == current_pos;
+    let data_offset = if ends_at_header {
+        current_pos
+    } else {
+        align_gguf_offset(current_pos, alignment)
+    };
+
+    let gguf = GgufFile {
+        version,
+        tensor_count,
+        metadata,
+        tensors,
+        alignment,
+        data_offset,
+    };
+    Ok((file, meta, gguf, extracted_ids))
+}
 
 fn meta_opt_usize(meta: &HashMap<String, GgufMetaValue>, key: &str) -> Option<usize> {
     meta.get(key)
@@ -217,10 +790,14 @@ fn open_and_parse_gguf(path: &Path) -> Result<(std::fs::File, std::fs::Metadata,
     Ok((file, meta, gguf))
 }
 
-/// Inspect GGUF metadata to check whether `path` is a `Qwen3-VL` language model checkpoint
-/// (`general.architecture == "qwen3vl"`).
+/// Inspect GGUF metadata and validate the complete GGUF header to check whether `path` is a
+/// `Qwen3-VL` language model checkpoint (`general.architecture == "qwen3vl"`).
+///
+/// Uses [`open_and_parse_lm_gguf`] so large tokenizer arrays (`tokenizer.ggml.*`) are skipped
+/// without allocating 300k+ strings while truncated metadata or tensor descriptors still fail
+/// immediately during offload initialization.
 pub fn is_qwen3_vl_gguf(path: &Path) -> Result<bool> {
-    let (_file, _meta, gguf) = open_and_parse_gguf(path)?;
+    let (_file, _meta, gguf, _ids) = open_and_parse_lm_gguf(path)?;
     Ok(gguf
         .metadata
         .get("general.architecture")
@@ -362,7 +939,10 @@ fn gguf_type_to_plq(ty: GgufTensorType) -> Option<PerLayerQuant> {
 
 /// Parse language model config from GGUF metadata, verifying `general.architecture == "qwen3vl"`
 /// and falling back to Qwen3-VL-8B-Instruct defaults for any omitted field.
-fn parse_lm_config_from_gguf(gguf: &GgufFile) -> Result<Qwen3VlConfig> {
+fn parse_lm_config_from_gguf(
+    gguf: &GgufFile,
+    extracted_ids: &ExtractedVisionTokenIds,
+) -> Result<Qwen3VlConfig> {
     let arch = gguf
         .metadata
         .get("general.architecture")
@@ -422,7 +1002,17 @@ fn parse_lm_config_from_gguf(gguf: &GgufFile) -> Result<Qwen3VlConfig> {
         }
     }
 
-    // Look up special token IDs from embedded tokenizer metadata if available.
+    // Apply special vision token IDs discovered during streaming GGUF scan (or fallback
+    // to full `tokenizer.ggml.tokens` metadata if present).
+    if let Some(id) = extracted_ids.vision_start {
+        cfg.vision_start_token_id = id;
+    }
+    if let Some(id) = extracted_ids.vision_end {
+        cfg.vision_end_token_id = id;
+    }
+    if let Some(id) = extracted_ids.image_pad {
+        cfg.image_token_id = id;
+    }
     if let Some(GgufMetaValue::ArrayString(tokens)) = gguf.metadata.get("tokenizer.ggml.tokens") {
         let find_tok = |needle: &str| {
             tokens
@@ -805,6 +1395,19 @@ fn build_lm_embedding(
 /// `clip.has_vision_encoder != false`, `clip.projector_type == "qwen3vl_merger"`), and
 /// presence of all required ViT + merger + DeepStack tensor descriptors.
 pub fn validate_qwen3_vl_mmproj_gguf(mmproj_gguf_path: &Path) -> Result<()> {
+    validate_qwen3_vl_mmproj_gguf_inner(mmproj_gguf_path).map_err(|err| {
+        Error::new(
+            err.status,
+            format!(
+                "{FAMILY}: vision projector (mmproj) validation failed for {}: {}",
+                mmproj_gguf_path.display(),
+                err.reason
+            ),
+        )
+    })
+}
+
+fn validate_qwen3_vl_mmproj_gguf_inner(mmproj_gguf_path: &Path) -> Result<()> {
     let (_file, meta, mut gguf) = open_and_parse_gguf(mmproj_gguf_path)?;
     check_tensor_bounds(&gguf, meta.len(), mmproj_gguf_path)?;
     reject_split(&gguf, mmproj_gguf_path)?;
@@ -896,6 +1499,22 @@ pub fn validate_qwen3_vl_mmproj_gguf(mmproj_gguf_path: &Path) -> Result<()> {
 /// Load `Qwen3VlVisionModel` from a llama.cpp `mmproj` GGUF file (e.g. `mmproj-BF16.gguf`),
 /// including DeepStack mergers (`v.deepstack.{idx}.{norm,fc1,fc2}`) and F32 `v.position_embd.weight`.
 pub fn load_vision_from_gguf(
+    mmproj_gguf_path: &Path,
+    fallback_cfg: &Qwen3VlVisionConfig,
+) -> Result<Qwen3VlVisionModel> {
+    load_vision_from_gguf_inner(mmproj_gguf_path, fallback_cfg).map_err(|err| {
+        Error::new(
+            err.status,
+            format!(
+                "{FAMILY}: vision projector (mmproj) load failed for {}: {}",
+                mmproj_gguf_path.display(),
+                err.reason
+            ),
+        )
+    })
+}
+
+fn load_vision_from_gguf_inner(
     mmproj_gguf_path: &Path,
     fallback_cfg: &Qwen3VlVisionConfig,
 ) -> Result<Qwen3VlVisionModel> {
@@ -1132,9 +1751,9 @@ impl Qwen3VlEncoder {
     /// Skips `output.weight` (`lm_head`) BEFORE reading since this encoder only outputs
     /// hidden states.
     pub fn from_gguf(lm_gguf_path: &Path, mmproj_gguf_path: Option<&Path>) -> Result<Self> {
-        let (file, meta, mut gguf) = open_and_parse_gguf(lm_gguf_path)?;
+        let (file, meta, mut gguf, extracted_ids) = open_and_parse_lm_gguf(lm_gguf_path)?;
         reject_split(&gguf, lm_gguf_path)?;
-        let mut config = parse_lm_config_from_gguf(&gguf)?;
+        let mut config = parse_lm_config_from_gguf(&gguf, &extracted_ids)?;
 
         // Filter out lm_head (`output.weight`) and empty sentinel tensors BEFORE reading.
         gguf.tensors
@@ -1220,157 +1839,178 @@ impl Qwen3VlEncoder {
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         let mut pending_merges: Vec<MxArray> = Vec::new();
+        let mut pending_merge_bytes: usize = 0;
         let mut qkv_fused_count = 0usize;
         let mut qk_fused_count = 0usize;
         let mut gate_up_fused_count = 0usize;
 
         for i in 0..config.num_hidden_layers {
-            let p = format!("blk.{i}");
-            let attn_norm_w = take_required(&mut params, &format!("{p}.attn_norm.weight"))?;
-            let input_layernorm = RMSNorm::from_weight(&attn_norm_w, Some(config.rms_norm_eps))?;
-            let ffn_norm_w = take_required(&mut params, &format!("{p}.ffn_norm.weight"))?;
-            let post_attention_layernorm =
-                RMSNorm::from_weight(&ffn_norm_w, Some(config.rms_norm_eps))?;
-            let q_norm_w = take_required(&mut params, &format!("{p}.attn_q_norm.weight"))?;
-            let q_norm = RMSNorm::from_weight(&q_norm_w, Some(config.rms_norm_eps))?;
-            let k_norm_w = take_required(&mut params, &format!("{p}.attn_k_norm.weight"))?;
-            let k_norm = RMSNorm::from_weight(&k_norm_w, Some(config.rms_norm_eps))?;
+            let merge_start = pending_merges.len();
+            let layer = {
+                let p = format!("blk.{i}");
+                let attn_norm_w = take_required(&mut params, &format!("{p}.attn_norm.weight"))?;
+                let input_layernorm =
+                    RMSNorm::from_weight(&attn_norm_w, Some(config.rms_norm_eps))?;
+                let ffn_norm_w = take_required(&mut params, &format!("{p}.ffn_norm.weight"))?;
+                let post_attention_layernorm =
+                    RMSNorm::from_weight(&ffn_norm_w, Some(config.rms_norm_eps))?;
+                let q_norm_w = take_required(&mut params, &format!("{p}.attn_q_norm.weight"))?;
+                let q_norm = RMSNorm::from_weight(&q_norm_w, Some(config.rms_norm_eps))?;
+                let k_norm_w = take_required(&mut params, &format!("{p}.attn_k_norm.weight"))?;
+                let k_norm = RMSNorm::from_weight(&k_norm_w, Some(config.rms_norm_eps))?;
 
-            let q_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.attn_q"),
-                "q_proj",
-            )?;
-            let k_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.attn_k"),
-                "k_proj",
-            )?;
-            let v_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.attn_v"),
-                "v_proj",
-            )?;
-            let o_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.attn_output"),
-                "o_proj",
-            )?;
+                let q_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.attn_q"),
+                    "q_proj",
+                )?;
+                let k_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.attn_k"),
+                    "k_proj",
+                )?;
+                let v_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.attn_v"),
+                    "v_proj",
+                )?;
+                let o_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.attn_output"),
+                    "o_proj",
+                )?;
 
-            let gate_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.ffn_gate"),
-                "gate_proj",
-            )?;
-            let up_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.ffn_up"),
-                "up_proj",
-            )?;
-            let down_proj = build_lm_linear_proj(
-                &mut params,
-                &tensor_types,
-                &tiled_gguf_names,
-                &format!("{p}.ffn_down"),
-                "down_proj",
-            )?;
+                let gate_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.ffn_gate"),
+                    "gate_proj",
+                )?;
+                let up_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.ffn_up"),
+                    "up_proj",
+                )?;
+                let down_proj = build_lm_linear_proj(
+                    &mut params,
+                    &tensor_types,
+                    &tiled_gguf_names,
+                    &format!("{p}.ffn_down"),
+                    "down_proj",
+                )?;
 
-            // Prefer 3-way Q+K+V merge when all 3 share compatible quant, else 2-way Q+K merge
-            // (fires on all 36 layers of `UD-Q4_K_XL` where Q/K match and V is Q6_K), else Split.
-            let q_plq = tensor_types
-                .get(&format!("{p}.attn_q.weight"))
-                .and_then(|&t| gguf_type_to_plq(t));
-            let k_plq = tensor_types
-                .get(&format!("{p}.attn_k.weight"))
-                .and_then(|&t| gguf_type_to_plq(t));
-            let v_plq = tensor_types
-                .get(&format!("{p}.attn_v.weight"))
-                .and_then(|&t| gguf_type_to_plq(t));
+                // Prefer 3-way Q+K+V merge when all 3 share compatible quant, else 2-way Q+K merge
+                // (fires on all 36 layers of `UD-Q4_K_XL` where Q/K match and V is Q6_K), else Split.
+                let q_plq = tensor_types
+                    .get(&format!("{p}.attn_q.weight"))
+                    .and_then(|&t| gguf_type_to_plq(t));
+                let k_plq = tensor_types
+                    .get(&format!("{p}.attn_k.weight"))
+                    .and_then(|&t| gguf_type_to_plq(t));
+                let v_plq = tensor_types
+                    .get(&format!("{p}.attn_v.weight"))
+                    .and_then(|&t| gguf_type_to_plq(t));
 
-            let qkv_same_quant = match (&q_plq, &k_plq, &v_plq) {
-                (Some(pq), Some(pk), Some(pv)) => {
-                    pq.same_quantization(pk) && pk.same_quantization(pv)
+                let qkv_same_quant = match (&q_plq, &k_plq, &v_plq) {
+                    (Some(pq), Some(pk), Some(pv)) => {
+                        pq.same_quantization(pk) && pk.same_quantization(pv)
+                    }
+                    _ => false,
+                };
+                let qk_same_quant = match (&q_plq, &k_plq) {
+                    (Some(pq), Some(pk)) => pq.same_quantization(pk),
+                    (None, None) => true,
+                    _ => false,
+                };
+
+                let self_attn = if let Some(qkv_proj) = try_concat_three_projs(
+                    &q_proj,
+                    &k_proj,
+                    &v_proj,
+                    qkv_same_quant,
+                    &mut pending_merges,
+                )? {
+                    qkv_fused_count += 1;
+                    Qwen3VlAttention::new_fused_qkv(
+                        qkv_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                        config.num_attention_heads,
+                        config.num_key_value_heads,
+                        config.head_dim,
+                    )
+                } else if qk_same_quant
+                    && let Some(qk_proj) =
+                        try_concat_two_projs(&q_proj, &k_proj, &mut pending_merges)?
+                {
+                    qk_fused_count += 1;
+                    Qwen3VlAttention::new_fused_qk(
+                        qk_proj,
+                        v_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                        config.num_attention_heads,
+                        config.num_key_value_heads,
+                        config.head_dim,
+                    )
+                } else {
+                    Qwen3VlAttention::new(
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        q_norm,
+                        k_norm,
+                        o_proj,
+                        config.num_attention_heads,
+                        config.num_key_value_heads,
+                        config.head_dim,
+                    )
+                };
+
+                let mlp = if let Some(gate_up) =
+                    try_concat_two_projs(&gate_proj, &up_proj, &mut pending_merges)?
+                {
+                    gate_up_fused_count += 1;
+                    Qwen3VlMlp::new_fused(gate_up, down_proj)
+                } else {
+                    Qwen3VlMlp::new(gate_proj, up_proj, down_proj)
+                };
+
+                Qwen3VlLayer {
+                    input_layernorm,
+                    self_attn,
+                    post_attention_layernorm,
+                    mlp,
                 }
-                _ => false,
             };
-            let qk_same_quant = match (&q_plq, &k_plq) {
-                (Some(pq), Some(pk)) => pq.same_quantization(pk),
-                (None, None) => true,
-                _ => false,
-            };
+            layers.push(layer);
 
-            let self_attn = if let Some(qkv_proj) = try_concat_three_projs(
-                &q_proj,
-                &k_proj,
-                &v_proj,
-                qkv_same_quant,
-                &mut pending_merges,
-            )? {
-                qkv_fused_count += 1;
-                Qwen3VlAttention::new_fused_qkv(
-                    qkv_proj,
-                    q_norm,
-                    k_norm,
-                    o_proj,
-                    config.num_attention_heads,
-                    config.num_key_value_heads,
-                    config.head_dim,
-                )
-            } else if qk_same_quant
-                && let Some(qk_proj) = try_concat_two_projs(&q_proj, &k_proj, &mut pending_merges)?
-            {
-                qk_fused_count += 1;
-                Qwen3VlAttention::new_fused_qk(
-                    qk_proj,
-                    v_proj,
-                    q_norm,
-                    k_norm,
-                    o_proj,
-                    config.num_attention_heads,
-                    config.num_key_value_heads,
-                    config.head_dim,
-                )
-            } else {
-                Qwen3VlAttention::new(
-                    q_proj,
-                    k_proj,
-                    v_proj,
-                    q_norm,
-                    k_norm,
-                    o_proj,
-                    config.num_attention_heads,
-                    config.num_key_value_heads,
-                    config.head_dim,
-                )
-            };
-
-            let mlp = if let Some(gate_up) =
-                try_concat_two_projs(&gate_proj, &up_proj, &mut pending_merges)?
-            {
-                gate_up_fused_count += 1;
-                Qwen3VlMlp::new_fused(gate_up, down_proj)
-            } else {
-                Qwen3VlMlp::new(gate_proj, up_proj, down_proj)
-            };
-
-            layers.push(Qwen3VlLayer {
-                input_layernorm,
-                self_attn,
-                post_attention_layernorm,
-                mlp,
-            });
+            // All unmerged Q/K/V and gate/up bindings for layer `i` are now dropped; flush
+            // queued row-merges in bounded ~512 MiB chunks and return freed unmerged buffers
+            // to the allocator so peak RAM never spikes by ~1.65× during LM load.
+            for arr in &pending_merges[merge_start..] {
+                pending_merge_bytes = pending_merge_bytes.saturating_add(arr.nbytes());
+            }
+            if pending_merge_bytes >= MERGE_EVAL_BATCH_BYTES {
+                let refs: Vec<&MxArray> = pending_merges.iter().collect();
+                MxArray::eval_arrays_with_context(&refs, "qwen3_vl lm merged weights")?;
+                pending_merges.clear();
+                pending_merge_bytes = 0;
+                crate::array::clear_cache();
+            }
         }
         drop(params);
 
@@ -1379,10 +2019,15 @@ impl Qwen3VlEncoder {
             config.num_hidden_layers
         );
 
+        let had_merges = qkv_fused_count + qk_fused_count + gate_up_fused_count > 0;
         if !pending_merges.is_empty() {
             let refs: Vec<&MxArray> = pending_merges.iter().collect();
             MxArray::eval_arrays_with_context(&refs, "qwen3_vl lm merged weights")?;
+            pending_merges.clear();
+        }
+        if had_merges {
             crate::array::memory::synchronize_checked("qwen3_vl lm merged weights")?;
+            crate::array::clear_cache();
         }
 
         let vision = match mmproj_gguf_path {

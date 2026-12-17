@@ -304,8 +304,44 @@ impl QwenImage21EmbedRope {
         img_shapes: &[(usize, usize)],
         expanded_mask: &[bool],
     ) -> Result<QwenImage21RopeEmbeddings> {
-        // Validate layout and derive exact token geometry first.
-        let _positions_check = compute_position_ids(img_shapes, expanded_mask)?;
+        if img_shapes.is_empty() {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "QwenImage21EmbedRope: img_shapes cannot be empty",
+            ));
+        }
+
+        let mut expected_img_tokens = 0usize;
+        for (idx, &(h, w)) in img_shapes.iter().enumerate() {
+            if h == 0 || w == 0 {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImage21EmbedRope: image {idx} has zero spatial dimension ({h}, {w})"
+                    ),
+                ));
+            }
+            expected_img_tokens = h
+                .checked_mul(w)
+                .and_then(|area| expected_img_tokens.checked_add(area))
+                .ok_or_else(|| {
+                    Error::new(
+                        Status::InvalidArg,
+                        "QwenImage21EmbedRope: image token count overflow",
+                    )
+                })?;
+        }
+
+        let actual_img_tokens = expanded_mask.iter().filter(|&&b| b).count();
+        if actual_img_tokens != expected_img_tokens {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21EmbedRope: expanded image mask marks {actual_img_tokens} image tokens, \
+                     but img_shapes sums to {expected_img_tokens}"
+                ),
+            ));
+        }
 
         let total_len = expanded_mask.len();
         let &(target_h, target_w) = img_shapes.last().ok_or_else(|| {
@@ -334,16 +370,31 @@ impl QwenImage21EmbedRope {
 
         let mut cursor = 0usize;
         let mut position = 0i64;
-        for &(h, w) in img_shapes {
+        for (idx, &(h, w)) in img_shapes.iter().enumerate() {
             let block_start = expanded_mask[cursor..]
                 .iter()
                 .position(|&b| b)
                 .map(|off| cursor + off)
                 .ok_or_else(|| {
-                    Error::from_reason(
-                        "QwenImage21EmbedRope: missing image block in validated mask",
+                    Error::new(
+                        Status::InvalidArg,
+                        format!(
+                            "QwenImage21EmbedRope: missing image mask slots for image {idx} ({h}x{w}) at cursor {cursor}"
+                        ),
                     )
                 })?;
+
+            let block_len = h * w;
+            let block_end = block_start + block_len;
+            if block_end > total_len || !expanded_mask[block_start..block_end].iter().all(|&b| b) {
+                return Err(Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "QwenImage21EmbedRope: image block {idx} ({h}x{w} = {block_len} tokens) at \
+                         [{block_start}..{block_end}] does not align with contiguous true slots in expanded_mask"
+                    ),
+                ));
+            }
 
             // Text run [cursor .. block_start]: shared scalar position on all 3 axes.
             let text_len = block_start - cursor;
@@ -382,8 +433,17 @@ impl QwenImage21EmbedRope {
                 }
             }
 
-            cursor = block_start + h * w;
+            cursor = block_end;
             position += h.max(w) as i64;
+        }
+
+        if cursor != total_len {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21EmbedRope: target image did not terminate at total_len={total_len} (cursor={cursor})"
+                ),
+            ));
         }
 
         let half_dim_i64 = self.half_dim as i64;

@@ -236,9 +236,10 @@ std::optional<mlx::core::array> qwen_image_21_ln_mod_metal(
     const mlx::core::array& scale_t,
     const mlx::core::array* scale_0_opt,
     int64_t prefix_len,
-    float eps);
+    float eps,
+    bool precomputed = false);
 
-// AOT universal Qwen-Image-2.1 B == 1, C == 4096, BF16 scale-only AdaLN + LayerNorm +
+// AOT universal Qwen-Image-2.1 B >= 1, C == 4096, BF16 scale-only AdaLN + LayerNorm +
 // per-64 symmetric INT8 activation quantization `(optional<out_m>, xq [M_pad, 4096] i8, x_sa [64, M_pad] f32)`.
 std::optional<std::tuple<
     std::optional<mlx::core::array>,
@@ -250,7 +251,8 @@ qwen_image_21_ln_mod_4096_i8_metal(
     const mlx::core::array* scale_0_opt,
     int64_t prefix_len,
     float eps,
-    bool emit_m_out);
+    bool emit_m_out,
+    bool precomputed = false);
 
 // AOT universal Qwen-Image-2.1 tanh-gated residual add + optional scale-only AdaLN + LayerNorm:
 //   h = x + tanh(gate) * delta
@@ -267,9 +269,10 @@ qwen_image_21_tanh_gated_add_ln_mod_metal(
     const mlx::core::array* scale_0_opt,
     int64_t prefix_len,
     float eps,
-    bool emit_h_out);
+    bool emit_h_out,
+    bool precomputed = false);
 
-// AOT universal Qwen-Image-2.1 B == 1, C == 4096, BF16 tanh-gated residual add +
+// AOT universal Qwen-Image-2.1 B >= 1, C == 4096, BF16 tanh-gated residual add +
 // scale-only AdaLN + LayerNorm + per-64 symmetric INT8 activation quantization.
 std::optional<std::tuple<
     std::optional<mlx::core::array>,
@@ -286,7 +289,8 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
     int64_t prefix_len,
     float eps,
     bool emit_h_out,
-    bool emit_m_out);
+    bool emit_m_out,
+    bool precomputed = false);
 
 // AOT universal Qwen-Image-2.1 0-barrier single-stream QKV split + QK RMSNorm +
 // interleaved FP32 3D RoPE + BHSD + optional prefix KV splice.
@@ -302,10 +306,17 @@ qwen_image_21_qkv_norm_rope_metal(
     int32_t num_heads,
     float eps);
 
-// AOT universal Qwen-Image-2.1 0-barrier SDPA BHSD `[1, H, S, 128]` BF16 ->
+// AOT universal Qwen-Image-2.1 0-barrier SDPA BHSD/BSHD `[B, H, S, 128]` BF16 ->
 // per-64 symmetric INT8 `(xq [M_pad, H*128] int8, x_sa [H*2, M_pad] f32)`.
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
 qwen_image_21_bhsd_to_i8_metal(const mlx::core::array& x);
+
+// Zero-copy pair mode for batched B=2 CFG: fuses two `[1, H, S, 128]` SDPA outputs
+// into a single `(xq [M_pad, H*128] int8, x_sa [H*2, M_pad] f32)` with `M = 2*S`.
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+qwen_image_21_bhsd_pair_to_i8_metal(
+    const mlx::core::array& x0,
+    const mlx::core::array& x1);
 
 // AOT universal Qwen3-VL LM split Q/K/V + per-head QK-RMSNorm + half-split FP32 M-RoPE -> BHSD.
 std::optional<std::tuple<mlx::core::array, mlx::core::array, mlx::core::array>>
@@ -572,5 +583,54 @@ mlx_array* mlx_qwen_image_21_q8_gemm_simd(
     const mlx_array* w_u32,
     const mlx_array* scales,
     const mlx_array* gate_opt);
+
+mlx_array* mlx_qwen_image_21_ln_mod_precomputed(
+    const mlx_array* x,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps);
+
+bool mlx_qwen_image_21_ln_mod_4096_i8_precomputed(
+    const mlx_array* x,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_m,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa);
+
+bool mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed(
+    const mlx_array* x,
+    const mlx_array* delta,
+    const mlx_array* tanh_gate_t,
+    const mlx_array* tanh_gate_0,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_h,
+    mlx_array** out_norm);
+
+bool mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed(
+    const mlx_array* x,
+    const mlx_array* delta,
+    const mlx_array* tanh_gate_t,
+    const mlx_array* tanh_gate_0,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_h,
+    mlx_array** out_m,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa);
+
+bool mlx_qwen_image_21_bhsd_pair_to_i8(
+    const mlx_array* x0,
+    const mlx_array* x1,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa);
 
 }  // extern "C"

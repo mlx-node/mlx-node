@@ -896,6 +896,11 @@ fn test_qwen_image_conv2d_3x3_nax_c16_multiples() {
         (1, 11, 49, 144, 144, false, false, 416),
         (1, 3, 15, 288, 144, true, false, 417), // W <= 16 (has_right=false) & odd H
         (2, 5, 31, 48, 80, false, true, 418),
+        // Additional C_out=144 (Conv2d3x3NaxC144Bf16) edge shapes: B=2, H=1/4/5/17, W=1/16/17/33
+        (2, 9, 33, 288, 144, true, true, 419),
+        (2, 5, 17, 144, 144, true, true, 420),
+        (2, 1, 1, 288, 144, true, true, 421),
+        (1, 4, 16, 144, 144, false, true, 422),
     ];
 
     for &(b, h, w, c_in, c_out, has_bias, has_residual, seed) in &cases {
@@ -1937,4 +1942,1236 @@ fn test_qwen_image_21_q8_gemm_simd() {
         .to_float32_vec()
         .unwrap();
     assert_allclose(&got3.to_f32_vec(), &ref3, 0.04, 0.015, "q8_gemm_simd 3D");
+}
+
+// ============================================================================
+// 5. New Kernel Paths Coverage & Bit-Exactness Suite
+// ============================================================================
+
+#[test]
+fn test_qwen_image_21_ln_mod_and_4096_i8_precomputed_b1_b2() {
+    let eps = 1e-6_f32;
+
+    // 5a. `mlx_qwen_image_21_ln_mod_precomputed` across BF16/F16/F32, B=1 & B=2, C=128/4096/4099/19.
+    for &(dt, tol) in &[
+        (DType::BFloat16, 1e-6_f32),
+        (DType::Float16, 1e-6_f32),
+        (DType::Float32, 1e-6_f32),
+    ] {
+        for &(b, s, c, prefix_len, with_prefix, batched_scale, seed) in &[
+            (1i64, 17i64, 128i64, 0i64, false, false, 1501u64),
+            (1, 19, 4096, 7, true, false, 1502),
+            (2, 13, 4096, 5, true, true, 1503),
+            (2, 13, 4096, 5, true, false, 1504),
+            (2, 11, 4099, 4, true, true, 1505),
+            (1, 9, 19, 4, true, false, 1506),
+        ] {
+            let x = MxArray::random_normal_seeded(&[b, s, c], 0.0, 0.8, Some(dt), seed).unwrap();
+            let scale_shape: Vec<i64> = if batched_scale && b > 1 {
+                vec![b, 1, c]
+            } else {
+                vec![1, 1, c]
+            };
+            let scale_t =
+                MxArray::random_normal_seeded(&scale_shape, 0.0, 0.4, Some(dt), seed + 10).unwrap();
+            let scale_0 = if with_prefix {
+                Some(
+                    MxArray::random_normal_seeded(&scale_shape, 0.2, 0.4, Some(dt), seed + 20)
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let scale_t_p1 = scale_t
+                .astype(DType::Float32)
+                .unwrap()
+                .add_scalar(1.0)
+                .unwrap();
+            let scale_0_p1 = scale_0
+                .as_ref()
+                .map(|s0| s0.astype(DType::Float32).unwrap().add_scalar(1.0).unwrap());
+
+            let raw_ptr = unsafe {
+                mlx_sys::mlx_qwen_image_21_ln_mod(
+                    x.as_raw_ptr(),
+                    scale_t.as_raw_ptr(),
+                    opt_ptr(scale_0.as_ref()),
+                    prefix_len,
+                    eps,
+                )
+            };
+            let pre_ptr = unsafe {
+                mlx_sys::mlx_qwen_image_21_ln_mod_precomputed(
+                    x.as_raw_ptr(),
+                    scale_t_p1.as_raw_ptr(),
+                    opt_ptr(scale_0_p1.as_ref()),
+                    prefix_len,
+                    eps,
+                )
+            };
+            let raw_out = RawArray::from_raw(raw_ptr, "ln_mod raw");
+            let pre_out = RawArray::from_raw(pre_ptr, "ln_mod precomputed");
+            assert_eq!(pre_out.shape(), raw_out.shape());
+            assert_eq!(pre_out.dtype(), dt);
+            let diff = max_abs_diff(&pre_out.to_f32_vec(), &raw_out.to_f32_vec());
+            assert!(
+                diff <= tol,
+                "ln_mod_precomputed vs raw mismatch (dt={dt:?}, B={b}, S={s}, C={c}, batched={batched_scale}): diff={diff}"
+            );
+            if dt == DType::BFloat16 {
+                assert_bit_exact_u16(
+                    &pre_out.to_uint16_vec(),
+                    &raw_out.to_uint16_vec(),
+                    &format!("ln_mod_precomputed bit-exact B={b} S={s} C={c}"),
+                );
+            }
+        }
+    }
+
+    // 5b. `mlx_qwen_image_21_ln_mod_4096_i8_precomputed` (and raw) for B=1 and B=2.
+    for &(b, s, prefix_len, with_prefix, batched_scale, seed) in &[
+        (1i64, 1i64, 0i64, false, false, 1551u64),
+        (1, 17, 11, true, false, 1552),
+        (1, 65, 29, true, false, 1553),
+        (2, 17, 7, true, false, 1554),
+        (2, 17, 7, true, true, 1555),
+        (2, 65, 0, false, false, 1556),
+        (2, 32, 16, true, true, 1557),
+    ] {
+        let m_total = (b * s) as usize;
+        let x = MxArray::random_normal_seeded(&[b, s, 4096], 0.0, 0.8, Some(DType::BFloat16), seed)
+            .unwrap();
+        let scale_shape: Vec<i64> = if batched_scale && b > 1 {
+            vec![b, 1, 4096]
+        } else {
+            vec![1, 1, 4096]
+        };
+        let scale_t_p1 =
+            MxArray::random_normal_seeded(&scale_shape, 1.0, 0.4, Some(DType::Float32), seed + 10)
+                .unwrap();
+        let scale_0_p1 = if with_prefix {
+            Some(
+                MxArray::random_normal_seeded(
+                    &scale_shape,
+                    1.25,
+                    0.4,
+                    Some(DType::Float32),
+                    seed + 20,
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        let ref_m_ptr = unsafe {
+            mlx_sys::mlx_qwen_image_21_ln_mod_precomputed(
+                x.as_raw_ptr(),
+                scale_t_p1.as_raw_ptr(),
+                opt_ptr(scale_0_p1.as_ref()),
+                prefix_len,
+                eps,
+            )
+        };
+        let ref_m = RawArray::from_raw(ref_m_ptr, "ref_m_pre");
+        let ref_m_u16 = ref_m.to_uint16_vec();
+        let (ref_xq_shape, ref_xq_vec, ref_sa_shape, ref_sa_vec) =
+            quantize_tiled64_cpu_ref(&ref_m.to_f32_vec(), m_total, 4096);
+
+        for &emit_m in &[true, false] {
+            let (mut om, mut xq, mut sa) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            let ok = unsafe {
+                mlx_sys::mlx_qwen_image_21_ln_mod_4096_i8_precomputed(
+                    x.as_raw_ptr(),
+                    scale_t_p1.as_raw_ptr(),
+                    opt_ptr(scale_0_p1.as_ref()),
+                    prefix_len,
+                    eps,
+                    if emit_m { &mut om } else { ptr::null_mut() },
+                    &mut xq,
+                    &mut sa,
+                )
+            };
+            assert!(ok && !xq.is_null() && !sa.is_null());
+            if emit_m {
+                let got_m = RawArray::from_raw(om, "got_m_pre");
+                assert_bit_exact_u16(
+                    &got_m.to_uint16_vec(),
+                    &ref_m_u16,
+                    &format!("ln_mod_4096_i8_precomputed B={b} S={s} emit_m"),
+                );
+            }
+            let got_xq = RawArray::from_raw(xq, "got_xq_pre");
+            let got_sa = RawArray::from_raw(sa, "got_sa_pre");
+            assert_bit_exact_i8_pair(
+                &got_xq.shape(),
+                &got_xq.to_int8_vec(),
+                &got_sa.shape(),
+                &got_sa.to_f32_vec(),
+                &ref_xq_shape,
+                &ref_xq_vec,
+                &ref_sa_shape,
+                &ref_sa_vec,
+                m_total,
+                &format!(
+                    "ln_mod_4096_i8_precomputed B={b} S={s} batched={batched_scale} emit_m={emit_m}"
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_qwen_image_21_tanh_gated_add_ln_mod_and_4096_i8_precomputed_b1_b2() {
+    let eps = 1e-6_f32;
+
+    // 5c. `mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed` across BF16/F16/F32, B=1 & B=2.
+    for &(dt, tol) in &[
+        (DType::BFloat16, 0.035_f32),
+        (DType::Float16, 0.01_f32),
+        (DType::Float32, 1e-4_f32),
+    ] {
+        for &(b, s, c, prefix_len, with_prefix, emit_h, emit_norm, batched, seed) in &[
+            (1i64, 15i64, 256i64, 0i64, false, true, true, false, 1601u64),
+            (1, 17, 4096, 6, true, true, true, false, 1602),
+            (2, 11, 4096, 4, true, true, false, true, 1603),
+            (2, 13, 4096, 5, true, true, true, false, 1604),
+            (2, 9, 4100, 3, true, true, true, true, 1605),
+            (1, 9, 4101, 4, true, false, true, false, 1606),
+        ] {
+            let x = MxArray::random_normal_seeded(&[b, s, c], 0.0, 0.7, Some(dt), seed).unwrap();
+            let delta =
+                MxArray::random_normal_seeded(&[b, s, c], 0.0, 0.7, Some(dt), seed + 1).unwrap();
+            let mshape: Vec<i64> = if batched && b > 1 {
+                vec![b, 1, c]
+            } else {
+                vec![1, 1, c]
+            };
+            let gate_t =
+                MxArray::random_normal_seeded(&mshape, 0.0, 1.5, Some(dt), seed + 2).unwrap();
+            let gate_0 = if with_prefix {
+                Some(MxArray::random_normal_seeded(&mshape, -0.5, 1.5, Some(dt), seed + 3).unwrap())
+            } else {
+                None
+            };
+            let scale_t = if emit_norm {
+                Some(MxArray::random_normal_seeded(&mshape, 0.0, 0.4, Some(dt), seed + 4).unwrap())
+            } else {
+                None
+            };
+            let scale_0 = if emit_norm && with_prefix {
+                Some(MxArray::random_normal_seeded(&mshape, 0.2, 0.4, Some(dt), seed + 5).unwrap())
+            } else {
+                None
+            };
+
+            let tg_t = gate_t.astype(DType::Float32).unwrap().tanh().unwrap();
+            let tg_0 = gate_0
+                .as_ref()
+                .map(|g| g.astype(DType::Float32).unwrap().tanh().unwrap());
+            let sc_t_p1 = scale_t
+                .as_ref()
+                .map(|st| st.astype(DType::Float32).unwrap().add_scalar(1.0).unwrap());
+            let sc_0_p1 = scale_0
+                .as_ref()
+                .map(|s0| s0.astype(DType::Float32).unwrap().add_scalar(1.0).unwrap());
+
+            let (mut raw_h, mut raw_n) = (ptr::null_mut(), ptr::null_mut());
+            let ok_raw = unsafe {
+                mlx_sys::mlx_qwen_image_21_tanh_gated_add_ln_mod(
+                    x.as_raw_ptr(),
+                    delta.as_raw_ptr(),
+                    gate_t.as_raw_ptr(),
+                    opt_ptr(gate_0.as_ref()),
+                    opt_ptr(scale_t.as_ref()),
+                    opt_ptr(scale_0.as_ref()),
+                    prefix_len,
+                    eps,
+                    if emit_h { &mut raw_h } else { ptr::null_mut() },
+                    if emit_norm {
+                        &mut raw_n
+                    } else {
+                        ptr::null_mut()
+                    },
+                )
+            };
+            assert!(ok_raw);
+
+            let (mut oh, mut on) = (ptr::null_mut(), ptr::null_mut());
+            let ok = unsafe {
+                mlx_sys::mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed(
+                    x.as_raw_ptr(),
+                    delta.as_raw_ptr(),
+                    tg_t.as_raw_ptr(),
+                    opt_ptr(tg_0.as_ref()),
+                    opt_ptr(sc_t_p1.as_ref()),
+                    opt_ptr(sc_0_p1.as_ref()),
+                    prefix_len,
+                    eps,
+                    if emit_h { &mut oh } else { ptr::null_mut() },
+                    if emit_norm { &mut on } else { ptr::null_mut() },
+                )
+            };
+            assert!(
+                ok,
+                "tanh_gated_add_ln_mod_precomputed failed (dt={dt:?}, B={b}, C={c})"
+            );
+
+            let (ref_h, ref_n) = ref_tanh_gated_add_ln_mod(
+                &x,
+                &delta,
+                &gate_t,
+                gate_0.as_ref(),
+                scale_t.as_ref(),
+                scale_0.as_ref(),
+                prefix_len as usize,
+                eps,
+            );
+            if emit_h {
+                let got_h = RawArray::from_raw(oh, "got_h_pre");
+                let raw_h_arr = RawArray::from_raw(raw_h, "raw_h");
+                let dh = max_abs_diff(&got_h.to_f32_vec(), &ref_h);
+                assert!(
+                    dh < tol,
+                    "tanh_precomputed h mismatch (dt={dt:?}, B={b}, C={c}): {dh}"
+                );
+                let dh_raw = max_abs_diff(&got_h.to_f32_vec(), &raw_h_arr.to_f32_vec());
+                assert!(
+                    dh_raw <= tol,
+                    "tanh_precomputed vs raw h mismatch (dt={dt:?}, B={b}, C={c}): {dh_raw}"
+                );
+            }
+            if emit_norm {
+                let got_n = RawArray::from_raw(on, "got_n_pre");
+                let raw_n_arr = RawArray::from_raw(raw_n, "raw_n");
+                let dn = max_abs_diff(&got_n.to_f32_vec(), ref_n.as_ref().unwrap());
+                assert!(
+                    dn < tol,
+                    "tanh_precomputed norm mismatch (dt={dt:?}, B={b}, C={c}): {dn}"
+                );
+                let dn_raw = max_abs_diff(&got_n.to_f32_vec(), &raw_n_arr.to_f32_vec());
+                assert!(
+                    dn_raw <= tol,
+                    "tanh_precomputed vs raw norm mismatch (dt={dt:?}, B={b}, C={c}): {dn_raw}"
+                );
+            }
+        }
+    }
+
+    // 5d. `mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed` for B=1 and B=2.
+    for &(b, s, prefix_len, with_prefix, batched, seed) in &[
+        (1i64, 19i64, 0i64, false, false, 1651u64),
+        (1, 33, 13, true, false, 1652),
+        (2, 19, 0, false, false, 1653),
+        (2, 33, 13, true, false, 1654),
+        (2, 33, 13, true, true, 1655),
+        (2, 65, 25, true, true, 1656),
+    ] {
+        let m_total = (b * s) as usize;
+        let x = MxArray::random_normal_seeded(&[b, s, 4096], 0.0, 0.7, Some(DType::BFloat16), seed)
+            .unwrap();
+        let delta =
+            MxArray::random_normal_seeded(&[b, s, 4096], 0.0, 0.7, Some(DType::BFloat16), seed + 1)
+                .unwrap();
+        let mshape: Vec<i64> = if batched && b > 1 {
+            vec![b, 1, 4096]
+        } else {
+            vec![1, 1, 4096]
+        };
+        let tg_t = MxArray::random_normal_seeded(&mshape, 0.0, 1.2, Some(DType::Float32), seed + 2)
+            .unwrap()
+            .tanh()
+            .unwrap();
+        let tg_0 = if with_prefix {
+            Some(
+                MxArray::random_normal_seeded(&mshape, -0.4, 1.2, Some(DType::Float32), seed + 3)
+                    .unwrap()
+                    .tanh()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let sc_t_p1 =
+            MxArray::random_normal_seeded(&mshape, 1.0, 0.4, Some(DType::Float32), seed + 4)
+                .unwrap();
+        let sc_0_p1 = if with_prefix {
+            Some(
+                MxArray::random_normal_seeded(&mshape, 1.2, 0.4, Some(DType::Float32), seed + 5)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        let (mut ref_h_ptr, mut ref_m_ptr) = (ptr::null_mut(), ptr::null_mut());
+        let ok_ref = unsafe {
+            mlx_sys::mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed(
+                x.as_raw_ptr(),
+                delta.as_raw_ptr(),
+                tg_t.as_raw_ptr(),
+                opt_ptr(tg_0.as_ref()),
+                sc_t_p1.as_raw_ptr(),
+                opt_ptr(sc_0_p1.as_ref()),
+                prefix_len,
+                eps,
+                &mut ref_h_ptr,
+                &mut ref_m_ptr,
+            )
+        };
+        assert!(ok_ref);
+        let ref_h = RawArray::from_raw(ref_h_ptr, "ref_h_pre");
+        let ref_m = RawArray::from_raw(ref_m_ptr, "ref_m_pre");
+        let ref_h_u16 = ref_h.to_uint16_vec();
+        let ref_m_u16 = ref_m.to_uint16_vec();
+        let (ref_xq_shape, ref_xq_vec, ref_sa_shape, ref_sa_vec) =
+            quantize_tiled64_cpu_ref(&ref_m.to_f32_vec(), m_total, 4096);
+
+        for &(emit_h, emit_m) in &[(true, true), (true, false), (false, true), (false, false)] {
+            let (mut oh, mut om, mut xq, mut sa) = (
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let ok = unsafe {
+                mlx_sys::mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed(
+                    x.as_raw_ptr(),
+                    delta.as_raw_ptr(),
+                    tg_t.as_raw_ptr(),
+                    opt_ptr(tg_0.as_ref()),
+                    sc_t_p1.as_raw_ptr(),
+                    opt_ptr(sc_0_p1.as_ref()),
+                    prefix_len,
+                    eps,
+                    if emit_h { &mut oh } else { ptr::null_mut() },
+                    if emit_m { &mut om } else { ptr::null_mut() },
+                    &mut xq,
+                    &mut sa,
+                )
+            };
+            assert!(ok && !xq.is_null() && !sa.is_null());
+            if emit_h {
+                let got_h = RawArray::from_raw(oh, "got_h_i8_pre");
+                assert_bit_exact_u16(
+                    &got_h.to_uint16_vec(),
+                    &ref_h_u16,
+                    &format!("tanh_i8_pre h B={b} S={s} ({emit_h},{emit_m})"),
+                );
+            }
+            if emit_m {
+                let got_m = RawArray::from_raw(om, "got_m_i8_pre");
+                assert_bit_exact_u16(
+                    &got_m.to_uint16_vec(),
+                    &ref_m_u16,
+                    &format!("tanh_i8_pre m B={b} S={s} ({emit_h},{emit_m})"),
+                );
+            }
+            let got_xq = RawArray::from_raw(xq, "got_xq_i8_pre");
+            let got_sa = RawArray::from_raw(sa, "got_sa_i8_pre");
+            assert_bit_exact_i8_pair(
+                &got_xq.shape(),
+                &got_xq.to_int8_vec(),
+                &got_sa.shape(),
+                &got_sa.to_f32_vec(),
+                &ref_xq_shape,
+                &ref_xq_vec,
+                &ref_sa_shape,
+                &ref_sa_vec,
+                m_total,
+                &format!("tanh_i8_pre B={b} S={s} batched={batched} ({emit_h},{emit_m})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_qwen_image_21_bhsd_to_i8_bshd_fastpath_b2_and_pair() {
+    // 5e. Single-input `bhsd_to_i8` with B=1/B=2 and both contiguous BHSD and physical BSHD views.
+    for &(b, h, s, physical_bshd, seed) in &[
+        (1i64, 32i64, 17i64, true, 1801u64),
+        (1, 32, 65, true, 1802),
+        (1, 2, 1, true, 1803),
+        (2, 32, 17, false, 1804),
+        (2, 24, 65, false, 1805),
+        (2, 32, 17, true, 1806),
+        (2, 24, 65, true, 1807),
+        (2, 4, 1, true, 1808),
+    ] {
+        let x_bhsd = if physical_bshd {
+            // Contiguous [B, S, H, 128] transposed -> logical [B, H, S, 128], physical BSHD!
+            let bshd = MxArray::random_normal_seeded(
+                &[b, s, h, 128],
+                0.0,
+                0.8,
+                Some(DType::BFloat16),
+                seed,
+            )
+            .unwrap();
+            bshd.eval();
+            bshd.transpose(Some(&[0, 2, 1, 3])).unwrap()
+        } else {
+            MxArray::random_normal_seeded(&[b, h, s, 128], 0.0, 0.8, Some(DType::BFloat16), seed)
+                .unwrap()
+        };
+
+        let (mut xq_ptr, mut sa_ptr) = (ptr::null_mut(), ptr::null_mut());
+        let ok = unsafe {
+            mlx_sys::mlx_qwen_image_21_bhsd_to_i8(x_bhsd.as_raw_ptr(), &mut xq_ptr, &mut sa_ptr)
+        };
+        assert!(ok && !xq_ptr.is_null() && !sa_ptr.is_null());
+        let got_xq = RawArray::from_raw(xq_ptr, "bhsd_b2_xq");
+        let got_sa = RawArray::from_raw(sa_ptr, "bhsd_b2_sa");
+
+        let m_total = (b * s) as usize;
+        let x_2d = x_bhsd
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[b * s, h * 128])
+            .unwrap();
+        let (ref_xq_shape, ref_xq_vec, ref_sa_shape, ref_sa_vec) =
+            quantize_tiled64_cpu_ref(&to_f32(&x_2d), m_total, (h * 128) as usize);
+
+        assert_bit_exact_i8_pair(
+            &got_xq.shape(),
+            &got_xq.to_int8_vec(),
+            &got_sa.shape(),
+            &got_sa.to_f32_vec(),
+            &ref_xq_shape,
+            &ref_xq_vec,
+            &ref_sa_shape,
+            &ref_sa_vec,
+            m_total,
+            &format!("bhsd_to_i8(B={b}, H={h}, S={s}, phys_bshd={physical_bshd})"),
+        );
+    }
+
+    // 5f. Pair mode `mlx_qwen_image_21_bhsd_pair_to_i8(x0, x1)` for all layout combos.
+    for &(h, s, x0_bshd, x1_bshd, seed) in &[
+        (32i64, 17i64, false, false, 1851u64),
+        (32, 65, true, true, 1852),
+        (24, 32, true, false, 1853),
+        (16, 1, false, true, 1854),
+        (32, 80, true, true, 1855),
+    ] {
+        let make_view = |is_bshd: bool, sd: u64| -> MxArray {
+            if is_bshd {
+                let raw = MxArray::random_normal_seeded(
+                    &[1, s, h, 128],
+                    0.0,
+                    0.8,
+                    Some(DType::BFloat16),
+                    sd,
+                )
+                .unwrap();
+                raw.eval();
+                raw.transpose(Some(&[0, 2, 1, 3])).unwrap()
+            } else {
+                MxArray::random_normal_seeded(&[1, h, s, 128], 0.0, 0.8, Some(DType::BFloat16), sd)
+                    .unwrap()
+            }
+        };
+        let x0 = make_view(x0_bshd, seed);
+        let x1 = make_view(x1_bshd, seed + 10);
+
+        let (mut xq_ptr, mut sa_ptr) = (ptr::null_mut(), ptr::null_mut());
+        let ok = unsafe {
+            mlx_sys::mlx_qwen_image_21_bhsd_pair_to_i8(
+                x0.as_raw_ptr(),
+                x1.as_raw_ptr(),
+                &mut xq_ptr,
+                &mut sa_ptr,
+            )
+        };
+        assert!(ok && !xq_ptr.is_null() && !sa_ptr.is_null());
+        let got_xq = RawArray::from_raw(xq_ptr, "pair_xq");
+        let got_sa = RawArray::from_raw(sa_ptr, "pair_sa");
+
+        let x_cat = MxArray::concatenate(&x0, &x1, 0).unwrap();
+        let x_2d = x_cat
+            .transpose(Some(&[0, 2, 1, 3]))
+            .unwrap()
+            .reshape(&[2 * s, h * 128])
+            .unwrap();
+        let m_total = (2 * s) as usize;
+        let (ref_xq_shape, ref_xq_vec, ref_sa_shape, ref_sa_vec) =
+            quantize_tiled64_cpu_ref(&to_f32(&x_2d), m_total, (h * 128) as usize);
+
+        assert_bit_exact_i8_pair(
+            &got_xq.shape(),
+            &got_xq.to_int8_vec(),
+            &got_sa.shape(),
+            &got_sa.to_f32_vec(),
+            &ref_xq_shape,
+            &ref_xq_vec,
+            &ref_sa_shape,
+            &ref_sa_vec,
+            m_total,
+            &format!("bhsd_pair_to_i8(H={h}, S={s}, bshd=({x0_bshd},{x1_bshd}))"),
+        );
+    }
+}
+
+#[test]
+fn test_qwen_image_21_q8_gemv_simd_m1_to_m4_and_donation() {
+    // Exercises `qwen_image_21_q8_gemv_simd_bf16` & `qwen_image_21_q8_gemv_simd_swiglu_bf16`
+    // for M = 1, 2, 3, 4 (plus M = 5 GEMM boundary) and gate buffer donation safety.
+    let shapes = [
+        (1usize, 32usize, 64usize, 2001u64),
+        (1, 256, 4096, 2002),
+        (1, 4096, 4096, 2003),
+        (2, 96, 65, 2004),
+        (2, 256, 128, 2005),
+        (3, 128, 192, 2006),
+        (4, 256, 256, 2007),
+        (4, 4096, 128, 2008),
+        (5, 256, 128, 2009), // GEMM boundary (Walk-16 + CStride=36 + half2 scales)
+    ];
+
+    for &(m, k, n, seed) in &shapes {
+        let (w_u32, scales, w_deq_f32) = make_sym_q8_weight(n, k, seed);
+        let x = MxArray::random_normal_seeded(
+            &[m as i64, k as i64],
+            0.0,
+            0.35,
+            Some(DType::BFloat16),
+            seed + 50,
+        )
+        .unwrap();
+        let gate = MxArray::random_normal_seeded(
+            &[m as i64, n as i64],
+            0.0,
+            0.7,
+            Some(DType::BFloat16),
+            seed + 100,
+        )
+        .unwrap();
+        let gate_bits_before = gate.to_uint16_native().unwrap();
+
+        let ref_plain_f32 = x
+            .astype(DType::Float32)
+            .unwrap()
+            .matmul(&w_deq_f32.transpose(None).unwrap())
+            .unwrap();
+        let ref_plain = ref_plain_f32.to_float32_vec().unwrap();
+        let gate_v = to_f32(&gate);
+        let ref_swiglu: Vec<f32> = gate_v
+            .iter()
+            .zip(ref_plain.iter())
+            .map(|(&g, &u)| silu_f32(g) * u)
+            .collect();
+
+        // Plain GEMV/GEMM
+        let plain_ptr = unsafe {
+            mlx_sys::mlx_qwen_image_21_q8_gemm_simd(
+                x.as_raw_ptr(),
+                w_u32.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                ptr::null(),
+            )
+        };
+        let got_plain = RawArray::from_raw(plain_ptr, "q8_gemv_plain");
+        assert_eq!(got_plain.shape(), vec![m as i64, n as i64]);
+        let atol = if m <= 4 {
+            // GEMV accumulates in exact FP32 without intermediate BF16 weight rounding!
+            0.015 * ((k as f32) / 64.0).sqrt().max(1.0)
+        } else {
+            0.03 * ((k as f32) / 64.0).sqrt().max(1.0)
+        };
+        assert_allclose(
+            &got_plain.to_f32_vec(),
+            &ref_plain,
+            atol,
+            0.015,
+            &format!("q8_gemv_simd plain (M={m}, K={k}, N={n})"),
+        );
+
+        // SwiGLU with shared gate (must NOT mutate `gate`)
+        let sw_shared_ptr = unsafe {
+            mlx_sys::mlx_qwen_image_21_q8_gemm_simd(
+                x.as_raw_ptr(),
+                w_u32.as_raw_ptr(),
+                scales.as_raw_ptr(),
+                gate.as_raw_ptr(),
+            )
+        };
+        let got_sw_shared = RawArray::from_raw(sw_shared_ptr, "q8_gemv_swiglu_shared");
+        assert_allclose(
+            &got_sw_shared.to_f32_vec(),
+            &ref_swiglu,
+            atol * 1.5,
+            0.02,
+            &format!("q8_gemv_simd swiglu (M={m}, K={k}, N={n})"),
+        );
+        assert_eq!(
+            gate.to_uint16_native().unwrap(),
+            gate_bits_before,
+            "q8_gemv_simd mutated shared gate (M={m}, K={k}, N={n})"
+        );
+
+        // SwiGLU with donated gate (refcount == 1): must match shared BIT-FOR-BIT!
+        let got_sw_donated = {
+            let gate_owned =
+                MxArray::from_bfloat16(&gate_bits_before, &[m as i64, n as i64]).unwrap();
+            gate_owned.eval();
+            let p = unsafe {
+                mlx_sys::mlx_qwen_image_21_q8_gemm_simd(
+                    x.as_raw_ptr(),
+                    w_u32.as_raw_ptr(),
+                    scales.as_raw_ptr(),
+                    gate_owned.as_raw_ptr(),
+                )
+            };
+            drop(gate_owned);
+            RawArray::from_raw(p, "q8_gemv_swiglu_donated")
+        };
+        assert_bit_exact_u16(
+            &got_sw_donated.to_uint16_vec(),
+            &got_sw_shared.to_uint16_vec(),
+            &format!("q8_gemv_simd donated gate (M={m}, K={k}, N={n})"),
+        );
+    }
+}
+
+#[test]
+fn test_qwen_image_vae_rmsnorm_silu_large_c_and_residual_donation() {
+    // Covers new 1-pass Fast Path 3B (BF16 C=576/768/1152) and F16/F32 vec4 path (C=576/768/1152)
+    // plus general 2-pass scalar fallback (C=1200) and BOTH `x` and `residual` buffer donation!
+    for &(dt, tol) in &[
+        (DType::BFloat16, 0.04_f32),
+        (DType::Float16, 0.01_f32),
+        (DType::Float32, 1e-4_f32),
+    ] {
+        for &(c, seed) in &[(576i64, 2101u64), (768, 2102), (1152, 2103), (1200, 2104)] {
+            let shape = [1i64, 5, 7, c];
+            let x = MxArray::random_normal_seeded(&shape, 0.0, 0.7, Some(dt), seed).unwrap();
+            let gamma = MxArray::random_normal_seeded(&[c], 1.0, 0.25, Some(dt), seed + 1).unwrap();
+            let bias = MxArray::random_normal_seeded(&[c], 0.0, 0.3, Some(dt), seed + 2).unwrap();
+            let residual =
+                MxArray::random_normal_seeded(&shape, 0.0, 0.5, Some(dt), seed + 3).unwrap();
+            let eps = 1e-12_f32;
+
+            let xv = to_f32(&x);
+            let gv = to_f32(&gamma);
+            let bv = to_f32(&bias);
+            let rv = to_f32(&residual);
+
+            for &(has_bias, has_res, emit_h, apply_silu) in &[
+                (false, false, false, true),
+                (true, true, false, true),
+                (false, true, true, true),
+                (true, true, true, false),
+                (true, true, true, true),
+            ] {
+                // Exact CPU reference matching rounded `h = T(x + bias + res)`.
+                let n_pix = (shape[0] * shape[1] * shape[2]) as usize;
+                let cu = c as usize;
+                let mut h_raw = vec![0.0_f32; xv.len()];
+                for i in 0..xv.len() {
+                    let mut h = xv[i];
+                    if has_bias {
+                        h += bv[i % cu];
+                    }
+                    if has_res {
+                        h += rv[i];
+                    }
+                    h_raw[i] = h;
+                }
+                let h_rounded_arr = MxArray::from_float32(&h_raw, &shape)
+                    .unwrap()
+                    .astype(dt)
+                    .unwrap();
+                let ref_h = to_f32(&h_rounded_arr);
+                let mut ref_out = vec![0.0_f32; xv.len()];
+                for p in 0..n_pix {
+                    let base = p * cu;
+                    let sq: f32 = ref_h[base..base + cu].iter().map(|&v| v * v).sum();
+                    let inv_rms = 1.0_f32 / (sq / (cu as f32) + eps).sqrt();
+                    for ci in 0..cu {
+                        let mut y = (ref_h[base + ci] * inv_rms) * gv[ci];
+                        if apply_silu {
+                            y = silu_f32(y);
+                        }
+                        ref_out[base + ci] = y;
+                    }
+                }
+
+                // (a) Shared inputs (kept alive)
+                let (mut oh_s, mut on_s) = (ptr::null_mut(), ptr::null_mut());
+                let ok_s = unsafe {
+                    mlx_sys::mlx_qwen_image_vae_rmsnorm_silu(
+                        x.as_raw_ptr(),
+                        gamma.as_raw_ptr(),
+                        if has_bias {
+                            bias.as_raw_ptr()
+                        } else {
+                            ptr::null()
+                        },
+                        if has_res {
+                            residual.as_raw_ptr()
+                        } else {
+                            ptr::null()
+                        },
+                        eps,
+                        apply_silu,
+                        if emit_h { &mut oh_s } else { ptr::null_mut() },
+                        &mut on_s,
+                    )
+                };
+                assert!(ok_s && !on_s.is_null());
+                let got_n_shared = RawArray::from_raw(on_s, "vae_rms_n");
+                let got_h_shared = if emit_h {
+                    Some(RawArray::from_raw(oh_s, "vae_rms_h"))
+                } else {
+                    None
+                };
+
+                let dn = max_abs_diff(&got_n_shared.to_f32_vec(), &ref_out);
+                assert!(
+                    dn < tol,
+                    "vae_rmsnorm_silu norm mismatch (dt={dt:?}, C={c}, b={has_bias}, r={has_res}, h={emit_h}, s={apply_silu}): {dn}"
+                );
+                if let Some(ref gh) = got_h_shared {
+                    let dh = max_abs_diff(&gh.to_f32_vec(), &ref_h);
+                    assert!(
+                        dh < tol,
+                        "vae_rmsnorm_silu h mismatch (dt={dt:?}, C={c}): {dh}"
+                    );
+                }
+
+                // Verify shared `x` and `residual` were NOT mutated.
+                assert_eq!(to_f32(&x), xv, "shared x mutated (dt={dt:?}, C={c})");
+                assert_eq!(
+                    to_f32(&residual),
+                    rv,
+                    "shared residual mutated (dt={dt:?}, C={c})"
+                );
+
+                // (b) Donatable `x` AND donatable `residual` (both refcount == 1):
+                // triggers BOTH `outputs[0] <- x` and `outputs[1] <- residual` donations when emit_h && has_res!
+                let (got_h_don, got_n_don) = {
+                    let x_owned = MxArray::from_float32(&xv, &shape)
+                        .unwrap()
+                        .astype(dt)
+                        .unwrap();
+                    x_owned.eval();
+                    let res_owned = if has_res {
+                        let r = MxArray::from_float32(&rv, &shape)
+                            .unwrap()
+                            .astype(dt)
+                            .unwrap();
+                        r.eval();
+                        Some(r)
+                    } else {
+                        None
+                    };
+                    let (mut oh_d, mut on_d) = (ptr::null_mut(), ptr::null_mut());
+                    let ok_d = unsafe {
+                        mlx_sys::mlx_qwen_image_vae_rmsnorm_silu(
+                            x_owned.as_raw_ptr(),
+                            gamma.as_raw_ptr(),
+                            if has_bias {
+                                bias.as_raw_ptr()
+                            } else {
+                                ptr::null()
+                            },
+                            opt_ptr(res_owned.as_ref()),
+                            eps,
+                            apply_silu,
+                            if emit_h { &mut oh_d } else { ptr::null_mut() },
+                            &mut on_d,
+                        )
+                    };
+                    assert!(ok_d && !on_d.is_null());
+                    drop(x_owned);
+                    drop(res_owned);
+                    let gn = RawArray::from_raw(on_d, "vae_rms_don_n");
+                    let gh = if emit_h {
+                        Some(RawArray::from_raw(oh_d, "vae_rms_don_h"))
+                    } else {
+                        None
+                    };
+                    (gh, gn)
+                };
+                assert_eq!(
+                    got_n_don.to_f32_vec(),
+                    got_n_shared.to_f32_vec(),
+                    "vae_rmsnorm_silu donated norm mismatch (dt={dt:?}, C={c}, b={has_bias}, r={has_res}, h={emit_h})"
+                );
+                if let (Some(gh_d), Some(gh_s)) = (&got_h_don, &got_h_shared) {
+                    assert_eq!(
+                        gh_d.to_f32_vec(),
+                        gh_s.to_f32_vec(),
+                        "vae_rmsnorm_silu donated h mismatch (dt={dt:?}, C={c}, b={has_bias}, r={has_res})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_qwen_image_21_lm_qk_norm_mrope_strided_qkv() {
+    // Tests zero-copy strided Q/K/V views sliced from a fused QKV tensor (3D and 4D)
+    // against contiguous copies: must be BIT-EXACT!
+    let eps = 1e-6_f32;
+    for &dt in &[DType::BFloat16, DType::Float16, DType::Float32] {
+        for &(b, l, h_q, h_kv, d, rank4, seed) in &[
+            (1i64, 17i64, 28i64, 4i64, 128i64, false, 2201u64),
+            (2, 13, 28, 4, 128, false, 2202),
+            (2, 11, 28, 4, 128, true, 2203),
+            (1, 9, 6, 2, 64, false, 2204),
+            (2, 1, 8, 2, 128, true, 2205), // L == 1, B == 2 strided edge case
+        ] {
+            let q_dim = h_q * d;
+            let kv_dim = h_kv * d;
+            let total_dim = q_dim + 2 * kv_dim;
+            let qkv_fused =
+                MxArray::random_normal_seeded(&[b, l, total_dim], 0.0, 0.6, Some(dt), seed)
+                    .unwrap();
+            qkv_fused.eval();
+
+            let (q_strided, k_strided, v_strided) = if rank4 {
+                let qkv4 = qkv_fused.reshape(&[b, l, h_q + 2 * h_kv, d]).unwrap();
+                (
+                    qkv4.slice_axis(2, 0, h_q).unwrap(),
+                    qkv4.slice_axis(2, h_q, h_q + h_kv).unwrap(),
+                    qkv4.slice_axis(2, h_q + h_kv, h_q + 2 * h_kv).unwrap(),
+                )
+            } else {
+                (
+                    qkv_fused.slice_axis(2, 0, q_dim).unwrap(),
+                    qkv_fused.slice_axis(2, q_dim, q_dim + kv_dim).unwrap(),
+                    qkv_fused.slice_axis(2, q_dim + kv_dim, total_dim).unwrap(),
+                )
+            };
+
+            // Materialize contiguous copies for bit-exact reference.
+            let q_contig = MxArray::from_float32(&to_f32(&q_strided), &q_strided.shape().unwrap())
+                .unwrap()
+                .astype(dt)
+                .unwrap();
+            let k_contig = MxArray::from_float32(&to_f32(&k_strided), &k_strided.shape().unwrap())
+                .unwrap()
+                .astype(dt)
+                .unwrap();
+            let v_contig = MxArray::from_float32(&to_f32(&v_strided), &v_strided.shape().unwrap())
+                .unwrap()
+                .astype(dt)
+                .unwrap();
+
+            let q_norm_w =
+                MxArray::random_normal_seeded(&[d], 1.0, 0.2, Some(dt), seed + 1).unwrap();
+            let k_norm_w =
+                MxArray::random_normal_seeded(&[d], 1.0, 0.2, Some(dt), seed + 2).unwrap();
+            let angles = MxArray::random_normal_seeded(
+                &[b, l, d / 2],
+                0.0,
+                1.5,
+                Some(DType::Float32),
+                seed + 3,
+            )
+            .unwrap();
+            let cos = angles.cos().unwrap();
+            let sin = angles.sin().unwrap();
+
+            let run = |q: &MxArray, k: &MxArray, v: &MxArray| {
+                let (mut oq, mut ok_p, mut ov) =
+                    (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                let ok = unsafe {
+                    mlx_sys::mlx_qwen_image_21_lm_qk_norm_mrope(
+                        q.as_raw_ptr(),
+                        k.as_raw_ptr(),
+                        v.as_raw_ptr(),
+                        q_norm_w.as_raw_ptr(),
+                        k_norm_w.as_raw_ptr(),
+                        cos.as_raw_ptr(),
+                        sin.as_raw_ptr(),
+                        h_q as i32,
+                        h_kv as i32,
+                        d as i32,
+                        eps,
+                        &mut oq,
+                        &mut ok_p,
+                        &mut ov,
+                    )
+                };
+                assert!(ok && !oq.is_null() && !ok_p.is_null() && !ov.is_null());
+                (
+                    RawArray::from_raw(oq, "q"),
+                    RawArray::from_raw(ok_p, "k"),
+                    RawArray::from_raw(ov, "v"),
+                )
+            };
+
+            let (qs, ks, vs) = run(&q_strided, &k_strided, &v_strided);
+            let (qc, kc, vc) = run(&q_contig, &k_contig, &v_contig);
+            assert_eq!(
+                qs.to_f32_vec(),
+                qc.to_f32_vec(),
+                "strided Q mismatch (dt={dt:?}, B={b}, L={l}, D={d}, rank4={rank4})"
+            );
+            assert_eq!(
+                ks.to_f32_vec(),
+                kc.to_f32_vec(),
+                "strided K mismatch (dt={dt:?}, B={b}, L={l}, D={d}, rank4={rank4})"
+            );
+            assert_eq!(
+                vs.to_f32_vec(),
+                vc.to_f32_vec(),
+                "strided V mismatch (dt={dt:?}, B={b}, L={l}, D={d}, rank4={rank4})"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_qwen_image_sdpa_nax_strided_qkv() {
+    let nax = unsafe { mlx_sys::mlx_metal_is_nax_available() };
+    if !nax {
+        eprintln!("skipping NAX strided SDPA test on non-NAX GPU");
+        return;
+    }
+
+    for &(b, h, s, d, out_bshd, seed) in &[
+        (1i64, 1i64, 37i64, 384i64, false, 2301u64),
+        (2, 2, 19, 384, true, 2302),
+        (1, 1, 65, 768, true, 2303),
+        (2, 1, 1, 768, false, 2304),
+        (1, 1, 53, 1152, true, 2305),
+        (2, 2, 17, 1152, false, 2306),
+    ] {
+        // Fused [B, H, S, 3*D] sliced along axis 3 -> strided Q/K/V with row_stride = 3*D!
+        let qkv = MxArray::random_normal_seeded(
+            &[b, h, s, 3 * d],
+            0.0,
+            0.35,
+            Some(DType::BFloat16),
+            seed,
+        )
+        .unwrap();
+        qkv.eval();
+        let q_s = qkv.slice_axis(3, 0, d).unwrap();
+        let k_s = qkv.slice_axis(3, d, 2 * d).unwrap();
+        let v_s = qkv.slice_axis(3, 2 * d, 3 * d).unwrap();
+
+        let q_c = MxArray::from_float32(&to_f32(&q_s), &[b, h, s, d])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let k_c = MxArray::from_float32(&to_f32(&k_s), &[b, h, s, d])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let v_c = MxArray::from_float32(&to_f32(&v_s), &[b, h, s, d])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let scale = 1.0_f32 / (d as f32).sqrt();
+
+        let strided_ptr = unsafe {
+            mlx_sys::mlx_qwen_image_sdpa_nax(
+                q_s.as_raw_ptr(),
+                k_s.as_raw_ptr(),
+                v_s.as_raw_ptr(),
+                scale,
+                out_bshd,
+            )
+        };
+        let contig_ptr = unsafe {
+            mlx_sys::mlx_qwen_image_sdpa_nax(
+                q_c.as_raw_ptr(),
+                k_c.as_raw_ptr(),
+                v_c.as_raw_ptr(),
+                scale,
+                out_bshd,
+            )
+        };
+        let got_s = RawArray::from_raw(strided_ptr, "sdpa_strided");
+        let got_c = RawArray::from_raw(contig_ptr, "sdpa_contig");
+        assert_bit_exact_u16(
+            &got_s.to_uint16_vec(),
+            &got_c.to_uint16_vec(),
+            &format!("sdpa_nax strided vs contig (B={b}, H={h}, S={s}, D={d}, bshd={out_bshd})"),
+        );
+    }
+}
+
+#[test]
+fn test_qwen4_tiled64_int8_quantize_uint4_and_fast_swiglu_extremes_and_donation() {
+    let nax = unsafe { mlx_sys::mlx_metal_is_nax_available() };
+    if !nax {
+        eprintln!("skipping NAX tiled64 uint4 quantize / fast SwiGLU test on non-NAX GPU");
+        return;
+    }
+
+    // 5g. Vectorized uint4 `qwen4_tiled64_int8_quantize` across non-multiple-of-8 group counts
+    //     (K/64 = 1, 2, 7, 9, 64), M > 64 (required by Int8ActMode::Auto), zero/subnormal rows, and NaN/Inf rows.
+    for &(m, k, seed) in &[
+        (65usize, 64usize, 2401u64),
+        (95, 128, 2402),
+        (96, 448, 2403), // K/64 = 7 (partial single 8-group TG) & exact M % 32 == 0
+        (97, 576, 2404), // K/64 = 9 (spans 2 grid_x TGs with 1 active group in TG 1)
+        (129, 4096, 2405),
+    ] {
+        let mut vals = MxArray::random_normal_seeded(
+            &[m as i64, k as i64],
+            0.0,
+            0.8,
+            Some(DType::BFloat16),
+            seed,
+        )
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32_vec()
+        .unwrap();
+        // Inject exact edge cases into row 0 (and last row when m >= 3): zero group, subnormal, NaN/Inf.
+        if k >= 128 {
+            for v in &mut vals[0..64] {
+                *v = 0.0;
+            }
+            vals[64] = f32::from_bits(0x0c00_0000); // < 2^-100 subnormal cutoff
+            for v in &mut vals[65..128] {
+                *v = 0.0;
+            }
+        }
+        if m >= 3 {
+            vals[k + 3] = f32::NAN;
+            vals[2 * k + 17] = f32::INFINITY;
+        }
+        let x = MxArray::from_float32(&vals, &[m as i64, k as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let (gpu_xq, gpu_sa) = quantize_tiled64_raw(x.as_raw_ptr());
+        let (ref_xq_shape, ref_xq_vec, ref_sa_shape, ref_sa_vec) =
+            quantize_tiled64_cpu_ref(&to_f32(&x), m, k);
+        assert_bit_exact_i8_pair(
+            &gpu_xq.shape(),
+            &gpu_xq.to_int8_vec(),
+            &gpu_sa.shape(),
+            &gpu_sa.to_f32_vec(),
+            &ref_xq_shape,
+            &ref_xq_vec,
+            &ref_sa_shape,
+            &ref_sa_vec,
+            m,
+            &format!("qwen4_tiled64_int8_quantize uint4 (M={m}, K={k})"),
+        );
+    }
+
+    // 5h. Fast FP32 SiLU `q4_t64_swiglu_bf16` extreme gate values + gate buffer donation safety
+    //     across decode (M=1,2), mat_nax (M=17), and prefill_int8 (M=73)!
+    let (w_u32, scales, w_deq_f32) = make_sym_q8_weight(128, 128, 2450);
+    let mut pending = Vec::new();
+    let lin =
+        SplashTiled64Q8Linear::try_repack_from_q8_deferred(&w_u32, &scales, None, &mut pending)
+            .unwrap()
+            .expect("repack to SplashTiled64Q8Linear");
+    for a in &pending {
+        a.eval();
+    }
+
+    let extreme_gates = [
+        -120.0_f32, -89.0, -50.0, -10.0, -1.0, 0.0, 1.0, 10.0, 50.0, 120.0,
+    ];
+    for &m in &[1usize, 2, 17, 73] {
+        let x = MxArray::random_normal_seeded(
+            &[1, m as i64, 128],
+            0.0,
+            0.5,
+            Some(DType::BFloat16),
+            2460 + m as u64,
+        )
+        .unwrap();
+        let mut gate_vals = vec![0.0_f32; m * 128];
+        for (i, v) in gate_vals.iter_mut().enumerate() {
+            *v = extreme_gates[i % extreme_gates.len()];
+        }
+        let gate = MxArray::from_float32(&gate_vals, &[1, m as i64, 128])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let gate_bits_before = gate.to_uint16_native().unwrap();
+
+        let got_shared = lin.forward_swiglu(&x, &gate).unwrap();
+        let got_shared_v = to_f32(&got_shared);
+        for (i, &v) in got_shared_v.iter().enumerate() {
+            assert!(
+                v.is_finite(),
+                "q4_t64_swiglu_bf16 produced non-finite {v} at M={m} idx={i} (gate={})",
+                gate_vals[i]
+            );
+        }
+        assert_eq!(
+            gate.to_uint16_native().unwrap(),
+            gate_bits_before,
+            "SplashTiled64Q8Linear::forward_swiglu mutated shared gate at M={m}"
+        );
+
+        // Reference against exact CPU SiLU (using dequantized INT8 x when M > 64).
+        let up_ref = if m > 64 {
+            let x2d = x.reshape(&[m as i64, 128]).unwrap();
+            let (_, xq_v, _, sa_v) = quantize_tiled64_cpu_ref(&to_f32(&x2d), m, 128);
+            let x_deq = MxArray::from_float32(
+                &dequantize_tiled64_cpu(&xq_v, &sa_v, m, 128),
+                &[m as i64, 128],
+            )
+            .unwrap();
+            x_deq
+                .matmul(&w_deq_f32.transpose(None).unwrap())
+                .unwrap()
+                .to_float32_vec()
+                .unwrap()
+        } else {
+            x.astype(DType::Float32)
+                .unwrap()
+                .reshape(&[m as i64, 128])
+                .unwrap()
+                .matmul(&w_deq_f32.transpose(None).unwrap())
+                .unwrap()
+                .to_float32_vec()
+                .unwrap()
+        };
+        // Check `up` directly against FP32 reference, AND verify `q4_t64_swiglu_bf16` matches
+        // `silu_f32(gate) * up_actual` to tight BF16 precision even at extreme `gate = +/-120`.
+        let up_actual = lin.forward(&x).unwrap();
+        let up_actual_v = to_f32(&up_actual);
+        assert_allclose(
+            &up_actual_v,
+            &up_ref,
+            0.05,
+            0.02,
+            &format!("q4_t64_q8 up (M={m})"),
+        );
+        let gate_f32 = to_f32(&gate);
+        let swiglu_from_up: Vec<f32> = gate_f32
+            .iter()
+            .zip(up_actual_v.iter())
+            .map(|(&g, &u)| silu_f32(g) * u)
+            .collect();
+        assert_allclose(
+            &got_shared_v,
+            &swiglu_from_up,
+            0.02,
+            0.015,
+            &format!("q4_t64_swiglu_bf16 extreme gates vs silu(g)*up (M={m})"),
+        );
+
+        // Donated gate (refcount == 1): must match shared BIT-FOR-BIT!
+        let got_donated = {
+            let gate_owned =
+                MxArray::from_bfloat16(&gate_bits_before, &[1, m as i64, 128]).unwrap();
+            gate_owned.eval();
+            let out = lin.forward_swiglu(&x, &gate_owned).unwrap();
+            drop(gate_owned);
+            out
+        };
+        assert_bit_exact_u16(
+            &got_donated.to_uint16_native().unwrap(),
+            &got_shared.to_uint16_native().unwrap(),
+            &format!("SplashTiled64Q8Linear::forward_swiglu donated gate (M={m})"),
+        );
+    }
 }

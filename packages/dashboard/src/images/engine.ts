@@ -3,7 +3,7 @@
  * `~/.mlx-node/desktop/inference.json`. Addon-free, as everything in the Control Panel process.
  */
 
-import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
+import { Agent, request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 
 import type { InferenceEndpoint } from '../chat/agent/endpoint.js';
 import { engineUrl } from '../chat/agent/select-model.js';
@@ -131,6 +131,16 @@ function bodyPieces(request: DrawRequest): Buffer[] {
   return pieces;
 }
 
+/** Loopback keep-alive agent for short engine probes (`/v1/images/state`). Callers must `destroy()` on close. */
+export function createEngineAgent(): Agent {
+  return new Agent({
+    keepAlive: true,
+    keepAliveMsecs: 1_000,
+    maxSockets: 4,
+    maxFreeSockets: 2,
+  });
+}
+
 const STOPPED = new ImageRunError('engine_stopped', 'The engine stopped before the picture was done.');
 
 /**
@@ -186,6 +196,7 @@ export function drawPicture(
       }
     };
 
+    // Long-lived SSE stream: dedicated socket so abort/completion tears down immediately without tainting a pool.
     req = httpRequest(url, {
       method: 'POST',
       agent: false,
@@ -224,7 +235,7 @@ export function drawPicture(
 }
 
 /** Calls `done` once, with at most {@link MAX_SHORT_BODY_BYTES} of the body. */
-function readShortBody(res: IncomingMessage, done: (text: string) => void): void {
+function readShortBody(res: IncomingMessage, done: (text: string, endedCleanly: boolean) => void): void {
   const chunks: Buffer[] = [];
   let bytes = 0;
   res.on('data', (chunk: Buffer) => {
@@ -232,13 +243,13 @@ function readShortBody(res: IncomingMessage, done: (text: string) => void): void
     if (bytes <= MAX_SHORT_BODY_BYTES) chunks.push(chunk);
   });
   let ended = false;
-  const end = (): void => {
+  const finish = (endedCleanly: boolean): void => {
     if (ended) return;
     ended = true;
-    done(Buffer.concat(chunks).toString('utf8'));
+    done(Buffer.concat(chunks).toString('utf8'), endedCleanly);
   };
-  res.on('end', end);
-  res.on('close', end);
+  res.on('end', () => finish(true));
+  res.on('close', () => finish(false));
 }
 
 /** One short JSON call; null when the engine does not answer it well in `maxMs`. */
@@ -247,24 +258,45 @@ function call(
   method: 'GET' | 'POST',
   path: string,
   maxMs: number,
+  agent?: Agent,
 ): Promise<Record<string, unknown> | null> {
   const url = engineUrl(endpoint.url, path);
   if (url === null) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    const req = httpRequest(url, { method, agent: false, headers: { 'x-api-key': endpoint.token } });
-    const finish = (value: Record<string, unknown> | null): void => {
-      clearTimeout(timer);
-      req.destroy();
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(null), maxMs);
-    req.on('error', () => finish(null));
-    req.on('response', (res: IncomingMessage) => {
-      res.on('error', () => finish(null));
-      readShortBody(res, (text) => finish(res.statusCode === 200 ? parse(text) : null));
+  const deadline = Date.now() + maxMs;
+  const attempt = (canRetryStaleSocket: boolean): Promise<Record<string, unknown> | null> =>
+    new Promise((resolve) => {
+      const remainingMs = Math.max(1, deadline - Date.now());
+      let settled = false;
+      let gotResponse = false;
+      const req = httpRequest(url, { method, agent: agent ?? false, headers: { 'x-api-key': endpoint.token } });
+      const finish = (value: Record<string, unknown> | null, keepSocket: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!keepSocket || agent === undefined) req.destroy();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null, false), remainingMs);
+      req.on('error', () => {
+        // A pooled keep-alive socket may have just been closed by the server's idle timeout;
+        // retry idempotent GET once on a fresh socket within the remaining deadline.
+        if (!settled && !gotResponse && canRetryStaleSocket && req.reusedSocket && Date.now() < deadline) {
+          settled = true;
+          clearTimeout(timer);
+          req.destroy();
+          resolve(attempt(false));
+          return;
+        }
+        finish(null, false);
+      });
+      req.on('response', (res: IncomingMessage) => {
+        gotResponse = true;
+        res.on('error', () => finish(null, false));
+        readShortBody(res, (text, endedCleanly) => finish(res.statusCode === 200 ? parse(text) : null, endedCleanly));
+      });
+      req.end();
     });
-    req.end();
-  });
+  return attempt(agent !== undefined && method === 'GET');
 }
 
 export interface ResidentImageState {
@@ -279,8 +311,9 @@ export interface ResidentImageState {
 export async function residentImageModel(
   endpoint: InferenceEndpoint,
   maxMs: number,
+  agent?: Agent,
 ): Promise<ResidentImageState | null> {
-  const resident = (await call(endpoint, 'GET', '/v1/images/state', maxMs))?.resident;
+  const resident = (await call(endpoint, 'GET', '/v1/images/state', maxMs, agent))?.resident;
   if (!isRecord(resident) || typeof resident.model !== 'string') return null;
   const tasks = Array.isArray(resident.tasks)
     ? resident.tasks.filter((task): task is ImageTask => task === 'create' || task === 'edit')

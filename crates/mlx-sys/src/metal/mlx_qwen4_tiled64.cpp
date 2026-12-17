@@ -20,6 +20,7 @@
 #include "metal/qwen4/qwen4_tiled64_abi.h"
 
 #ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/backend/common/utils.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx_metal_helpers.h"
@@ -32,6 +33,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -753,6 +755,32 @@ inline array make_temp_array(
   return tmp;
 }
 
+inline bool can_donate_buffer(
+    const array& src,
+    const array& dst,
+    std::initializer_list<const array*> others) {
+  if (!mlx::core::is_donatable(src, dst) ||
+      !src.flags().row_contiguous ||
+      src.offset() != 0 ||
+      src.dtype() != dst.dtype() ||
+      src.shape() != dst.shape() ||
+      src.size() != dst.size() ||
+      src.data_size() != dst.size() ||
+      src.buffer_size() < dst.nbytes()) {
+    return false;
+  }
+  const void* src_ptr = src.buffer().ptr();
+  if (!src_ptr) {
+    return false;
+  }
+  for (const array* other : others) {
+    if (other != nullptr && other->buffer().ptr() == src_ptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
 inline bool nax_hw_capable(metal::Device& d) {
   return get_tiled64_caps(d).nax_capable;
 }
@@ -926,7 +954,8 @@ class Qwen4Tiled64Int8Quantize final : public fast::Custom {
     enc.set_output_array(outputs[1], 2);
     enc.set_bytes(qp, 3);
     enc.dispatch_threadgroups(
-        MTL::Size(K / 64u, M_pad / 4u, 1u), MTL::Size(32u, 4u, 1u));
+        MTL::Size(((K / 64u) + 7u) / 8u, M_pad / 4u, 1u),
+        MTL::Size(32u, 4u, 1u));
   }
 
   std::vector<array> vjp(
@@ -1015,7 +1044,13 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
       const uint32_t M_pad = static_cast<uint32_t>(xq.shape(0));
       const uint32_t K = static_cast<uint32_t>(xq.shape(1));
       const uint32_t N = static_cast<uint32_t>(plane0.shape(0)) * 64u;
-      out.set_data(allocator::malloc(out.nbytes()));
+      if (epilogue_ == 2 && aux_ptr != nullptr && !c4.has_value() &&
+          out.size() > 0 &&
+          can_donate_buffer(*aux_ptr, out, {&xq, &x_sa, &plane0, &meta})) {
+        out.copy_shared_buffer(*aux_ptr);
+      } else {
+        out.set_data(allocator::malloc(out.nbytes()));
+      }
 
       dispatch_prefill_int8(
           d, enc, xq, x_sa, plane0, meta, aux_ptr, out, M, M_pad, N, K);
@@ -1039,7 +1074,13 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
     const uint32_t K = static_cast<uint32_t>(x.shape(-1));
     const uint32_t M = static_cast<uint32_t>(x.size() / K);
     const uint32_t N = static_cast<uint32_t>(plane0.shape(0)) * 64u;
-    out.set_data(allocator::malloc(out.nbytes()));
+    if (epilogue_ == 2 && aux_ptr != nullptr && !c3.has_value() &&
+        out.size() > 0 &&
+        can_donate_buffer(*aux_ptr, out, {&x, &plane0, &meta})) {
+      out.copy_shared_buffer(*aux_ptr);
+    } else {
+      out.set_data(allocator::malloc(out.nbytes()));
+    }
 
     const auto& caps = get_tiled64_caps(d);
     const bool nax_ok = allow_nax_ && caps.nax_capable;
@@ -1145,7 +1186,8 @@ class Qwen4Tiled64Q8Linear final : public UnaryPrimitive {
         enc.set_output_array(x_sa, 2);
         enc.set_bytes(qp, 3);
         enc.dispatch_threadgroups(
-            MTL::Size(K / 64u, M_pad / 4u, 1u), MTL::Size(32u, 4u, 1u));
+            MTL::Size(((K / 64u) + 7u) / 8u, M_pad / 4u, 1u),
+            MTL::Size(32u, 4u, 1u));
 
         dispatch_prefill_int8(
             d, enc, xq, x_sa, plane0, meta, aux_ptr, out, M, M_pad, N, K);

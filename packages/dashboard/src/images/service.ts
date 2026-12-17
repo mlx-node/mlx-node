@@ -8,6 +8,7 @@
  */
 
 import { randomInt, randomUUID } from 'node:crypto';
+import type { Agent } from 'node:http';
 import { arch, totalmem } from 'node:os';
 import { join, relative, sep } from 'node:path';
 
@@ -32,7 +33,14 @@ import { safeReader, type EndpointReader, type InferenceEndpoint } from '../chat
 import { UNLOAD_MAX_MS } from '../chat/agent/select-model.js';
 import { imagesDir } from '../paths.js';
 import { moveToSystemTrash } from '../trash.js';
-import { type DrawProgress, drawPicture, ImageRunError, residentImageModel, unloadImageModel } from './engine.js';
+import {
+  createEngineAgent,
+  type DrawProgress,
+  drawPicture,
+  ImageRunError,
+  residentImageModel,
+  unloadImageModel,
+} from './engine.js';
 import { editSize, type PictureInfo, readPictureInfo } from './picture-file.js';
 import { ImageStore } from './store.js';
 import { ImageTimings } from './timings.js';
@@ -185,6 +193,7 @@ export class ImagesService {
   private tally: { saved: number; failed: number; startedAt: number; fromPeer: boolean } | null = null;
   private readonly listeners = new Set<(event: ImagesEvent) => void>();
   private loading: Promise<void> | null = null;
+  private engineAgent: Agent | null = null;
   private closed = false;
 
   constructor(options: ImagesServiceOptions) {
@@ -212,7 +221,9 @@ export class ImagesService {
     ]);
     if (changed) this.emit({ images: true });
     const [resident, diskProjectorStamp] = await Promise.all([
-      endpoint === null ? Promise.resolve(null) : residentImageModel(endpoint, ENGINE_STATE_MAX_MS),
+      endpoint === null
+        ? Promise.resolve(null)
+        : residentImageModel(endpoint, ENGINE_STATE_MAX_MS, this.getEngineAgent()),
       fileIdentityStamp(files.visionProjector),
     ]);
     // Only mask edit capability when the exact projector currently on disk is the one whose native
@@ -373,6 +384,8 @@ export class ImagesService {
     if (this.closed) return;
     this.closed = true;
     this.listeners.clear();
+    this.engineAgent?.destroy();
+    this.engineAgent = null;
     const left = [...this.runs, ...this.failed].flatMap((item) => item.request.sourceIds);
     for (const run of this.runs) run.controller.abort(new Error(CLOSING));
     this.runs = [];
@@ -382,6 +395,10 @@ export class ImagesService {
       await this.loading;
       await this.dropUnused(left);
     }
+  }
+
+  private getEngineAgent(): Agent {
+    return (this.engineAgent ??= createEngineAgent());
   }
 
   private load(): Promise<void> {
@@ -643,12 +660,13 @@ export class ImagesService {
       const endpoint = await this.endpointOrThrow().catch((error: unknown) => {
         throw new ImageRunError('engine_off', errorText(error));
       });
-      const images: Buffer[] = [];
-      for (const id of request.sourceIds) {
-        const source = await this.store.read(id, 'full');
-        if (source === null) throw new ImageRunError('source_missing', SOURCE_GONE);
-        images.push(source.bytes);
-      }
+      const images = await Promise.all(
+        request.sourceIds.map(async (id) => {
+          const source = await this.store.read(id, 'full');
+          if (source === null) throw new ImageRunError('source_missing', SOURCE_GONE);
+          return source.bytes;
+        }),
+      );
       const picture = await drawPicture(
         endpoint,
         {

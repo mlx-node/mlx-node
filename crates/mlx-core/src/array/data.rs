@@ -697,17 +697,28 @@ impl MxArray {
         }
     }
     /// Extract raw uint8 values from uint8 arrays.
-    /// Used by SafeTensors writer for MXFP8 scales (E8M0 format).
+    /// Used by SafeTensors writer for MXFP8 scales (E8M0 format) and image readback.
     #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint8(&self) -> Result<Vec<u8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
-        let mut buffer = vec![0u8; len];
+        let mut buffer: Vec<u8> = Vec::with_capacity(len);
         #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint8", &[self.handle.0]);
-        let ok = unsafe { sys::mlx_array_to_uint8(self.handle.0, buffer.as_mut_ptr(), len) };
+        let ok = unsafe {
+            sys::mlx_array_to_uint8(
+                self.handle.0,
+                buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+                len,
+            )
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
+            // SAFETY: `mlx_array_to_uint8` returns `true` only after verifying `size == len`
+            // and initializing all `len` bytes in `buffer`.
+            unsafe {
+                buffer.set_len(len);
+            }
             Ok(buffer)
         } else {
             Err(Error::from_reason(

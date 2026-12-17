@@ -791,7 +791,7 @@ extern "C" bool mlx_fused_add_rmsnorm(mlx_array* x_handle,
     if (rows64 < 1 || rows64 > static_cast<size_t>(INT32_MAX))
       return false;
 #ifndef MLX_NODE_CUDA_ENABLED
-    if (rows64 > 4096)
+    if (rows64 > 65535)
       return false;
 #endif
     const int rows = static_cast<int>(rows64);

@@ -7,22 +7,26 @@
 //! - Every convolution weight in Qwen-Image 2.1 VAE checkpoints is 4D `[O, I, kH, kW]`
 //!   (`QwenImage21CausalConv3d` inherits from `nn.Conv2d`) and is transposed once at load time
 //!   to MLX OHWI `[O, kH, kW, I]`; `1×1` convs (`quant_conv`, `post_quant_conv`, `conv_shortcut`,
-//!   `attentions.0.to_qkv`, `attentions.0.proj`) run as pre-transposed [`Linear`] GEMMs.
+//!   `attentions.0.to_qkv`, `attentions.0.proj`) run as pre-transposed GEMMs storing only `weight_t`.
 //! - Temporal `time_conv` weights are ignored because `T = 1` never invokes them.
 //! - Residual down/up block shortcuts implement exact `T = 1` NHWC equivalents of
 //!   `QwenImage21AvgDown3D` and `QwenImage21DupUp3D(first_chunk=True)`.
 //! - Metal / Metal 4 NAX acceleration:
 //!   - Fuses `conv1`/`conv2`/`conv_in` bias + residual add + downstream `RMSNorm` + `SiLU` via
-//!     `mlx_qwen_image_vae_rmsnorm_silu` (saving two full-resolution passes per ResBlock and
-//!     eliminating the final full-res residual buffer before `decoder.norm_out`).
-//!   - Routes encoder stage 0 (`96 -> 96`, `C_in + C_out < 256`) and decoder stage 4
-//!     (`288 -> 144`, `144 -> 144`, non-32-aligned channels where MLX Winograd falls off its
-//!     32-aligned NAX path) to `mlx_qwen_image_conv2d_3x3_nax`; all wider 32-aligned stages
-//!     hit MLX Winograd NAX automatically.
-//!   - Pre-folds 4-phase `[4, C_out, 2, 2, C_in]` weights for all 4 decoder upsamplers
-//!     (`1152, 1152, 576, 288`, all multiples of 32) to hit `mlx_qwen_image_upsample2x_conv2d_3x3_nax`.
-//!   - Routes `decoder.conv_out` (`144 -> 4`) to `mlx_qwen_image_conv2d_3x3_small_out_nax(..., true)`.
-//!   - Routes mid-block single-head self-attention (`D = 768` encoder, `D = 1152` decoder) to
+//!     `mlx_qwen_image_vae_rmsnorm_silu` (saving two full-resolution passes per ResBlock, fusing
+//!     `decoder.mid_block -> up_blocks[0]`, and eliminating the final full-res residual buffer
+//!     before `decoder.norm_out`).
+//!   - Routes encoder stage 0 (`96 -> 96`, `C_in + C_out < 256`), decoder stage 4
+//!     (`288 -> 144`, `144 -> 144`, non-32-aligned channels), and `< 1K` / preview spatial feature
+//!     maps (`N * H * W < 4096`, below MLX Winograd's threshold) to `mlx_qwen_image_conv2d_3x3_nax`;
+//!     all wider 32-aligned stages with `N * H * W >= 4096` hit MLX Winograd NAX automatically.
+//!   - Pre-folds 4-phase `[4, C_out, 2, 2, C_in]` weights (dropping the unfolded 3×3 weight) for
+//!     BF16 decoder upsamplers (including `up_blocks[3]` in `Hybrid` mode) to hit
+//!     `mlx_qwen_image_upsample2x_conv2d_3x3_nax`.
+//!   - Routes `decoder.conv_out` (`144 -> 4`) to `mlx_qwen_image_conv2d_3x3_small_out_nax` for both
+//!     untiled (`clamp_unit = true`) and tiled (`clamp_unit = false`) decodes.
+//!   - Routes mid-block single-head self-attention (`D = 768` encoder, `D = 1152` decoder — in BF16
+//!     on O(1) `norm_x` activations in `Hybrid` mode while keeping the residual highway FP32) to
 //!     `mlx_qwen_image_sdpa_nax` on NAX, with portable `scaled_dot_product_attention` fallback.
 
 use std::collections::HashMap;
@@ -35,8 +39,8 @@ use tracing::info;
 
 use crate::accelerator::{caps, metal_ops_available};
 use crate::array::{DType, MxArray, clear_cache, scaled_dot_product_attention};
+use crate::nn::Activations;
 use crate::nn::normalization::rms_norm_scaled;
-use crate::nn::{Activations, Linear};
 use crate::utils::safetensors::{SafeTensorsFile, load_safetensors_lazy};
 use crate::vision::conv2d::conv2d_forward;
 
@@ -350,11 +354,14 @@ impl QwenVae21RmsNorm {
 /// Try AOT Metal 4 NAX 3×3 NHWC BF16 Conv2d (`stride = (1, 1)`, `padding = (1, 1)`)
 /// with optional fused 1D `[C_out]` bias and optional fused `[B, H, W, C_out]` residual add.
 ///
-/// Routed for `C_in + C_out < 256` (encoder stage 0 `96 -> 96`, where MLX drops to legacy
-/// non-NAX BlockMMA) AND for non-32-aligned channel widths `C_in % 32 != 0 || C_out % 32 != 0`
-/// (decoder stage 4 `288 -> 144` and `144 -> 144`, where stock MLX Winograd falls off its
-/// 32-aligned NAX path and allocates ~2.4 GB workspace at 1024×1024); wider 32-aligned stages
-/// hit MLX Winograd NAX automatically.
+/// Routed whenever MLX Winograd would fall off its 32-aligned NAX path to legacy non-NAX BlockMMA:
+/// - `C_in + C_out < 256` (encoder stage 0 `96 -> 96`),
+/// - non-32-aligned channel widths `C_in % 32 != 0 || C_out % 32 != 0` (decoder stage 4 `288 -> 144`
+///   and `144 -> 144`, avoiding ~2.4 GB workspace at 1024×1024), OR
+/// - small spatial feature maps `B * H * W < 4096` (multi-image edit refs `< 1024×1024` and
+///   previews, where `conv.cpp` drops Winograd because `N * iH * iW < 4096`).
+///
+/// Wider 32-aligned stages with `B * H * W >= 4096` hit MLX Winograd NAX automatically.
 fn try_metal_conv2d_3x3_nax(
     x_nhwc: &MxArray,
     weight: &MxArray,
@@ -374,11 +381,21 @@ fn try_metal_conv2d_3x3_nax(
     }
     let x_shape = x_nhwc.shape()?;
     let w_shape = weight.shape()?;
-    if x_shape.len() != 4 || w_shape.len() != 4 || w_shape[1] != 3 || w_shape[2] != 3 {
+    if x_shape.len() != 4
+        || w_shape.len() != 4
+        || x_shape[0] < 1
+        || x_shape[1] < 1
+        || x_shape[2] < 1
+        || w_shape[1] != 3
+        || w_shape[2] != 3
+    {
         return Ok(None);
     }
     let (c_out, c_in) = (w_shape[0], w_shape[3]);
-    let route_nax = c_in + c_out < 256 || c_in % 32 != 0 || c_out % 32 != 0;
+    let spatial_elems = x_shape[0]
+        .saturating_mul(x_shape[1])
+        .saturating_mul(x_shape[2]);
+    let route_nax = c_in + c_out < 256 || c_in % 32 != 0 || c_out % 32 != 0 || spatial_elems < 4096;
     if c_in < 16
         || c_in % 16 != 0
         || c_out < 16
@@ -587,6 +604,19 @@ fn try_metal_conv2d_3x3_small_out_nax(
     )?))
 }
 
+/// Pointwise 1×1 convolution stored strictly in pre-transposed `[in_c, out_c]` orientation
+/// (dropping the unused `[out_c, in_c]` handle to minimize resident VAE weight memory).
+struct Vae21Linear {
+    weight_t: MxArray,
+    bias: MxArray,
+}
+
+impl Vae21Linear {
+    fn forward(&self, input: &MxArray) -> Result<MxArray> {
+        input.addmm(&self.bias, &self.weight_t, None, None)
+    }
+}
+
 /// 2D convolution in MLX OHWI weight layout `[O, kH, kW, I]`.
 struct Vae21Conv2d {
     weight: MxArray,
@@ -715,19 +745,25 @@ impl Vae21Conv2d {
         )
     }
 
-    /// Forward pass fused with `clamp(-1.0, 1.0)` (used by decoder `conv_out` `144 -> 4`).
-    fn forward_clamped_unit(&self, x_nhwc: &MxArray) -> Result<MxArray> {
+    /// Forward pass for small output-channel 3×3 convs (`1 <= C_out <= 32`, e.g. decoder
+    /// `conv_out` `144 -> 4`) via AOT Metal 4 NAX with optional fused `clamp(-1.0, 1.0)`.
+    fn forward_small_out(&self, x_nhwc: &MxArray, clamp_unit: bool) -> Result<MxArray> {
         if let Some(out) = try_metal_conv2d_3x3_small_out_nax(
             x_nhwc,
             &self.weight,
             self.bias.as_ref(),
             self.stride,
             self.padding,
-            true,
+            clamp_unit,
         )? {
             return Ok(out);
         }
-        self.forward(x_nhwc)?.clip(Some(-1.0), Some(1.0))
+        let out = self.forward(x_nhwc)?;
+        if clamp_unit {
+            out.clip(Some(-1.0), Some(1.0))
+        } else {
+            Ok(out)
+        }
     }
 }
 
@@ -824,17 +860,15 @@ impl QwenVae21AvgDown3D {
 
         // Fast path 3: temporal zero-pad + 2x2 spatial average interleaved into odd channels
         // (`down_blocks.1..3`: 96->192, 192->384, 384->768, ft=2, fs=2, out_c = 2 * in_c).
+        // Zero-pads axis -1 directly (avoiding a separate `zeros` allocation + 2-input `stack`).
         if self.factor_t == 2 && self.factor_s == 2 && self.out_channels == 2 * self.in_channels {
             let avg = x
                 .reshape(&[b, h / 2, 2, w / 2, 2, in_c])?
                 .mean(Some(&[2, 4]), Some(false))?;
-            let zeros = MxArray::zeros(&[b, h / 2, w / 2, in_c], Some(avg.dtype()?))?;
-            return MxArray::stack(vec![&zeros, &avg], Some(-1))?.reshape(&[
-                b,
-                h / 2,
-                w / 2,
-                self.out_channels as i64,
-            ]);
+            return avg
+                .reshape(&[b, h / 2, w / 2, in_c, 1])?
+                .pad(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0], 0.0)?
+                .reshape(&[b, h / 2, w / 2, self.out_channels as i64]);
         }
 
         // General exact NHWC fallback for arbitrary valid (in_c, out_c, factor_t, factor_s).
@@ -991,7 +1025,7 @@ struct QwenVae21ResBlock {
     conv1: Vae21Conv2d,
     norm2: QwenVae21RmsNorm,
     conv2: Vae21Conv2d,
-    shortcut: Option<Linear>,
+    shortcut: Option<Vae21Linear>,
 }
 
 impl QwenVae21ResBlock {
@@ -1246,9 +1280,13 @@ fn chunked_sdpa_exact(
 /// Single-head spatial self-attention block used in encoder (`D = 768`) and decoder (`D = 1152`) mid blocks.
 struct QwenVae21AttentionBlock {
     norm: QwenVae21RmsNorm,
-    to_qkv: Linear,
-    proj: Linear,
+    to_qkv: Vae21Linear,
+    proj: Vae21Linear,
     channels: i64,
+    /// Compute dtype for `to_qkv -> SDPA -> proj`. In `Vae21Precision::Hybrid`, decoder mid-block
+    /// attention runs in `BFloat16` (unlocking `qwen_image_sdpa_d1152_nax_bf16`) on the O(1)
+    /// `RMSNorm` activations while `norm` and the residual highway remain `Float32`.
+    compute_dtype: DType,
 }
 
 impl QwenVae21AttentionBlock {
@@ -1276,7 +1314,16 @@ impl QwenVae21AttentionBlock {
             ));
         }
 
-        let qkv = self.to_qkv.forward(norm_x)?; // [B, H, W, 3 * C]
+        let orig_dtype = norm_x.dtype()?;
+        let attn_in_owned;
+        let attn_in = if orig_dtype != self.compute_dtype {
+            attn_in_owned = norm_x.astype(self.compute_dtype)?;
+            &attn_in_owned
+        } else {
+            norm_x
+        };
+
+        let qkv = self.to_qkv.forward(attn_in)?; // [B, H, W, 3 * C]
         let n = h * w;
         let qkv_flat = qkv.reshape(&[b, 1, n, 3 * c])?;
         let parts = qkv_flat.split(3, Some(-1))?;
@@ -1313,7 +1360,12 @@ impl QwenVae21AttentionBlock {
         };
 
         let attn_nhwc = attn.reshape(&[b, h, w, c])?;
-        self.proj.forward(&attn_nhwc)
+        let out = self.proj.forward(&attn_nhwc)?;
+        if out.dtype()? != orig_dtype {
+            out.astype(orig_dtype)
+        } else {
+            Ok(out)
+        }
     }
 
     #[cfg(test)]
@@ -1324,23 +1376,63 @@ impl QwenVae21AttentionBlock {
     }
 }
 
+/// Shared 4-phase 2×2 direct convolution helper for exact `Conv3x3(Nearest2x(x), W, pad=1) + bias`.
+/// Avoids both the 4×-larger nearest-neighbor buffer and MLX's 3×3 Winograd transform.
+fn forward_upsample2x_4phase(
+    x: &MxArray,
+    phases: [&MxArray; 4],
+    bias: Option<&MxArray>,
+) -> Result<MxArray> {
+    let shape = x.shape()?;
+    let (b, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
+    let c_out = phases[0].shape_at(0)?;
+    let xp = x.pad(&[0, 0, 1, 1, 1, 1, 0, 0], 0.0)?;
+    let x00 = xp.slice(&[0, 0, 0, 0], &[b, h + 1, w + 1, c])?;
+    let x01 = xp.slice(&[0, 0, 1, 0], &[b, h + 1, w + 2, c])?;
+    let x10 = xp.slice(&[0, 1, 0, 0], &[b, h + 2, w + 1, c])?;
+    let x11 = xp.slice(&[0, 1, 1, 0], &[b, h + 2, w + 2, c])?;
+    let y0 = conv2d_forward(&x00, phases[0], None, (1, 1), (0, 0), (1, 1), 1)?;
+    let y1 = conv2d_forward(&x01, phases[1], None, (1, 1), (0, 0), (1, 1), 1)?;
+    let y2 = conv2d_forward(&x10, phases[2], None, (1, 1), (0, 0), (1, 1), 1)?;
+    let y3 = conv2d_forward(&x11, phases[3], None, (1, 1), (0, 0), (1, 1), 1)?;
+    let top = MxArray::stack(vec![&y0, &y1], Some(3))?.reshape(&[b, h, 2 * w, c_out])?;
+    let bot = MxArray::stack(vec![&y2, &y3], Some(3))?.reshape(&[b, h, 2 * w, c_out])?;
+    let out = MxArray::stack(vec![&top, &bot], Some(2))?.reshape(&[b, 2 * h, 2 * w, c_out])?;
+    match bias {
+        Some(b_arr) => out.add(b_arr),
+        None => Ok(out),
+    }
+}
+
+/// Resident weight representation for [`QwenVae21Resample::Upsample`].
+/// Drops the unfolded 3×3 `conv.weight` whenever 4-phase weights are populated to save VAE RAM.
+enum UpsampleWeights {
+    /// Standard Nearest2x + 3×3 OHWI conv (fallback when neither NAX nor 4-phase folding applies).
+    Conv(Vae21Conv2d),
+    /// Pre-folded 4-phase `[4, C_out, 2, 2, C_in]` BF16 weights for Metal 4 NAX
+    /// (`qwen_image_upsample2x_conv2d_3x3_nax_bf16`), with 4-phase direct conv fallback.
+    NaxBf16 {
+        w_phases: MxArray,
+        bias: Option<MxArray>,
+    },
+    /// Pre-folded 4-phase `[C_out, 2, 2, C_in]` weights (FP32 or BF16) for large-resolution
+    /// upsamplers (`up_blocks[3]`, `H/2 -> H`), avoiding MLX's 3×3 Winograd scratch and error.
+    FourPhase {
+        phases: [MxArray; 4],
+        bias: Option<MxArray>,
+    },
+}
+
 /// Spatial downsampling or upsampling block for `T = 1` (temporal `time_conv` ignored).
 enum QwenVae21Resample {
     /// Asymmetric zero-pad `(bottom=1, right=1)` + `Conv2d(C, C, k=3, stride=2, pad=0)`.
     Downsample(Vae21Conv2d),
     /// Nearest-neighbor 2× upsample + `Conv2d(C, C, k=3, stride=1, pad=1)`.
-    Upsample {
-        conv: Vae21Conv2d,
-        /// Pre-folded 4-phase `[4, C_out, 2, 2, C_in]` BF16 weights on Metal 4 NAX.
-        w_phases: Option<MxArray>,
-        /// Pre-folded 4-phase `[C_out, 2, 2, C_in]` FP32 weights for large-resolution FP32
-        /// upsamplers (`up_blocks[3]`, `H/2 -> H`), avoiding MLX's multi-GB FP32 Winograd scratch.
-        f32_phases: Option<[MxArray; 4]>,
-    },
+    Upsample(UpsampleWeights),
 }
 
 impl QwenVae21Resample {
-    fn upsample(conv: Vae21Conv2d, use_f32_4phase: bool) -> Result<Self> {
+    fn upsample(conv: Vae21Conv2d, use_4phase: bool) -> Result<Self> {
         let w_dtype = conv.weight.dtype()?;
         let w_shape = conv.weight.shape()?;
         let is_3x3_s1_p1 = conv.stride == (1, 1)
@@ -1348,7 +1440,7 @@ impl QwenVae21Resample {
             && w_shape.len() == 4
             && w_shape[1] == 3
             && w_shape[2] == 3;
-        let w_phases = if metal_ops_available()
+        if metal_ops_available()
             && caps().metal_nax
             && is_3x3_s1_p1
             && w_dtype == DType::BFloat16
@@ -1357,20 +1449,31 @@ impl QwenVae21Resample {
             && w_shape[3] >= 32
             && w_shape[3] % 32 == 0
         {
-            Some(fold_upsample2x_conv3x3_phases(&conv.weight)?)
-        } else {
-            None
-        };
-        let f32_phases = if use_f32_4phase && is_3x3_s1_p1 && w_dtype == DType::Float32 {
-            Some(fold_upsample2x_conv3x3_phases_f32(&conv.weight)?)
-        } else {
-            None
-        };
-        Ok(QwenVae21Resample::Upsample {
-            conv,
-            w_phases,
-            f32_phases,
-        })
+            let w_phases = fold_upsample2x_conv3x3_phases(&conv.weight)?;
+            return Ok(QwenVae21Resample::Upsample(UpsampleWeights::NaxBf16 {
+                w_phases,
+                bias: conv.bias,
+            }));
+        }
+        if use_4phase && is_3x3_s1_p1 {
+            let phases_f32 = fold_upsample2x_conv3x3_phases_f32(&conv.weight)?;
+            let phases = if w_dtype == DType::Float32 {
+                phases_f32
+            } else {
+                let [p0, p1, p2, p3] = phases_f32;
+                [
+                    p0.astype(w_dtype)?,
+                    p1.astype(w_dtype)?,
+                    p2.astype(w_dtype)?,
+                    p3.astype(w_dtype)?,
+                ]
+            };
+            return Ok(QwenVae21Resample::Upsample(UpsampleWeights::FourPhase {
+                phases,
+                bias: conv.bias,
+            }));
+        }
+        Ok(QwenVae21Resample::Upsample(UpsampleWeights::Conv(conv)))
     }
 
     fn forward(&self, x: &MxArray) -> Result<MxArray> {
@@ -1380,11 +1483,7 @@ impl QwenVae21Resample {
                 let padded = x.pad(&[0, 0, 0, 1, 0, 1, 0, 0], 0.0)?;
                 conv.forward(&padded)
             }
-            QwenVae21Resample::Upsample {
-                conv,
-                w_phases,
-                f32_phases,
-            } => {
+            QwenVae21Resample::Upsample(weights) => {
                 let shape = x.shape()?;
                 if shape.len() != 4 {
                     return Err(Error::new(
@@ -1395,46 +1494,36 @@ impl QwenVae21Resample {
                         ),
                     ));
                 }
-                if let Some(wp) = w_phases
-                    && let Some(out) =
-                        try_metal_upsample2x_conv2d_3x3_nax(x, wp, conv.bias.as_ref())?
-                {
-                    return Ok(out);
+                match weights {
+                    UpsampleWeights::NaxBf16 { w_phases, bias } => {
+                        if let Some(out) =
+                            try_metal_upsample2x_conv2d_3x3_nax(x, w_phases, bias.as_ref())?
+                        {
+                            return Ok(out);
+                        }
+                        // Exact 4-phase direct conv fallback sliced from `w_phases [4, C_out, 2, 2, C_in]`.
+                        let wp_shape = w_phases.shape()?;
+                        let phase_shape = [wp_shape[1], wp_shape[2], wp_shape[3], wp_shape[4]];
+                        let p0 = w_phases.slice_axis(0, 0, 1)?.reshape(&phase_shape)?;
+                        let p1 = w_phases.slice_axis(0, 1, 2)?.reshape(&phase_shape)?;
+                        let p2 = w_phases.slice_axis(0, 2, 3)?.reshape(&phase_shape)?;
+                        let p3 = w_phases.slice_axis(0, 3, 4)?.reshape(&phase_shape)?;
+                        forward_upsample2x_4phase(x, [&p0, &p1, &p2, &p3], bias.as_ref())
+                    }
+                    UpsampleWeights::FourPhase { phases, bias } => forward_upsample2x_4phase(
+                        x,
+                        [&phases[0], &phases[1], &phases[2], &phases[3]],
+                        bias.as_ref(),
+                    ),
+                    UpsampleWeights::Conv(conv) => {
+                        let (b, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
+                        let up = x
+                            .reshape(&[b, h, 1, w, 1, c])?
+                            .broadcast_to(&[b, h, 2, w, 2, c])?
+                            .reshape(&[b, 2 * h, 2 * w, c])?;
+                        conv.forward(&up)
+                    }
                 }
-                let (b, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
-                if let Some(phases) = f32_phases
-                    && x.dtype()? == DType::Float32
-                {
-                    let c_out = conv.weight.shape_at(0)?;
-                    let xp = x.pad(&[0, 0, 1, 1, 1, 1, 0, 0], 0.0)?;
-                    let x00 = xp.slice(&[0, 0, 0, 0], &[b, h + 1, w + 1, c])?;
-                    let x01 = xp.slice(&[0, 0, 1, 0], &[b, h + 1, w + 2, c])?;
-                    let x10 = xp.slice(&[0, 1, 0, 0], &[b, h + 2, w + 1, c])?;
-                    let x11 = xp.slice(&[0, 1, 1, 0], &[b, h + 2, w + 2, c])?;
-                    let y0 = conv2d_forward(&x00, &phases[0], None, (1, 1), (0, 0), (1, 1), 1)?;
-                    let y1 = conv2d_forward(&x01, &phases[1], None, (1, 1), (0, 0), (1, 1), 1)?;
-                    let y2 = conv2d_forward(&x10, &phases[2], None, (1, 1), (0, 0), (1, 1), 1)?;
-                    let y3 = conv2d_forward(&x11, &phases[3], None, (1, 1), (0, 0), (1, 1), 1)?;
-                    let top =
-                        MxArray::stack(vec![&y0, &y1], Some(3))?.reshape(&[b, h, 2 * w, c_out])?;
-                    let bot =
-                        MxArray::stack(vec![&y2, &y3], Some(3))?.reshape(&[b, h, 2 * w, c_out])?;
-                    let out = MxArray::stack(vec![&top, &bot], Some(2))?.reshape(&[
-                        b,
-                        2 * h,
-                        2 * w,
-                        c_out,
-                    ])?;
-                    return match conv.bias.as_ref() {
-                        Some(bias) => out.add(bias),
-                        None => Ok(out),
-                    };
-                }
-                let up = x
-                    .reshape(&[b, h, 1, w, 1, c])?
-                    .broadcast_to(&[b, h, 2, w, 2, c])?
-                    .reshape(&[b, 2 * h, 2 * w, c])?;
-                conv.forward(&up)
             }
         }
     }
@@ -1557,17 +1646,23 @@ struct QwenVae21ResidualUpBlock {
     resnets: Vec<QwenVae21ResBlock>,
     upsampler: Option<QwenVae21Resample>,
     avg_shortcut: Option<QwenVae21DupUp3D>,
+    /// Optional dtype transition right before `upsampler` + `avg_shortcut`. In `Hybrid` mode,
+    /// `up_blocks[3]` casts `h` and `x` from `Float32 -> BFloat16` before the 2× spatial upsample
+    /// (4× smaller cast) so `up_blocks[3].upsampler` runs on `qwen_image_upsample2x_conv2d_3x3_nax_bf16`
+    /// and `DupUp3D` + add stay in `BFloat16`, halving full-resolution activation RAM.
+    post_dtype: Option<DType>,
 }
 
 impl QwenVae21ResidualUpBlock {
     fn forward_with_next(
         &self,
         x: &MxArray,
+        pre_act: Option<&MxArray>,
         next_norm: Option<(&QwenVae21RmsNorm, bool, bool)>,
     ) -> Result<(Option<MxArray>, Option<MxArray>)> {
         let has_post_op = self.upsampler.is_some() || self.avg_shortcut.is_some();
         let mut h_opt = Some(x.clone());
-        let mut cur_pre_act: Option<MxArray> = None;
+        let mut cur_pre_act: Option<MxArray> = pre_act.cloned();
 
         for (i, res) in self.resnets.iter().enumerate() {
             let is_last = i + 1 == self.resnets.len();
@@ -1591,18 +1686,37 @@ impl QwenVae21ResidualUpBlock {
             let mut h = h_opt.ok_or_else(|| {
                 Error::from_reason("QwenVae21ResidualUpBlock: missing h before upsampler")
             })?;
+            let x_post_owned;
+            let x_post = if let Some(target_dt) = self.post_dtype {
+                if h.dtype()? != target_dt {
+                    h = h.astype(target_dt)?;
+                }
+                if x.dtype()? != target_dt {
+                    x_post_owned = x.astype(target_dt)?;
+                    &x_post_owned
+                } else {
+                    x
+                }
+            } else {
+                x
+            };
             if let Some(ref up) = self.upsampler {
                 h = up.forward(&h)?;
             }
-            if let Some(ref sc) = self.avg_shortcut {
-                let shortcut = sc.forward(x)?;
-                h = h.add(&shortcut)?;
-            }
+            let shortcut_opt = match self.avg_shortcut {
+                Some(ref sc) => Some(sc.forward(x_post)?),
+                None => None,
+            };
             match next_norm {
-                None => Ok((Some(h), None)),
+                None => {
+                    if let Some(ref shortcut) = shortcut_opt {
+                        h = h.add(shortcut)?;
+                    }
+                    Ok((Some(h), None))
+                }
                 Some((norm, apply_silu, emit_h)) => {
                     let (h_out, norm_out) =
-                        norm.forward_fused(&h, None, None, apply_silu, emit_h)?;
+                        norm.forward_fused(&h, None, shortcut_opt.as_ref(), apply_silu, emit_h)?;
                     Ok((h_out, Some(norm_out)))
                 }
             }
@@ -1618,32 +1732,57 @@ struct QwenVae21Decoder {
     up_blocks: Vec<QwenVae21ResidualUpBlock>,
     norm_out: QwenVae21RmsNorm,
     conv_out: Vae21Conv2d,
-    /// Compute dtype for the final full-resolution stage (`up_blocks[last]`, `norm_out`, `conv_out`).
-    /// In hybrid precision mode this is `BFloat16` while `conv_in..up_blocks[last-1]` run in `Float32`.
+    /// Compute dtype for the final full-resolution stage (`up_blocks[3].upsampler`,
+    /// `up_blocks[last]`, `norm_out`, `conv_out`). In hybrid precision mode this is `BFloat16`
+    /// while `conv_in..up_blocks[last-1]` resnets run in `Float32`.
     final_stage_dtype: DType,
 }
 
 impl QwenVae21Decoder {
     fn forward(&self, z: &MxArray, clamp_unit: bool) -> Result<MxArray> {
         // Fuse conv_in bias + mid_block.res0.norm1 + SiLU (emit h0 for res0 residual).
-        let c_in_raw = self.conv_in.forward_without_bias(z)?;
-        let (h0_opt, mid_pre_act) = self.mid_block.res0.norm1.forward_fused(
-            &c_in_raw,
+        // When `conv_in` routes through Metal 4 NAX BF16 (e.g. Uniform BF16 at <1K), fuse bias
+        // directly in the NAX epilogue so `h0 = c_in` avoids an extra copy inside RMSNorm.
+        let (h0, mid_pre_act) = if let Some(c_in) = try_metal_conv2d_3x3_nax(
+            z,
+            &self.conv_in.weight,
             self.conv_in.bias.as_ref(),
             None,
-            true,
-            true,
-        )?;
-        let h0 =
-            h0_opt.ok_or_else(|| Error::from_reason("QwenVae21Decoder: missing conv_in h0"))?;
+            self.conv_in.stride,
+            self.conv_in.padding,
+        )? {
+            let pre_act = self.mid_block.res0.norm1.forward_silu(&c_in)?;
+            (c_in, pre_act)
+        } else {
+            let c_in_raw = self.conv_in.forward_without_bias(z)?;
+            let (h0_opt, pre_act) = self.mid_block.res0.norm1.forward_fused(
+                &c_in_raw,
+                self.conv_in.bias.as_ref(),
+                None,
+                true,
+                true,
+            )?;
+            let h0 =
+                h0_opt.ok_or_else(|| Error::from_reason("QwenVae21Decoder: missing conv_in h0"))?;
+            (h0, pre_act)
+        };
 
-        let (mut h_opt, _) = self
-            .mid_block
-            .forward_with_next(&h0, Some(&mid_pre_act), None)?;
+        // Fuse `decoder.mid_block.res1` conv2 bias + residual into `up_blocks[0].resnets[0].norm1`
+        // + SiLU when `up_blocks[0]` runs in the same dtype as `mid_block`.
+        let first_up_norm = self
+            .up_blocks
+            .first()
+            .filter(|_| self.up_blocks.len() > 1 || h0.dtype().ok() == Some(self.final_stage_dtype))
+            .and_then(|stage| stage.resnets.first())
+            .map(|res| (&res.norm1, true, true));
+        let (mut h_opt, mut first_up_pre_act) =
+            self.mid_block
+                .forward_with_next(&h0, Some(&mid_pre_act), first_up_norm)?;
 
         let mut pre_out_opt: Option<MxArray> = None;
         for (i, stage) in self.up_blocks.iter().enumerate() {
             let is_last_stage = i + 1 == self.up_blocks.len();
+            let stage_pre_act = first_up_pre_act.take();
             let h_in = h_opt
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("QwenVae21Decoder: missing stage input"))?;
@@ -1658,16 +1797,19 @@ impl QwenVae21Decoder {
                 // Final stage (`up_blocks[4]`, 288->144, no upsampler/shortcut):
                 // fuse last ResBlock conv2 bias + residual + decoder.norm_out + SiLU (emit_h = false)
                 // to skip materializing the full-resolution residual tensor!
-                let (_, pre_out) =
-                    stage.forward_with_next(stage_in, Some((&self.norm_out, true, false)))?;
+                let (_, pre_out) = stage.forward_with_next(
+                    stage_in,
+                    stage_pre_act.as_ref(),
+                    Some((&self.norm_out, true, false)),
+                )?;
                 pre_out_opt = pre_out;
             } else {
-                let (next_h, _) = stage.forward_with_next(h_in, None)?;
+                let (next_h, _) = stage.forward_with_next(h_in, stage_pre_act.as_ref(), None)?;
                 let mut next_h = next_h.ok_or_else(|| {
                     Error::from_reason("QwenVae21Decoder: missing upsample stage output")
                 })?;
-                // If the next stage is the final full-res BF16 stage, cast before flushing so
-                // MLX fuses the cast and immediately recycles the FP32 up_blocks[3] buffer.
+                // If the next stage is the final full-res BF16 stage and `stage` did not already
+                // transition via `post_dtype`, cast before flushing to recycle the FP32 buffer.
                 if i + 2 == self.up_blocks.len() && next_h.dtype()? != self.final_stage_dtype {
                     next_h = next_h.astype(self.final_stage_dtype)?;
                 }
@@ -1695,11 +1837,7 @@ impl QwenVae21Decoder {
             }
         };
 
-        if clamp_unit {
-            self.conv_out.forward_clamped_unit(&pre_out)
-        } else {
-            self.conv_out.forward(&pre_out)
-        }
+        self.conv_out.forward_small_out(&pre_out, clamp_unit)
     }
 }
 
@@ -1712,12 +1850,15 @@ pub enum Vae21Precision {
     Uniform(DType),
     /// Optimal mixed precision for official FP32 checkpoints:
     /// - Encoder + `quant_conv`: `BFloat16` (activations <= ~160, cos > 0.9998 vs FP32; unlocks NAX).
-    /// - Decoder `post_quant_conv`, `conv_in`, `mid_block`, `up_blocks[0..last-1]`: `Float32`
-    ///   (transparent RGBA backgrounds amplify the residual stream through `up2..up3` to ~3.6M,
-    ///   where BF16 causes alpha specks and row-0 smudges).
-    /// - Decoder `up_blocks[last]` (full-res `H×W`, `288->144`, `144->144`) + `norm_out` + `conv_out`:
-    ///   `BFloat16` (59+ dB PSNR, 0 alpha flips vs full FP32; unlocks full-res Metal 4 NAX kernels
-    ///   and halves full-res activation RAM).
+    /// - Decoder `post_quant_conv`, `conv_in`, `mid_block` resnets + `attn.norm`, and
+    ///   `up_blocks[0..last-1]` resnets: `Float32` (preserves the high-magnitude residual highway).
+    /// - Decoder `mid_block.attn` (`to_qkv -> SDPA -> proj`): `BFloat16` on the O(1) `RMSNorm`
+    ///   output (unlocks `qwen_image_sdpa_d1152_nax_bf16`, eliminating the 64 MiB score matrix at 1K
+    ///   and 6,000-op chunked SDPA at 2K untiled, while keeping `h0` FP32).
+    /// - Decoder `up_blocks[last-1].upsampler` + `avg_shortcut` (`512->1024`, 288ch) +
+    ///   `up_blocks[last]` (full-res `H×W`, `288->144`, `144->144`) + `norm_out` + `conv_out`:
+    ///   `BFloat16` direct 4-phase / NAX (58+ dB PSNR, 0 alpha specks vs FP32; unlocks full-res
+    ///   Metal 4 NAX kernels and halves full-res activation RAM).
     ///
     /// For non-FP32 checkpoints (e.g. pre-cast BF16 SafeTensors), falls back to native dtype.
     Hybrid,
@@ -1791,13 +1932,21 @@ impl WeightLoader21 {
         self.dtype = dtype;
     }
 
-    fn finish_eval(self) -> Result<()> {
-        drop(self.tensors);
+    fn flush_eval(&mut self) -> Result<()> {
         if !self.pending_eval.is_empty() {
             let refs: Vec<&MxArray> = self.pending_eval.iter().collect();
             MxArray::eval_arrays_with_context(&refs, "qwen_image_21_vae_weights")?;
-            crate::array::memory::synchronize_checked("qwen_image_21_vae_weights")?;
+            self.pending_eval.clear();
         }
+        Ok(())
+    }
+
+    fn finish_eval(mut self) -> Result<()> {
+        self.tensors.clear();
+        self.tensors.shrink_to_fit();
+        self.flush_eval()?;
+        crate::array::memory::synchronize_checked("qwen_image_21_vae_weights")?;
+        clear_cache();
         Ok(())
     }
 
@@ -1850,14 +1999,110 @@ impl WeightLoader21 {
         Ok(conv)
     }
 
+    /// Load a decoder 2× upsampler 3×3 convolution, folding 4-phase weights directly from FP32
+    /// precision when applicable and dropping the unfolded 3×3 weight so only the surviving
+    /// resident weight tensor(s) are materialized.
+    fn load_upsampler(
+        &mut self,
+        prefix: &str,
+        channels: usize,
+        use_4phase: bool,
+    ) -> Result<QwenVae21Resample> {
+        let w = self.take(&format!("{prefix}.weight"))?;
+        let b = self.take(&format!("{prefix}.bias"))?;
+        let src_is_f32 = w.dtype()? == DType::Float32;
+        let conv = Vae21Conv2d::from_pytorch_4d(
+            &w,
+            Some(&b),
+            Some(channels),
+            Some(channels),
+            (1, 1),
+            (1, 1),
+            if src_is_f32 && self.dtype == DType::BFloat16 {
+                DType::Float32
+            } else {
+                self.dtype
+            },
+        )?;
+        let resample = if src_is_f32 && self.dtype == DType::BFloat16 {
+            let bias_bf16 = conv
+                .bias
+                .map(|b_arr| b_arr.astype(DType::BFloat16))
+                .transpose()?;
+            let w_shape = conv.weight.shape()?;
+            let is_3x3 = w_shape.len() == 4 && w_shape[1] == 3 && w_shape[2] == 3;
+            if metal_ops_available()
+                && caps().metal_nax
+                && is_3x3
+                && w_shape[0] >= 32
+                && w_shape[0] % 32 == 0
+                && w_shape[3] >= 32
+                && w_shape[3] % 32 == 0
+            {
+                let w_phases = fold_upsample2x_conv3x3_phases(&conv.weight)?;
+                QwenVae21Resample::Upsample(UpsampleWeights::NaxBf16 {
+                    w_phases,
+                    bias: bias_bf16,
+                })
+            } else if use_4phase && is_3x3 {
+                let [p0, p1, p2, p3] = fold_upsample2x_conv3x3_phases_f32(&conv.weight)?;
+                QwenVae21Resample::Upsample(UpsampleWeights::FourPhase {
+                    phases: [
+                        p0.astype(DType::BFloat16)?,
+                        p1.astype(DType::BFloat16)?,
+                        p2.astype(DType::BFloat16)?,
+                        p3.astype(DType::BFloat16)?,
+                    ],
+                    bias: bias_bf16,
+                })
+            } else {
+                let conv_bf16 = Vae21Conv2d {
+                    weight: conv.weight.astype(DType::BFloat16)?,
+                    bias: bias_bf16,
+                    stride: conv.stride,
+                    padding: conv.padding,
+                };
+                QwenVae21Resample::Upsample(UpsampleWeights::Conv(conv_bf16))
+            }
+        } else {
+            QwenVae21Resample::upsample(conv, use_4phase)?
+        };
+
+        if let QwenVae21Resample::Upsample(ref weights) = resample {
+            match weights {
+                UpsampleWeights::Conv(c) => {
+                    self.pending_eval.push(c.weight.clone());
+                    if let Some(ref bias) = c.bias {
+                        self.pending_eval.push(bias.clone());
+                    }
+                }
+                UpsampleWeights::NaxBf16 { w_phases, bias } => {
+                    self.pending_eval.push(w_phases.clone());
+                    if let Some(b_arr) = bias {
+                        self.pending_eval.push(b_arr.clone());
+                    }
+                }
+                UpsampleWeights::FourPhase { phases, bias } => {
+                    for p in phases {
+                        self.pending_eval.push(p.clone());
+                    }
+                    if let Some(b_arr) = bias {
+                        self.pending_eval.push(b_arr.clone());
+                    }
+                }
+            }
+        }
+        Ok(resample)
+    }
+
     /// Load a PyTorch 4D 1×1 convolution (`[O, I, 1, 1]`, bias `[O]`) directly as a
-    /// pre-transposed [`Linear`] layer for fast NHWC GEMM.
+    /// pre-transposed [`Vae21Linear`] layer (storing only `weight_t` + `bias`).
     fn load_conv1x1_as_linear(
         &mut self,
         prefix: &str,
         expected_in: usize,
         expected_out: usize,
-    ) -> Result<Linear> {
+    ) -> Result<Vae21Linear> {
         let w = self.take(&format!("{prefix}.weight"))?;
         let b = self.take(&format!("{prefix}.bias"))?;
         let shape = w.shape()?;
@@ -1884,6 +2129,7 @@ impl WeightLoader21 {
         if w_2d.dtype()? != self.dtype {
             w_2d = w_2d.astype(self.dtype)?;
         }
+        let weight_t = w_2d.transpose(Some(&[1, 0]))?;
         let b_shape = b.shape()?;
         if b_shape.len() != 1 || b_shape[0] != out_c {
             return Err(Error::new(
@@ -1900,12 +2146,12 @@ impl WeightLoader21 {
         } else {
             b
         };
-        let linear = Linear::from_weights(&w_2d, Some(&b_cast))?;
-        self.pending_eval.push(linear.weight_ref().clone());
-        self.pending_eval.push(linear.weight_t_ref().clone());
-        if let Some(bias) = linear.bias_ref() {
-            self.pending_eval.push(bias.clone());
-        }
+        let linear = Vae21Linear {
+            weight_t,
+            bias: b_cast,
+        };
+        self.pending_eval.push(linear.weight_t.clone());
+        self.pending_eval.push(linear.bias.clone());
         Ok(linear)
     }
 
@@ -1937,22 +2183,36 @@ impl WeightLoader21 {
         &mut self,
         prefix: &str,
         channels: usize,
+        compute_dtype: DType,
     ) -> Result<QwenVae21AttentionBlock> {
         let norm = self.load_rms_norm(&format!("{prefix}.norm.gamma"), channels)?;
+        let prev_dtype = self.dtype;
+        self.dtype = compute_dtype;
         let to_qkv =
             self.load_conv1x1_as_linear(&format!("{prefix}.to_qkv"), channels, channels * 3)?;
         let proj = self.load_conv1x1_as_linear(&format!("{prefix}.proj"), channels, channels)?;
+        self.dtype = prev_dtype;
         Ok(QwenVae21AttentionBlock {
             norm,
             to_qkv,
             proj,
             channels: channels as i64,
+            compute_dtype,
         })
     }
 
-    fn load_mid_block(&mut self, prefix: &str, channels: usize) -> Result<QwenVae21MidBlock> {
+    fn load_mid_block(
+        &mut self,
+        prefix: &str,
+        channels: usize,
+        attn_compute_dtype: DType,
+    ) -> Result<QwenVae21MidBlock> {
         let res0 = self.load_res_block(&format!("{prefix}.resnets.0"), channels, channels)?;
-        let attn = self.load_attention_block(&format!("{prefix}.attentions.0"), channels)?;
+        let attn = self.load_attention_block(
+            &format!("{prefix}.attentions.0"),
+            channels,
+            attn_compute_dtype,
+        )?;
         let res1 = self.load_res_block(&format!("{prefix}.resnets.1"), channels, channels)?;
         Ok(QwenVae21MidBlock { res0, attn, res1 })
     }
@@ -1965,8 +2225,8 @@ pub struct AutoencoderKLQwenImage21 {
     decoder_in_dtype: DType,
     encoder: QwenVae21Encoder,
     decoder: QwenVae21Decoder,
-    quant_conv: Linear,
-    post_quant_conv: Linear,
+    quant_conv: Vae21Linear,
+    post_quant_conv: Vae21Linear,
     /// Per-channel latent mean `[1, 1, 1, z_dim]` in `Float32`.
     latents_mean: MxArray,
     /// Per-channel latent std `[1, 1, 1, z_dim]` in `Float32`.
@@ -1977,10 +2237,10 @@ impl AutoencoderKLQwenImage21 {
     /// Load `AutoencoderKLQwenImage21` weights from a Diffusers/Unsloth SafeTensors file.
     ///
     /// Defaults FP32 checkpoints (`Qwen/Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors`)
-    /// to [`Vae21Precision::Hybrid`] (BF16 encoder, FP32 decoder `in..up_blocks[3]` to preserve the
-    /// ~3.6M transparent-background residual highway without alpha specks, and BF16 Metal 4 NAX
-    /// full-resolution `up_blocks[4] + norm_out + conv_out`). Override with
-    /// `MLX_QWEN_IMAGE_VAE_FP32=1` (full FP32) or `MLX_QWEN_IMAGE_VAE_BF16=1` (full BF16).
+    /// to [`Vae21Precision::Hybrid`] (BF16 encoder, FP32 decoder residual highway through
+    /// `up_blocks[3]` resnets, BF16 `decoder.mid_block.attn` unlocking `qwen_image_sdpa_d1152_nax_bf16`,
+    /// and BF16 4-phase/NAX `up_blocks[3].upsampler` + full-resolution `up_blocks[4] + norm_out + conv_out`).
+    /// Override with `MLX_QWEN_IMAGE_VAE_FP32=1` (full FP32) or `MLX_QWEN_IMAGE_VAE_BF16=1` (full BF16).
     pub fn from_safetensors<P: AsRef<Path>>(path: P, config: QwenImage21VaeConfig) -> Result<Self> {
         let tensors = load_safetensors_lazy(path.as_ref())?;
         let env_truthy = |name: &str| {
@@ -2043,14 +2303,28 @@ impl AutoencoderKLQwenImage21 {
             Vae21Precision::Native | Vae21Precision::Hybrid => None,
         };
         let mut loader = WeightLoader21::new(tensors, initial_dtype)?;
-        let (encoder_dtype, decoder_in_dtype, final_stage_dtype) = match precision {
-            Vae21Precision::Native => (loader.src_dtype, loader.src_dtype, loader.src_dtype),
-            Vae21Precision::Uniform(dt) => (dt, dt, dt),
-            Vae21Precision::Hybrid if loader.src_dtype == DType::Float32 => {
-                (DType::BFloat16, DType::Float32, DType::BFloat16)
-            }
-            Vae21Precision::Hybrid => (loader.src_dtype, loader.src_dtype, loader.src_dtype),
-        };
+        let (encoder_dtype, decoder_in_dtype, decoder_attn_dtype, final_stage_dtype) =
+            match precision {
+                Vae21Precision::Native => (
+                    loader.src_dtype,
+                    loader.src_dtype,
+                    loader.src_dtype,
+                    loader.src_dtype,
+                ),
+                Vae21Precision::Uniform(dt) => (dt, dt, dt, dt),
+                Vae21Precision::Hybrid if loader.src_dtype == DType::Float32 => (
+                    DType::BFloat16,
+                    DType::Float32,
+                    DType::BFloat16,
+                    DType::BFloat16,
+                ),
+                Vae21Precision::Hybrid => (
+                    loader.src_dtype,
+                    loader.src_dtype,
+                    loader.src_dtype,
+                    loader.src_dtype,
+                ),
+            };
 
         // ---------------- Encoder ----------------
         // dims = [base_dim * u for u in [1] + dim_mult] = [96, 96, 192, 384, 768, 768]
@@ -2109,7 +2383,8 @@ impl AutoencoderKLQwenImage21 {
         let enc_last_dim = *enc_dims
             .last()
             .ok_or_else(|| Error::from_reason("Encoder dims unexpectedly empty"))?;
-        let enc_mid_block = loader.load_mid_block("encoder.mid_block", enc_last_dim)?;
+        let enc_mid_block =
+            loader.load_mid_block("encoder.mid_block", enc_last_dim, encoder_dtype)?;
         let enc_norm_out = loader.load_rms_norm("encoder.norm_out.gamma", enc_last_dim)?;
         let enc_conv_out =
             loader.load_conv2d("encoder.conv_out", enc_last_dim, z_dim * 2, (1, 1), (1, 1))?;
@@ -2121,6 +2396,8 @@ impl AutoencoderKLQwenImage21 {
             norm_out: enc_norm_out,
             conv_out: enc_conv_out,
         };
+        // Materialize encoder weights before decoder so raw FP32 safetensors buffers recycle.
+        loader.flush_eval()?;
 
         // ---------------- Decoder ----------------
         // dims = [decoder_base_dim * u for u in [dim_mult[-1]] + dim_mult[::-1]]
@@ -2141,7 +2418,9 @@ impl AutoencoderKLQwenImage21 {
 
         let dec_conv_in =
             loader.load_conv2d("decoder.conv_in", z_dim, dec_dims[0], (1, 1), (1, 1))?;
-        let dec_mid_block = loader.load_mid_block("decoder.mid_block", dec_dims[0])?;
+        let dec_mid_block =
+            loader.load_mid_block("decoder.mid_block", dec_dims[0], decoder_attn_dtype)?;
+        loader.flush_eval()?;
 
         // temperal_upsample = temperal_downsample[::-1] = [true, true, true, false]
         let temperal_upsample: Vec<bool> =
@@ -2181,28 +2460,27 @@ impl AutoencoderKLQwenImage21 {
                 cur_in = stage_out;
             }
 
+            // For the penultimate stage (`up_blocks[last-1]`, e.g. `512->1024` @ 288ch) whose output
+            // feeds straight into `final_stage_dtype`, transition before the 2× spatial upsample so
+            // it hits `qwen_image_upsample2x_conv2d_3x3_nax_bf16` (or 4-phase direct BF16/FP32 conv
+            // without Winograd) and halves full-resolution activation RAM.
+            let is_penultimate = i + 2 == num_stages;
+            let upsampler_dtype = if is_penultimate {
+                final_stage_dtype
+            } else {
+                stage_dtype
+            };
+            let post_dtype = if up_flag && upsampler_dtype != stage_dtype {
+                Some(upsampler_dtype)
+            } else {
+                None
+            };
+
             let upsampler = if up_flag {
+                loader.set_dtype(upsampler_dtype);
                 let up_prefix = format!("decoder.up_blocks.{i}.upsampler.resample.1");
-                let conv = loader.load_conv2d(&up_prefix, stage_out, stage_out, (1, 1), (1, 1))?;
-                // Use 4-phase 2×2 folded conv for the largest FP32 upsampler (`up_blocks[last-2]`,
-                // e.g. `512->1024` @ 288ch) to eliminate MLX's multi-GB FP32 Winograd scratch.
-                let use_f32_4phase = i + 2 == num_stages && stage_dtype == DType::Float32;
-                let resample = QwenVae21Resample::upsample(conv, use_f32_4phase)?;
-                if let QwenVae21Resample::Upsample {
-                    ref w_phases,
-                    ref f32_phases,
-                    ..
-                } = resample
-                {
-                    if let Some(wp) = w_phases {
-                        loader.pending_eval.push(wp.clone());
-                    }
-                    if let Some(fps) = f32_phases {
-                        for p in fps {
-                            loader.pending_eval.push(p.clone());
-                        }
-                    }
-                }
+                let resample = loader.load_upsampler(&up_prefix, stage_out, is_penultimate)?;
+                loader.set_dtype(stage_dtype);
                 Some(resample)
             } else {
                 None
@@ -2212,7 +2490,9 @@ impl AutoencoderKLQwenImage21 {
                 resnets,
                 upsampler,
                 avg_shortcut,
+                post_dtype,
             });
+            loader.flush_eval()?;
         }
 
         loader.set_dtype(final_stage_dtype);
@@ -2563,6 +2843,10 @@ impl AutoencoderKLQwenImage21 {
         } else {
             latents_nhwc.clone()
         };
+        // `post_quant_conv` is a pointwise 1×1 projection: run it once on the full latent before
+        // tiling instead of recomputing it per tile with overlap duplication.
+        let z = self.post_quant_conv.forward(&z)?;
+        MxArray::eval_arrays_with_context(&[&z], "qwen_image_21_vae_tiled_post_quant")?;
 
         let scale = self.config.scale_factor_spatial as i64;
         let sample_h = h_lat * scale;
@@ -2571,6 +2855,21 @@ impl AutoencoderKLQwenImage21 {
         let blend_px = (tile_latent_min - tile_latent_stride) * scale;
         let num_rows = ((h_lat + tile_latent_stride - 1) / tile_latent_stride) as usize;
         let num_cols = ((w_lat + tile_latent_stride - 1) / tile_latent_stride) as usize;
+
+        // Precompute and cache vertical/horizontal feather ramps once outside the tile loop.
+        let v_ramps = if blend_px > 0 && num_rows > 1 {
+            Some(build_blend_ramps(blend_px, &[1, blend_px, 1, 1])?)
+        } else {
+            None
+        };
+        let h_ramps = if blend_px > 0 && num_cols > 1 {
+            Some(build_blend_ramps(blend_px, &[1, 1, blend_px, 1])?)
+        } else {
+            None
+        };
+        let v_ramps_ref = v_ramps.as_ref().map(|(wa, wb)| (wa, wb));
+        let h_ramps_ref = h_ramps.as_ref().map(|(wa, wb)| (wa, wb));
+        let clamp_in_conv_out = blend_px == 0;
 
         let mut prev_row: Option<Vec<MxArray>> = None;
         let mut result_rows: Vec<MxArray> = Vec::with_capacity(num_rows);
@@ -2587,14 +2886,20 @@ impl AutoencoderKLQwenImage21 {
             while j < w_lat {
                 let j_end = (j + tile_latent_min).min(w_lat);
                 let tile_z = z_row.slice_axis(2, j, j_end)?;
-                let tile_z = self.post_quant_conv.forward(&tile_z)?;
-                let mut tile = self.decoder.forward(&tile_z, false)?;
+                let mut tile = self.decoder.forward(&tile_z, clamp_in_conv_out)?;
 
-                if let Some(ref prev) = prev_row {
-                    tile = blend_v(&prev[col_idx], &tile, blend_px)?;
-                }
-                if col_idx > 0 {
-                    tile = blend_h(&cur_row[col_idx - 1], &tile, blend_px)?;
+                if blend_px > 0 {
+                    if let Some(ref prev) = prev_row {
+                        tile = blend_v_with_ramps(&prev[col_idx], &tile, blend_px, v_ramps_ref)?;
+                    }
+                    if col_idx > 0 {
+                        tile = blend_h_with_ramps(
+                            &cur_row[col_idx - 1],
+                            &tile,
+                            blend_px,
+                            h_ramps_ref,
+                        )?;
+                    }
                 }
 
                 // Evaluate each tile synchronously so only one tile's upsampling activations are
@@ -2606,13 +2911,15 @@ impl AutoencoderKLQwenImage21 {
                 let keep_w = t_shape[2].min(tile_sample_stride);
                 let kept = tile.slice_axis(1, 0, keep_h)?.slice_axis(2, 0, keep_w)?;
                 result_row.push(kept);
-                cur_row.push(tile);
+                if blend_px > 0 {
+                    cur_row.push(tile);
+                }
 
                 j += tile_latent_stride;
                 col_idx += 1;
             }
 
-            let row_img = if result_row.len() == 1 {
+            let mut row_img = if result_row.len() == 1 {
                 result_row.pop().ok_or_else(|| {
                     Error::from_reason("QwenImage21Vae: missing single decoded tile in row")
                 })?
@@ -2620,9 +2927,17 @@ impl AutoencoderKLQwenImage21 {
                 let refs: Vec<&MxArray> = result_row.iter().collect();
                 MxArray::concatenate_many(refs, Some(2))?
             };
+            // Clamp each finalized tile row before freeing row scratch so the stitched full-image
+            // output is already strictly in `[-1.0, 1.0]` without an extra full-image `clip` pass
+            // and full-image buffer allocation at the end.
+            if !clamp_in_conv_out {
+                row_img = row_img.clip(Some(-1.0), Some(1.0))?;
+            }
             MxArray::eval_arrays_with_context(&[&row_img], "qwen_image_21_vae_tile_row")?;
             result_rows.push(row_img);
-            prev_row = Some(cur_row);
+            if blend_px > 0 {
+                prev_row = Some(cur_row);
+            }
             clear_cache();
 
             i += tile_latent_stride;
@@ -2644,7 +2959,7 @@ impl AutoencoderKLQwenImage21 {
         if dec_shape[2] != sample_w {
             dec = dec.slice_axis(2, 0, sample_w)?;
         }
-        dec.clip(Some(-1.0), Some(1.0))
+        Ok(dec)
     }
 
     /// Decode **normalized** NHWC latents `[B, H_lat, W_lat, 64]` to an RGBA image
@@ -2665,12 +2980,29 @@ impl AutoencoderKLQwenImage21 {
     }
 }
 
-/// Vectorized NHWC vertical feather blend (`diffusers` `AutoencoderKLQwenImage21.blend_v`).
+/// Build linear feather ramp pair `(wa, wb)` for `extent` rows/cols:
+/// `wa[k] = 1 - k / extent`, `wb[k] = k / extent`.
+fn build_blend_ramps(extent: i64, shape: &[i64]) -> Result<(MxArray, MxArray)> {
+    let denom = extent as f32;
+    let weights_b: Vec<f32> = (0..extent).map(|k| (k as f32) / denom).collect();
+    let weights_a: Vec<f32> = (0..extent).map(|k| 1.0 - (k as f32) / denom).collect();
+    let wa = MxArray::from_float32(&weights_a, shape)?;
+    let wb = MxArray::from_float32(&weights_b, shape)?;
+    Ok((wa, wb))
+}
+
+/// Vectorized NHWC vertical feather blend (`diffusers` `AutoencoderKLQwenImage21.blend_v`),
+/// reusing precomputed `(wa, wb)` ramps when `extent == blend_extent`.
 ///
 /// Linearly blends the bottom `extent` rows of `above` (`[B, H_a, W, C]`) into the top `extent`
 /// rows of `below` (`[B, H_b, W, C]`), where `extent = min(H_a, H_b, blend_extent)`.
 /// At row `y in 0..extent`: `out[y] = above[-extent + y] * (1 - y / extent) + below[y] * (y / extent)`.
-fn blend_v(above: &MxArray, below: &MxArray, blend_extent: i64) -> Result<MxArray> {
+fn blend_v_with_ramps(
+    above: &MxArray,
+    below: &MxArray,
+    blend_extent: i64,
+    cached_ramps: Option<(&MxArray, &MxArray)>,
+) -> Result<MxArray> {
     let a_shape = above.shape()?;
     let b_shape = below.shape()?;
     let h_a = a_shape[1];
@@ -2695,13 +3027,16 @@ fn blend_v(above: &MxArray, below: &MxArray, blend_extent: i64) -> Result<MxArra
         b_head
     };
 
-    let denom = extent as f32;
-    let weights_b: Vec<f32> = (0..extent).map(|y| (y as f32) / denom).collect();
-    let weights_a: Vec<f32> = (0..extent).map(|y| 1.0 - (y as f32) / denom).collect();
-    let wb = MxArray::from_float32(&weights_b, &[1, extent, 1, 1])?;
-    let wa = MxArray::from_float32(&weights_a, &[1, extent, 1, 1])?;
+    let owned_ramps;
+    let (wa, wb) = match cached_ramps {
+        Some(ramps) if extent == blend_extent => ramps,
+        _ => {
+            owned_ramps = build_blend_ramps(extent, &[1, extent, 1, 1])?;
+            (&owned_ramps.0, &owned_ramps.1)
+        }
+    };
 
-    let blended_f32 = a_f32.mul(&wa)?.add(&b_f32.mul(&wb)?)?;
+    let blended_f32 = a_f32.mul(wa)?.add(&b_f32.mul(wb)?)?;
     let blended = if orig_dtype != DType::Float32 {
         blended_f32.astype(orig_dtype)?
     } else {
@@ -2716,12 +3051,23 @@ fn blend_v(above: &MxArray, below: &MxArray, blend_extent: i64) -> Result<MxArra
     }
 }
 
-/// Vectorized NHWC horizontal feather blend (`diffusers` `AutoencoderKLQwenImage21.blend_h`).
+#[cfg(test)]
+fn blend_v(above: &MxArray, below: &MxArray, blend_extent: i64) -> Result<MxArray> {
+    blend_v_with_ramps(above, below, blend_extent, None)
+}
+
+/// Vectorized NHWC horizontal feather blend (`diffusers` `AutoencoderKLQwenImage21.blend_h`),
+/// reusing precomputed `(wa, wb)` ramps when `extent == blend_extent`.
 ///
 /// Linearly blends the right `extent` columns of `left` (`[B, H, W_a, C]`) into the left `extent`
 /// columns of `right` (`[B, H, W_b, C]`), where `extent = min(W_a, W_b, blend_extent)`.
 /// At col `x in 0..extent`: `out[x] = left[-extent + x] * (1 - x / extent) + right[x] * (x / extent)`.
-fn blend_h(left: &MxArray, right: &MxArray, blend_extent: i64) -> Result<MxArray> {
+fn blend_h_with_ramps(
+    left: &MxArray,
+    right: &MxArray,
+    blend_extent: i64,
+    cached_ramps: Option<(&MxArray, &MxArray)>,
+) -> Result<MxArray> {
     let a_shape = left.shape()?;
     let b_shape = right.shape()?;
     let w_a = a_shape[2];
@@ -2746,13 +3092,16 @@ fn blend_h(left: &MxArray, right: &MxArray, blend_extent: i64) -> Result<MxArray
         b_head
     };
 
-    let denom = extent as f32;
-    let weights_b: Vec<f32> = (0..extent).map(|x| (x as f32) / denom).collect();
-    let weights_a: Vec<f32> = (0..extent).map(|x| 1.0 - (x as f32) / denom).collect();
-    let wb = MxArray::from_float32(&weights_b, &[1, 1, extent, 1])?;
-    let wa = MxArray::from_float32(&weights_a, &[1, 1, extent, 1])?;
+    let owned_ramps;
+    let (wa, wb) = match cached_ramps {
+        Some(ramps) if extent == blend_extent => ramps,
+        _ => {
+            owned_ramps = build_blend_ramps(extent, &[1, 1, extent, 1])?;
+            (&owned_ramps.0, &owned_ramps.1)
+        }
+    };
 
-    let blended_f32 = a_f32.mul(&wa)?.add(&b_f32.mul(&wb)?)?;
+    let blended_f32 = a_f32.mul(wa)?.add(&b_f32.mul(wb)?)?;
     let blended = if orig_dtype != DType::Float32 {
         blended_f32.astype(orig_dtype)?
     } else {
@@ -2765,6 +3114,11 @@ fn blend_h(left: &MxArray, right: &MxArray, blend_extent: i64) -> Result<MxArray
     } else {
         Ok(blended)
     }
+}
+
+#[cfg(test)]
+fn blend_h(left: &MxArray, right: &MxArray, blend_extent: i64) -> Result<MxArray> {
+    blend_h_with_ramps(left, right, blend_extent, None)
 }
 
 /// Decide whether `AutoencoderKLQwenImage21::decode_unnormalized` should use automatic spatial
@@ -3690,6 +4044,31 @@ mod tests {
         assert_eq!(vae_hybrid.encoder_dtype(), DType::BFloat16);
         assert_eq!(vae_hybrid.dtype(), DType::Float32);
         assert_eq!(vae_hybrid.final_stage_dtype(), DType::BFloat16);
+        assert_eq!(
+            vae_hybrid.decoder.mid_block.attn.compute_dtype,
+            DType::BFloat16
+        );
+        assert_eq!(
+            vae_hybrid
+                .decoder
+                .mid_block
+                .attn
+                .norm
+                .gamma
+                .dtype()
+                .unwrap(),
+            DType::Float32
+        );
+        assert_eq!(
+            vae_hybrid.decoder.up_blocks[3].post_dtype,
+            Some(DType::BFloat16)
+        );
+        assert!(matches!(
+            vae_hybrid.decoder.up_blocks[3].upsampler,
+            Some(QwenVae21Resample::Upsample(
+                UpsampleWeights::NaxBf16 { .. } | UpsampleWeights::FourPhase { .. }
+            ))
+        ));
 
         let rgba =
             MxArray::random_normal_seeded(&[1, 32, 32, 4], 0.0, 0.4, Some(DType::Float32), 910)
@@ -3853,6 +4232,16 @@ mod tests {
             assert!(
                 v.is_finite() && (-1.0..=1.0).contains(&v),
                 "tiled decoded value out of [-1, 1]: {v}"
+            );
+        }
+
+        // Non-overlapping tiled decode (`blend_px == 0`) fuses clamp in `conv_out`.
+        let tiled_no_overlap = vae.tiled_decode_unnormalized(&z, 2, 2).unwrap();
+        assert_eq!(tiled_no_overlap.shape().unwrap().as_ref(), &[1, 64, 80, 4]);
+        for &v in &tiled_no_overlap.to_float32_vec().unwrap() {
+            assert!(
+                v.is_finite() && (-1.0..=1.0).contains(&v),
+                "non-overlapping tiled decoded value out of [-1, 1]: {v}"
             );
         }
 

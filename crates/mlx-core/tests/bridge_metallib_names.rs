@@ -309,11 +309,11 @@ fn every_dflash2_attention_kernel_builds_a_pipeline() {
     assert_eq!(c.built, if nax { DFLASH2_ATTENTION_NAMES } else { 0 });
 }
 
-/// 47 universal Qwen-Image v1/v2.1 DiT + Qwen2.5-VL/Qwen3-VL (ViT + LM) + VAE + SIMD Q8_0 GEMM kernels
-/// (28 v1 + 19 v2.1: 5 scale-only LN-mod + 5 tanh-gated add+LN-mod + 3 QKV norm+RoPE + 1 BHSD->i8 + 3 LM QK-norm M-RoPE + 2 SIMD Q8_0 GEMM)
-/// + 11 Apple10+ NAX BF16 kernels (4 LoRA addmm + 1 INT8 LoRA down + 3 SDPA D={384,768,1152} + 3 VAE 3x3 conv2d/upsample/small_out).
-const QWEN_IMAGE_NAMES: i64 = 47 + 11;
-const QWEN_IMAGE_NAX_ONLY_PIPELINES: i64 = 11;
+/// 49 universal Qwen-Image v1/v2.1 DiT + Qwen2.5-VL/Qwen3-VL (ViT + LM) + VAE + SIMD Q8_0 GEMM/GEMV kernels
+/// (28 v1 + 21 v2.1: 5 scale-only LN-mod + 5 tanh-gated add+LN-mod + 3 QKV norm+RoPE + 1 BHSD->i8 + 3 LM QK-norm M-RoPE + 4 SIMD Q8_0 GEMM/GEMV)
+/// + 12 Apple10+ NAX BF16 kernels (4 LoRA addmm + 1 INT8 LoRA down + 3 SDPA D={384,768,1152} + 4 VAE 3x3 conv2d/c144/upsample/small_out).
+const QWEN_IMAGE_NAMES: i64 = 49 + 12;
+const QWEN_IMAGE_NAX_ONLY_PIPELINES: i64 = 12;
 
 #[test]
 fn every_qwen_image_kernel_is_in_the_metallib() {

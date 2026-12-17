@@ -23,11 +23,24 @@ const KEEP_BYTES: Record<ImageVariant, number> = { full: 32 * 1024 * 1024, thumb
 
 const cache: Record<ImageVariant, Map<string, Entry>> = { full: new Map(), thumb: new Map() };
 
-function decode(answer: FileAnswer): Blob {
-  const binary = atob(answer.dataBase64);
+interface Uint8ArrayWithFromBase64 {
+  fromBase64?: (base64: string) => Uint8Array<ArrayBuffer>;
+}
+
+/** Decodes a base64 image payload into a Blob, preferring native `Uint8Array.fromBase64` when available. */
+export function decodeBase64Blob(dataBase64: string, mimeType: string): Blob {
+  const fromBase64 = (Uint8Array as Uint8ArrayConstructor & Uint8ArrayWithFromBase64).fromBase64;
+  if (typeof fromBase64 === 'function') {
+    return new Blob([fromBase64.call(Uint8Array, dataBase64)], { type: mimeType });
+  }
+  const binary = atob(dataBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type: answer.mimeType });
+  return new Blob([bytes], { type: mimeType });
+}
+
+function decode(answer: FileAnswer): Blob {
+  return decodeBase64Blob(answer.dataBase64, answer.mimeType);
 }
 
 function entryOf(id: string, variant: ImageVariant): Entry {

@@ -47,7 +47,7 @@ uint8_t dtype_slot(mlx::core::Dtype dt) {
 // ============================================================================
 
 enum class QwenImageKernel : uint8_t {
-  // Universal M1-M5 kernels (47)
+  // Universal M1-M5 kernels (49)
   LnModBf16 = 0,
   LnModF16,
   LnModF32,
@@ -76,7 +76,7 @@ enum class QwenImageKernel : uint8_t {
   ToRgbU8Bf16,
   ToRgbU8F16,
   ToRgbU8F32,
-  // Qwen-Image-2.1 universal M1-M5 kernels (19)
+  // Qwen-Image-2.1 universal M1-M5 kernels (21)
   V21LnModBf16,
   V21LnModF16,
   V21LnModF32,
@@ -96,7 +96,9 @@ enum class QwenImageKernel : uint8_t {
   V21LmQkNormMropeF32,
   V21Q8GemmSimdBf16,
   V21Q8GemmSimdSwigluBf16,
-  // Apple10+ Metal 4 NAX BF16 kernels (11)
+  V21Q8GemvSimdBf16,
+  V21Q8GemvSimdSwigluBf16,
+  // Apple10+ Metal 4 NAX BF16 kernels (12)
   LoraAddmmNaxBf16,
   LoraAddmmGeluNaxBf16,
   LoraAddmmM32NaxBf16,
@@ -106,13 +108,14 @@ enum class QwenImageKernel : uint8_t {
   SdpaD768NaxBf16,
   SdpaD1152NaxBf16,
   Conv2d3x3NaxBf16,
+  Conv2d3x3NaxC144Bf16,
   Upsample2xConv2d3x3NaxBf16,
   Conv2d3x3SmallOutNaxBf16,
   Count,
 };
 static_assert(
-    static_cast<size_t>(QwenImageKernel::Count) == 58u,
-    "QwenImageKernel must cover all 58 qwen_image metallib kernels");
+    static_cast<size_t>(QwenImageKernel::Count) == 61u,
+    "QwenImageKernel must cover all 61 qwen_image metallib kernels");
 
 constexpr const char* qwen_image_kernel_symbol(QwenImageKernel k) {
   switch (k) {
@@ -210,6 +213,10 @@ constexpr const char* qwen_image_kernel_symbol(QwenImageKernel k) {
       return "qwen_image_21_q8_gemm_simd_bf16";
     case QwenImageKernel::V21Q8GemmSimdSwigluBf16:
       return "qwen_image_21_q8_gemm_simd_swiglu_bf16";
+    case QwenImageKernel::V21Q8GemvSimdBf16:
+      return "qwen_image_21_q8_gemv_simd_bf16";
+    case QwenImageKernel::V21Q8GemvSimdSwigluBf16:
+      return "qwen_image_21_q8_gemv_simd_swiglu_bf16";
     case QwenImageKernel::LoraAddmmNaxBf16:
       return "qwen_image_lora_addmm_nax_bf16";
     case QwenImageKernel::LoraAddmmGeluNaxBf16:
@@ -228,6 +235,8 @@ constexpr const char* qwen_image_kernel_symbol(QwenImageKernel k) {
       return "qwen_image_sdpa_d1152_nax_bf16";
     case QwenImageKernel::Conv2d3x3NaxBf16:
       return "qwen_image_conv2d_3x3_nax_bf16";
+    case QwenImageKernel::Conv2d3x3NaxC144Bf16:
+      return "qwen_image_conv2d_3x3_nax_c144_bf16";
     case QwenImageKernel::Upsample2xConv2d3x3NaxBf16:
       return "qwen_image_upsample2x_conv2d_3x3_nax_bf16";
     case QwenImageKernel::Conv2d3x3SmallOutNaxBf16:
@@ -463,10 +472,14 @@ struct QwenImageSdpaNaxParams {
   uint32_t KV_len;
   uint32_t out_bshd;
   float    scale_log2e;
+  uint32_t q_row_stride;
+  uint32_t k_row_stride;
+  uint32_t v_row_stride;
   uint32_t _pad0;
+  uint32_t _pad1;
 };
 static_assert(
-    sizeof(QwenImageSdpaNaxParams) == 32,
+    sizeof(QwenImageSdpaNaxParams) == 48,
     "QwenImageSdpaNaxParams ABI");
 
 struct QwenImageConv3x3NaxParams {
@@ -519,18 +532,18 @@ struct QwenImage21LnModParams {
   uint32_t has_prefix;
   uint32_t batch_flags;
   float    eps;
-  uint32_t _pad0;
+  uint32_t precomputed;
 };
 static_assert(
     sizeof(QwenImage21LnModParams) == 32,
     "QwenImage21LnModParams ABI");
 
 struct QwenImage21LnMod4096I8Params {
+  uint32_t B;
   uint32_t S;
   uint32_t M_pad;
   uint32_t prefix_len;
-  uint32_t has_prefix;
-  uint32_t emit_m_out;
+  uint32_t flags;
   float    eps;
   uint32_t _pad0;
   uint32_t _pad1;
@@ -549,7 +562,7 @@ struct QwenImage21TanhGatedAddLnModParams {
   uint32_t emit_norm;
   uint32_t batch_flags;
   float    eps;
-  uint32_t _pad0;
+  uint32_t precomputed;
   uint32_t _pad1;
   uint32_t _pad2;
 };
@@ -558,14 +571,14 @@ static_assert(
     "QwenImage21TanhGatedAddLnModParams ABI");
 
 struct QwenImage21TanhGatedAddLnMod4096I8Params {
+  uint32_t B;
   uint32_t S;
   uint32_t M_pad;
   uint32_t prefix_len;
-  uint32_t has_prefix;
-  uint32_t emit_h_out;
-  uint32_t emit_m_out;
+  uint32_t flags;
   float    eps;
   uint32_t _pad0;
+  uint32_t _pad1;
 };
 static_assert(
     sizeof(QwenImage21TanhGatedAddLnMod4096I8Params) == 32,
@@ -586,13 +599,17 @@ static_assert(
     "QwenImage21QkvNormRopeParams ABI");
 
 struct QwenImage21BhsdToI8Params {
+  uint32_t B;
   uint32_t H;
   uint32_t S;
   uint32_t M_pad;
+  uint32_t flags;
   uint32_t _pad0;
+  uint32_t _pad1;
+  uint32_t _pad2;
 };
 static_assert(
-    sizeof(QwenImage21BhsdToI8Params) == 16,
+    sizeof(QwenImage21BhsdToI8Params) == 32,
     "QwenImage21BhsdToI8Params ABI");
 
 struct QwenImage21LmQkNormMropeParams {
@@ -604,9 +621,13 @@ struct QwenImage21LmQkNormMropeParams {
   uint32_t cos_batched;
   uint32_t cos_row_stride;
   float    eps;
+  uint32_t q_row_stride;
+  uint32_t k_row_stride;
+  uint32_t v_row_stride;
+  uint32_t _pad0;
 };
 static_assert(
-    sizeof(QwenImage21LmQkNormMropeParams) == 32,
+    sizeof(QwenImage21LmQkNormMropeParams) == 48,
     "QwenImage21LmQkNormMropeParams ABI");
 
 struct QwenImage21Q8GemmSimdParams {
@@ -751,6 +772,83 @@ inline const mlx::core::array& ensure_lora_h_row_strided_ref(
       mlx::core::metal_helpers::ensure_aligned_contiguous(input, s, enc));
   out_row_stride = static_cast<uint32_t>(row_elems);
   return *copy_slot;
+}
+
+// Zero-copy row-strided view for `[B, L, H*D]` or `[B, L, H, D]` Q/K/V slices
+// (e.g. `split_sections` of `FusedQk` / `FusedQkv` in Qwen3-VL LM).
+inline const mlx::core::array& ensure_lm_stream_strided_ref(
+    const mlx::core::array& input,
+    size_t B,
+    size_t L,
+    size_t H,
+    size_t D,
+    size_t align_bytes,
+    std::optional<mlx::core::array>& copy_slot,
+    const mlx::core::Stream& s,
+    mlx::core::metal::CommandEncoder& enc,
+    uint32_t& out_row_stride) {
+  const size_t row_elems = H * D;
+  if (input.ndim() == 3) {
+    return ensure_lora_h_row_strided_ref(
+        input, B * L, row_elems, align_bytes, copy_slot, s, enc, out_row_stride);
+  }
+  constexpr uint32_t kMaxStride =
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  const size_t align = align_bytes == 0u ? 1u : align_bytes;
+  if (input.ndim() == 4 && B > 0u && L > 0u && H > 0u && D > 0u &&
+      (input.offset() % align) == 0u &&
+      input.strides(3) == 1 &&
+      (H == 1u || input.strides(2) == static_cast<int64_t>(D))) {
+    int64_t rs = static_cast<int64_t>(row_elems);
+    bool ok = true;
+    if (L > 1u) {
+      rs = input.strides(1);
+    } else if (B > 1u) {
+      rs = input.strides(0);
+    }
+    if (rs < static_cast<int64_t>(row_elems) ||
+        rs > static_cast<int64_t>(kMaxStride)) {
+      ok = false;
+    } else if (L > 1u && B > 1u &&
+               (rs > std::numeric_limits<int64_t>::max() /
+                         static_cast<int64_t>(L) ||
+                input.strides(0) != rs * static_cast<int64_t>(L))) {
+      ok = false;
+    }
+    if (ok &&
+        ((static_cast<size_t>(rs) * input.itemsize()) % align) == 0u) {
+      out_row_stride = static_cast<uint32_t>(rs);
+      return input;
+    }
+  }
+  copy_slot.emplace(
+      mlx::core::metal_helpers::ensure_aligned_contiguous(input, s, enc));
+  out_row_stride = static_cast<uint32_t>(row_elems);
+  return *copy_slot;
+}
+
+// Detect logical BHSD `[B, H, S, 128]` tensor backed by 16B-aligned physical
+// row-contiguous BSHD `[B, S, H, 128]` storage (e.g. MLX SDPA output transpose).
+inline bool is_physical_bshd_128(const mlx::core::array& arr) {
+  if (arr.ndim() != 4 || arr.shape(3) != 128 || (arr.offset() % 16) != 0) {
+    return false;
+  }
+  const int64_t B = arr.shape(0);
+  const int64_t H = arr.shape(1);
+  const int64_t S = arr.shape(2);
+  if (arr.strides(3) != 1) {
+    return false;
+  }
+  if (H > 1 && arr.strides(1) != 128) {
+    return false;
+  }
+  if (S > 1 && arr.strides(2) != H * 128) {
+    return false;
+  }
+  if (B > 1 && arr.strides(0) != S * H * 128) {
+    return false;
+  }
+  return true;
 }
 
 // Decompose `x` (`ndim >= 1`) into `(B, S, C)` where `C = shape(-1)`,
@@ -2180,21 +2278,32 @@ class QwenImageSdpaNaxMetal final : public mlx::core::UnaryPrimitive {
     auto& d = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
-    std::vector<array> scratch;
-    const auto& bound =
-        metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
-
     out.set_data(allocator::malloc(out.nbytes()));
     if (out.size() == 0) {
       return;
     }
 
-    const uint32_t B = static_cast<uint32_t>(bound[0].shape(0));
-    const uint32_t H = static_cast<uint32_t>(bound[0].shape(1));
-    const uint32_t Q_len = static_cast<uint32_t>(bound[0].shape(2));
-    const uint32_t D = static_cast<uint32_t>(bound[0].shape(3));
-    const uint32_t H_kv = static_cast<uint32_t>(bound[1].shape(1));
-    const uint32_t KV_len = static_cast<uint32_t>(bound[1].shape(2));
+    const uint32_t B = static_cast<uint32_t>(inputs[0].shape(0));
+    const uint32_t H = static_cast<uint32_t>(inputs[0].shape(1));
+    const uint32_t Q_len = static_cast<uint32_t>(inputs[0].shape(2));
+    const uint32_t D = static_cast<uint32_t>(inputs[0].shape(3));
+    const uint32_t H_kv = static_cast<uint32_t>(inputs[1].shape(1));
+    const uint32_t KV_len = static_cast<uint32_t>(inputs[1].shape(2));
+
+    // Zero-copy strided view for Q/K/V (e.g. `qkv_flat.split(3, -1)` passing
+    // `[B, 1, N, D]` views with row stride `3 * D`), avoiding 3 full GPU copies.
+    std::array<std::optional<array>, 3> copies;
+    uint32_t q_row_stride = D;
+    uint32_t k_row_stride = D;
+    uint32_t v_row_stride = D;
+    const size_t q_rows = inputs[0].size() / static_cast<size_t>(D);
+    const size_t kv_rows = inputs[1].size() / static_cast<size_t>(D);
+    const array& q_in = ensure_lora_h_row_strided_ref(
+        inputs[0], q_rows, D, /*align_bytes=*/16u, copies[0], s, enc, q_row_stride);
+    const array& k_in = ensure_lora_h_row_strided_ref(
+        inputs[1], kv_rows, D, /*align_bytes=*/16u, copies[1], s, enc, k_row_stride);
+    const array& v_in = ensure_lora_h_row_strided_ref(
+        inputs[2], kv_rows, D, /*align_bytes=*/16u, copies[2], s, enc, v_row_stride);
 
     QwenImageKernel kern = QwenImageKernel::SdpaD384NaxBf16;
     uint32_t bq = 32u;
@@ -2230,13 +2339,17 @@ class QwenImageSdpaNaxMetal final : public mlx::core::UnaryPrimitive {
         KV_len,
         out_bshd_ ? 1u : 0u,
         scale_log2e,
+        q_row_stride,
+        k_row_stride,
+        v_row_stride,
+        0u,
         0u,
     };
 
     enc.set_compute_pipeline_state(entry.pipe);
-    enc.set_input_array(bound[0], 0);
-    enc.set_input_array(bound[1], 1);
-    enc.set_input_array(bound[2], 2);
+    enc.set_input_array(q_in, 0);
+    enc.set_input_array(k_in, 1);
+    enc.set_input_array(v_in, 2);
     enc.set_output_array(out, 3);
     enc.set_bytes(params, 4);
 
@@ -2322,8 +2435,11 @@ class QwenImageConv2d3x3NaxMetal final : public mlx::core::UnaryPrimitive {
     const uint32_t C_in = static_cast<uint32_t>(x.shape(3));
     const uint32_t C_out = static_cast<uint32_t>(w.shape(0));
 
-    const auto& entry =
-        try_get_qwen_image_pipe_entry(d, QwenImageKernel::Conv2d3x3NaxBf16);
+    const bool use_c144 = (C_out == 144u);
+    const QwenImageKernel kern = use_c144
+        ? QwenImageKernel::Conv2d3x3NaxC144Bf16
+        : QwenImageKernel::Conv2d3x3NaxBf16;
+    const auto& entry = try_get_qwen_image_pipe_entry(d, kern);
     if (!pipe_entry_ok(entry, 192u, /*require_simd32=*/true)) {
       throw std::runtime_error(
           "[QwenImageConv2d3x3NaxMetal] NAX conv2d pipeline unavailable.");
@@ -2356,10 +2472,13 @@ class QwenImageConv2d3x3NaxMetal final : public mlx::core::UnaryPrimitive {
     enc.set_output_array(out, 4);
     enc.set_bytes(params, 5);
 
-    const size_t grid_x = static_cast<size_t>((C_out + 95u) / 96u);
-    const size_t grid_y = static_cast<size_t>((W + 31u) / 32u);
+    const size_t grid_x =
+        use_c144 ? 1u : static_cast<size_t>((C_out + 95u) / 96u);
+    const size_t grid_y = use_c144
+        ? static_cast<size_t>((W + 15u) / 16u)
+        : static_cast<size_t>((W + 31u) / 32u);
     const size_t grid_z =
-        static_cast<size_t>(B) * static_cast<size_t>((H + 1u) / 2u);
+        static_cast<size_t>(B) * static_cast<size_t>((H + 3u) / 4u);
     enc.dispatch_threadgroups(
         MTL::Size(grid_x, grid_y, grid_z), MTL::Size(192u, 1u, 1u));
   }
@@ -2659,23 +2778,35 @@ class QwenImageVaeRmsNormSiluMetal final : public mlx::core::fast::Custom {
     const array& x = bind_in(cursor++);
     const array& gamma = bind_in(cursor++);
     const array* bias = has_bias_ ? &bind_in(cursor++) : nullptr;
-    const array* residual = has_residual_ ? &bind_in(cursor++) : nullptr;
+    size_t res_idx = 0u;
+    const array* residual = nullptr;
+    if (has_residual_) {
+      res_idx = cursor++;
+      residual = &bind_in(res_idx);
+    }
 
     // Safe in-place donation:
     //   - `!emit_h_out_`: every pixel's threads finish reading all channels of
     //     `x[pixel]` before writing `out_norm[pixel]` (and in the 2-pass scalar
     //     fallback, pass 2 reads & writes the same lane-owned `c`).
-    //   - `emit_h_out_`: donate `x` to `h_out` (`outputs[0]`); pass 2 reads `h_out`.
+    //   - `emit_h_out_`: donate `x` to `h_out` (`outputs[0]`); donate `residual`
+    //     to `norm_out` (`outputs[1]`) since every path finishes reading
+    //     `residual` before writing `out` (pass 2 reads `h_out`, never `residual`).
     //   - `can_donate_buffer` enforces row-contiguity, zero offset, exact match,
-    //     refcount == 1, and zero buffer aliasing with `gamma`, `bias`, or `residual`.
-    if (x.size() > 0 &&
+    //     refcount == 1, and zero buffer aliasing across inputs.
+    if (x.size() > 0 && !copies[0].has_value() &&
         can_donate_buffer(x, outputs[0], {&gamma, bias, residual})) {
       outputs[0].copy_shared_buffer(x);
     } else {
       outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
     }
     if (emit_h_out_) {
-      outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
+      if (x.size() > 0 && residual != nullptr && !copies[res_idx].has_value() &&
+          can_donate_buffer(*residual, outputs[1], {&x, &gamma, bias})) {
+        outputs[1].copy_shared_buffer(*residual);
+      } else {
+        outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
+      }
     }
     if (x.size() == 0) {
       return;
@@ -2952,12 +3083,14 @@ class QwenImage21LnModMetal final : public mlx::core::UnaryPrimitive {
       uint32_t prefix_len,
       float eps,
       bool has_prefix,
-      uint32_t batch_flags)
+      uint32_t batch_flags,
+      bool precomputed = false)
       : UnaryPrimitive(s),
         prefix_len_(prefix_len),
         eps_(eps),
         has_prefix_(has_prefix),
-        batch_flags_(batch_flags) {}
+        batch_flags_(batch_flags),
+        precomputed_(precomputed) {}
 
   DEFINE_NAME(QwenImage21LnModMetal)
 
@@ -2965,7 +3098,8 @@ class QwenImage21LnModMetal final : public mlx::core::UnaryPrimitive {
     if (typeid(*this) != typeid(other)) return false;
     const auto& rhs = static_cast<const QwenImage21LnModMetal&>(other);
     return prefix_len_ == rhs.prefix_len_ && eps_ == rhs.eps_ &&
-        has_prefix_ == rhs.has_prefix_ && batch_flags_ == rhs.batch_flags_;
+        has_prefix_ == rhs.has_prefix_ && batch_flags_ == rhs.batch_flags_ &&
+        precomputed_ == rhs.precomputed_;
   }
 
   std::vector<mlx::core::Shape> output_shapes(
@@ -3028,7 +3162,7 @@ class QwenImage21LnModMetal final : public mlx::core::UnaryPrimitive {
         has_prefix_ ? 1u : 0u,
         batch_flags_,
         eps_,
-        0u,
+        precomputed_ ? 1u : 0u,
     };
 
     const uint32_t dummy = 0u;
@@ -3053,10 +3187,11 @@ class QwenImage21LnModMetal final : public mlx::core::UnaryPrimitive {
   float eps_;
   bool has_prefix_;
   uint32_t batch_flags_;
+  bool precomputed_;
 };
 
 // ============================================================================
-// 12B. QwenImage21LnMod4096I8Metal (B == 1, C == 4096, BF16 + Per-64 INT8 Quant)
+// 12B. QwenImage21LnMod4096I8Metal (B >= 1, C == 4096, BF16 + Per-64 INT8 Quant)
 // ============================================================================
 
 class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
@@ -3066,7 +3201,9 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
       uint32_t prefix_len,
       float eps,
       bool has_prefix,
-      bool emit_m_out)
+      bool emit_m_out,
+      uint32_t batch_flags = 0u,
+      bool precomputed = false)
       : Custom(
             s,
             [](std::vector<mlx::core::array>) -> std::vector<mlx::core::array> {
@@ -3076,7 +3213,9 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
         prefix_len_(prefix_len),
         eps_(eps),
         has_prefix_(has_prefix),
-        emit_m_out_(emit_m_out) {}
+        emit_m_out_(emit_m_out),
+        batch_flags_(batch_flags),
+        precomputed_(precomputed) {}
 
   DEFINE_NAME(QwenImage21LnMod4096I8Metal)
 
@@ -3084,13 +3223,14 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
     if (typeid(*this) != typeid(other)) return false;
     const auto& rhs = static_cast<const QwenImage21LnMod4096I8Metal&>(other);
     return prefix_len_ == rhs.prefix_len_ && eps_ == rhs.eps_ &&
-        has_prefix_ == rhs.has_prefix_ && emit_m_out_ == rhs.emit_m_out_;
+        has_prefix_ == rhs.has_prefix_ && emit_m_out_ == rhs.emit_m_out_ &&
+        batch_flags_ == rhs.batch_flags_ && precomputed_ == rhs.precomputed_;
   }
 
   std::vector<mlx::core::Shape> output_shapes(
       const std::vector<mlx::core::array>& inputs) override {
-    const int64_t S = (inputs[0].ndim() >= 2) ? inputs[0].shape(-2) : 1;
-    const int64_t m_pad = ((S + 31) / 32) * 32;
+    const int64_t M = static_cast<int64_t>(inputs[0].size() / 4096u);
+    const int64_t m_pad = ((M + 31) / 32) * 32;
     const mlx::core::Shape xq_shape{
         static_cast<mlx::core::ShapeElem>(m_pad),
         static_cast<mlx::core::ShapeElem>(4096),
@@ -3143,7 +3283,8 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
     array& out_x_sa = outputs[out_cursor++];
 
     if (out_m != nullptr) {
-      if (x.size() > 0 && can_donate_buffer(x, *out_m, {&scale_t, scale_0})) {
+      if (x.size() > 0 && !copies[0].has_value() &&
+          can_donate_buffer(x, *out_m, {&scale_t, scale_0})) {
         out_m->copy_shared_buffer(x);
       } else {
         out_m->set_data(allocator::malloc(out_m->nbytes()));
@@ -3156,11 +3297,13 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
     }
 
     uint32_t B = 0u, S = 0u, C = 0u;
-    if (!decompose_bsc(x, B, S, C) || B != 1u || C != 4096u) {
+    if (!decompose_bsc(x, B, S, C) || C != 4096u) {
       throw std::runtime_error(
           "[QwenImage21LnMod4096I8Metal] Invalid input shape.");
     }
-    const uint32_t m_pad = ((S + 31u) / 32u) * 32u;
+    const uint64_t M64 = static_cast<uint64_t>(B) * static_cast<uint64_t>(S);
+    const uint32_t m_pad =
+        static_cast<uint32_t>(((M64 + 31ull) / 32ull) * 32ull);
 
     const auto& entry =
         try_get_qwen_image_pipe_entry(d, QwenImageKernel::V21LnMod4096I8Bf16);
@@ -3169,12 +3312,15 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
           "[QwenImage21LnMod4096I8Metal] Pipeline unavailable.");
     }
 
+    const uint32_t flags = (has_prefix_ ? 1u : 0u) |
+        (emit_m_out_ ? 2u : 0u) | (precomputed_ ? 4u : 0u) |
+        ((batch_flags_ & 0x3u) << 8u);
     const QwenImage21LnMod4096I8Params params{
+        B,
         S,
         m_pad,
         prefix_len_,
-        has_prefix_ ? 1u : 0u,
-        emit_m_out_ ? 1u : 0u,
+        flags,
         eps_,
         0u,
         0u,
@@ -3208,6 +3354,8 @@ class QwenImage21LnMod4096I8Metal final : public mlx::core::fast::Custom {
   float eps_;
   bool has_prefix_;
   bool emit_m_out_;
+  uint32_t batch_flags_;
+  bool precomputed_;
 };
 
 // ============================================================================
@@ -3223,7 +3371,8 @@ class QwenImage21TanhGatedAddLnModMetal final : public mlx::core::fast::Custom {
       bool has_prefix,
       bool emit_h_out,
       bool emit_norm,
-      uint32_t batch_flags)
+      uint32_t batch_flags,
+      bool precomputed = false)
       : Custom(
             s,
             [](std::vector<mlx::core::array>) -> std::vector<mlx::core::array> {
@@ -3235,7 +3384,8 @@ class QwenImage21TanhGatedAddLnModMetal final : public mlx::core::fast::Custom {
         has_prefix_(has_prefix),
         emit_h_out_(emit_h_out),
         emit_norm_(emit_norm),
-        batch_flags_(batch_flags) {}
+        batch_flags_(batch_flags),
+        precomputed_(precomputed) {}
 
   DEFINE_NAME(QwenImage21TanhGatedAddLnModMetal)
 
@@ -3245,7 +3395,8 @@ class QwenImage21TanhGatedAddLnModMetal final : public mlx::core::fast::Custom {
         static_cast<const QwenImage21TanhGatedAddLnModMetal&>(other);
     return prefix_len_ == rhs.prefix_len_ && eps_ == rhs.eps_ &&
         has_prefix_ == rhs.has_prefix_ && emit_h_out_ == rhs.emit_h_out_ &&
-        emit_norm_ == rhs.emit_norm_ && batch_flags_ == rhs.batch_flags_;
+        emit_norm_ == rhs.emit_norm_ && batch_flags_ == rhs.batch_flags_ &&
+        precomputed_ == rhs.precomputed_;
   }
 
   std::vector<mlx::core::Shape> output_shapes(
@@ -3340,7 +3491,7 @@ class QwenImage21TanhGatedAddLnModMetal final : public mlx::core::fast::Custom {
         emit_norm_ ? 1u : 0u,
         batch_flags_,
         eps_,
-        0u,
+        precomputed_ ? 1u : 0u,
         0u,
         0u,
     };
@@ -3390,10 +3541,11 @@ class QwenImage21TanhGatedAddLnModMetal final : public mlx::core::fast::Custom {
   bool emit_h_out_;
   bool emit_norm_;
   uint32_t batch_flags_;
+  bool precomputed_;
 };
 
 // ============================================================================
-// 13B. QwenImage21TanhGatedAddLnMod4096I8Metal (B == 1, C == 4096, BF16 + INT8)
+// 13B. QwenImage21TanhGatedAddLnMod4096I8Metal (B >= 1, C == 4096, BF16 + INT8)
 // ============================================================================
 
 class QwenImage21TanhGatedAddLnMod4096I8Metal final
@@ -3405,7 +3557,9 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
       float eps,
       bool has_prefix,
       bool emit_h_out,
-      bool emit_m_out)
+      bool emit_m_out,
+      uint32_t batch_flags = 0u,
+      bool precomputed = false)
       : Custom(
             s,
             [](std::vector<mlx::core::array>) -> std::vector<mlx::core::array> {
@@ -3416,7 +3570,9 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
         eps_(eps),
         has_prefix_(has_prefix),
         emit_h_out_(emit_h_out),
-        emit_m_out_(emit_m_out) {}
+        emit_m_out_(emit_m_out),
+        batch_flags_(batch_flags),
+        precomputed_(precomputed) {}
 
   DEFINE_NAME(QwenImage21TanhGatedAddLnMod4096I8Metal)
 
@@ -3426,13 +3582,14 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
         static_cast<const QwenImage21TanhGatedAddLnMod4096I8Metal&>(other);
     return prefix_len_ == rhs.prefix_len_ && eps_ == rhs.eps_ &&
         has_prefix_ == rhs.has_prefix_ && emit_h_out_ == rhs.emit_h_out_ &&
-        emit_m_out_ == rhs.emit_m_out_;
+        emit_m_out_ == rhs.emit_m_out_ && batch_flags_ == rhs.batch_flags_ &&
+        precomputed_ == rhs.precomputed_;
   }
 
   std::vector<mlx::core::Shape> output_shapes(
       const std::vector<mlx::core::array>& inputs) override {
-    const int64_t S = (inputs[0].ndim() >= 2) ? inputs[0].shape(-2) : 1;
-    const int64_t m_pad = ((S + 31) / 32) * 32;
+    const int64_t M = static_cast<int64_t>(inputs[0].size() / 4096u);
+    const int64_t m_pad = ((M + 31) / 32) * 32;
     const mlx::core::Shape xq_shape{
         static_cast<mlx::core::ShapeElem>(m_pad),
         static_cast<mlx::core::ShapeElem>(4096),
@@ -3499,7 +3656,7 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
     array& out_x_sa = outputs[out_cursor++];
 
     if (out_h != nullptr) {
-      if (x.size() > 0 &&
+      if (x.size() > 0 && !copies[0].has_value() &&
           can_donate_buffer(
               x, *out_h, {&delta, &gate_t, gate_0, &scale_t, scale_0})) {
         out_h->copy_shared_buffer(x);
@@ -3510,7 +3667,7 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
         out_m->set_data(allocator::malloc(out_m->nbytes()));
       }
     } else if (out_m != nullptr) {
-      if (x.size() > 0 &&
+      if (x.size() > 0 && !copies[0].has_value() &&
           can_donate_buffer(
               x, *out_m, {&delta, &gate_t, gate_0, &scale_t, scale_0})) {
         out_m->copy_shared_buffer(x);
@@ -3525,11 +3682,13 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
     }
 
     uint32_t B = 0u, S = 0u, C = 0u;
-    if (!decompose_bsc(x, B, S, C) || B != 1u || C != 4096u) {
+    if (!decompose_bsc(x, B, S, C) || C != 4096u) {
       throw std::runtime_error(
           "[QwenImage21TanhGatedAddLnMod4096I8Metal] Invalid input shape.");
     }
-    const uint32_t m_pad = ((S + 31u) / 32u) * 32u;
+    const uint64_t M64 = static_cast<uint64_t>(B) * static_cast<uint64_t>(S);
+    const uint32_t m_pad =
+        static_cast<uint32_t>(((M64 + 31ull) / 32ull) * 32ull);
 
     const auto& entry = try_get_qwen_image_pipe_entry(
         d, QwenImageKernel::V21TanhGatedAddLnMod4096I8Bf16);
@@ -3538,14 +3697,17 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
           "[QwenImage21TanhGatedAddLnMod4096I8Metal] Pipeline unavailable.");
     }
 
+    const uint32_t flags = (has_prefix_ ? 1u : 0u) |
+        (emit_h_out_ ? 2u : 0u) | (emit_m_out_ ? 4u : 0u) |
+        (precomputed_ ? 8u : 0u) | ((batch_flags_ & 0xfu) << 8u);
     const QwenImage21TanhGatedAddLnMod4096I8Params params{
+        B,
         S,
         m_pad,
         prefix_len_,
-        has_prefix_ ? 1u : 0u,
-        emit_h_out_ ? 1u : 0u,
-        emit_m_out_ ? 1u : 0u,
+        flags,
         eps_,
+        0u,
         0u,
     };
 
@@ -3590,6 +3752,8 @@ class QwenImage21TanhGatedAddLnMod4096I8Metal final
   bool has_prefix_;
   bool emit_h_out_;
   bool emit_m_out_;
+  uint32_t batch_flags_;
+  bool precomputed_;
 };
 
 // ============================================================================
@@ -3737,30 +3901,35 @@ class QwenImage21QkvNormRopeMetal final : public mlx::core::fast::Custom {
 };
 
 // ============================================================================
-// 15. QwenImage21BhsdToI8Metal (SDPA BHSD [1, H, S, 128] -> Per-64 INT8)
+// 15. QwenImage21BhsdToI8Metal (SDPA BHSD/BSHD [B, H, S, 128] -> Per-64 INT8)
 // ============================================================================
 
 class QwenImage21BhsdToI8Metal final : public mlx::core::fast::Custom {
  public:
-  explicit QwenImage21BhsdToI8Metal(mlx::core::Stream s)
+  explicit QwenImage21BhsdToI8Metal(mlx::core::Stream s, bool has_x1 = false)
       : Custom(
             s,
             [](std::vector<mlx::core::array>) -> std::vector<mlx::core::array> {
               throw std::runtime_error(
                   "QwenImage21BhsdToI8Metal has no fallback");
-            }) {}
+            }),
+        has_x1_(has_x1) {}
 
   DEFINE_NAME(QwenImage21BhsdToI8Metal)
 
   bool is_equivalent(const mlx::core::Primitive& other) const override {
-    return typeid(*this) == typeid(other);
+    if (typeid(*this) != typeid(other)) return false;
+    const auto& rhs = static_cast<const QwenImage21BhsdToI8Metal&>(other);
+    return has_x1_ == rhs.has_x1_;
   }
 
   std::vector<mlx::core::Shape> output_shapes(
       const std::vector<mlx::core::array>& inputs) override {
+    const int64_t B = has_x1_ ? 2 : inputs[0].shape(0);
     const int64_t H = inputs[0].shape(1);
     const int64_t S = inputs[0].shape(2);
-    const int64_t m_pad = ((S + 31) / 32) * 32;
+    const int64_t M = B * S;
+    const int64_t m_pad = ((M + 31) / 32) * 32;
     return {
         mlx::core::Shape{
             static_cast<mlx::core::ShapeElem>(m_pad),
@@ -3796,19 +3965,34 @@ class QwenImage21BhsdToI8Metal final : public mlx::core::fast::Custom {
     auto& d = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
-    std::vector<array> scratch;
-    const auto& bound =
-        metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
+    std::optional<array> copy0, copy1;
+    const bool x0_is_bshd = is_physical_bshd_128(inputs[0]);
+    const array& x0 = x0_is_bshd
+        ? inputs[0]
+        : ensure_aligned_contiguous_one(inputs[0], copy0, s, enc);
+    bool x1_is_bshd = false;
+    const array* x1_ptr = nullptr;
+    if (has_x1_) {
+      x1_is_bshd = is_physical_bshd_128(inputs[1]);
+      x1_ptr = x1_is_bshd
+          ? &inputs[1]
+          : &ensure_aligned_contiguous_one(inputs[1], copy1, s, enc);
+    }
 
     outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
     outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
-    if (bound[0].size() == 0) {
+    if (x0.size() == 0) {
       return;
     }
 
-    const uint32_t H = static_cast<uint32_t>(bound[0].shape(1));
-    const uint32_t S = static_cast<uint32_t>(bound[0].shape(2));
-    const uint32_t m_pad = ((S + 31u) / 32u) * 32u;
+    const uint32_t B = static_cast<uint32_t>(x0.shape(0));
+    const uint32_t H = static_cast<uint32_t>(x0.shape(1));
+    const uint32_t S = static_cast<uint32_t>(x0.shape(2));
+    const uint64_t M64 = has_x1_
+        ? (static_cast<uint64_t>(S) * 2ull)
+        : (static_cast<uint64_t>(B) * static_cast<uint64_t>(S));
+    const uint32_t m_pad =
+        static_cast<uint32_t>(((M64 + 31ull) / 32ull) * 32ull);
 
     const auto& entry =
         try_get_qwen_image_pipe_entry(d, QwenImageKernel::V21BhsdToI8Bf16);
@@ -3817,13 +4001,16 @@ class QwenImage21BhsdToI8Metal final : public mlx::core::fast::Custom {
           "[QwenImage21BhsdToI8Metal] Pipeline unavailable.");
     }
 
-    const QwenImage21BhsdToI8Params params{H, S, m_pad, 0u};
+    const uint32_t flags = (x0_is_bshd ? 1u : 0u) | (has_x1_ ? 2u : 0u) |
+        (x1_is_bshd ? 4u : 0u);
+    const QwenImage21BhsdToI8Params params{B, H, S, m_pad, flags, 0u, 0u, 0u};
 
     enc.set_compute_pipeline_state(entry.pipe);
-    enc.set_input_array(bound[0], 0);
+    enc.set_input_array(x0, 0);
     enc.set_output_array(outputs[0], 1);
     enc.set_output_array(outputs[1], 2);
     enc.set_bytes(params, 3);
+    enc.set_input_array(x1_ptr ? *x1_ptr : x0, 4);
 
     const size_t grid_x =
         static_cast<size_t>(std::min<uint32_t>(m_pad, 1048576u));
@@ -3831,6 +4018,9 @@ class QwenImage21BhsdToI8Metal final : public mlx::core::fast::Custom {
     enc.dispatch_threadgroups(
         MTL::Size(grid_x, grid_y, 1u), MTL::Size(256u, 1u, 1u));
   }
+
+ private:
+  bool has_x1_;
 };
 
 // ============================================================================
@@ -3913,9 +4103,34 @@ class QwenImage21LmQkNormMropeMetal final : public mlx::core::fast::Custom {
     auto& d = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
-    std::vector<array> scratch;
-    const auto& bound =
-        metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
+    const Dtype dt = inputs[0].dtype();
+    const uint32_t B = static_cast<uint32_t>(inputs[0].shape(0));
+    const uint32_t L = static_cast<uint32_t>(inputs[0].shape(1));
+    const uint32_t uHq = static_cast<uint32_t>(h_q_);
+    const uint32_t uHkv = static_cast<uint32_t>(h_kv_);
+    const uint32_t uD = static_cast<uint32_t>(head_dim_);
+    const size_t itemsize = inputs[0].itemsize();
+    const size_t qk_align = (uD == 128u) ? (itemsize * 2u) : itemsize;
+    const size_t v_align = (uD == 128u) ? (itemsize * 4u) : itemsize;
+
+    std::array<std::optional<array>, 7> copies;
+    uint32_t q_row_stride = 0u;
+    uint32_t k_row_stride = 0u;
+    uint32_t v_row_stride = 0u;
+    const array& q_in = ensure_lm_stream_strided_ref(
+        inputs[0], B, L, uHq, uD, qk_align, copies[0], s, enc, q_row_stride);
+    const array& k_in = ensure_lm_stream_strided_ref(
+        inputs[1], B, L, uHkv, uD, qk_align, copies[1], s, enc, k_row_stride);
+    const array& v_in = ensure_lm_stream_strided_ref(
+        inputs[2], B, L, uHkv, uD, v_align, copies[2], s, enc, v_row_stride);
+    const array& q_norm_w =
+        ensure_aligned_contiguous_one(inputs[3], copies[3], s, enc);
+    const array& k_norm_w =
+        ensure_aligned_contiguous_one(inputs[4], copies[4], s, enc);
+    const array& cos_arr =
+        ensure_aligned_contiguous_one(inputs[5], copies[5], s, enc);
+    const array& sin_arr =
+        ensure_aligned_contiguous_one(inputs[6], copies[6], s, enc);
 
     for (auto& o : outputs) {
       o.set_data(allocator::malloc(o.nbytes()));
@@ -3923,12 +4138,6 @@ class QwenImage21LmQkNormMropeMetal final : public mlx::core::fast::Custom {
     if (outputs[0].size() == 0) {
       return;
     }
-
-    const Dtype dt = bound[0].dtype();
-    const uint32_t B = static_cast<uint32_t>(bound[0].shape(0));
-    const uint32_t L = static_cast<uint32_t>(bound[0].shape(1));
-    const uint32_t uHq = static_cast<uint32_t>(h_q_);
-    const uint32_t uHkv = static_cast<uint32_t>(h_kv_);
 
     const auto& entry = try_get_qwen_image_pipe_entry(
         d, kernel_with_dtype(QwenImageKernel::V21LmQkNormMropeBf16, dt));
@@ -3942,20 +4151,24 @@ class QwenImage21LmQkNormMropeMetal final : public mlx::core::fast::Custom {
         L,
         uHq,
         uHkv,
-        static_cast<uint32_t>(head_dim_),
+        uD,
         cos_batched_ ? 1u : 0u,
         cos_row_stride_,
         eps_,
+        q_row_stride,
+        k_row_stride,
+        v_row_stride,
+        0u,
     };
 
     enc.set_compute_pipeline_state(entry.pipe);
-    enc.set_input_array(bound[0], 0);
-    enc.set_input_array(bound[1], 1);
-    enc.set_input_array(bound[2], 2);
-    bind_weight_zero_budget(enc, bound[3], 3);
-    bind_weight_zero_budget(enc, bound[4], 4);
-    bind_weight_zero_budget(enc, bound[5], 5);
-    bind_weight_zero_budget(enc, bound[6], 6);
+    enc.set_input_array(q_in, 0);
+    enc.set_input_array(k_in, 1);
+    enc.set_input_array(v_in, 2);
+    bind_weight_zero_budget(enc, q_norm_w, 3);
+    bind_weight_zero_budget(enc, k_norm_w, 4);
+    bind_weight_zero_budget(enc, cos_arr, 5);
+    bind_weight_zero_budget(enc, sin_arr, 6);
     enc.set_output_array(outputs[0], 7);
     enc.set_output_array(outputs[1], 8);
     enc.set_output_array(outputs[2], 9);
@@ -4024,7 +4237,7 @@ class QwenImage21Q8GemmSimdMetal final : public mlx::core::UnaryPrimitive {
     const array& scales = bind_in(2);
     const array* gate = has_gate_ ? &bind_in(3) : nullptr;
 
-    if (out.size() > 0 && gate != nullptr &&
+    if (out.size() > 0 && gate != nullptr && !copies[3].has_value() &&
         can_donate_buffer(*gate, out, {&x, &w_u32, &scales})) {
       out.copy_shared_buffer(*gate);
     } else {
@@ -4039,9 +4252,12 @@ class QwenImage21Q8GemmSimdMetal final : public mlx::core::UnaryPrimitive {
     const uint32_t M =
         static_cast<uint32_t>(static_cast<uint64_t>(x.size()) / K);
 
-    const QwenImageKernel kern = has_gate_
-        ? QwenImageKernel::V21Q8GemmSimdSwigluBf16
-        : QwenImageKernel::V21Q8GemmSimdBf16;
+    const bool use_gemv = (M <= 4u);
+    const QwenImageKernel kern = use_gemv
+        ? (has_gate_ ? QwenImageKernel::V21Q8GemvSimdSwigluBf16
+                     : QwenImageKernel::V21Q8GemvSimdBf16)
+        : (has_gate_ ? QwenImageKernel::V21Q8GemmSimdSwigluBf16
+                     : QwenImageKernel::V21Q8GemmSimdBf16);
     const auto& entry = try_get_qwen_image_pipe_entry(d, kern);
     if (!pipe_entry_ok(entry, 128u, /*require_simd32=*/true)) {
       throw std::runtime_error(
@@ -4062,10 +4278,16 @@ class QwenImage21Q8GemmSimdMetal final : public mlx::core::UnaryPrimitive {
     enc.set_output_array(out, 4);
     enc.set_bytes(params, 5);
 
-    const size_t grid_x = static_cast<size_t>((N + 63u) / 64u);
-    const size_t grid_y = static_cast<size_t>((M + 63u) / 64u);
-    enc.dispatch_threadgroups(
-        MTL::Size(grid_x, grid_y, 1u), MTL::Size(128u, 1u, 1u));
+    if (use_gemv) {
+      const size_t grid_x = static_cast<size_t>((N + 3u) / 4u);
+      enc.dispatch_threadgroups(
+          MTL::Size(grid_x, 1u, 1u), MTL::Size(128u, 1u, 1u));
+    } else {
+      const size_t grid_x = static_cast<size_t>((N + 63u) / 64u);
+      const size_t grid_y = static_cast<size_t>((M + 63u) / 64u);
+      enc.dispatch_threadgroups(
+          MTL::Size(grid_x, grid_y, 1u), MTL::Size(128u, 1u, 1u));
+    }
   }
 
  private:
@@ -5282,11 +5504,11 @@ std::optional<mlx::core::array> qwen_image_conv2d_3x3_nax_metal(
   }
   constexpr int64_t kMaxI32 =
       static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-  if (B > kMaxI32 || H > kMaxI32 - 3 || W > kMaxI32 - 33 ||
+  if (B > kMaxI32 || H > kMaxI32 - 5 || W > kMaxI32 - 33 ||
       C_in > kMaxI32 / 9 || C_out > kMaxI32) {
     return std::nullopt;
   }
-  const uint64_t n_bh = static_cast<uint64_t>((H + 1) / 2);
+  const uint64_t n_bh = static_cast<uint64_t>((H + 3) / 4);
   if (static_cast<uint64_t>(B) >
       static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) / n_bh) {
     return std::nullopt;
@@ -5312,8 +5534,11 @@ std::optional<mlx::core::array> qwen_image_conv2d_3x3_nax_metal(
   if (!metal_helpers::supports_apple10_cached(d)) {
     return std::nullopt;
   }
+  const QwenImageKernel kern = (C_out == 144)
+      ? QwenImageKernel::Conv2d3x3NaxC144Bf16
+      : QwenImageKernel::Conv2d3x3NaxBf16;
   if (!pipe_entry_ok(
-          try_get_qwen_image_pipe_entry(d, QwenImageKernel::Conv2d3x3NaxBf16),
+          try_get_qwen_image_pipe_entry(d, kern),
           192u,
           /*require_simd32=*/true)) {
     return std::nullopt;
@@ -5760,7 +5985,8 @@ std::optional<mlx::core::array> qwen_image_21_ln_mod_metal(
     const mlx::core::array& scale_t,
     const mlx::core::array* scale_0_opt,
     int64_t prefix_len,
-    float eps) {
+    float eps,
+    bool precomputed) {
 #ifdef MLX_NODE_METAL_ENABLED
   using namespace mlx::core;
 
@@ -5794,12 +6020,13 @@ std::optional<mlx::core::array> qwen_image_21_ln_mod_metal(
         std::min<int64_t>(prefix_len, static_cast<int64_t>(S)));
   }
 
+  const Dtype mod_dt = precomputed ? float32 : dt;
   bool st_batched = false, s0_batched = false;
-  if (!validate_mod_tensor(scale_t, x, dt, B, C, st_batched)) {
+  if (!validate_mod_tensor(scale_t, x, mod_dt, B, C, st_batched)) {
     return std::nullopt;
   }
   if (has_prefix &&
-      !validate_mod_tensor(*scale_0_opt, x, dt, B, C, s0_batched)) {
+      !validate_mod_tensor(*scale_0_opt, x, mod_dt, B, C, s0_batched)) {
     return std::nullopt;
   }
 
@@ -5830,7 +6057,7 @@ std::optional<mlx::core::array> qwen_image_21_ln_mod_metal(
       x.shape(),
       dt,
       std::make_shared<QwenImage21LnModMetal>(
-          s, clamped_prefix_len, eps, has_prefix, batch_flags),
+          s, clamped_prefix_len, eps, has_prefix, batch_flags, precomputed),
       std::move(in_arrs));
 #else
   (void)x;
@@ -5838,6 +6065,7 @@ std::optional<mlx::core::array> qwen_image_21_ln_mod_metal(
   (void)scale_0_opt;
   (void)prefix_len;
   (void)eps;
+  (void)precomputed;
   return std::nullopt;
 #endif
 }
@@ -5852,7 +6080,8 @@ qwen_image_21_ln_mod_4096_i8_metal(
     const mlx::core::array* scale_0_opt,
     int64_t prefix_len,
     float eps,
-    bool emit_m_out) {
+    bool emit_m_out,
+    bool precomputed) {
 #ifdef MLX_NODE_METAL_ENABLED
   using namespace mlx::core;
 
@@ -5868,12 +6097,13 @@ qwen_image_21_ln_mod_4096_i8_metal(
   }
 
   uint32_t B = 0u, S = 0u, C = 0u;
-  if (!decompose_bsc(x, B, S, C) || B != 1u || C != 4096u) {
+  if (!decompose_bsc(x, B, S, C) || C != 4096u) {
     return std::nullopt;
   }
-  constexpr uint32_t kMaxS =
-      static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) - 31u;
-  if (S < 1u || S > kMaxS) {
+  constexpr uint64_t kMaxM =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 31ull;
+  const uint64_t M64 = static_cast<uint64_t>(B) * static_cast<uint64_t>(S);
+  if (M64 < 1ull || M64 > kMaxM) {
     return std::nullopt;
   }
 
@@ -5887,14 +6117,17 @@ qwen_image_21_ln_mod_4096_i8_metal(
         std::min<int64_t>(prefix_len, static_cast<int64_t>(S)));
   }
 
+  const Dtype mod_dt = precomputed ? float32 : bfloat16;
   bool st_batched = false, s0_batched = false;
-  if (!validate_mod_tensor(scale_t, x, bfloat16, 1u, 4096u, st_batched)) {
+  if (!validate_mod_tensor(scale_t, x, mod_dt, B, 4096u, st_batched)) {
     return std::nullopt;
   }
   if (has_prefix &&
-      !validate_mod_tensor(*scale_0_opt, x, bfloat16, 1u, 4096u, s0_batched)) {
+      !validate_mod_tensor(*scale_0_opt, x, mod_dt, B, 4096u, s0_batched)) {
     return std::nullopt;
   }
+  const uint32_t batch_flags =
+      (st_batched ? 1u : 0u) | (s0_batched ? 2u : 0u);
 
   auto& d = metal::device(s.device);
   if (!pipe_entry_ok(
@@ -5912,7 +6145,8 @@ qwen_image_21_ln_mod_4096_i8_metal(
     in_arrs.push_back(*scale_0_opt);
   }
 
-  const uint32_t m_pad = ((S + 31u) / 32u) * 32u;
+  const uint32_t m_pad =
+      static_cast<uint32_t>(((M64 + 31ull) / 32ull) * 32ull);
   const Shape xq_shape{
       static_cast<ShapeElem>(m_pad),
       static_cast<ShapeElem>(4096),
@@ -5923,7 +6157,7 @@ qwen_image_21_ln_mod_4096_i8_metal(
   };
 
   auto prim = std::make_shared<QwenImage21LnMod4096I8Metal>(
-      s, clamped_prefix_len, eps, has_prefix, emit_m_out);
+      s, clamped_prefix_len, eps, has_prefix, emit_m_out, batch_flags, precomputed);
   if (emit_m_out) {
     auto outs = array::make_arrays(
         {x.shape(), xq_shape, sa_shape},
@@ -5951,6 +6185,7 @@ qwen_image_21_ln_mod_4096_i8_metal(
   (void)prefix_len;
   (void)eps;
   (void)emit_m_out;
+  (void)precomputed;
   return std::nullopt;
 #endif
 }
@@ -5966,7 +6201,8 @@ qwen_image_21_tanh_gated_add_ln_mod_metal(
     const mlx::core::array* scale_0_opt,
     int64_t prefix_len,
     float eps,
-    bool emit_h_out) {
+    bool emit_h_out,
+    bool precomputed) {
 #ifdef MLX_NODE_METAL_ENABLED
   using namespace mlx::core;
 
@@ -6020,21 +6256,22 @@ qwen_image_21_tanh_gated_add_ln_mod_metal(
         std::min<int64_t>(prefix_len, static_cast<int64_t>(S)));
   }
 
+  const Dtype mod_dt = precomputed ? float32 : dt;
   bool gt_batched = false, g0_batched = false;
   bool st_batched = false, s0_batched = false;
-  if (!validate_mod_tensor(gate_t, x, dt, B, C, gt_batched)) {
+  if (!validate_mod_tensor(gate_t, x, mod_dt, B, C, gt_batched)) {
     return std::nullopt;
   }
   if (has_prefix &&
-      !validate_mod_tensor(*gate_0_opt, x, dt, B, C, g0_batched)) {
+      !validate_mod_tensor(*gate_0_opt, x, mod_dt, B, C, g0_batched)) {
     return std::nullopt;
   }
   if (emit_norm) {
-    if (!validate_mod_tensor(*scale_t_opt, x, dt, B, C, st_batched)) {
+    if (!validate_mod_tensor(*scale_t_opt, x, mod_dt, B, C, st_batched)) {
       return std::nullopt;
     }
     if (has_prefix &&
-        !validate_mod_tensor(*scale_0_opt, x, dt, B, C, s0_batched)) {
+        !validate_mod_tensor(*scale_0_opt, x, mod_dt, B, C, s0_batched)) {
       return std::nullopt;
     }
   }
@@ -6077,7 +6314,8 @@ qwen_image_21_tanh_gated_add_ln_mod_metal(
       has_prefix,
       emit_h_out,
       emit_norm,
-      batch_flags);
+      batch_flags,
+      precomputed);
   if (emit_h_out && emit_norm) {
     auto outs = array::make_arrays(
         {x.shape(), x.shape()}, {dt, dt}, std::move(prim), std::move(in_arrs));
@@ -6105,6 +6343,7 @@ qwen_image_21_tanh_gated_add_ln_mod_metal(
   (void)prefix_len;
   (void)eps;
   (void)emit_h_out;
+  (void)precomputed;
   return std::nullopt;
 #endif
 }
@@ -6124,7 +6363,8 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
     int64_t prefix_len,
     float eps,
     bool emit_h_out,
-    bool emit_m_out) {
+    bool emit_m_out,
+    bool precomputed) {
 #ifdef MLX_NODE_METAL_ENABLED
   using namespace mlx::core;
 
@@ -6144,12 +6384,13 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
   }
 
   uint32_t B = 0u, S = 0u, C = 0u;
-  if (!decompose_bsc(x, B, S, C) || B != 1u || C != 4096u) {
+  if (!decompose_bsc(x, B, S, C) || C != 4096u) {
     return std::nullopt;
   }
-  constexpr uint32_t kMaxS =
-      static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) - 31u;
-  if (S < 1u || S > kMaxS) {
+  constexpr uint64_t kMaxM =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 31ull;
+  const uint64_t M64 = static_cast<uint64_t>(B) * static_cast<uint64_t>(S);
+  if (M64 < 1ull || M64 > kMaxM) {
     return std::nullopt;
   }
 
@@ -6168,19 +6409,23 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
         std::min<int64_t>(prefix_len, static_cast<int64_t>(S)));
   }
 
+  const Dtype mod_dt = precomputed ? float32 : bfloat16;
   bool gt_batched = false, g0_batched = false;
   bool st_batched = false, s0_batched = false;
-  if (!validate_mod_tensor(gate_t, x, bfloat16, 1u, 4096u, gt_batched) ||
-      !validate_mod_tensor(scale_t, x, bfloat16, 1u, 4096u, st_batched)) {
+  if (!validate_mod_tensor(gate_t, x, mod_dt, B, 4096u, gt_batched) ||
+      !validate_mod_tensor(scale_t, x, mod_dt, B, 4096u, st_batched)) {
     return std::nullopt;
   }
   if (has_prefix) {
-    if (!validate_mod_tensor(*gate_0_opt, x, bfloat16, 1u, 4096u, g0_batched) ||
+    if (!validate_mod_tensor(*gate_0_opt, x, mod_dt, B, 4096u, g0_batched) ||
         !validate_mod_tensor(
-            *scale_0_opt, x, bfloat16, 1u, 4096u, s0_batched)) {
+            *scale_0_opt, x, mod_dt, B, 4096u, s0_batched)) {
       return std::nullopt;
     }
   }
+  const uint32_t batch_flags = (gt_batched ? 1u : 0u) |
+      (g0_batched ? 2u : 0u) | (st_batched ? 4u : 0u) |
+      (s0_batched ? 8u : 0u);
 
   auto& d = metal::device(s.device);
   if (!pipe_entry_ok(
@@ -6204,7 +6449,8 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
     in_arrs.push_back(*scale_0_opt);
   }
 
-  const uint32_t m_pad = ((S + 31u) / 32u) * 32u;
+  const uint32_t m_pad =
+      static_cast<uint32_t>(((M64 + 31ull) / 32ull) * 32ull);
   const Shape xq_shape{
       static_cast<ShapeElem>(m_pad),
       static_cast<ShapeElem>(4096),
@@ -6232,7 +6478,14 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
   dtypes.push_back(float32);
 
   auto prim = std::make_shared<QwenImage21TanhGatedAddLnMod4096I8Metal>(
-      s, clamped_prefix_len, eps, has_prefix, emit_h_out, emit_m_out);
+      s,
+      clamped_prefix_len,
+      eps,
+      has_prefix,
+      emit_h_out,
+      emit_m_out,
+      batch_flags,
+      precomputed);
   auto outs = array::make_arrays(
       std::move(shapes), std::move(dtypes), std::move(prim), std::move(in_arrs));
 
@@ -6259,6 +6512,7 @@ qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
   (void)eps;
   (void)emit_h_out;
   (void)emit_m_out;
+  (void)precomputed;
   return std::nullopt;
 #endif
 }
@@ -6415,18 +6669,21 @@ qwen_image_21_bhsd_to_i8_metal(const mlx::core::array& x) {
   if (s.device.type != Device::gpu || !metal::is_available()) {
     return std::nullopt;
   }
-  if (x.dtype() != bfloat16 || x.ndim() != 4 || x.shape(0) != 1 ||
+  if (x.dtype() != bfloat16 || x.ndim() != 4 || x.shape(0) < 1 ||
       x.shape(3) != 128) {
     return std::nullopt;
   }
 
+  const int64_t B = x.shape(0);
   const int64_t H = x.shape(1);
   const int64_t S = x.shape(2);
   constexpr int64_t kMaxI32 =
       static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-  if (H < 1 || S < 1 || H > kMaxI32 / 128 || S > kMaxI32 - 31) {
+  if (H < 1 || S < 1 || B > kMaxI32 || H > kMaxI32 / 128 || S > kMaxI32 ||
+      B > (kMaxI32 - 31) / S) {
     return std::nullopt;
   }
+  const int64_t M = B * S;
 
   auto& d = metal::device(s.device);
   if (!pipe_entry_ok(
@@ -6436,7 +6693,7 @@ qwen_image_21_bhsd_to_i8_metal(const mlx::core::array& x) {
     return std::nullopt;
   }
 
-  const int64_t m_pad = ((S + 31) / 32) * 32;
+  const int64_t m_pad = ((M + 31) / 32) * 32;
   const Shape xq_shape{
       static_cast<ShapeElem>(m_pad),
       static_cast<ShapeElem>(H * 128),
@@ -6448,11 +6705,69 @@ qwen_image_21_bhsd_to_i8_metal(const mlx::core::array& x) {
   auto outs = array::make_arrays(
       {xq_shape, sa_shape},
       {int8, float32},
-      std::make_shared<QwenImage21BhsdToI8Metal>(s),
+      std::make_shared<QwenImage21BhsdToI8Metal>(s, /*has_x1=*/false),
       {x});
   return std::make_pair(std::move(outs[0]), std::move(outs[1]));
 #else
   (void)x;
+  return std::nullopt;
+#endif
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+qwen_image_21_bhsd_pair_to_i8_metal(
+    const mlx::core::array& x0,
+    const mlx::core::array& x1) {
+#ifdef MLX_NODE_METAL_ENABLED
+  using namespace mlx::core;
+
+  if (detail::in_grad_tracing()) {
+    return std::nullopt;
+  }
+  auto s = to_stream({});
+  if (s.device.type != Device::gpu || !metal::is_available()) {
+    return std::nullopt;
+  }
+  if (x0.dtype() != bfloat16 || x1.dtype() != bfloat16 || x0.ndim() != 4 ||
+      x1.ndim() != 4 || x0.shape() != x1.shape() || x0.shape(0) != 1 ||
+      x0.shape(3) != 128) {
+    return std::nullopt;
+  }
+
+  const int64_t H = x0.shape(1);
+  const int64_t S = x0.shape(2);
+  constexpr int64_t kMaxI32 =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  if (H < 1 || S < 1 || H > kMaxI32 / 128 || S > (kMaxI32 - 31) / 2) {
+    return std::nullopt;
+  }
+
+  auto& d = metal::device(s.device);
+  if (!pipe_entry_ok(
+          try_get_qwen_image_pipe_entry(d, QwenImageKernel::V21BhsdToI8Bf16),
+          256u,
+          /*require_simd32=*/true)) {
+    return std::nullopt;
+  }
+
+  const int64_t m_pad = ((2 * S + 31) / 32) * 32;
+  const Shape xq_shape{
+      static_cast<ShapeElem>(m_pad),
+      static_cast<ShapeElem>(H * 128),
+  };
+  const Shape sa_shape{
+      static_cast<ShapeElem>(H * 2),
+      static_cast<ShapeElem>(m_pad),
+  };
+  auto outs = array::make_arrays(
+      {xq_shape, sa_shape},
+      {int8, float32},
+      std::make_shared<QwenImage21BhsdToI8Metal>(s, /*has_x1=*/true),
+      {x0, x1});
+  return std::make_pair(std::move(outs[0]), std::move(outs[1]));
+#else
+  (void)x0;
+  (void)x1;
   return std::nullopt;
 #endif
 }
@@ -6614,9 +6929,12 @@ std::optional<mlx::core::array> qwen_image_21_q8_gemm_simd_metal(
   }
 
   auto& d = metal::device(s.device);
-  const QwenImageKernel kern = has_gate
-      ? QwenImageKernel::V21Q8GemmSimdSwigluBf16
-      : QwenImageKernel::V21Q8GemmSimdBf16;
+  const bool use_gemv = (M <= 4u);
+  const QwenImageKernel kern = use_gemv
+      ? (has_gate ? QwenImageKernel::V21Q8GemvSimdSwigluBf16
+                  : QwenImageKernel::V21Q8GemvSimdBf16)
+      : (has_gate ? QwenImageKernel::V21Q8GemmSimdSwigluBf16
+                  : QwenImageKernel::V21Q8GemmSimdBf16);
   if (!pipe_entry_ok(
           try_get_qwen_image_pipe_entry(d, kern),
           128u,
@@ -8102,6 +8420,361 @@ mlx_array* mlx_qwen_image_21_q8_gemm_simd(
     std::cerr << "[qwen_image] mlx_qwen_image_21_q8_gemm_simd unknown error"
               << std::endl;
     return nullptr;
+  }
+}
+
+mlx_array* mlx_qwen_image_21_ln_mod_precomputed(
+    const mlx_array* x,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps) {
+  try {
+    if (!x || !scale_t_plus_one) {
+      return nullptr;
+    }
+    auto out = qwen_image_21_ln_mod_metal(
+        *reinterpret_cast<const mlx::core::array*>(x),
+        *reinterpret_cast<const mlx::core::array*>(scale_t_plus_one),
+        scale_0_plus_one
+            ? reinterpret_cast<const mlx::core::array*>(scale_0_plus_one)
+            : nullptr,
+        prefix_len,
+        eps,
+        /*precomputed=*/true);
+    if (!out.has_value()) {
+      return nullptr;
+    }
+    return reinterpret_cast<mlx_array*>(new mlx::core::array(std::move(*out)));
+  } catch (const std::exception& e) {
+    std::cerr << "[qwen_image] mlx_qwen_image_21_ln_mod_precomputed error: "
+              << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_ln_mod_precomputed unknown error"
+        << std::endl;
+    return nullptr;
+  }
+}
+
+bool mlx_qwen_image_21_ln_mod_4096_i8_precomputed(
+    const mlx_array* x,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_m,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa) {
+  if (out_m) *out_m = nullptr;
+  if (out_xq) *out_xq = nullptr;
+  if (out_x_sa) *out_x_sa = nullptr;
+  try {
+    if (!x || !scale_t_plus_one || !out_xq || !out_x_sa) {
+      return false;
+    }
+    if (out_xq == out_x_sa ||
+        (out_m && (out_m == out_xq || out_m == out_x_sa))) {
+      return false;
+    }
+    const bool emit_m = (out_m != nullptr);
+    auto outs = qwen_image_21_ln_mod_4096_i8_metal(
+        *reinterpret_cast<const mlx::core::array*>(x),
+        *reinterpret_cast<const mlx::core::array*>(scale_t_plus_one),
+        scale_0_plus_one
+            ? reinterpret_cast<const mlx::core::array*>(scale_0_plus_one)
+            : nullptr,
+        prefix_len,
+        eps,
+        emit_m,
+        /*precomputed=*/true);
+    if (!outs.has_value()) {
+      return false;
+    }
+    if (std::get<0>(*outs).has_value()) {
+      *out_m = reinterpret_cast<mlx_array*>(
+          new mlx::core::array(std::move(*std::get<0>(*outs))));
+    }
+    *out_xq = reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(std::get<1>(*outs))));
+    *out_x_sa = reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(std::get<2>(*outs))));
+    return true;
+  } catch (const std::exception& e) {
+    if (out_m && *out_m) {
+      delete reinterpret_cast<mlx::core::array*>(*out_m);
+      *out_m = nullptr;
+    }
+    if (out_xq && *out_xq) {
+      delete reinterpret_cast<mlx::core::array*>(*out_xq);
+      *out_xq = nullptr;
+    }
+    if (out_x_sa && *out_x_sa) {
+      delete reinterpret_cast<mlx::core::array*>(*out_x_sa);
+      *out_x_sa = nullptr;
+    }
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_ln_mod_4096_i8_precomputed error: "
+        << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    if (out_m && *out_m) {
+      delete reinterpret_cast<mlx::core::array*>(*out_m);
+      *out_m = nullptr;
+    }
+    if (out_xq && *out_xq) {
+      delete reinterpret_cast<mlx::core::array*>(*out_xq);
+      *out_xq = nullptr;
+    }
+    if (out_x_sa && *out_x_sa) {
+      delete reinterpret_cast<mlx::core::array*>(*out_x_sa);
+      *out_x_sa = nullptr;
+    }
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_ln_mod_4096_i8_precomputed unknown error"
+        << std::endl;
+    return false;
+  }
+}
+
+bool mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed(
+    const mlx_array* x,
+    const mlx_array* delta,
+    const mlx_array* tanh_gate_t,
+    const mlx_array* tanh_gate_0,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_h,
+    mlx_array** out_norm) {
+  if (out_h) *out_h = nullptr;
+  if (out_norm) *out_norm = nullptr;
+  try {
+    if (!x || !delta || !tanh_gate_t) {
+      return false;
+    }
+    const bool emit_h = (out_h != nullptr);
+    const bool want_norm = (scale_t_plus_one != nullptr);
+    if (want_norm && !out_norm) {
+      return false;
+    }
+    if (!emit_h && !want_norm) {
+      return false;
+    }
+    if (emit_h && want_norm && out_h == out_norm) {
+      return false;
+    }
+    auto outs = qwen_image_21_tanh_gated_add_ln_mod_metal(
+        *reinterpret_cast<const mlx::core::array*>(x),
+        *reinterpret_cast<const mlx::core::array*>(delta),
+        *reinterpret_cast<const mlx::core::array*>(tanh_gate_t),
+        tanh_gate_0 ? reinterpret_cast<const mlx::core::array*>(tanh_gate_0)
+                    : nullptr,
+        scale_t_plus_one
+            ? reinterpret_cast<const mlx::core::array*>(scale_t_plus_one)
+            : nullptr,
+        scale_0_plus_one
+            ? reinterpret_cast<const mlx::core::array*>(scale_0_plus_one)
+            : nullptr,
+        prefix_len,
+        eps,
+        emit_h,
+        /*precomputed=*/true);
+    if (!outs.has_value()) {
+      return false;
+    }
+    if (outs->first.has_value()) {
+      *out_h = reinterpret_cast<mlx_array*>(
+          new mlx::core::array(std::move(*outs->first)));
+    }
+    if (outs->second.has_value()) {
+      *out_norm = reinterpret_cast<mlx_array*>(
+          new mlx::core::array(std::move(*outs->second)));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (out_h && *out_h) {
+      delete reinterpret_cast<mlx::core::array*>(*out_h);
+      *out_h = nullptr;
+    }
+    if (out_norm && *out_norm) {
+      delete reinterpret_cast<mlx::core::array*>(*out_norm);
+      *out_norm = nullptr;
+    }
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed error: "
+        << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    if (out_h && *out_h) {
+      delete reinterpret_cast<mlx::core::array*>(*out_h);
+      *out_h = nullptr;
+    }
+    if (out_norm && *out_norm) {
+      delete reinterpret_cast<mlx::core::array*>(*out_norm);
+      *out_norm = nullptr;
+    }
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed unknown error"
+        << std::endl;
+    return false;
+  }
+}
+
+bool mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed(
+    const mlx_array* x,
+    const mlx_array* delta,
+    const mlx_array* tanh_gate_t,
+    const mlx_array* tanh_gate_0,
+    const mlx_array* scale_t_plus_one,
+    const mlx_array* scale_0_plus_one,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_h,
+    mlx_array** out_m,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa) {
+  if (out_h) *out_h = nullptr;
+  if (out_m) *out_m = nullptr;
+  if (out_xq) *out_xq = nullptr;
+  if (out_x_sa) *out_x_sa = nullptr;
+  try {
+    if (!x || !delta || !tanh_gate_t || !scale_t_plus_one || !out_xq ||
+        !out_x_sa) {
+      return false;
+    }
+    if (out_xq == out_x_sa ||
+        (out_h &&
+         (out_h == out_xq || out_h == out_x_sa || out_h == out_m)) ||
+        (out_m && (out_m == out_xq || out_m == out_x_sa))) {
+      return false;
+    }
+    const bool emit_h = (out_h != nullptr);
+    const bool emit_m = (out_m != nullptr);
+    auto outs = qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
+        *reinterpret_cast<const mlx::core::array*>(x),
+        *reinterpret_cast<const mlx::core::array*>(delta),
+        *reinterpret_cast<const mlx::core::array*>(tanh_gate_t),
+        tanh_gate_0 ? reinterpret_cast<const mlx::core::array*>(tanh_gate_0)
+                    : nullptr,
+        *reinterpret_cast<const mlx::core::array*>(scale_t_plus_one),
+        scale_0_plus_one
+            ? reinterpret_cast<const mlx::core::array*>(scale_0_plus_one)
+            : nullptr,
+        prefix_len,
+        eps,
+        emit_h,
+        emit_m,
+        /*precomputed=*/true);
+    if (!outs.has_value()) {
+      return false;
+    }
+    if (std::get<0>(*outs).has_value()) {
+      *out_h = reinterpret_cast<mlx_array*>(
+          new mlx::core::array(std::move(*std::get<0>(*outs))));
+    }
+    if (std::get<1>(*outs).has_value()) {
+      *out_m = reinterpret_cast<mlx_array*>(
+          new mlx::core::array(std::move(*std::get<1>(*outs))));
+    }
+    *out_xq = reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(std::get<2>(*outs))));
+    *out_x_sa = reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(std::get<3>(*outs))));
+    return true;
+  } catch (const std::exception& e) {
+    if (out_h && *out_h) {
+      delete reinterpret_cast<mlx::core::array*>(*out_h);
+      *out_h = nullptr;
+    }
+    if (out_m && *out_m) {
+      delete reinterpret_cast<mlx::core::array*>(*out_m);
+      *out_m = nullptr;
+    }
+    if (out_xq && *out_xq) {
+      delete reinterpret_cast<mlx::core::array*>(*out_xq);
+      *out_xq = nullptr;
+    }
+    if (out_x_sa && *out_x_sa) {
+      delete reinterpret_cast<mlx::core::array*>(*out_x_sa);
+      *out_x_sa = nullptr;
+    }
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed error: "
+        << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    if (out_h && *out_h) {
+      delete reinterpret_cast<mlx::core::array*>(*out_h);
+      *out_h = nullptr;
+    }
+    if (out_m && *out_m) {
+      delete reinterpret_cast<mlx::core::array*>(*out_m);
+      *out_m = nullptr;
+    }
+    if (out_xq && *out_xq) {
+      delete reinterpret_cast<mlx::core::array*>(*out_xq);
+      *out_xq = nullptr;
+    }
+    if (out_x_sa && *out_x_sa) {
+      delete reinterpret_cast<mlx::core::array*>(*out_x_sa);
+      *out_x_sa = nullptr;
+    }
+    std::cerr
+        << "[qwen_image] mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed unknown error"
+        << std::endl;
+    return false;
+  }
+}
+
+bool mlx_qwen_image_21_bhsd_pair_to_i8(
+    const mlx_array* x0,
+    const mlx_array* x1,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa) {
+  if (out_xq) *out_xq = nullptr;
+  if (out_x_sa) *out_x_sa = nullptr;
+  try {
+    if (!x0 || !x1 || !out_xq || !out_x_sa || out_xq == out_x_sa) {
+      return false;
+    }
+    auto outs = qwen_image_21_bhsd_pair_to_i8_metal(
+        *reinterpret_cast<const mlx::core::array*>(x0),
+        *reinterpret_cast<const mlx::core::array*>(x1));
+    if (!outs.has_value()) {
+      return false;
+    }
+    *out_xq = reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(outs->first)));
+    *out_x_sa = reinterpret_cast<mlx_array*>(
+        new mlx::core::array(std::move(outs->second)));
+    return true;
+  } catch (const std::exception& e) {
+    if (out_xq && *out_xq) {
+      delete reinterpret_cast<mlx::core::array*>(*out_xq);
+      *out_xq = nullptr;
+    }
+    if (out_x_sa && *out_x_sa) {
+      delete reinterpret_cast<mlx::core::array*>(*out_x_sa);
+      *out_x_sa = nullptr;
+    }
+    std::cerr << "[qwen_image] mlx_qwen_image_21_bhsd_pair_to_i8 error: "
+              << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    if (out_xq && *out_xq) {
+      delete reinterpret_cast<mlx::core::array*>(*out_xq);
+      *out_xq = nullptr;
+    }
+    if (out_x_sa && *out_x_sa) {
+      delete reinterpret_cast<mlx::core::array*>(*out_x_sa);
+      *out_x_sa = nullptr;
+    }
+    std::cerr << "[qwen_image] mlx_qwen_image_21_bhsd_pair_to_i8 unknown error"
+              << std::endl;
+    return false;
   }
 }
 

@@ -8817,6 +8817,64 @@ unsafe extern "C" {
         scales: *const mlx_array,
         gate_opt: *const mlx_array,
     ) -> *mut mlx_array;
+    /// Qwen-Image-2.1 scale-only AdaLN + LayerNorm with precomputed FP32 `(scale + 1.0)`.
+    pub fn mlx_qwen_image_21_ln_mod_precomputed(
+        x: *const mlx_array,
+        scale_t_plus_one: *const mlx_array,
+        scale_0_plus_one: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+    ) -> *mut mlx_array;
+    /// Qwen-Image-2.1 `B >= 1`, `C == 4096`, BF16 scale-only AdaLN + LayerNorm + INT8 quant
+    /// with precomputed FP32 `(scale + 1.0)`.
+    pub fn mlx_qwen_image_21_ln_mod_4096_i8_precomputed(
+        x: *const mlx_array,
+        scale_t_plus_one: *const mlx_array,
+        scale_0_plus_one: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_m: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Qwen-Image-2.1 tanh-gated residual add + optional LayerNorm with precomputed FP32
+    /// `tanh(gate)` and `(scale + 1.0)`.
+    pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        tanh_gate_t: *const mlx_array,
+        tanh_gate_0: *const mlx_array,
+        scale_t_plus_one: *const mlx_array,
+        scale_0_plus_one: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_h: *mut *mut mlx_array,
+        out_norm: *mut *mut mlx_array,
+    ) -> bool;
+    /// Qwen-Image-2.1 `B >= 1`, `C == 4096`, BF16 tanh-gated residual add + LayerNorm + INT8 quant
+    /// with precomputed FP32 `tanh(gate)` and `(scale + 1.0)`.
+    pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        tanh_gate_t: *const mlx_array,
+        tanh_gate_0: *const mlx_array,
+        scale_t_plus_one: *const mlx_array,
+        scale_0_plus_one: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_h: *mut *mut mlx_array,
+        out_m: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Zero-copy pair mode for batched `B = 2` CFG: quantizes two `[1, H, S, 128]` SDPA outputs
+    /// directly into `(xq [M_pad, H*128], x_sa [H*2, M_pad])` (`M = 2 * S`).
+    pub fn mlx_qwen_image_21_bhsd_pair_to_i8(
+        x0: *const mlx_array,
+        x1: *const mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

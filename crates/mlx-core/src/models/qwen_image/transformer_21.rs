@@ -46,7 +46,7 @@ use crate::utils::gguf::{
 };
 use crate::utils::gguf_gpu::CudaDeviceBudget;
 use crate::utils::gguf_import::{
-    ImportProbe, ReadConfig, RepackBackend, read_gguf_tensors_consuming,
+    ConsumeGroups, ImportProbe, ReadConfig, RepackBackend, read_gguf_tensors_consuming,
 };
 use crate::utils::gguf_plan::{ImportPlan, OutputRole};
 use crate::utils::gguf_read::{PageCacheMode, open_file};
@@ -414,96 +414,108 @@ fn opt_ptr(a: Option<&MxArray>) -> *const sys::mlx_array {
     a.map_or(std::ptr::null(), |x| x.as_raw_ptr().cast_const())
 }
 
-/// Portable scale-only AdaLN modulation `normed * (1 + scale)`, selecting `scale_0` for
-/// `[0..prefix_len]` and `scale_t` for `[prefix_len..seq_len]` when `scale_0` is present.
+/// Portable scale-only AdaLN modulation `normed * scale_plus_one`, where `scale_t_p1` (and
+/// optional `scale_0_p1`) are precomputed FP32 `(scale + 1.0)` tensors. Selects `scale_0_p1` for
+/// `[0..prefix_len]` and `scale_t_p1` for `[prefix_len..seq_len]` when `scale_0_p1` is present.
 fn scale_modulate_portable(
     normed: &MxArray,
-    scale_t: &MxArray,
-    scale_0: Option<&MxArray>,
+    scale_t_p1: &MxArray,
+    scale_0_p1: Option<&MxArray>,
     prefix_len: i64,
 ) -> Result<MxArray> {
+    let orig_dtype = normed.dtype()?;
     let seq_len = normed.shape_at(1)?;
-    if let Some(s0) = scale_0
+    let res = if let Some(s0) = scale_0_p1
         && prefix_len > 0
     {
         if prefix_len >= seq_len {
-            let s0_p1 = s0.add_scalar(1.0)?;
-            return normed.mul(&s0_p1);
+            normed.mul(s0)?
+        } else {
+            let prefix = normed.slice_axis(1, 0, prefix_len)?;
+            let target = normed.slice_axis(1, prefix_len, seq_len)?;
+            let p_mod = prefix.mul(s0)?;
+            let t_mod = target.mul(scale_t_p1)?;
+            MxArray::concatenate(&p_mod, &t_mod, 1)?
         }
-        let prefix = normed.slice_axis(1, 0, prefix_len)?;
-        let target = normed.slice_axis(1, prefix_len, seq_len)?;
-        let s0_p1 = s0.add_scalar(1.0)?;
-        let st_p1 = scale_t.add_scalar(1.0)?;
-        let p_mod = prefix.mul(&s0_p1)?;
-        let t_mod = target.mul(&st_p1)?;
-        return MxArray::concatenate(&p_mod, &t_mod, 1);
+    } else {
+        normed.mul(scale_t_p1)?
+    };
+    if res.dtype()? == orig_dtype {
+        Ok(res)
+    } else {
+        res.astype(orig_dtype)
     }
-    let st_p1 = scale_t.add_scalar(1.0)?;
-    normed.mul(&st_p1)
 }
 
-/// Portable tanh-gated residual add `x + tanh(gate) * delta`, selecting `gate_0` for
-/// `[0..prefix_len]` and `gate_t` for `[prefix_len..seq_len]` when `gate_0` is present.
+/// Portable tanh-gated residual add `x + tanh_gate * delta`, where `tanh_gate_t` (and optional
+/// `tanh_gate_0`) are precomputed FP32 `tanh(gate)` tensors. Selects `tanh_gate_0` for
+/// `[0..prefix_len]` and `tanh_gate_t` for `[prefix_len..seq_len]` when `tanh_gate_0` is present.
 fn tanh_gated_add_portable(
     x: &MxArray,
     delta: &MxArray,
-    gate_t: &MxArray,
-    gate_0: Option<&MxArray>,
+    tanh_gate_t: &MxArray,
+    tanh_gate_0: Option<&MxArray>,
     prefix_len: i64,
 ) -> Result<MxArray> {
+    let orig_dtype = x.dtype()?;
     let seq_len = x.shape_at(1)?;
-    let gated = if let Some(g0) = gate_0
+    let gated = if let Some(g0) = tanh_gate_0
         && prefix_len > 0
     {
         if prefix_len >= seq_len {
-            delta.mul(&g0.tanh()?)?
+            delta.mul(g0)?
         } else {
             let p_d = delta.slice_axis(1, 0, prefix_len)?;
             let t_d = delta.slice_axis(1, prefix_len, seq_len)?;
-            let p_g = p_d.mul(&g0.tanh()?)?;
-            let t_g = t_d.mul(&gate_t.tanh()?)?;
+            let p_g = p_d.mul(g0)?;
+            let t_g = t_d.mul(tanh_gate_t)?;
             MxArray::concatenate(&p_g, &t_g, 1)?
         }
     } else {
-        delta.mul(&gate_t.tanh()?)?
+        delta.mul(tanh_gate_t)?
     };
-    x.add(&gated)
+    let sum = x.add(&gated)?;
+    if sum.dtype()? == orig_dtype {
+        Ok(sum)
+    } else {
+        sum.astype(orig_dtype)
+    }
 }
 
-/// Affine-free LayerNorm + scale-only AdaLN modulation `LayerNorm(x, eps) * (1 + scale)`,
-/// dispatching to Metal `mlx_qwen_image_21_ln_mod` with exact portable MLX fallback.
+/// Affine-free LayerNorm + scale-only AdaLN modulation `LayerNorm(x, eps) * scale_plus_one`,
+/// dispatching to Metal `mlx_qwen_image_21_ln_mod_precomputed` with exact portable MLX fallback.
 fn ln_mod_21(
     x: &MxArray,
-    scale_t: &MxArray,
-    scale_0: Option<&MxArray>,
+    scale_t_p1: &MxArray,
+    scale_0_p1: Option<&MxArray>,
     prefix_len: i64,
     eps: f32,
 ) -> Result<MxArray> {
     if metal_ops_available() {
-        // SAFETY: live `MxArray` handles; `scale_0` may be null.
+        // SAFETY: live `MxArray` handles; `scale_0_p1` may be null.
         let handle = unsafe {
-            sys::mlx_qwen_image_21_ln_mod(
+            sys::mlx_qwen_image_21_ln_mod_precomputed(
                 x.as_raw_ptr().cast_const(),
-                scale_t.as_raw_ptr().cast_const(),
-                opt_ptr(scale_0),
+                scale_t_p1.as_raw_ptr().cast_const(),
+                opt_ptr(scale_0_p1),
                 prefix_len,
                 eps,
             )
         };
         if !handle.is_null() {
-            return MxArray::from_handle(handle, "qwen_image_21_ln_mod");
+            return MxArray::from_handle(handle, "qwen_image_21_ln_mod_precomputed");
         }
     }
     let normed = layer_norm_no_affine(x, eps)?;
-    scale_modulate_portable(&normed, scale_t, scale_0, prefix_len)
+    scale_modulate_portable(&normed, scale_t_p1, scale_0_p1, prefix_len)
 }
 
-/// Try fused `C == 4096` BF16 affine-free LayerNorm + scale-only AdaLN modulation +
-/// per-64 symmetric INT8 quantization (`out_m` skipped when `emit_m == false`).
+/// Try fused `B >= 1, C == 4096` BF16 affine-free LayerNorm + precomputed scale-only AdaLN
+/// modulation + per-64 symmetric INT8 quantization (`out_m` skipped when `emit_m == false`).
 fn try_ln_mod_4096_i8(
     x: &MxArray,
-    scale_t: &MxArray,
-    scale_0: Option<&MxArray>,
+    scale_t_p1: &MxArray,
+    scale_0_p1: Option<&MxArray>,
     prefix_len: i64,
     eps: f32,
     emit_m: bool,
@@ -516,10 +528,10 @@ fn try_ln_mod_4096_i8(
     let mut x_sa_out = std::ptr::null_mut();
     // SAFETY: live `MxArray` handles; `out_m` is null when `emit_m == false`.
     let ok = unsafe {
-        sys::mlx_qwen_image_21_ln_mod_4096_i8(
+        sys::mlx_qwen_image_21_ln_mod_4096_i8_precomputed(
             x.as_raw_ptr().cast_const(),
-            scale_t.as_raw_ptr().cast_const(),
-            opt_ptr(scale_0),
+            scale_t_p1.as_raw_ptr().cast_const(),
+            opt_ptr(scale_0_p1),
             prefix_len,
             eps,
             if emit_m {
@@ -549,13 +561,13 @@ fn try_ln_mod_4096_i8(
     let m_res = if emit_m {
         Some(MxArray::from_handle(
             m_out,
-            "qwen_image_21_ln_mod_4096_i8:m",
+            "qwen_image_21_ln_mod_4096_i8_precomputed:m",
         ))
     } else {
         None
     };
-    let xq_res = MxArray::from_handle(xq_out, "qwen_image_21_ln_mod_4096_i8:xq");
-    let sa_res = MxArray::from_handle(x_sa_out, "qwen_image_21_ln_mod_4096_i8:x_sa");
+    let xq_res = MxArray::from_handle(xq_out, "qwen_image_21_ln_mod_4096_i8_precomputed:xq");
+    let sa_res = MxArray::from_handle(x_sa_out, "qwen_image_21_ln_mod_4096_i8_precomputed:x_sa");
     let m = match m_res {
         Some(r) => Some(r?),
         None => None,
@@ -563,34 +575,35 @@ fn try_ln_mod_4096_i8(
     Ok(Some((m, xq_res?, sa_res?)))
 }
 
-/// Tanh-gated residual add (`x + tanh(gate) * delta`) + optional affine-free LayerNorm +
-/// scale-only AdaLN modulation, dispatching to Metal `mlx_qwen_image_21_tanh_gated_add_ln_mod`
-/// with exact portable fallback.
+/// Tanh-gated residual add (`x + tanh_gate * delta`) + optional affine-free LayerNorm +
+/// scale-only AdaLN modulation using precomputed FP32 `tanh(gate)` and `(scale + 1.0)`,
+/// dispatching to Metal `mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed` with exact
+/// portable fallback.
 #[allow(clippy::too_many_arguments)]
 fn tanh_gated_add_ln_mod_21(
     x: &MxArray,
     delta: &MxArray,
-    gate_t: &MxArray,
-    gate_0: Option<&MxArray>,
-    scale_t: Option<&MxArray>,
-    scale_0: Option<&MxArray>,
+    tanh_gate_t: &MxArray,
+    tanh_gate_0: Option<&MxArray>,
+    scale_t_p1: Option<&MxArray>,
+    scale_0_p1: Option<&MxArray>,
     prefix_len: i64,
     eps: f32,
     emit_h: bool,
 ) -> Result<(Option<MxArray>, Option<MxArray>)> {
-    let emit_norm = scale_t.is_some();
+    let emit_norm = scale_t_p1.is_some();
     if metal_ops_available() && (emit_h || emit_norm) {
         let mut h_out = std::ptr::null_mut();
         let mut norm_out = std::ptr::null_mut();
         // SAFETY: live `MxArray` handles; optional output slots are null when disabled.
         let ok = unsafe {
-            sys::mlx_qwen_image_21_tanh_gated_add_ln_mod(
+            sys::mlx_qwen_image_21_tanh_gated_add_ln_mod_precomputed(
                 x.as_raw_ptr().cast_const(),
                 delta.as_raw_ptr().cast_const(),
-                gate_t.as_raw_ptr().cast_const(),
-                opt_ptr(gate_0),
-                opt_ptr(scale_t),
-                opt_ptr(scale_0),
+                tanh_gate_t.as_raw_ptr().cast_const(),
+                opt_ptr(tanh_gate_0),
+                opt_ptr(scale_t_p1),
+                opt_ptr(scale_0_p1),
                 prefix_len,
                 eps,
                 if emit_h {
@@ -615,7 +628,7 @@ fn tanh_gated_add_ln_mod_21(
             let h_res = if emit_h {
                 Some(MxArray::from_handle(
                     h_out,
-                    "qwen_image_21_tanh_gated_add_ln_mod:h",
+                    "qwen_image_21_tanh_gated_add_ln_mod_precomputed:h",
                 ))
             } else {
                 None
@@ -623,7 +636,7 @@ fn tanh_gated_add_ln_mod_21(
             let n_res = if emit_norm {
                 Some(MxArray::from_handle(
                     norm_out,
-                    "qwen_image_21_tanh_gated_add_ln_mod:norm",
+                    "qwen_image_21_tanh_gated_add_ln_mod_precomputed:norm",
                 ))
             } else {
                 None
@@ -646,27 +659,28 @@ fn tanh_gated_add_ln_mod_21(
         }
     }
 
-    let h = tanh_gated_add_portable(x, delta, gate_t, gate_0, prefix_len)?;
-    let norm = match scale_t {
+    let h = tanh_gated_add_portable(x, delta, tanh_gate_t, tanh_gate_0, prefix_len)?;
+    let norm = match scale_t_p1 {
         Some(st) => {
             let ln = layer_norm_no_affine(&h, eps)?;
-            Some(scale_modulate_portable(&ln, st, scale_0, prefix_len)?)
+            Some(scale_modulate_portable(&ln, st, scale_0_p1, prefix_len)?)
         }
         None => None,
     };
     Ok((if emit_h { Some(h) } else { None }, norm))
 }
 
-/// Try fused `C == 4096` BF16 tanh-gated residual add + affine-free LayerNorm + scale-only
-/// AdaLN modulation + per-64 symmetric INT8 quantization (`out_h` and `out_m` both optional).
+/// Try fused `B >= 1, C == 4096` BF16 tanh-gated residual add + affine-free LayerNorm +
+/// precomputed scale-only AdaLN modulation + per-64 symmetric INT8 quantization
+/// (`out_h` and `out_m` both optional).
 #[allow(clippy::too_many_arguments)]
 fn try_tanh_gated_add_ln_mod_4096_i8(
     x: &MxArray,
     delta: &MxArray,
-    gate_t: &MxArray,
-    gate_0: Option<&MxArray>,
-    scale_t: &MxArray,
-    scale_0: Option<&MxArray>,
+    tanh_gate_t: &MxArray,
+    tanh_gate_0: Option<&MxArray>,
+    scale_t_p1: &MxArray,
+    scale_0_p1: Option<&MxArray>,
     prefix_len: i64,
     eps: f32,
     emit_h: bool,
@@ -681,13 +695,13 @@ fn try_tanh_gated_add_ln_mod_4096_i8(
     let mut x_sa_out = std::ptr::null_mut();
     // SAFETY: live `MxArray` handles; optional slots are null when disabled.
     let ok = unsafe {
-        sys::mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8(
+        sys::mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed(
             x.as_raw_ptr().cast_const(),
             delta.as_raw_ptr().cast_const(),
-            gate_t.as_raw_ptr().cast_const(),
-            opt_ptr(gate_0),
-            scale_t.as_raw_ptr().cast_const(),
-            opt_ptr(scale_0),
+            tanh_gate_t.as_raw_ptr().cast_const(),
+            opt_ptr(tanh_gate_0),
+            scale_t_p1.as_raw_ptr().cast_const(),
+            opt_ptr(scale_0_p1),
             prefix_len,
             eps,
             if emit_h {
@@ -733,7 +747,7 @@ fn try_tanh_gated_add_ln_mod_4096_i8(
     let h_res = if emit_h {
         Some(MxArray::from_handle(
             h_out,
-            "qwen_image_21_tanh_gated_add_ln_mod_4096_i8:h",
+            "qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed:h",
         ))
     } else {
         None
@@ -741,13 +755,19 @@ fn try_tanh_gated_add_ln_mod_4096_i8(
     let m_res = if emit_m {
         Some(MxArray::from_handle(
             m_out,
-            "qwen_image_21_tanh_gated_add_ln_mod_4096_i8:m",
+            "qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed:m",
         ))
     } else {
         None
     };
-    let xq_res = MxArray::from_handle(xq_out, "qwen_image_21_tanh_gated_add_ln_mod_4096_i8:xq");
-    let sa_res = MxArray::from_handle(x_sa_out, "qwen_image_21_tanh_gated_add_ln_mod_4096_i8:x_sa");
+    let xq_res = MxArray::from_handle(
+        xq_out,
+        "qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed:xq",
+    );
+    let sa_res = MxArray::from_handle(
+        x_sa_out,
+        "qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed:x_sa",
+    );
     let h = match h_res {
         Some(r) => Some(r?),
         None => None,
@@ -893,7 +913,7 @@ fn split_qkv_norm_rope_21(
     Ok((q_rot, k_rot, v_bhsd))
 }
 
-/// Try 0-barrier Metal SDPA BHSD `[1, H, S, 128]` BF16 -> per-64 symmetric INT8 `(xq, x_sa)`.
+/// Try 0-barrier Metal SDPA BHSD/BSHD `[B, H, S, 128]` BF16 -> per-64 symmetric INT8 `(xq, x_sa)`.
 fn try_bhsd_to_i8(attn_bhsd: &MxArray) -> Result<Option<(MxArray, MxArray)>> {
     if !metal_ops_available() {
         return Ok(None);
@@ -920,6 +940,60 @@ fn try_bhsd_to_i8(attn_bhsd: &MxArray) -> Result<Option<(MxArray, MxArray)>> {
     let xq_res = MxArray::from_handle(xq_out, "qwen_image_21_bhsd_to_i8:xq");
     let sa_res = MxArray::from_handle(sa_out, "qwen_image_21_bhsd_to_i8:x_sa");
     Ok(Some((xq_res?, sa_res?)))
+}
+
+/// Try 0-barrier Metal pair mode for batched `B = 2` CFG: quantizes two `[1, H, S, 128]` SDPA
+/// outputs directly into `(xq [M_pad, H*128], x_sa [H*2, M_pad])` (`M = 2 * S`, zero-copy BSHD).
+fn try_bhsd_pair_to_i8(x0: &MxArray, x1: &MxArray) -> Result<Option<(MxArray, MxArray)>> {
+    if !metal_ops_available() {
+        return Ok(None);
+    }
+    let mut xq_out = std::ptr::null_mut();
+    let mut sa_out = std::ptr::null_mut();
+    // SAFETY: live `MxArray` handles and writable output slots.
+    let ok = unsafe {
+        sys::mlx_qwen_image_21_bhsd_pair_to_i8(
+            x0.as_raw_ptr().cast_const(),
+            x1.as_raw_ptr().cast_const(),
+            &mut xq_out,
+            &mut sa_out,
+        )
+    };
+    if !ok || xq_out.is_null() || sa_out.is_null() {
+        if !xq_out.is_null() {
+            unsafe { sys::mlx_array_delete(xq_out) };
+        }
+        if !sa_out.is_null() {
+            unsafe { sys::mlx_array_delete(sa_out) };
+        }
+        return Ok(None);
+    }
+    let xq_res = MxArray::from_handle(xq_out, "qwen_image_21_bhsd_pair_to_i8:xq");
+    let sa_res = MxArray::from_handle(sa_out, "qwen_image_21_bhsd_pair_to_i8:x_sa");
+    Ok(Some((xq_res?, sa_res?)))
+}
+
+/// Dispatch a pre-quantized SplashQ8 projection and return `[batch, seq_len, out_features]`
+/// without an extra reshape when `batch == 1`.
+fn prequant_3d(
+    proj: &DiT21Proj,
+    xq: &MxArray,
+    x_sa: &MxArray,
+    batch: i64,
+    seq_len: i64,
+    ctx: &str,
+) -> Result<MxArray> {
+    let rows_i32 = (batch * seq_len) as i32;
+    let out_ndim = if batch == 1 { 3 } else { 2 };
+    let y = proj
+        .forward_prequantized(xq, x_sa, rows_i32, out_ndim)?
+        .ok_or_else(|| Error::from_reason(format!("{ctx}: SplashQ8 declined prequantized INT8")))?;
+    if batch == 1 {
+        Ok(y)
+    } else {
+        let out_features = proj.out_features()?;
+        y.reshape(&[batch, seq_len, out_features])
+    }
 }
 
 // ── Timestep & Text Projection Submodules ───────────────────────────────────
@@ -1010,9 +1084,9 @@ impl QwenImage21TextProjection {
 /// Shared per-step timestep modulation parameters computed ONCE per denoising step and
 /// shareable across conditional and unconditional CFG passes.
 ///
-/// Every tensor has shape `[1, 1, inner_dim]` in the transformer's compute dtype and stores
-/// raw scales (without `+ 1.0`) and raw gates (before `tanh`), matching the fused Metal
-/// `ln_mod` / `tanh_gated_add_ln_mod` kernel contracts.
+/// Every tensor has shape `[1, 1, inner_dim]` in `Float32` and stores precomputed
+/// `(scale + 1.0)` and `tanh(gate)`, eliminating redundant per-token `tanh` and `+ 1.0` work
+/// across all 32 transformer blocks while remaining 0-ULP bit-exact.
 #[derive(Clone)]
 pub struct StepMod21 {
     pub scale1: MxArray,
@@ -1020,6 +1094,64 @@ pub struct StepMod21 {
     pub scale2: MxArray,
     pub gate2: MxArray,
     pub norm_out_scale: MxArray,
+}
+
+impl StepMod21 {
+    /// Borrow all 5 precomputed modulation tensors for eager evaluation before a step.
+    pub fn eval_arrays(&self) -> [&MxArray; 5] {
+        [
+            &self.scale1,
+            &self.gate1,
+            &self.scale2,
+            &self.gate2,
+            &self.norm_out_scale,
+        ]
+    }
+}
+
+/// Step-invariant context prepared ONCE per image for uncached joint denoising
+/// (`causal_condition == false`), hoisting RoPE tables, projected prefix hidden states,
+/// `t = 0.0` modulation, and block-causal segment masks out of the denoising loop.
+#[derive(Clone)]
+pub struct PreparedUncachedContext21 {
+    rope_joint_cos: MxArray,
+    rope_joint_sin: MxArray,
+    prefix_hidden: Option<MxArray>,
+    segments: Vec<PrefixSegment>,
+    seg_masks: Vec<Option<MxArray>>,
+    mod_0: Option<StepMod21>,
+    prefix_len: usize,
+    target_tokens: usize,
+}
+
+impl PreparedUncachedContext21 {
+    /// Number of prefix tokens (`text_tokens + sum(ref_image_tokens)`).
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    /// Number of target image latent tokens.
+    pub fn target_tokens(&self) -> usize {
+        self.target_tokens
+    }
+
+    /// Borrow all lazily built arrays inside this context for eager evaluation once before the
+    /// denoising loop starts.
+    pub fn eval_arrays(&self) -> Vec<&MxArray> {
+        let mut refs = Vec::with_capacity(8 + self.seg_masks.len());
+        refs.push(&self.rope_joint_cos);
+        refs.push(&self.rope_joint_sin);
+        if let Some(p) = &self.prefix_hidden {
+            refs.push(p);
+        }
+        for mask in self.seg_masks.iter().flatten() {
+            refs.push(mask);
+        }
+        if let Some(m0) = &self.mod_0 {
+            refs.extend(m0.eval_arrays());
+        }
+        refs
+    }
 }
 
 /// Precomputed per-layer `(K_prefix, V_prefix)` cache (post-QK-norm, post-RoPE, `[1, H, S_prefix, D]`)
@@ -1371,13 +1503,15 @@ impl QwenImage21Transformer {
     #[inline]
     fn can_use_nax_i8_flow(&self, batch: i64, seq_len: i64, dtype: DType) -> bool {
         let inner_dim = i64::from(self.config.inner_dim());
+        let total_rows = batch.checked_mul(seq_len).unwrap_or(0);
         !self.effective_force_non_nax()
             && !cuda_ops_available()
             && caps().metal_nax
             && metal_ops_available()
-            && batch == 1
+            && batch >= 1
+            && seq_len >= 1
             && inner_dim == 4096
-            && (65..=65_536).contains(&seq_len)
+            && (65..=65_536).contains(&total_rows)
             && dtype == DType::BFloat16
             && splash_q8_int8_prefill_caps(false, true)
             && !self.blocks.is_empty()
@@ -1420,7 +1554,8 @@ impl QwenImage21Transformer {
         Activations::silu(&temb)
     }
 
-    /// Compute shared per-step modulation [`StepMod21`] for `timestep_sigma in [0.0, 1.0]`.
+    /// Compute shared per-step modulation [`StepMod21`] for `timestep_sigma in [0.0, 1.0]`,
+    /// precomputing FP32 `(scale + 1.0)` and `tanh(gate)` once per step.
     ///
     /// Call ONCE per denoising step and share across CFG conditional and unconditional passes.
     pub fn prepare_step_modulation(&self, timestep_sigma: f32) -> Result<StepMod21> {
@@ -1435,15 +1570,33 @@ impl QwenImage21Transformer {
             )));
         }
         let target_shape = [1, 1, inner_dim];
+        let scale1 = chunks[0]
+            .reshape(&target_shape)?
+            .astype(DType::Float32)?
+            .add_scalar(1.0)?;
+        let gate1 = chunks[1]
+            .reshape(&target_shape)?
+            .astype(DType::Float32)?
+            .tanh()?;
+        let scale2 = chunks[2]
+            .reshape(&target_shape)?
+            .astype(DType::Float32)?
+            .add_scalar(1.0)?;
+        let gate2 = chunks[3]
+            .reshape(&target_shape)?
+            .astype(DType::Float32)?
+            .tanh()?;
         let norm_out_scale = self
             .norm_out_linear
             .forward(&temb_silu)?
-            .reshape(&target_shape)?;
+            .reshape(&target_shape)?
+            .astype(DType::Float32)?
+            .add_scalar(1.0)?;
         Ok(StepMod21 {
-            scale1: chunks[0].reshape(&target_shape)?,
-            gate1: chunks[1].reshape(&target_shape)?,
-            scale2: chunks[2].reshape(&target_shape)?,
-            gate2: chunks[3].reshape(&target_shape)?,
+            scale1,
+            gate1,
+            scale2,
+            gate2,
             norm_out_scale,
         })
     }
@@ -2098,29 +2251,44 @@ impl QwenImage21Transformer {
             && let Some((_, mut xq, mut x_sa)) =
                 try_ln_mod_4096_i8(&x, &step_mod.scale1, None, 0, eps, false)?
         {
-            let rows_i32 = seq_len as i32;
+            let total_rows_i32 = (batch * seq_len) as i32;
             let mlp_hidden = self.config.mlp_hidden_dim();
-            let mlp_out_shape = [1i32, rows_i32, mlp_hidden];
+            let mlp_out_shape = [batch as i32, seq_len as i32, mlp_hidden];
 
             for (layer_idx, block) in self.blocks.iter().enumerate() {
                 let DiT21QkvProj::Fused(qkv_proj) = &block.qkv else {
                     unreachable!("supports_i8_only guarantees fused SplashQ8 QKV");
                 };
-                let (cached_k, cached_v) = if has_prefix {
+                let cached_kv_owned = if has_prefix {
                     let (ck, cv) = &kv_cache.layers[layer_idx];
+                    if batch > 1 && ck.shape_at(0)? == 1 {
+                        let ks = ck.shape()?;
+                        let target = [batch, ks[1], ks[2], ks[3]];
+                        Some((ck.broadcast_to(&target)?, cv.broadcast_to(&target)?))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (cached_k, cached_v) = if !has_prefix {
+                    (None, None)
+                } else if let Some((ck, cv)) = &cached_kv_owned {
                     (Some(ck), Some(cv))
                 } else {
-                    (None, None)
+                    let (ck, cv) = &kv_cache.layers[layer_idx];
+                    (Some(ck), Some(cv))
                 };
 
                 // 1. QKV GEMM directly from pre-quantized INT8 `(xq, x_sa)`
-                let qkv = qkv_proj
-                    .forward_prequantized(&xq, &x_sa, rows_i32, 3)?
-                    .ok_or_else(|| {
-                        Error::from_reason(
-                            "QwenImage21Transformer: SplashQ8 QKV declined prequantized INT8 input",
-                        )
-                    })?;
+                let qkv = prequant_3d(
+                    qkv_proj,
+                    &xq,
+                    &x_sa,
+                    batch,
+                    seq_len,
+                    "QwenImage21Transformer::qkv",
+                )?;
 
                 // 2. 0-barrier fused QKV split + QK RMSNorm + 3D RoPE + BHSD + prefix KV splice
                 let (q, k_full, v_full) = qkv_norm_rope_21(
@@ -2139,18 +2307,18 @@ impl QwenImage21Transformer {
                 let attn_bhsd =
                     scaled_dot_product_attention(&q, &k_full, &v_full, attn_scale, None)?;
 
-                // 4. 0-barrier BHSD -> INT8 directly into `to_out`
+                // 4. 0-barrier BHSD/BSHD -> INT8 directly into `to_out`
                 let (xq_a, x_sa_a) = try_bhsd_to_i8(&attn_bhsd)?.ok_or_else(|| {
                     Error::from_reason("QwenImage21Transformer: bhsd_to_i8 declined SDPA output")
                 })?;
-                let attn_out = block
-                    .to_out
-                    .forward_prequantized(&xq_a, &x_sa_a, rows_i32, 3)?
-                    .ok_or_else(|| {
-                        Error::from_reason(
-                            "QwenImage21Transformer: SplashQ8 to_out declined prequantized INT8 input",
-                        )
-                    })?;
+                let attn_out = prequant_3d(
+                    &block.to_out,
+                    &xq_a,
+                    &x_sa_a,
+                    batch,
+                    seq_len,
+                    "QwenImage21Transformer::to_out",
+                )?;
 
                 // 5. Fused tanh-gated residual add + LayerNorm + scale2 mod + INT8 quantize
                 let (x_mid_opt, _, xq_m, x_sa_m) = try_tanh_gated_add_ln_mod_4096_i8(
@@ -2176,21 +2344,21 @@ impl QwenImage21Transformer {
 
                 // 6. SwiGLU MLP: gate -> fused swiglu_i8out -> mlp_out (zero 12288-wide BF16 intermediate)
                 let (xq_sw, x_sa_sw) = {
-                    let gate = block
-                        .mlp_gate
-                        .forward_prequantized(&xq_m, &x_sa_m, rows_i32, 3)?
-                        .ok_or_else(|| {
-                            Error::from_reason(
-                                "QwenImage21Transformer: SplashQ8 mlp_gate declined prequantized INT8",
-                            )
-                        })?;
+                    let gate = prequant_3d(
+                        &block.mlp_gate,
+                        &xq_m,
+                        &x_sa_m,
+                        batch,
+                        seq_len,
+                        "QwenImage21Transformer::mlp_gate",
+                    )?;
                     block
                         .mlp_up
                         .forward_prequantized_swiglu_i8out(
                             &xq_m,
                             &x_sa_m,
                             &gate,
-                            rows_i32,
+                            total_rows_i32,
                             &mlp_out_shape,
                         )?
                         .ok_or_else(|| {
@@ -2199,14 +2367,14 @@ impl QwenImage21Transformer {
                             )
                         })?
                 };
-                let mlp_out = block
-                    .mlp_out
-                    .forward_prequantized(&xq_sw, &x_sa_sw, rows_i32, 3)?
-                    .ok_or_else(|| {
-                        Error::from_reason(
-                            "QwenImage21Transformer: SplashQ8 mlp_out declined prequantized INT8",
-                        )
-                    })?;
+                let mlp_out = prequant_3d(
+                    &block.mlp_out,
+                    &xq_sw,
+                    &x_sa_sw,
+                    batch,
+                    seq_len,
+                    "QwenImage21Transformer::mlp_out",
+                )?;
 
                 // 7. Fused post-MLP tanh-gated add + next norm (or final `norm_out` -> `proj_out`)
                 if layer_idx + 1 < num_layers {
@@ -2259,14 +2427,14 @@ impl QwenImage21Transformer {
                             "QwenImage21Transformer: final tanh_gated_add_ln_mod_4096_i8 declined",
                         )
                     })?;
-                    return self
-                        .proj_out
-                        .forward_prequantized(&xq_out, &x_sa_out, rows_i32, 3)?
-                        .ok_or_else(|| {
-                            Error::from_reason(
-                                "QwenImage21Transformer: SplashQ8 proj_out declined prequantized INT8",
-                            )
-                        });
+                    return prequant_3d(
+                        &self.proj_out,
+                        &xq_out,
+                        &x_sa_out,
+                        batch,
+                        seq_len,
+                        "QwenImage21Transformer::proj_out",
+                    );
                 } else {
                     let (_, norm_out_opt) = tanh_gated_add_ln_mod_21(
                         &x_mid,
@@ -2290,15 +2458,29 @@ impl QwenImage21Transformer {
             unreachable!("num_layers > 0 exits on final block");
         }
 
-        // Universal non-NAX / BF16 / general path (`SymQ8Simd`, `Quantized`, `Standard`, or `S <= 64`).
+        // Universal non-NAX / BF16 / general path (`SymQ8Simd`, `Quantized`, `Standard`, or `M <= 64`).
         let mut m = ln_mod_21(&x, &step_mod.scale1, None, 0, eps)?;
 
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            let (cached_k, cached_v) = if has_prefix {
+            let cached_kv_owned = if has_prefix {
                 let (ck, cv) = &kv_cache.layers[layer_idx];
+                if batch > 1 && ck.shape_at(0)? == 1 {
+                    let ks = ck.shape()?;
+                    let target = [batch, ks[1], ks[2], ks[3]];
+                    Some((ck.broadcast_to(&target)?, cv.broadcast_to(&target)?))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (cached_k, cached_v) = if !has_prefix {
+                (None, None)
+            } else if let Some((ck, cv)) = &cached_kv_owned {
                 (Some(ck), Some(cv))
             } else {
-                (None, None)
+                let (ck, cv) = &kv_cache.layers[layer_idx];
+                (Some(ck), Some(cv))
             };
 
             let (q, k_full, v_full) = block.project_qkv_norm_rope(
@@ -2381,22 +2563,579 @@ impl QwenImage21Transformer {
         unreachable!("QwenImage21Transformer requires num_layers > 0")
     }
 
-    /// Reference uncached joint forward pass running `[prefix, target]` together with
-    /// `prefix_len` modulation cutoff (`t = 0.0` on prefix when `causal_condition == true`)
-    /// and exact block-causal multi-segment attention.
+    /// Run conditional and unconditional cached CFG passes together in a single `B = 2` batch,
+    /// reading all DiT weights from memory ONCE per step instead of twice, sharing block-0 QKV
+    /// at `B = 1`, and splitting only around `qkv_norm_rope_21` + SDPA so arbitrary unequal
+    /// `cond_kv.prefix_len != neg_kv.prefix_len` work with zero padding.
     ///
-    /// Returns only the denoised target latent velocity `[1, S_target, out_channels]`.
-    pub fn forward_joint_uncached(
+    /// Returns `(cond_pred [1, S_target, out_channels], neg_pred [1, S_target, out_channels])`.
+    pub fn forward_cached_step_batched_cfg(
         &self,
-        target_latents: &MxArray,
+        target_emb: &MxArray,
+        step_mod: &StepMod21,
+        cond_kv: &QwenImage21PrefixKvCache,
+        neg_kv: &QwenImage21PrefixKvCache,
+    ) -> Result<(MxArray, MxArray)> {
+        let num_layers = self.blocks.len();
+        if num_layers == 0 {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "QwenImage21Transformer::forward_cached_step_batched_cfg requires num_layers > 0",
+            ));
+        }
+        if cond_kv.layers.len() != num_layers || neg_kv.layers.len() != num_layers {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21Transformer::forward_cached_step_batched_cfg: kv_cache layers ({}, {}) != {num_layers}",
+                    cond_kv.layers.len(),
+                    neg_kv.layers.len()
+                ),
+            ));
+        }
+        let shape = target_emb.shape()?;
+        let inner_dim = i64::from(self.config.inner_dim());
+        if shape.len() != 3 || shape[0] != 1 || shape[2] != inner_dim {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21Transformer::forward_cached_step_batched_cfg: expected target_emb [1, S_target, {inner_dim}], got {:?}",
+                    shape.as_ref()
+                ),
+            ));
+        }
+        let seq_len = shape[1];
+        if cond_kv.target_cos.shape_at(0)? != seq_len || neg_kv.target_cos.shape_at(0)? != seq_len {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21Transformer::forward_cached_step_batched_cfg: target_emb seq_len ({seq_len}) != kv_cache target_cos ({}, {})",
+                    cond_kv.target_cos.shape_at(0)?,
+                    neg_kv.target_cos.shape_at(0)?
+                ),
+            ));
+        }
+
+        // Guard extreme resolutions (> 32,768 tokens) where B=1 fits NAX INT8 (<= 65,536 rows)
+        // but B=2 would exceed the INT8 prefill row limit, OR where doubling live per-block
+        // activations for B=2 would exceed half of remaining MLX device memory headroom.
+        let nax_row_overflow = self.can_use_nax_i8_flow(1, seq_len, self.compute_dtype)
+            && !self.can_use_nax_i8_flow(2, seq_len, self.compute_dtype);
+        let elem_bytes = match self.compute_dtype {
+            DType::Float32 => 4u64,
+            _ => 2u64,
+        };
+        let fits_batched_memory = should_use_batched_cfg_step(
+            seq_len,
+            inner_dim,
+            i64::from(self.config.mlp_hidden_dim()),
+            elem_bytes,
+            crate::array::memory::memory_limit_bytes(),
+            crate::array::memory::active_memory_bytes(),
+        );
+        if nax_row_overflow || !fits_batched_memory {
+            let cond = self.forward_step_cached_emb(target_emb, step_mod, cond_kv)?;
+            let neg = self.forward_step_cached_emb(target_emb, step_mod, neg_kv)?;
+            return Ok((cond, neg));
+        }
+
+        let x_single = self.cast_to_compute_dtype(target_emb)?;
+        let head_dim = i64::from(self.config.attention_head_dim);
+        let eps = self.config.eps as f32;
+        let attn_scale = 1.0 / (head_dim as f64).sqrt();
+        let cond_has_prefix = cond_kv.prefix_len > 0;
+        let neg_has_prefix = neg_kv.prefix_len > 0;
+
+        let use_i8_b2 = self.can_use_nax_i8_flow(2, seq_len, self.compute_dtype);
+        if use_i8_b2 {
+            let total_rows_i32 = (2 * seq_len) as i32;
+            let mlp_hidden = self.config.mlp_hidden_dim();
+            let mlp_out_shape = [2i32, seq_len as i32, mlp_hidden];
+            let mut x = MxArray::concatenate(&x_single, &x_single, 0)?;
+            let mut xq_next: Option<MxArray> = None;
+            let mut x_sa_next: Option<MxArray> = None;
+
+            for (layer_idx, block) in self.blocks.iter().enumerate() {
+                let DiT21QkvProj::Fused(qkv_proj) = &block.qkv else {
+                    unreachable!("supports_i8_only guarantees fused SplashQ8 QKV");
+                };
+                let (cond_ck, cond_cv) = if cond_has_prefix {
+                    let (ck, cv) = &cond_kv.layers[layer_idx];
+                    (Some(ck), Some(cv))
+                } else {
+                    (None, None)
+                };
+                let (neg_ck, neg_cv) = if neg_has_prefix {
+                    let (ck, cv) = &neg_kv.layers[layer_idx];
+                    (Some(ck), Some(cv))
+                } else {
+                    (None, None)
+                };
+
+                // Block 0 shares identical `target_emb` & `step_mod.scale1`: compute QKV once at B=1.
+                // Blocks 1.. run one B=2 QKV GEMM and zero-copy slice batch 0 & 1 for SDPA.
+                let (qkv_c, qkv_n) = if layer_idx == 0 {
+                    let qkv0 = if seq_len >= 65
+                        && let Some((_, xq0, x_sa0)) =
+                            try_ln_mod_4096_i8(&x_single, &step_mod.scale1, None, 0, eps, false)?
+                    {
+                        prequant_3d(
+                            qkv_proj,
+                            &xq0,
+                            &x_sa0,
+                            1,
+                            seq_len,
+                            "QwenImage21Transformer::batched_cfg_qkv0",
+                        )?
+                    } else {
+                        let m0 = ln_mod_21(&x_single, &step_mod.scale1, None, 0, eps)?;
+                        qkv_proj.forward(&m0)?
+                    };
+                    (qkv0.clone(), qkv0)
+                } else {
+                    let xq = xq_next.take().ok_or_else(|| {
+                        Error::from_reason("QwenImage21Transformer::batched_cfg missing xq")
+                    })?;
+                    let x_sa = x_sa_next.take().ok_or_else(|| {
+                        Error::from_reason("QwenImage21Transformer::batched_cfg missing x_sa")
+                    })?;
+                    let qkv_both = prequant_3d(
+                        qkv_proj,
+                        &xq,
+                        &x_sa,
+                        2,
+                        seq_len,
+                        "QwenImage21Transformer::batched_cfg_qkv",
+                    )?;
+                    (qkv_both.slice_axis(0, 0, 1)?, qkv_both.slice_axis(0, 1, 2)?)
+                };
+
+                let (qc, kc, vc) = qkv_norm_rope_21(
+                    &qkv_c,
+                    block.norm_q.weight(),
+                    block.norm_k.weight(),
+                    &cond_kv.target_cos,
+                    &cond_kv.target_sin,
+                    cond_ck,
+                    cond_cv,
+                    block.num_heads,
+                    block.eps,
+                )?;
+                let attn_c = scaled_dot_product_attention(&qc, &kc, &vc, attn_scale, None)?;
+
+                let (qn, kn, vn) = qkv_norm_rope_21(
+                    &qkv_n,
+                    block.norm_q.weight(),
+                    block.norm_k.weight(),
+                    &neg_kv.target_cos,
+                    &neg_kv.target_sin,
+                    neg_ck,
+                    neg_cv,
+                    block.num_heads,
+                    block.eps,
+                )?;
+                let attn_n = scaled_dot_product_attention(&qn, &kn, &vn, attn_scale, None)?;
+
+                // Zero-copy pair quantization directly from both BSHD/BHSD SDPA outputs into B=2 INT8.
+                let (xq_a, x_sa_a) = try_bhsd_pair_to_i8(&attn_c, &attn_n)?.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::batched_cfg: bhsd_pair_to_i8 declined SDPA outputs",
+                    )
+                })?;
+                let attn_out = prequant_3d(
+                    &block.to_out,
+                    &xq_a,
+                    &x_sa_a,
+                    2,
+                    seq_len,
+                    "QwenImage21Transformer::batched_cfg_to_out",
+                )?;
+
+                let (x_mid_opt, _, xq_m, x_sa_m) = try_tanh_gated_add_ln_mod_4096_i8(
+                    &x,
+                    &attn_out,
+                    &step_mod.gate1,
+                    None,
+                    &step_mod.scale2,
+                    None,
+                    0,
+                    eps,
+                    true,
+                    false,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::batched_cfg: tanh_gated_add_ln_mod_4096_i8 declined",
+                    )
+                })?;
+                let x_mid = x_mid_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::batched_cfg: emit_h=true did not produce x_mid",
+                    )
+                })?;
+
+                let (xq_sw, x_sa_sw) = {
+                    let gate = prequant_3d(
+                        &block.mlp_gate,
+                        &xq_m,
+                        &x_sa_m,
+                        2,
+                        seq_len,
+                        "QwenImage21Transformer::batched_cfg_mlp_gate",
+                    )?;
+                    block
+                        .mlp_up
+                        .forward_prequantized_swiglu_i8out(
+                            &xq_m,
+                            &x_sa_m,
+                            &gate,
+                            total_rows_i32,
+                            &mlp_out_shape,
+                        )?
+                        .ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::batched_cfg: SplashQ8 mlp_up swiglu_i8out declined",
+                            )
+                        })?
+                };
+                let mlp_out = prequant_3d(
+                    &block.mlp_out,
+                    &xq_sw,
+                    &x_sa_sw,
+                    2,
+                    seq_len,
+                    "QwenImage21Transformer::batched_cfg_mlp_out",
+                )?;
+
+                if layer_idx + 1 < num_layers {
+                    let (next_x_opt, _, next_xq, next_x_sa) = try_tanh_gated_add_ln_mod_4096_i8(
+                        &x_mid,
+                        &mlp_out,
+                        &step_mod.gate2,
+                        None,
+                        &step_mod.scale1,
+                        None,
+                        0,
+                        eps,
+                        true,
+                        false,
+                    )?
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::batched_cfg: post-MLP tanh_gated_add_ln_mod_4096_i8 declined",
+                        )
+                    })?;
+                    x = next_x_opt.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::batched_cfg: emit_h=true did not produce next_x",
+                        )
+                    })?;
+                    if (layer_idx + 1).is_multiple_of(EVAL_BLOCK_INTERVAL) {
+                        MxArray::flush_graph_barrier_with_context(
+                            &[&x, &next_xq, &next_x_sa],
+                            "qwen_image_21_dit_cfg_i8",
+                        )?;
+                    }
+                    xq_next = Some(next_xq);
+                    x_sa_next = Some(next_x_sa);
+                } else {
+                    let out = if self.proj_out.is_splash_q8() {
+                        let (_, _, xq_out, x_sa_out) = try_tanh_gated_add_ln_mod_4096_i8(
+                            &x_mid,
+                            &mlp_out,
+                            &step_mod.gate2,
+                            None,
+                            &step_mod.norm_out_scale,
+                            None,
+                            0,
+                            eps,
+                            false,
+                            false,
+                        )?
+                        .ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::batched_cfg: final tanh_gated_add_ln_mod_4096_i8 declined",
+                            )
+                        })?;
+                        prequant_3d(
+                            &self.proj_out,
+                            &xq_out,
+                            &x_sa_out,
+                            2,
+                            seq_len,
+                            "QwenImage21Transformer::batched_cfg_proj_out",
+                        )?
+                    } else {
+                        let (_, norm_out_opt) = tanh_gated_add_ln_mod_21(
+                            &x_mid,
+                            &mlp_out,
+                            &step_mod.gate2,
+                            None,
+                            Some(&step_mod.norm_out_scale),
+                            None,
+                            0,
+                            eps,
+                            false,
+                        )?;
+                        let normed_out = norm_out_opt.ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::batched_cfg: norm_out_scale did not produce norm",
+                            )
+                        })?;
+                        self.proj_out.forward(&normed_out)?
+                    };
+                    return Ok((out.slice_axis(0, 0, 1)?, out.slice_axis(0, 1, 2)?));
+                }
+            }
+            unreachable!("num_layers > 0 exits on final block");
+        }
+
+        // Universal non-NAX / BF16 / SymQ8Simd batched B=2 CFG path.
+        let mut x = MxArray::concatenate(&x_single, &x_single, 0)?;
+        let mut m_next: Option<MxArray> = None;
+
+        for (layer_idx, block) in self.blocks.iter().enumerate() {
+            let (cond_ck, cond_cv) = if cond_has_prefix {
+                let (ck, cv) = &cond_kv.layers[layer_idx];
+                (Some(ck), Some(cv))
+            } else {
+                (None, None)
+            };
+            let (neg_ck, neg_cv) = if neg_has_prefix {
+                let (ck, cv) = &neg_kv.layers[layer_idx];
+                (Some(ck), Some(cv))
+            } else {
+                (None, None)
+            };
+
+            let ((qc, kc, vc), (qn, kn, vn)) = if layer_idx == 0 {
+                let m0 = ln_mod_21(&x_single, &step_mod.scale1, None, 0, eps)?;
+                match &block.qkv {
+                    DiT21QkvProj::Fused(qkv_proj) => {
+                        let qkv0 = qkv_proj.forward(&m0)?;
+                        let c = qkv_norm_rope_21(
+                            &qkv0,
+                            block.norm_q.weight(),
+                            block.norm_k.weight(),
+                            &cond_kv.target_cos,
+                            &cond_kv.target_sin,
+                            cond_ck,
+                            cond_cv,
+                            block.num_heads,
+                            block.eps,
+                        )?;
+                        let n = qkv_norm_rope_21(
+                            &qkv0,
+                            block.norm_q.weight(),
+                            block.norm_k.weight(),
+                            &neg_kv.target_cos,
+                            &neg_kv.target_sin,
+                            neg_ck,
+                            neg_cv,
+                            block.num_heads,
+                            block.eps,
+                        )?;
+                        (c, n)
+                    }
+                    DiT21QkvProj::Split { q, k, v } => {
+                        let q0 = q.forward(&m0)?;
+                        let k0 = k.forward(&m0)?;
+                        let v0 = v.forward(&m0)?;
+                        let c = split_qkv_norm_rope_21(
+                            &q0,
+                            &k0,
+                            &v0,
+                            &block.norm_q,
+                            &block.norm_k,
+                            &cond_kv.target_cos,
+                            &cond_kv.target_sin,
+                            cond_ck,
+                            cond_cv,
+                            block.num_heads,
+                            block.head_dim,
+                        )?;
+                        let n = split_qkv_norm_rope_21(
+                            &q0,
+                            &k0,
+                            &v0,
+                            &block.norm_q,
+                            &block.norm_k,
+                            &neg_kv.target_cos,
+                            &neg_kv.target_sin,
+                            neg_ck,
+                            neg_cv,
+                            block.num_heads,
+                            block.head_dim,
+                        )?;
+                        (c, n)
+                    }
+                }
+            } else {
+                let m = m_next.take().ok_or_else(|| {
+                    Error::from_reason("QwenImage21Transformer::batched_cfg missing m")
+                })?;
+                match &block.qkv {
+                    DiT21QkvProj::Fused(qkv_proj) => {
+                        let qkv_both = qkv_proj.forward(&m)?;
+                        let qkv_c = qkv_both.slice_axis(0, 0, 1)?;
+                        let qkv_n = qkv_both.slice_axis(0, 1, 2)?;
+                        let c = qkv_norm_rope_21(
+                            &qkv_c,
+                            block.norm_q.weight(),
+                            block.norm_k.weight(),
+                            &cond_kv.target_cos,
+                            &cond_kv.target_sin,
+                            cond_ck,
+                            cond_cv,
+                            block.num_heads,
+                            block.eps,
+                        )?;
+                        let n = qkv_norm_rope_21(
+                            &qkv_n,
+                            block.norm_q.weight(),
+                            block.norm_k.weight(),
+                            &neg_kv.target_cos,
+                            &neg_kv.target_sin,
+                            neg_ck,
+                            neg_cv,
+                            block.num_heads,
+                            block.eps,
+                        )?;
+                        (c, n)
+                    }
+                    DiT21QkvProj::Split { q, k, v } => {
+                        let q_all = q.forward(&m)?;
+                        let k_all = k.forward(&m)?;
+                        let v_all = v.forward(&m)?;
+                        let c = split_qkv_norm_rope_21(
+                            &q_all.slice_axis(0, 0, 1)?,
+                            &k_all.slice_axis(0, 0, 1)?,
+                            &v_all.slice_axis(0, 0, 1)?,
+                            &block.norm_q,
+                            &block.norm_k,
+                            &cond_kv.target_cos,
+                            &cond_kv.target_sin,
+                            cond_ck,
+                            cond_cv,
+                            block.num_heads,
+                            block.head_dim,
+                        )?;
+                        let n = split_qkv_norm_rope_21(
+                            &q_all.slice_axis(0, 1, 2)?,
+                            &k_all.slice_axis(0, 1, 2)?,
+                            &v_all.slice_axis(0, 1, 2)?,
+                            &block.norm_q,
+                            &block.norm_k,
+                            &neg_kv.target_cos,
+                            &neg_kv.target_sin,
+                            neg_ck,
+                            neg_cv,
+                            block.num_heads,
+                            block.head_dim,
+                        )?;
+                        (c, n)
+                    }
+                }
+            };
+
+            let attn_c = scaled_dot_product_attention(&qc, &kc, &vc, attn_scale, None)?
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&[1, seq_len, inner_dim])?;
+            let attn_n = scaled_dot_product_attention(&qn, &kn, &vn, attn_scale, None)?
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&[1, seq_len, inner_dim])?;
+            let attn_flat = MxArray::concatenate(&attn_c, &attn_n, 0)?;
+            let attn_out = block.to_out.forward(&attn_flat)?;
+
+            let (x_mid_opt, m2_opt) = tanh_gated_add_ln_mod_21(
+                &x,
+                &attn_out,
+                &step_mod.gate1,
+                None,
+                Some(&step_mod.scale2),
+                None,
+                0,
+                eps,
+                true,
+            )?;
+            let x_mid = x_mid_opt.ok_or_else(|| {
+                Error::from_reason(
+                    "QwenImage21Transformer::batched_cfg: emit_h=true did not produce x_mid",
+                )
+            })?;
+            let m2 = m2_opt.ok_or_else(|| {
+                Error::from_reason("QwenImage21Transformer::batched_cfg: scale2 did not produce m2")
+            })?;
+
+            let mlp_out = block.forward_mlp(&m2)?;
+
+            if layer_idx + 1 < num_layers {
+                let (next_x_opt, next_m_opt) = tanh_gated_add_ln_mod_21(
+                    &x_mid,
+                    &mlp_out,
+                    &step_mod.gate2,
+                    None,
+                    Some(&step_mod.scale1),
+                    None,
+                    0,
+                    eps,
+                    true,
+                )?;
+                x = next_x_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::batched_cfg: emit_h=true did not produce next_x",
+                    )
+                })?;
+                let next_m = next_m_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::batched_cfg: scale1 did not produce next_m",
+                    )
+                })?;
+
+                if (layer_idx + 1).is_multiple_of(EVAL_BLOCK_INTERVAL) {
+                    MxArray::flush_graph_barrier_with_context(
+                        &[&x, &next_m],
+                        "qwen_image_21_dit_cfg",
+                    )?;
+                }
+                m_next = Some(next_m);
+            } else {
+                let (_, norm_out_opt) = tanh_gated_add_ln_mod_21(
+                    &x_mid,
+                    &mlp_out,
+                    &step_mod.gate2,
+                    None,
+                    Some(&step_mod.norm_out_scale),
+                    None,
+                    0,
+                    eps,
+                    false,
+                )?;
+                let normed_out = norm_out_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::batched_cfg: norm_out_scale did not produce norm",
+                    )
+                })?;
+                let out = self.proj_out.forward(&normed_out)?;
+                return Ok((out.slice_axis(0, 0, 1)?, out.slice_axis(0, 1, 2)?));
+            }
+        }
+
+        unreachable!("QwenImage21Transformer requires num_layers > 0")
+    }
+
+    /// Prepare step-invariant context for uncached joint denoising (`causal_condition == false`),
+    /// hoisting 3D RoPE tables, projected prefix hidden states, `t = 0.0` modulation, and
+    /// block-causal segment masks ONCE out of the denoising loop.
+    pub fn prepare_uncached_context(
+        &self,
         encoder_hidden_states: &MxArray,
         ref_latents: Option<&MxArray>,
-        timestep_sigma: f32,
         img_shapes: &[(usize, usize)],
         img_mask_vlm: &[bool],
-    ) -> Result<MxArray> {
+    ) -> Result<PreparedUncachedContext21> {
         let rope = self.pos_embed.forward(img_shapes, img_mask_vlm)?;
-        let (prefix_hidden_opt, segments, prefix_len, target_tokens) = self
+        let (prefix_hidden, segments, prefix_len, target_tokens) = self
             .build_prefix_hidden_and_segments(
                 encoder_hidden_states,
                 ref_latents,
@@ -2406,42 +3145,11 @@ impl QwenImage21Transformer {
 
         if prefix_len != rope.prefix_len || target_tokens != rope.target_len {
             return Err(Error::from_reason(format!(
-                "QwenImage21Transformer::forward_joint_uncached: layout mismatch (prefix={prefix_len}/{}, target={target_tokens}/{})",
+                "QwenImage21Transformer::prepare_uncached_context: layout mismatch (prefix={prefix_len}/{}, target={target_tokens}/{})",
                 rope.prefix_len, rope.target_len
             )));
         }
 
-        let target_shape = target_latents.shape()?;
-        if target_shape.len() != 3
-            || target_shape[0] != 1
-            || target_shape[1] as usize != target_tokens
-            || target_shape[2] != i64::from(self.config.in_channels)
-        {
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!(
-                    "QwenImage21Transformer::forward_joint_uncached: expected target_latents [1, {target_tokens}, {}], got {:?}",
-                    self.config.in_channels,
-                    target_shape.as_ref()
-                ),
-            ));
-        }
-
-        let target_emb = self.project_image_latents(target_latents)?;
-        let mut x = match prefix_hidden_opt {
-            Some(prefix_hidden) => MxArray::concatenate(&prefix_hidden, &target_emb, 1)?,
-            None => target_emb,
-        };
-
-        let total_len = (prefix_len + target_tokens) as i64;
-        let prefix_len_i64 = prefix_len as i64;
-        let inner_dim = i64::from(self.config.inner_dim());
-        let head_dim = i64::from(self.config.attention_head_dim);
-        let eps = self.config.eps as f32;
-        let attn_scale = 1.0 / (head_dim as f64).sqrt();
-        let num_layers = self.blocks.len();
-
-        let mod_t = self.prepare_step_modulation(timestep_sigma)?;
         let mod_0 = if self.config.causal_condition && prefix_len > 0 {
             Some(self.prepare_step_modulation(0.0)?)
         } else {
@@ -2449,58 +3157,487 @@ impl QwenImage21Transformer {
         };
         let seg_masks = precompute_segment_masks(&segments, self.compute_dtype)?;
 
+        Ok(PreparedUncachedContext21 {
+            rope_joint_cos: rope.joint_cos,
+            rope_joint_sin: rope.joint_sin,
+            prefix_hidden,
+            segments,
+            seg_masks,
+            mod_0,
+            prefix_len,
+            target_tokens,
+        })
+    }
+
+    /// Run a single uncached joint denoising step reusing precomputed [`StepMod21`] and
+    /// [`PreparedUncachedContext21`] on raw `target_latents` `[1, S_target, in_channels]`.
+    pub fn forward_joint_uncached_prepared(
+        &self,
+        target_latents: &MxArray,
+        step_mod: &StepMod21,
+        ctx: &PreparedUncachedContext21,
+    ) -> Result<MxArray> {
+        let target_shape = target_latents.shape()?;
+        if target_shape.len() != 3
+            || target_shape[0] != 1
+            || target_shape[1] as usize != ctx.target_tokens
+            || target_shape[2] != i64::from(self.config.in_channels)
+        {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21Transformer::forward_joint_uncached_prepared: expected target_latents [1, {}, {}], got {:?}",
+                    ctx.target_tokens,
+                    self.config.in_channels,
+                    target_shape.as_ref()
+                ),
+            ));
+        }
+        let target_emb = self.project_image_latents(target_latents)?;
+        self.forward_joint_uncached_prepared_emb(&target_emb, step_mod, ctx)
+    }
+
+    /// Run a single uncached joint denoising step reusing pre-projected `target_emb = img_in(latents)`,
+    /// [`StepMod21`], and [`PreparedUncachedContext21`].
+    ///
+    /// Uses the Metal 4 NAX INT8-only activation flow when available and slices the final block
+    /// (`num_layers - 1`) to target tokens right before SDPA (avoiding wasted prefix attention,
+    /// `to_out`, norms, and MLP work on discarded prefix tokens).
+    pub fn forward_joint_uncached_prepared_emb(
+        &self,
+        target_emb: &MxArray,
+        step_mod: &StepMod21,
+        ctx: &PreparedUncachedContext21,
+    ) -> Result<MxArray> {
+        let inner_dim = i64::from(self.config.inner_dim());
+        let emb_shape = target_emb.shape()?;
+        if emb_shape.len() != 3
+            || emb_shape[0] != 1
+            || emb_shape[1] as usize != ctx.target_tokens
+            || emb_shape[2] != inner_dim
+        {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "QwenImage21Transformer::forward_joint_uncached_prepared_emb: expected target_emb [1, {}, {inner_dim}], got {:?}",
+                    ctx.target_tokens,
+                    emb_shape.as_ref()
+                ),
+            ));
+        }
+
+        let target_emb_cast = self.cast_to_compute_dtype(target_emb)?;
+        let mut x = match &ctx.prefix_hidden {
+            Some(prefix_hidden) => MxArray::concatenate(prefix_hidden, &target_emb_cast, 1)?,
+            None => target_emb_cast,
+        };
+
+        let prefix_len = ctx.prefix_len;
+        let prefix_len_i64 = prefix_len as i64;
+        let target_tokens_i64 = ctx.target_tokens as i64;
+        let total_len = prefix_len_i64 + target_tokens_i64;
+        let head_dim = i64::from(self.config.attention_head_dim);
+        let eps = self.config.eps as f32;
+        let attn_scale = 1.0 / (head_dim as f64).sqrt();
+        let num_layers = self.blocks.len();
+
+        let mod_0 = ctx.mod_0.as_ref();
+        let use_i8 = self.can_use_nax_i8_flow(1, total_len, self.compute_dtype);
+        if use_i8
+            && let Some((_, mut xq, mut x_sa)) = try_ln_mod_4096_i8(
+                &x,
+                &step_mod.scale1,
+                mod_0.map(|m0| &m0.scale1),
+                prefix_len_i64,
+                eps,
+                false,
+            )?
+        {
+            let total_rows_i32 = total_len as i32;
+            let mlp_hidden = self.config.mlp_hidden_dim();
+            let total_mlp_shape = [1i32, total_rows_i32, mlp_hidden];
+
+            for (layer_idx, block) in self.blocks.iter().enumerate() {
+                let DiT21QkvProj::Fused(qkv_proj) = &block.qkv else {
+                    unreachable!("supports_i8_only guarantees fused SplashQ8 QKV");
+                };
+                let qkv = prequant_3d(
+                    qkv_proj,
+                    &xq,
+                    &x_sa,
+                    1,
+                    total_len,
+                    "QwenImage21Transformer::joint_i8_qkv",
+                )?;
+                let (q, k, v) = qkv_norm_rope_21(
+                    &qkv,
+                    block.norm_q.weight(),
+                    block.norm_k.weight(),
+                    &ctx.rope_joint_cos,
+                    &ctx.rope_joint_sin,
+                    None,
+                    None,
+                    block.num_heads,
+                    block.eps,
+                )?;
+
+                if layer_idx + 1 < num_layers {
+                    let attn_bhsd = run_segmented_block_causal_sdpa(
+                        &q,
+                        &k,
+                        &v,
+                        &ctx.segments,
+                        &ctx.seg_masks,
+                        attn_scale,
+                        true,
+                    )?;
+                    let (xq_a, x_sa_a) = try_bhsd_to_i8(&attn_bhsd)?.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: bhsd_to_i8 declined SDPA output",
+                        )
+                    })?;
+                    let attn_out = prequant_3d(
+                        &block.to_out,
+                        &xq_a,
+                        &x_sa_a,
+                        1,
+                        total_len,
+                        "QwenImage21Transformer::joint_i8_to_out",
+                    )?;
+
+                    let (x_mid_opt, _, xq_m, x_sa_m) = try_tanh_gated_add_ln_mod_4096_i8(
+                        &x,
+                        &attn_out,
+                        &step_mod.gate1,
+                        mod_0.map(|m0| &m0.gate1),
+                        &step_mod.scale2,
+                        mod_0.map(|m0| &m0.scale2),
+                        prefix_len_i64,
+                        eps,
+                        true,
+                        false,
+                    )?
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: tanh_gated_add_ln_mod_4096_i8 declined",
+                        )
+                    })?;
+                    let x_mid = x_mid_opt.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: emit_h=true did not produce x_mid",
+                        )
+                    })?;
+
+                    let (xq_sw, x_sa_sw) = {
+                        let gate = prequant_3d(
+                            &block.mlp_gate,
+                            &xq_m,
+                            &x_sa_m,
+                            1,
+                            total_len,
+                            "QwenImage21Transformer::joint_i8_mlp_gate",
+                        )?;
+                        block
+                            .mlp_up
+                            .forward_prequantized_swiglu_i8out(
+                                &xq_m,
+                                &x_sa_m,
+                                &gate,
+                                total_rows_i32,
+                                &total_mlp_shape,
+                            )?
+                            .ok_or_else(|| {
+                                Error::from_reason(
+                                    "QwenImage21Transformer::joint_i8: SplashQ8 mlp_up swiglu_i8out declined",
+                                )
+                            })?
+                    };
+                    let mlp_out = prequant_3d(
+                        &block.mlp_out,
+                        &xq_sw,
+                        &x_sa_sw,
+                        1,
+                        total_len,
+                        "QwenImage21Transformer::joint_i8_mlp_out",
+                    )?;
+
+                    let (next_x_opt, _, next_xq, next_x_sa) = try_tanh_gated_add_ln_mod_4096_i8(
+                        &x_mid,
+                        &mlp_out,
+                        &step_mod.gate2,
+                        mod_0.map(|m0| &m0.gate2),
+                        &step_mod.scale1,
+                        mod_0.map(|m0| &m0.scale1),
+                        prefix_len_i64,
+                        eps,
+                        true,
+                        false,
+                    )?
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: post-MLP tanh_gated_add_ln_mod_4096_i8 declined",
+                        )
+                    })?;
+                    x = next_x_opt.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: emit_h=true did not produce next_x",
+                        )
+                    })?;
+                    xq = next_xq;
+                    x_sa = next_x_sa;
+
+                    if (layer_idx + 1).is_multiple_of(EVAL_BLOCK_INTERVAL) {
+                        MxArray::flush_graph_barrier_with_context(
+                            &[&x, &xq, &x_sa],
+                            "qwen_image_21_dit_joint_i8",
+                        )?;
+                    }
+                } else {
+                    // Final block: prefix tokens are discarded right after this layer, so attend
+                    // only target queries against full [prefix, target] KV and run to_out/MLP/proj_out
+                    // strictly on `target_tokens`.
+                    let (q_target, x_target) = if prefix_len > 0 {
+                        (
+                            q.slice_axis(2, prefix_len_i64, total_len)?,
+                            x.slice_axis(1, prefix_len_i64, total_len)?,
+                        )
+                    } else {
+                        (q, x)
+                    };
+                    let attn_bhsd =
+                        scaled_dot_product_attention(&q_target, &k, &v, attn_scale, None)?;
+
+                    if target_tokens_i64 >= 65 {
+                        let target_rows_i32 = target_tokens_i64 as i32;
+                        let target_mlp_shape = [1i32, target_rows_i32, mlp_hidden];
+                        let (xq_a, x_sa_a) = try_bhsd_to_i8(&attn_bhsd)?.ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::joint_i8: final bhsd_to_i8 declined",
+                            )
+                        })?;
+                        let attn_out = prequant_3d(
+                            &block.to_out,
+                            &xq_a,
+                            &x_sa_a,
+                            1,
+                            target_tokens_i64,
+                            "QwenImage21Transformer::joint_i8_final_to_out",
+                        )?;
+                        let (x_mid_opt, _, xq_m, x_sa_m) = try_tanh_gated_add_ln_mod_4096_i8(
+                            &x_target,
+                            &attn_out,
+                            &step_mod.gate1,
+                            None,
+                            &step_mod.scale2,
+                            None,
+                            0,
+                            eps,
+                            true,
+                            false,
+                        )?
+                        .ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::joint_i8: final attn tanh_gated_add_ln_mod_4096_i8 declined",
+                            )
+                        })?;
+                        let x_mid = x_mid_opt.ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::joint_i8: final emit_h=true did not produce x_mid",
+                            )
+                        })?;
+                        let (xq_sw, x_sa_sw) = {
+                            let gate = prequant_3d(
+                                &block.mlp_gate,
+                                &xq_m,
+                                &x_sa_m,
+                                1,
+                                target_tokens_i64,
+                                "QwenImage21Transformer::joint_i8_final_mlp_gate",
+                            )?;
+                            block
+                                .mlp_up
+                                .forward_prequantized_swiglu_i8out(
+                                    &xq_m,
+                                    &x_sa_m,
+                                    &gate,
+                                    target_rows_i32,
+                                    &target_mlp_shape,
+                                )?
+                                .ok_or_else(|| {
+                                    Error::from_reason(
+                                        "QwenImage21Transformer::joint_i8: final mlp_up swiglu_i8out declined",
+                                    )
+                                })?
+                        };
+                        let mlp_out = prequant_3d(
+                            &block.mlp_out,
+                            &xq_sw,
+                            &x_sa_sw,
+                            1,
+                            target_tokens_i64,
+                            "QwenImage21Transformer::joint_i8_final_mlp_out",
+                        )?;
+                        if self.proj_out.is_splash_q8() {
+                            let (_, _, xq_out, x_sa_out) = try_tanh_gated_add_ln_mod_4096_i8(
+                                &x_mid,
+                                &mlp_out,
+                                &step_mod.gate2,
+                                None,
+                                &step_mod.norm_out_scale,
+                                None,
+                                0,
+                                eps,
+                                false,
+                                false,
+                            )?
+                            .ok_or_else(|| {
+                                Error::from_reason(
+                                    "QwenImage21Transformer::joint_i8: final norm_out i8 declined",
+                                )
+                            })?;
+                            return prequant_3d(
+                                &self.proj_out,
+                                &xq_out,
+                                &x_sa_out,
+                                1,
+                                target_tokens_i64,
+                                "QwenImage21Transformer::joint_i8_proj_out",
+                            );
+                        }
+                        let (_, norm_out_opt) = tanh_gated_add_ln_mod_21(
+                            &x_mid,
+                            &mlp_out,
+                            &step_mod.gate2,
+                            None,
+                            Some(&step_mod.norm_out_scale),
+                            None,
+                            0,
+                            eps,
+                            false,
+                        )?;
+                        let target_normed = norm_out_opt.ok_or_else(|| {
+                            Error::from_reason(
+                                "QwenImage21Transformer::joint_i8: norm_out_scale did not produce norm",
+                            )
+                        })?;
+                        return self.proj_out.forward(&target_normed);
+                    }
+
+                    // Fallback when `total_len >= 65` but `target_tokens <= 64` (below INT8 prefill threshold).
+                    let attn_flat = attn_bhsd.transpose(Some(&[0, 2, 1, 3]))?.reshape(&[
+                        1,
+                        target_tokens_i64,
+                        inner_dim,
+                    ])?;
+                    let attn_out = block.to_out.forward(&attn_flat)?;
+                    let (x_mid_opt, m2_opt) = tanh_gated_add_ln_mod_21(
+                        &x_target,
+                        &attn_out,
+                        &step_mod.gate1,
+                        None,
+                        Some(&step_mod.scale2),
+                        None,
+                        0,
+                        eps,
+                        true,
+                    )?;
+                    let x_mid = x_mid_opt.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: final BF16 emit_h=true missing x_mid",
+                        )
+                    })?;
+                    let m2 = m2_opt.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: final BF16 scale2 missing m2",
+                        )
+                    })?;
+                    let mlp_out = block.forward_mlp(&m2)?;
+                    let (_, norm_out_opt) = tanh_gated_add_ln_mod_21(
+                        &x_mid,
+                        &mlp_out,
+                        &step_mod.gate2,
+                        None,
+                        Some(&step_mod.norm_out_scale),
+                        None,
+                        0,
+                        eps,
+                        false,
+                    )?;
+                    let target_normed = norm_out_opt.ok_or_else(|| {
+                        Error::from_reason(
+                            "QwenImage21Transformer::joint_i8: final BF16 norm_out missing",
+                        )
+                    })?;
+                    return self.proj_out.forward(&target_normed);
+                }
+            }
+            unreachable!("num_layers > 0 exits on final block");
+        }
+
+        // Universal non-NAX / BF16 / general path.
         let mut m = ln_mod_21(
             &x,
-            &mod_t.scale1,
-            mod_0.as_ref().map(|m0| &m0.scale1),
+            &step_mod.scale1,
+            mod_0.map(|m0| &m0.scale1),
             prefix_len_i64,
             eps,
         )?;
 
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            let (q, k, v) =
-                block.project_qkv_norm_rope(&m, &rope.joint_cos, &rope.joint_sin, None, None)?;
-
-            let attn_bhsd = run_segmented_block_causal_sdpa(
-                &q, &k, &v, &segments, &seg_masks, attn_scale, true,
+            let (q, k, v) = block.project_qkv_norm_rope(
+                &m,
+                &ctx.rope_joint_cos,
+                &ctx.rope_joint_sin,
+                None,
+                None,
             )?;
-            let attn_flat = attn_bhsd
-                .transpose(Some(&[0, 2, 1, 3]))?
-                .reshape(&[1, total_len, inner_dim])?;
-            let attn_out = block.to_out.forward(&attn_flat)?;
-
-            let (x_mid_opt, m2_opt) = tanh_gated_add_ln_mod_21(
-                &x,
-                &attn_out,
-                &mod_t.gate1,
-                mod_0.as_ref().map(|m0| &m0.gate1),
-                Some(&mod_t.scale2),
-                mod_0.as_ref().map(|m0| &m0.scale2),
-                prefix_len_i64,
-                eps,
-                true,
-            )?;
-            let x_mid = x_mid_opt.ok_or_else(|| {
-                Error::from_reason(
-                    "QwenImage21Transformer::forward_joint_uncached: emit_h=true did not produce x_mid",
-                )
-            })?;
-            let m2 = m2_opt.ok_or_else(|| {
-                Error::from_reason(
-                    "QwenImage21Transformer::forward_joint_uncached: scale2 did not produce m2",
-                )
-            })?;
-
-            let mlp_out = block.forward_mlp(&m2)?;
 
             if layer_idx + 1 < num_layers {
+                let attn_bhsd = run_segmented_block_causal_sdpa(
+                    &q,
+                    &k,
+                    &v,
+                    &ctx.segments,
+                    &ctx.seg_masks,
+                    attn_scale,
+                    true,
+                )?;
+                let attn_flat = attn_bhsd
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[1, total_len, inner_dim])?;
+                let attn_out = block.to_out.forward(&attn_flat)?;
+
+                let (x_mid_opt, m2_opt) = tanh_gated_add_ln_mod_21(
+                    &x,
+                    &attn_out,
+                    &step_mod.gate1,
+                    mod_0.map(|m0| &m0.gate1),
+                    Some(&step_mod.scale2),
+                    mod_0.map(|m0| &m0.scale2),
+                    prefix_len_i64,
+                    eps,
+                    true,
+                )?;
+                let x_mid = x_mid_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::forward_joint_uncached: emit_h=true did not produce x_mid",
+                    )
+                })?;
+                let m2 = m2_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::forward_joint_uncached: scale2 did not produce m2",
+                    )
+                })?;
+
+                let mlp_out = block.forward_mlp(&m2)?;
+
                 let (next_x_opt, next_m_opt) = tanh_gated_add_ln_mod_21(
                     &x_mid,
                     &mlp_out,
-                    &mod_t.gate2,
-                    mod_0.as_ref().map(|m0| &m0.gate2),
-                    Some(&mod_t.scale1),
-                    mod_0.as_ref().map(|m0| &m0.scale1),
+                    &step_mod.gate2,
+                    mod_0.map(|m0| &m0.gate2),
+                    Some(&step_mod.scale1),
+                    mod_0.map(|m0| &m0.scale1),
                     prefix_len_i64,
                     eps,
                     true,
@@ -2523,32 +3660,93 @@ impl QwenImage21Transformer {
                     )?;
                 }
             } else {
+                // Final block: slice to target tokens before SDPA so prefix tokens skip attention,
+                // to_out, norms, and MLP completely.
+                let (q_target, x_target) = if prefix_len > 0 {
+                    (
+                        q.slice_axis(2, prefix_len_i64, total_len)?,
+                        x.slice_axis(1, prefix_len_i64, total_len)?,
+                    )
+                } else {
+                    (q, x)
+                };
+                let attn_bhsd = scaled_dot_product_attention(&q_target, &k, &v, attn_scale, None)?;
+                let attn_flat = attn_bhsd.transpose(Some(&[0, 2, 1, 3]))?.reshape(&[
+                    1,
+                    target_tokens_i64,
+                    inner_dim,
+                ])?;
+                let attn_out = block.to_out.forward(&attn_flat)?;
+
+                let (x_mid_opt, m2_opt) = tanh_gated_add_ln_mod_21(
+                    &x_target,
+                    &attn_out,
+                    &step_mod.gate1,
+                    None,
+                    Some(&step_mod.scale2),
+                    None,
+                    0,
+                    eps,
+                    true,
+                )?;
+                let x_mid = x_mid_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::forward_joint_uncached: final emit_h=true did not produce x_mid",
+                    )
+                })?;
+                let m2 = m2_opt.ok_or_else(|| {
+                    Error::from_reason(
+                        "QwenImage21Transformer::forward_joint_uncached: final scale2 did not produce m2",
+                    )
+                })?;
+
+                let mlp_out = block.forward_mlp(&m2)?;
+
                 let (_, norm_out_opt) = tanh_gated_add_ln_mod_21(
                     &x_mid,
                     &mlp_out,
-                    &mod_t.gate2,
-                    mod_0.as_ref().map(|m0| &m0.gate2),
-                    Some(&mod_t.norm_out_scale),
-                    mod_0.as_ref().map(|m0| &m0.norm_out_scale),
-                    prefix_len_i64,
+                    &step_mod.gate2,
+                    None,
+                    Some(&step_mod.norm_out_scale),
+                    None,
+                    0,
                     eps,
                     false,
                 )?;
-                let normed_joint = norm_out_opt.ok_or_else(|| {
+                let target_normed = norm_out_opt.ok_or_else(|| {
                     Error::from_reason(
                         "QwenImage21Transformer::forward_joint_uncached: norm_out_scale did not produce norm",
                     )
                 })?;
-                let target_normed = if prefix_len > 0 {
-                    normed_joint.slice_axis(1, prefix_len_i64, total_len)?
-                } else {
-                    normed_joint
-                };
                 return self.proj_out.forward(&target_normed);
             }
         }
 
         unreachable!("QwenImage21Transformer requires num_layers > 0")
+    }
+
+    /// Reference uncached joint forward pass running `[prefix, target]` together with
+    /// `prefix_len` modulation cutoff (`t = 0.0` on prefix when `causal_condition == true`)
+    /// and exact block-causal multi-segment attention.
+    ///
+    /// Returns only the denoised target latent velocity `[1, S_target, out_channels]`.
+    pub fn forward_joint_uncached(
+        &self,
+        target_latents: &MxArray,
+        encoder_hidden_states: &MxArray,
+        ref_latents: Option<&MxArray>,
+        timestep_sigma: f32,
+        img_shapes: &[(usize, usize)],
+        img_mask_vlm: &[bool],
+    ) -> Result<MxArray> {
+        let ctx = self.prepare_uncached_context(
+            encoder_hidden_states,
+            ref_latents,
+            img_shapes,
+            img_mask_vlm,
+        )?;
+        let step_mod = self.prepare_step_modulation(timestep_sigma)?;
+        self.forward_joint_uncached_prepared(target_latents, &step_mod, &ctx)
     }
 
     // ── Streaming GGUF Loader ───────────────────────────────────────────────
@@ -2658,17 +3856,117 @@ impl QwenImage21Transformer {
             plan.tiled_gguf_names.len()
         );
 
-        let raw = read_gguf_tensors_consuming(
-            &handle.file,
-            &handle,
-            &plan,
-            RepackBackend::Auto,
-            page_cache_mode,
-            &ReadConfig::default(),
-            &ImportProbe::default(),
-            None,
-            &budget,
-        )?;
+        let header = &handle.header;
+        let tensor_map: HashMap<&str, &GgufTensorInfo> = header
+            .tensors
+            .iter()
+            .map(|t| (strip_diffusion_prefix(&t.name), t))
+            .collect();
+        let tiled_names: BTreeSet<String> = plan
+            .tiled_gguf_names
+            .iter()
+            .map(|k| strip_diffusion_prefix(k).to_string())
+            .collect();
+        let load_ctx = ProjLoadCtx {
+            use_splash_q8,
+            use_sym_q8_simd,
+        };
+
+        // Group each `transformer_blocks.{i}.*` into its own streaming consumer group so every
+        // block is finalized, repacked, evaluated, and its raw source buffers dropped as soon as
+        // its read windows finish — overlapping disk I/O with GPU repacking and cutting peak load
+        // memory from ~2x model size to ~1x + 1-2 blocks.
+        let mut block_groups: Vec<Vec<usize>> = vec![Vec::new(); cfg.num_layers];
+        for (idx, t) in header.tensors.iter().enumerate() {
+            let norm_name = strip_diffusion_prefix(&t.name);
+            if let Some(layer_idx) = parse_transformer_block_idx(norm_name)
+                && layer_idx < cfg.num_layers
+            {
+                block_groups[layer_idx].push(idx);
+            }
+        }
+        let groups: Vec<Vec<usize>> = block_groups.into_iter().filter(|g| !g.is_empty()).collect();
+        let has_groups = !groups.is_empty();
+
+        let mut built_blocks: Vec<Option<QwenImage21TransformerBlock>> =
+            (0..cfg.num_layers).map(|_| None).collect();
+
+        let raw = {
+            let mut blocks_built = 0usize;
+            let clear_interval = if use_splash_q8 { 2usize } else { 4usize };
+            let mut consume_block = |raw_block: HashMap<String, MxArray>| -> Result<()> {
+                let mut block_raw: HashMap<String, MxArray> =
+                    HashMap::with_capacity(raw_block.len());
+                for (k, v) in raw_block {
+                    block_raw.insert(strip_diffusion_prefix(&k).to_string(), v);
+                }
+                let layer_idx = block_raw
+                    .keys()
+                    .find_map(|k| parse_transformer_block_idx(k))
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "Qwen-Image 2.1 streaming GGUF consumer received group without transformer_blocks.<idx>",
+                        )
+                    })?;
+                if layer_idx >= cfg.num_layers || built_blocks[layer_idx].is_some() {
+                    return Err(Error::from_reason(format!(
+                        "Qwen-Image 2.1 streaming GGUF consumer received invalid/duplicate block {layer_idx}"
+                    )));
+                }
+
+                prepare_gguf_tensors_map(
+                    &mut block_raw,
+                    &tensor_map,
+                    compute_dtype,
+                    load_ctx,
+                    &budget,
+                    "qwen_image_21_block_finalize",
+                )?;
+
+                let mut block_pending: Vec<MxArray> = Vec::new();
+                let mut block_pending_bytes: usize = 0;
+                let block = build_transformer_block_from_map(
+                    layer_idx,
+                    &mut block_raw,
+                    &tensor_map,
+                    &tiled_names,
+                    &cfg,
+                    load_ctx,
+                    &mut block_pending,
+                    &mut block_pending_bytes,
+                )?;
+                if !block_pending.is_empty() {
+                    let refs: Vec<&MxArray> = block_pending.iter().collect();
+                    MxArray::eval_arrays_with_context(&refs, "qwen_image_21_block_repack")?;
+                }
+                drop(block_pending);
+                drop(block_raw);
+
+                built_blocks[layer_idx] = Some(block);
+                blocks_built += 1;
+                if blocks_built.is_multiple_of(clear_interval) {
+                    clear_cache();
+                }
+                Ok(())
+            };
+            let mut consumer = ConsumeGroups {
+                groups,
+                ready: Vec::new(),
+                consume: &mut consume_block,
+            };
+            let consumer_opt = has_groups.then_some(&mut consumer);
+            read_gguf_tensors_consuming(
+                &handle.file,
+                &handle,
+                &plan,
+                RepackBackend::Auto,
+                page_cache_mode,
+                &ReadConfig::default(),
+                &ImportProbe::default(),
+                consumer_opt,
+                &budget,
+            )?
+        };
 
         info!(
             "Read QwenImage21Transformer GGUF in {:.2}s (gpu_tensors={}, cpu_tensors={}, read_secs={:.2}s)",
@@ -2678,89 +3976,21 @@ impl QwenImage21Transformer {
             raw.stats.read_secs
         );
 
-        // Normalize optional `model.diffusion_model.` prefix across `raw_map`, `tensor_map`,
-        // and `tiled_names`.
+        // Remaining tensors in `raw.map` are top-level weights (not in any block consumer group).
         let mut raw_map: HashMap<String, MxArray> = HashMap::with_capacity(raw.map.len());
         for (k, v) in raw.map {
             let norm_k = strip_diffusion_prefix(&k).to_string();
             raw_map.insert(norm_k, v);
         }
-        let tiled_names: BTreeSet<String> = plan
-            .tiled_gguf_names
-            .iter()
-            .map(|k| strip_diffusion_prefix(k).to_string())
-            .collect();
+        prepare_gguf_tensors_map(
+            &mut raw_map,
+            &tensor_map,
+            compute_dtype,
+            load_ctx,
+            &budget,
+            "qwen_image_21_gguf_finalize",
+        )?;
 
-        // Batch-prepare dense casts (BF16 for everything except `txt_in.text_norm.weight`, which
-        // precomputes FP32 `weight + 1.0`) and affine biases ONLY for weights that will NOT be
-        // handled by `SplashQ8` or `SymQ8Simd` (zero `biases` tensors on Metal Q8_0!).
-        let header = &handle.header;
-        for t in &header.tensors {
-            let norm_name = strip_diffusion_prefix(&t.name);
-            if norm_name == "txt_in.text_norm.weight" {
-                if let Some(arr) = raw_map.get(norm_name) {
-                    let w_plus_one_f32 = arr.astype(DType::Float32)?.add_scalar(1.0)?;
-                    raw_map.insert(norm_name.to_string(), w_plus_one_f32);
-                }
-            } else if matches!(
-                t.tensor_type,
-                GgufTensorType::BF16 | GgufTensorType::F16 | GgufTensorType::F32
-            ) {
-                if let Some(arr) = raw_map.get(norm_name)
-                    && arr.dtype()? != compute_dtype
-                {
-                    let cast = arr.astype(compute_dtype)?;
-                    raw_map.insert(norm_name.to_string(), cast);
-                }
-            } else if t.tensor_type.is_mlx_affine_quantized()
-                && let Some(zp) = symmetric_zero_point(t.tensor_type)
-            {
-                if t.tensor_type == GgufTensorType::Q8_0 {
-                    let shape = t.mlx_shape();
-                    if shape.len() == 2 {
-                        let (n, k) = (shape[0], shape[1]);
-                        let splash_ok =
-                            use_splash_q8 && n >= 64 && n % 64 == 0 && k >= 64 && k % 64 == 0;
-                        let simd_ok =
-                            use_sym_q8_simd && n >= 64 && n % 64 == 0 && k >= 32 && k % 32 == 0;
-                        if splash_ok || simd_ok {
-                            continue;
-                        }
-                    }
-                }
-                let prefix = norm_name.strip_suffix(".weight").unwrap_or(norm_name);
-                let biases_key = format!("{prefix}.biases");
-                if !raw_map.contains_key(&biases_key)
-                    && let Some(scales) = raw_map.get(&format!("{prefix}.scales"))
-                {
-                    let s_dtype = scales.dtype()?;
-                    let derived = scales
-                        .astype(DType::Float32)?
-                        .mul_scalar(-f64::from(zp))?
-                        .astype(s_dtype)?;
-                    raw_map.insert(biases_key, derived);
-                }
-            }
-        }
-
-        eval_lazy_batched(&raw_map, "qwen_image_21_gguf_finalize")?;
-
-        // On CUDA, promote settled pinned-host arrays into GPU device memory.
-        if cuda_ops_available() {
-            budget.refresh_from_free();
-            let mut promoted_bytes = 0usize;
-            for arr in raw_map.values_mut() {
-                if !promote_array_with_budget(arr, &mut promoted_bytes, &budget)? {
-                    break;
-                }
-            }
-        }
-
-        let tensor_map: HashMap<&str, &GgufTensorInfo> = header
-            .tensors
-            .iter()
-            .map(|t| (strip_diffusion_prefix(&t.name), t))
-            .collect();
         let mut pending_eval: Vec<MxArray> = Vec::new();
         let mut pending_bytes: usize = 0;
 
@@ -2775,11 +4005,6 @@ impl QwenImage21Transformer {
                 *bytes = 0;
                 Ok(())
             };
-
-        let load_ctx = ProjLoadCtx {
-            use_splash_q8,
-            use_sym_q8_simd,
-        };
 
         // Top-level projections
         let img_in = take_gguf_proj(
@@ -2864,99 +4089,15 @@ impl QwenImage21Transformer {
             &mut pending_bytes,
         )?;
 
-        // 32 single-stream blocks
-        let num_heads = i64::from(cfg.num_attention_heads);
-        let head_dim = i64::from(cfg.attention_head_dim);
-        let eps_f32 = cfg.eps as f32;
+        // Collect all streamed transformer blocks in order.
         let mut blocks = Vec::with_capacity(cfg.num_layers);
-
-        for i in 0..cfg.num_layers {
-            let p = format!("transformer_blocks.{i}");
-            let qkv = take_gguf_fused_qkv(
-                &mut raw_map,
-                &tensor_map,
-                &tiled_names,
-                &format!("{p}.attn.to_q"),
-                &format!("{p}.attn.to_k"),
-                &format!("{p}.attn.to_v"),
-                load_ctx,
-                &mut pending_eval,
-                &mut pending_bytes,
-            )?;
-            let norm_q =
-                take_gguf_rmsnorm(&mut raw_map, &format!("{p}.attn.norm_q.weight"), cfg.eps)?;
-            let norm_k =
-                take_gguf_rmsnorm(&mut raw_map, &format!("{p}.attn.norm_k.weight"), cfg.eps)?;
-            let to_out = take_gguf_proj(
-                &mut raw_map,
-                &tensor_map,
-                &tiled_names,
-                &format!("{p}.attn.to_out.0"),
-                load_ctx,
-                &mut pending_eval,
-                &mut pending_bytes,
-            )?;
-
-            // Auto-detect fused `img_mlp.gate_up.weight` vs unfused `gate_layer` + `proj`.
-            let gate_up_key = format!("{p}.img_mlp.gate_up.weight");
-            let (mlp_gate, mlp_up) = if tensor_map.contains_key(gate_up_key.as_str()) {
-                take_gguf_split_gate_up(
-                    &mut raw_map,
-                    &tensor_map,
-                    &tiled_names,
-                    &format!("{p}.img_mlp.gate_up"),
-                    load_ctx,
-                    &mut pending_eval,
-                    &mut pending_bytes,
-                )?
-            } else {
-                let gate = take_gguf_proj(
-                    &mut raw_map,
-                    &tensor_map,
-                    &tiled_names,
-                    &format!("{p}.img_mlp.gate_layer"),
-                    load_ctx,
-                    &mut pending_eval,
-                    &mut pending_bytes,
-                )?;
-                let up = take_gguf_proj(
-                    &mut raw_map,
-                    &tensor_map,
-                    &tiled_names,
-                    &format!("{p}.img_mlp.proj"),
-                    load_ctx,
-                    &mut pending_eval,
-                    &mut pending_bytes,
-                )?;
-                (gate, up)
-            };
-
-            let mlp_out = take_gguf_proj(
-                &mut raw_map,
-                &tensor_map,
-                &tiled_names,
-                &format!("{p}.img_mlp.out"),
-                load_ctx,
-                &mut pending_eval,
-                &mut pending_bytes,
-            )?;
-
-            blocks.push(QwenImage21TransformerBlock {
-                num_heads,
-                head_dim,
-                eps: eps_f32,
-                qkv,
-                norm_q,
-                norm_k,
-                to_out,
-                mlp_gate,
-                mlp_up,
-                mlp_out,
-            });
-
-            // Periodically evaluate repacked/concatenated weights so source buffers drop early
-            // and load peak memory stays bounded.
-            flush_pending_if_needed(&mut pending_eval, &mut pending_bytes, false)?;
+        for (i, slot) in built_blocks.into_iter().enumerate() {
+            let block = slot.ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Qwen-Image 2.1 GGUF missing required transformer_blocks.{i}"
+                ))
+            })?;
+            blocks.push(block);
         }
 
         drop(raw_map);
@@ -2988,6 +4129,186 @@ impl QwenImage21Transformer {
 struct ProjLoadCtx {
     use_splash_q8: bool,
     use_sym_q8_simd: bool,
+}
+
+#[inline]
+fn parse_transformer_block_idx(norm_name: &str) -> Option<usize> {
+    let rest = norm_name.strip_prefix("transformer_blocks.")?;
+    let (idx_str, _) = rest.split_once('.')?;
+    idx_str.parse::<usize>().ok()
+}
+
+/// Finalize dense casts (BF16 except FP32 `txt_in.text_norm.weight + 1.0`), derive symmetric
+/// affine biases ONLY for weights not using `SplashQ8` or `SymQ8Simd`, evaluate lazy transforms,
+/// and promote settled arrays to CUDA device memory when running on CUDA.
+fn prepare_gguf_tensors_map(
+    raw_map: &mut HashMap<String, MxArray>,
+    tensor_map: &HashMap<&str, &GgufTensorInfo>,
+    compute_dtype: DType,
+    load_ctx: ProjLoadCtx,
+    budget: &CudaDeviceBudget,
+    context: &str,
+) -> Result<()> {
+    let keys: Vec<String> = raw_map.keys().cloned().collect();
+    for norm_name in &keys {
+        let Some(&t) = tensor_map.get(norm_name.as_str()) else {
+            continue;
+        };
+        if norm_name == "txt_in.text_norm.weight" {
+            if let Some(arr) = raw_map.get(norm_name) {
+                let w_plus_one_f32 = arr.astype(DType::Float32)?.add_scalar(1.0)?;
+                raw_map.insert(norm_name.clone(), w_plus_one_f32);
+            }
+        } else if matches!(
+            t.tensor_type,
+            GgufTensorType::BF16 | GgufTensorType::F16 | GgufTensorType::F32
+        ) {
+            if let Some(arr) = raw_map.get(norm_name)
+                && arr.dtype()? != compute_dtype
+            {
+                let cast = arr.astype(compute_dtype)?;
+                raw_map.insert(norm_name.clone(), cast);
+            }
+        } else if t.tensor_type.is_mlx_affine_quantized()
+            && let Some(zp) = symmetric_zero_point(t.tensor_type)
+        {
+            if t.tensor_type == GgufTensorType::Q8_0 {
+                let shape = t.mlx_shape();
+                if shape.len() == 2 {
+                    let (n, k) = (shape[0], shape[1]);
+                    let splash_ok =
+                        load_ctx.use_splash_q8 && n >= 64 && n % 64 == 0 && k >= 64 && k % 64 == 0;
+                    let simd_ok = load_ctx.use_sym_q8_simd
+                        && n >= 64
+                        && n % 64 == 0
+                        && k >= 32
+                        && k % 32 == 0;
+                    if splash_ok || simd_ok {
+                        continue;
+                    }
+                }
+            }
+            let prefix = norm_name.strip_suffix(".weight").unwrap_or(norm_name);
+            let biases_key = format!("{prefix}.biases");
+            if !raw_map.contains_key(&biases_key)
+                && let Some(scales) = raw_map.get(&format!("{prefix}.scales"))
+            {
+                let s_dtype = scales.dtype()?;
+                let derived = scales
+                    .astype(DType::Float32)?
+                    .mul_scalar(-f64::from(zp))?
+                    .astype(s_dtype)?;
+                raw_map.insert(biases_key, derived);
+            }
+        }
+    }
+
+    eval_lazy_batched(raw_map, context)?;
+
+    if cuda_ops_available() {
+        budget.refresh_from_free();
+        let mut promoted_bytes = 0usize;
+        for arr in raw_map.values_mut() {
+            if !promote_array_with_budget(arr, &mut promoted_bytes, budget)? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build a single [`QwenImage21TransformerBlock`] from its finalized block tensor map.
+#[allow(clippy::too_many_arguments)]
+fn build_transformer_block_from_map(
+    layer_idx: usize,
+    raw_map: &mut HashMap<String, MxArray>,
+    tensor_map: &HashMap<&str, &GgufTensorInfo>,
+    tiled_names: &BTreeSet<String>,
+    cfg: &QwenImage21TransformerConfig,
+    load_ctx: ProjLoadCtx,
+    pending_eval: &mut Vec<MxArray>,
+    pending_bytes: &mut usize,
+) -> Result<QwenImage21TransformerBlock> {
+    let p = format!("transformer_blocks.{layer_idx}");
+    let qkv = take_gguf_fused_qkv(
+        raw_map,
+        tensor_map,
+        tiled_names,
+        &format!("{p}.attn.to_q"),
+        &format!("{p}.attn.to_k"),
+        &format!("{p}.attn.to_v"),
+        load_ctx,
+        pending_eval,
+        pending_bytes,
+    )?;
+    let norm_q = take_gguf_rmsnorm(raw_map, &format!("{p}.attn.norm_q.weight"), cfg.eps)?;
+    let norm_k = take_gguf_rmsnorm(raw_map, &format!("{p}.attn.norm_k.weight"), cfg.eps)?;
+    let to_out = take_gguf_proj(
+        raw_map,
+        tensor_map,
+        tiled_names,
+        &format!("{p}.attn.to_out.0"),
+        load_ctx,
+        pending_eval,
+        pending_bytes,
+    )?;
+
+    // Auto-detect fused `img_mlp.gate_up.weight` vs unfused `gate_layer` + `proj`.
+    let gate_up_key = format!("{p}.img_mlp.gate_up.weight");
+    let (mlp_gate, mlp_up) = if tensor_map.contains_key(gate_up_key.as_str()) {
+        take_gguf_split_gate_up(
+            raw_map,
+            tensor_map,
+            tiled_names,
+            &format!("{p}.img_mlp.gate_up"),
+            load_ctx,
+            pending_eval,
+            pending_bytes,
+        )?
+    } else {
+        let gate = take_gguf_proj(
+            raw_map,
+            tensor_map,
+            tiled_names,
+            &format!("{p}.img_mlp.gate_layer"),
+            load_ctx,
+            pending_eval,
+            pending_bytes,
+        )?;
+        let up = take_gguf_proj(
+            raw_map,
+            tensor_map,
+            tiled_names,
+            &format!("{p}.img_mlp.proj"),
+            load_ctx,
+            pending_eval,
+            pending_bytes,
+        )?;
+        (gate, up)
+    };
+
+    let mlp_out = take_gguf_proj(
+        raw_map,
+        tensor_map,
+        tiled_names,
+        &format!("{p}.img_mlp.out"),
+        load_ctx,
+        pending_eval,
+        pending_bytes,
+    )?;
+
+    Ok(QwenImage21TransformerBlock {
+        num_heads: i64::from(cfg.num_attention_heads),
+        head_dim: i64::from(cfg.attention_head_dim),
+        eps: cfg.eps as f32,
+        qkv,
+        norm_q,
+        norm_k,
+        to_out,
+        mlp_gate,
+        mlp_up,
+        mlp_out,
+    })
 }
 
 fn infer_config_21_from_gguf(gguf: &GgufFile) -> QwenImage21TransformerConfig {
@@ -3600,4 +4921,74 @@ fn take_gguf_split_gate_up(
     let gate_ql = ql.slice_rows(0, half)?;
     let up_ql = ql.slice_rows(half, total_rows)?;
     Ok((DiT21Proj::Quantized(gate_ql), DiT21Proj::Quantized(up_ql)))
+}
+
+/// Whether doubling live transformer block activations for `B = 2` batched CFG fits safely within
+/// half of the remaining MLX device memory headroom.
+///
+/// Estimates the extra per-layer live activation + scratch footprint (`x`, `x_mid`, `qkv`,
+/// `mlp_gate`, `mlp_up` across a 2× graph working-buffer margin). When `memory_limit_bytes == 0`
+/// (limit unavailable), preserves the fast batched path.
+fn should_use_batched_cfg_step(
+    seq_len: i64,
+    inner_dim: i64,
+    mlp_hidden: i64,
+    elem_bytes: u64,
+    memory_limit_bytes: u64,
+    active_bytes: u64,
+) -> bool {
+    if memory_limit_bytes == 0 {
+        return true;
+    }
+    if seq_len <= 0 || inner_dim <= 0 || mlp_hidden <= 0 || elem_bytes == 0 {
+        return false;
+    }
+    let elems_per_token = (inner_dim as u64)
+        .saturating_mul(5)
+        .saturating_add((mlp_hidden as u64).saturating_mul(2));
+    let extra_b2_bytes = (seq_len as u64)
+        .saturating_mul(elems_per_token)
+        .saturating_mul(elem_bytes)
+        .saturating_mul(2);
+    let avail = memory_limit_bytes.saturating_sub(active_bytes);
+    extra_b2_bytes <= avail / 2
+}
+
+#[cfg(test)]
+mod batched_cfg_budget_tests {
+    use super::should_use_batched_cfg_step;
+
+    #[test]
+    fn test_should_use_batched_cfg_step_memory_guard() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Unknown device limit preserves fast batched path.
+        assert!(should_use_batched_cfg_step(4096, 4096, 12288, 2, 0, 0));
+        // 1024x1024 (S=4096, ~738 MiB extra): fits easily with 4 GiB headroom.
+        assert!(should_use_batched_cfg_step(
+            4096,
+            4096,
+            12288,
+            2,
+            16 * GIB,
+            12 * GIB
+        ));
+        // 4096x4096 (S=65536, ~11.8 GiB extra): falls back to sequential B=1 on 24 GiB limit.
+        assert!(!should_use_batched_cfg_step(
+            65536,
+            4096,
+            12288,
+            2,
+            24 * GIB,
+            8 * GIB
+        ));
+        // 4096x4096 fits when plenty of headroom remains (e.g. 64 GiB free).
+        assert!(should_use_batched_cfg_step(
+            65536,
+            4096,
+            12288,
+            2,
+            96 * GIB,
+            16 * GIB
+        ));
+    }
 }
