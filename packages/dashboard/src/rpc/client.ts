@@ -23,6 +23,7 @@
 import { failure, type ApiResponse } from '../api/errors.js';
 import type { ChatHostEvent, ConversationEvent } from '../chat/types.js';
 import type { DownloadEvent } from '../download.js';
+import type { ImagesEvent } from '../images/types.js';
 import type { LiveEvent } from '../live.js';
 import type { ApiCall } from '../runtime.js';
 import type { SystemOneJobSnapshot } from '../systemone.js';
@@ -67,6 +68,8 @@ export interface RpcClient {
   watchChat(scope: ChatScope, listener: (event: ChatHostEvent | ConversationEvent) => void): () => void;
   /** Subscribe to a System One job's status/result updates; returns the unsubscribe. */
   watchSystemOne(jobId: string, listener: (event: SystemOneJobSnapshot) => void): () => void;
+  /** Subscribe to the Images page's runs and pictures, what is there now first; returns the unsubscribe. */
+  subscribeImages(listener: (event: ImagesEvent) => void): () => void;
   /**
    * Stop new work and subscriptions, then drain in-flight calls to an
    * acknowledged cancellation or real result before closing the port.
@@ -95,6 +98,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
   const liveListeners = new Map<number, (event: LiveEvent) => void>();
   const chatListeners = new Map<number, (event: ChatHostEvent | ConversationEvent) => void>();
   const systemOneListeners = new Map<number, (event: SystemOneJobSnapshot) => void>();
+  const imagesListeners = new Map<number, (event: ImagesEvent) => void>();
   let nextId = 1;
   /** Set once no further reply can arrive; every later call fails fast instead of waiting out its deadline. */
   let down: string | null = null;
@@ -135,6 +139,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
     liveListeners.clear();
     chatListeners.clear();
     systemOneListeners.clear();
+    imagesListeners.clear();
     for (const entry of waiting) {
       clearTimeout(entry.timer);
       entry.cleanup?.();
@@ -163,6 +168,10 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
       }
       if (data.kind === 'systemone') {
         systemOneListeners.get(data.id)?.(data.event);
+        return;
+      }
+      if (data.kind === 'images') {
+        imagesListeners.get(data.id)?.(data.event);
         return;
       }
       const entry = pending.get(data.id);
@@ -326,6 +335,10 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
       return open(systemOneListeners, listener, (id) => ({ kind: 'systemone', id, jobId }));
     },
 
+    subscribeImages(listener: (event: ImagesEvent) => void): () => void {
+      return open(imagesListeners, listener, (id) => ({ kind: 'images', id }));
+    },
+
     close(): void {
       if (closed) return;
       closed = true;
@@ -340,6 +353,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
         ...liveListeners.keys(),
         ...chatListeners.keys(),
         ...systemOneListeners.keys(),
+        ...imagesListeners.keys(),
       ]) {
         try {
           post({ kind: 'unsubscribe', id });
@@ -351,6 +365,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
       liveListeners.clear();
       chatListeners.clear();
       systemOneListeners.clear();
+      imagesListeners.clear();
 
       // A graceful reconnect is not permission to guess the outcome of old
       // mutations. Request cancellation and retain the port until each call gets

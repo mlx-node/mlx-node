@@ -17,6 +17,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 
 import { audioMetrics, type AudioRequestMetrics } from '../audio-metrics.js';
+import { imageMetrics } from '../image-service.js';
 import { rerankMetrics } from '../rerank-service.js';
 import { requestPathname } from '../router.js';
 
@@ -330,7 +331,8 @@ export function attachLogger(server: Server, logDir: string): Logger {
     const pathname = requestPathname(req);
     const audio = pathname.startsWith('/v1/audio/');
     const rerank = pathname === '/v1/rerank';
-    const metadataOnly = audio || rerank;
+    const images = pathname.startsWith('/v1/images/');
+    const metadataOnly = audio || rerank || images;
     // Raw WAV requests carry prompt text in their query. Audio logs retain
     // only the route; validated model/phase metadata comes from audioMetrics.
     const loggedPath = metadataOnly ? pathname : req.url;
@@ -430,6 +432,7 @@ export function attachLogger(server: Server, logDir: string): Logger {
         resBody,
         ...(metrics ? { reqBytes, resBytes, audio: true, audioMetrics: metrics } : {}),
         ...(rerank ? { reqBytes, resBytes, rerank: true, rerankMetrics: rerankMetrics(res) } : {}),
+        ...(images ? { reqBytes, resBytes, images: true, imageMetrics: imageMetrics(res) } : {}),
         elapsedMs: Date.now() - start,
       };
       try {

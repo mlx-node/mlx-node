@@ -1,0 +1,13 @@
+.loading {
+  display: grid;
+  padding: var(--space-12) var(--space-6);
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.message {
+  display: grid;
+  min-height: calc(100vh - var(--shell-titlebar-height));
+  padding: var(--space-6);
+  place-items: center;
+}

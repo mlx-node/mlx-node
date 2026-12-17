@@ -226,11 +226,12 @@ function snapshot(status: EngineStatus, processes: RuntimeProcessLive[]): Runtim
 }
 
 describe('shell navigation', () => {
-  it('lists the ten nav items in table order and marks the current one', async () => {
+  it('lists the eleven nav items in table order and marks the current one', async () => {
     const { container } = await mount('/engine', 'The inference process, live.');
     expect(navLabels(container)).toEqual([
       'Overview',
       'Chat',
+      'Images',
       'System One',
       'Sessions',
       'Metrics',
@@ -272,7 +273,7 @@ describe('shell navigation', () => {
     expect(container.querySelector('aside[data-nav]')?.getAttribute('data-mode')).toBe('rail');
     expect(byRole(container, 'button', 'Collapse sidebar')).toBeNull();
     expect(byRole(container, 'button', 'Search')).not.toBeNull();
-    expect(navLabels(container)).toHaveLength(10);
+    expect(navLabels(container)).toHaveLength(11);
   });
 
   it('is expanded at 1180 px and the toggle turns it into a rail', async () => {
@@ -1932,21 +1933,27 @@ describe('keyboard', () => {
     expect(location).toBe('/chat');
   });
 
-  it('⌘3 goes to System One, the third nav item', async () => {
+  it('⌘3 goes to Images, the third nav item', async () => {
     await mount('/engine', 'The inference process, live.');
     await press('3');
+    expect(location).toBe('/images');
+  });
+
+  it('⌘4 goes to System One', async () => {
+    await mount('/engine', 'The inference process, live.');
+    await press('4');
     expect(location).toBe('/system-one');
   });
 
-  it('⌘4 goes to Sessions', async () => {
+  it('⌘5 goes to Sessions', async () => {
     await mount('/engine', 'The inference process, live.');
-    await press('4');
+    await press('5');
     expect(location).toBe('/sessions');
   });
 
-  it('⌘5 goes to Metrics', async () => {
+  it('⌘6 goes to Metrics', async () => {
     await mount('/engine', 'The inference process, live.');
-    await press('5');
+    await press('6');
     expect(location).toBe('/metrics');
     expect(page!.text()).toContain('Metrics probe page');
   });

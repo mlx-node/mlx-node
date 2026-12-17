@@ -79,6 +79,21 @@ export {
 export { type DashboardDb, openDashboardDb } from './db/open.js';
 export { traces } from './db/schema.js';
 export { DownloadManager, type DownloadEvent } from './download.js';
+export { ImagesService, type ImagesServiceOptions } from './images/service.js';
+export type {
+  ImageFailure,
+  ImageJob,
+  ImageModelState,
+  ImagePart,
+  ImageRecord,
+  ImageRunInput,
+  ImagesEvent,
+  ImageSourceInput,
+  ImageSpeed,
+  ImagesState,
+  ImageTask,
+  ImageTiming,
+} from './images/types.js';
 export { ingestRuntime, type RuntimeIngestResult } from './ingest/runtime.js';
 export { ingestTraces, type TraceIngestResult } from './ingest/traces.js';
 export {
@@ -94,6 +109,7 @@ export {
 export {
   dashboardDbPath,
   desktopSupervisorStatePath,
+  imagesDir,
   metricsRuntimeDir,
   metricsTraceDir,
   mlxNodeHome,

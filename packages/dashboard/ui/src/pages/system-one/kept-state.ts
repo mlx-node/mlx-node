@@ -1,8 +1,8 @@
 import { type Dispatch, type SetStateAction, useSyncExternalStore } from 'react';
 
 /**
- * State that outlives the System One page. Leaving the page unmounts it, but a run goes on in the engine: the input,
- * the run and its result stay here, and async work started by the page before it left still lands here.
+ * State that outlives its page (System One, Images). Leaving a page unmounts it, but a run goes on in the engine: the
+ * input, the run and its result stay here, and async work started by the page before it left still lands here.
  */
 export interface Kept<T> {
   readonly get: () => T;

@@ -1,0 +1,280 @@
+/**
+ * The engine's `/v1/images/*` over loopback `node:http`, with the address and token of
+ * `~/.mlx-node/desktop/inference.json`. Addon-free, as everything in the Control Panel process.
+ */
+
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
+
+import type { InferenceEndpoint } from '../chat/agent/endpoint.js';
+import { engineUrl } from '../chat/agent/select-model.js';
+import { SseReader } from './sse.js';
+import type { ImageSpeed, ImageTask } from './types.js';
+
+/** Above the base64 of the largest picture the engine makes (4096 x 4096). */
+const MAX_EVENT_BYTES = 256 * 1024 * 1024;
+const MAX_SHORT_BODY_BYTES = 64 * 1024;
+
+/** Why a picture was not made: the engine's own code, or one of this app's. */
+export class ImageRunError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ImageRunError';
+  }
+}
+
+export interface DrawRequest {
+  task: ImageTask;
+  model: string;
+  prompt: string;
+  negativePrompt?: string;
+  size?: { width: number; height: number };
+  speed: ImageSpeed;
+  seed: number;
+  /** The pictures of an edit, in order. */
+  images: Buffer[];
+}
+
+export type DrawProgress =
+  | { type: 'status'; status: 'waiting' | 'loading' | 'encoding' }
+  | {
+      type: 'step';
+      step: number;
+      totalSteps: number;
+      preview: { dataUrl: string; width: number; height: number } | null;
+    };
+
+export interface DrawnPicture {
+  png: Buffer;
+  thumbnail: Buffer | null;
+  width: number;
+  height: number;
+  seed: number;
+  steps: number;
+  /** The engine's own times; null when it gives none. */
+  timings: { encodeMs: number; denoiseMs: number; decodeMs: number } | null;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+const isTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+function parse(text: string): Record<string, unknown> | null {
+  try {
+    const value = JSON.parse(text) as unknown;
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The `{ error: { code, message } }` of a refusal. */
+function errorOf(body: Record<string, unknown> | null, fallback: string): ImageRunError {
+  const error = body !== null && isRecord(body.error) ? body.error : {};
+  const code = typeof error.code === 'string' && error.code !== '' ? error.code : 'image_generation_failed';
+  const message = typeof error.message === 'string' && error.message !== '' ? error.message : fallback;
+  return new ImageRunError(code, message);
+}
+
+function readStep(event: Record<string, unknown>): DrawProgress | null {
+  if (!isCount(event.step) || !isCount(event.total_steps) || event.total_steps === 0) return null;
+  const { preview_b64: data, preview_width: width, preview_height: height } = event;
+  const preview =
+    typeof data === 'string' && data !== '' && isCount(width) && isCount(height)
+      ? { dataUrl: `data:image/jpeg;base64,${data}`, width, height }
+      : null;
+  return { type: 'step', step: Math.min(event.step, event.total_steps), totalSteps: event.total_steps, preview };
+}
+
+function readPicture(event: Record<string, unknown>): DrawnPicture | null {
+  const { b64_json: png, thumbnail_b64: thumbnail, width, height, seed, steps, timings } = event;
+  if (typeof png !== 'string' || png === '') return null;
+  if (!isCount(width) || !isCount(height) || !isCount(seed) || !isCount(steps)) return null;
+  const times = isRecord(timings) ? timings : {};
+  const { encode_ms: encodeMs, denoise_ms: denoiseMs, decode_ms: decodeMs } = times;
+  return {
+    png: Buffer.from(png, 'base64'),
+    thumbnail: typeof thumbnail === 'string' && thumbnail !== '' ? Buffer.from(thumbnail, 'base64') : null,
+    width,
+    height,
+    seed,
+    steps,
+    timings: isTime(encodeMs) && isTime(denoiseMs) && isTime(decodeMs) ? { encodeMs, denoiseMs, decodeMs } : null,
+  };
+}
+
+/** The JSON body in pieces, so the base64 of 256 MiB of pictures is never one string. */
+function bodyPieces(request: DrawRequest): Buffer[] {
+  const head = JSON.stringify({
+    model: request.model,
+    prompt: request.prompt,
+    ...(request.negativePrompt !== undefined ? { negative_prompt: request.negativePrompt } : {}),
+    ...(request.size !== undefined ? { size: `${request.size.width}x${request.size.height}` } : {}),
+    speed: request.speed,
+    seed: request.seed,
+    stream: true,
+  });
+  if (request.images.length === 0) return [Buffer.from(head)];
+  const pieces = [Buffer.from(`${head.slice(0, -1)},"images":[`)];
+  request.images.forEach((image, index) => {
+    pieces.push(Buffer.from(`${index === 0 ? '' : ','}{"b64_json":"`));
+    pieces.push(Buffer.from(image.toString('base64'), 'latin1'));
+    pieces.push(Buffer.from('"}'));
+  });
+  pieces.push(Buffer.from(']}'));
+  return pieces;
+}
+
+const STOPPED = new ImageRunError('engine_stopped', 'The engine stopped before the picture was done.');
+
+/**
+ * Draws one picture and answers it. Rejects with an {@link ImageRunError}, or with the signal's reason once it is
+ * aborted: the connection is closed then, and the engine stops before its next step.
+ */
+export function drawPicture(
+  endpoint: InferenceEndpoint,
+  request: DrawRequest,
+  options: { signal: AbortSignal; onProgress: (progress: DrawProgress) => void },
+): Promise<DrawnPicture> {
+  const { signal, onProgress } = options;
+  const url = engineUrl(endpoint.url, request.task === 'edit' ? '/v1/images/edits' : '/v1/images/generations');
+  return new Promise<DrawnPicture>((resolve, reject) => {
+    signal.throwIfAborted();
+    if (url === null) throw new ImageRunError('engine_off', 'The engine is not running.');
+    const pieces = bodyPieces(request);
+    let settled = false;
+    let req: ClientRequest | null = null;
+    const settle = (end: () => void): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      req?.destroy();
+      end();
+    };
+    const fail = (error: unknown): void => settle(() => reject(error as Error));
+    const onAbort = (): void => fail(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const onEvent = (data: string): void => {
+      const event = parse(data);
+      if (event === null) return;
+      switch (event.type) {
+        case 'image_generation.status':
+          if (event.status === 'waiting' || event.status === 'loading' || event.status === 'encoding') {
+            onProgress({ type: 'status', status: event.status });
+          }
+          return;
+        case 'image_generation.step': {
+          const step = readStep(event);
+          if (step !== null) onProgress(step);
+          return;
+        }
+        case 'image_generation.completed': {
+          const picture = readPicture(event);
+          if (picture === null) fail(new ImageRunError('bad_answer', 'The engine gave a picture the app cannot read.'));
+          else settle(() => resolve(picture));
+          return;
+        }
+        case 'error':
+          fail(errorOf(event, 'The engine could not draw this picture.'));
+      }
+    };
+
+    req = httpRequest(url, {
+      method: 'POST',
+      agent: false,
+      headers: {
+        'x-api-key': endpoint.token,
+        'content-type': 'application/json',
+        'content-length': pieces.reduce((sum, piece) => sum + piece.length, 0),
+      },
+    });
+    req.on('response', (res: IncomingMessage) => {
+      res.on('error', () => fail(STOPPED));
+      if (res.statusCode !== 200) {
+        readShortBody(res, (text) => fail(errorOf(parse(text), 'The engine refused this picture.')));
+        return;
+      }
+      const reader = new SseReader(MAX_EVENT_BYTES);
+      res.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        try {
+          for (const data of reader.push(chunk)) {
+            if (settled) return;
+            onEvent(data);
+          }
+        } catch (error) {
+          fail(new ImageRunError('bad_answer', error instanceof Error ? error.message : String(error)));
+        }
+      });
+      res.on('close', () => fail(STOPPED));
+    });
+    req.on('error', (error: NodeJS.ErrnoException) => {
+      fail(error.code === 'ECONNREFUSED' ? new ImageRunError('engine_off', 'The engine is not running.') : STOPPED);
+    });
+    for (const piece of pieces) req.write(piece);
+    req.end();
+  });
+}
+
+/** Calls `done` once, with at most {@link MAX_SHORT_BODY_BYTES} of the body. */
+function readShortBody(res: IncomingMessage, done: (text: string) => void): void {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  res.on('data', (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes <= MAX_SHORT_BODY_BYTES) chunks.push(chunk);
+  });
+  let ended = false;
+  const end = (): void => {
+    if (ended) return;
+    ended = true;
+    done(Buffer.concat(chunks).toString('utf8'));
+  };
+  res.on('end', end);
+  res.on('close', end);
+}
+
+/** One short JSON call; null when the engine does not answer it well in `maxMs`. */
+function call(
+  endpoint: InferenceEndpoint,
+  method: 'GET' | 'POST',
+  path: string,
+  maxMs: number,
+): Promise<Record<string, unknown> | null> {
+  const url = engineUrl(endpoint.url, path);
+  if (url === null) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const req = httpRequest(url, { method, agent: false, headers: { 'x-api-key': endpoint.token } });
+    const finish = (value: Record<string, unknown> | null): void => {
+      clearTimeout(timer);
+      req.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), maxMs);
+    req.on('error', () => finish(null));
+    req.on('response', (res: IncomingMessage) => {
+      res.on('error', () => finish(null));
+      readShortBody(res, (text) => finish(res.statusCode === 200 ? parse(text) : null));
+    });
+    req.end();
+  });
+}
+
+/** The name of the picture model in the engine's memory; null when none is, or the engine does not say. */
+export async function residentImageModel(endpoint: InferenceEndpoint, maxMs: number): Promise<string | null> {
+  const resident = (await call(endpoint, 'GET', '/v1/images/state', maxMs))?.resident;
+  return isRecord(resident) && typeof resident.model === 'string' ? resident.model : null;
+}
+
+/** Frees the picture model. Null when the engine did not do it in time. */
+export async function unloadImageModel(endpoint: InferenceEndpoint, maxMs: number): Promise<string[] | null> {
+  const unloaded = (await call(endpoint, 'POST', '/v1/images/unload', maxMs))?.unloaded;
+  return Array.isArray(unloaded) ? unloaded.filter((name): name is string => typeof name === 'string') : null;
+}

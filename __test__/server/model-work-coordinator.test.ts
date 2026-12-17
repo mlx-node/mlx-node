@@ -151,12 +151,7 @@ describe('ModelWorkCoordinator', () => {
     const readerRelease = deferred();
     const READER_HOLD_MS = 40;
 
-    const readerPromise = coordinator.withInference(async () => {
-      // Hold the reader long enough that B observes a measurable
-      // `waitMs` after the reads drain.
-      await new Promise<void>((resolve) => setTimeout(resolve, READER_HOLD_MS));
-      await readerRelease.promise;
-    });
+    const readerPromise = coordinator.withInference(() => readerRelease.promise);
 
     // Let the reader synchronously increment `activeReaders` before
     // the writer arrives, so the bug branch (the `activeReaders === 0`
@@ -165,7 +160,8 @@ describe('ModelWorkCoordinator', () => {
 
     const writerPromise = coordinator.withModelLoadInstrumented(async () => 'W');
 
-    readerRelease.resolve();
+    // The hold starts after the writer queued, so a slow machine only makes its `waitMs` longer.
+    setTimeout(() => readerRelease.resolve(), READER_HOLD_MS);
     const [, w] = await Promise.all([readerPromise, writerPromise]);
 
     expect(w.owner).toBe(true);

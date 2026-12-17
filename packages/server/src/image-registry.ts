@@ -1,0 +1,120 @@
+import type { QwenImageEditOptions, QwenImageGenerateOptions, QwenImageResult, QwenImageStep } from '@mlx-node/image';
+import { IMAGE_MODEL_NAMES, type ImageModelName, type ImageSpeed, type ImageTask } from '@mlx-node/image/catalog';
+
+import type { PublicModelEntry } from './handler.js';
+
+/** A run's progress and stop signal, as `@mlx-node/image` takes them. */
+export interface ImageRunControl {
+  signal: AbortSignal;
+  onStep: (step: QwenImageStep) => void;
+}
+
+/** One loaded pipeline: its weights and its schedule are fixed at load. */
+export interface ImagePipeline {
+  generate(options: QwenImageGenerateOptions, run: ImageRunControl): Promise<QwenImageResult>;
+  edit(options: QwenImageEditOptions, run: ImageRunControl): Promise<QwenImageResult>;
+  dispose(): Promise<void>;
+  isModelThreadHealthy?(): boolean;
+  modelThreadPanicReason?(): string | null;
+}
+
+export interface ResidentImageModel {
+  name: ImageModelName;
+  task: ImageTask;
+  speed: ImageSpeed;
+  pipeline: ImagePipeline;
+}
+
+/** Runs that may wait for the one that draws. */
+export const MAX_WAITING_IMAGE_RUNS = 4;
+
+export class ImageQueueFullError extends Error {
+  constructor() {
+    super(`${MAX_WAITING_IMAGE_RUNS} pictures already wait. Try again when one is done.`);
+  }
+}
+
+export const imageTaskOf = (name: string): ImageTask | undefined =>
+  name === IMAGE_MODEL_NAMES.create ? 'create' : name === IMAGE_MODEL_NAMES.edit ? 'edit' : undefined;
+
+export const imageModelEntry = (name: ImageModelName, created = 0): PublicModelEntry => ({
+  id: name,
+  object: 'model',
+  created,
+  owned_by: 'mlx-node',
+  modality: 'image',
+  task: imageTaskOf(name) === 'edit' ? 'image-to-image' : 'text-to-image',
+});
+
+/** At most one pipeline, and one line of runs for it. A pipeline changes only in the coordinator's writer slot. */
+export class ImageRegistry {
+  private current: ResidentImageModel | null = null;
+  private tail: Promise<void> = Promise.resolve();
+  private entered = 0;
+
+  get resident(): ResidentImageModel | null {
+    return this.current;
+  }
+  get pending(): number {
+    return this.entered;
+  }
+  get queueDepth(): number {
+    return Math.max(0, this.entered - 1);
+  }
+  list(): PublicModelEntry[] {
+    return this.current === null ? [] : [imageModelEntry(this.current.name)];
+  }
+  listResidentModels(): { names: string[]; model: ImagePipeline }[] {
+    return this.current === null ? [] : [{ names: [this.current.name], model: this.current.pipeline }];
+  }
+  holds(name: string, speed: ImageSpeed): boolean {
+    return this.current?.name === name && this.current.speed === speed;
+  }
+  set(next: ResidentImageModel): void {
+    if (this.current !== null) throw new Error('An image model is already loaded');
+    this.current = next;
+  }
+  async disposeAll(): Promise<void> {
+    const gone = this.current;
+    this.current = null;
+    await gone?.pipeline.dispose();
+  }
+
+  /** Take a place in the line; throws when the line is full. `turn` resolves when the runs before it have left. */
+  enter(): { waits: boolean; turn(signal: AbortSignal): Promise<void>; leave(): void } {
+    if (this.entered > MAX_WAITING_IMAGE_RUNS) throw new ImageQueueFullError();
+    const previous = this.tail;
+    const waits = this.entered > 0;
+    this.entered += 1;
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    // A run that leaves early does not let the next one pass the run before it.
+    this.tail = previous.then(() => done);
+    let left = false;
+    return {
+      waits,
+      async turn(signal) {
+        signal.throwIfAborted();
+        let abort!: () => void;
+        const aborted = new Promise<never>((_, reject) => {
+          abort = () => reject(signal.reason as Error);
+          signal.addEventListener('abort', abort, { once: true });
+        });
+        try {
+          await Promise.race([previous, aborted]);
+          signal.throwIfAborted();
+        } finally {
+          signal.removeEventListener('abort', abort);
+        }
+      },
+      leave: () => {
+        if (left) return;
+        left = true;
+        this.entered -= 1;
+        finish();
+      },
+    };
+  }
+}

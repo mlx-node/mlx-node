@@ -3418,6 +3418,15 @@ export declare class Qwen4ExpModel {
 }
 
 /**
+ * Cooperative cancellation token for a queued or running `generate()` / `edit()`.
+ * The run stops before its next denoising step and rejects with `"Image generation cancelled"`.
+ */
+export declare class QwenImageCancellation {
+  constructor();
+  cancel(): void;
+}
+
+/**
  * NAPI wrapper for `Qwen-Image-2512` (text-to-image) and `Qwen-Image-Edit-2511`
  * (multi-image editing), backed by a dedicated MLX model thread.
  */
@@ -3427,10 +3436,24 @@ export declare class QwenImageModel {
    * dedicated MLX worker thread.
    */
   static load(options: QwenImageLoadOptions): Promise<QwenImageModel>;
-  /** Generate an image from a text prompt (`Qwen-Image-2512`). */
-  generate(options: QwenImageGenerateOptions): Promise<QwenImageResult>;
-  /** Edit or combine one or more input images with a text instruction (`Qwen-Image-Edit-2511`). */
-  edit(options: QwenImageEditOptions): Promise<QwenImageResult>;
+  /**
+   * Generate an image from a text prompt (`Qwen-Image-2512`). `onStep` reports each
+   * denoising step with a small preview; `cancellation` stops the run before its next step.
+   */
+  generate(
+    options: QwenImageGenerateOptions,
+    onStep?: ((step: QwenImageStep) => void) | undefined | null,
+    cancellation?: QwenImageCancellation | undefined | null,
+  ): Promise<QwenImageResult>;
+  /**
+   * Edit or combine one or more input images with a text instruction (`Qwen-Image-Edit-2511`).
+   * `onStep` and `cancellation` work as in [`Self::generate`].
+   */
+  edit(
+    options: QwenImageEditOptions,
+    onStep?: ((step: QwenImageStep) => void) | undefined | null,
+    cancellation?: QwenImageCancellation | undefined | null,
+  ): Promise<QwenImageResult>;
   /** Whether the loaded transformer checkpoint is an Edit-2511 model (`zero_cond_t = true`). */
   get isEditModel(): boolean;
   /** Whether a LoRA adapter is configured on this model. */
@@ -8138,6 +8161,8 @@ export interface QwenImageLoadOptions {
 export interface QwenImageResult {
   /** Generated image encoded as PNG bytes. */
   png: Buffer;
+  /** JPEG of the image, at most 768 pixels on its longest side. */
+  thumbnail: Buffer;
   /** Output width in pixels. */
   width: number;
   /** Output height in pixels. */
@@ -8152,6 +8177,20 @@ export interface QwenImageResult {
   denoiseMs: number;
   /** VAE decoding and PNG encoding time in milliseconds. */
   decodeMs: number;
+}
+
+/** Progress of a running [`QwenImageModel::generate`] or [`QwenImageModel::edit`]. */
+export interface QwenImageStep {
+  /** Finished denoising steps. `0` says the prompt is encoded and the first step starts. */
+  step: number;
+  /** Denoising steps of this run. */
+  total: number;
+  /** Small JPEG of the picture so far, in the shape of the result. Absent for step `0`. */
+  preview?: Buffer;
+  /** Width of `preview` in pixels. */
+  previewWidth?: number;
+  /** Height of `preview` in pixels. */
+  previewHeight?: number;
 }
 
 /** Result of text recognition. */

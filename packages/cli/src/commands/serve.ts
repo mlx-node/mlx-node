@@ -227,7 +227,7 @@ export async function run(argv: string[], deps: ServeRunOptions = {}): Promise<v
   }
 
   console.log(
-    `[mlx] models dir: ${host.modelsDir} | listening on ${host.url} | discovered ${host.models.length + (host.audioModels?.length ?? 0) + (host.rerankModels?.length ?? 0)} model(s) | default: ${host.boundModel}`,
+    `[mlx] models dir: ${host.modelsDir} | listening on ${host.url} | discovered ${host.models.length + (host.audioModels?.length ?? 0) + (host.rerankModels?.length ?? 0) + (host.imageModels?.length ?? 0)} model(s) | default: ${host.boundModel}`,
   );
   console.log(`[mlx] paged KV disk cache: ${host.persistPagedCache ? 'on' : 'off'}`);
   if (host.logDir !== null) console.log(`[mlx] verbose logging → ${host.logDir}`);

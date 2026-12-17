@@ -29,7 +29,14 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const src = (rel: string): string => resolve(ROOT, 'packages/desktop/src', rel);
 
 /** Packages that map the addon, directly or by re-export. */
-const ADDON_PACKAGES = ['@mlx-node/core', '@mlx-node/lm', '@mlx-node/vlm', '@mlx-node/trl', '@mlx-node/rerank'];
+const ADDON_PACKAGES = [
+  '@mlx-node/core',
+  '@mlx-node/image',
+  '@mlx-node/lm',
+  '@mlx-node/vlm',
+  '@mlx-node/trl',
+  '@mlx-node/rerank',
+];
 
 /**
  * Native-free leaves of otherwise addon-mapping packages — the analogue of
@@ -39,6 +46,7 @@ const ADDON_PACKAGES = ['@mlx-node/core', '@mlx-node/lm', '@mlx-node/vlm', '@mlx
  * the same contract against the built output in a real process.
  */
 const ADDON_FREE_SUBPATHS = [
+  '@mlx-node/image/catalog',
   '@mlx-node/lm/clairic-types',
   '@mlx-node/lm/clef-types',
   '@mlx-node/lm/family-data',

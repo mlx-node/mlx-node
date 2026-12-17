@@ -1,0 +1,155 @@
+.root {
+  container: picture-view / inline-size;
+}
+
+.view {
+  display: flex;
+  height: calc(100vh - var(--shell-titlebar-height));
+  min-height: 420px;
+  box-sizing: border-box;
+}
+
+.main {
+  display: flex;
+  min-width: 0;
+  box-sizing: border-box;
+  flex: 1;
+  flex-direction: column;
+  padding: var(--space-2) var(--space-4) var(--space-5);
+}
+
+.bar {
+  display: flex;
+  height: 40px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bar > button,
+.actions > button {
+  color: var(--text-secondary);
+}
+
+.bar > button:hover,
+.actions > button:hover:not(:disabled),
+.actions > .toggle[aria-pressed='true'] {
+  color: var(--foreground);
+}
+
+.actions {
+  display: flex;
+  min-width: 0;
+  gap: 2px;
+}
+
+.actions > .toggle[aria-pressed='true'] {
+  background: var(--row-active);
+}
+
+.stage {
+  position: relative;
+  display: grid;
+  min-height: 0;
+  box-sizing: border-box;
+  flex: 1;
+  border-radius: var(--radius-surface);
+  margin: var(--space-1) 0 var(--space-4);
+  background: var(--surface-muted);
+  container: stage / size;
+  outline: none;
+  place-items: center;
+}
+
+.frame {
+  position: relative;
+  width: min(calc(100cqw - 40px), calc((100cqh - 40px) * var(--ratio)));
+  overflow: hidden;
+  border-radius: var(--radius-control);
+  aspect-ratio: var(--ratio);
+  background: var(--row-active);
+}
+
+.layer {
+  position: absolute;
+  inset: 0;
+}
+
+.image {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  object-fit: cover;
+  user-select: none;
+}
+
+.card {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: var(--space-6);
+  text-align: center;
+}
+
+.cardText {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.cardNote {
+  margin: 0;
+  color: var(--text-secondary);
+  text-wrap: balance;
+}
+
+.composer {
+  flex: none;
+}
+
+@container picture-view (max-width: 900px) {
+  .word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* Too narrow for a column beside the picture: the panel goes under it and the page scrolls. */
+@container picture-view (max-width: 720px) {
+  .view {
+    display: block;
+    height: auto;
+  }
+
+  .main {
+    height: calc(100vh - var(--shell-titlebar-height));
+    min-height: 420px;
+  }
+
+  .view > aside {
+    width: 100%;
+    border-inline-start: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+@container picture-view (max-width: 420px) {
+  .actions {
+    gap: 0;
+  }
+
+  .actions > button {
+    padding-inline: var(--space-2);
+  }
+}

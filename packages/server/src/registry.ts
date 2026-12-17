@@ -54,6 +54,7 @@ import { readModelChatTemplateSync } from '@mlx-node/lm/model-detection';
 
 import { AudioRegistry } from './audio-registry.js';
 import { DecisionRegistry, type ResidentDecisionBinding, type SystemOneModel } from './decision-registry.js';
+import { ImageRegistry } from './image-registry.js';
 import type { ModelAdmissionLane } from './model-work-coordinator.js';
 import { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import { RerankRegistry } from './rerank-registry.js';
@@ -274,6 +275,7 @@ export class ModelRegistry {
   readonly decisions: DecisionRegistry;
   readonly audio: AudioRegistry;
   readonly rerank: RerankRegistry;
+  readonly images = new ImageRegistry();
   /** Per-session registry toggling opt-in `/perf-metrics on` profiling across every binding. */
   readonly perfMetrics: PerfMetricsRegistry;
   getAny(name: string): ServableModel | SystemOneModel | undefined {
@@ -959,7 +961,7 @@ export class ModelRegistry {
   }
 
   /**
-   * Inspect every distinct resident model (chat, decision, audio, rerank) via
+   * Inspect every distinct resident model (chat, decision, audio, rerank, image) via
    * its lock-free `isModelThreadHealthy()` atomic check. Never touches the MLX
    * allocator or blocks on a wedged model thread.
    */
@@ -985,6 +987,9 @@ export class ModelRegistry {
       probe(resident.names, resident.model.model);
     }
     for (const resident of this.rerank.listResidentModels()) {
+      probe(resident.names, resident.model);
+    }
+    for (const resident of this.images.listResidentModels()) {
       probe(resident.names, resident.model);
     }
     return unhealthy;
@@ -1090,7 +1095,7 @@ export class ModelRegistry {
         ...(reasoningEfforts !== undefined ? { reasoning_efforts: reasoningEfforts } : {}),
       });
     }
-    return [...result, ...this.decisions.list(), ...this.audio.list(), ...this.rerank.list()];
+    return [...result, ...this.decisions.list(), ...this.audio.list(), ...this.rerank.list(), ...this.images.list()];
   }
 
   /**

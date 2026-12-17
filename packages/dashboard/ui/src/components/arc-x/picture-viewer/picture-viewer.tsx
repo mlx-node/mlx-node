@@ -1,10 +1,22 @@
 import * as DialogPrimitive from '@radix-ui/react-dialog';
-import { ChevronLeft, ChevronRight, CircleAlert, Copy, ImageOff, Maximize, X, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  Image,
+  ImageOff,
+  Maximize,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { isCopyKey, menuCopyWanted, noteKeyCopy, selectionInside } from '../../../lib/copy-image';
+import { IMAGES } from '../../../lib/images/strings';
 import { motionTokens } from '../../arc/motion-tokens';
 import { IconButton } from '../icon-button/icon-button';
 import { useStaticMotion } from '../motion/use-static-motion';
@@ -41,6 +53,8 @@ export interface PictureViewerProps {
    * and ⌘C (Ctrl+C off macOS) copies while the viewer is open.
    */
   onCopy?: (index: number) => Promise<void>;
+  /** Takes the picture at `index` to the Images page. With it, the bar has an Open in Images button. */
+  onOpenInImages?: (index: number) => void;
 }
 
 type CopyState = 'idle' | 'busy' | 'copied' | 'failed';
@@ -266,6 +280,17 @@ export function PictureViewer(props: PictureViewerProps): ReactElement {
               disabled={zoom === 0}
               onClick={() => setZoom(0)}
             />
+            {props.onOpenInImages === undefined ? null : (
+              <IconButton
+                label={IMAGES.chat.open}
+                icon={<Image size={16} strokeWidth={1.75} />}
+                disabled={current?.url == null}
+                onClick={() => {
+                  props.onClose();
+                  props.onOpenInImages?.(index);
+                }}
+              />
+            )}
             {copies ? (
               <IconButton
                 label={a.copyImage}

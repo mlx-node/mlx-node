@@ -1032,6 +1032,7 @@ module.exports.Qwen3Model = nativeBinding.Qwen3Model;
 module.exports.Qwen3MoeModel = nativeBinding.Qwen3MoeModel;
 module.exports.Qwen3Tokenizer = nativeBinding.Qwen3Tokenizer;
 module.exports.Qwen4ExpModel = nativeBinding.Qwen4ExpModel;
+module.exports.QwenImageCancellation = nativeBinding.QwenImageCancellation;
 module.exports.QwenImageModel = nativeBinding.QwenImageModel;
 module.exports.ResponseStore = nativeBinding.ResponseStore;
 module.exports.SftTrainingEngine = nativeBinding.SftTrainingEngine;

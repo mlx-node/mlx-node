@@ -49,6 +49,7 @@ import {
 import {
   DOWNLOAD_COMPLETE_MARKER,
   deleteLocalModel,
+  discoverLocalModels,
   isModelInstalled,
   readCompletion,
   summarizeForeignEntry,
@@ -1354,6 +1355,108 @@ describe('DownloadManager', () => {
     expect(existsSync(join(modelsDir, item.slug, 'config.json'))).toBe(true);
     expect(item).toMatchObject({ installed: true, present: true, blockedByForeignDir: false, blocker: null });
     await manager.shutdown();
+  });
+
+  describe('a part of the picture models', () => {
+    const slug = 'qwen-image-2512';
+    const files = [
+      'vae/config.json',
+      'vae/diffusion_pytorch_model.safetensors',
+      'tokenizer/vocab.json',
+      'tokenizer/merges.txt',
+      'tokenizer/tokenizer_config.json',
+      'tokenizer/special_tokens_map.json',
+      'tokenizer/added_tokens.json',
+    ];
+    const listing = (paths: readonly string[]) => [
+      { type: 'directory' as const, path: 'vae', size: 0 },
+      ...paths.map((path) => ({ type: 'file' as const, path, size: 100 })),
+      { type: 'file' as const, path: 'model_index.json', size: 12 },
+      { type: 'file' as const, path: 'transformer/diffusion_pytorch_model-00001-of-00009.safetensors', size: 900 },
+      { type: 'file' as const, path: 'text_encoder/model-00001-of-00004.safetensors', size: 900 },
+    ];
+    const open = (onInstalled?: () => void): DownloadManager =>
+      new DownloadManager({
+        modelsDir,
+        cacheDir,
+        platform: 'darwin',
+        fetchImpl: makeFetchImpl(Object.fromEntries(files.map((path) => [path, 100]))),
+        ...(onInstalled === undefined ? {} : { onInstalled }),
+      });
+    const finish = async (manager: DownloadManager): Promise<{ state: string }> => {
+      const id = manager.start(slug).id;
+      await waitFor(() => manager.jobs().some((job) => job.id === id && ['done', 'error'].includes(job.state)));
+      return manager.jobs().find((job) => job.id === id)!;
+    };
+
+    it('installs its named files alone, with no config.json, and is no model on the Models page', async () => {
+      hub.manifest = listing(files);
+      let installed = 0;
+      const manager = open(() => (installed += 1));
+      expect(await finish(manager)).toMatchObject({ state: 'done' });
+      expect([...hub.downloaded].sort()).toEqual([...files].sort());
+      for (const path of files) expect(existsSync(join(modelsDir, slug, path)), path).toBe(true);
+      expect(existsSync(join(modelsDir, slug, 'config.json'))).toBe(false);
+      expect(existsSync(join(modelsDir, slug, 'transformer'))).toBe(false);
+      expect(installed).toBe(1);
+      expect(discoverLocalModels(modelsDir)).toMatchObject({ models: [], companions: [], warnings: [] });
+
+      // The same revision is there: nothing is fetched again.
+      hub.downloaded = [];
+      expect(await finish(manager)).toMatchObject({ state: 'done' });
+      expect(hub.downloaded).toEqual([]);
+
+      // A file is gone: it is.
+      rmSync(join(modelsDir, slug, 'tokenizer', 'merges.txt'));
+      expect(await finish(manager)).toMatchObject({ state: 'done' });
+      expect(existsSync(join(modelsDir, slug, 'tokenizer', 'merges.txt'))).toBe(true);
+
+      // The install replaces the folder, so it stops before a person's file in it would go.
+      rmSync(join(modelsDir, slug, 'tokenizer', 'merges.txt'));
+      writeFileSync(join(modelsDir, slug, 'notes.txt'), 'mine');
+      expect(await finish(manager)).toMatchObject({ state: 'error' });
+      expect(() => deleteLocalModel(modelsDir, slug)).toThrow('holds other files too');
+      expect(readFileSync(join(modelsDir, slug, 'notes.txt'), 'utf8')).toBe('mine');
+
+      rmSync(join(modelsDir, slug, 'notes.txt'));
+      deleteLocalModel(modelsDir, slug);
+      expect(existsSync(join(modelsDir, slug))).toBe(false);
+      await manager.shutdown();
+    });
+
+    it('fails by name when the repository lacks one of its files, and leaves no folder', async () => {
+      hub.manifest = listing(files.filter((path) => path !== 'tokenizer/merges.txt'));
+      const manager = open();
+      const errors: string[] = [];
+      const id = manager.start(slug).id;
+      manager.subscribe(id, (event) => {
+        if (event.type === 'error') errors.push(event.message);
+      });
+      await waitFor(() => errors.length > 0);
+      expect(errors).toEqual(['Repo "Qwen/Qwen-Image-2512" has no file "tokenizer/merges.txt".']);
+      expect(hub.downloaded).toEqual([]);
+      expect(existsSync(join(modelsDir, slug))).toBe(false);
+      await manager.shutdown();
+    });
+
+    it('has no Update and no Locate, and never replaces a folder the app did not make', async () => {
+      hub.manifest = listing(files);
+      mkdirSync(join(modelsDir, slug));
+      writeFileSync(join(modelsDir, slug, 'mine.txt'), 'mine');
+      const manager = open();
+      await expect(manager.planAdoption(slug)).rejects.toThrow('Update is not offered for picture model files.');
+      await expect(manager.planLocate(slug, modelsDir)).rejects.toThrow(
+        'Locate is not offered for picture model files.',
+      );
+      expect((await finish(manager)).state).toBe('error');
+      expect(readdirSync(join(modelsDir, slug))).toEqual(['mine.txt']);
+      await manager.shutdown();
+    });
+
+    it('is refused where the models do not run', () => {
+      const manager = new DownloadManager({ modelsDir, cacheDir, platform: 'linux', fetchImpl: makeFetchImpl({}) });
+      expect(() => manager.start(slug)).toThrow('not a folder of the model catalog');
+    });
   });
 
   it('errors on an empty manifest instead of publishing a hollow dir', async () => {

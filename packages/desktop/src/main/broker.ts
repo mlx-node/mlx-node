@@ -57,7 +57,8 @@
  *
  * The Export for debug sheet's Show in Finder posts `{type: 'mlx-reveal', path}`. It is handed to
  * {@link BrokerDeps.reveal} only from the live child, with exactly that shape, and only for an existing file directly in
- * the user's Downloads folder named `portato-debug-*.zip` ({@link revealTarget}); anything else is reported and dropped.
+ * the user's Downloads folder named `portato-debug-*.zip`, for a picture in a day's folder of the Images page's folder,
+ * and for that folder itself ({@link revealTarget}); anything else is reported and dropped.
  *
  * ## Gmail's sign-in
  *
@@ -314,7 +315,7 @@ export interface BrokerDeps<Target> {
   engine(action: EngineAction): void;
   /** The window asked the app updater for something. Called only for a valid message of the live child. */
   appUpdate(action: AppUpdateAction): void;
-  /** Show in Finder for a saved debug export. Absent: every `mlx-reveal` message is refused. */
+  /** Show in Finder for a saved debug export or picture. Absent: every `mlx-reveal` message is refused. */
   reveal?: RevealDeps;
   /** Gmail's sign-in: the system browser, and the window to the front. Absent: every `mlx-gmail` message is dropped. */
   gmail?: { open(url: string): void; focus(): void };
@@ -610,7 +611,8 @@ export function createControlPanelBroker<Target>(
         reveal === 'invalid' || deps.reveal === undefined
           ? { ok: false, why: 'shape' }
           : revealTarget(reveal.path, deps.reveal);
-      if (target.ok) deps.reveal?.show(target.path);
+      if (target.ok && target.folder === true) deps.reveal?.images?.open(target.path);
+      else if (target.ok) deps.reveal?.show(target.path);
       else deps.report({ type: 'reveal-message-ignored', why: target.why });
       return;
     }
@@ -1657,22 +1659,60 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** What Show in Finder needs from Electron: the user's Downloads folder, a file check, and the Finder call. */
+/** What Show in Finder needs from Electron: the folders it may show files of, a file check, and the Finder call. */
 export interface RevealDeps {
   downloadsDir(): string;
   /** A regular file, not a link, that exists now. */
   isFile(path: string): boolean;
   show(path: string): void;
+  /** The Images page's pictures folder. */
+  images?: {
+    dir(): string;
+    /** A folder, not a link, that exists now. */
+    isFolder(path: string): boolean;
+    /** Opens the folder itself. */
+    open(path: string): void;
+  };
 }
 
 export type RevealRefusal = 'shape' | 'place' | 'name' | 'missing';
 
-/** `path` when it names an existing `portato-debug-*.zip` directly in the Downloads folder; else why not. */
+const PICTURE_SUFFIXES = ['.png', '.jpg', '.webp'];
+
+/** `2026-12-16`: a day's folder of the pictures folder. */
+function isDayName(name: string): boolean {
+  if (name.length !== 10) return false;
+  for (let i = 0; i < name.length; i += 1) {
+    const ch = name[i]!;
+    if (i === 4 || i === 7 ? ch !== '-' : ch < '0' || ch > '9') return false;
+  }
+  return true;
+}
+
+/**
+ * `path` when it names an existing `portato-debug-*.zip` directly in the Downloads folder, the pictures folder
+ * (`folder`), or an existing picture in one of its days; else why not.
+ */
 export function revealTarget(
   path: string,
-  deps: Pick<RevealDeps, 'downloadsDir' | 'isFile'>,
-): { ok: true; path: string } | { ok: false; why: RevealRefusal } {
+  deps: Pick<RevealDeps, 'downloadsDir' | 'isFile' | 'images'>,
+): { ok: true; path: string; folder?: true } | { ok: false; why: RevealRefusal } {
   if (!isAbsolute(path) || normalize(path) !== path || path.includes('\u0000')) return { ok: false, why: 'shape' };
+  if (deps.images !== undefined) {
+    const { images } = deps;
+    const pictures = resolve(images.dir());
+    if (path === pictures) {
+      return images.isFolder(path) ? { ok: true, path, folder: true } : { ok: false, why: 'missing' };
+    }
+    const day = dirname(path);
+    if (dirname(day) === pictures) {
+      const name = basename(path);
+      if (!isDayName(basename(day)) || name.startsWith('.') || !PICTURE_SUFFIXES.some((end) => name.endsWith(end))) {
+        return { ok: false, why: 'name' };
+      }
+      return images.isFolder(day) && deps.isFile(path) ? { ok: true, path } : { ok: false, why: 'missing' };
+    }
+  }
   if (dirname(path) !== resolve(deps.downloadsDir())) return { ok: false, why: 'place' };
   const name = basename(path);
   if (!name.startsWith('portato-debug-') || !name.endsWith('.zip') || name.length <= 'portato-debug-.zip'.length) {

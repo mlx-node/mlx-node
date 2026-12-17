@@ -72,6 +72,19 @@ function isSlug(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_SLUG_CHARS;
 }
 
+/**
+ * The folders the picture model files install to, as the catalog names them. A paired device manages the chat models
+ * only: it starts none of these downloads and sees none of them in the list.
+ */
+export const PICTURE_PART_FOLDERS: ReadonlySet<string> = new Set([
+  'qwen-image-2512-gguf',
+  'qwen-image-2512-lightning',
+  'qwen-image-edit-2511-gguf',
+  'qwen-image-edit-2511-lightning',
+  'qwen2.5-vl-7b-instruct-gguf',
+  'qwen-image-2512',
+]);
+
 export type ManageRoute = 'allowed' | 'not-found' | 'method-not-allowed';
 
 /**
@@ -96,6 +109,7 @@ export function parseManageRequest(method: unknown, path: unknown, body: unknown
   if (typeof method !== 'string' || typeof path !== 'string' || manageRoute(method, path) !== 'allowed') return null;
   if (manageTakesBody(method, path)) {
     if (!isRecord(body) || Object.keys(body).length !== 1 || !isSlug(body.slug)) return null;
+    if (PICTURE_PART_FOLDERS.has(body.slug)) return null;
     return { method: 'POST', path: 'downloads', body: { slug: body.slug } };
   }
   if (body !== undefined) return null;
@@ -421,6 +435,7 @@ function managedJob(row: Record<string, unknown>): ManagedDownloadJob | null {
   const kind = JOB_KINDS.find((item) => item === row.kind);
   const state = JOB_STATES.find((item) => item === row.state);
   if (!isDownloadId(id) || kind === undefined || state === undefined) return null;
+  if (typeof row.slug === 'string' && PICTURE_PART_FOLDERS.has(row.slug)) return null;
   const entry = isRecord(row.entry) ? row.entry : null;
   const replaced = entryKind(entry?.kind);
   return {

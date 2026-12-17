@@ -48,7 +48,7 @@ sed -i '' "s/${OLD//./\\.}/$NEW/g" packages/core/index.cjs   # dots escaped: mat
 Set the changelog date: in `packages/dashboard/ui/src/lib/changelog.ts`, change the new entry's `date: null` to
 today's date (`'YYYY-MM-DD'`).
 
-Check the shape against the last release. Expect 18 files: 16 `package.json`, `packages/core/index.cjs` (56 lines)
+Check the shape against the last release. Expect 19 files: 17 `package.json`, `packages/core/index.cjs` (56 lines)
 and `changelog.ts`. A different count means a version site was added or missed: find out why before you go on.
 
 ```bash

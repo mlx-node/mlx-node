@@ -7,19 +7,25 @@ import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/pro
 import { basename, dirname, join } from 'node:path';
 
 import {
+  QwenImageCancellation,
   QwenImageModel,
   type QwenImageEditOptions,
   type QwenImageGenerateOptions,
   type QwenImageLoadOptions,
   type QwenImageResult,
+  type QwenImageStep,
 } from '@mlx-node/core';
 
+import { MAX_EDIT_IMAGES, MAX_INPUT_IMAGE_BYTES, MAX_TOTAL_INPUT_IMAGE_BYTES } from './catalog.js';
+
 export {
+  QwenImageCancellation,
   QwenImageModel,
   type QwenImageEditOptions,
   type QwenImageGenerateOptions,
   type QwenImageLoadOptions,
   type QwenImageResult,
+  type QwenImageStep,
 };
 
 /** Recommended `[width, height]` presets for Qwen-Image generation (multiples of 16). */
@@ -49,9 +55,50 @@ export function loadQwenImage(options: QwenImageLoadOptions): Promise<QwenImageM
   return QwenImageModel.load(options);
 }
 
-const MAX_EDIT_IMAGES = 16;
-const MAX_INPUT_IMAGE_BYTES = 32 * 1024 * 1024;
-const MAX_TOTAL_INPUT_IMAGE_BYTES = 256 * 1024 * 1024;
+/** Watch or stop one run. */
+export interface QwenImageRunOptions {
+  /** Stops the run before its next denoising step; the call then rejects with the signal's reason. */
+  signal?: AbortSignal;
+  /** Called with each finished denoising step and a small JPEG of the picture so far. */
+  onStep?: (step: QwenImageStep) => void;
+}
+
+async function watched(
+  { signal, onStep }: QwenImageRunOptions,
+  start: (onStep?: (step: QwenImageStep) => void, cancellation?: QwenImageCancellation) => Promise<QwenImageResult>,
+): Promise<QwenImageResult> {
+  signal?.throwIfAborted();
+  if (signal === undefined) return start(onStep);
+  const cancellation = new QwenImageCancellation();
+  const cancel = (): void => cancellation.cancel();
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await start(onStep, cancellation);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+/** Generate a picture from words. `run` watches or stops it. */
+export function generateImage(
+  model: QwenImageModel,
+  options: QwenImageGenerateOptions,
+  run: QwenImageRunOptions = {},
+): Promise<QwenImageResult> {
+  return watched(run, (onStep, cancellation) => model.generate(options, onStep, cancellation));
+}
+
+/** Edit or combine encoded pictures. `run` watches or stops it. */
+export function editImages(
+  model: QwenImageModel,
+  options: QwenImageEditOptions,
+  run: QwenImageRunOptions = {},
+): Promise<QwenImageResult> {
+  return watched(run, (onStep, cancellation) => model.edit(options, onStep, cancellation));
+}
 
 async function resolveEditImageBuffers(inputs: readonly ImageInput[]): Promise<Buffer[]> {
   if (inputs.length < 1 || inputs.length > MAX_EDIT_IMAGES) {
@@ -142,8 +189,9 @@ export async function generateImageToFile(
   model: QwenImageModel,
   options: QwenImageGenerateOptions,
   outputPath: string,
+  run: QwenImageRunOptions = {},
 ): Promise<QwenImageResult> {
-  const result = await model.generate(options);
+  const result = await generateImage(model, options, run);
   await writeFileAtomic(outputPath, result.png);
   return result;
 }
@@ -156,9 +204,10 @@ export async function editImagesToFile(
   model: QwenImageModel,
   options: QwenImageEditInputOptions,
   outputPath: string,
+  run: QwenImageRunOptions = {},
 ): Promise<QwenImageResult> {
   const images = await resolveEditImageBuffers(options.images);
-  const result = await model.edit({ ...options, images });
+  const result = await editImages(model, { ...options, images }, run);
   await writeFileAtomic(outputPath, result.png);
   return result;
 }

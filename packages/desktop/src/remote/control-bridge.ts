@@ -220,6 +220,7 @@ function isRpcRequestMessage(value: unknown): value is RpcRequest {
       );
     case 'systemone':
       return typeof msg.jobId === 'string' && msg.jobId !== '';
+    case 'images':
     case 'unsubscribe':
       return true;
     default:
@@ -239,6 +240,7 @@ function isRpcReplyMessage(value: unknown): value is RpcReply {
     case 'live':
     case 'chat':
     case 'systemone':
+    case 'images':
       return typeof msg.event === 'object' && msg.event !== null;
     default:
       return false;
@@ -539,7 +541,8 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
       case 'watch':
       case 'subscribe':
       case 'chat':
-      case 'systemone': {
+      case 'systemone':
+      case 'images': {
         const localId = raw.id;
         releaseSubscriptionOnPort(portState, localId, true);
 

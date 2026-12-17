@@ -101,6 +101,63 @@ const pipeline = await StructureV3Pipeline.load(modelDir);
 const result = await pipeline.analyze(imageBuffer);
 ```
 
+## Image generation (Qwen-Image)
+
+`@mlx-node/image` draws pictures with two models on Apple silicon. Both share the Qwen2.5-VL-7B text encoder, the VAE
+and the tokenizer.
+
+| Model                    | Task                                                 | Call         |
+| ------------------------ | ---------------------------------------------------- | ------------ |
+| **Qwen-Image-2512**      | A picture from words                                 | `generate()` |
+| **Qwen-Image-Edit-2511** | Change or combine 1 to 16 pictures (PNG, JPEG, WebP) | `edit()`     |
+
+```typescript
+import { generateImage, loadQwenImage } from '@mlx-node/image';
+const model = await loadQwenImage({
+  transformerPath,
+  textEncoderPath,
+  vaePath,
+  tokenizerDir,
+  loraPath,
+  lightning: true,
+});
+const { png, thumbnail, seed } = await generateImage(model, { prompt: 'a red boat' }, { signal, onStep });
+```
+
+- The speed is fixed at load: with the Lightning LoRA and `lightning: true` a run takes 4 steps and no guidance;
+  without them 50 steps (40 for an edit) with guidance 4.0. Guidance runs only when `negativePrompt` is set; `' '` is enough.
+- `onStep` gets `{ step, total, preview }` after each denoising step. `step: 0` says the words are encoded. The preview
+  is a JPEG of at most 384 px: the clean picture that the step's prediction implies, decoded by the VAE at a small size.
+  Watching a run does not change its picture.
+- `signal` stops a run before its next step.
+- `offload: true` keeps only one of the text encoder, the transformer and the VAE loaded at a time.
+- One model runs one picture at a time and takes at most 4 runs.
+
+`@mlx-node/image/catalog` is addon-free. `findImageFiles(root)` finds the files of both models by name, at most 3 folders
+down, so it does not matter which folder holds which file. `discoverImageModels(root)` lists a model when all its files
+are there.
+
+### Over HTTP
+
+The inference host (`mlx serve` and the desktop app) lists both models in `GET /v1/models` with `modality: "image"` and
+`task: "text-to-image"` or `"image-to-image"`, on Apple silicon only. Every route takes the host's usual authentication.
+
+| Route                         | Body or answer                                                                                           |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `POST /v1/images/generations` | `{ model, prompt, size?, speed?, seed?, negative_prompt?, stream? }`                                     |
+| `POST /v1/images/edits`       | the same and `images: [{ b64_json }]`, in order; without `size` the picture takes the last image's shape |
+| `GET /v1/images/state`        | `{ resident: { model, task, speed } \| null, running, waiting }`                                         |
+| `POST /v1/images/unload`      | `{ unloaded: string[] }`                                                                                 |
+
+- `size` is `"<width>x<height>"`, each side a multiple of 16 and at most 4096. `speed` is `"fast"` (default) or `"fine"`.
+- `stream: true` sends server-sent events: `image_generation.status` (`waiting`, `loading`, `encoding`),
+  `image_generation.step`, `image_generation.completed`, or `error`. Without it the answer is
+  `{ data: [{ b64_json, thumbnail_b64 }], width, height, seed, steps, speed, timings }`.
+- Close the connection to stop the run. One picture is drawn at a time and 4 more may wait; the next one gets `429`.
+- The host keeps one image pipeline. A change of model or speed loads again (30 to 40 s on an M5 Max). It stays beside a
+  chat model only when both fit; a chat load, 10 idle minutes and `POST /v1/models/unload` free it. With less than 48 GiB
+  of memory the host loads with `offload`; with less than 32 GiB it refuses.
+
 ## ChatSession
 
 `ChatSession<M>` (`packages/lm/src/chat-session.ts`) is the cross-model chat wrapper. It holds a `SessionCapableModel` and exposes:

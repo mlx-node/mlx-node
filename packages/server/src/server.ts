@@ -8,6 +8,7 @@ import { join } from 'node:path';
 
 import * as core from '@mlx-node/core';
 import type { ResponseStore } from '@mlx-node/core';
+import type { ImageModelName, ImageSpeed } from '@mlx-node/image/catalog';
 
 import { AudioService, type AudioServiceOptions } from './audio-service.js';
 import type { MemoryReleaseAnswer } from './endpoints/memory-release.js';
@@ -26,6 +27,7 @@ import {
   parseIdleClearCacheEnv,
   resolveClearCache,
 } from './idle-sweeper.js';
+import { ImageService } from './image-service.js';
 import { runGuardedModelLoad, type LoadModelOptions } from './load-model.js';
 import { ModelWorkCoordinator } from './model-work-coordinator.js';
 import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
@@ -308,6 +310,8 @@ export interface ServerConfig {
    * if still unresolved. Callback errors bubble up as 500s.
    */
   resolveModel?: (name: string) => Promise<void>;
+  /** Loads an image model at a speed, in the writer slot. Without it `/v1/images` serves no model. */
+  resolveImageModel?: (name: ImageModelName, speed: ImageSpeed) => Promise<void>;
   /**
    * Binds a name `resolveModel` would only alias onto the loaded model,
    * synchronously and with no load, swap or release; returns whether it
@@ -533,10 +537,13 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
             modelWorkCoordinator.requestLoadAdmissionCount > 0 ||
             registry.dispatchLeaseCount > 0 ||
             registry.persistRetainCount > 0,
-          resident: () => registry.listSessionRegistries().length > 0 || registry.decisions.list().length > 0,
+          resident: () =>
+            registry.listSessionRegistries().length > 0 ||
+            registry.decisions.list().length > 0 ||
+            registry.images.resident !== null,
         });
-  // Chat requests and their loads also move the weights' clock; audio and
-  // rerank keep the plain sweeper.
+  // Chat and image requests and their loads also move the weights' clock; audio
+  // and rerank keep the plain sweeper.
   const chatSweeper = weights === null ? idleSweeper : trackWeights(idleSweeper, weights);
   let closing = false;
 
@@ -597,9 +604,17 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     },
     config?.rerank,
   );
+  const images = new ImageService({
+    registry,
+    coordinator: modelWorkCoordinator,
+    idleSweeper: chatSweeper,
+    ...(config?.resolveImageModel !== undefined ? { resolveImageModel: config.resolveImageModel } : {}),
+    listModels: config?.listModels,
+  });
   const handler = createHandler(registry, {
     audio,
     rerank,
+    images,
     cors,
     store,
     responseRetentionSec,
@@ -667,7 +682,9 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     closePromise = (async (): Promise<CloseResult> => {
       const audioClosed = audio.close();
       const rerankClosed = rerank.close();
+      const imagesClosed = images.close();
       void rerankClosed.catch(() => {});
+      void imagesClosed.catch(() => {});
       void audioClosed.catch(() => {});
       clearInterval(cleanupTimer);
       clearInterval(memoryGovernorTimer);
@@ -712,7 +729,7 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
         clearTimeout(forceTimer);
       }
 
-      const cleanup = await Promise.allSettled([audioClosed, rerankClosed]);
+      const cleanup = await Promise.allSettled([audioClosed, rerankClosed, imagesClosed]);
       const failure = cleanup.find((r) => r.status === 'rejected');
       if (failure?.status === 'rejected') throw failure.reason;
       return { forced, streamsAborted, durationMs: Date.now() - startedAt };

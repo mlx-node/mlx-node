@@ -945,6 +945,22 @@ async function bootstrap(): Promise<void> {
       show: (path) => {
         if (!quitting) shell.showItemInFolder(path);
       },
+      images: {
+        dir: () => join(resolveMlxNodeHome(), 'images'),
+        isFolder: (path) => {
+          try {
+            return lstatSync(path).isDirectory();
+          } catch {
+            return false;
+          }
+        },
+        open: (path) => {
+          if (quitting) return;
+          void shell.openPath(path).then((error) => {
+            if (error !== '') console.error('[mlx] could not open the pictures folder:', error);
+          });
+        },
+      },
     },
     gmail: {
       open: (url) => {

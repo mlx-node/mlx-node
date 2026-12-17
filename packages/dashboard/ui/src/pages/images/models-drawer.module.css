@@ -1,0 +1,119 @@
+.root {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+}
+
+.card {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-4);
+}
+
+.head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.names {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.name,
+.task {
+  margin: 0;
+}
+
+.name {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.task,
+.partSize,
+.folder {
+  color: var(--text-secondary);
+}
+
+.parts {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: var(--space-1-5);
+  list-style: none;
+}
+
+.part {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+}
+
+.part[data-here] {
+  color: var(--foreground);
+}
+
+.partMark {
+  width: 14px;
+  flex: none;
+  align-self: center;
+  color: var(--text-secondary);
+}
+
+.partMark > svg {
+  display: block;
+}
+
+.partName {
+  min-width: 0;
+  flex: 1;
+}
+
+.shared {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  margin-inline-start: var(--space-1-5);
+}
+
+.partSize {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.actions:empty {
+  display: none;
+}
+
+.actions > .delete {
+  color: var(--text-secondary);
+  margin-inline-start: auto;
+}
+
+.error,
+.folder {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.error {
+  color: var(--danger);
+}
+
+.folder {
+  font-size: 0.75rem;
+}

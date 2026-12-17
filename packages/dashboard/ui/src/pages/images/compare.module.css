@@ -1,0 +1,74 @@
+.root {
+  position: absolute;
+  inset: 0;
+  color: var(--neutral-0);
+}
+
+.before {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  clip-path: inset(0 calc(100% - var(--cut)) 0 0);
+  inset: 0;
+  object-fit: cover;
+}
+
+.line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--cut);
+  width: 2px;
+  margin-left: -1px;
+  background: currentColor;
+}
+
+.handle {
+  position: absolute;
+  top: 50%;
+  left: var(--cut);
+  display: grid;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-pill);
+  margin: -16px 0 0 -16px;
+  background: var(--neutral-0);
+  box-shadow: var(--shadow-raised);
+  color: var(--neutral-11);
+  place-items: center;
+}
+
+.label {
+  position: absolute;
+  top: var(--space-3);
+  height: 22px;
+  border-radius: var(--radius-pill);
+  padding: 0 var(--space-2);
+  background: var(--scrim-strong);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 22px;
+}
+
+.label[data-side='before'] {
+  left: var(--space-3);
+}
+
+.label[data-side='after'] {
+  right: var(--space-3);
+}
+
+.range {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: ew-resize;
+  inset: 0;
+  opacity: 0;
+}
+
+.root:has(.range:focus-visible) .handle {
+  outline: 2px solid var(--neutral-0);
+  outline-offset: 3px;
+}

@@ -1,4 +1,15 @@
-import { FileText, Folder, Gauge, Globe, Mail, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
+import {
+  FileText,
+  Folder,
+  Gauge,
+  Globe,
+  ImagePlus,
+  Mail,
+  NotebookPen,
+  Paperclip,
+  Plus,
+  SquareSlash,
+} from 'lucide-react';
 import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
@@ -37,6 +48,7 @@ import {
   type GmailRowView,
   storeText,
 } from '../../lib/gmail-view';
+import { IMAGES } from '../../lib/images/strings';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderId, ProvidersResponse, ProviderState, SearchProviderId } from '../../lib/providers-types';
 import { CRAWLER_BODIES, type CrawlerValue, crawlerValue, SEARCH_IDS } from '../../lib/providers-view';
@@ -1041,6 +1053,7 @@ export function ComposerMenu({
   mode,
   attach,
   folder,
+  onPicture,
   onCommands,
 }: {
   providers: ChatHostState['providers'] | null;
@@ -1049,6 +1062,8 @@ export function ComposerMenu({
   mode: ChatMode;
   attach: AttachRow;
   folder?: FolderRow;
+  /** Takes the typed words to the Images page. */
+  onPicture?: () => void;
   /** Puts `/` in the message box and focuses it. */
   onCommands: () => void;
 }): ReactElement {
@@ -1109,6 +1124,14 @@ export function ComposerMenu({
               onSelect={folder.open}
             />
           ) : null}
+          {onPicture === undefined ? null : (
+            <MenuItem
+              icon={<ImagePlus size={14} strokeWidth={1.75} />}
+              label={IMAGES.chat.make}
+              note={IMAGES.chat.makeNote}
+              onSelect={onPicture}
+            />
+          )}
           <MenuItem
             icon={<SquareSlash size={14} strokeWidth={1.75} />}
             label={CHAT.slash.menuRow}

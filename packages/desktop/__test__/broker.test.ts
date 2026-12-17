@@ -1060,6 +1060,65 @@ describe('the reveal message', () => {
     expect(shown).toEqual([]);
   });
 
+  describe('for the Images page', () => {
+    const IMAGES = '/Users/u/.mlx-node/images';
+    const DAY = `${IMAGES}/2026-12-16`;
+    const PICTURE = `${DAY}/090507-a-red-fox-01b30000.png`;
+
+    function withImages(folders: readonly string[] = [IMAGES, DAY]) {
+      const { h, shown } = withReveal([PICTURE, `${DAY}/090507-a-hat-01b30000.jpg`]);
+      const opened: string[] = [];
+      h.deps.reveal!.images = {
+        dir: () => IMAGES,
+        isFolder: (path) => folders.includes(path),
+        open: (path) => opened.push(path),
+      };
+      return { h, shown, opened };
+    }
+
+    it('shows a picture in its day, and opens the pictures folder itself', () => {
+      const { h, shown, opened } = withImages();
+      h.spawns[0].say({ type: 'mlx-reveal', path: PICTURE });
+      h.spawns[0].say({ type: 'mlx-reveal', path: `${DAY}/090507-a-hat-01b30000.jpg` });
+      h.spawns[0].say({ type: 'mlx-reveal', path: IMAGES });
+      expect(shown).toEqual([PICTURE, `${DAY}/090507-a-hat-01b30000.jpg`]);
+      expect(opened).toEqual([IMAGES]);
+      expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([]);
+    });
+
+    it.each<[string, string, string]>([
+      ['a day folder', DAY, 'place'],
+      ['a file beside the days', `${IMAGES}/x.png`, 'place'],
+      ['the folder of the records', `${IMAGES}/.portato/01b30000.thumb.jpg`, 'name'],
+      ['a folder that is no day', `${IMAGES}/2026-12-1x/x.png`, 'name'],
+      ['a hidden file', `${DAY}/.x.png`, 'name'],
+      ['another type', `${DAY}/x.app`, 'name'],
+      ['a deeper folder', `${DAY}/x/x.png`, 'place'],
+      ['a picture that is gone', `${DAY}/gone.png`, 'missing'],
+      ['the home folder above', '/Users/u/.mlx-node', 'place'],
+    ])('drops and reports %s', (_name, path, why) => {
+      const { h, shown, opened } = withImages();
+      h.spawns[0].say({ type: 'mlx-reveal', path });
+      expect([...shown, ...opened]).toEqual([]);
+      expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([
+        { type: 'reveal-message-ignored', why },
+      ]);
+    });
+
+    it('follows no link: neither the pictures folder nor a day may be one', () => {
+      const root = withImages([DAY]);
+      root.h.spawns[0].say({ type: 'mlx-reveal', path: IMAGES });
+      const day = withImages([IMAGES]);
+      day.h.spawns[0].say({ type: 'mlx-reveal', path: PICTURE });
+      for (const { h, shown, opened } of [root, day]) {
+        expect([...shown, ...opened]).toEqual([]);
+        expect(h.events.filter((e) => e.type === 'reveal-message-ignored')).toEqual([
+          { type: 'reveal-message-ignored', why: 'missing' },
+        ]);
+      }
+    });
+  });
+
   it('revealTarget names the refusal', () => {
     const deps = { downloadsDir: () => `${DOWNLOADS}/`, isFile: () => true };
     expect(revealTarget(ZIP, deps)).toEqual({ ok: true, path: ZIP });

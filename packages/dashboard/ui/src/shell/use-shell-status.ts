@@ -2,6 +2,8 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useLocation } from 'react-router-dom';
 
 import { getTransportUp, subscribeConnection } from '../lib/connection';
+import { useImageJobs } from '../lib/images/store';
+import type { ImageJob } from '../lib/images/types';
 import { useRuntimeLive } from '../lib/live';
 import { type RemoteState, useRemoteState } from '../lib/remote';
 import type { DownloadsResponse, EngineStatus } from '../lib/types';
@@ -19,6 +21,8 @@ export interface ShellStatus {
   connected: boolean;
   /** Chat and Work turns that run, and conversations that wait for the user; null before the first host state. */
   chat: { running: number; waiting: number } | null;
+  /** The picture run that draws now; null when none does. Optional as `remote` is. */
+  image?: ImageJob | null;
   /** Remote access state when available from the desktop app; optional so local fixtures stay minimal. */
   remote?: RemoteState | null;
 }
@@ -56,6 +60,7 @@ export function useShellStatus(): ShellStatus {
     jobs === undefined ? null : jobs.filter((job) => job.state === 'running' || job.state === 'committing').length;
   const connected = useSyncExternalStore(subscribeConnection, getTransportUp, getTransportUp);
   const chat = chatActivity(useChatHost());
+  const image = useImageJobs().find((job) => job.status !== 'waiting') ?? null;
   const remote = useRemoteState().data;
-  return { engine: live?.status, primary, runningDownloads, connected, chat, remote };
+  return { engine: live?.status, primary, runningDownloads, connected, chat, image, remote };
 }

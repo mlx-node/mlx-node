@@ -9,10 +9,18 @@ import { motionTokens } from '../components/arc/motion-tokens';
 import { getJson } from '../lib/api';
 import type { ConversationRow } from '../lib/chat-types';
 import { useHomeDir } from '../lib/home-dir';
+import type { ImageRecord, ImagesState } from '../lib/images/types';
 import type { ModelsResponse, SessionListResponse, SessionRow } from '../lib/types';
 import { chatHostSnapshot } from '../pages/chat/use-chat-host';
 import styles from './command-menu.module.css';
-import { type AppCommand, conversationCommands, modelCommands, sessionCommands, usePageCommands } from './commands';
+import {
+  type AppCommand,
+  conversationCommands,
+  modelCommands,
+  pictureCommands,
+  sessionCommands,
+  usePageCommands,
+} from './commands';
 
 export interface CommandMenuProps {
   open: boolean;
@@ -30,11 +38,12 @@ const panelIn: Transition = {
   opacity: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] },
 };
 
-/** Models, Sessions and Chat conversations, fetched each time the palette opens; absent while they load and on failure. */
+/** Models, Sessions, Chat conversations and pictures, fetched each time the palette opens; absent while they load and on failure. */
 function useOpenTimeCommands(open: boolean, navigate: (to: string) => void): AppCommand[] {
   const [models, setModels] = useState<AppCommand[]>([]);
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [conversations, setConversations] = useState<ConversationRow[]>([]);
+  const [images, setImages] = useState<ImageRecord[]>([]);
   const home = useHomeDir();
   useEffect(() => {
     if (!open) return;
@@ -68,6 +77,14 @@ function useOpenTimeCommands(open: boolean, navigate: (to: string) => void): App
       },
       () => undefined,
     );
+    getJson<ImagesState>('/images/state').then(
+      (body) => {
+        if (active) setImages(body.images);
+      },
+      () => {
+        if (active) setImages([]);
+      },
+    );
     return () => {
       active = false;
     };
@@ -77,8 +94,9 @@ function useOpenTimeCommands(open: boolean, navigate: (to: string) => void): App
       ...conversationCommands(conversations, chatHostSnapshot().state?.active ?? [], navigate, home),
       ...models,
       ...sessionCommands(sessions, navigate, home),
+      ...pictureCommands(images, navigate),
     ],
-    [conversations, models, sessions, navigate, home],
+    [conversations, models, sessions, images, navigate, home],
   );
 }
 

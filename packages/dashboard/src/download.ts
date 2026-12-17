@@ -133,6 +133,7 @@ import {
   isModelFileName,
   isModelInstalled,
   isModelPresent,
+  isPartInstalled,
   isPathOccupied,
   isSafeRelPath,
   isWeightFile,
@@ -143,6 +144,7 @@ import {
   modelsChildPath,
   modelsDirUnavailable,
   readCompletion,
+  readImageModelFolder,
   readLinkText,
   sameForeignEntry,
 } from './models.js';
@@ -366,6 +368,11 @@ function hasModelPayload(files: ListFileEntry[], selection: Selection): boolean 
 }
 
 function assertModelPayload(repoName: string, files: ListFileEntry[], selection: Selection): void {
+  if (selection.files !== undefined) {
+    const absent = selection.files.find((path) => !files.some((file) => file.path === path));
+    if (absent !== undefined) throw new Error(`Repo "${repoName}" has no file "${absent}".`);
+    return;
+  }
   // Configless builds and Clef-2 require every named glob. The latter needs
   // its joint head and tokenizer beside the backbone. Other builds require any named Engram
   // sidecar (e.g. Qwen4-35B-A3B's `engram/...gguf_file`) so an omitted/renamed
@@ -759,7 +766,7 @@ export class DownloadConflictError extends Error {
   }
 }
 
-/** The catalog build or draft that installs to the folder `slug`; any other folder is refused. */
+/** The catalog build, draft or part that installs to the folder `slug`; any other folder is refused. */
 function catalogTarget(slug: string, platform: NodeJS.Platform = process.platform): CatalogTarget {
   const target = catalogTargetForSlug(slug, platform);
   if (target === undefined) throw new Error(`"${slug}" is not a folder of the model catalog`);
@@ -778,6 +785,8 @@ interface Selection {
    * {@link CatalogEntry.ggufFamily}: such a build installs the GGUF alone.
    */
   ggufFamily?: string;
+  /** The exact paths of a part: each one is required, and nothing else of the repository is taken. */
+  files?: readonly string[];
 }
 
 /** The {@link ConfiglessBuild} of `target` when it installs with no `config.json`; a draft needs one. */
@@ -788,9 +797,16 @@ function configlessOf(
   return target.kind === 'build' ? configlessBuildOf(target.entry, target.build, platform) : undefined;
 }
 
+/** Whether `dir` holds a finished install of `target`, by the app's own record. */
+function isTargetInstalled(dir: string, target: CatalogTarget, platform: NodeJS.Platform): boolean {
+  if (target.kind === 'part') return isPartInstalled(dir, target.part.files);
+  return isModelInstalled(dir, configlessOf(target, platform));
+}
+
 /** The selection a job of `target` plans; a draft has none. */
 function selectionOf(target: CatalogTarget, platform: NodeJS.Platform = process.platform): Selection {
   if (target.kind === 'draft') return {};
+  if (target.kind === 'part') return { files: target.part.files };
   const ggufFamily = configlessOf(target, platform)?.family;
   return {
     ...(target.globs !== undefined ? { globs: target.globs } : {}),
@@ -1412,7 +1428,7 @@ interface JobState {
   id: string;
   /** The folder the job installs to under the models directory: the key of a job. */
   slug: string;
-  /** The catalog build or draft that installs to {@link slug}, looked up when the job was accepted. */
+  /** The catalog build, draft or part that installs to {@link slug}, looked up when the job was accepted. */
   target: CatalogTarget;
   repo: string;
   state: JobStatus;
@@ -1573,7 +1589,7 @@ export class DownloadManager {
   }
 
   /**
-   * Queue the catalog build or draft that installs to the folder `slug`. Rejects a folder no catalog target installs
+   * Queue the catalog build, draft or part that installs to the folder `slug`. Rejects a folder no catalog target installs
    * to, and refuses outright once {@link shutdown} has begun — the HTTP listener stays
    * attached across the drain, so a late POST would otherwise be adopted by the
    * loop `shutdown` is awaiting and could keep `close()` from ever completing.
@@ -1728,6 +1744,7 @@ export class DownloadManager {
     if (this.activeJobFor(slug) !== undefined) {
       throw new DownloadConflictError('A download of this model is already in the queue. Cancel it, then use Update.');
     }
+    if (target.kind === 'part') throw new DownloadConflictError('Update is not offered for picture model files.');
     this.assertNotHeld(target);
     await this.cleanupRecovery;
     let plan: AdoptPlan;
@@ -1837,6 +1854,7 @@ export class DownloadManager {
   async planLocate(slug: string, picked: string): Promise<LocatePlanSummary> {
     if (this.closed) throw new DownloadsClosedError();
     const target = catalogTarget(slug, this.platform);
+    if (target.kind === 'part') throw new DownloadConflictError('Locate is not offered for picture model files.');
     if (target.kind !== 'build') throw new DownloadConflictError('Locate is not offered for companion weights.');
     assertModelsDirAvailable(this.modelsDir);
     if (this.activeJobFor(slug) !== undefined) throw new DownloadConflictError(LOCATE_QUEUED);
@@ -2282,8 +2300,8 @@ export class DownloadManager {
       let weights: ListFileEntry[];
       try {
         const revision = await this.resolveRevision(other.repo, fetchImpl);
-        const globs = selectionOf(other, this.platform).globs?.map(globToRegex);
-        weights = (await this.listWantedFiles(other.repo, revision, globs, fetchImpl)).filter((file) =>
+        const selection = selectionOf(other, this.platform);
+        weights = (await this.listWantedFiles(other.repo, revision, selection, fetchImpl)).filter((file) =>
           isWeightFile(file.path),
         );
       } catch {
@@ -2677,13 +2695,15 @@ export class DownloadManager {
   private async listWantedFiles(
     repoName: string,
     revision: string,
-    globs: RegExp[] | undefined,
+    selection: Pick<Selection, 'globs' | 'files'>,
     fetchImpl: typeof fetch,
   ): Promise<ListFileEntry[]> {
     const repo = { type: 'model' as const, name: repoName };
+    const globs = selection.globs?.map(globToRegex);
+    const wanted = (path: string): boolean => selection.files?.includes(path) ?? isWantedFileFor(path, globs);
     const files: ListFileEntry[] = [];
     for await (const file of listFiles({ repo, recursive: true, revision, fetch: fetchImpl })) {
-      if (file.type !== 'directory' && isWantedFileFor(file.path, globs)) {
+      if (file.type !== 'directory' && wanted(file.path)) {
         // Defense-in-depth: `file.path` is a third-party string about to become
         // a `join(stagingDir, file.path)` write/read/verify/publish target (every
         // downstream site derives from this `files[]` array). Refuse — fail
@@ -2716,7 +2736,7 @@ export class DownloadManager {
     const repoName = target.repo;
     const revision = await this.resolveRevision(repoName, fetchImpl);
     const selection = selectionOf(target, this.platform);
-    const files = await this.listWantedFiles(repoName, revision, selection.globs?.map(globToRegex), fetchImpl);
+    const files = await this.listWantedFiles(repoName, revision, selection, fetchImpl);
     assertModelPayload(repoName, files, selection);
     const sidecarPlan =
       selection.assetsRepo === undefined ? null : await this.planAssetSidecars(selection.assetsRepo, files, fetchImpl);
@@ -2755,7 +2775,12 @@ export class DownloadManager {
           assertStillReplaceable(job.replace, finalDir, slug);
           return;
         }
-        if (isDownloaderOwned(finalDir)) return;
+        if (isDownloaderOwned(finalDir)) {
+          // The install replaces the whole folder, so a person's file in it would go too.
+          const images = readImageModelFolder(finalDir);
+          if (!images.holds || !images.others) return;
+          throw new Error(`"${slug}" holds other files too. Move them out of "${finalDir}", then try again.`);
+        }
         throw new Error(
           `Refusing to install over "${finalDir}": it was not created by the dashboard downloader. ` +
             `Remove it manually to reinstall.`,
@@ -2799,7 +2824,7 @@ export class DownloadManager {
       // Recover/reap an orphaned publish backup for THIS model — AFTER the preflight,
       // so a foreign finalDir link was already refused and can't be followed here.
       // Pid-gated: a live peer's active publish backup is never reclaimed.
-      await this.recoverBackup(slug, finalDir, configlessOf(job.target, this.platform));
+      await this.recoverBackup(slug, finalDir, job.target);
 
       // Re-run the preflight after recovery: recovery puts back an owned backup or an
       // entry a crashed cleanup moved aside, and this refuses any unowned occupant at finalDir before
@@ -2822,9 +2847,8 @@ export class DownloadManager {
       // a platform-specific override repo (the pre-converted CUDA build) carry
       // no globs and no sidecar source.
       const selection = selectionOf(job.target, this.platform);
-      const globs = selection.globs?.map(globToRegex);
 
-      const files = await this.listWantedFiles(job.repo, revision, globs, this.wrappedFetch);
+      const files = await this.listWantedFiles(job.repo, revision, selection, this.wrappedFetch);
       let totalBytes = 0;
       for (const file of files) if (file.size > 0) totalBytes += file.size;
 
@@ -2879,7 +2903,7 @@ export class DownloadManager {
         installed.repo === job.repo &&
         installed.revision === revision &&
         files.every((file) => installed.files.includes(file.path)) &&
-        isModelInstalled(finalDir, configlessOf(job.target, this.platform)) &&
+        isTargetInstalled(finalDir, job.target, this.platform) &&
         (job.target.kind !== 'draft' || isDraftCompanion(finalDir, job.target.entry.ggufFamily, job.target.repo)) &&
         (sidecarPlan === null || (await this.refreshInstalledAssets(sidecarPlan, finalDir, files, installed)));
       // `refreshInstalledAssets` is the one pre-publish path that mutates the
@@ -3241,7 +3265,7 @@ export class DownloadManager {
       }
       await linkInto(target, slug, DOWNLOAD_COMPLETE_MARKER, stagedMarker, markerFingerprint, added, madeDirs);
       await fsyncDir(target);
-      if (!isModelInstalled(target, configlessOf(job.target, this.platform))) {
+      if (!isTargetInstalled(target, job.target, this.platform)) {
         throw new Error(`"${slug}" changed on disk during the update.`);
       }
     } catch (error) {
@@ -3300,7 +3324,7 @@ export class DownloadManager {
     if (!plan.byRecord) this.noteJobRevision(job.repo, plan.revision, at);
     if (plan.token !== confirmed.token) throw new Error(LOCATE_CHANGED);
     const finalDir = this.assertLocateSlugFree(slug);
-    await this.recoverBackup(slug, finalDir, configlessOf(target, this.platform));
+    await this.recoverBackup(slug, finalDir, target);
     this.assertLocateSlugFree(slug);
 
     const sizeOf = (file: ListFileEntry): number => (file.size > 0 ? file.size : 0);
@@ -3549,7 +3573,7 @@ export class DownloadManager {
    *     finalDir absent — a non-owned backup) → RETAIN the backup untouched
    *     and never clobber whatever occupies finalDir. Never throws.
    */
-  private async recoverBackup(slug: string, finalDir: string, configless: ConfiglessBuild | undefined): Promise<void> {
+  private async recoverBackup(slug: string, finalDir: string, target: CatalogTarget): Promise<void> {
     const stagingRoot = join(this.modelsDir, '.staging');
     let entries: string[];
     try {
@@ -3574,7 +3598,8 @@ export class DownloadManager {
       let finalAbsent = false;
       try {
         const st = lstatSync(finalDir);
-        finalOwnedComplete = st.isDirectory() && isDownloaderOwned(finalDir) && isModelInstalled(finalDir, configless);
+        finalOwnedComplete =
+          st.isDirectory() && isDownloaderOwned(finalDir) && isTargetInstalled(finalDir, target, this.platform);
       } catch {
         finalAbsent = true;
       }

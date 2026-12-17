@@ -32,7 +32,8 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-import { matchFamily } from '@mlx-node/agent/catalog';
+import { IMAGE_PART_CATALOG, matchFamily } from '@mlx-node/agent/catalog';
+import { imageFileRole } from '@mlx-node/image/catalog';
 import { isDraftOnlyConfig } from '@mlx-node/lm/draft-companion';
 import { readGgufDiscoveryMetadataSync, type GgufDiscoveryMetadata } from '@mlx-node/lm/gguf-metadata';
 import {
@@ -309,6 +310,81 @@ export function isModelInstalled(modelDir: string, configless?: ConfiglessBuild)
       file.family === configless.family &&
       files.includes(file.folder === undefined ? file.name : `${file.folder}/${file.name}`),
   );
+}
+
+/**
+ * Whether `dir` holds a finished install of a picture model part ({@link CatalogPart}): the app's marker of a full
+ * install lists every one of `files`, and each is a regular file.
+ */
+export function isPartInstalled(dir: string, files: readonly string[]): boolean {
+  const marker = readCompletion(dir);
+  if (marker === undefined || marker.scope === 'partial') return false;
+  return files.every((file) => marker.files.includes(file) && isRegularFile(join(dir, file)));
+}
+
+/** Folder levels below a models folder's child that the picture model finder reads (`findImageFiles`). */
+const IMAGE_FOLDER_DEPTH = 2;
+const IMAGE_FOLDER_MAX_ENTRIES = 2_000;
+
+/** The small files a repository or a person keeps beside a model's weights. */
+const SIDE_FILE_SUFFIXES = ['.json', '.txt', '.md', '.jinja'];
+
+/** What a child of the models folder has of the picture models. */
+interface ImageModelFolder {
+  /** The app installed a part there, or a file in it has the name of one. */
+  holds: boolean;
+  /** Something else is in it too, so it is not only theirs to delete. */
+  others: boolean;
+}
+
+/**
+ * Looks for the files of the picture models in `dir`, a child of the models folder. A folder that holds them is no
+ * chat model, so it is neither listed nor reported as broken.
+ */
+export function readImageModelFolder(dir: string): ImageModelFolder {
+  const marker = readCompletion(dir);
+  const repo = marker?.repo.toLowerCase();
+  const isPart = IMAGE_PART_CATALOG.some((part) => part.hfRepo.toLowerCase() === repo);
+  // What the app downloaded is known by name, so any other file there is a person's.
+  const downloaded = isPart ? new Set(marker?.files) : null;
+  const found: ImageModelFolder = { holds: isPart, others: false };
+  let left = IMAGE_FOLDER_MAX_ENTRIES;
+  const visit = (folder: string, inside: string, depth: number): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(folder, { withFileTypes: true });
+    } catch {
+      found.others = true;
+      return;
+    }
+    for (const entry of entries) {
+      if (left-- <= 0) {
+        found.others = true;
+        return;
+      }
+      if (entry.name.startsWith('.')) continue;
+      const path = join(folder, entry.name);
+      const name = entry.name.toLowerCase();
+      if (isUsableDir(path, entry)) {
+        if (depth < IMAGE_FOLDER_DEPTH) visit(path, `${inside}${entry.name}/`, depth + 1);
+        else found.others = true;
+      } else if (downloaded !== null) {
+        if (!downloaded.has(inside + entry.name)) found.others = true;
+      } else if (
+        imageFileRole(name) !== undefined ||
+        (name === 'diffusion_pytorch_model.safetensors' && basename(folder) === 'vae')
+      ) {
+        found.holds = true;
+      } else if (
+        !(name.startsWith('mmproj') && name.endsWith('.gguf')) &&
+        !SIDE_FILE_SUFFIXES.some((suffix) => name.endsWith(suffix))
+      ) {
+        found.others = true;
+      }
+    }
+  };
+  visit(dir, '', 0);
+  return found;
 }
 
 /**
@@ -1368,7 +1444,8 @@ function isListedEntry(path: string, kind: Pick<Dirent, 'isDirectory' | 'isSymbo
  * Scan `modelsDir` for checkpoint subdirectories. A subdirectory is a model
  * only when it carries a readable `config.json`, or holds a GGUF the engine loads
  * without one ({@link bareGgufFiles}); anything else is reported as
- * a warning and skipped (never guessed). A missing `modelsDir` yields empty
+ * a warning and skipped (never guessed), except files of the picture models ({@link readImageModelFolder}), which
+ * the Images page shows. A missing `modelsDir` yields empty
  * results with no warning. Draft-only checkpoints have a separate inventory
  * for storage accounting and deletion, never contributing to model counts.
  */
@@ -1404,6 +1481,7 @@ export function discoverLocalModels(
     if ('problem' in read) {
       const label = configlessGguf(full, entry.name);
       if (label === undefined) {
+        if (readImageModelFolder(full).holds) continue;
         warnings.push(`${entry.name}: ${read.problem}; skipped`);
         continue;
       }
@@ -1643,6 +1721,16 @@ export class FilesNoLongerStayError extends Error {
   }
 }
 
+/** Throws unless `dir` is a checkpoint or holds files of the picture models. `isLink`: only the link would go. */
+function assertDeletable(dir: string, name: string, isLink: boolean): void {
+  if (existsSync(join(dir, 'config.json')) || configlessGguf(dir, name) !== undefined) return;
+  const images = readImageModelFolder(dir);
+  if (!images.holds) throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
+  if (images.others && !isLink) {
+    throw new Error(`"${name}" holds other files too. Delete the files of the picture models in Finder.`);
+  }
+}
+
 /**
  * Delete a checkpoint directory by its exact name. `name` must be a single
  * direct child of `modelsDir`: any path separator, `.`/`..`, or NUL is rejected,
@@ -1671,16 +1759,15 @@ export function deleteLocalModel(modelsDir: string, name: string, keepsFiles: ()
     // A linked-in checkpoint is deletable like a real one — but only the LINK
     // is removed, never the foreign target it names. The checkpoint gate below
     // still applies through the link, so a link to a non-checkpoint is refused.
-    if (!existsSync(join(target, 'config.json')) && configlessGguf(target, name) === undefined) {
-      throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
-    }
+    assertDeletable(target, name, true);
     // Non-recursive `rmSync` unlinks a symlink — it never descends into the
     // target, so the external checkpoint survives intact.
     rmSync(target);
     return;
   }
   // Only delete a real checkpoint directory — a model or companion (a dir
-  // carrying a `config.json`, or GGUF weights that load without one). The route takes an arbitrary name, so without
+  // carrying a `config.json`, or GGUF weights that load without one) — or one with
+  // nothing but files of the picture models. The route takes an arbitrary name, so without
   // this a typo or hand-crafted request could `rmSync` an unrelated regular file
   // or non-model directory that merely happens to sit under `modelsDir`.
   //
@@ -1688,9 +1775,8 @@ export function deleteLocalModel(modelsDir: string, name: string, keepsFiles: ()
   // this is the guard on the only route that can CLEAR a malformed checkpoint,
   // so a `config.json` that is a directory must still be deletable. Tightening
   // it here would make the wreckage those checks now report permanent.
-  if (!stat.isDirectory() || (!existsSync(join(target, 'config.json')) && configlessGguf(target, name) === undefined)) {
-    throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
-  }
+  if (!stat.isDirectory()) throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
+  assertDeletable(target, name, false);
   rmSync(target, { recursive: true, force: true });
 }
 

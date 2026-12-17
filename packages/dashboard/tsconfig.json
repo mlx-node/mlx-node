@@ -8,5 +8,5 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "references": [{ "path": "../agent" }, { "path": "../server" }]
+  "references": [{ "path": "../agent" }, { "path": "../image" }, { "path": "../server" }]
 }

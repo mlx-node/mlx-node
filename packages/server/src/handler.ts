@@ -12,6 +12,7 @@ import { sendInternalError } from './errors.js';
 import { createHealthReporter, type ServerHealth } from './health.js';
 import type { ReasoningEffortRow } from './host/thinking-levels.js';
 import type { IdleSweeper } from './idle-sweeper.js';
+import { ImageService } from './image-service.js';
 import { ModelWorkCoordinator } from './model-work-coordinator.js';
 import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
 import type { ModelRegistry } from './registry.js';
@@ -78,8 +79,8 @@ export interface PublicModelEntry {
   /** The build of that model, unique inside one base. */
   variant?: string;
   format?: 'gguf' | 'mlx';
-  modality?: 'audio' | 'text';
-  task?: 'asr' | 'tts' | 'rerank';
+  modality?: 'audio' | 'text' | 'image';
+  task?: 'asr' | 'tts' | 'rerank' | 'text-to-image' | 'image-to-image';
   capabilities?: Record<string, unknown>;
   /** With `thinkingLevels`: the family's thinking levels, which the agent offers as its reasoning effort option. */
   reasoningEfforts?: ReasoningEffortRow[];
@@ -88,6 +89,7 @@ export interface PublicModelEntry {
 export interface HandlerOptions {
   audio?: AudioService;
   rerank?: RerankService;
+  images?: ImageService;
   rerankOptions?: RerankServiceOptions;
   audioOptions?: AudioServiceOptions;
   /**
@@ -205,6 +207,8 @@ export function createHandler(
       { registry, coordinator: modelWorkCoordinator, idleSweeper, resolveModel, listModels },
       options?.rerankOptions,
     );
+  const images =
+    options?.images ?? new ImageService({ registry, coordinator: modelWorkCoordinator, idleSweeper, listModels });
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // The guard spans the WHOLE listener, not just `routeRequest`. `http.createServer`
@@ -268,6 +272,7 @@ export function createHandler(
           authenticated,
           audio,
           rerank,
+          images,
           unloadModels,
           ...(options?.refreshModels !== undefined ? { refreshModels: options.refreshModels } : {}),
           ...(options?.bindLoadedModel !== undefined ? { bindLoadedModel: options.bindLoadedModel } : {}),

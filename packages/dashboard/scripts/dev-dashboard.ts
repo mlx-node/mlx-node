@@ -19,6 +19,8 @@
  * `MLX_DEV_WHATS_NEW=<X.Y.Z>|none|fresh`: What's new after an update. A version is the last one seen (an older one
  * opens the window on the running version's notes); `none` is an upgrade from before the window existed (the same);
  * `fresh` a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
+ * `MLX_DEV_IMAGES=gallery|empty|setup|edit-missing|engine-off|busy|fail|unsupported|off`: the Images page, played in
+ * memory with fake runs and downloads (`dev/fake-images.ts`).
  * `MLX_DEV_APP_VERSION=<X.Y.Z>`: the running app version (default this package's).
  * `MLX_DEV_APP_UPDATE=ready:<X.Y.Z>|downloading:<percent>:<X.Y.Z>|available:<X.Y.Z>|current|checking|error|disabled`:
  * the app update MAIN would post (unset: none, as outside the app). `available` is the Linux notify-only form. A ready or
@@ -581,6 +583,7 @@ async function main(): Promise<void> {
     ),
     ...(appUpdate === null ? {} : { appUpdateControl: appUpdate.control }),
     ...(cloudflare === null ? {} : { remoteControl: cloudflare.control }),
+    imagesDir: join(home, 'images'),
     exportDir: process.env.MLX_DEV_EXPORT_DIR ?? join(home, 'Downloads'),
     // The harness never reaches the real Trash: a cleanup's old entry moves into a folder beside the fixture models.
     moveToTrash: async (path) => {

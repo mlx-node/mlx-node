@@ -29,6 +29,7 @@ import { RemoteFolderDialog } from '../components/remote-folder-dialog';
 import { mutate } from '../lib/api';
 import { errMessage } from '../lib/errors';
 import { FONTS } from '../lib/fonts-strings';
+import { OpenInImages } from '../lib/images/open-in-images';
 import { ensureModelColors, resetModelColors } from '../lib/model-colors';
 import { deviceKindNoun } from '../lib/remote';
 import { SETTINGS } from '../lib/settings-strings';
@@ -37,6 +38,7 @@ import type { MetricsModels, ModelsResponse } from '../lib/types';
 import { reloadMountedQueries, useJson } from '../lib/use-api';
 import { pinOpenWorkFolder, storedMode } from '../pages/chat/drafts';
 import { chatEntryPath, chatHostSnapshot } from '../pages/chat/use-chat-host';
+import { takePicture } from '../pages/images/draft';
 import { resetFonts } from '../theme/fonts';
 import { useTheme } from '../theme/theme';
 import styles from './app-shell.module.css';
@@ -421,6 +423,14 @@ export function AppShell(): ReactElement {
     setAnnouncement(heading !== undefined && heading.length > 0 ? heading : fallback);
   }, [swaps, main]);
 
+  const openInImages = useCallback(
+    (blob: Blob, name: string) => {
+      takePicture(blob, name);
+      navigateTo('/images');
+    },
+    [navigateTo],
+  );
+
   const shellStyle = { '--sidebar-w': sidebarWidth } as unknown as CSSProperties;
   return (
     <ScrollRootContext.Provider value={main}>
@@ -436,7 +446,9 @@ export function AppShell(): ReactElement {
         <Sidebar status={status} rail={rail} />
         <main ref={setMain} data-scroll-root="" tabIndex={-1} className={styles.main} id="content">
           <ConnectionBanner connected={status.connected} remote={status.remote} />
-          <PageFrame pathname={location.pathname} onSwap={afterSwap} />
+          <OpenInImages.Provider value={openInImages}>
+            <PageFrame pathname={location.pathname} onSwap={afterSwap} />
+          </OpenInImages.Provider>
         </main>
         <WebPane sidebar={rail ? RAIL_WIDTH_PX : EXPANDED_WIDTH_PX} />
         <div className={styles.announcer} aria-live="polite" role="status">

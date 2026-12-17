@@ -29,6 +29,7 @@ import type { DownloadManager } from '../download.js';
 import type { SnapshotStore } from '../export/export.js';
 import type { ModelChecks } from '../export/model-check.js';
 import type { GithubService } from '../github/service.js';
+import type { ImagesService } from '../images/service.js';
 import type { LiveWatcher } from '../live.js';
 import type { PasswordBookService } from '../onepassword/book-service.js';
 import type { PeekService } from '../onepassword/peek-service.js';
@@ -119,6 +120,8 @@ export interface MainApiContext extends ApiPaths {
   gmail?: GmailService;
   /** System One (Clairic + CLEF) async job runner and history. */
   systemone?: SystemOneService;
+  /** The Images page: the saved pictures and the line of runs. */
+  images?: ImagesService;
   /** The GitHub CLI: sign-in state and link lookups, in memory only. */
   github?: GithubService;
   /** 1Password: where the app is, the saved accounts, and Connect through the helper. */
@@ -137,7 +140,10 @@ export interface MainApiContext extends ApiPaths {
   appUpdate?: AppUpdateFeed;
   /** Hands the window's update action to MAIN. Absent outside the desktop app: `POST /api/app/update` then answers 503. */
   appUpdateControl?: (action: AppUpdateAction) => void;
-  /** Shows a saved debug export in Finder, through MAIN. Absent outside the desktop app: `POST /api/app/reveal` then answers 503. */
+  /**
+   * Shows a saved debug export or picture, or the pictures folder, in Finder, through MAIN. Absent outside the desktop
+   * app: the reveal routes then answer 503.
+   */
   revealControl?: (path: string) => void;
   /** Export for debug's model checks. */
   exportChecks?: ModelChecks;

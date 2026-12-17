@@ -98,6 +98,19 @@ import {
 } from './handlers/gmail.js';
 import { handleHealth } from './handlers/health.js';
 import { handleHost } from './handlers/host.js';
+import {
+  handleImageDelete,
+  handleImageFamilyDelete,
+  handleImageFile,
+  handleImageReveal,
+  handleImagesFailureDelete,
+  handleImagesFailureRetry,
+  handleImagesFolderReveal,
+  handleImagesJobCancel,
+  handleImagesRun,
+  handleImagesState,
+  handleImagesUnload,
+} from './handlers/images.js';
 import { handleIngest } from './handlers/ingest.js';
 import {
   handleMetricsDistributions,
@@ -471,6 +484,18 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/systemone/jobs/:id/cancel', handleSystemOneJobCancel),
   mainRoute('DELETE', '/api/systemone/history', handleSystemOneHistoryDelete),
   mainRoute('POST', '/api/systemone/unload', handleSystemOneUnload),
+  // The Images page: pictures on disk with async fs, and the line of runs for the engine.
+  mainRoute('GET', '/api/images/state', handleImagesState),
+  mainRoute('POST', '/api/images/run', handleImagesRun, { successStatus: 202 }),
+  mainRoute('POST', '/api/images/jobs/:id/cancel', handleImagesJobCancel),
+  mainRoute('POST', '/api/images/failures/:id/retry', handleImagesFailureRetry, { successStatus: 202 }),
+  mainRoute('DELETE', '/api/images/failures/:id', handleImagesFailureDelete),
+  mainRoute('GET', '/api/images/:id/file', handleImageFile),
+  mainRoute('DELETE', '/api/images/:id', handleImageDelete),
+  mainRoute('DELETE', '/api/images/families/:id', handleImageFamilyDelete),
+  mainRoute('POST', '/api/images/:id/reveal', handleImageReveal),
+  mainRoute('POST', '/api/images/reveal-folder', handleImagesFolderReveal),
+  mainRoute('POST', '/api/images/unload', handleImagesUnload),
   // What's new after an update: one small file, read and written with async fs.
   mainRoute('GET', '/api/app/whats-new', handleWhatsNew),
   mainRoute('POST', '/api/app/whats-new/seen', handleWhatsNewSeen),
