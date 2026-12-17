@@ -22,7 +22,7 @@ export const faq: FaqItem[] = [
   {
     question: 'Is there a phone app?',
     answer:
-      'Yes, for iPhone, as a preview. It pairs with Portato on your computer and gives you its Chat, Work and engine page. No model runs on the phone. It needs iOS 26 and is not on the App Store yet, so for now you build it with Xcode from the repository.',
+      'Yes, for iPhone, as a preview. It pairs with Portato on your computer and gives you its Chat, Work, Images and Engine pages. No model runs on the phone. It needs iOS 26 and is not on the App Store yet, so for now you build it with Xcode from the repository.',
   },
   {
     question: 'Do I need Node.js or a terminal to use Portato?',
