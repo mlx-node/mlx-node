@@ -8,7 +8,7 @@ import { compareAppVersions } from '../../../src/app-version.js';
 export type ChangeType = 'new' | 'improved' | 'fixed';
 
 /** A highlight's mini demo in the app dialog, drawn from the app's own components with example data. */
-export type DemoKey = 'work-skills' | 'system-one-source' | 'clef-decide';
+export type DemoKey = 'images' | 'pair-phone' | 'cache-page';
 
 /** `D`: the demo keys it may name; the website's history names the demos it keeps. */
 export interface ChangelogHighlight<D extends string = DemoKey> {
@@ -38,115 +38,80 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 /** One entry: the newest version. */
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    version: '0.0.34',
-    date: '2026-12-14',
+    version: '0.0.35',
+    date: null,
     highlights: [
       {
-        title: 'Add skills to Work',
-        text: 'In Settings › Coding, install skills from a GitHub repository, a folder or a plugin marketplace, for all your projects or just one, and use them as slash commands in Work. Before anything is installed, you see each skill and its files, and whether it comes with scripts.',
-        demo: 'work-skills',
+        title: 'Make pictures on your Mac',
+        text: 'On the new Images page you write what you want to see, watch the picture form step by step, then say what to change. Every version stays, and it all runs on your Mac, which needs Apple silicon and 32 GB of memory or more.',
+        demo: 'images',
       },
       {
-        title: 'System One shows what it reads',
-        text: 'While a run reads your text, images or PDF pages, System One shows them beside the answers, and in Extract you can select a field to see the words it came from. A run and its answers are still there when you leave the page and come back.',
-        demo: 'system-one-source',
+        title: 'Use Portato from your iPhone',
+        text: "Pair an iPhone or iPad to use your computer's Chat, Work, Images and Engine pages, at home or away through Cloudflare. It is a preview for iOS 26 that you build with Xcode.",
+        demo: 'pair-phone',
       },
       {
-        title: 'Clef-2 decides with images',
-        text: 'Decide in System One can now use Clef-2, which reads up to four images along with your case. You can download it on the Models page or from Get models in System One.',
-        demo: 'clef-decide',
+        title: 'Every disk cache on one page',
+        text: 'The Cache page now lists the cache of each model beside the shared one. Select a cache to see its size and how often it helps, or delete the ones you no longer need.',
+        demo: 'cache-page',
       },
     ],
     changes: [
       {
         type: 'new',
-        text: 'Settings › Appearance has a Status icon switch that hides Portato from the menu bar on Mac, or from the system tray on Windows and Linux, where closing the window then quits it.',
-        pr: 541,
+        text: 'From a chat, Make a picture sends your words to the Images page, and Open in Images takes a picture there so you can change it.',
+        pr: 579,
       },
       {
         type: 'new',
-        text: 'Cmd+W (Ctrl+W on Windows and Linux) closes the window, or the Peek tab when Peek has focus.',
-        pr: 541,
+        text: 'With the mlx command, mlx serve can turn speech into text with Cohere Transcribe 2.0 and give the time of each word.',
+        pr: 563,
       },
       {
         type: 'new',
-        text: 'In Chat and Work, Tab moves to the message box when no button or field has focus.',
-        pr: 541,
-      },
-      {
-        type: 'new',
-        text: 'Type /perf-metrics in a Chat or Work conversation to record its speed details, so Export for debug shows where the time went.',
-        pr: 558,
-      },
-      {
-        type: 'new',
-        text: "The Command Palette can open or close a Peek tab, show the agent's tab, take it over or hand it back, and stop the agent's browsing.",
-        pr: 557,
-      },
-      {
-        type: 'new',
-        text: 'On RTX Spark and DGX Spark, the Models page offers Clef-2 as an NVFP4-MXFP8 build, which loads in about 5 seconds on RTX Spark.',
-        pr: 555,
+        text: 'With the mlx command, mlx tts and mlx serve can read text aloud with Fish Audio S2-Pro, also in a voice you give them.',
+        pr: 571,
       },
       {
         type: 'improved',
-        text: 'When you switch a Chat or Work conversation to a model of another family, the thread says it is compacted for the new model, and why.',
-        pr: 559,
+        text: "The Models page and the model picker mark the version of a model that fits your computer's memory as Recommended.",
+        pr: 569,
       },
       {
         type: 'improved',
-        text: 'In Peek, your matching 1Password logins and one-time codes show right under the field you click into, and picking one opens the approval sheet.',
-        pr: 551,
+        text: 'A new conversation starts on the model that is already in memory. With none in memory, it takes the model you picked last, or Qwen4-35B-A3B the first time.',
+        pr: 569,
       },
       {
         type: 'improved',
-        text: "In Chat and Work, the agent's page screenshots are kept with the conversation, so they still show after you open it again.",
-        pr: 557,
-      },
-      {
-        type: 'improved',
-        text: 'Chat bubbles no longer show a time tooltip when you hover over them.',
-        pr: 541,
-      },
-      {
-        type: 'improved',
-        text: 'On RTX Spark and DGX Spark, the recommended Qwen4-35B-A3B download on the Models page is now the NVFP4-MXFP8 build.',
-        pr: 544,
-      },
-      {
-        type: 'improved',
-        text: 'On a Mac, System One now offers Clairic Flash, Clairic and Clef-2 only as UD-Q6_K builds, and Clef-2 needs 64 GB of memory.',
-        pr: 561,
-      },
-      {
-        type: 'improved',
-        text: 'On RTX Spark and DGX Spark, System One offers new NVFP4-MXFP8 builds of Clairic, which read long text about twice as fast as 0.0.33 did on RTX Spark.',
-        pr: 550,
-      },
-      {
-        type: 'improved',
-        text: "In Work, Node.js commands show their own icon, and on Windows a command run through its .exe or .cmd file shows its program's icon too.",
-        pr: 544,
+        text: 'On a Mac, Qwen4-35B-A3B has fewer long pauses when several answers run at the same time.',
+        pr: 564,
       },
       {
         type: 'fixed',
-        text: 'On Macs with 96 GB of memory or more, Qwen4-35B-A3B UD-Q6_K loads in 3 to 4 seconds again and takes over 20 GB less memory.',
-        pr: 552,
+        text: 'A device that you pair again no longer shows twice in Settings › Remote, and Forget now ends the pairing on both devices.',
+        pr: 581,
       },
       {
         type: 'fixed',
-        text: 'On Macs with 16 GB of memory or less, Qwen3 no longer slows down from swapping right after it loads.',
-        pr: 540,
+        text: 'An email draft in a conversation you forked can be sent only once.',
+        pr: 569,
       },
       {
         type: 'fixed',
-        text: 'In System One on a Mac, Auto-detect with an image no longer fails with a grammar error.',
-        pr: 545,
+        text: 'Open in Gmail and Check in Gmail open the right message again, not a page that is not found.',
+        pr: 565,
       },
       {
         type: 'fixed',
-        text: "In Work, Qwen4 no longer stops with an error when a file or tool output quotes the model's image markers.",
-        pr: 554,
+        text: 'Messages from QQ Mail no longer show codes such as &nbsp; in their text.',
+        pr: 565,
+      },
+      {
+        type: 'fixed',
+        text: 'On Windows, an answer no longer stops when the computer is very busy.',
+        pr: 567,
       },
     ],
   },

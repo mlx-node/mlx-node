@@ -20,7 +20,7 @@ function versionTitle(kind: ImageRecord['kind'], prompt: string, first: boolean)
   return kind === 'variation' || prompt === '' ? W.variation : prompt;
 }
 
-interface RowProps {
+export interface VersionRowProps {
   mark: ReactNode;
   title: string;
   meta: string;
@@ -30,7 +30,7 @@ interface RowProps {
   onStop?: () => void;
 }
 
-function Row({ mark, title, meta, current, onPick, onRemove, onStop }: RowProps): ReactElement {
+export function VersionRow({ mark, title, meta, current, onPick, onRemove, onStop }: VersionRowProps): ReactElement {
   const body = (
     <>
       <span className={styles.mark}>{mark}</span>
@@ -115,7 +115,7 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
           <h2 className={styles.heading}>{W.versions}</h2>
           <ol className={styles.list}>
             {versions.map((item, index) => (
-              <Row
+              <VersionRow
                 key={item.id}
                 mark={<Thumb id={item.id} />}
                 title={versionTitle(item.kind, item.prompt, index === 0)}
@@ -129,7 +129,7 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
             {jobs.map((item) => {
               const waiting = item.status === 'waiting';
               return (
-                <Row
+                <VersionRow
                   key={item.id}
                   mark={
                     waiting ? (
@@ -151,7 +151,7 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
               );
             })}
             {held.map((item) => (
-              <Row
+              <VersionRow
                 key={item.id}
                 mark={waits}
                 title={item.draft.text}

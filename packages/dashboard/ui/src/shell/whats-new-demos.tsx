@@ -1,45 +1,46 @@
 // The newest version's demos. Older versions' demos live on the website (website/src/portato/past-demos.tsx), built
 // from the parts this file exports.
-import { Play, Plus, Sparkles, Square, X } from 'lucide-react';
+import { ArrowUp, Cpu, Hammer, Images, MessageCircle, Monitor, Smartphone, Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { type CSSProperties, type ReactElement, type ReactNode, useRef } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 
-import { LiveLabel } from '../components/arc-x/live-label/live-label';
-import { ModelPicker } from '../components/arc-x/model-picker/model-picker';
+import { CodeField } from '../components/arc-x/code-field/code-field';
+import { CompactField } from '../components/arc-x/compact-field/compact-field';
+import { ConnectorList, ConnectorRow } from '../components/arc-x/connector-list/connector-list';
+import { type DataColumn, DataTable } from '../components/arc-x/data-table/data-table';
+import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
+import { LiveDot } from '../components/arc-x/live-dot/live-dot';
 import { MorphLoader } from '../components/arc-x/morph-loader/morph-loader';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
-import { SourceLink } from '../components/arc-x/source-link/source-link';
-import type { HighlightSpanEntry } from '../components/arc-x/span-highlighter/span-highlighter';
+import { StageSwap } from '../components/arc-x/stage-swap/stage-swap';
+import { StatGroup, StatTile } from '../components/arc-x/stat-tile/stat-tile';
 import { Button } from '../components/arc/button/button';
 import dialogStyles from '../components/arc/dialog/dialog.module.css';
-import { Input } from '../components/arc/input/input';
 import { motionTokens } from '../components/arc/motion-tokens';
-import SegmentedControl from '../components/arc/segmented-control/segmented-control';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/arc/tabs/tabs';
+import { Select } from '../components/arc/select/select';
 import type { DemoKey } from '../lib/changelog';
 import { fill } from '../lib/chat-strings';
-import { SKILLS } from '../lib/skills-strings';
-import type { PlannedSkill, SkillListItem } from '../lib/skills-types';
-import {
-  type ClefAnswer,
-  DEFAULT_DECISION_POLICY,
-  type MediaAttachment,
-  fieldAccentColor,
-  type SystemOneMode,
-} from '../lib/system-one';
+import { formatBytes, formatBytesParts, formatCount, formatCountNoun, formatPercent, formatRate } from '../lib/format';
+import { tookText } from '../lib/images/families';
+import { IMAGE_STEPS } from '../lib/images/shapes';
+import { IMAGES } from '../lib/images/strings';
+import type { ImageJob, ImageTask } from '../lib/images/types';
+import { codeCells } from '../lib/remote';
 import type { TranscriptEntry } from '../lib/types';
 import { WHATS_NEW } from '../lib/whats-new-strings';
-import { PlanSummary, PlannedSkillCard } from '../pages/settings/install-skill-dialog';
-import settingsStyles from '../pages/settings/settings.module.css';
-import { SkillRow } from '../pages/settings/skills-section';
-import skillStyles from '../pages/settings/skills.module.css';
-import { AnswerList, type AnswerRow } from '../pages/system-one/answer-pane';
-import { systemOneModelBases } from '../pages/system-one/model-options';
-import { SourcePane } from '../pages/system-one/source-pane';
-import s1Styles from '../pages/system-one/system-one.module.css';
-import { PageSection } from './page';
+import { type CacheLabel, CacheNameCell, StateBadge } from '../pages/cache/caches-table';
+import cacheStyles from '../pages/cache/caches-table.module.css';
+import composerStyles from '../pages/images/composer.module.css';
+import { DrawingCanvas } from '../pages/images/drawing-canvas';
+import viewStyles from '../pages/images/picture-view.module.css';
+import { DonePill, RunPill } from '../pages/images/run-pill';
+import { VersionRow } from '../pages/images/versions';
+import versionStyles from '../pages/images/versions.module.css';
+import { PinCodes, ScopeBadge, scopeLabel } from '../pages/settings/remote-pairing';
+import remoteStyles from '../pages/settings/remote.module.css';
 import styles from './whats-new-demos.module.css';
+import { cabin } from './whats-new-picture';
 
 const DEMO = WHATS_NEW.demo;
 
@@ -130,519 +131,553 @@ export function part(time: number, from: number, to: number): number {
 }
 
 /**
- * ms: Install skill is pressed and the dialog opens, the repository is typed and checked, the review lists its skills
- * and scrolls to them, Install is pressed, and the dialog closes on the longer list.
+ * ms: the words are typed and sent, the picture forms in four steps, a change is typed and sent, and the picture forms
+ * again as a new version.
  */
-const SKILLS_AT = {
-  press: 500,
-  open: 660,
-  type: 1000,
-  typed: 1800,
-  check: 2050,
-  checking: 2210,
-  review: 2900,
-  scroll: 3450,
-  scrolled: 3950,
-  install: 4500,
-  close: 4700,
+const PICTURE_AT = {
+  type: 200,
+  typed: 850,
+  send: 950,
+  draw: 1110,
+  done: 2390,
+  change: 2850,
+  changed: 3250,
+  resend: 3350,
+  redraw: 3510,
+  redone: 4790,
 } as const;
 
-function skillItem(name: string, description: string): SkillListItem {
+const STEP_MS = 320;
+/** The canvas leaves once its noise is gone. */
+const SETTLE_MS = 640;
+const TOOK_MS = { create: 5000, edit: 13_000 } as const;
+
+const DAY = cabin('day', 0);
+const NIGHT = cabin('night', 0);
+/** The engine's small previews get clearer with each step. */
+const PREVIEWS = {
+  create: [12, 7, 3, 0].map((blur) => cabin('day', blur)),
+  edit: [12, 7, 3, 0].map((blur) => cabin('night', blur)),
+} as const;
+
+/** The run as the page sees it `ms` after its drawing began. */
+function drawnJob(task: ImageTask, prompt: string, ms: number): ImageJob {
+  const totalSteps = IMAGE_STEPS[task].fast;
+  const step = Math.min(totalSteps, Math.floor(ms / STEP_MS));
+  const dataUrl = step === 0 ? null : (PREVIEWS[task][step - 1] ?? null);
   return {
-    name,
-    description,
-    scope: 'user',
-    origin: 'github',
-    path: `${DEMO.skillsTarget}/${name}`,
-    managed: true,
-    canRemove: true,
-    modifiedLocally: false,
-    userInvocable: true,
-    disabled: false,
+    id: `whats-new-${task}`,
+    task,
+    kind: task,
+    status: step === totalSteps ? 'finishing' : 'drawing',
+    prompt,
+    leaveOut: '',
+    speed: 'fast',
+    seed: null,
+    width: 1664,
+    height: 928,
+    sourceIds: [],
+    parentId: null,
+    familyId: null,
+    step,
+    totalSteps,
+    preview: dataUrl === null ? null : { dataUrl, width: 320, height: 180 },
+    queuedAt: 0,
+    startedAt: null,
+    stepStartedAt: null,
+    estimateMs: null,
   };
 }
 
-const SKILL_HAVE = skillItem(DEMO.skillHave.name, DEMO.skillHave.description);
+function typedAt(text: string, time: number, from: number, to: number): string {
+  return text.slice(0, Math.ceil(part(time, from, to) * text.length));
+}
 
-const PLANNED: readonly PlannedSkill[] = DEMO.skillsNew.map((skill) => {
-  const files = skill.files.map(([path, bytes, isScript]) => ({ path, bytes, isScript }));
-  return {
-    name: skill.name,
-    description: skill.description,
-    userInvocable: true,
-    files,
-    totalBytes: files.reduce((sum, file) => sum + file.bytes, 0),
-    hasScripts: files.some((file) => file.isScript),
-    relDir: skill.name,
-    conflict: false,
-    conflictManaged: false,
-  };
-});
+/** The Images page: words make a picture, a change makes its next version. */
+function ImagesPage({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const at = PICTURE_AT;
+  const edits = time >= at.redraw;
+  const task: ImageTask = edits ? 'edit' : 'create';
+  const began = edits ? at.redraw : at.draw;
+  const ends = edits ? at.redone : at.done;
+  const started = time >= at.draw;
+  const drawing = started && time < ends;
+  const prompt = edits ? DEMO.pictureChange : DEMO.picturePrompt;
+  const picture = time >= at.redone ? NIGHT : DAY;
+  const text =
+    time < at.draw
+      ? typedAt(DEMO.picturePrompt, time, at.type, at.typed)
+      : time < at.redraw
+        ? typedAt(DEMO.pictureChange, time, at.change, at.changed)
+        : '';
+  const placeholder = drawing ? IMAGES.composer.nextChange : started ? IMAGES.composer.edit : IMAGES.composer.create;
+  const versions = [
+    { title: IMAGES.view.original, url: DAY, from: at.draw, to: at.done, took: TOOK_MS.create },
+    { title: DEMO.pictureChange, url: NIGHT, from: at.redraw, to: at.redone, took: TOOK_MS.edit },
+  ].filter((version) => time >= version.from);
 
-/** After the install: every skill by name, as the list sorts them. */
-const SKILLS_AFTER: readonly SkillListItem[] = [
-  SKILL_HAVE,
-  ...DEMO.skillsNew.map((skill) => skillItem(skill.name, skill.description)),
-].sort((a, b) => a.name.localeCompare(b.name));
+  return (
+    <div className={styles.fit}>
+      <div className={`${styles.stretch} ${styles.window} ${styles.images}`} inert>
+        <div className={styles.imagesMain}>
+          <div className={`${viewStyles.stage} ${styles.imagesStage}`}>
+            <AnimatePresence initial={false}>
+              {started ? (
+                <motion.div
+                  key="picture"
+                  className={`${viewStyles.frame} ${styles.imagesFrame}`}
+                  initial={{ opacity: 0, scale: still ? 1 : 0.97 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={still ? INSTANT : motionTokens.spring.smooth}
+                >
+                  {time >= at.done ? <img className={viewStyles.image} src={picture} alt="" draggable={false} /> : null}
+                  {time < ends + SETTLE_MS ? (
+                    <DrawingCanvas
+                      key={task}
+                      job={drawnJob(task, prompt, time - began)}
+                      baseUrl={edits ? DAY : null}
+                      settling={!drawing}
+                    />
+                  ) : null}
+                  {drawing ? (
+                    <RunPill job={drawnJob(task, prompt, time - began)} />
+                  ) : time < ends + SETTLE_MS ? (
+                    <DonePill elapsedMs={TOOK_MS[task]} />
+                  ) : null}
+                </motion.div>
+              ) : (
+                <motion.p
+                  key="empty"
+                  className={styles.imagesTitle}
+                  exit={{ opacity: 0 }}
+                  transition={still ? INSTANT : motionX.swap.out}
+                >
+                  {IMAGES.empty.title}
+                </motion.p>
+              )}
+            </AnimatePresence>
+          </div>
+          <div className={composerStyles.box}>
+            <div className={`${composerStyles.row} ${styles.imagesRow}`}>
+              {started && !drawing ? (
+                <span className={`${composerStyles.thumb} ${styles.imagesThumb}`}>
+                  <img src={picture} alt="" draggable={false} />
+                </span>
+              ) : null}
+              <textarea
+                rows={1}
+                className={composerStyles.field}
+                aria-label={placeholder}
+                placeholder={placeholder}
+                value={text}
+                readOnly
+              />
+              <Press down={pressedAt(time, at.send) || pressedAt(time, at.resend)}>
+                <button
+                  type="button"
+                  className={composerStyles.send}
+                  aria-label={drawing ? IMAGES.composer.stop : IMAGES.composer.send}
+                  aria-disabled={drawing || text !== '' ? undefined : true}
+                >
+                  {drawing ? (
+                    <span className={composerStyles.stopMark} aria-hidden="true" />
+                  ) : (
+                    <ArrowUp size={16} strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                </button>
+              </Press>
+            </div>
+          </div>
+        </div>
+        <div className={styles.imagesVersions}>
+          {started ? <p className={versionStyles.heading}>{IMAGES.view.versions}</p> : null}
+          <ol className={versionStyles.list}>
+            {versions.map((version, index) => {
+              const ready = time >= version.to;
+              return (
+                <VersionRow
+                  key={version.title}
+                  mark={
+                    ready ? (
+                      <img src={version.url} alt="" draggable={false} />
+                    ) : (
+                      <span className={versionStyles.blank}>
+                        <LiveDot tone="success" pulse label={IMAGES.run.drawing} />
+                      </span>
+                    )
+                  }
+                  title={version.title}
+                  meta={ready ? tookText(version.took) : IMAGES.run.drawing}
+                  current={index === versions.length - 1}
+                  onPick={NOOP}
+                />
+              );
+            })}
+          </ol>
+        </div>
+      </div>
+    </div>
+  );
+}
 
-const PLAN = { sourceLabel: DEMO.skillsRepo, resolvedSha: DEMO.skillsSha, targetDir: DEMO.skillsTarget };
+/**
+ * ms: the iPhone asks, the computer approves and shows a PIN, the iPhone types it and pairs, and then it has the
+ * computer's pages while the computer lists it as a paired device.
+ */
+const PHONE_AT = {
+  press: 500,
+  ask: 660,
+  open: 860,
+  approve: 1700,
+  pin: 1860,
+  type: 2150,
+  typeStep: 130,
+  pair: 3100,
+  paired: 3350,
+  close: 4300,
+} as const;
+
+type PhoneStage = 'nearby' | 'asking' | 'codes' | 'paired' | 'home';
+type RequestStage = 'ask' | 'pin' | 'done';
+
+const PHONE_ORDER: Record<PhoneStage, number> = { nearby: 0, asking: 1, codes: 2, paired: 3, home: 4 };
+const REQUEST_ORDER: Record<RequestStage, number> = { ask: 0, pin: 1, done: 2 };
+const AREA_ICONS = [MessageCircle, Hammer, Images, Cpu] as const;
 
 /** The dialog fades in over its scrim and rises into place, as Arc's dialog does. */
 const DIALOG_LAYER = { hidden: { opacity: 0 }, shown: { opacity: 1 } } as const;
 const DIALOG = { hidden: { y: 8, scale: 0.96 }, shown: { y: 0, scale: 1 } } as const;
 
-function DemoSkillRow({ skill }: { skill: SkillListItem }): ReactElement {
-  return (
-    <SkillRow
-      skill={skill}
-      managedKey={skill.name}
-      scope="user"
-      project={null}
-      updating={false}
-      forceConfirmOpen={false}
-      needsForceConfirm={false}
-      onOpenDetails={NOOP}
-      onDirectUpdate={NOOP}
-      onForceConfirmOpenChange={NOOP}
-      onForceUpdate={() => new Promise(() => {})}
-      onForceUpdateDone={NOOP}
-      onRemoved={NOOP}
-    />
-  );
-}
-
-/** Settings › Coding › Skills: a repository's skills are checked, reviewed and installed. */
-function WorkSkills({ time }: { time: number }): ReactElement {
-  const still = useStaticMotion();
-  const open = time >= SKILLS_AT.open && time < SKILLS_AT.close;
-  const installed = time >= SKILLS_AT.close;
-  const review = time >= SKILLS_AT.review;
-  const planning = time >= SKILLS_AT.checking && !review;
-  const typed = DEMO.skillsRepo.slice(
-    0,
-    Math.ceil(part(time, SKILLS_AT.type, SKILLS_AT.typed) * DEMO.skillsRepo.length),
-  );
-  const shown = installed ? SKILLS_AFTER : [SKILL_HAVE];
-  const installLabel = fill(SKILLS.install.installMany, { n: PLANNED.length });
-
-  return (
-    <div className={styles.fit}>
-      <div className={`${styles.stretch} ${styles.window} ${styles.skills}`} inert>
-        <div className={styles.skillsPage}>
-          <PageSection
-            title={SKILLS.section.title}
-            actions={
-              <Press down={pressedAt(time, SKILLS_AT.press)}>
-                <Button type="button" variant="primary" size="sm">
-                  <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
-                  {SKILLS.section.install}
-                </Button>
-              </Press>
-            }
-          >
-            <div className={settingsStyles.group}>
-              <ul className={`${skillStyles.list} ${styles.skillsList}`}>
-                <AnimatePresence initial={false}>
-                  {shown.map((skill) => (
-                    <motion.div
-                      key={skill.name}
-                      className={styles.skillsRow}
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      transition={still ? INSTANT : motionX.spring.expand}
-                    >
-                      <DemoSkillRow skill={skill} />
-                    </motion.div>
-                  ))}
-                </AnimatePresence>
-              </ul>
-            </div>
-          </PageSection>
+/** Portato on the iPhone (apps/ios), drawn: it has no build for the web. */
+function DemoPhone({ time }: { time: number }): ReactElement {
+  const at = PHONE_AT;
+  const host = { host: DEMO.hostName };
+  let stage: PhoneStage;
+  let body: ReactElement;
+  if (time < at.ask) {
+    stage = 'nearby';
+    body = (
+      <>
+        <span className={styles.phoneLabel}>{DEMO.phoneNearby}</span>
+        <div className={styles.phoneCard}>
+          <span className={styles.phoneHost}>
+            <Monitor size={14} strokeWidth={1.75} aria-hidden="true" />
+            {DEMO.hostName}
+          </span>
+          <Press down={pressedAt(time, at.press)}>
+            <Button type="button" variant="primary" size="sm">
+              {DEMO.pair}
+            </Button>
+          </Press>
         </div>
-
-        {/* A frame that starts with the dialog open (a still) draws it open, with no entrance. */}
-        <AnimatePresence initial={false}>
-          {open ? (
-            <motion.div
-              key="dialog"
-              className={styles.skillsLayer}
-              variants={DIALOG_LAYER}
-              initial="hidden"
-              animate="shown"
-              exit="hidden"
-              transition={still ? INSTANT : { duration: motionTokens.duration.fast }}
-            >
-              <motion.div
-                className={styles.skillsDialog}
-                variants={DIALOG}
-                transition={still ? INSTANT : motionTokens.spring.smooth}
-              >
-                <div className={dialogStyles.header}>
-                  <p className={dialogStyles.title}>{review ? SKILLS.install.titleStep2 : SKILLS.install.titleStep1}</p>
-                  <span className={dialogStyles.close}>
-                    <X size={16} strokeWidth={1.75} aria-hidden="true" />
-                  </span>
-                </div>
-                <div className={styles.skillsScroll}>
-                  <div
-                    className={`${dialogStyles.body} ${styles.skillsBody}`}
-                    style={
-                      {
-                        '--scroll': review
-                          ? part(time, SKILLS_AT.scroll, SKILLS_AT.scrolled)
-                          : part(time, SKILLS_AT.checking, SKILLS_AT.checking + 240),
-                      } as CSSProperties
-                    }
-                  >
-                    {review ? (
-                      <div className={skillStyles.dialogBody}>
-                        <PlanSummary plan={PLAN} />
-                        <p className={skillStyles.drawerNote}>{SKILLS.install.scriptsPreviewNote}</p>
-                        <div className={skillStyles.selectBar}>
-                          <span className={skillStyles.metaText}>
-                            {fill(SKILLS.install.selectedCount, { selected: PLANNED.length, total: PLANNED.length })}
-                          </span>
-                          <Button type="button" variant="ghost" size="sm">
-                            {SKILLS.install.clearSelection}
-                          </Button>
-                        </div>
-                        <div className={skillStyles.previewList}>
-                          {PLANNED.map((skill) => (
-                            <PlannedSkillCard key={skill.name} skill={skill} checked disabled={false} onToggle={NOOP} />
-                          ))}
-                        </div>
-                        <div className={skillStyles.dialogFooter}>
-                          <Button type="button" variant="ghost">
-                            {SKILLS.install.back}
-                          </Button>
-                          <div className={skillStyles.footerEnd}>
-                            <Press down={pressedAt(time, SKILLS_AT.install)}>
-                              <Button type="button" variant="primary">
-                                {installLabel}
-                              </Button>
-                            </Press>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className={skillStyles.dialogBody}>
-                        <Tabs value="git">
-                          <TabsList aria-label={SKILLS.install.tabsLabel}>
-                            <TabsTrigger value="git">{SKILLS.install.tabs.git}</TabsTrigger>
-                            <TabsTrigger value="local">{SKILLS.install.tabs.local}</TabsTrigger>
-                            <TabsTrigger value="marketplace">{SKILLS.install.tabs.marketplace}</TabsTrigger>
-                          </TabsList>
-                          <TabsContent value="git">
-                            <div className={skillStyles.tabPanel}>
-                              <Input
-                                label={SKILLS.install.gitLabel}
-                                placeholder={SKILLS.install.gitPlaceholder}
-                                value={typed}
-                                disabled={planning}
-                                readOnly
-                              />
-                              <div className={skillStyles.dialogFooter}>
-                                <div className={skillStyles.footerEnd}>
-                                  <Press down={pressedAt(time, SKILLS_AT.check)}>
-                                    <Button type="button" variant="primary" disabled={planning || typed === ''}>
-                                      {SKILLS.install.inspectSource}
-                                    </Button>
-                                  </Press>
-                                </div>
-                              </div>
-                            </div>
-                          </TabsContent>
-                        </Tabs>
-                        {planning ? (
-                          <div className={skillStyles.planningBar} role="status">
-                            <span className={skillStyles.planningStatus}>
-                              <MorphLoader status="loading" size={16} />
-                              <LiveLabel active>{SKILLS.install.checkingLabel}</LiveLabel>
-                            </span>
-                            <Button type="button" variant="ghost" size="sm">
-                              {SKILLS.install.cancelCheck}
-                            </Button>
-                          </div>
-                        ) : null}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </motion.div>
-            </motion.div>
-          ) : null}
-        </AnimatePresence>
+      </>
+    );
+  } else if (time < at.pin) {
+    stage = 'asking';
+    body = (
+      <div className={styles.phoneCenter}>
+        <MorphLoader status="loading" size={20} />
+        <p className={styles.phoneTitle}>{fill(DEMO.phoneAsks, host)}</p>
       </div>
-    </div>
-  );
-}
-
-/** The span of `from` in `text`, as a run cites it. */
-function spanOf(text: string, from: string): [number, number] {
-  const at = text.indexOf(from);
-  return [at, at + from.length];
-}
-
-/** ms: the run reads the invoice, its answers land with their spans, and a row is picked and linked to its words. */
-const SOURCE_AT = {
-  land: 2500,
-  hover: 3500,
-  select: 3700,
-} as const;
-
-const INVOICE_ROWS = DEMO.invoiceFields.map((field, index) => ({
-  key: field.name,
-  name: field.name,
-  color: fieldAccentColor(index),
-  typeLabel: field.type,
-  answer: {
-    value: field.value,
-    confidence: field.confidence,
-    span: spanOf(DEMO.invoiceText, field.from),
-    ...('unit' in field ? { unit: field.unit } : {}),
-  },
-}));
-
-const SELECTED = INVOICE_ROWS[1]!;
-
-const INVOICE_SPANS: readonly HighlightSpanEntry[] = INVOICE_ROWS.map((row) => ({
-  field: row.key,
-  color: row.color,
-  confidence: row.answer.confidence,
-  spans: [row.answer.span],
-}));
-
-function answerRows(
-  rows: ReadonlyArray<{ key: string; name: string; color: string; typeLabel: string; answer: unknown }>,
-  landed: boolean,
-  description: (index: number) => string,
-): AnswerRow[] {
-  return rows.map((row, index) => ({
-    key: row.key,
-    name: row.name,
-    draftIndex: null,
-    color: row.color,
-    typeLabel: row.typeLabel,
-    description: description(index),
-    warnings: [],
-    answer: landed ? row.answer : undefined,
-    pending: !landed,
-    failed: false,
-    spec: null,
-  }));
-}
-
-/** The list of fields or questions as System One's right pane holds it. */
-function DemoAnswers(props: {
-  mode: SystemOneMode;
-  rows: readonly AnswerRow[];
-  landKey: string;
-  active: string | null;
-  selected: string | null;
-}): ReactElement {
-  return (
-    <section className={`${s1Styles.answerPane} ${styles.s1Answers}`}>
-      <header className={s1Styles.paneHead}>
-        <h2 className={s1Styles.paneTitle}>{props.mode === 'decide' ? 'Questions' : 'Fields'}</h2>
-      </header>
-      <div className={s1Styles.paneScroll} data-link-clip="">
-        <AnswerList
-          mode={props.mode}
-          rows={props.rows}
-          fields={[]}
-          clefQuestions={[]}
-          fieldWarnings={{}}
-          clefWarnings={{}}
-          onFieldsChange={NOOP}
-          onClefQuestionsChange={NOOP}
-          disabled={false}
-          policy={DEFAULT_DECISION_POLICY}
-          held={false}
-          landKey={props.landKey}
-          activeKey={props.active}
-          selectedKey={props.selected}
-          onHoverKey={NOOP}
-          onSelectKey={NOOP}
-          focusInvalidNonce={0}
-          onAutoDetect={NOOP}
-          canAutoDetect={false}
-          autoDetecting={false}
-          onSaveSpec={NOOP}
+    );
+  } else if (time < at.paired) {
+    stage = 'codes';
+    const typed = time < at.type ? 0 : Math.floor((time - at.type) / at.typeStep) + 1;
+    body = (
+      <>
+        <p className={styles.phoneTitle}>{fill(DEMO.phoneEnterPin, host)}</p>
+        <CodeField
+          label={DEMO.pin}
+          length={6}
+          groups={[3, 3]}
+          value={DEMO.pinDigits.slice(0, typed)}
+          readOnly
+          size="lg"
         />
+        <CodeField
+          label={DEMO.verificationCode}
+          length={8}
+          groups={[4, 4]}
+          separator="-"
+          charset="hex"
+          value={codeCells(DEMO.shortCode)}
+          readOnly
+        />
+        <Press down={pressedAt(time, at.pair)}>
+          <Button type="button" variant="primary" size="sm" loading={time >= at.pair + PRESS_MS}>
+            {DEMO.pair}
+          </Button>
+        </Press>
+      </>
+    );
+  } else if (time < at.close) {
+    stage = 'paired';
+    body = (
+      <div className={styles.phoneCenter}>
+        <DrawnCheck size={36} />
+        <p className={styles.phoneTitle}>{fill(DEMO.phoneConnected, host)}</p>
       </div>
-    </section>
+    );
+  } else {
+    stage = 'home';
+    body = (
+      <ul className={styles.phoneAreas}>
+        {DEMO.phoneAreas.map((area, index) => {
+          const Icon = AREA_ICONS[index]!;
+          return (
+            <li key={area} data-picked={index === 0 ? '' : undefined}>
+              <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+              {area}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  }
+  return (
+    <div className={styles.phone}>
+      <span className={styles.phoneIsland} />
+      <StageSwap stage={stage} order={PHONE_ORDER[stage]} className={styles.phoneScreen}>
+        <div className={styles.phoneStage}>{body}</div>
+      </StageSwap>
+      <span className={styles.phoneBar} />
+    </div>
   );
 }
 
-/** System One reads an invoice beside its fields, and a picked field links to the words it came from. */
-function SystemOneSource({ time }: { time: number }): ReactElement {
-  const root = useRef<HTMLDivElement>(null);
-  const scroll = useRef<HTMLDivElement>(null);
-  const landed = time >= SOURCE_AT.land;
-  const selected = time >= SOURCE_AT.select ? SELECTED.key : null;
-  const active = time >= SOURCE_AT.hover ? SELECTED.key : null;
-  const rows = answerRows(INVOICE_ROWS, landed, () => '');
-  const front = landed && selected === null ? 1 : 0;
+/** The computer's request dialog, then the PIN it shows, then the outcome. */
+function PairDialog({ time }: { time: number }): ReactElement {
+  const at = PHONE_AT;
+  const device = { device: DEMO.phoneName };
+  const stage: RequestStage = time < at.pin ? 'ask' : time < at.paired ? 'pin' : 'done';
+  const title = { ask: DEMO.wantsToPair, pin: DEMO.typeThisOn, done: DEMO.isPaired }[stage];
+  return (
+    <>
+      <div className={dialogStyles.header}>
+        <p className={dialogStyles.title}>{fill(title, device)}</p>
+      </div>
+      <div className={`${dialogStyles.body} ${styles.pairBody}`}>
+        <StageSwap stage={stage} order={REQUEST_ORDER[stage]}>
+          {stage === 'ask' ? (
+            <div className={styles.pairStage}>
+              <div className={styles.pairAccess}>
+                <Smartphone size={20} strokeWidth={1.75} aria-hidden="true" />
+                <span>{DEMO.access}</span>
+                <ScopeBadge scope="control" />
+              </div>
+              <div className={styles.pairFooter}>
+                <Button type="button" variant="ghost" size="sm">
+                  {DEMO.deny}
+                </Button>
+                <Press down={pressedAt(time, at.approve)}>
+                  <Button type="button" variant="primary" size="sm">
+                    {DEMO.approve}
+                  </Button>
+                </Press>
+              </div>
+            </div>
+          ) : stage === 'pin' ? (
+            <PinCodes pin={DEMO.pinDigits} shortCode={DEMO.shortCode} />
+          ) : (
+            <div className={styles.pairAccess}>
+              <DrawnCheck size={32} />
+              <ScopeBadge scope="control" />
+            </div>
+          )}
+        </StageSwap>
+      </div>
+    </>
+  );
+}
 
+/** An iPhone pairs with the computer, beside Settings › Remote on that computer. */
+function PairPhone({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const at = PHONE_AT;
+  const paired = time >= at.paired;
   return (
     <div className={styles.fit}>
-      <div ref={root} className={styles.linkRoot}>
-        <div
-          className={`${styles.stretch} ${styles.window} ${styles.s1} ${styles.s1Source}`}
-          style={{ '--front': front } as CSSProperties}
-          inert
-        >
-          <SourcePane
-            mode="extract"
-            supportsDecisionImages={false}
-            text={DEMO.invoiceText}
-            onTextChange={NOOP}
-            attachments={[]}
-            onAttachmentsChange={NOOP}
-            onClear={NOOP}
-            mediaResetKey={0}
-            disabled={false}
-            notice={null}
-            options={null}
-            evidence={landed ? { key: 'run', text: DEMO.invoiceText, entries: INVOICE_SPANS } : null}
-            read={{ key: landed ? 'run' : 'scan', text: DEMO.invoiceText, media: [] }}
-            activeField={active}
-            onHoverField={NOOP}
-            onSelectField={NOOP}
-            onClearSelection={NOOP}
-            examples={[]}
-            onPickExample={NOOP}
-            scanning={!landed}
-            scrollRef={scroll}
-          />
-          <DemoAnswers
-            mode="extract"
-            rows={rows}
-            landKey={landed ? 'run' : 'scan'}
-            active={active}
-            selected={selected}
-          />
+      <div className={`${styles.stretch} ${styles.pair}`} inert>
+        <DemoPhone time={time} />
+        <div className={`${styles.window} ${styles.pairHost}`}>
+          <p className={styles.pairName}>
+            <Monitor size={16} strokeWidth={1.75} aria-hidden="true" />
+            {DEMO.hostName}
+          </p>
+          <p className={remoteStyles.subTitle}>
+            {DEMO.pairedDevices} <span className={remoteStyles.subCount}>({paired ? 1 : 0})</span>
+          </p>
+          {paired ? (
+            <ConnectorList label={DEMO.pairedDevices}>
+              <ConnectorRow
+                name={DEMO.phoneName}
+                mark={<Smartphone size={18} strokeWidth={1.75} />}
+                line={{ text: `${DEMO.online} · ${scopeLabel('control')}`, tone: 'quiet' }}
+                actionKey="online"
+                detailsId="whats-new-phone"
+                open={false}
+                action={
+                  <span className={remoteStyles.rowActions}>
+                    <LiveDot tone="success" label={DEMO.online} />
+                  </span>
+                }
+              />
+            </ConnectorList>
+          ) : (
+            <p className={remoteStyles.emptyCard}>{DEMO.noDevices}</p>
+          )}
+
+          {/* A frame that starts with the dialog open (a still) draws it open, with no entrance. */}
+          <AnimatePresence initial={false}>
+            {time >= at.open && time < at.close ? (
+              <motion.div
+                key="dialog"
+                className={styles.pairLayer}
+                variants={DIALOG_LAYER}
+                initial="hidden"
+                animate="shown"
+                exit="hidden"
+                transition={still ? INSTANT : { duration: motionTokens.duration.fast }}
+              >
+                <motion.div
+                  className={styles.pairDialog}
+                  variants={DIALOG}
+                  transition={still ? INSTANT : motionTokens.spring.smooth}
+                >
+                  <PairDialog time={time} />
+                </motion.div>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
         </div>
-        <SourceLink root={root} link={selected === null ? null : { key: selected, color: SELECTED.color }} />
       </div>
     </div>
   );
 }
 
-/** A photo of a crushed parcel, drawn. */
-const PARCEL_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" fill="#d9dde3"/><rect y="178" width="320" height="62" fill="#b9bfc8"/><path d="M70 92 L196 70 L262 96 L262 186 L136 206 L70 182 Z" fill="#b98a55"/><path d="M70 92 L196 70 L262 96 L136 118 Z" fill="#d2a26a"/><path d="M136 118 L262 96 L262 186 L136 206 Z" fill="#a8783f"/><path d="M136 118 L168 132 L150 150 L176 168 L136 206" fill="none" stroke="#7a5228" stroke-width="3" stroke-linejoin="round"/><path d="M196 70 L206 104 L226 98 L236 120 L262 112" fill="#8f6230"/><path d="M103 86 L229 64 L236 67 L110 89 Z" fill="#e8d3a8"/><path d="M98 102 L122 110 L120 196 L96 188 Z" fill="#c69a63"/></svg>`;
+/** ms: one model's cache is selected, then the shared cache; the tiles show the cache that is selected. */
+const CACHE_AT = { first: 1500, second: 4000 } as const;
 
-const PARCEL: MediaAttachment = {
-  id: 'parcel',
-  name: DEMO.claimImage,
-  contentType: 'image/svg+xml',
-  sizeBytes: 184_320,
-  base64: '',
-  dataUrl: `data:image/svg+xml,${encodeURIComponent(PARCEL_SVG)}`,
-  rotation: 0,
-  kind: 'image',
+/** `formatBytes` counts in 1024s. */
+const GB = 1024 ** 3;
+
+interface DemoCache {
+  id: string;
+  name: CacheLabel;
+  type: string;
+  bytes: number;
+  objects: number;
+  hits: number;
+  misses: number;
+  hint: string;
+}
+
+const CACHES: readonly DemoCache[] = [
+  ...DEMO.modelCaches.map((cache): DemoCache => {
+    const { model, namespace, objects, hits, misses } = cache;
+    const limit = formatBytes(DEMO.cacheLimitGb * GB);
+    return {
+      id: namespace,
+      name: { kind: 'state', model, namespace, label: model, engineNote: null, lock: cache.inUse ? 'held' : 'free' },
+      type: 'Model state',
+      bytes: cache.gb * GB,
+      objects,
+      hits,
+      misses,
+      hint: `${formatPercent(cache.gb / DEMO.cacheLimitGb)} of ${limit} limit`,
+    };
+  }),
+  {
+    id: 'paged',
+    name: { kind: 'paged', label: 'Shared paged cache', engineNote: null, active: true },
+    type: 'Paged',
+    bytes: DEMO.pagedCache.gb * GB,
+    objects: DEMO.pagedCache.objects,
+    hits: DEMO.pagedCache.hits,
+    misses: DEMO.pagedCache.misses,
+    hint: `${formatPercent(DEMO.pagedCache.gb / DEMO.cacheLimitGb)} of ${formatBytes(DEMO.cacheLimitGb * GB)} quota`,
+  },
+];
+
+const PAGED = CACHES[CACHES.length - 1]!;
+
+function sumOf(pick: (cache: DemoCache) => number): number {
+  return CACHES.reduce((sum, cache) => sum + pick(cache), 0);
+}
+
+const ALL_BYTES = sumOf((cache) => cache.bytes);
+const ALL_CACHES: Omit<DemoCache, 'name' | 'type'> = {
+  id: 'all',
+  bytes: ALL_BYTES,
+  objects: sumOf((cache) => cache.objects),
+  hits: sumOf((cache) => cache.hits),
+  misses: sumOf((cache) => cache.misses),
+  hint: `${formatBytes(ALL_BYTES - PAGED.bytes)} model · ${formatBytes(PAGED.bytes)} paged`,
 };
 
-/** ms: the photo is added to the case, Run is pressed, Clef-2 reads the photo, and the answers land. */
-const CLEF_AT = {
-  attach: 700,
-  run: 1500,
-  read: 1660,
-  land: 3500,
-} as const;
+const SCOPES = [
+  { value: ALL_CACHES.id, label: 'All caches' },
+  ...CACHES.map((cache) => ({ value: cache.id, label: cache.name.label })),
+];
 
-const CLEF_MODEL = {
-  id: 'clef-2',
-  name: DEMO.clefModel,
-  modelType: 'clef',
-  format: 'gguf',
-  variant: DEMO.clefVariant,
-  supportsImages: true,
-  contextWindow: 262_144,
-  resident: true,
-  path: '',
-} as const;
+function cacheColumns(selected: string): DataColumn<DemoCache>[] {
+  return [
+    {
+      id: 'cache',
+      header: 'Cache',
+      flex: true,
+      truncate: true,
+      cell: (cache) => <CacheNameCell entry={cache.name} selected={cache.id === selected} />,
+    },
+    {
+      id: 'type',
+      header: 'Type',
+      width: 96,
+      minTableWidth: 480,
+      cell: (cache) => <span className={styles.cacheType}>{cache.type}</span>,
+    },
+    { id: 'state', header: 'State', width: 92, minTableWidth: 440, cell: (cache) => <StateBadge entry={cache.name} /> },
+    { id: 'size', header: 'Size', align: 'end', width: 88, cell: (cache) => formatBytes(cache.bytes) },
+  ];
+}
 
-const CLEF_ROWS = DEMO.claimQuestions.map((question, index) => ({
-  key: question.name,
-  name: question.name,
-  color: fieldAccentColor(index),
-  typeLabel: 'yes / no',
-  answer: { type: 'noul', noul: question.yes } satisfies ClefAnswer,
-}));
-
-/** Decide with Clef-2: a case photo is read and its questions answered. */
-function ClefDecide({ time }: { time: number }): ReactElement {
-  const running = time >= CLEF_AT.read && time < CLEF_AT.land;
-  const read = time >= CLEF_AT.read;
-  const landed = time >= CLEF_AT.land;
-  const media = time >= CLEF_AT.attach ? [PARCEL] : [];
-  const rows = answerRows(CLEF_ROWS, landed, (index) => DEMO.claimQuestions[index]!.question).map((row) =>
-    read ? row : { ...row, pending: false },
-  );
-  const scroll = useRef<HTMLDivElement>(null);
-  const bases = systemOneModelBases([CLEF_MODEL], CLEF_MODEL.id, running);
-
+/** The Cache page: every disk cache in one list, and the numbers of the one that is selected. */
+function CachePage({ time }: { time: number }): ReactElement {
+  const at = CACHE_AT;
+  const scope = time < at.first ? ALL_CACHES : time < at.second ? CACHES[0]! : PAGED;
+  const usage = formatBytesParts(scope.bytes);
+  const hits = formatCountNoun(scope.hits, 'hit', 'hits', formatCount);
+  const misses = formatCountNoun(scope.misses, 'miss', 'misses', formatCount);
   return (
     <div className={styles.fit}>
-      <div
-        className={`${styles.stretch} ${styles.window} ${styles.s1} ${styles.clef}`}
-        style={{ '--front': landed ? 1 : 0 } as CSSProperties}
-        inert
-      >
-        <div className={styles.clefBar}>
-          <SegmentedControl
-            label="System One mode"
-            options={[
-              { value: 'extract', label: 'Extract' },
-              { value: 'decide', label: 'Decide' },
-            ]}
-            value="decide"
-            onValueChange={NOOP}
-          />
-          <span className={styles.clefActions}>
-            <ModelPicker value={CLEF_MODEL.id} bases={bases} onValueChange={NOOP} working={running} />
-            {running ? (
-              <Button type="button" variant="danger" size="sm">
-                <Square size={12} strokeWidth={2} aria-hidden="true" />
-                Cancel
-              </Button>
-            ) : (
-              <Press down={pressedAt(time, CLEF_AT.run)}>
-                <Button type="button" variant="primary" size="sm">
-                  <Play size={12} strokeWidth={2} aria-hidden="true" />
-                  Run
-                </Button>
-              </Press>
-            )}
-          </span>
+      <div className={`${styles.stretch} ${styles.window} ${styles.cache}`} inert>
+        <div className={styles.cacheHead}>
+          <p className={styles.cacheTitle}>Cache</p>
+          <CompactField>
+            <Select label="Cache" menuWidth="content" options={SCOPES} value={scope.id} onValueChange={NOOP} />
+          </CompactField>
         </div>
-        <div className={styles.clefPanes}>
-          <SourcePane
-            mode="decide"
-            supportsDecisionImages
-            text=""
-            onTextChange={NOOP}
-            attachments={media}
-            onAttachmentsChange={NOOP}
-            onClear={NOOP}
-            mediaResetKey={0}
-            disabled={false}
-            notice={null}
-            options={null}
-            evidence={null}
-            read={read ? { key: landed ? 'run' : 'scan', text: '', media } : null}
-            activeField={null}
-            onHoverField={NOOP}
-            onSelectField={NOOP}
-            onClearSelection={NOOP}
-            examples={[]}
-            onPickExample={NOOP}
-            scanning={running}
-            scrollRef={scroll}
+        <StatGroup label="Disk cache">
+          <StatTile label="Usage" value={usage.value} unit={usage.unit} countUp={false} hint={scope.hint} />
+          <StatTile
+            label="Hit rate"
+            value={formatRate(scope.hits, scope.hits + scope.misses)}
+            countUp={false}
+            hint={`${hits} · ${misses}`}
           />
-          <DemoAnswers mode="decide" rows={rows} landKey={landed ? 'run' : 'scan'} active={null} selected={null} />
-        </div>
+        </StatGroup>
+        <DataTable
+          caption="Caches"
+          density="compact"
+          className={cacheStyles.table}
+          columns={cacheColumns(scope.id)}
+          rows={CACHES}
+          rowKey={(cache) => cache.id}
+          rowAttrs={(cache): Record<`data-${string}`, string> =>
+            cache.id === scope.id ? { 'data-selected': 'true' } : {}
+          }
+        />
       </div>
     </div>
   );
@@ -660,12 +695,12 @@ export function IconTile(): ReactElement {
 /** The demo of a highlight, as a function of the loop time; a still icon tile when it has none. */
 export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) => ReactNode) {
   switch (key) {
-    case 'work-skills':
-      return (time: number) => <WorkSkills time={time} />;
-    case 'system-one-source':
-      return (time: number) => <SystemOneSource time={time} />;
-    case 'clef-decide':
-      return (time: number) => <ClefDecide time={time} />;
+    case 'images':
+      return (time: number) => <ImagesPage time={time} />;
+    case 'pair-phone':
+      return (time: number) => <PairPhone time={time} />;
+    case 'cache-page':
+      return (time: number) => <CachePage time={time} />;
     case undefined:
       return <IconTile />;
   }
@@ -674,13 +709,12 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
 /** The still frame of each demo under reduced motion: the moment that shows the change. */
 export function posterFor(key: DemoKey | undefined): number | undefined {
   switch (key) {
-    case 'work-skills':
-      // The list after the install: a frame in the review cuts the dialog's skill list at the stage edge.
+    case 'images':
+      return 5800;
+    case 'pair-phone':
       return 5200;
-    case 'system-one-source':
-      return 5200;
-    case 'clef-decide':
-      return 5200;
+    case 'cache-page':
+      return 3000;
     case undefined:
       return undefined;
   }

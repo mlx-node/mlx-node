@@ -11,7 +11,13 @@ import { Alert } from '../../components/arc/alert/alert';
 import { Badge } from '../../components/arc/badge/badge';
 import { Button } from '../../components/arc/button/button';
 import { CopyButton } from '../../components/arc/copy-button/copy-button';
-import type { CacheInventory, CacheScopeId, UnifiedCacheEntry } from '../../lib/cache-view';
+import type {
+  CacheInventory,
+  CacheScopeId,
+  PagedCacheEntry,
+  StateCacheEntry,
+  UnifiedCacheEntry,
+} from '../../lib/cache-view';
 import { formatBytes, formatClock, formatCount, formatNumber, formatRelativeTime } from '../../lib/format';
 import { lockWord } from '../../lib/prefix-cache';
 import type { PrefixCacheDeleteResult } from '../../lib/types';
@@ -29,7 +35,12 @@ export interface CachesTableProps {
   onDeleted: (parentRoot: string, namespace: string) => void;
 }
 
-function StateBadge({ entry }: { entry: UnifiedCacheEntry }): ReactElement {
+/** What the name and state cells read of an entry. */
+export type CacheLabel =
+  | Pick<StateCacheEntry, 'kind' | 'model' | 'namespace' | 'label' | 'engineNote' | 'lock'>
+  | Pick<PagedCacheEntry, 'kind' | 'label' | 'engineNote' | 'active'>;
+
+export function StateBadge({ entry }: { entry: CacheLabel }): ReactElement {
   if (entry.kind === 'paged') {
     if (entry.active) {
       return (
@@ -54,7 +65,7 @@ function StateBadge({ entry }: { entry: UnifiedCacheEntry }): ReactElement {
   );
 }
 
-function CacheNameCell({ entry, selected }: { entry: UnifiedCacheEntry; selected: boolean }): ReactElement {
+export function CacheNameCell({ entry, selected }: { entry: CacheLabel; selected: boolean }): ReactElement {
   return (
     <span className="flex min-w-0 items-center gap-1.5">
       {entry.kind === 'state' && entry.model === null ? (
