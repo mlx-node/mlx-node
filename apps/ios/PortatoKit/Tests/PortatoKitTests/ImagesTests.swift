@@ -167,6 +167,38 @@ private final class ImagesHost: HostChannel {
     watch.cancel()
   }
 
+  @Test func aPictureThatIsReadGoesWithTheWords() async throws {
+    let host = ImagesHost(Self.state())
+    let (store, watch) = try await open(host)
+    await send("A mug", in: store)
+    host.say(jobs: [Self.job("run1")])
+    try await follows(store, ["run1"])
+    store.draft.text = "Put this on it"
+    let read = store.draft.startRead()
+    host.say(images: [Self.record("run1")])
+    try await follows(store, [])
+    await store.send()
+    #expect(host.calls("POST /api/images/run").count == 1 && store.draft.text == "Put this on it")
+    read.draft.pictures.append(.saved("x"))
+    read.end()
+    #expect(store.draft.pictures == [.saved("x")] && store.draft.reads.isEmpty)
+    watch.cancel()
+  }
+
+  @Test func aFailureThatIsGoneLeavesThePage() async throws {
+    let host = ImagesHost(Self.state())
+    let (store, watch) = try await open(host)
+    let failure: JSON = ["id": "e", "job": Self.job("run9"), "code": "failed", "message": "no"]
+    host.say(failures: [failure])
+    try await eventually("the failure") { @MainActor in store.state?.failures.count == 1 }
+    store.open("run9")
+    store.draft.text = "A hat"
+    host.say()
+    try await eventually("the gallery") { @MainActor in store.openId == nil }
+    #expect(!store.isHolding && store.draft.text == "A hat")
+    watch.cancel()
+  }
+
   @Test func stopPutsTheWordsBack() async throws {
     let host = ImagesHost(Self.state())
     let (store, watch) = try await open(host)

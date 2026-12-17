@@ -146,7 +146,7 @@ private struct ImageBox: View {
   private var draft: ImageDraft { images.draft }
   private var showsStop: Bool { images.openJob != nil && draft.isEmpty }
   private var canSend: Bool {
-    draft.hasText && !draft.isSending && draft.reads == 0
+    draft.hasText && !draft.isSending && draft.reads.isEmpty
       && (images.isHolding ? session.link.isOnline : session.canDraw(images.task))
   }
 
@@ -163,7 +163,7 @@ private struct ImageBox: View {
   var body: some View {
     @Bindable var draft = draft
     VStack(alignment: .leading, spacing: 8) {
-      if !draft.pictures.isEmpty || draft.reads > 0 { pictures }
+      if !draft.pictures.isEmpty || !draft.reads.isEmpty { pictures }
       TextField("", text: $draft.text, prompt: Text(prompt).foregroundStyle(Theme.tertiary), axis: .vertical)
         .lineLimit(1...6)
         .focused($isFocused)
@@ -228,7 +228,7 @@ private struct ImageBox: View {
         ForEach(draft.pictures) { picture in
           DraftThumbnail(session: session, picture: picture) { draft.pictures.removeAll { $0.id == picture.id } }
         }
-        if draft.reads > 0 { ProgressView().frame(width: 64, height: 64).accessibilityLabel("Reading pictures") }
+        if !draft.reads.isEmpty { ProgressView().frame(width: 64, height: 64).accessibilityLabel("Reading pictures") }
       }
       .padding(.top, 6)
       .padding(.trailing, 6)
@@ -247,12 +247,11 @@ private struct ImageBox: View {
 
   /// Reads one after the other, so that the order stays.
   private func add(_ sources: [() async -> Data?]) {
-    let draft = draft
-    draft.reads += 1
+    let read = draft.startRead()
     problem = nil
     Task {
       for source in sources {
-        guard !draft.isFull else {
+        guard !read.draft.isFull else {
           problem = "You can use \(ImageDraft.maxPictures) pictures at most."
           break
         }
@@ -261,12 +260,13 @@ private struct ImageBox: View {
           continue
         }
         do throws(PreparedImage.Problem) {
-          draft.pictures.append(.given(try await PreparedImage.prepare(data)))
+          let picture = try await PreparedImage.prepare(data)
+          read.draft.pictures.append(.given(picture))
         } catch {
           problem = error.sentence("A picture")
         }
       }
-      draft.reads -= 1
+      read.end()
     }
   }
 

@@ -45,7 +45,7 @@ private struct ImageTileView: View {
   var body: some View {
     switch tile.body {
     case .family(let family):
-      button(family.newest.id, "Open: \(ImageWords.title(family.newest.prompt))") {
+      button(tile.job?.id ?? family.newest.id, "Open: \(ImageWords.title(family.newest.prompt))") {
         ZStack {
           PictureImage(session: session, id: family.newest.id)
           if let job = tile.job, job.status != .waiting {
@@ -180,6 +180,8 @@ struct DeletePictures: ViewModifier {
     do throws(RemoteError) {
       switch target {
       case .version(let record): try await session.images.delete(record)
+      // A version can be finished while the question is open, and the question named one picture.
+      case .family(let family) where family.versions.count == 1: try await session.images.delete(family.newest)
       case .family(let family): try await session.images.deleteFamily(family.id)
       }
     } catch {

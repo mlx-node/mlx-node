@@ -29,22 +29,38 @@ public final class ImageDraft {
 
   public var text = ""
   public var pictures: [DraftPicture] = []
-  /// Groups of pictures that the app reads now.
-  public var reads = 0
+  /// The pictures that the app reads now.
+  public private(set) var reads: [Read] = []
   /// A run is on its way to the host.
   public internal(set) var isSending = false
   public var hasText: Bool { !text.allSatisfy(\.isWhitespace) }
   public var isEmpty: Bool { !hasText && pictures.isEmpty }
   public var isFull: Bool { pictures.count >= Self.maxPictures }
 
-  struct Sent: Equatable {
+  /// A group of pictures on its way into a box. It follows its words when they go to another box.
+  @MainActor
+  public final class Read {
+    public fileprivate(set) var draft: ImageDraft
+    fileprivate init(_ draft: ImageDraft) { self.draft = draft }
+
+    public func end() { draft.reads.removeAll { $0 === self } }
+  }
+
+  public func startRead() -> Read {
+    let read = Read(self)
+    reads.append(read)
+    return read
+  }
+
+  struct Sent {
     var text: String
     var pictures: [DraftPicture]
+    var reads: [Read] = []
   }
 
   func take() -> Sent {
-    defer { (text, pictures) = ("", []) }
-    return Sent(text: text, pictures: pictures)
+    defer { (text, pictures, reads) = ("", [], []) }
+    return Sent(text: text, pictures: pictures, reads: reads)
   }
 
   /// Puts words and pictures back, before what came after them.
@@ -52,6 +68,8 @@ public final class ImageDraft {
     text = [sent.text, text].filter { !$0.allSatisfy(\.isWhitespace) }.joined(separator: "\n")
     let new = sent.pictures.filter { picture in !pictures.contains { $0.id == picture.id } }
     pictures = Array((new + pictures).prefix(Self.maxPictures))
+    for read in sent.reads { read.draft = self }
+    reads += sent.reads
   }
 }
 

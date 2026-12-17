@@ -44,6 +44,8 @@ public final class ImagesStore {
   @ObservationIgnored private var origins: [String: String] = [:]
   /// The runs that the person stops here, and whether their words come back.
   @ObservationIgnored private var stopping: [String: Bool] = [:]
+  /// The failed runs that the person starts again here.
+  @ObservationIgnored private var retrying: Set<String> = []
   /// The runs of the last event. The next one tells how those that are gone have ended.
   @ObservationIgnored private var followed: [ImageJob] = []
   @ObservationIgnored private var clocks: [String: Clock] = [:]
@@ -168,6 +170,10 @@ public final class ImagesStore {
     if let gone = before.image(openId), next.image(openId) == nil, next.job(openId) == nil {
       openId = next.versions(gone.familyId).last?.id
     }
+    // Somebody dismissed it, or started it again, on another device.
+    if let failure = before.failures.first(where: { $0.job.id == openId }), !retrying.contains(failure.job.id) {
+      leave(failure)
+    }
     let first = next.jobs.first
     let line = first.map { "\($0.task) \($0.status == .waiting || $0.status == .loading)" } ?? ""
     if line != self.line { reload() }
@@ -216,6 +222,11 @@ public final class ImagesStore {
       notice = .stopped(step: job.step, hasWords: hasWords || !waiting.isEmpty)
     }
     if openId == job.id { openId = parent?.id }
+  }
+
+  /// Goes back to the gallery when the failure on the page is gone.
+  private func leave(_ failure: ImageFailure) {
+    if openRunId == failure.job.id, openJob == nil { openId = nil }
   }
 
   private func isDrawn(_ familyId: String?, _ state: ImagesState) -> Bool {
@@ -301,7 +312,7 @@ public final class ImagesStore {
   /// Sends the box. Its words leave at once, and they come back when the host refuses.
   public func send() async {
     let draft = draft, openId = openId
-    guard draft.hasText, !draft.isSending, draft.reads == 0 else { return }
+    guard draft.hasText, !draft.isSending, draft.reads.isEmpty else { return }
     notice = nil
     if let openRunId {
       let words = draft.take()
@@ -342,6 +353,11 @@ public final class ImagesStore {
   public func retry(_ failure: ImageFailure) async {
     let from = openId
     notice = nil
+    retrying.insert(failure.job.id)
+    defer {
+      retrying.remove(failure.job.id)
+      leave(failure)
+    }
     do throws(RemoteError) {
       let body = try await call("POST", "/api/images/failures/\(Self.part(failure.id))/retry")
       guard let id = body.jobId.string else { throw .unknownOutcome }

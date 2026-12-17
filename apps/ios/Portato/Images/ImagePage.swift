@@ -141,7 +141,7 @@ struct ImagePage: View {
       AsyncButton(action: { await images.vary(record) }) {
         pill("Vary", "shuffle", isOn: false)
       }
-      .disabled(!session.canDraw(record.kind == .create ? .create : .edit))
+      .disabled(!session.canDraw(record.sourceIds.isEmpty ? .create : .edit))
       .accessibilityHint("Draws the same words again in another way")
       if before != nil {
         Button {

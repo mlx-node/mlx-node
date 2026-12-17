@@ -25,6 +25,8 @@ struct PictureImage: View {
   var isFitted = false
   var loaded: () -> Void = {}
   @State private var image: UIImage?
+  /// The picture that `image` shows.
+  @State private var shown: String?
   @State private var isMissing = false
   /// On a slow line the file itself can end the link, so each one gets a single try.
   @State private var tried: Set<String> = []
@@ -33,7 +35,8 @@ struct PictureImage: View {
     session: HostSession, id: String, isFull: Bool = false, isFitted: Bool = false, loaded: @escaping () -> Void = {}
   ) {
     (self.session, self.id, self.isFull, self.isFitted, self.loaded) = (session, id, isFull, isFitted, loaded)
-    _image = State(initialValue: Pictures.small(id))
+    let small = Pictures.small(id)
+    (_image, _shown) = (State(initialValue: small), State(initialValue: small == nil ? nil : id))
   }
 
   private struct Read: Equatable {
@@ -59,19 +62,22 @@ struct PictureImage: View {
 
   private func read() async {
     if let small = Pictures.small(id) {
-      image = small
+      (image, shown) = (small, id)
     } else if let small = await Self.decode(await session.images.picture(id)) {
       Pictures.keep(small, id)
       guard !Task.isCancelled else { return }
-      image = small
+      (image, shown) = (small, id)
     } else {
       guard !Task.isCancelled else { return }
+      if shown != id { image = nil }
       isMissing = session.link.isOnline
     }
     loaded()
     guard isFull, !tried.contains(id), session.link.isOnline else { return }
     tried.insert(id)
-    if let full = await Self.decode(await session.images.picture(id, isFull: true)), !Task.isCancelled { image = full }
+    if let full = await Self.decode(await session.images.picture(id, isFull: true)), !Task.isCancelled {
+      (image, shown) = (full, id)
+    }
   }
 
   private static func decode(_ data: Data?) async -> UIImage? {
