@@ -205,7 +205,7 @@ async function inputOf(draft: Draft, openId: string | null, choices: Choices): P
     speed: choices.speed,
     ...(size === null ? {} : { size }),
     ...(choices.seed === null ? {} : { seed: choices.seed }),
-    ...(choices.speed === 'fine' && leaveOut !== '' ? { leaveOut } : {}),
+    ...(leaveOut !== '' ? { leaveOut } : {}),
   };
 }
 

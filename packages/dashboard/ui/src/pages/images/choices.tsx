@@ -168,7 +168,6 @@ export function AdjustChoice({
 }): ReactElement {
   const fieldId = useId();
   const hintId = useId();
-  const fast = choices.speed === 'fast';
   const seed = choices.seed;
   return (
     <Popover>
@@ -176,7 +175,7 @@ export function AdjustChoice({
         <IconButton
           label={W.adjust}
           icon={<SlidersHorizontal size={16} strokeWidth={1.75} />}
-          data-set={seed !== null || (!fast && choices.leaveOut !== '') ? '' : undefined}
+          data-set={seed !== null || choices.leaveOut !== '' ? '' : undefined}
           className={styles.round}
         />
       </PopoverTrigger>
@@ -204,12 +203,11 @@ export function AdjustChoice({
             className={styles.input}
             value={choices.leaveOut}
             placeholder={W.leaveOutHint}
-            disabled={fast}
             aria-describedby={hintId}
             onChange={(event) => onChange({ leaveOut: event.target.value })}
           />
           <p id={hintId} className={styles.note}>
-            {fast ? W.leaveOutFast : W.leaveOutFine}
+            {W.leaveOutFine}
           </p>
         </div>
       </PopoverContent>

@@ -82,7 +82,7 @@ public struct ImageChoices: Sendable, Equatable {
   public var speed = ImageSpeed.fast
   /// Nil is a new one each time.
   public var seed: Int?
-  /// Words for what the picture must not show. Only a fine run takes them.
+  /// Words for what the picture must not show.
   public var leaveOut = ""
 
   public init() {}
@@ -100,7 +100,7 @@ public struct ImageChoices: Sendable, Equatable {
     if let size = size(sources.isEmpty ? .create : .edit) { body["size"] = size.json }
     if let seed { body["seed"] = .number(Double(seed)) }
     let leaveOut = leaveOut.trimmingCharacters(in: .whitespacesAndNewlines)
-    if speed == .fine, !leaveOut.isEmpty { body["leaveOut"] = .string(leaveOut) }
+    if !leaveOut.isEmpty { body["leaveOut"] = .string(leaveOut) }
     return .object(body)
   }
 }

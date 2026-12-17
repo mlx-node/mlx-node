@@ -9,7 +9,7 @@
 //        out[b, oh, ow, oc] = sum_{ky,kx,ci} x[b, oh+ky-1, ow+kx-1, ci] * w[oc, ky, kx, ci]
 //                             + (has_bias ? bias[oc] : 0)
 //                             + (has_residual ? residual[b, oh, ow, oc] : 0)
-//      Preconditions: C_in >= 32, C_in % 32 == 0; C_out >= 32, C_out % 32 == 0.
+//      Preconditions: C_in >= 16, C_in % 16 == 0; C_out >= 16, C_out % 16 == 0.
 //      Grid: (ceil(C_out / 96), ceil(W / 32), B * ceil(H / 2)), TG: (192, 1, 1).
 //
 //   2. `qwen_image_upsample2x_conv2d_3x3_nax_bf16`:
@@ -28,12 +28,13 @@
 //
 //   3. `qwen_image_conv2d_3x3_small_out_nax_bf16`:
 //      NHWC BF16 3x3 Conv2d (stride=1, padding=1) for small output channels `1 <= C_out <= 32`
-//      (VAE decoder `conv_out` 96->3 @ 1024^2 / 1328^2) with optional fused bias and optional
+//      (VAE decoder `conv_out` 96->3 or v2.1 144->4) with optional fused bias and optional
 //      fused `clamp(-1.0, 1.0)`.
 //      Tile: 6x32 output pixels (6 SGs = 1 SG/row x 2 horizontal 16-pixel tiles),
-//      8x34x32 BF16 cooperative halo (17,408 B TG mem), direct `dextents<int, 2>{32, C_out}`
-//      reads on `[C_out, 3, 3, C_in]` with zero load-time weight padding.
-//      Preconditions: C_in >= 32, C_in % 32 == 0; 1 <= C_out <= 32.
+//      8x34x32 BF16 cooperative halo (17,408 B TG mem), direct `dextents<int, 2>{c_rem, C_out}`
+//      reads on `[C_out, 3, 3, C_in]` with zero load-time weight padding (zero-pads trailing
+//      16 channels in halo when `C_in % 32 == 16`).
+//      Preconditions: C_in >= 16, C_in % 16 == 0; 1 <= C_out <= 32.
 //      Grid: (ceil(W / 32), ceil(H / 6), B), TG: (192, 1, 1).
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -51,8 +52,8 @@ struct QwenImageConv3x3NaxParams {
   uint B;            // batch size (>= 1)
   uint H;            // height (>= 1)
   uint W;            // width (>= 1)
-  uint C_in;         // input channels (C_in >= 32, C_in % 32 == 0)
-  uint C_out;        // output channels (C_out >= 32, C_out % 32 == 0)
+  uint C_in;         // input channels (C_in >= 16, C_in % 16 == 0)
+  uint C_out;        // output channels (C_out >= 16, C_out % 16 == 0)
   uint has_bias;     // 0 = no bias, non-zero = add bias[oc]
   uint has_residual; // 0 = no residual, non-zero = add residual[b, oh, ow, oc]
   uint _pad0;        // reserved (0)
@@ -73,7 +74,7 @@ struct QwenImageConv3x3SmallOutNaxParams {
   uint B;          // batch size (>= 1)
   uint H;          // height (>= 1)
   uint W;          // width (>= 1)
-  uint C_in;       // input channels (C_in >= 32, C_in % 32 == 0)
+  uint C_in;       // input channels (C_in >= 16, C_in % 16 == 0)
   uint C_out;      // output channels (1 <= C_out <= 32)
   uint has_bias;   // 0 = no bias, non-zero = add bias[oc]
   uint clamp_unit; // 0 = raw output, non-zero = clamp(v, -1.0f, 1.0f)
@@ -89,8 +90,8 @@ __attribute__((always_inline)) inline ushort2 qwen_vae_nax_sc16(ushort lane) {
       ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 }
 
-// Coalesced bfloat4 register-direct store for 16 pixels x 32 output channels.
-template <typename AccCT>
+// Coalesced bfloat4 register-direct store for 16 pixels x (32 or 16) output channels.
+template <bool kFullOc, typename AccCT>
 __attribute__((always_inline)) inline void qwen_vae_store_row16_vec4(
     thread const AccCT& acc,
     device bfloat* out,
@@ -115,36 +116,47 @@ __attribute__((always_inline)) inline void qwen_vae_store_row16_vec4(
   const uint c1 = c0 + 16u;
   const float4 b0 =
       has_b ? float4(*reinterpret_cast<const device bfloat4*>(bias + c0)) : float4(0.0f);
-  const float4 b1 =
-      has_b ? float4(*reinterpret_cast<const device bfloat4*>(bias + c1)) : float4(0.0f);
+  float4 b1 = float4(0.0f);
+  if constexpr (kFullOc) {
+    b1 = has_b ? float4(*reinterpret_cast<const device bfloat4*>(bias + c1)) : float4(0.0f);
+  }
 
   const uint ow_a = ow0 + uint(sc.y);
   if (ow_a < p.W) {
     const ulong off_a = (row_base + ulong(ow_a)) * C_out;
     float4 v0 = float4(acc[0], acc[1], acc[2], acc[3]) + b0;
-    float4 v1 = float4(acc[8], acc[9], acc[10], acc[11]) + b1;
     if (has_r) {
       v0 += float4(*reinterpret_cast<const device bfloat4*>(residual + off_a + ulong(c0)));
-      v1 += float4(*reinterpret_cast<const device bfloat4*>(residual + off_a + ulong(c1)));
     }
     *reinterpret_cast<device bfloat4*>(out + off_a + ulong(c0)) = bfloat4(v0);
-    *reinterpret_cast<device bfloat4*>(out + off_a + ulong(c1)) = bfloat4(v1);
+    if constexpr (kFullOc) {
+      float4 v1 = float4(acc[8], acc[9], acc[10], acc[11]) + b1;
+      if (has_r) {
+        v1 += float4(*reinterpret_cast<const device bfloat4*>(residual + off_a + ulong(c1)));
+      }
+      *reinterpret_cast<device bfloat4*>(out + off_a + ulong(c1)) = bfloat4(v1);
+    }
   }
   const uint ow_b = ow_a + 8u;
   if (ow_b < p.W) {
     const ulong off_b = (row_base + ulong(ow_b)) * C_out;
     float4 v0 = float4(acc[4], acc[5], acc[6], acc[7]) + b0;
-    float4 v1 = float4(acc[12], acc[13], acc[14], acc[15]) + b1;
     if (has_r) {
       v0 += float4(*reinterpret_cast<const device bfloat4*>(residual + off_b + ulong(c0)));
-      v1 += float4(*reinterpret_cast<const device bfloat4*>(residual + off_b + ulong(c1)));
     }
     *reinterpret_cast<device bfloat4*>(out + off_b + ulong(c0)) = bfloat4(v0);
-    *reinterpret_cast<device bfloat4*>(out + off_b + ulong(c1)) = bfloat4(v1);
+    if constexpr (kFullOc) {
+      float4 v1 = float4(acc[12], acc[13], acc[14], acc[15]) + b1;
+      if (has_r) {
+        v1 += float4(*reinterpret_cast<const device bfloat4*>(residual + off_b + ulong(c1)));
+      }
+      *reinterpret_cast<device bfloat4*>(out + off_b + ulong(c1)) = bfloat4(v1);
+    }
   }
 }
 
 // Cooperative 192-thread uint4 load of 4x34x32 BF16 halo (544 uint4s = 8,704 B) with zero-padding.
+// Supports both full `c_rem == 32` blocks and trailing `c_rem == 16` blocks (zero-pads channels 16..31).
 __attribute__((always_inline)) inline void qwen_vae_load_halo_4x34_c32(
     const device bfloat* x,
     threadgroup bfloat* tg_halo,
@@ -153,6 +165,7 @@ __attribute__((always_inline)) inline void qwen_vae_load_halo_4x34_c32(
     int oh0,
     int ow0,
     uint ci,
+    uint c_rem,
     uint tid) {
   constexpr uint kHW = 34u;
   constexpr uint kTotalVecs = 4u * kHW * 4u; // 544 uint4 vectors (32 bf16 = 4 uint4/pixel)
@@ -163,20 +176,64 @@ __attribute__((always_inline)) inline void qwen_vae_load_halo_4x34_c32(
   const bool interior =
       (oh0 >= 1) && (oh0 + 3 <= int(p.H)) && (ow0 >= 1) && (ow0 + 33 <= int(p.W));
 
+  if (c_rem == 32u) {
+    if (interior) {
+      const device bfloat* x_top = x_b + ulong(oh0 - 1) * h_stride + ulong(ow0 - 1) * w_stride;
+#pragma unroll
+      for (uint iter = 0u; iter < 3u; ++iter) {
+        const uint v = tid + iter * 192u;
+        if (v < kTotalVecs) {
+          const uint pix = v >> 2u; // 0..135
+          const uint c_off = (v & 3u) << 3u;
+          // Exact floor(pix / 34) for all pix in [0, 135] without integer division.
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) =
+              *reinterpret_cast<const device uint4*>(
+                  x_top + ulong(hy) * h_stride + ulong(hx) * w_stride + ulong(c_off));
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint iter = 0u; iter < 3u; ++iter) {
+        const uint v = tid + iter * 192u;
+        if (v < kTotalVecs) {
+          const uint pix = v >> 2u;
+          const uint c_off = (v & 3u) << 3u;
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          const int ih = oh0 + int(hy) - 1;
+          const int iw = ow0 + int(hx) - 1;
+          uint4 val = uint4(0u);
+          if (ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W)) {
+            val = *reinterpret_cast<const device uint4*>(
+                x_b + ulong(ih) * h_stride + ulong(iw) * w_stride + ulong(c_off));
+          }
+          *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) = val;
+        }
+      }
+    }
+    return;
+  }
+
+  // Trailing 16-channel tail (`c_rem == 16`, e.g. C_in = 144 -> 4*32 + 16):
+  // load channels 0..15 with zero OOB reads, zero-pad channels 16..31.
   if (interior) {
     const device bfloat* x_top = x_b + ulong(oh0 - 1) * h_stride + ulong(ow0 - 1) * w_stride;
 #pragma unroll
     for (uint iter = 0u; iter < 3u; ++iter) {
       const uint v = tid + iter * 192u;
       if (v < kTotalVecs) {
-        const uint pix = v >> 2u; // 0..135
+        const uint pix = v >> 2u;
         const uint c_off = (v & 3u) << 3u;
-        // Exact floor(pix / 34) for all pix in [0, 135] without integer division.
-        const uint hy = (pix * 1928u) >> 16u;
-        const uint hx = pix - hy * kHW;
-        *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) =
-            *reinterpret_cast<const device uint4*>(
-                x_top + ulong(hy) * h_stride + ulong(hx) * w_stride + ulong(c_off));
+        uint4 val = uint4(0u);
+        if (c_off < c_rem) {
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          val = *reinterpret_cast<const device uint4*>(
+              x_top + ulong(hy) * h_stride + ulong(hx) * w_stride + ulong(c_off));
+        }
+        *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) = val;
       }
     }
   } else {
@@ -186,14 +243,16 @@ __attribute__((always_inline)) inline void qwen_vae_load_halo_4x34_c32(
       if (v < kTotalVecs) {
         const uint pix = v >> 2u;
         const uint c_off = (v & 3u) << 3u;
-        const uint hy = (pix * 1928u) >> 16u;
-        const uint hx = pix - hy * kHW;
-        const int ih = oh0 + int(hy) - 1;
-        const int iw = ow0 + int(hx) - 1;
         uint4 val = uint4(0u);
-        if (ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W)) {
-          val = *reinterpret_cast<const device uint4*>(
-              x_b + ulong(ih) * h_stride + ulong(iw) * w_stride + ulong(c_off));
+        if (c_off < c_rem) {
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          const int ih = oh0 + int(hy) - 1;
+          const int iw = ow0 + int(hx) - 1;
+          if (ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W)) {
+            val = *reinterpret_cast<const device uint4*>(
+                x_b + ulong(ih) * h_stride + ulong(iw) * w_stride + ulong(c_off));
+          }
         }
         *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) = val;
       }
@@ -313,6 +372,7 @@ __attribute__((always_inline)) inline void qwen_vae_store_upsample2x_row16_vec4(
 }
 
 // Cooperative 192-thread uint4 load of 8x34x32 BF16 halo (1,088 uint4s = 17,408 B) with zero-padding.
+// Supports both full `c_rem == 32` blocks and trailing `c_rem == 16` blocks (zero-pads channels 16..31).
 __attribute__((always_inline)) inline void qwen_vae_load_halo_8x34_c32(
     const device bfloat* x,
     threadgroup bfloat* tg_halo,
@@ -321,6 +381,7 @@ __attribute__((always_inline)) inline void qwen_vae_load_halo_8x34_c32(
     int oh0,
     int ow0,
     uint ci,
+    uint c_rem,
     uint tid) {
   constexpr uint kHW = 34u;
   constexpr uint kTotalVecs = 8u * kHW * 4u; // 1,088 uint4 vectors (32 bf16 = 4 uint4/pixel)
@@ -331,20 +392,64 @@ __attribute__((always_inline)) inline void qwen_vae_load_halo_8x34_c32(
   const bool interior =
       (oh0 >= 1) && (oh0 + 7 <= int(p.H)) && (ow0 >= 1) && (ow0 + 33 <= int(p.W));
 
+  if (c_rem == 32u) {
+    if (interior) {
+      const device bfloat* x_top = x_b + ulong(oh0 - 1) * h_stride + ulong(ow0 - 1) * w_stride;
+#pragma unroll
+      for (uint iter = 0u; iter < 6u; ++iter) {
+        const uint v = tid + iter * 192u;
+        if (v < kTotalVecs) {
+          const uint pix = v >> 2u; // 0..271
+          const uint c_off = (v & 3u) << 3u;
+          // Exact floor(pix / 34) for all pix in [0, 271] without integer division.
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) =
+              *reinterpret_cast<const device uint4*>(
+                  x_top + ulong(hy) * h_stride + ulong(hx) * w_stride + ulong(c_off));
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint iter = 0u; iter < 6u; ++iter) {
+        const uint v = tid + iter * 192u;
+        if (v < kTotalVecs) {
+          const uint pix = v >> 2u;
+          const uint c_off = (v & 3u) << 3u;
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          const int ih = oh0 + int(hy) - 1;
+          const int iw = ow0 + int(hx) - 1;
+          uint4 val = uint4(0u);
+          if (ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W)) {
+            val = *reinterpret_cast<const device uint4*>(
+                x_b + ulong(ih) * h_stride + ulong(iw) * w_stride + ulong(c_off));
+          }
+          *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) = val;
+        }
+      }
+    }
+    return;
+  }
+
+  // Trailing 16-channel tail (`c_rem == 16`, e.g. C_in = 144 -> 4*32 + 16):
+  // load channels 0..15 with zero OOB reads, zero-pad channels 16..31.
   if (interior) {
     const device bfloat* x_top = x_b + ulong(oh0 - 1) * h_stride + ulong(ow0 - 1) * w_stride;
 #pragma unroll
     for (uint iter = 0u; iter < 6u; ++iter) {
       const uint v = tid + iter * 192u;
       if (v < kTotalVecs) {
-        const uint pix = v >> 2u; // 0..271
+        const uint pix = v >> 2u;
         const uint c_off = (v & 3u) << 3u;
-        // Exact floor(pix / 34) for all pix in [0, 271] without integer division.
-        const uint hy = (pix * 1928u) >> 16u;
-        const uint hx = pix - hy * kHW;
-        *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) =
-            *reinterpret_cast<const device uint4*>(
-                x_top + ulong(hy) * h_stride + ulong(hx) * w_stride + ulong(c_off));
+        uint4 val = uint4(0u);
+        if (c_off < c_rem) {
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          val = *reinterpret_cast<const device uint4*>(
+              x_top + ulong(hy) * h_stride + ulong(hx) * w_stride + ulong(c_off));
+        }
+        *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) = val;
       }
     }
   } else {
@@ -354,14 +459,16 @@ __attribute__((always_inline)) inline void qwen_vae_load_halo_8x34_c32(
       if (v < kTotalVecs) {
         const uint pix = v >> 2u;
         const uint c_off = (v & 3u) << 3u;
-        const uint hy = (pix * 1928u) >> 16u;
-        const uint hx = pix - hy * kHW;
-        const int ih = oh0 + int(hy) - 1;
-        const int iw = ow0 + int(hx) - 1;
         uint4 val = uint4(0u);
-        if (ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W)) {
-          val = *reinterpret_cast<const device uint4*>(
-              x_b + ulong(ih) * h_stride + ulong(iw) * w_stride + ulong(c_off));
+        if (c_off < c_rem) {
+          const uint hy = (pix * 1928u) >> 16u;
+          const uint hx = pix - hy * kHW;
+          const int ih = oh0 + int(hy) - 1;
+          const int iw = ow0 + int(hx) - 1;
+          if (ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W)) {
+            val = *reinterpret_cast<const device uint4*>(
+                x_b + ulong(ih) * h_stride + ulong(iw) * w_stride + ulong(c_off));
+          }
         }
         *reinterpret_cast<threadgroup uint4*>(tg_halo + ulong(pix) * 32u + ulong(c_off)) = val;
       }
@@ -497,7 +604,10 @@ qwen_image_conv2d_3x3_nax_bf16(
   const uint sg_y = sg / 3u;         // 0 or 1
   const uint sg_oc = sg - sg_y * 3u; // 0, 1, or 2
   const uint oc0 = oc_base + sg_oc * 32u;
-  const bool active = (oc0 < p.C_out);
+  const bool active = (oc0 < p.C_out) && (oh0 + sg_y < p.H);
+  const uint oc_rem = active ? min(32u, p.C_out - oc0) : 0u;
+  const bool full_oc = (oc_rem == 32u);
+  const bool has_right = (ow0 + 16u < p.W);
 
   constexpr auto desc = matmul2d_descriptor(
       16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -521,22 +631,49 @@ qwen_image_conv2d_3x3_nax_bf16(
       const_cast<device bfloat*>(w) + ulong(active ? oc0 : 0u) * ulong(9u * p.C_in);
 
   for (uint ci = 0u; ci < p.C_in; ci += 32u) {
-    qwen_vae_load_halo_4x34_c32(x, tg_halo, p, b, int(oh0), int(ow0), ci, tid);
+    const uint c_rem = min(32u, p.C_in - ci);
+    qwen_vae_load_halo_4x34_c32(x, tg_halo, p, b, int(oh0), int(ow0), ci, c_rem, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (active) {
+      if (c_rem == 32u && full_oc) {
 #pragma unroll
-      for (uint ky = 0u; ky < 3u; ++ky) {
+        for (uint ky = 0u; ky < 3u; ++ky) {
 #pragma unroll
-        for (uint kx = 0u; kx < 3u; ++kx) {
-          threadgroup bfloat* a_ptr0 = tg_halo + ((sg_y + ky) * kHW + kx) * 32u;
-          threadgroup bfloat* a_ptr1 = a_ptr0 + 16u * 32u;
-          device bfloat* b_ptr = w_base + ulong((ky * 3u + kx) * p.C_in + ci);
-          auto tA0 = tensor(a_ptr0, extents<int, 32, 16>(), array<int, 2>{1, 32});
-          auto tA1 = tensor(a_ptr1, extents<int, 32, 16>(), array<int, 2>{1, 32});
-          auto tB = tensor(b_ptr, extents<int, 32, 32>(), array<int, 2>{1, w_row_stride});
-          op.run(tA0, tB, acc0);
-          op.run(tA1, tB, acc1);
+          for (uint kx = 0u; kx < 3u; ++kx) {
+            threadgroup bfloat* a_ptr0 = tg_halo + ((sg_y + ky) * kHW + kx) * 32u;
+            threadgroup bfloat* a_ptr1 = a_ptr0 + 16u * 32u;
+            device bfloat* b_ptr = w_base + ulong((ky * 3u + kx) * p.C_in + ci);
+            auto tA0 = tensor(a_ptr0, extents<int, 32, 16>(), array<int, 2>{1, 32});
+            auto tB = tensor(b_ptr, extents<int, 32, 32>(), array<int, 2>{1, w_row_stride});
+            op.run(tA0, tB, acc0);
+            if (has_right) {
+              auto tA1 = tensor(a_ptr1, extents<int, 32, 16>(), array<int, 2>{1, 32});
+              op.run(tA1, tB, acc1);
+            }
+          }
+        }
+      } else {
+        const int c_rem_i = int(c_rem);
+        const int oc_rem_i = int(oc_rem);
+#pragma unroll
+        for (uint ky = 0u; ky < 3u; ++ky) {
+#pragma unroll
+          for (uint kx = 0u; kx < 3u; ++kx) {
+            threadgroup bfloat* a_ptr0 = tg_halo + ((sg_y + ky) * kHW + kx) * 32u;
+            threadgroup bfloat* a_ptr1 = a_ptr0 + 16u * 32u;
+            device bfloat* b_ptr = w_base + ulong((ky * 3u + kx) * p.C_in + ci);
+            auto tA0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+                a_ptr0, dextents<int, 2>{c_rem_i, 16}, array<int, 2>{1, 32});
+            auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                b_ptr, dextents<int, 2>{c_rem_i, oc_rem_i}, array<int, 2>{1, w_row_stride});
+            op.run(tA0, tB, acc0);
+            if (has_right) {
+              auto tA1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+                  a_ptr1, dextents<int, 2>{c_rem_i, 16}, array<int, 2>{1, 32});
+              op.run(tA1, tB, acc1);
+            }
+          }
         }
       }
     }
@@ -546,8 +683,19 @@ qwen_image_conv2d_3x3_nax_bf16(
   }
 
   if (active) {
-    qwen_vae_store_row16_vec4(acc0, out, bias, residual, p, b, oh0 + sg_y, ow0, oc0, lane);
-    qwen_vae_store_row16_vec4(acc1, out, bias, residual, p, b, oh0 + sg_y, ow0 + 16u, oc0, lane);
+    if (full_oc) {
+      qwen_vae_store_row16_vec4<true>(acc0, out, bias, residual, p, b, oh0 + sg_y, ow0, oc0, lane);
+      if (has_right) {
+        qwen_vae_store_row16_vec4<true>(
+            acc1, out, bias, residual, p, b, oh0 + sg_y, ow0 + 16u, oc0, lane);
+      }
+    } else {
+      qwen_vae_store_row16_vec4<false>(acc0, out, bias, residual, p, b, oh0 + sg_y, ow0, oc0, lane);
+      if (has_right) {
+        qwen_vae_store_row16_vec4<false>(
+            acc1, out, bias, residual, p, b, oh0 + sg_y, ow0 + 16u, oc0, lane);
+      }
+    }
   }
 }
 
@@ -706,24 +854,48 @@ qwen_image_conv2d_3x3_small_out_nax_bf16(
   }
 
   for (uint ci = 0u; ci < p.C_in; ci += 32u) {
-    qwen_vae_load_halo_8x34_c32(x, tg_halo, p, b, int(oh0), int(ow0), ci, tid);
+    const uint c_rem = min(32u, p.C_in - ci);
+    qwen_vae_load_halo_8x34_c32(x, tg_halo, p, b, int(oh0), int(ow0), ci, c_rem, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (active) {
+      if (c_rem == 32u) {
 #pragma unroll
-      for (uint ky = 0u; ky < 3u; ++ky) {
+        for (uint ky = 0u; ky < 3u; ++ky) {
 #pragma unroll
-        for (uint kx = 0u; kx < 3u; ++kx) {
-          threadgroup bfloat* a_ptr0 = tg_halo + ((sg + ky) * kHW + kx) * 32u;
-          threadgroup bfloat* a_ptr1 = a_ptr0 + 16u * 32u;
-          device bfloat* b_ptr = w_base + ulong((ky * 3u + kx) * p.C_in + ci);
-          auto tA0 = tensor(a_ptr0, extents<int, 32, 16>(), array<int, 2>{1, 32});
-          auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
-              b_ptr, dextents<int, 2>{32, c_out_i}, array<int, 2>{1, w_row_stride});
-          op.run(tA0, tB, acc0);
-          if (has_right) {
-            auto tA1 = tensor(a_ptr1, extents<int, 32, 16>(), array<int, 2>{1, 32});
-            op.run(tA1, tB, acc1);
+          for (uint kx = 0u; kx < 3u; ++kx) {
+            threadgroup bfloat* a_ptr0 = tg_halo + ((sg + ky) * kHW + kx) * 32u;
+            threadgroup bfloat* a_ptr1 = a_ptr0 + 16u * 32u;
+            device bfloat* b_ptr = w_base + ulong((ky * 3u + kx) * p.C_in + ci);
+            auto tA0 = tensor(a_ptr0, extents<int, 32, 16>(), array<int, 2>{1, 32});
+            auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                b_ptr, dextents<int, 2>{32, c_out_i}, array<int, 2>{1, w_row_stride});
+            op.run(tA0, tB, acc0);
+            if (has_right) {
+              auto tA1 = tensor(a_ptr1, extents<int, 32, 16>(), array<int, 2>{1, 32});
+              op.run(tA1, tB, acc1);
+            }
+          }
+        }
+      } else {
+        const int c_rem_i = int(c_rem);
+#pragma unroll
+        for (uint ky = 0u; ky < 3u; ++ky) {
+#pragma unroll
+          for (uint kx = 0u; kx < 3u; ++kx) {
+            threadgroup bfloat* a_ptr0 = tg_halo + ((sg + ky) * kHW + kx) * 32u;
+            threadgroup bfloat* a_ptr1 = a_ptr0 + 16u * 32u;
+            device bfloat* b_ptr = w_base + ulong((ky * 3u + kx) * p.C_in + ci);
+            auto tA0 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+                a_ptr0, dextents<int, 2>{c_rem_i, 16}, array<int, 2>{1, 32});
+            auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                b_ptr, dextents<int, 2>{c_rem_i, c_out_i}, array<int, 2>{1, w_row_stride});
+            op.run(tA0, tB, acc0);
+            if (has_right) {
+              auto tA1 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(
+                  a_ptr1, dextents<int, 2>{c_rem_i, 16}, array<int, 2>{1, 32});
+              op.run(tA1, tB, acc1);
+            }
           }
         }
       }

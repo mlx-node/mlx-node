@@ -12,12 +12,16 @@ use napi::bindgen_prelude::*;
 use crate::array::{DType, MxArray};
 
 use super::vae::{AutoencoderKLQwenImage, unpack_latents_nhwc};
+use super::vae_21::{AutoencoderKLQwenImage21, unpack_latents_21_nhwc};
 
 /// Rejection text of a cancelled `generate()` / `edit()`.
 pub const CANCELLED_MESSAGE: &str = "Image generation cancelled";
 
-/// Longest side of a step preview, in VAE latent cells (8 px each).
+/// Longest side of a v1 step preview, in VAE latent cells (8 px each; 48 * 8 = 384 px).
 pub const PREVIEW_LATENT_SIDE: usize = 48;
+
+/// Longest side of a Qwen-Image 2.1 step preview, in VAE latent cells (16 px each; 24 * 16 = 384 px).
+pub const PREVIEW_LATENT_SIDE_21: usize = 24;
 
 /// Longest side of a result's JPEG thumbnail in pixels.
 pub const THUMBNAIL_SIDE: u32 = 768;
@@ -83,18 +87,26 @@ impl QwenImageRun {
 }
 
 /// `(rows, columns)` of a preview in latent cells: the shape of the picture, its
-/// longest side at most [`PREVIEW_LATENT_SIDE`], never larger than the source.
-pub fn preview_latent_dims(h_lat: usize, w_lat: usize) -> (usize, usize) {
+/// longest side at most `max_side`, never larger than the source.
+pub fn preview_latent_dims_with_max(h_lat: usize, w_lat: usize, max_side: usize) -> (usize, usize) {
     let longest = h_lat.max(w_lat);
-    if longest <= PREVIEW_LATENT_SIDE {
+    if longest <= max_side || max_side == 0 {
         return (h_lat, w_lat);
     }
-    let fit = |side: usize| {
-        ((side * PREVIEW_LATENT_SIDE) as f64 / longest as f64)
-            .round()
-            .max(1.0) as usize
-    };
+    let fit = |side: usize| ((side * max_side) as f64 / longest as f64).round().max(1.0) as usize;
     (fit(h_lat), fit(w_lat))
+}
+
+/// `(rows, columns)` of a v1 preview in latent cells: the shape of the picture, its
+/// longest side at most [`PREVIEW_LATENT_SIDE`], never larger than the source.
+pub fn preview_latent_dims(h_lat: usize, w_lat: usize) -> (usize, usize) {
+    preview_latent_dims_with_max(h_lat, w_lat, PREVIEW_LATENT_SIDE)
+}
+
+/// `(rows, columns)` of a Qwen-Image 2.1 preview in latent cells: the shape of the picture, its
+/// longest side at most [`PREVIEW_LATENT_SIDE_21`], never larger than the source.
+pub fn preview_latent_dims_21(h_lat: usize, w_lat: usize) -> (usize, usize) {
+    preview_latent_dims_with_max(h_lat, w_lat, PREVIEW_LATENT_SIDE_21)
 }
 
 /// Row-major `[out, input]` matrix that averages `input` cells into `out` cells by overlap.
@@ -148,8 +160,68 @@ pub(super) fn build_preview(
         .astype(DType::Uint8)
 }
 
-/// Encode an evaluated [`build_preview`] array.
-pub(super) fn encode_preview(rgb: &MxArray) -> Result<QwenImagePreview> {
+/// Lazy `[1, h, w, 3]` uint8 preview of the clean Qwen-Image 2.1 picture that `noise_pred`
+/// implies at `sigma`: `x0 = x_sigma - sigma * pred`, unpacked to `[1, H/16, W/16, 64]`,
+/// area-downsampled to at most [`PREVIEW_LATENT_SIDE_21`] latent cells on its longest side,
+/// decoded to RGBA in `[-1, 1]`, composited over white, and quantized to `[0, 255]` RGB uint8
+/// compatible directly with [`encode_preview`].
+pub fn build_preview_21(
+    vae: &AutoencoderKLQwenImage21,
+    latents: &MxArray,
+    noise_pred: &MxArray,
+    sigma: f64,
+    height: u32,
+    width: u32,
+) -> Result<MxArray> {
+    let x0 = latents
+        .astype(DType::Float32)?
+        .sub(&noise_pred.astype(DType::Float32)?.mul_scalar(sigma)?)?;
+    let h_lat = (height / 16) as usize;
+    let w_lat = (width / 16) as usize;
+    let cells = unpack_latents_21_nhwc(&x0, h_lat, w_lat)?;
+    let shape = cells.shape()?;
+    let (h_lat_i, w_lat_i, channels) = (shape[1], shape[2], shape[3]);
+    let (h, w) =
+        preview_latent_dims_with_max(h_lat_i as usize, w_lat_i as usize, PREVIEW_LATENT_SIDE_21);
+    let (h_i, w_i) = (h as i64, w as i64);
+
+    let small = if h_i == h_lat_i && w_i == w_lat_i {
+        cells
+    } else {
+        let rows = MxArray::from_float32(&area_weights(h, h_lat_i as usize), &[h_i, h_lat_i])?;
+        let columns = MxArray::from_float32(&area_weights(w, w_lat_i as usize), &[w_i, w_lat_i])?;
+        columns
+            .matmul(
+                &rows
+                    .matmul(&cells.reshape(&[h_lat_i, w_lat_i * channels])?)?
+                    .reshape(&[h_i, w_lat_i, channels])?,
+            )?
+            .reshape(&[1, h_i, w_i, channels])?
+    };
+
+    let rgba = vae.decode(&small)?.astype(DType::Float32)?;
+    // Composite RGBA in [-1, 1] over white (+1.0) on GPU:
+    //   a01      = clip((alpha + 1.0) * 0.5, 0.0, 1.0)
+    //   rgb_comp = rgb * a01 + (1.0 - a01)
+    let rgb = rgba.slice_axis(3, 0, 3)?.clip(Some(-1.0), Some(1.0))?;
+    let alpha = rgba.slice_axis(3, 3, 4)?;
+    let a01 = alpha
+        .add_scalar(1.0)?
+        .mul_scalar(0.5)?
+        .clip(Some(0.0), Some(1.0))?;
+    let one_minus_a = a01.mul_scalar(-1.0)?.add_scalar(1.0)?;
+    let rgb_comp = rgb.mul(&a01)?.add(&one_minus_a)?;
+
+    rgb_comp
+        .clip(Some(-1.0), Some(1.0))?
+        .add_scalar(1.0)?
+        .mul_scalar(127.5)?
+        .round()?
+        .astype(DType::Uint8)
+}
+
+/// Encode an evaluated [`build_preview`] or [`build_preview_21`] array.
+pub fn encode_preview(rgb: &MxArray) -> Result<QwenImagePreview> {
     let shape = rgb.shape()?;
     let (height, width) = (shape[1] as u32, shape[2] as u32);
     Ok(QwenImagePreview {
@@ -194,6 +266,12 @@ mod tests {
         assert_eq!(preview_latent_dims(160, 90), (48, 27));
         assert_eq!(preview_latent_dims(32, 20), (32, 20));
         assert_eq!(preview_latent_dims(512, 2), (48, 1));
+
+        assert_eq!(preview_latent_dims_21(64, 64), (24, 24));
+        assert_eq!(preview_latent_dims_21(32, 64), (12, 24));
+        assert_eq!(preview_latent_dims_21(64, 32), (24, 12));
+        assert_eq!(preview_latent_dims_21(16, 10), (16, 10));
+        assert_eq!(preview_latent_dims_21(256, 2), (24, 1));
     }
 
     #[test]

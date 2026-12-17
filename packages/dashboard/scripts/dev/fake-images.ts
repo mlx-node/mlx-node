@@ -51,7 +51,7 @@ const SCENARIOS: readonly string[] = [
   'unsupported',
 ];
 
-const MODELS: Record<ImageTask, string> = { create: 'Qwen-Image-2512', edit: 'Qwen-Image-Edit-2511' };
+const MODELS: Record<ImageTask, string> = { create: 'Qwen-Image-2.1', edit: 'Qwen-Image-2.1' };
 const HOUR = 3_600_000;
 const LOAD_MS = 2_000;
 const FINISH_MS = 900;
@@ -106,7 +106,7 @@ const SEEDS: readonly Seed[] = [
   },
   {
     hoursAgo: 1.6,
-    size: [1280, 720],
+    size: [1344, 768],
     versions: [made('greenhouse', 'Inside a glass greenhouse full of ferns, soft fog, wide shot', 5_200, 5_530)],
   },
   {
@@ -305,20 +305,25 @@ export function withFakeImages(runtime: RpcRuntime, env: NodeJS.ProcessEnv = pro
 
   const state = (): ImagesState => {
     const model = (task: ImageTask): ImagesState['models'][ImageTask] => {
-      const missing = parts.filter((part) => part.tasks.includes(task) && !here.has(part.slug));
+      const missing = parts.filter(
+        (part) =>
+          part.tasks.includes(task) &&
+          (!here.has(part.slug) ||
+            (scenario === 'edit-missing' && task === 'edit' && part.slug === 'qwen3-vl-8b-instruct-gguf')),
+      );
       return {
         task,
         name: MODELS[task],
         ready: missing.length === 0,
-        loaded: loaded === task,
+        loaded: missing.length === 0 && loaded !== null,
         missing: missing.map((part) => part.slug),
       };
     };
     return {
       engineRunning,
       supported: scenario !== 'unsupported',
-      minMemoryGb: 32,
-      memoryGb: scenario === 'unsupported' ? 16 : 128,
+      minMemoryGb: 16,
+      memoryGb: scenario === 'unsupported' ? 8 : 128,
       models: { create: model('create'), edit: model('edit') },
       parts: parts.map((part) => ({
         ...part,
@@ -348,7 +353,7 @@ export function withFakeImages(runtime: RpcRuntime, env: NodeJS.ProcessEnv = pro
         width: seed.size[0],
         height: seed.size[1],
         seed: version.seed,
-        steps: 4,
+        steps: 20,
         speed: 'fast',
         model: MODELS[version.kind === 'edit' ? 'edit' : 'create'],
         sourceIds: parent === null ? [] : [parent.id],
@@ -437,7 +442,7 @@ export function withFakeImages(runtime: RpcRuntime, env: NodeJS.ProcessEnv = pro
   function next(): void {
     const job = jobs[0];
     if (job === undefined || timer !== null || job.status !== 'waiting') return;
-    if (loaded === job.task) {
+    if (loaded !== null) {
       draw(job);
       return;
     }
@@ -498,7 +503,7 @@ export function withFakeImages(runtime: RpcRuntime, env: NodeJS.ProcessEnv = pro
       parentId: first?.id ?? null,
       familyId,
       step: 0,
-      totalSteps: speed === 'fast' ? 4 : task === 'edit' ? 40 : 50,
+      totalSteps: speed === 'fast' ? 20 : 40,
       preview: null,
       queuedAt: Date.now(),
       startedAt: null,

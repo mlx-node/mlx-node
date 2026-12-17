@@ -1147,65 +1147,44 @@ describe('the files of the picture models', () => {
     ).toEqual([
       [
         'part',
-        'qwen-image-2512-gguf',
-        'unsloth/Qwen-Image-2512-GGUF',
-        ['qwen-image-2512-Q6_K.gguf'],
-        17_948_936_736,
-        ['create'],
-      ],
-      [
-        'part',
-        'qwen-image-2512-lightning',
-        'lightx2v/Qwen-Image-2512-Lightning',
-        ['Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors'],
-        849_608_296,
-        ['create'],
-      ],
-      [
-        'part',
-        'qwen-image-edit-2511-gguf',
-        'unsloth/Qwen-Image-Edit-2511-GGUF',
-        ['qwen-image-edit-2511-Q6_K.gguf'],
-        17_947_757_152,
-        ['edit'],
-      ],
-      [
-        'part',
-        'qwen-image-edit-2511-lightning',
-        'lightx2v/Qwen-Image-Edit-2511-Lightning',
-        ['Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors'],
-        849_608_296,
-        ['edit'],
-      ],
-      [
-        'part',
-        'qwen2.5-vl-7b-instruct-gguf',
-        'unsloth/Qwen2.5-VL-7B-Instruct-GGUF',
-        ['Qwen2.5-VL-7B-Instruct-Q6_K.gguf', 'mmproj-BF16.gguf'],
-        6_254_197_632 + 1_354_163_040,
+        'qwen-image-2.1-gguf',
+        'unsloth/Qwen-Image-2.1-GGUF',
+        ['qwen-image-2.1-Q8_0.gguf'],
+        7_640_860_384,
         ['create', 'edit'],
       ],
       [
         'part',
-        'qwen-image-2512',
-        'Qwen/Qwen-Image-2512',
+        'qwen3-vl-8b-instruct-gguf',
+        'unsloth/Qwen3-VL-8B-Instruct-GGUF',
+        ['Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', 'mmproj-BF16.gguf'],
+        5_148_699_488 + 1_162_569_280,
+        ['create', 'edit'],
+      ],
+      [
+        'part',
+        'qwen-image-2.1',
+        'Qwen/Qwen-Image-2.1',
         [
           'vae/config.json',
           'vae/diffusion_pytorch_model.safetensors',
-          'tokenizer/vocab.json',
-          'tokenizer/merges.txt',
-          'tokenizer/tokenizer_config.json',
-          'tokenizer/special_tokens_map.json',
-          'tokenizer/added_tokens.json',
+          'transformer/config.json',
+          'scheduler/scheduler_config.json',
+          'processor/vocab.json',
+          'processor/merges.txt',
+          'processor/tokenizer.json',
+          'processor/tokenizer_config.json',
+          'processor/special_tokens_map.json',
+          'processor/added_tokens.json',
         ],
-        expect.any(Number),
+        1_350_989_512,
         ['create', 'edit'],
       ],
     ]);
     const shared = parts.at(-1)!.part.sizeBytes;
-    // The decoder and the small text files, and nothing near the 40 GB of the rest of that repository.
-    expect(shared).toBeGreaterThanOrEqual(253_806_966);
-    expect(shared).toBeLessThan(270_000_000);
+    // The RGBA VAE and the small config/processor files, and nothing near the full transformer/encoder weights.
+    expect(shared).toBeGreaterThanOrEqual(1_300_000_000);
+    expect(shared).toBeLessThan(1_500_000_000);
   });
 
   it('can be downloaded by folder, only where the models run, and in no folder of a chat model', () => {

@@ -29,11 +29,13 @@ use crate::vision::validate::{MAX_IMAGE_BYTES, validate_and_decode_image_bytes_s
 
 use super::config::{FlowMatchSchedulerConfig, QwenImageTransformerConfig, QwenImageVaeConfig};
 use super::lora::LoraCollection;
+use super::pipeline_21::QwenImage21Pipeline;
 use super::run::{QwenImageRun, build_preview, encode_preview, encode_thumbnail};
 use super::scheduler::FlowMatchEulerDiscreteScheduler;
 use super::transformer::{
     QwenImageTransformer, infer_num_layers_from_gguf, known_lora_target_dims,
 };
+use super::transformer_21::is_qwen_image_21_transformer_gguf;
 use super::vae::{AutoencoderKLQwenImage, pack_latents_nhwc, unpack_latents_nhwc};
 
 /// Official `diffusers` prompt template for `Qwen-Image-2512` text-to-image generation.
@@ -102,7 +104,7 @@ pub const MAX_DENOISER_IMAGE_TOKENS: usize = 32_768;
 const ZERO_COND_T_SENTINEL: &str = "__index_timestep_zero__";
 
 /// Mask keeping randomly generated seeds within JavaScript's exact 53-bit safe integer range.
-const JS_SAFE_SEED_MASK: u64 = 0x001F_FFFF_FFFF_FFFF;
+pub(super) const JS_SAFE_SEED_MASK: u64 = 0x001F_FFFF_FFFF_FFFF;
 
 /// Validate that denoising `steps` is within `1..=MAX_INFERENCE_STEPS`.
 pub fn validate_inference_steps(steps: u32) -> Result<()> {
@@ -269,7 +271,11 @@ pub fn validate_ref_image_area(ref_image_area: u32) -> Result<()> {
 
 /// The size of one of `images` references when the caller names no area: 1 MP, or the largest one that leaves room for
 /// the others and `target_tokens` in [`MAX_DENOISER_IMAGE_TOKENS`].
-fn default_reference_size(ratio: f64, images: usize, target_tokens: usize) -> (u32, u32) {
+pub(super) fn default_reference_size(
+    ratio: f64,
+    images: usize,
+    target_tokens: usize,
+) -> (u32, u32) {
     let share = MAX_DENOISER_IMAGE_TOKENS.saturating_sub(target_tokens) / images.max(1);
     let mut area = VAE_IMAGE_AREA;
     loop {
@@ -342,7 +348,7 @@ pub fn calculate_dimensions(target_area: f64, ratio: f64) -> (u32, u32) {
 }
 
 /// `img` turned the way the EXIF orientation of `bytes` says: cameras store a sideways picture and a tag.
-fn upright(mut img: DynamicImage, bytes: &[u8]) -> DynamicImage {
+pub(super) fn upright(mut img: DynamicImage, bytes: &[u8]) -> DynamicImage {
     let orientation = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()
@@ -602,9 +608,9 @@ pub struct QwenImageOutput {
     pub decode_ms: f64,
 }
 
-/// End-to-end Qwen-Image inference pipeline supporting both `Qwen-Image-2512` T2I and
-/// `Qwen-Image-Edit-2511` multi-image editing with optional sequential offload.
-pub struct QwenImagePipeline {
+/// End-to-end Qwen-Image v1 (`Qwen-Image-2512` T2I / `Qwen-Image-Edit-2511`) inference pipeline
+/// with optional sequential offload.
+pub struct QwenImageV1Pipeline {
     config: QwenImagePipelineConfig,
     vae_config: QwenImageVaeConfig,
     scheduler_config: FlowMatchSchedulerConfig,
@@ -619,7 +625,19 @@ pub struct QwenImagePipeline {
     wired: Option<std::sync::Arc<crate::stream::WiredResidency>>,
 }
 
-fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
+enum QwenImagePipelineInner {
+    V1(Box<QwenImageV1Pipeline>),
+    V21(Box<QwenImage21Pipeline>),
+}
+
+/// End-to-end Qwen-Image inference pipeline supporting `Qwen-Image-2512` T2I,
+/// `Qwen-Image-Edit-2511` multi-image editing, and unified `Qwen-Image-2.1`
+/// (auto-detected from the transformer GGUF header) with optional sequential offload.
+pub struct QwenImagePipeline {
+    inner: QwenImagePipelineInner,
+}
+
+pub(super) fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
     if !path.is_file() {
         return Err(Error::new(
             Status::InvalidArg,
@@ -629,7 +647,7 @@ fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
+pub(super) fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
     if !path.is_dir() {
         return Err(Error::new(
             Status::InvalidArg,
@@ -639,7 +657,7 @@ fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_optional_config<T, F>(
+pub(super) fn resolve_optional_config<T, F>(
     explicit: Option<&Path>,
     candidates: &[PathBuf],
     loader: F,
@@ -660,7 +678,7 @@ where
     Ok(None)
 }
 
-fn tokenize_formatted(
+pub(super) fn tokenize_formatted(
     tokenizer: &Tokenizer,
     formatted: &str,
     max_len: Option<usize>,
@@ -879,26 +897,26 @@ struct PreviewTarget<'a> {
 }
 
 /// A submitted denoising step: its latents and, for a watched run, its preview.
-struct SubmittedStep {
-    latents: MxArray,
-    preview: Option<MxArray>,
+pub(super) struct SubmittedStep {
+    pub(super) latents: MxArray,
+    pub(super) preview: Option<MxArray>,
 }
 
 impl SubmittedStep {
-    fn arrays(&self) -> Vec<&MxArray> {
+    pub(super) fn arrays(&self) -> Vec<&MxArray> {
         std::iter::once(&self.latents)
             .chain(self.preview.as_ref())
             .collect()
     }
 
     /// Wait for the step, then report it as `done` of `total`.
-    fn finish(&self, run: &mut QwenImageRun, done: usize, total: usize) -> Result<()> {
+    pub(super) fn finish(&self, run: &mut QwenImageRun, done: usize, total: usize) -> Result<()> {
         MxArray::eval_arrays_with_context(&self.arrays(), "qwen_image_denoise_pipeline_wait")?;
         self.report(run, done, total);
         Ok(())
     }
 
-    fn report(&self, run: &mut QwenImageRun, done: usize, total: usize) {
+    pub(super) fn report(&self, run: &mut QwenImageRun, done: usize, total: usize) {
         if !run.is_watched() {
             return;
         }
@@ -1128,7 +1146,100 @@ fn decode_latents(
 }
 
 impl QwenImagePipeline {
-    /// Load and validate a `QwenImagePipeline`.
+    /// Load and validate a `QwenImagePipeline`, auto-detecting Qwen-Image 2.1 vs Qwen-Image v1
+    /// (`2512` / `Edit-2511`) from the transformer GGUF header.
+    pub fn load(config: QwenImagePipelineConfig) -> Result<Self> {
+        ensure_file_exists(&config.transformer_path, "Transformer GGUF")?;
+        if is_qwen_image_21_transformer_gguf(&config.transformer_path)? {
+            return Ok(Self {
+                inner: QwenImagePipelineInner::V21(Box::new(QwenImage21Pipeline::load(config)?)),
+            });
+        }
+        Ok(Self {
+            inner: QwenImagePipelineInner::V1(Box::new(QwenImageV1Pipeline::load(config)?)),
+        })
+    }
+
+    /// Whether the loaded pipeline is Qwen-Image 2.1 (single-stream DiT + Qwen3-VL + RGBA VAE).
+    pub fn is_v21(&self) -> bool {
+        matches!(self.inner, QwenImagePipelineInner::V21(_))
+    }
+
+    /// Whether the loaded checkpoint supports image editing (`true` for Qwen-Image 2.1 and Edit-2511).
+    pub fn is_edit_model(&self) -> bool {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.is_edit_model(),
+            QwenImagePipelineInner::V21(_) => true,
+        }
+    }
+
+    /// Whether a LoRA adapter is configured for this pipeline.
+    pub fn has_lora(&self) -> bool {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.has_lora(),
+            QwenImagePipelineInner::V21(_) => false,
+        }
+    }
+
+    /// Whether Lightning scheduler mode is enabled.
+    pub fn is_lightning(&self) -> bool {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.is_lightning(),
+            QwenImagePipelineInner::V21(_) => false,
+        }
+    }
+
+    /// Borrow the pipeline configuration.
+    pub fn config(&self) -> &QwenImagePipelineConfig {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.config(),
+            QwenImagePipelineInner::V21(p) => p.config(),
+        }
+    }
+
+    /// Run text-to-image generation.
+    pub fn generate(&mut self, params: QwenImageGenerateParams) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.generate(params),
+            QwenImagePipelineInner::V21(p) => p.generate(params),
+        }
+    }
+
+    /// [`Self::generate`] that reports each step to `run` and stops when `run` is cancelled.
+    pub fn generate_with(
+        &mut self,
+        params: QwenImageGenerateParams,
+        run: &mut QwenImageRun,
+    ) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.generate_with(params, run),
+            QwenImagePipelineInner::V21(p) => p.generate_with(params, run),
+        }
+    }
+
+    /// Run multi-image editing.
+    pub fn edit(&mut self, params: QwenImageEditParams) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.edit(params),
+            QwenImagePipelineInner::V21(p) => p.edit(params),
+        }
+    }
+
+    /// [`Self::edit`] that reports each step to `run` and stops when `run` is cancelled.
+    pub fn edit_with(
+        &mut self,
+        params: QwenImageEditParams,
+        run: &mut QwenImageRun,
+    ) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.edit_with(params, run),
+            QwenImagePipelineInner::V21(p) => p.edit_with(params, run),
+        }
+    }
+}
+
+impl QwenImageV1Pipeline {
+    /// Load and validate a `QwenImageV1Pipeline`.
     ///
     /// Even when `config.offload == true`, validates all checkpoint paths, loads the
     /// tokenizer and JSON configs, and inspects GGUF headers (detecting Edit-2511's

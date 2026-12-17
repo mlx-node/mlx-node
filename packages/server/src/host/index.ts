@@ -763,7 +763,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
           model: entry.name,
           modelType: 'qwen_image',
           capability: 'image',
-          path: (entry.files.createTransformer ?? entry.files.editTransformer)!,
+          path: entry.files.transformer!,
         },
         () => (opts.loadImagePipeline ?? loadImagePipeline)(entry, speed, offload),
       ),

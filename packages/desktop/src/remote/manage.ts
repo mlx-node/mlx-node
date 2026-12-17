@@ -77,6 +77,9 @@ function isSlug(value: unknown): value is string {
  * only: it starts none of these downloads and sees none of them in the list.
  */
 export const PICTURE_PART_FOLDERS: ReadonlySet<string> = new Set([
+  'qwen-image-2.1-gguf',
+  'qwen3-vl-8b-instruct-gguf',
+  'qwen-image-2.1',
   'qwen-image-2512-gguf',
   'qwen-image-2512-lightning',
   'qwen-image-edit-2511-gguf',

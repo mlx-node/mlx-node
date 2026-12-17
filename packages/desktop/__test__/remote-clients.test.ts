@@ -291,7 +291,7 @@ describe('Mode 2: createRemoteEngineProxy', () => {
           { id: 'qwen3-tts-0.6b', modality: 'audio', task: 'tts', model_family: 'qwen3-tts' },
           { id: 'harrier-rerank', modality: 'text', task: 'rerank', model_family: 'harrier' },
           { id: 'audio-only-model', modality: 'audio' },
-          { id: 'Qwen-Image-2512', modality: 'image', task: 'text-to-image' },
+          { id: 'Qwen-Image-2.1', modality: 'image', task: 'text-to-image' },
           { id: 'qwen3-32b-4bit', model_family: 'qwen3', supports_images: true },
           { id: 'clairic-extractor', model_family: 'clairic', kind: 'decision' },
         ],

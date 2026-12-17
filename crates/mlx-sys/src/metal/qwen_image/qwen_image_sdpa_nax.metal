@@ -1,16 +1,22 @@
-// AOT Metal 4 NAX Bidirectional FlashAttention for Qwen-Image VAE MidBlock (D=384)
+// AOT Metal 4 NAX Bidirectional FlashAttention for Qwen-Image VAE MidBlock (D=384, D=768, D=1152)
 // Compiled into `paged_attn.metallib` with `-x metal -std=metal4.0 -O3 -mmacosx-version-min=<target>` (0 JIT).
 // Standalone pure Metal 4 (zero MLX headers); gated on Apple10+ NAX at runtime.
 //
-// Kernel:
+// Kernels:
 //   - `qwen_image_sdpa_d384_nax_bf16`:
-//     Bidirectional FlashAttention, D = 384 (VAE MidBlock L=16384/27556, arbitrary B/H/H_kv),
-//     BF16 Q/K/V in BHSD [B, H(_kv), S, 384], writes BHSD [B, H, Q_len, 384] (out_bshd == 0)
-//     or BSHD [B, Q_len, H * 384] (out_bshd != 0).
-//     Grid: (ceil(Q_len / 32), H, B), TG: (192, 1, 1) (6 simdgroups = 2 Q-groups x 3 D-groups, BQ=32, BK=32).
-//     - Eliminates the O(N^2) attention score matrix (537 MB at 1024^2, 1.52 GB at 1328^2).
-//     - Splits D=384 across 3 simdgroups (128 cols each) so every SG keeps O in 64 floats/lane
-//       with zero register spills and zero redundant QK/PV FLOPs (12 KiB S_tg cross-SG reduction).
+//     Bidirectional FlashAttention, D = 384 (v1 VAE MidBlock),
+//     Grid: (ceil(Q_len / 32), H, B), TG: (192, 1, 1) (6 SGs = 2 Q-groups x 3 D-groups, BQ=32, BK=32, 12 KiB TG).
+//   - `qwen_image_sdpa_d768_nax_bf16`:
+//     Bidirectional FlashAttention, D = 768 (v2.1 VAE encoder MidBlock),
+//     Grid: (ceil(Q_len / 16), H, B), TG: (192, 1, 1) (6 SGs = 1 Q-group x 6 D-groups, BQ=16, BK=32, 12 KiB TG).
+//   - `qwen_image_sdpa_d1152_nax_bf16`:
+//     Bidirectional FlashAttention, D = 1152 (v2.1 VAE decoder MidBlock),
+//     Grid: (ceil(Q_len / 16), H, B), TG: (288, 1, 1) (9 SGs = 1 Q-group x 9 D-groups, BQ=16, BK=32, 18 KiB TG).
+//
+// All variants take BF16 Q/K/V in BHSD [B, H(_kv), S, D], write BHSD [B, H, Q_len, D]
+// (out_bshd == 0) or BSHD [B, Q_len, H * D] (out_bshd != 0), split D across kDGroups
+// simdgroups (128 cols each) so every SG keeps O in 64 floats/lane with zero register spills
+// and bank-conflict-free S_tg cross-SG reduction.
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_simdgroup>
@@ -38,27 +44,21 @@ namespace {
 
 constant constexpr float kSdpaNegInf = -3.402823466e+38f;
 
-} // namespace
-
-// ============================================================================
-// Bidirectional Metal 4 NAX FlashAttention — D = 384 (VAE MidBlock)
-// Grid: (ceil(Q_len / 32), H, B), TG: (192, 1, 1) (6 SGs = 2 Q-groups x 3 D-groups)
-// ============================================================================
-
-[[kernel, max_total_threads_per_threadgroup(192)]] void
-qwen_image_sdpa_d384_nax_bf16(
-    const device bfloat* Q [[buffer(0)]],
-    const device bfloat* K [[buffer(1)]],
-    const device bfloat* V [[buffer(2)]],
-    device bfloat* O [[buffer(3)]],
-    constant QwenImageSdpaNaxParams& p [[buffer(4)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <int kD, uint kQGroups, uint kDGroups>
+__attribute__((always_inline)) inline void qwen_image_sdpa_nax_impl(
+    const device bfloat* Q,
+    const device bfloat* K,
+    const device bfloat* V,
+    device bfloat* O,
+    constant QwenImageSdpaNaxParams& p,
+    threadgroup float* S_tg,
+    uint3 tgid,
+    uint sg,
+    uint lane) {
+  static_assert(kD == int(kDGroups * 128u), "kD must equal kDGroups * 128");
   constexpr int kSgQ = 16;
-  constexpr int kBQ = 32;
+  constexpr int kBQ = int(kQGroups) * kSgQ;
   constexpr int kBK = 32;
-  constexpr int kD = 384;
 
   const uint q_tg_base = tgid.x * uint(kBQ);
   const uint h = tgid.y;
@@ -67,12 +67,8 @@ qwen_image_sdpa_d384_nax_bf16(
     return;
   }
 
-  // 2 Q-groups x 3 D-groups x 512 floats (16 elems x 32 lanes) = 12,288 B.
-  // Indexed as [qm][dm][elem * 32 + lane] -> zero TG bank conflicts across 32 lanes.
-  threadgroup float S_tg[2 * 3 * 512];
-
-  const uint qm = sg / 3u;      // 0 or 1
-  const uint dm = sg - qm * 3u; // 0, 1, or 2
+  const uint qm = (kQGroups == 1u) ? 0u : (sg / kDGroups);
+  const uint dm = (kQGroups == 1u) ? sg : (sg - qm * kDGroups);
   const uint q_base = q_tg_base + qm * uint(kSgQ);
   const bool active_q = (q_base < p.Q_len);
   const uint q_rows = active_q ? min(uint(kSgQ), p.Q_len - q_base) : 0u;
@@ -120,7 +116,7 @@ qwen_image_sdpa_d384_nax_bf16(
   const float scale2 = p.scale_log2e;
   const uint nk_aligned = p.KV_len / uint(kBK);
   const uint kv_rem = p.KV_len - nk_aligned * uint(kBK);
-  const uint qm_base = qm * (3u * 512u);
+  const uint qm_base = qm * (kDGroups * 512u);
   const uint sg_base = qm_base + dm * 512u;
 
   for (uint kb = 0u; kb < nk_aligned; ++kb) {
@@ -166,8 +162,11 @@ qwen_image_sdpa_d384_nax_bf16(
 #pragma unroll
       for (ushort i = 0; i < 16; ++i) {
         const uint off = uint(i) * 32u + lane;
-        const float sv =
-            (S_tg[qm_base + off] + S_tg[qm_base + 512u + off]) + S_tg[qm_base + 1024u + off];
+        float sv = S_tg[qm_base + off];
+#pragma unroll
+        for (uint d = 1u; d < kDGroups; ++d) {
+          sv += S_tg[qm_base + d * 512u + off];
+        }
         s0[i] = sv;
         const uint rs = (uint(i) >> 2u) & 1u;
         tmax[rs] = max(tmax[rs], sv);
@@ -231,7 +230,7 @@ qwen_image_sdpa_d384_nax_bf16(
       pv_op.run(p0, v2, o2);
       pv_op.run(p0, v3, o3);
     }
-    // Unconditional barrier across all 6 simdgroups: guarantees S_tg reads completed
+    // Unconditional barrier across all simdgroups: guarantees S_tg reads completed
     // before the next kb iteration (or peeled kv_rem tail) overwrites S_tg.
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -275,9 +274,14 @@ qwen_image_sdpa_d384_nax_bf16(
       for (ushort i = 0; i < 16; ++i) {
         const uint off = uint(i) * 32u + lane;
         const bool oob = uint(s0.get_multidimensional_index(i)[0]) >= kv_rem;
-        const float sv = oob
-            ? kSdpaNegInf
-            : ((S_tg[qm_base + off] + S_tg[qm_base + 512u + off]) + S_tg[qm_base + 1024u + off]);
+        float sv = kSdpaNegInf;
+        if (!oob) {
+          sv = S_tg[qm_base + off];
+#pragma unroll
+          for (uint d = 1u; d < kDGroups; ++d) {
+            sv += S_tg[qm_base + d * 512u + off];
+          }
+        }
         s0[i] = sv;
         const uint rs = (uint(i) >> 2u) & 1u;
         tmax[rs] = max(tmax[rs], sv);
@@ -376,4 +380,66 @@ qwen_image_sdpa_d384_nax_bf16(
       O_base[row_off + ulong(c + 96u)] = bfloat(o3[i] * il);
     }
   }
+}
+
+} // namespace
+
+// ============================================================================
+// Bidirectional Metal 4 NAX FlashAttention — D = 384 (v1 VAE MidBlock)
+// Grid: (ceil(Q_len / 32), H, B), TG: (192, 1, 1) (6 SGs = 2 Q-groups x 3 D-groups)
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(192)]] void
+qwen_image_sdpa_d384_nax_bf16(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* K [[buffer(1)]],
+    const device bfloat* V [[buffer(2)]],
+    device bfloat* O [[buffer(3)]],
+    constant QwenImageSdpaNaxParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  // 2 Q-groups x 3 D-groups x 512 floats = 12,288 B.
+  threadgroup float S_tg[2u * 3u * 512u];
+  qwen_image_sdpa_nax_impl<384, 2u, 3u>(Q, K, V, O, p, S_tg, tgid, sg, lane);
+}
+
+// ============================================================================
+// Bidirectional Metal 4 NAX FlashAttention — D = 768 (v2.1 VAE Encoder MidBlock)
+// Grid: (ceil(Q_len / 16), H, B), TG: (192, 1, 1) (6 SGs = 1 Q-group x 6 D-groups)
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(192)]] void
+qwen_image_sdpa_d768_nax_bf16(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* K [[buffer(1)]],
+    const device bfloat* V [[buffer(2)]],
+    device bfloat* O [[buffer(3)]],
+    constant QwenImageSdpaNaxParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  // 1 Q-group x 6 D-groups x 512 floats = 12,288 B.
+  threadgroup float S_tg[1u * 6u * 512u];
+  qwen_image_sdpa_nax_impl<768, 1u, 6u>(Q, K, V, O, p, S_tg, tgid, sg, lane);
+}
+
+// ============================================================================
+// Bidirectional Metal 4 NAX FlashAttention — D = 1152 (v2.1 VAE Decoder MidBlock)
+// Grid: (ceil(Q_len / 16), H, B), TG: (288, 1, 1) (9 SGs = 1 Q-group x 9 D-groups)
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(288)]] void
+qwen_image_sdpa_d1152_nax_bf16(
+    const device bfloat* Q [[buffer(0)]],
+    const device bfloat* K [[buffer(1)]],
+    const device bfloat* V [[buffer(2)]],
+    device bfloat* O [[buffer(3)]],
+    constant QwenImageSdpaNaxParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  // 1 Q-group x 9 D-groups x 512 floats = 18,432 B.
+  threadgroup float S_tg[1u * 9u * 512u];
+  qwen_image_sdpa_nax_impl<1152, 1u, 9u>(Q, K, V, O, p, S_tg, tgid, sg, lane);
 }

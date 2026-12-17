@@ -25,7 +25,7 @@ export const IMAGES = {
 
   run: {
     waiting: 'Waiting',
-    loading: { create: 'Loading the model', edit: 'Loading the edit model' } satisfies Record<ImageTask, string>,
+    loading: { create: 'Loading the model', edit: 'Loading the model' } satisfies Record<ImageTask, string>,
     step: 'Step {step} of {total}',
     finishing: 'Finishing',
     drawing: 'Drawing',
@@ -69,7 +69,7 @@ export const IMAGES = {
     sameShapeNote: 'About 1 megapixel',
     speeds: {
       fast: { label: 'Fast', note: '{steps} steps. Good for most pictures.' },
-      fine: { label: 'Fine', note: '{steps} steps. The full model, for small text and detail.' },
+      fine: { label: 'Fine', note: '{steps} steps. More detail, for small text and fine edges.' },
     } satisfies Record<ImageSpeed, { label: string; note: string }>,
     seed: 'Seed',
     seedNew: 'New each time',
@@ -156,6 +156,7 @@ export const IMAGES = {
     steps: 'Steps',
     seed: 'Seed',
     model: 'Model',
+    license: 'License',
     noPrompt: 'This is a picture you gave.',
     stepsValue: '{steps} · {speed}',
     before: 'Before',
@@ -198,12 +199,14 @@ export const IMAGES = {
     title: 'Make pictures on this Mac',
     text: 'Write what you want to see, then say what to change. Your prompts and pictures stay on this Mac.',
     choose: 'What to download',
+    both: 'Make and change pictures',
     create: 'Make pictures from words',
     edit: 'Change and combine pictures',
     shares: '{model}, shares {size} with the first model',
     adds: '+{size}',
     download: 'Download {size}',
-    memory: 'Needs about 26 GB of memory while it draws. This Mac has {gb} GB.',
+    memory: 'Needs about 15 GB of memory while it draws. This Mac has {gb} GB.',
+    bothBar: 'Make and change pictures',
     createBar: 'Make pictures',
     editBar: 'Change pictures',
     next: 'Next',
@@ -219,6 +222,8 @@ export const IMAGES = {
   drawer: {
     title: 'Picture models',
     description: 'The two models share their text encoder and other parts.',
+    descriptionUnified: 'One model makes pictures from words and changes or combines them.',
+    taskUnified: 'Makes, changes and combines pictures',
     tasks: { create: 'Makes pictures from words', edit: 'Changes and combines pictures' } satisfies Record<
       ImageTask,
       string
@@ -240,6 +245,19 @@ export const IMAGES = {
     partShared: 'used by both',
     partHere: 'On this device',
     folder: 'Pictures are saved in',
+  },
+
+  license: {
+    region: 'Model license',
+    qwenTitle: 'Qwen Research License',
+    nonCommercial: 'Non-commercial',
+    qwenSummary: 'For research and evaluation only. Commercial use needs a separate license from Qwen.',
+    qwenFootnote:
+      'Downloading or using {model} accepts the Qwen Research License Agreement. Copyright (c) 2026 Hangzhou Tongyi Laboratory Technology Co., Ltd.',
+    composer: '{model} is for non-commercial research and evaluation only.',
+    read: 'Read license',
+    shortLink: '{tag} license',
+    readLabel: 'Read the {title} on Hugging Face',
   },
 
   palette: {

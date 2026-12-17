@@ -33,6 +33,23 @@
 //      with 16-lane half-warps / 8 pixels/TG for C <= 128, C % 8 == 0).
 //   8. `qwen_image_{bf16,f16,f32}_to_rgb_u8`:
 //      Fused non-finite->0 + clamp[-1, 1] + (v + 1) * 127.5 + rint + u8 store for VAE PNG export.
+//   9. `qwen_image_21_ln_mod_{bf16,f16,f32}`, `qwen_image_21_ln_mod_4096_bf16`,
+//      & `qwen_image_21_ln_mod_4096_i8_bf16`:
+//      Qwen-Image-2.1 scale-only AdaLN + LayerNorm (`LayerNorm(x, eps) * (1 + scale)`, NO shift)
+//      with optional `prefix_len` (`s < prefix_len` uses `scale_0`). `_4096_i8_bf16` fuses
+//      per-64 symmetric INT8 quantization across 4-lane quads (0 extra barriers).
+//  10. `qwen_image_21_tanh_gated_add_ln_mod_{bf16,f16,f32}`,
+//      `qwen_image_21_tanh_gated_add_ln_mod_4096_bf16`,
+//      & `qwen_image_21_tanh_gated_add_ln_mod_4096_i8_bf16`:
+//      Qwen-Image-2.1 `h = x + tanh(gate) * delta` + optional scale-only AdaLN + LayerNorm
+//      (+ optional per-64 INT8 quantize in `_4096_i8_bf16`) with `prefix_len` semantics.
+//  11. `qwen_image_21_qkv_norm_rope_{bf16,f16,f32}`:
+//      0-barrier single-stream QKV split + QK RMSNorm + interleaved FP32 3D RoPE + BHSD +
+//      optional prefix KV splice `[B, H, S_prefix + S, D]`.
+//  12. `qwen_image_21_bhsd_to_i8_bf16`:
+//      0-barrier, 0-TG-mem SDPA BHSD `[1, H, S, 128]` -> per-64 INT8 `(xq [M_pad, H*128], x_sa [H*2, M_pad])`.
+//  13. `qwen_image_21_lm_qk_norm_mrope_{bf16,f16,f32}`:
+//      0-barrier Qwen3-VL LM split Q/K/V + per-head QK-RMSNorm + half-split FP32 M-RoPE -> BHSD.
 
 #pragma clang fp reassociate(off)
 
@@ -149,6 +166,90 @@ struct QwenImageVaeRmsNormSiluParams {
 // sizeof = 8 bytes
 struct QwenImageToRgbU8Params {
   ulong count; // total scalar elements (e.g. H * W * 3)
+};
+
+// sizeof = 32 bytes
+struct QwenImage21LnModParams {
+  uint  B;           // batch size (>= 1)
+  uint  S;           // sequence length per batch item (>= 1)
+  uint  prefix_len;  // prefix cutoff (tokens s < prefix_len use scale_0)
+  uint  C;           // hidden dim (>= 1; == 4096 for `_4096_bf16`)
+  uint  has_prefix;  // 0 or 1
+  uint  batch_flags; // bit0: scale_t batched, bit1: scale_0 batched
+  float eps;
+  uint  _pad0;
+};
+
+// sizeof = 32 bytes
+struct QwenImage21LnMod4096I8Params {
+  uint  S;           // actual sequence length (>= 1, B == 1, C == 4096)
+  uint  M_pad;       // ((S + 31) / 32) * 32
+  uint  prefix_len;  // prefix cutoff (tokens s < prefix_len use scale_0)
+  uint  has_prefix;  // 0 or 1
+  uint  emit_m_out;  // 0 = skip writing BF16 out_m, non-zero = write out_m
+  float eps;
+  uint  _pad0;
+  uint  _pad1;
+};
+
+// sizeof = 48 bytes
+struct QwenImage21TanhGatedAddLnModParams {
+  uint  B;           // batch size (>= 1)
+  uint  S;           // sequence length per batch item (>= 1)
+  uint  prefix_len;  // prefix cutoff (tokens s < prefix_len use *_0)
+  uint  C;           // hidden dim (>= 1; == 4096 for `_4096_bf16`)
+  uint  has_prefix;  // 0 or 1
+  uint  emit_h_out;  // 0 or 1
+  uint  emit_norm;   // 0 or 1
+  uint  batch_flags; // bit0: gate_t, bit1: gate_0, bit2: scale_t, bit3: scale_0
+  float eps;
+  uint  _pad0;
+  uint  _pad1;
+  uint  _pad2;
+};
+
+// sizeof = 32 bytes
+struct QwenImage21TanhGatedAddLnMod4096I8Params {
+  uint  S;           // actual sequence length (>= 1, B == 1, C == 4096)
+  uint  M_pad;       // ((S + 31) / 32) * 32
+  uint  prefix_len;  // prefix cutoff (tokens s < prefix_len use *_0)
+  uint  has_prefix;  // 0 or 1
+  uint  emit_h_out;  // 0 or 1
+  uint  emit_m_out;  // 0 or 1
+  float eps;
+  uint  _pad0;
+};
+
+// sizeof = 32 bytes
+struct QwenImage21QkvNormRopeParams {
+  uint  B;
+  uint  H;
+  uint  D;
+  uint  S;
+  uint  S_prefix;
+  float eps;
+  uint  _pad0;
+  uint  _pad1;
+};
+
+// sizeof = 16 bytes
+struct QwenImage21BhsdToI8Params {
+  uint H;
+  uint S;
+  uint M_pad;
+  uint _pad0;
+};
+
+// sizeof = 32 bytes
+struct QwenImage21LmQkNormMropeParams {
+  uint  B;
+  uint  L;
+  uint  H_q;
+  uint  H_kv;
+  uint  D;
+  uint  cos_batched;
+  uint  cos_row_stride;
+  float eps;
 };
 
 // ============================================================================
@@ -309,6 +410,87 @@ inline void qwen_image_quantize_8lane_bf8(
             int(clamp(rint(fhi.w * inv), -127.0f, 127.0f)))
       : char4(0);
   xq_out = uint2(as_type<uint>(qlo), as_type<uint>(qhi));
+  sa_bits_out = any_nf ? 0x7fc00000u : as_type<uint>(scale);
+}
+
+// Per-64 symmetric INT8 activation quantizer over 4 contiguous lanes x 16 BF16 elements = 64 elems.
+// Matches `qwen4_tiled64_int8_quantize` (Splash `int8_activations.h`) bit-for-bit using only
+// 2 `simd_shuffle_xor(1, 2)` hops and 1 single 16-byte `uint4` store per lane.
+inline void qwen_image_quantize_4lane_bf16(
+    bfloat4 o0,
+    bfloat4 o1,
+    bfloat4 o2,
+    bfloat4 o3,
+    thread uint4& xq_out,
+    thread uint& sa_bits_out) {
+  const ushort4 u0 = as_type<ushort4>(o0);
+  const ushort4 u1 = as_type<ushort4>(o1);
+  const ushort4 u2 = as_type<ushort4>(o2);
+  const ushort4 u3 = as_type<ushort4>(o3);
+  const bool4 nf0 = (u0 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+  const bool4 nf1 = (u1 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+  const bool4 nf2 = (u2 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+  const bool4 nf3 = (u3 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+
+  const float4 f0 = float4(o0);
+  const float4 f1 = float4(o1);
+  const float4 f2 = float4(o2);
+  const float4 f3 = float4(o3);
+  const float a0 = max(
+      max(nf0.x ? 0.0f : fabs(f0.x), nf0.y ? 0.0f : fabs(f0.y)),
+      max(nf0.z ? 0.0f : fabs(f0.z), nf0.w ? 0.0f : fabs(f0.w)));
+  const float a1 = max(
+      max(nf1.x ? 0.0f : fabs(f1.x), nf1.y ? 0.0f : fabs(f1.y)),
+      max(nf1.z ? 0.0f : fabs(f1.z), nf1.w ? 0.0f : fabs(f1.w)));
+  const float a2 = max(
+      max(nf2.x ? 0.0f : fabs(f2.x), nf2.y ? 0.0f : fabs(f2.y)),
+      max(nf2.z ? 0.0f : fabs(f2.z), nf2.w ? 0.0f : fabs(f2.w)));
+  const float a3 = max(
+      max(nf3.x ? 0.0f : fabs(f3.x), nf3.y ? 0.0f : fabs(f3.y)),
+      max(nf3.z ? 0.0f : fabs(f3.z), nf3.w ? 0.0f : fabs(f3.w)));
+
+  float ax = max(max(a0, a1), max(a2, a3));
+  ax = max(ax, simd_shuffle_xor(ax, ushort(1)));
+  ax = max(ax, simd_shuffle_xor(ax, ushort(2)));
+  const float amax = ax;
+
+  uint nf_any = (any(nf0) || any(nf1) || any(nf2) || any(nf3)) ? 1u : 0u;
+  nf_any |= simd_shuffle_xor(nf_any, ushort(1));
+  nf_any |= simd_shuffle_xor(nf_any, ushort(2));
+  const bool any_nf = (nf_any != 0u);
+
+  const bool coded = (!any_nf) && (amax > 0x1p-100f);
+  const float inv = coded ? metal::precise::divide(127.0f, amax) : 0.0f;
+  const float scale = coded ? metal::precise::divide(amax, 127.0f) : 0.0f;
+  const char4 q0 = coded
+      ? char4(
+            int(clamp(rint(f0.x * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f0.y * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f0.z * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f0.w * inv), -127.0f, 127.0f)))
+      : char4(0);
+  const char4 q1 = coded
+      ? char4(
+            int(clamp(rint(f1.x * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f1.y * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f1.z * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f1.w * inv), -127.0f, 127.0f)))
+      : char4(0);
+  const char4 q2 = coded
+      ? char4(
+            int(clamp(rint(f2.x * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f2.y * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f2.z * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f2.w * inv), -127.0f, 127.0f)))
+      : char4(0);
+  const char4 q3 = coded
+      ? char4(
+            int(clamp(rint(f3.x * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f3.y * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f3.z * inv), -127.0f, 127.0f)),
+            int(clamp(rint(f3.w * inv), -127.0f, 127.0f)))
+      : char4(0);
+  xq_out = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
   sa_bits_out = any_nf ? 0x7fc00000u : as_type<uint>(scale);
 }
 
@@ -2757,3 +2939,1381 @@ template [[host_name("qwen_image_f32_to_rgb_u8")]]
 kernel void qwen_image_to_rgb_u8_impl<float, float4>(
     const device float*, device uchar*,
     constant QwenImageToRgbU8Params&, uint, uint);
+
+// ============================================================================
+// 9A. Qwen-Image-2.1 Fast Path: Scale-Only AdaLN + LayerNorm (C == 4096, BF16)
+//     Computes `LayerNorm(x, eps) * (1 + scale)` (NO shift).
+//     Prefix semantics: when `has_prefix != 0`, tokens `s < prefix_len` use `scale_0`.
+//     Grid: (min(S, 1048576), B, 1), TG: (256, 1, 1) (8 SGs x 16 contiguous elems/thread).
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_ln_mod_4096_bf16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* scale_t [[buffer(1)]],
+    const device bfloat* scale_0 [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant QwenImage21LnModParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kVec8PerRow = 512u; // 4096 / 8
+  constexpr float kInvC = 1.0f / 4096.0f;
+
+  const uint b = tgid.y;
+  if (b >= p.B || tgid.x >= p.S) {
+    return;
+  }
+
+  threadgroup float sg_sums[8];
+  threadgroup float sg_vars[8];
+
+  const bool has_prefix = (p.has_prefix != 0u);
+  const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+
+  const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+  const device uint4* sc_t8 =
+      reinterpret_cast<const device uint4*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+  const device uint4* sc_08 =
+      reinterpret_cast<const device uint4*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+  device uint4* out8 = reinterpret_cast<device uint4*>(out);
+
+  const uint i0 = lid * 2u;
+  const uint i1 = i0 + 1u;
+
+  for (uint s = tgid.x; s < p.S; s += tpg.x) {
+    const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(kVec8PerRow);
+    const uint4 ux0 = x8[row_base + ulong(i0)];
+    const uint4 ux1 = x8[row_base + ulong(i1)];
+
+    float4 v0 = float4(as_type<bfloat4>(ux0.xy));
+    float4 v1 = float4(as_type<bfloat4>(ux0.zw));
+    float4 v2 = float4(as_type<bfloat4>(ux1.xy));
+    float4 v3 = float4(as_type<bfloat4>(ux1.zw));
+
+    float sum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w)) +
+        ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+      sg_sums[sgid] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+    const float mean = sum * kInvC;
+
+    v0 -= mean;
+    v1 -= mean;
+    v2 -= mean;
+    v3 -= mean;
+    const float4 s0 = v0 * v0;
+    const float4 s1 = v1 * v1;
+    const float4 s2 = v2 * v2;
+    const float4 s3 = v3 * v3;
+    float vsq = ((s0.x + s0.y) + (s0.z + s0.w)) + ((s1.x + s1.y) + (s1.z + s1.w)) +
+        ((s2.x + s2.y) + (s2.z + s2.w)) + ((s3.x + s3.y) + (s3.z + s3.w));
+    vsq = simd_sum(vsq);
+    if (lane == 0u) {
+      sg_vars[sgid] = vsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+    const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
+
+    const bool use_prefix = has_prefix && (s < p.prefix_len);
+    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
+    const uint4 usc0 = sc8[i0];
+    const uint4 usc1 = sc8[i1];
+
+    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+
+    const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
+    const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
+    const bfloat4 o2 = bfloat4((v2 * inv_std) * sc2);
+    const bfloat4 o3 = bfloat4((v3 * inv_std) * sc3);
+
+    out8[row_base + ulong(i0)] = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    out8[row_base + ulong(i1)] = uint4(as_type<uint2>(o2), as_type<uint2>(o3));
+
+    if (s + tpg.x < p.S) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// ============================================================================
+// 9A-i8. Qwen-Image-2.1 Fast Path: Scale-Only AdaLN + LN + Per-64 INT8 Quantize
+//        (B == 1, C == 4096, BF16)
+//        Grid: (min(M_pad, 1048576), 1, 1), TG: (256, 1, 1) (8 SGs x 16 contiguous elems).
+//        4 consecutive lanes = 64 contiguous elems = 1 exact g64 group (64 groups total).
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_ln_mod_4096_i8_bf16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* scale_t [[buffer(1)]],
+    const device bfloat* scale_0 [[buffer(2)]],
+    device bfloat* out_m [[buffer(3)]],
+    device int8_t* out_xq [[buffer(4)]],
+    device float* out_x_sa [[buffer(5)]],
+    constant QwenImage21LnMod4096I8Params& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kVec8PerRow = 512u;  // 4096 / 8
+  constexpr uint kVec16PerRow = 256u; // 4096 / 16
+  constexpr float kInvC = 1.0f / 4096.0f;
+
+  if (tgid >= p.M_pad) {
+    return;
+  }
+
+  threadgroup float sg_sums[8];
+  threadgroup float sg_vars[8];
+
+  const bool has_prefix = (p.has_prefix != 0u);
+  const bool emit_m = (p.emit_m_out != 0u);
+
+  const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+  const device uint4* sc_t8 = reinterpret_cast<const device uint4*>(scale_t);
+  const device uint4* sc_08 = reinterpret_cast<const device uint4*>(scale_0);
+  device uint4* out_m8 = reinterpret_cast<device uint4*>(out_m);
+  device uint4* xq16 = reinterpret_cast<device uint4*>(out_xq);
+  device uint* sa_out = reinterpret_cast<device uint*>(out_x_sa);
+
+  const uint i0 = lid * 2u;
+  const uint i1 = i0 + 1u;
+  const uint g64 = lid >> 2u; // 0..63
+  const bool is_leader = ((lane & 3u) == 0u);
+  const ulong sa_off = ulong(g64) * ulong(p.M_pad);
+
+  for (uint s = tgid; s < p.M_pad; s += tpg) {
+    if (s >= p.S) {
+      xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = uint4(0u);
+      if (is_leader) {
+        sa_out[sa_off + ulong(s)] = 0u;
+      }
+      continue;
+    }
+
+    const ulong row_base8 = ulong(s) * ulong(kVec8PerRow);
+    const uint4 ux0 = x8[row_base8 + ulong(i0)];
+    const uint4 ux1 = x8[row_base8 + ulong(i1)];
+
+    float4 v0 = float4(as_type<bfloat4>(ux0.xy));
+    float4 v1 = float4(as_type<bfloat4>(ux0.zw));
+    float4 v2 = float4(as_type<bfloat4>(ux1.xy));
+    float4 v3 = float4(as_type<bfloat4>(ux1.zw));
+
+    float sum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w)) +
+        ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+      sg_sums[sgid] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+    const float mean = sum * kInvC;
+
+    v0 -= mean;
+    v1 -= mean;
+    v2 -= mean;
+    v3 -= mean;
+    const float4 s0 = v0 * v0;
+    const float4 s1 = v1 * v1;
+    const float4 s2 = v2 * v2;
+    const float4 s3 = v3 * v3;
+    float vsq = ((s0.x + s0.y) + (s0.z + s0.w)) + ((s1.x + s1.y) + (s1.z + s1.w)) +
+        ((s2.x + s2.y) + (s2.z + s2.w)) + ((s3.x + s3.y) + (s3.z + s3.w));
+    vsq = simd_sum(vsq);
+    if (lane == 0u) {
+      sg_vars[sgid] = vsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+    const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
+
+    const bool use_prefix = has_prefix && (s < p.prefix_len);
+    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
+    const uint4 usc0 = sc8[i0];
+    const uint4 usc1 = sc8[i1];
+
+    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+
+    const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
+    const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
+    const bfloat4 o2 = bfloat4((v2 * inv_std) * sc2);
+    const bfloat4 o3 = bfloat4((v3 * inv_std) * sc3);
+
+    if (emit_m) {
+      out_m8[row_base8 + ulong(i0)] = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+      out_m8[row_base8 + ulong(i1)] = uint4(as_type<uint2>(o2), as_type<uint2>(o3));
+    }
+
+    uint4 xq_val;
+    uint sa_bits;
+    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, xq_val, sa_bits);
+    xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = xq_val;
+    if (is_leader) {
+      sa_out[sa_off + ulong(s)] = sa_bits;
+    }
+
+    if (s + tpg < p.S) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// ============================================================================
+// 9B. General Qwen-Image-2.1 Scale-Only AdaLN + LayerNorm (`LayerNorm(x, eps) * (1 + scale)`)
+//     Grid: (min(S, 1048576), B, 1), TG: (256, 1, 1) (8 simdgroups).
+// ============================================================================
+
+template <typename T, typename T4>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_ln_mod_impl(
+    const device T* x [[buffer(0)]],
+    const device T* scale_t [[buffer(1)]],
+    const device T* scale_0 [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    constant QwenImage21LnModParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]) {
+  const uint b = tgid.y;
+  if (b >= p.B || tgid.x >= p.S) {
+    return;
+  }
+
+  threadgroup float sg_sums[8];
+  threadgroup float sg_vars[8];
+
+  const bool has_prefix = (p.has_prefix != 0u);
+  const float inv_c = 1.0f / float(p.C);
+
+  if (p.C <= 4096u && (p.C & 3u) == 0u) {
+    const uint C4 = p.C >> 2u;
+    const uint i0 = lid;
+    const uint i1 = lid + 256u;
+    const uint i2 = lid + 512u;
+    const uint i3 = lid + 768u;
+    const bool e0 = i0 < C4;
+    const bool e1 = i1 < C4;
+    const bool e2 = i2 < C4;
+    const bool e3 = i3 < C4;
+
+    const ulong b_off = ulong(b) * ulong(C4);
+    const device T4* x4 = reinterpret_cast<const device T4*>(x);
+    const device T4* sc_t4 =
+        reinterpret_cast<const device T4*>(scale_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+    const device T4* sc_04 =
+        reinterpret_cast<const device T4*>(scale_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+    device T4* out4 = reinterpret_cast<device T4*>(out);
+
+    for (uint s = tgid.x; s < p.S; s += tpg.x) {
+      const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(C4);
+      float4 v0 = float4(0.0f);
+      float4 v1 = float4(0.0f);
+      float4 v2 = float4(0.0f);
+      float4 v3 = float4(0.0f);
+      float sum = 0.0f;
+
+      if (e0) {
+        v0 = float4(x4[row_base + i0]);
+        sum += (v0.x + v0.y) + (v0.z + v0.w);
+      }
+      if (e1) {
+        v1 = float4(x4[row_base + i1]);
+        sum += (v1.x + v1.y) + (v1.z + v1.w);
+      }
+      if (e2) {
+        v2 = float4(x4[row_base + i2]);
+        sum += (v2.x + v2.y) + (v2.z + v2.w);
+      }
+      if (e3) {
+        v3 = float4(x4[row_base + i3]);
+        sum += (v3.x + v3.y) + (v3.z + v3.w);
+      }
+
+      sum = simd_sum(sum);
+      if (lane == 0u) {
+        sg_sums[sgid] = sum;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+      const float mean = sum * inv_c;
+
+      float vsq = 0.0f;
+      if (e0) {
+        v0 = v0 - mean;
+        const float4 s0 = v0 * v0;
+        vsq += (s0.x + s0.y) + (s0.z + s0.w);
+      }
+      if (e1) {
+        v1 = v1 - mean;
+        const float4 s1 = v1 * v1;
+        vsq += (s1.x + s1.y) + (s1.z + s1.w);
+      }
+      if (e2) {
+        v2 = v2 - mean;
+        const float4 s2 = v2 * v2;
+        vsq += (s2.x + s2.y) + (s2.z + s2.w);
+      }
+      if (e3) {
+        v3 = v3 - mean;
+        const float4 s3 = v3 * v3;
+        vsq += (s3.x + s3.y) + (s3.z + s3.w);
+      }
+
+      vsq = simd_sum(vsq);
+      if (lane == 0u) {
+        sg_vars[sgid] = vsq;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+      const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
+
+      const bool use_prefix = has_prefix && (s < p.prefix_len);
+      const device T4* sc4 = use_prefix ? sc_04 : sc_t4;
+
+      if (e0) out4[row_base + i0] = T4((v0 * inv_std) * (float4(sc4[i0]) + 1.0f));
+      if (e1) out4[row_base + i1] = T4((v1 * inv_std) * (float4(sc4[i1]) + 1.0f));
+      if (e2) out4[row_base + i2] = T4((v2 * inv_std) * (float4(sc4[i2]) + 1.0f));
+      if (e3) out4[row_base + i3] = T4((v3 * inv_std) * (float4(sc4[i3]) + 1.0f));
+
+      if (s + tpg.x < p.S) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    return;
+  }
+
+  // General 2-pass scalar fallback for C > 4096 or C % 4 != 0.
+  const ulong b_off = ulong(b) * ulong(p.C);
+  const device T* sc_t = scale_t + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+  const device T* sc_0 = scale_0 + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+
+  for (uint s = tgid.x; s < p.S; s += tpg.x) {
+    const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(p.C);
+    float sum = 0.0f;
+    for (uint c = lid; c < p.C; c += 256u) {
+      sum += float(x[row_base + c]);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+      sg_sums[sgid] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+    const float mean = sum * inv_c;
+
+    float vsq = 0.0f;
+    for (uint c = lid; c < p.C; c += 256u) {
+      const float d = float(x[row_base + c]) - mean;
+      vsq += d * d;
+    }
+    vsq = simd_sum(vsq);
+    if (lane == 0u) {
+      sg_vars[sgid] = vsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+    const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
+
+    const bool use_prefix = has_prefix && (s < p.prefix_len);
+    const device T* sc = use_prefix ? sc_0 : sc_t;
+
+    for (uint c = lid; c < p.C; c += 256u) {
+      const float v = float(x[row_base + c]);
+      out[row_base + c] = T(((v - mean) * inv_std) * (float(sc[c]) + 1.0f));
+    }
+
+    if (s + tpg.x < p.S) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template [[host_name("qwen_image_21_ln_mod_bf16")]]
+kernel void qwen_image_21_ln_mod_impl<bfloat, bfloat4>(
+    const device bfloat*, const device bfloat*, const device bfloat*,
+    device bfloat*, constant QwenImage21LnModParams&, uint2, uint2, uint, uint, uint);
+
+template [[host_name("qwen_image_21_ln_mod_f16")]]
+kernel void qwen_image_21_ln_mod_impl<half, half4>(
+    const device half*, const device half*, const device half*,
+    device half*, constant QwenImage21LnModParams&, uint2, uint2, uint, uint, uint);
+
+template [[host_name("qwen_image_21_ln_mod_f32")]]
+kernel void qwen_image_21_ln_mod_impl<float, float4>(
+    const device float*, const device float*, const device float*,
+    device float*, constant QwenImage21LnModParams&, uint2, uint2, uint, uint, uint);
+
+// ============================================================================
+// 10A. Qwen-Image-2.1 Fast Path: Tanh-Gated Residual Add + Optional Scale-Only AdaLN + LN
+//      (C == 4096, BF16)
+//      Computes `h = x + tanh(gate) * delta` and optionally `LayerNorm(h, eps) * (1 + scale)`.
+//      Grid: (min(S, 1048576), B, 1), TG: (256, 1, 1) (8 SGs x 16 contiguous elems).
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_tanh_gated_add_ln_mod_4096_bf16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* delta [[buffer(1)]],
+    const device bfloat* gate_t [[buffer(2)]],
+    const device bfloat* gate_0 [[buffer(3)]],
+    const device bfloat* scale_t [[buffer(4)]],
+    const device bfloat* scale_0 [[buffer(5)]],
+    device bfloat* h_out [[buffer(6)]],
+    device bfloat* norm_out [[buffer(7)]],
+    constant QwenImage21TanhGatedAddLnModParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kVec8PerRow = 512u; // 4096 / 8
+  constexpr float kInvC = 1.0f / 4096.0f;
+
+  const uint b = tgid.y;
+  if (b >= p.B || tgid.x >= p.S) {
+    return;
+  }
+
+  threadgroup float sg_sums[8];
+  threadgroup float sg_vars[8];
+
+  const bool has_prefix = (p.has_prefix != 0u);
+  const bool emit_h = (p.emit_h_out != 0u);
+  const bool emit_norm = (p.emit_norm != 0u);
+  const ulong b_off = ulong(b) * ulong(kVec8PerRow);
+
+  const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+  const device uint4* d8 = reinterpret_cast<const device uint4*>(delta);
+  const device uint4* gt8 =
+      reinterpret_cast<const device uint4*>(gate_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+  const device uint4* g08 =
+      reinterpret_cast<const device uint4*>(gate_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+  const device uint4* sc_t8 =
+      reinterpret_cast<const device uint4*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
+  const device uint4* sc_08 =
+      reinterpret_cast<const device uint4*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
+  device uint4* h8_out = reinterpret_cast<device uint4*>(h_out);
+  device uint4* n8_out = reinterpret_cast<device uint4*>(norm_out);
+
+  const uint i0 = lid * 2u;
+  const uint i1 = i0 + 1u;
+
+  for (uint s = tgid.x; s < p.S; s += tpg.x) {
+    const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(kVec8PerRow);
+    const bool use_prefix = has_prefix && (s < p.prefix_len);
+    const device uint4* g8 = use_prefix ? g08 : gt8;
+
+    const uint4 ux0 = x8[row_base + ulong(i0)];
+    const uint4 ux1 = x8[row_base + ulong(i1)];
+    const uint4 ud0 = d8[row_base + ulong(i0)];
+    const uint4 ud1 = d8[row_base + ulong(i1)];
+    const uint4 ug0 = g8[i0];
+    const uint4 ug1 = g8[i1];
+
+    const bfloat4 ht0 = bfloat4(
+        float4(as_type<bfloat4>(ux0.xy)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug0.xy))) * float4(as_type<bfloat4>(ud0.xy)));
+    const bfloat4 ht1 = bfloat4(
+        float4(as_type<bfloat4>(ux0.zw)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug0.zw))) * float4(as_type<bfloat4>(ud0.zw)));
+    const bfloat4 ht2 = bfloat4(
+        float4(as_type<bfloat4>(ux1.xy)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug1.xy))) * float4(as_type<bfloat4>(ud1.xy)));
+    const bfloat4 ht3 = bfloat4(
+        float4(as_type<bfloat4>(ux1.zw)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug1.zw))) * float4(as_type<bfloat4>(ud1.zw)));
+
+    if (emit_h) {
+      h8_out[row_base + ulong(i0)] = uint4(as_type<uint2>(ht0), as_type<uint2>(ht1));
+      h8_out[row_base + ulong(i1)] = uint4(as_type<uint2>(ht2), as_type<uint2>(ht3));
+    }
+
+    if (!emit_norm) {
+      continue;
+    }
+
+    float4 v0 = float4(ht0);
+    float4 v1 = float4(ht1);
+    float4 v2 = float4(ht2);
+    float4 v3 = float4(ht3);
+
+    float sum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w)) +
+        ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+      sg_sums[sgid] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+    const float mean = sum * kInvC;
+
+    v0 -= mean;
+    v1 -= mean;
+    v2 -= mean;
+    v3 -= mean;
+    const float4 s0 = v0 * v0;
+    const float4 s1 = v1 * v1;
+    const float4 s2 = v2 * v2;
+    const float4 s3 = v3 * v3;
+    float vsq = ((s0.x + s0.y) + (s0.z + s0.w)) + ((s1.x + s1.y) + (s1.z + s1.w)) +
+        ((s2.x + s2.y) + (s2.z + s2.w)) + ((s3.x + s3.y) + (s3.z + s3.w));
+    vsq = simd_sum(vsq);
+    if (lane == 0u) {
+      sg_vars[sgid] = vsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+    const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
+
+    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
+    const uint4 usc0 = sc8[i0];
+    const uint4 usc1 = sc8[i1];
+
+    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+
+    const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
+    const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
+    const bfloat4 o2 = bfloat4((v2 * inv_std) * sc2);
+    const bfloat4 o3 = bfloat4((v3 * inv_std) * sc3);
+
+    n8_out[row_base + ulong(i0)] = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    n8_out[row_base + ulong(i1)] = uint4(as_type<uint2>(o2), as_type<uint2>(o3));
+
+    if (s + tpg.x < p.S) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// ============================================================================
+// 10A-i8. Qwen-Image-2.1 Fast Path: Tanh-Gated Residual Add + Scale-Only AdaLN +
+//         LayerNorm + Per-64 INT8 Quantize (B == 1, C == 4096, BF16)
+//         Grid: (min(M_pad, 1048576), 1, 1), TG: (256, 1, 1) (8 SGs x 16 elems).
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_tanh_gated_add_ln_mod_4096_i8_bf16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* delta [[buffer(1)]],
+    const device bfloat* gate_t [[buffer(2)]],
+    const device bfloat* gate_0 [[buffer(3)]],
+    const device bfloat* scale_t [[buffer(4)]],
+    const device bfloat* scale_0 [[buffer(5)]],
+    device bfloat* h_out [[buffer(6)]],
+    device bfloat* out_m [[buffer(7)]],
+    device int8_t* out_xq [[buffer(8)]],
+    device float* out_x_sa [[buffer(9)]],
+    constant QwenImage21TanhGatedAddLnMod4096I8Params& p [[buffer(10)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kVec8PerRow = 512u;  // 4096 / 8
+  constexpr uint kVec16PerRow = 256u; // 4096 / 16
+  constexpr float kInvC = 1.0f / 4096.0f;
+
+  if (tgid >= p.M_pad) {
+    return;
+  }
+
+  threadgroup float sg_sums[8];
+  threadgroup float sg_vars[8];
+
+  const bool has_prefix = (p.has_prefix != 0u);
+  const bool emit_h = (p.emit_h_out != 0u);
+  const bool emit_m = (p.emit_m_out != 0u);
+
+  const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+  const device uint4* d8 = reinterpret_cast<const device uint4*>(delta);
+  const device uint4* gt8 = reinterpret_cast<const device uint4*>(gate_t);
+  const device uint4* g08 = reinterpret_cast<const device uint4*>(gate_0);
+  const device uint4* sc_t8 = reinterpret_cast<const device uint4*>(scale_t);
+  const device uint4* sc_08 = reinterpret_cast<const device uint4*>(scale_0);
+  device uint4* h8_out = reinterpret_cast<device uint4*>(h_out);
+  device uint4* out_m8 = reinterpret_cast<device uint4*>(out_m);
+  device uint4* xq16 = reinterpret_cast<device uint4*>(out_xq);
+  device uint* sa_out = reinterpret_cast<device uint*>(out_x_sa);
+
+  const uint i0 = lid * 2u;
+  const uint i1 = i0 + 1u;
+  const uint g64 = lid >> 2u; // 0..63
+  const bool is_leader = ((lane & 3u) == 0u);
+  const ulong sa_off = ulong(g64) * ulong(p.M_pad);
+
+  for (uint s = tgid; s < p.M_pad; s += tpg) {
+    if (s >= p.S) {
+      xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = uint4(0u);
+      if (is_leader) {
+        sa_out[sa_off + ulong(s)] = 0u;
+      }
+      continue;
+    }
+
+    const ulong row_base8 = ulong(s) * ulong(kVec8PerRow);
+    const bool use_prefix = has_prefix && (s < p.prefix_len);
+    const device uint4* g8 = use_prefix ? g08 : gt8;
+
+    const uint4 ux0 = x8[row_base8 + ulong(i0)];
+    const uint4 ux1 = x8[row_base8 + ulong(i1)];
+    const uint4 ud0 = d8[row_base8 + ulong(i0)];
+    const uint4 ud1 = d8[row_base8 + ulong(i1)];
+    const uint4 ug0 = g8[i0];
+    const uint4 ug1 = g8[i1];
+
+    const bfloat4 ht0 = bfloat4(
+        float4(as_type<bfloat4>(ux0.xy)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug0.xy))) * float4(as_type<bfloat4>(ud0.xy)));
+    const bfloat4 ht1 = bfloat4(
+        float4(as_type<bfloat4>(ux0.zw)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug0.zw))) * float4(as_type<bfloat4>(ud0.zw)));
+    const bfloat4 ht2 = bfloat4(
+        float4(as_type<bfloat4>(ux1.xy)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug1.xy))) * float4(as_type<bfloat4>(ud1.xy)));
+    const bfloat4 ht3 = bfloat4(
+        float4(as_type<bfloat4>(ux1.zw)) +
+        metal::precise::tanh(float4(as_type<bfloat4>(ug1.zw))) * float4(as_type<bfloat4>(ud1.zw)));
+
+    if (emit_h) {
+      h8_out[row_base8 + ulong(i0)] = uint4(as_type<uint2>(ht0), as_type<uint2>(ht1));
+      h8_out[row_base8 + ulong(i1)] = uint4(as_type<uint2>(ht2), as_type<uint2>(ht3));
+    }
+
+    float4 v0 = float4(ht0);
+    float4 v1 = float4(ht1);
+    float4 v2 = float4(ht2);
+    float4 v3 = float4(ht3);
+
+    float sum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w)) +
+        ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+      sg_sums[sgid] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+    const float mean = sum * kInvC;
+
+    v0 -= mean;
+    v1 -= mean;
+    v2 -= mean;
+    v3 -= mean;
+    const float4 s0 = v0 * v0;
+    const float4 s1 = v1 * v1;
+    const float4 s2 = v2 * v2;
+    const float4 s3 = v3 * v3;
+    float vsq = ((s0.x + s0.y) + (s0.z + s0.w)) + ((s1.x + s1.y) + (s1.z + s1.w)) +
+        ((s2.x + s2.y) + (s2.z + s2.w)) + ((s3.x + s3.y) + (s3.z + s3.w));
+    vsq = simd_sum(vsq);
+    if (lane == 0u) {
+      sg_vars[sgid] = vsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+    const float inv_std = metal::precise::rsqrt(max(vsq * kInvC, 0.0f) + p.eps);
+
+    const device uint4* sc8 = use_prefix ? sc_08 : sc_t8;
+    const uint4 usc0 = sc8[i0];
+    const uint4 usc1 = sc8[i1];
+
+    const float4 sc0 = float4(as_type<bfloat4>(usc0.xy)) + 1.0f;
+    const float4 sc1 = float4(as_type<bfloat4>(usc0.zw)) + 1.0f;
+    const float4 sc2 = float4(as_type<bfloat4>(usc1.xy)) + 1.0f;
+    const float4 sc3 = float4(as_type<bfloat4>(usc1.zw)) + 1.0f;
+
+    const bfloat4 o0 = bfloat4((v0 * inv_std) * sc0);
+    const bfloat4 o1 = bfloat4((v1 * inv_std) * sc1);
+    const bfloat4 o2 = bfloat4((v2 * inv_std) * sc2);
+    const bfloat4 o3 = bfloat4((v3 * inv_std) * sc3);
+
+    if (emit_m) {
+      out_m8[row_base8 + ulong(i0)] = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+      out_m8[row_base8 + ulong(i1)] = uint4(as_type<uint2>(o2), as_type<uint2>(o3));
+    }
+
+    uint4 xq_val;
+    uint sa_bits;
+    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, xq_val, sa_bits);
+    xq16[ulong(s) * ulong(kVec16PerRow) + ulong(lid)] = xq_val;
+    if (is_leader) {
+      sa_out[sa_off + ulong(s)] = sa_bits;
+    }
+
+    if (s + tpg < p.S) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// ============================================================================
+// 10B. General Qwen-Image-2.1 Tanh-Gated Residual Add + Optional Scale-Only AdaLN + LN
+//      Grid: (min(S, 1048576), B, 1), TG: (256, 1, 1) (8 simdgroups).
+// ============================================================================
+
+template <typename T, typename T4>
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_tanh_gated_add_ln_mod_impl(
+    const device T* x [[buffer(0)]],
+    const device T* delta [[buffer(1)]],
+    const device T* gate_t [[buffer(2)]],
+    const device T* gate_0 [[buffer(3)]],
+    const device T* scale_t [[buffer(4)]],
+    const device T* scale_0 [[buffer(5)]],
+    device T* h_out [[buffer(6)]],
+    device T* norm_out [[buffer(7)]],
+    constant QwenImage21TanhGatedAddLnModParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]) {
+  const uint b = tgid.y;
+  if (b >= p.B || tgid.x >= p.S) {
+    return;
+  }
+
+  threadgroup float sg_sums[8];
+  threadgroup float sg_vars[8];
+
+  const bool has_prefix = (p.has_prefix != 0u);
+  const bool emit_h = (p.emit_h_out != 0u);
+  const bool emit_norm = (p.emit_norm != 0u);
+  const float inv_c = 1.0f / float(p.C);
+
+  if (p.C <= 4096u && (p.C & 3u) == 0u) {
+    const uint C4 = p.C >> 2u;
+    const uint i0 = lid;
+    const uint i1 = lid + 256u;
+    const uint i2 = lid + 512u;
+    const uint i3 = lid + 768u;
+    const bool e0 = i0 < C4;
+    const bool e1 = i1 < C4;
+    const bool e2 = i2 < C4;
+    const bool e3 = i3 < C4;
+
+    const ulong b_off = ulong(b) * ulong(C4);
+    const device T4* x4 = reinterpret_cast<const device T4*>(x);
+    const device T4* d4 = reinterpret_cast<const device T4*>(delta);
+    const device T4* gt4 =
+        reinterpret_cast<const device T4*>(gate_t) + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+    const device T4* g04 =
+        reinterpret_cast<const device T4*>(gate_0) + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+    const device T4* sc_t4 =
+        reinterpret_cast<const device T4*>(scale_t) + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
+    const device T4* sc_04 =
+        reinterpret_cast<const device T4*>(scale_0) + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
+    device T4* h4_out = reinterpret_cast<device T4*>(h_out);
+    device T4* n4_out = reinterpret_cast<device T4*>(norm_out);
+
+    for (uint s = tgid.x; s < p.S; s += tpg.x) {
+      const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(C4);
+      const bool use_prefix = has_prefix && (s < p.prefix_len);
+      const device T4* g4 = use_prefix ? g04 : gt4;
+
+      float4 v0 = float4(0.0f);
+      float4 v1 = float4(0.0f);
+      float4 v2 = float4(0.0f);
+      float4 v3 = float4(0.0f);
+      float sum = 0.0f;
+
+      if (e0) {
+        const T4 ht = T4(
+            float4(x4[row_base + i0]) +
+            metal::precise::tanh(float4(g4[i0])) * float4(d4[row_base + i0]));
+        if (emit_h) h4_out[row_base + i0] = ht;
+        if (emit_norm) {
+          v0 = float4(ht);
+          sum += (v0.x + v0.y) + (v0.z + v0.w);
+        }
+      }
+      if (e1) {
+        const T4 ht = T4(
+            float4(x4[row_base + i1]) +
+            metal::precise::tanh(float4(g4[i1])) * float4(d4[row_base + i1]));
+        if (emit_h) h4_out[row_base + i1] = ht;
+        if (emit_norm) {
+          v1 = float4(ht);
+          sum += (v1.x + v1.y) + (v1.z + v1.w);
+        }
+      }
+      if (e2) {
+        const T4 ht = T4(
+            float4(x4[row_base + i2]) +
+            metal::precise::tanh(float4(g4[i2])) * float4(d4[row_base + i2]));
+        if (emit_h) h4_out[row_base + i2] = ht;
+        if (emit_norm) {
+          v2 = float4(ht);
+          sum += (v2.x + v2.y) + (v2.z + v2.w);
+        }
+      }
+      if (e3) {
+        const T4 ht = T4(
+            float4(x4[row_base + i3]) +
+            metal::precise::tanh(float4(g4[i3])) * float4(d4[row_base + i3]));
+        if (emit_h) h4_out[row_base + i3] = ht;
+        if (emit_norm) {
+          v3 = float4(ht);
+          sum += (v3.x + v3.y) + (v3.z + v3.w);
+        }
+      }
+
+      if (!emit_norm) {
+        continue;
+      }
+
+      sum = simd_sum(sum);
+      if (lane == 0u) {
+        sg_sums[sgid] = sum;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+      const float mean = sum * inv_c;
+
+      float vsq = 0.0f;
+      if (e0) {
+        v0 = v0 - mean;
+        const float4 s0 = v0 * v0;
+        vsq += (s0.x + s0.y) + (s0.z + s0.w);
+      }
+      if (e1) {
+        v1 = v1 - mean;
+        const float4 s1 = v1 * v1;
+        vsq += (s1.x + s1.y) + (s1.z + s1.w);
+      }
+      if (e2) {
+        v2 = v2 - mean;
+        const float4 s2 = v2 * v2;
+        vsq += (s2.x + s2.y) + (s2.z + s2.w);
+      }
+      if (e3) {
+        v3 = v3 - mean;
+        const float4 s3 = v3 * v3;
+        vsq += (s3.x + s3.y) + (s3.z + s3.w);
+      }
+
+      vsq = simd_sum(vsq);
+      if (lane == 0u) {
+        sg_vars[sgid] = vsq;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+      const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
+
+      const device T4* sc4 = use_prefix ? sc_04 : sc_t4;
+      if (e0) n4_out[row_base + i0] = T4((v0 * inv_std) * (float4(sc4[i0]) + 1.0f));
+      if (e1) n4_out[row_base + i1] = T4((v1 * inv_std) * (float4(sc4[i1]) + 1.0f));
+      if (e2) n4_out[row_base + i2] = T4((v2 * inv_std) * (float4(sc4[i2]) + 1.0f));
+      if (e3) n4_out[row_base + i3] = T4((v3 * inv_std) * (float4(sc4[i3]) + 1.0f));
+
+      if (s + tpg.x < p.S) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    return;
+  }
+
+  // General scalar fallback for C > 4096 or C % 4 != 0.
+  const ulong b_off = ulong(b) * ulong(p.C);
+  const device T* gt = gate_t + (((p.batch_flags & 1u) != 0u) ? b_off : 0ul);
+  const device T* g0 = gate_0 + (((p.batch_flags & 2u) != 0u) ? b_off : 0ul);
+  const device T* sc_t = scale_t + (((p.batch_flags & 4u) != 0u) ? b_off : 0ul);
+  const device T* sc_0 = scale_0 + (((p.batch_flags & 8u) != 0u) ? b_off : 0ul);
+
+  for (uint s = tgid.x; s < p.S; s += tpg.x) {
+    const ulong row_base = (ulong(b) * ulong(p.S) + ulong(s)) * ulong(p.C);
+    const bool use_prefix = has_prefix && (s < p.prefix_len);
+    const device T* g = use_prefix ? g0 : gt;
+
+    float sum = 0.0f;
+    for (uint c = lid; c < p.C; c += 256u) {
+      const T ht = T(float(x[row_base + c]) + metal::precise::tanh(float(g[c])) * float(delta[row_base + c]));
+      if (emit_h) {
+        h_out[row_base + c] = ht;
+      }
+      if (emit_norm) {
+        sum += float(ht);
+      }
+    }
+
+    if (!emit_norm) {
+      continue;
+    }
+
+    sum = simd_sum(sum);
+    if (lane == 0u) {
+      sg_sums[sgid] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < 8u ? sg_sums[lane] : 0.0f);
+    const float mean = sum * inv_c;
+
+    float vsq = 0.0f;
+    for (uint c = lid; c < p.C; c += 256u) {
+      float hf;
+      if (emit_h) {
+        hf = float(h_out[row_base + c]);
+      } else {
+        hf = float(T(float(x[row_base + c]) + metal::precise::tanh(float(g[c])) * float(delta[row_base + c])));
+      }
+      const float d = hf - mean;
+      vsq += d * d;
+    }
+    vsq = simd_sum(vsq);
+    if (lane == 0u) {
+      sg_vars[sgid] = vsq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vsq = simd_sum(lane < 8u ? sg_vars[lane] : 0.0f);
+    const float inv_std = metal::precise::rsqrt(max(vsq * inv_c, 0.0f) + p.eps);
+
+    const device T* sc = use_prefix ? sc_0 : sc_t;
+    for (uint c = lid; c < p.C; c += 256u) {
+      float hf;
+      if (emit_h) {
+        hf = float(h_out[row_base + c]);
+      } else {
+        hf = float(T(float(x[row_base + c]) + metal::precise::tanh(float(g[c])) * float(delta[row_base + c])));
+      }
+      norm_out[row_base + c] = T(((hf - mean) * inv_std) * (float(sc[c]) + 1.0f));
+    }
+
+    if (s + tpg.x < p.S) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template [[host_name("qwen_image_21_tanh_gated_add_ln_mod_bf16")]]
+kernel void qwen_image_21_tanh_gated_add_ln_mod_impl<bfloat, bfloat4>(
+    const device bfloat*, const device bfloat*, const device bfloat*,
+    const device bfloat*, const device bfloat*, const device bfloat*,
+    device bfloat*, device bfloat*,
+    constant QwenImage21TanhGatedAddLnModParams&, uint2, uint2, uint, uint, uint);
+
+template [[host_name("qwen_image_21_tanh_gated_add_ln_mod_f16")]]
+kernel void qwen_image_21_tanh_gated_add_ln_mod_impl<half, half4>(
+    const device half*, const device half*, const device half*,
+    const device half*, const device half*, const device half*,
+    device half*, device half*,
+    constant QwenImage21TanhGatedAddLnModParams&, uint2, uint2, uint, uint, uint);
+
+template [[host_name("qwen_image_21_tanh_gated_add_ln_mod_f32")]]
+kernel void qwen_image_21_tanh_gated_add_ln_mod_impl<float, float4>(
+    const device float*, const device float*, const device float*,
+    const device float*, const device float*, const device float*,
+    device float*, device float*,
+    constant QwenImage21TanhGatedAddLnModParams&, uint2, uint2, uint, uint, uint);
+
+// ============================================================================
+// 11. Qwen-Image-2.1 Single-Stream QKV Split + QK RMSNorm + Interleaved FP32
+//     3D RoPE + BHSD + Optional Prefix KV Splice (0 barriers, 0 TG mem)
+//     Grid: (ceil(H / 4), S_prefix + S, B), TG: (128, 1, 1) (4 SGs = 4 heads/TG).
+// ============================================================================
+
+template <typename T, typename T4>
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen_image_21_qkv_norm_rope_impl(
+    const device T* qkv [[buffer(0)]],
+    const device T* norm_q_w [[buffer(1)]],
+    const device T* norm_k_w [[buffer(2)]],
+    const device float* cos_arr [[buffer(3)]],
+    const device float* sin_arr [[buffer(4)]],
+    const device T* prefix_k [[buffer(5)]],
+    const device T* prefix_v [[buffer(6)]],
+    device T* out_q [[buffer(7)]],
+    device T* out_k [[buffer(8)]],
+    device T* out_v [[buffer(9)]],
+    constant QwenImage21QkvNormRopeParams& p [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = tgid.x * 4u + sgid;
+  const uint t = tgid.y;
+  const uint b = tgid.z;
+  const uint S_kv = p.S_prefix + p.S;
+  if (h >= p.H || t >= S_kv || b >= p.B) {
+    return;
+  }
+
+  const uint D = p.D;
+  const ulong kv_out_off =
+      ((ulong(b) * ulong(p.H) + ulong(h)) * ulong(S_kv) + ulong(t)) * ulong(D);
+  device T* k_out = out_k + kv_out_off;
+  device T* v_out = out_v + kv_out_off;
+
+  // Prefix KV splice: copy cached prefix_k/prefix_v into out_k/out_v[0..S_prefix) without touching out_q.
+  if (t < p.S_prefix) {
+    const ulong pre_off =
+        ((ulong(b) * ulong(p.H) + ulong(h)) * ulong(p.S_prefix) + ulong(t)) * ulong(D);
+    const device T* pk_in = prefix_k + pre_off;
+    const device T* pv_in = prefix_v + pre_off;
+    if (D == 128u) {
+      const uint d0 = lane * 4u;
+      *reinterpret_cast<device T4*>(k_out + d0) = *reinterpret_cast<const device T4*>(pk_in + d0);
+      *reinterpret_cast<device T4*>(v_out + d0) = *reinterpret_cast<const device T4*>(pv_in + d0);
+    } else {
+      for (uint d = lane; d < D; d += 32u) {
+        k_out[d] = pk_in[d];
+        v_out[d] = pv_in[d];
+      }
+    }
+    return;
+  }
+
+  const uint s = t - p.S_prefix;
+  const ulong hd = ulong(p.H) * ulong(D);
+  const ulong qkv_tok_off = (ulong(b) * ulong(p.S) + ulong(s)) * (3ul * hd);
+  const device T* q_in = qkv + qkv_tok_off + ulong(h) * ulong(D);
+  const device T* k_in = q_in + hd;
+  const device T* v_in = k_in + hd;
+  const ulong q_out_off =
+      ((ulong(b) * ulong(p.H) + ulong(h)) * ulong(p.S) + ulong(s)) * ulong(D);
+  device T* q_out = out_q + q_out_off;
+
+  const ulong cs_off = ulong(s) * ulong(D >> 1u);
+  const device float* cos_row = cos_arr + cs_off;
+  const device float* sin_row = sin_arr + cs_off;
+
+  // Fast coalesced path for D == 128 (4 contiguous elements = 2 interleaved RoPE pairs / lane).
+  if (D == 128u) {
+    const uint d0 = lane * 4u;
+    const device T4* q4_in = reinterpret_cast<const device T4*>(q_in + d0);
+    const device T4* k4_in = reinterpret_cast<const device T4*>(k_in + d0);
+    const device T4* v4_in = reinterpret_cast<const device T4*>(v_in + d0);
+    const T4 qw4 = *reinterpret_cast<const device T4*>(norm_q_w + d0);
+    const T4 kw4 = *reinterpret_cast<const device T4*>(norm_k_w + d0);
+    const float2 c2 = reinterpret_cast<const device float2*>(cos_row)[lane];
+    const float2 s2 = reinterpret_cast<const device float2*>(sin_row)[lane];
+
+    // Q RMSNorm + interleaved FP32 RoPE
+    {
+      const float4 qv = float4(*q4_in);
+      const float4 qsq = qv * qv;
+      const float q_sum = simd_sum((qsq.x + qsq.y) + (qsq.z + qsq.w));
+      const float q_inv = metal::precise::rsqrt(q_sum * (1.0f / 128.0f) + p.eps);
+      const float4 qn = float4(T4(T4(qv * q_inv) * qw4));
+      float y0, y1, y2, y3;
+      qwen_image_rope_pair(qn.x, qn.y, c2.x, s2.x, y0, y1);
+      qwen_image_rope_pair(qn.z, qn.w, c2.y, s2.y, y2, y3);
+      *reinterpret_cast<device T4*>(q_out + d0) = T4(T(y0), T(y1), T(y2), T(y3));
+    }
+
+    // K RMSNorm + interleaved FP32 RoPE
+    {
+      const float4 kv = float4(*k4_in);
+      const float4 ksq = kv * kv;
+      const float k_sum = simd_sum((ksq.x + ksq.y) + (ksq.z + ksq.w));
+      const float k_inv = metal::precise::rsqrt(k_sum * (1.0f / 128.0f) + p.eps);
+      const float4 kn = float4(T4(T4(kv * k_inv) * kw4));
+      float y0, y1, y2, y3;
+      qwen_image_rope_pair(kn.x, kn.y, c2.x, s2.x, y0, y1);
+      qwen_image_rope_pair(kn.z, kn.w, c2.y, s2.y, y2, y3);
+      *reinterpret_cast<device T4*>(k_out + d0) = T4(T(y0), T(y1), T(y2), T(y3));
+    }
+
+    // V direct copy
+    *reinterpret_cast<device T4*>(v_out + d0) = *v4_in;
+    return;
+  }
+
+  // General 0-barrier path for any even D >= 2.
+  const uint half_d = D >> 1u;
+  const float inv_d = 1.0f / float(D);
+
+  // Q RMSNorm + interleaved FP32 RoPE
+  {
+    float q_sum = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+      const float v = float(q_in[d]);
+      q_sum += v * v;
+    }
+    q_sum = simd_sum(q_sum);
+    const float q_inv = metal::precise::rsqrt(q_sum * inv_d + p.eps);
+    for (uint pair = lane; pair < half_d; pair += 32u) {
+      const uint d0 = pair * 2u;
+      const float x0 = float(T(T(float(q_in[d0]) * q_inv) * norm_q_w[d0]));
+      const float x1 = float(T(T(float(q_in[d0 + 1u]) * q_inv) * norm_q_w[d0 + 1u]));
+      float y0, y1;
+      qwen_image_rope_pair(x0, x1, cos_row[pair], sin_row[pair], y0, y1);
+      q_out[d0] = T(y0);
+      q_out[d0 + 1u] = T(y1);
+    }
+  }
+
+  // K RMSNorm + interleaved FP32 RoPE
+  {
+    float k_sum = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+      const float v = float(k_in[d]);
+      k_sum += v * v;
+    }
+    k_sum = simd_sum(k_sum);
+    const float k_inv = metal::precise::rsqrt(k_sum * inv_d + p.eps);
+    for (uint pair = lane; pair < half_d; pair += 32u) {
+      const uint d0 = pair * 2u;
+      const float x0 = float(T(T(float(k_in[d0]) * k_inv) * norm_k_w[d0]));
+      const float x1 = float(T(T(float(k_in[d0 + 1u]) * k_inv) * norm_k_w[d0 + 1u]));
+      float y0, y1;
+      qwen_image_rope_pair(x0, x1, cos_row[pair], sin_row[pair], y0, y1);
+      k_out[d0] = T(y0);
+      k_out[d0 + 1u] = T(y1);
+    }
+  }
+
+  // V direct copy
+  for (uint d = lane; d < D; d += 32u) {
+    v_out[d] = v_in[d];
+  }
+}
+
+template [[host_name("qwen_image_21_qkv_norm_rope_bf16")]]
+kernel void qwen_image_21_qkv_norm_rope_impl<bfloat, bfloat4>(
+    const device bfloat*, const device bfloat*, const device bfloat*,
+    const device float*, const device float*,
+    const device bfloat*, const device bfloat*,
+    device bfloat*, device bfloat*, device bfloat*,
+    constant QwenImage21QkvNormRopeParams&, uint3, uint, uint);
+
+template [[host_name("qwen_image_21_qkv_norm_rope_f16")]]
+kernel void qwen_image_21_qkv_norm_rope_impl<half, half4>(
+    const device half*, const device half*, const device half*,
+    const device float*, const device float*,
+    const device half*, const device half*,
+    device half*, device half*, device half*,
+    constant QwenImage21QkvNormRopeParams&, uint3, uint, uint);
+
+template [[host_name("qwen_image_21_qkv_norm_rope_f32")]]
+kernel void qwen_image_21_qkv_norm_rope_impl<float, float4>(
+    const device float*, const device float*, const device float*,
+    const device float*, const device float*,
+    const device float*, const device float*,
+    device float*, device float*, device float*,
+    constant QwenImage21QkvNormRopeParams&, uint3, uint, uint);
+
+// ============================================================================
+// 12. Qwen-Image-2.1 Fused SDPA BHSD [1, H, S, 128] -> Per-64 INT8
+//     `(out_xq [M_pad, H * 128] int8, out_x_sa [H * 2, M_pad] f32)`
+//     Zero TG mem, zero barriers: 4 lanes per g64 group (64 groups / 256t TG).
+//     Grid: (min(M_pad, 1048576), ceil((H * 2) / 64), 1), TG: (256, 1, 1).
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen_image_21_bhsd_to_i8_bf16(
+    const device bfloat* x [[buffer(0)]],
+    device int8_t* out_xq [[buffer(1)]],
+    device float* out_x_sa [[buffer(2)]],
+    constant QwenImage21BhsdToI8Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tpg [[threadgroups_per_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint n_groups = p.H * 2u;
+  const uint g_idx = tgid.y * 64u + (lid >> 2u);
+  if (g_idx >= n_groups || tgid.x >= p.M_pad) {
+    return;
+  }
+
+  const uint sub = lane & 3u;
+  const uint h = g_idx >> 1u;
+  const uint half_idx = g_idx & 1u;
+
+  const device uint4* x8 = reinterpret_cast<const device uint4*>(x);
+  device uint4* xq16 = reinterpret_cast<device uint4*>(out_xq);
+  device uint* sa_out = reinterpret_cast<device uint*>(out_x_sa);
+
+  const ulong xq_row_u4 = ulong(p.H) * 8ul; // H * 128 bytes / 16 bytes
+  const ulong xq_col_u4 = ulong(g_idx) * 4ul + ulong(sub);
+  const ulong h_head_base = ulong(h) * ulong(p.S);
+  const ulong d_u4_off = ulong(half_idx * 8u + sub * 2u); // 16 uint4s per (h, s) row
+  const ulong sa_base = ulong(g_idx) * ulong(p.M_pad);
+
+  for (uint s = tgid.x; s < p.M_pad; s += tpg.x) {
+    const ulong dst_u4 = ulong(s) * xq_row_u4 + xq_col_u4;
+    if (s >= p.S) {
+      xq16[dst_u4] = uint4(0u);
+      if (sub == 0u) {
+        sa_out[sa_base + ulong(s)] = 0u;
+      }
+      continue;
+    }
+
+    const ulong src_u4 = (h_head_base + ulong(s)) * 16ul + d_u4_off;
+    const uint4 ux0 = x8[src_u4];
+    const uint4 ux1 = x8[src_u4 + 1ul];
+
+    const bfloat4 o0 = as_type<bfloat4>(ux0.xy);
+    const bfloat4 o1 = as_type<bfloat4>(ux0.zw);
+    const bfloat4 o2 = as_type<bfloat4>(ux1.xy);
+    const bfloat4 o3 = as_type<bfloat4>(ux1.zw);
+
+    uint4 xq_val;
+    uint sa_bits;
+    qwen_image_quantize_4lane_bf16(o0, o1, o2, o3, xq_val, sa_bits);
+    xq16[dst_u4] = xq_val;
+    if (sub == 0u) {
+      sa_out[sa_base + ulong(s)] = sa_bits;
+    }
+  }
+}
+
+// ============================================================================
+// 13. Qwen-Image-2.1 Fused Qwen3-VL LM Split Q/K/V + Per-Head QK-RMSNorm +
+//     Half-Split FP32 M-RoPE -> BHSD (0 barriers, 0 TG mem)
+//     Grid: (ceil((H_q + H_kv) / 4), L, B), TG: (128, 1, 1) (4 SGs = 4 heads/TG).
+// ============================================================================
+
+template <typename T, typename T2, typename T4>
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen_image_21_lm_qk_norm_mrope_impl(
+    const device T* q [[buffer(0)]],
+    const device T* k [[buffer(1)]],
+    const device T* v [[buffer(2)]],
+    const device T* q_norm_w [[buffer(3)]],
+    const device T* k_norm_w [[buffer(4)]],
+    const device float* cos_arr [[buffer(5)]],
+    const device float* sin_arr [[buffer(6)]],
+    device T* out_q [[buffer(7)]],
+    device T* out_k [[buffer(8)]],
+    device T* out_v [[buffer(9)]],
+    constant QwenImage21LmQkNormMropeParams& p [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h_idx = tgid.x * 4u + sgid;
+  const uint l = tgid.y;
+  const uint b = tgid.z;
+  const uint total_heads = p.H_q + p.H_kv;
+  if (h_idx >= total_heads || l >= p.L || b >= p.B) {
+    return;
+  }
+
+  const uint D = p.D;
+  const uint half_d = D >> 1u;
+  const uint cs_stride = (p.cos_row_stride != 0u) ? p.cos_row_stride : half_d;
+  const bool full_table = (cs_stride >= D);
+  const ulong cos_b = (p.cos_batched != 0u) ? ulong(b) : 0ul;
+  const ulong cos_off = (cos_b * ulong(p.L) + ulong(l)) * ulong(cs_stride);
+  const device float* cos_row = cos_arr + cos_off;
+  const device float* sin_row = sin_arr + cos_off;
+
+  const bool is_q = (h_idx < p.H_q);
+  const uint h_local = is_q ? h_idx : (h_idx - p.H_q);
+  const uint H_stream = is_q ? p.H_q : p.H_kv;
+
+  const ulong in_off =
+      ((ulong(b) * ulong(p.L) + ulong(l)) * ulong(H_stream) + ulong(h_local)) * ulong(D);
+  const ulong out_off =
+      ((ulong(b) * ulong(H_stream) + ulong(h_local)) * ulong(p.L) + ulong(l)) * ulong(D);
+
+  const device T* x_in = (is_q ? q : k) + in_off;
+  const device T* w_in = is_q ? q_norm_w : k_norm_w;
+  device T* x_out = (is_q ? out_q : out_k) + out_off;
+
+  // Fast coalesced path for D == 128: each lane holds lo = [2*lane, 2*lane+1] and
+  // hi = [64 + 2*lane, 64 + 2*lane + 1], keeping split-half pairs in the same lane.
+  if (D == 128u) {
+    const uint d_lo = lane * 2u;
+    const uint d_hi = 64u + d_lo;
+    const float2 lo = float2(*reinterpret_cast<const device T2*>(x_in + d_lo));
+    const float2 hi = float2(*reinterpret_cast<const device T2*>(x_in + d_hi));
+    const float sq = (lo.x * lo.x + lo.y * lo.y) + (hi.x * hi.x + hi.y * hi.y);
+    const float inv_rms = metal::precise::rsqrt(simd_sum(sq) * (1.0f / 128.0f) + p.eps);
+
+    const T2 w_lo = *reinterpret_cast<const device T2*>(w_in + d_lo);
+    const T2 w_hi = *reinterpret_cast<const device T2*>(w_in + d_hi);
+    const float2 n_lo = float2(T2(T2(lo * inv_rms) * w_lo));
+    const float2 n_hi = float2(T2(T2(hi * inv_rms) * w_hi));
+
+    const float2 c_lo = *reinterpret_cast<const device float2*>(cos_row + d_lo);
+    const float2 s_lo = *reinterpret_cast<const device float2*>(sin_row + d_lo);
+    const float2 c_hi = full_table ? *reinterpret_cast<const device float2*>(cos_row + d_hi) : c_lo;
+    const float2 s_hi = full_table ? *reinterpret_cast<const device float2*>(sin_row + d_hi) : s_lo;
+
+    float o_lo0, o_hi0, o_lo1, o_hi1;
+    qwen_image_lm_mrope_pair(n_lo.x, n_hi.x, c_lo.x, s_lo.x, c_hi.x, s_hi.x, o_lo0, o_hi0);
+    qwen_image_lm_mrope_pair(n_lo.y, n_hi.y, c_lo.y, s_lo.y, c_hi.y, s_hi.y, o_lo1, o_hi1);
+    *reinterpret_cast<device T2*>(x_out + d_lo) = T2(T(o_lo0), T(o_lo1));
+    *reinterpret_cast<device T2*>(x_out + d_hi) = T2(T(o_hi0), T(o_hi1));
+
+    if (!is_q) {
+      const uint d4 = lane * 4u;
+      *reinterpret_cast<device T4*>(out_v + out_off + d4) =
+          *reinterpret_cast<const device T4*>(v + in_off + d4);
+    }
+    return;
+  }
+
+  // General 0-barrier path for any even D >= 2.
+  const float inv_d = 1.0f / float(D);
+  float sq = 0.0f;
+  for (uint d = lane; d < D; d += 32u) {
+    const float xv = float(x_in[d]);
+    sq += xv * xv;
+  }
+  const float inv_rms = metal::precise::rsqrt(simd_sum(sq) * inv_d + p.eps);
+
+  for (uint d = lane; d < half_d; d += 32u) {
+    const float n_lo = float(T(T(float(x_in[d]) * inv_rms) * w_in[d]));
+    const float n_hi = float(T(T(float(x_in[d + half_d]) * inv_rms) * w_in[d + half_d]));
+    const float c_lo = cos_row[d];
+    const float s_lo = sin_row[d];
+    const float c_hi = full_table ? cos_row[d + half_d] : c_lo;
+    const float s_hi = full_table ? sin_row[d + half_d] : s_lo;
+    float o_lo, o_hi;
+    qwen_image_lm_mrope_pair(n_lo, n_hi, c_lo, s_lo, c_hi, s_hi, o_lo, o_hi);
+    x_out[d] = T(o_lo);
+    x_out[d + half_d] = T(o_hi);
+  }
+
+  if (!is_q) {
+    const device T* v_in = v + in_off;
+    device T* v_out = out_v + out_off;
+    for (uint d = lane; d < D; d += 32u) {
+      v_out[d] = v_in[d];
+    }
+  }
+}
+
+template [[host_name("qwen_image_21_lm_qk_norm_mrope_bf16")]]
+kernel void qwen_image_21_lm_qk_norm_mrope_impl<bfloat, bfloat2, bfloat4>(
+    const device bfloat*, const device bfloat*, const device bfloat*,
+    const device bfloat*, const device bfloat*,
+    const device float*, const device float*,
+    device bfloat*, device bfloat*, device bfloat*,
+    constant QwenImage21LmQkNormMropeParams&, uint3, uint, uint);
+
+template [[host_name("qwen_image_21_lm_qk_norm_mrope_f16")]]
+kernel void qwen_image_21_lm_qk_norm_mrope_impl<half, half2, half4>(
+    const device half*, const device half*, const device half*,
+    const device half*, const device half*,
+    const device float*, const device float*,
+    device half*, device half*, device half*,
+    constant QwenImage21LmQkNormMropeParams&, uint3, uint, uint);
+
+template [[host_name("qwen_image_21_lm_qk_norm_mrope_f32")]]
+kernel void qwen_image_21_lm_qk_norm_mrope_impl<float, float2, float4>(
+    const device float*, const device float*, const device float*,
+    const device float*, const device float*,
+    const device float*, const device float*,
+    device float*, device float*, device float*,
+    constant QwenImage21LmQkNormMropeParams&, uint3, uint, uint);

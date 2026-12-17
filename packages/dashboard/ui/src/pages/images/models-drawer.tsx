@@ -17,12 +17,13 @@ import {
   startPartDownloads,
   type PartDownloads,
 } from '../../lib/images/downloads';
-import { modelTitle } from '../../lib/images/families';
+import { imageModelLicense, modelTitle } from '../../lib/images/families';
 import { reloadImages } from '../../lib/images/store';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImagePart, ImagesState, ImageTask } from '../../lib/images/types';
 import { toast } from '../../lib/toast';
 import { bytesText } from './bytes';
+import { LicenseNotice } from './license-notice';
 import styles from './models-drawer.module.css';
 import { PartsBar } from './parts-bar';
 
@@ -42,11 +43,11 @@ interface DeletePlan {
 }
 
 /** A model goes with all of its own parts, and with the shared ones when the other model has nothing here. */
-function deletePlan(state: ImagesState, task: ImageTask): DeletePlan {
-  const otherHasOwn = state.parts.some(
-    (part) => part.present && part.tasks.length === 1 && part.tasks[0] === other(task),
-  );
-  const goes = (part: ImagePart): boolean => part.tasks.includes(task) && (part.tasks.length === 1 || !otherHasOwn);
+function deletePlan(state: ImagesState, task: ImageTask, unified: boolean): DeletePlan {
+  const otherHasOwn =
+    !unified && state.parts.some((part) => part.present && part.tasks.length === 1 && part.tasks[0] === other(task));
+  const goes = (part: ImagePart): boolean =>
+    unified || (part.tasks.includes(task) && (part.tasks.length === 1 || !otherHasOwn));
   const folders = new Set<string>();
   for (const part of state.parts) if (part.present && part.folder !== null && goes(part)) folders.add(part.folder);
   const parts = state.parts.filter((part) => part.present && part.folder !== null && folders.has(part.folder));
@@ -56,24 +57,34 @@ function deletePlan(state: ImagesState, task: ImageTask): DeletePlan {
 function ModelCard({
   state,
   task,
+  unified,
   downloads,
   onDelete,
 }: {
   state: ImagesState;
   task: ImageTask;
+  unified: boolean;
   downloads: PartDownloads;
   onDelete: (plan: DeletePlan, button: HTMLButtonElement) => void;
 }): ReactElement {
   const [freeing, setFreeing] = useState(false);
   const model = state.models[task];
-  const plan = deletePlan(state, task);
-  const parts = partsOf(state, task);
+  const license = imageModelLicense(model.name);
+  const ready = unified ? state.models.create.ready && state.models.edit.ready : model.ready;
+  const loaded = unified ? state.models.create.loaded || state.models.edit.loaded : model.loaded;
+  const missingSlugs = unified
+    ? [...new Set([...state.models.create.missing, ...state.models.edit.missing])]
+    : model.missing;
+  const plan = deletePlan(state, task, unified);
+  const parts = unified ? state.parts : partsOf(state, task);
   const progress = partsProgress(parts, downloads);
   const missing = sizeOf(parts.filter((part) => !part.present));
-  const own = parts.some((part) => part.present && part.tasks.length === 1);
-  const status: { tone: BadgeTone; text: string } = model.loaded
+  const own = unified
+    ? parts.some((part) => part.present)
+    : parts.some((part) => part.present && part.tasks.length === 1);
+  const status: { tone: BadgeTone; text: string } = loaded
     ? { tone: 'success', text: W.loaded }
-    : model.ready
+    : ready
       ? { tone: 'neutral', text: W.ready }
       : { tone: 'neutral', text: own ? W.partly : W.missing };
   const note = fill(IMAGES.setup.progress, {
@@ -99,15 +110,15 @@ function ModelCard({
       <div className={styles.head}>
         <div className={styles.names}>
           <h3 className={styles.name}>{modelTitle(model.name)}</h3>
-          <p className={styles.task}>{W.tasks[task]}</p>
+          <p className={styles.task}>{unified ? W.taskUnified : W.tasks[task]}</p>
         </div>
-        <Badge tone={status.tone} dot={model.loaded} size="sm">
+        <Badge tone={status.tone} dot={loaded} size="sm">
           {status.text}
         </Badge>
       </div>
       {progress.active ? (
         <PartsBar
-          title={IMAGES.setup[task === 'create' ? 'createBar' : 'editBar']}
+          title={unified ? IMAGES.setup.bothBar : IMAGES.setup[task === 'create' ? 'createBar' : 'editBar']}
           note={note}
           value={progress.received}
           total={progress.total}
@@ -121,24 +132,25 @@ function ModelCard({
             </span>
             <span className={styles.partName}>
               {part.label}
-              {part.tasks.length > 1 ? <span className={styles.shared}>{W.partShared}</span> : null}
+              {!unified && part.tasks.length > 1 ? <span className={styles.shared}>{W.partShared}</span> : null}
             </span>
             <span className={styles.partSize}>{bytesText(part.sizeBytes)}</span>
           </li>
         ))}
       </ul>
+      {license === null ? null : <LicenseNotice license={license} variant="compact" />}
       <div className={styles.actions}>
         {progress.active ? (
           <Button type="button" variant="secondary" size="sm" onClick={() => void pausePartDownloads()}>
             {IMAGES.notice.pause}
           </Button>
-        ) : model.ready ? null : (
-          <Button type="button" size="sm" onClick={() => void startPartDownloads(model.missing)}>
+        ) : ready ? null : (
+          <Button type="button" size="sm" onClick={() => void startPartDownloads(missingSlugs)}>
             <Download size={14} strokeWidth={1.75} aria-hidden="true" />
             {downloads.paused ? IMAGES.notice.resume : fill(IMAGES.setup.download, { size: bytesText(missing) })}
           </Button>
         )}
-        {model.loaded ? (
+        {loaded ? (
           <Button type="button" variant="secondary" size="sm" disabled={freeing} onClick={free}>
             {W.free}
           </Button>
@@ -160,7 +172,7 @@ function ModelCard({
   );
 }
 
-/** The two picture models: what is here, what is loaded, and how to get, free or delete them. */
+/** The picture model(s): what is here, what is loaded, and how to get, free or delete them. */
 export function ModelsDrawer({
   open,
   onOpenChange,
@@ -173,6 +185,7 @@ export function ModelsDrawer({
   downloads: PartDownloads;
 }): ReactElement {
   const [deleting, setDeleting] = useState<DeletePlan | null>(null);
+  const unified = state.models.create.name === state.models.edit.name;
   // The engine frees an idle model by itself, and no event says so.
   useEffect(() => {
     if (open) reloadImages();
@@ -184,10 +197,12 @@ export function ModelsDrawer({
   const { task, folders, parts, extra } = last.current;
   const otherModel = modelTitle(state.models[other(task)].name);
   const size = bytesText(sizeOf(parts));
-  const keepsShared = parts.every((part) => part.tasks.length === 1);
+  const keepsShared = !unified && parts.every((part) => part.tasks.length === 1);
 
   const remove = async (): Promise<void> => {
-    const inUse = state.models[task].loaded || (extra.length > 0 && state.models[other(task)].loaded);
+    const inUse = unified
+      ? state.models.create.loaded || state.models.edit.loaded
+      : state.models[task].loaded || (extra.length > 0 && state.models[other(task)].loaded);
     if (inUse) await mutate('POST', '/images/unload');
     try {
       for (const folder of folders) await mutate('DELETE', `/models/${encodeURIComponent(folder)}`);
@@ -199,13 +214,14 @@ export function ModelsDrawer({
 
   return (
     <Drawer open={open} onOpenChange={onOpenChange}>
-      <DrawerContent side="right" title={W.title} description={W.description}>
+      <DrawerContent side="right" title={W.title} description={unified ? W.descriptionUnified : W.description}>
         <div className={styles.root}>
-          {TASKS.map((item) => (
+          {(unified ? (['create'] as const) : TASKS).map((item) => (
             <ModelCard
               key={item}
               state={state}
               task={item}
+              unified={unified}
               downloads={downloads}
               onDelete={(which, node) => {
                 button.current = node;

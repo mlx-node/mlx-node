@@ -11,6 +11,7 @@ export interface ImageRunControl {
 
 /** One loaded pipeline: its weights and its schedule are fixed at load. */
 export interface ImagePipeline {
+  readonly tasks?: readonly ImageTask[];
   generate(options: QwenImageGenerateOptions, run: ImageRunControl): Promise<QwenImageResult>;
   edit(options: QwenImageEditOptions, run: ImageRunControl): Promise<QwenImageResult>;
   dispose(): Promise<void>;
@@ -20,9 +21,11 @@ export interface ImagePipeline {
 
 export interface ResidentImageModel {
   name: ImageModelName;
-  task: ImageTask;
+  tasks: readonly ImageTask[];
   speed: ImageSpeed;
   pipeline: ImagePipeline;
+  /** On-disk identity stamp of the vision projector that failed native load, when in create-only fallback. */
+  failedProjector?: string;
 }
 
 /** Runs that may wait for the one that draws. */
@@ -34,16 +37,29 @@ export class ImageQueueFullError extends Error {
   }
 }
 
+/** Whether `name` is a known image model name that can handle `task`. */
+export const imageSupportsTask = (name: string, task: ImageTask): boolean => name === IMAGE_MODEL_NAMES[task];
+
+/** All tasks a known image model name supports; empty when `name` is not an image model. */
+export const imageTasksOf = (name: string): ImageTask[] =>
+  (['create', 'edit'] as const).filter((task) => name === IMAGE_MODEL_NAMES[task]);
+
+/** The primary task of a known image model name; undefined when `name` is not an image model. */
 export const imageTaskOf = (name: string): ImageTask | undefined =>
   name === IMAGE_MODEL_NAMES.create ? 'create' : name === IMAGE_MODEL_NAMES.edit ? 'edit' : undefined;
 
-export const imageModelEntry = (name: ImageModelName, created = 0): PublicModelEntry => ({
+export const imageModelEntry = (
+  name: ImageModelName,
+  created = 0,
+  tasks: readonly ImageTask[] = imageTasksOf(name),
+): PublicModelEntry => ({
   id: name,
   object: 'model',
   created,
   owned_by: 'mlx-node',
   modality: 'image',
-  task: imageTaskOf(name) === 'edit' ? 'image-to-image' : 'text-to-image',
+  task: tasks.length === 1 && tasks[0] === 'edit' ? 'image-to-image' : 'text-to-image',
+  capabilities: { tasks: [...tasks] },
 });
 
 /** At most one pipeline, and one line of runs for it. A pipeline changes only in the coordinator's writer slot. */
@@ -62,13 +78,18 @@ export class ImageRegistry {
     return Math.max(0, this.entered - 1);
   }
   list(): PublicModelEntry[] {
-    return this.current === null ? [] : [imageModelEntry(this.current.name)];
+    return this.current === null ? [] : [imageModelEntry(this.current.name, 0, this.current.tasks)];
   }
   listResidentModels(): { names: string[]; model: ImagePipeline }[] {
     return this.current === null ? [] : [{ names: [this.current.name], model: this.current.pipeline }];
   }
-  holds(name: string, speed: ImageSpeed): boolean {
-    return this.current?.name === name && this.current.speed === speed;
+  /**
+   * Whether the resident pipeline already serves `name` (and `task` when specified).
+   * Unified `Qwen-Image-2.1` has no LoRA difference between `'fast'` and `'fine'`, so one loaded
+   * pipeline serves both speeds and both create/edit without reloading.
+   */
+  holds(name: string, _speed?: ImageSpeed, task?: ImageTask): boolean {
+    return this.current?.name === name && (task === undefined || this.current.tasks.includes(task));
   }
   set(next: ResidentImageModel): void {
     if (this.current !== null) throw new Error('An image model is already loaded');

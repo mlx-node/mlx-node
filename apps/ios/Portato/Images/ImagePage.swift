@@ -362,6 +362,7 @@ private struct PictureFacts: View {
           .font(.ui(.subheadline)).textSelection(.enabled)
       }
       if record.kind != .given {
+        let license = record.license
         VStack(spacing: 0) {
           ForEach(rows, id: \.0) { name, value in
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -372,7 +373,23 @@ private struct PictureFacts: View {
             .font(.ui(.footnote))
             .padding(.vertical, 9)
             .accessibilityElement(children: .combine)
-            if name != rows.last?.0 { Divider().overlay(Theme.borderSubtle) }
+            if name != rows.last?.0 || license?.url != nil { Divider().overlay(Theme.borderSubtle) }
+          }
+          if let license, let url = license.url {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+              Text("License").foregroundStyle(Theme.secondary)
+              Spacer(minLength: 0)
+              Link(destination: url) {
+                HStack(spacing: 4) {
+                  Text(license.tag)
+                  Image(systemName: "arrow.up.right").font(.ui(.caption))
+                }
+                .foregroundStyle(Tone.warning.ink)
+              }
+              .accessibilityLabel("Read the \(license.title) on Hugging Face")
+            }
+            .font(.ui(.footnote))
+            .padding(.vertical, 9)
           }
         }
       }

@@ -5,12 +5,14 @@ import SwiftUI
 struct ImageSetup: View {
   let session: HostSession
   @State private var wanted: Set<ImageTask> = [.create, .edit]
+  @AppStorage(ImageLicenseMemory.key) private var seenLicenses = ""
 
   private var images: ImagesStore { session.images }
   private var downloads: ImageDownloads { images.downloads }
 
   var body: some View {
     if let state = images.state {
+      let isUnified = state.create.name == state.edit.name
       let all = state.parts(of: ImageTask.allCases)
       let isStarted = downloads.progress(state.parts).isActive || downloads.isPaused || downloads.problem != nil
       // After a new start of the app the ticks are gone, and a model's own parts tell what was asked for.
@@ -18,7 +20,10 @@ struct ImageSetup: View {
         state.parts.contains { $0.tasks == [task] && ($0.isPresent || downloads.parts[$0.slug] != nil) }
       }
       let chosen = isStarted && !asked.isEmpty ? asked : ImageTask.allCases.filter(wanted.contains)
-      let groups = state.parts(of: chosen)
+      let groups: [(id: String, title: String, parts: [ImagePart])] =
+        isUnified
+        ? [("unified", "Make and change pictures", state.parts)]
+        : state.parts(of: chosen).map { ($0.task.rawValue, $0.task.title, $0.parts) }
       VStack(spacing: 24) {
         SetupArt()
         VStack(spacing: 8) {
@@ -30,16 +35,23 @@ struct ImageSetup: View {
         .multilineTextAlignment(.center)
         if isStarted {
           progress(groups)
+          ForEach(state.licenses, id: \.urlString) { license in
+            ImageLicenseNotice(license: license, isCompact: true)
+          }
         } else {
-          options(state, all)
+          options(state, all, isUnified: isUnified)
+          ForEach(state.licenses, id: \.urlString) { license in
+            ImageLicenseNotice(license: license)
+          }
           let left = groups.flatMap(\.parts).filter { !$0.isPresent }
           VStack(spacing: 10) {
             AsyncButton("Download \(Formats.bytes(left.reduce(0) { $0 + $1.sizeBytes }))") {
+              for license in state.licenses { ImageLicenseMemory.markSeen(license, in: &seenLicenses) }
               await downloads.start(left.map(\.slug))
             }
             .buttonStyle(.portato())
             .disabled(left.isEmpty || !session.link.isOnline)
-            Text("It needs about 26 GB of memory while it draws. \(session.host.name) has \(state.memoryGb) GB.")
+            Text("It needs about 15 GB of memory while it draws. \(session.host.name) has \(state.memoryGb) GB.")
               .font(.ui(.footnote)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
           }
         }
@@ -50,32 +62,50 @@ struct ImageSetup: View {
     }
   }
 
-  private func options(_ state: ImagesState, _ all: [(task: ImageTask, parts: [ImagePart])]) -> some View {
-    VStack(spacing: 0) {
-      ForEach(ImageTask.allCases, id: \.self) { task in
-        if task != ImageTask.allCases.first { Divider().overlay(Theme.border) }
-        let alone = state.parts.filter { $0.tasks.contains(task) }
-        let added = wanted.contains(.create) ? all.first { $0.task == task }?.parts ?? [] : alone
-        let size = Formats.bytes(added.reduce(0) { $0 + $1.sizeBytes })
-        ChoiceRow(
-          title: task.title, detail: PlainText.oneLine(state.model(task).name),
-          tag: task == .edit && wanted.contains(.create) ? "+" + size : size, isMulti: true,
-          isPicked: wanted.contains(task)
-        ) {
-          if wanted.contains(task) { wanted.remove(task) } else { wanted.insert(task) }
+  @ViewBuilder
+  private func options(
+    _ state: ImagesState, _ all: [(task: ImageTask, parts: [ImagePart])], isUnified: Bool
+  ) -> some View {
+    if isUnified {
+      let left = state.parts.filter { !$0.isPresent }
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Make and change pictures").font(.ui(.body, .medium))
+          Text(PlainText.oneLine(state.create.name)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+        }
+        Spacer(minLength: 8)
+        Text(Formats.bytes(left.reduce(0) { $0 + $1.sizeBytes }))
+          .font(.ui(.footnote)).monospacedDigit().foregroundStyle(Theme.secondary)
+      }
+      .padding(14)
+      .card(radius: Theme.panelRadius)
+    } else {
+      VStack(spacing: 0) {
+        ForEach(ImageTask.allCases, id: \.self) { task in
+          if task != ImageTask.allCases.first { Divider().overlay(Theme.border) }
+          let alone = state.parts.filter { $0.tasks.contains(task) }
+          let added = wanted.contains(.create) ? all.first { $0.task == task }?.parts ?? [] : alone
+          let size = Formats.bytes(added.reduce(0) { $0 + $1.sizeBytes })
+          ChoiceRow(
+            title: task.title, detail: PlainText.oneLine(state.model(task).name),
+            tag: task == .edit && wanted.contains(.create) ? "+" + size : size, isMulti: true,
+            isPicked: wanted.contains(task)
+          ) {
+            if wanted.contains(task) { wanted.remove(task) } else { wanted.insert(task) }
+          }
         }
       }
+      .card(radius: Theme.panelRadius)
+      .sensoryFeedback(.selection, trigger: wanted)
     }
-    .card(radius: Theme.panelRadius)
-    .sensoryFeedback(.selection, trigger: wanted)
   }
 
-  private func progress(_ groups: [(task: ImageTask, parts: [ImagePart])]) -> some View {
+  private func progress(_ groups: [(id: String, title: String, parts: [ImagePart])]) -> some View {
     let parts = groups.flatMap(\.parts), isActive = downloads.progress(parts).isActive
     return VStack(spacing: 16) {
       VStack(spacing: 14) {
-        ForEach(groups, id: \.task) { group in
-          DownloadMeter(title: group.task.title, progress: downloads.progress(group.parts))
+        ForEach(groups, id: \.id) { group in
+          DownloadMeter(title: group.title, progress: downloads.progress(group.parts))
         }
       }
       .padding(16)
@@ -158,17 +188,30 @@ struct ImageModelsSheet: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 20) {
           if let state = images.state {
+            let isUnified = state.create.name == state.edit.name
             VStack(spacing: 0) {
-              ForEach(ImageTask.allCases, id: \.self) { task in
-                if task != ImageTask.allCases.first { Divider().overlay(Theme.border) }
-                row(task, state)
+              if isUnified {
+                modelRow(
+                  name: state.create.name, subtitle: "Make and change pictures",
+                  isReady: state.create.isReady && state.edit.isReady,
+                  isLoaded: state.create.isLoaded || state.edit.isLoaded, parts: state.parts)
+              } else {
+                ForEach(ImageTask.allCases, id: \.self) { task in
+                  if task != ImageTask.allCases.first { Divider().overlay(Theme.border) }
+                  row(task, state)
+                }
               }
             }
             .card(radius: Theme.panelRadius)
-            let shared = state.parts.filter { $0.tasks.count > 1 }.reduce(0) { $0 + $1.sizeBytes }
-            if shared > 0 {
-              Text("Both use the same \(Formats.bytes(shared)) of files.")
-                .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            ForEach(state.licenses, id: \.urlString) { license in
+              ImageLicenseNotice(license: license, isCompact: true)
+            }
+            if !isUnified {
+              let shared = state.parts.filter { $0.tasks.count > 1 }.reduce(0) { $0 + $1.sizeBytes }
+              if shared > 0 {
+                Text("Both use the same \(Formats.bytes(shared)) of files.")
+                  .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+              }
             }
             if state.create.isLoaded || state.edit.isLoaded {
               VStack(alignment: .leading, spacing: 8) {
@@ -200,16 +243,23 @@ struct ImageModelsSheet: View {
 
   private func row(_ task: ImageTask, _ state: ImagesState) -> some View {
     let model = state.model(task), parts = state.parts.filter { $0.tasks.contains(task) }
+    return modelRow(
+      name: model.name, subtitle: task.title, isReady: model.isReady, isLoaded: model.isLoaded, parts: parts)
+  }
+
+  private func modelRow(
+    name: String, subtitle: String, isReady: Bool, isLoaded: Bool, parts: [ImagePart]
+  ) -> some View {
     let downloads = images.downloads, progress = downloads.progress(parts)
     return VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 3) {
-          Text(PlainText.oneLine(model.name)).font(.ui(.body, .medium))
-          Text("\(task.title) · \(Formats.bytes(progress.total))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          Text(PlainText.oneLine(name)).font(.ui(.body, .medium))
+          Text("\(subtitle) · \(Formats.bytes(progress.total))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
         }
         Spacer(minLength: 0)
-        if model.isReady {
-          StateBadge(text: model.isLoaded ? "In memory" : "Ready", tone: model.isLoaded ? .info : .success)
+        if isReady {
+          StateBadge(text: isLoaded ? "In memory" : "Ready", tone: isLoaded ? .info : .success)
         } else if progress.isActive {
           AsyncButton("Pause") { await downloads.pause(parts) }.buttonStyle(.portato(.secondary, wide: false))
         } else {
@@ -220,7 +270,7 @@ struct ImageModelsSheet: View {
           .disabled(!session.link.isOnline)
         }
       }
-      if !model.isReady, progress.isActive || downloads.isPaused { Meter(value: progress.share) }
+      if !isReady, progress.isActive || downloads.isPaused { Meter(value: progress.share) }
     }
     .padding(14)
   }
@@ -232,5 +282,78 @@ struct ImageModelsSheet: View {
     } catch {
       problem = error.message
     }
+  }
+}
+
+/// Calm, warm-tinted notice for picture models with non-commercial terms (e.g. Qwen-Image-2.1).
+private struct ImageLicenseNotice: View {
+  let license: ImageModelLicense
+  var isCompact = false
+  @ScaledMetric(relativeTo: .body) private var iconSide: CGFloat = 28
+
+  var body: some View {
+    let radius: CGFloat = isCompact ? Theme.controlRadius : Theme.panelRadius
+    let side: CGFloat = isCompact ? iconSide * 0.85 : iconSide
+    HStack(alignment: .top, spacing: isCompact ? 10 : 12) {
+      Image(systemName: "doc.text")
+        .font(.ui(isCompact ? .footnote : .subheadline, .medium))
+        .foregroundStyle(Tone.warning.ink)
+        .frame(width: side, height: side)
+        .background(Tone.warning.fill, in: .rect(cornerRadius: 7, style: .continuous))
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: isCompact ? 6 : 8) {
+        FlowLayout(spacing: 8, lineSpacing: 4) {
+          Text(license.title).font(.ui(.subheadline, .medium)).foregroundStyle(Theme.foreground)
+          Badge(tone: .warning) { Text(license.tag) }
+        }
+        Text(license.summary)
+          .font(.ui(.footnote))
+          .foregroundStyle(Theme.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        if !isCompact {
+          Divider().overlay(Theme.warning.opacity(0.18))
+          Text(license.footnote)
+            .font(.ui(.caption))
+            .foregroundStyle(Theme.tertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        if let url = license.url {
+          Link(destination: url) {
+            HStack(spacing: 4) {
+              Text("Read license").font(.ui(.footnote, .medium))
+              Image(systemName: "arrow.up.right").font(.ui(.caption))
+            }
+            .foregroundStyle(Tone.warning.ink)
+            .frame(minHeight: 36, alignment: .leading)
+            .padding(.vertical, -4)
+            .contentShape(.rect)
+          }
+          .accessibilityLabel("Read the \(license.title) on Hugging Face")
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(isCompact ? 12 : 14)
+    .background(Tone.warning.fill.opacity(0.45), in: .rect(cornerRadius: radius, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: radius, style: .continuous)
+        .strokeBorder(Theme.warning.opacity(0.24), lineWidth: 1)
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Model license")
+  }
+}
+
+/// Remembers which model licenses this device has already shown before first use.
+enum ImageLicenseMemory {
+  static let key = "portato.images.licenseSeen"
+
+  static func isSeen(_ license: ImageModelLicense, in stored: String) -> Bool {
+    stored.split(separator: "\n").contains(Substring(license.urlString))
+  }
+
+  static func markSeen(_ license: ImageModelLicense, in stored: inout String) {
+    guard !isSeen(license, in: stored) else { return }
+    stored = stored.isEmpty ? license.urlString : "\(stored)\n\(license.urlString)"
   }
 }

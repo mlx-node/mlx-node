@@ -267,10 +267,26 @@ function call(
   });
 }
 
-/** The name of the picture model in the engine's memory; null when none is, or the engine does not say. */
-export async function residentImageModel(endpoint: InferenceEndpoint, maxMs: number): Promise<string | null> {
+export interface ResidentImageState {
+  model: string;
+  /** Tasks the loaded pipeline actually serves (e.g. `['create']` on projector fallback); null when unreported. */
+  tasks: ImageTask[] | null;
+  /** Identity stamp of a projector that failed native load during create-only fallback; null otherwise. */
+  failedProjector: string | null;
+}
+
+/** The picture model in the engine's memory; null when none is, or the engine does not say. */
+export async function residentImageModel(
+  endpoint: InferenceEndpoint,
+  maxMs: number,
+): Promise<ResidentImageState | null> {
   const resident = (await call(endpoint, 'GET', '/v1/images/state', maxMs))?.resident;
-  return isRecord(resident) && typeof resident.model === 'string' ? resident.model : null;
+  if (!isRecord(resident) || typeof resident.model !== 'string') return null;
+  const tasks = Array.isArray(resident.tasks)
+    ? resident.tasks.filter((task): task is ImageTask => task === 'create' || task === 'edit')
+    : null;
+  const failedProjector = typeof resident.failed_projector === 'string' ? resident.failed_projector : null;
+  return { model: resident.model, tasks, failedProjector };
 }
 
 /** Frees the picture model. Null when the engine did not do it in time. */

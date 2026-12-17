@@ -38,7 +38,7 @@ export interface ImageRunInput {
   size?: { width: number; height: number };
   speed: ImageSpeed;
   seed?: number;
-  /** Only used with `fine`. */
+  /** Optional words for things the picture should leave out. */
   leaveOut?: string;
   /** Set by Vary: draw `variationOf`'s request again with a new seed. The other fields are ignored then. */
   variationOf?: string;
@@ -84,7 +84,7 @@ export interface ImageFailure {
 export interface ImagePart {
   slug: string; // folder and download id, as in POST /api/downloads { slug }
   repo: string;
-  label: string; // 'Qwen-Image-2512', 'Text encoder', ...
+  label: string; // 'Qwen-Image-2.1', 'Text encoder', ...
   sizeBytes: number;
   present: boolean;
   /**

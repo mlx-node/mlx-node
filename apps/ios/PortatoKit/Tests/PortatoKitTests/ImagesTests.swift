@@ -458,8 +458,40 @@ private final class ImagesHost: HostChannel {
 
   @Test func sameEstimateAsTheDesktop() throws {
     let timing = try #require(ImageTiming(["fixedMs": 1_000, "msPerMegapixelStep": 1_000]))
-    #expect(timing.estimate(.create, .fast, size: ImageSize(1_000, 1_000), sources: 0) == 5_000)
+    #expect(timing.estimate(.create, .fast, size: ImageSize(1_000, 1_000), sources: 0) == 21_000)
     #expect(timing.estimate(.edit, .fine, size: ImageSize(1_000, 1_000), sources: 2) == 61_000)
+  }
+
+  @Test func qwenImage21CarriesNonCommercialLicense() throws {
+    let license = try #require(ImageModelLicense.forModel("Qwen-Image-2.1"))
+    #expect(license.tag == "Non-commercial")
+    #expect(license.title == "Qwen Research License")
+    #expect(license.url?.absoluteString == "https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE")
+    #expect(ImageModelLicense.forModel("Qwen-Image-2512") == nil)
+    #expect(ImageModelLicense.forModel("") == nil)
+
+    let unified = ImagesState([
+      "engineRunning": true, "supported": true,
+      "models": [
+        "create": ["name": "Qwen-Image-2.1", "ready": false],
+        "edit": ["name": "Qwen-Image-2.1", "ready": false],
+      ],
+      "images": [], "jobs": [], "failures": [], "parts": [],
+    ])
+    #expect(unified.licenses == [license])
+
+    let qwenRecord = try #require(
+      ImageRecord([
+        "id": "r1", "familyId": "r1", "kind": "create", "prompt": "a boat", "width": 1_024, "height": 1_024,
+        "model": "Qwen-Image-2.1", "createdAt": 1_000_000, "sourceIds": [],
+      ]))
+    let legacyRecord = try #require(
+      ImageRecord([
+        "id": "r2", "familyId": "r2", "kind": "create", "prompt": "a boat", "width": 1_024, "height": 1_024,
+        "model": "Qwen-Image-2512", "createdAt": 1_000_000, "sourceIds": [],
+      ]))
+    #expect(qwenRecord.license == license)
+    #expect(legacyRecord.license == nil)
   }
 
   @Test func theDemoDrawsAndChangesAPicture() async throws {

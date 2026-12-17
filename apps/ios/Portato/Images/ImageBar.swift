@@ -34,6 +34,7 @@ struct ImageBar: View {
 private struct ImageNotice: View {
   let session: HostSession
   @State private var problem: String?
+  @AppStorage(ImageLicenseMemory.key) private var seenLicenses = ""
 
   private var images: ImagesStore { session.images }
 
@@ -67,10 +68,36 @@ private struct ImageNotice: View {
         } else if images.isLineFull, !images.isHolding, images.draft.hasText {
           row { words("The line is full. Wait until a picture is done, or remove one.") } end: {}
         }
+        let showsDownload = problem == nil && state.isEngineRunning && !state.model(task).isReady
+        let anyModelReady = state.create.isReady || state.edit.isReady
+        let licenseModel =
+          state.model(task).license != nil
+          ? state.model(task)
+          : state.create.isReady ? state.create : state.edit
+        if !showsDownload, anyModelReady, let license = licenseModel.license,
+          !ImageLicenseMemory.isSeen(license, in: seenLicenses)
+        {
+          row {
+            words("\(PlainText.oneLine(licenseModel.name)) is for non-commercial research and evaluation only.")
+          } end: {
+            HStack(spacing: 8) {
+              if let url = license.url {
+                Link("License", destination: url)
+                  .font(.ui(.footnote, .medium))
+                  .foregroundStyle(Tone.warning.ink)
+                  .frame(minHeight: 44)
+                  .contentShape(.rect)
+                  .accessibilityLabel("Read the \(license.title) on Hugging Face")
+              }
+              close { ImageLicenseMemory.markSeen(license, in: &seenLicenses) }
+            }
+          }
+        }
       }
     }
     .motion(Motion.smooth, value: images.notice)
     .motion(Motion.smooth, value: images.state?.isEngineRunning)
+    .motion(Motion.smooth, value: seenLicenses)
     .sensoryFeedback(.error, trigger: images.notice) { _, notice in
       if case .refused = notice { true } else { false }
     }
@@ -80,6 +107,7 @@ private struct ImageNotice: View {
     _ task: ImageTask, _ model: ImageModel, _ progress: ImageDownloads.Progress, _ parts: [ImagePart]
   ) -> some View {
     let downloads = images.downloads, percent = "\(Int(progress.share * 100))%"
+    let license = model.license
     return row {
       if progress.isActive {
         words("Downloading \(PlainText.oneLine(model.name)), \(percent)")
@@ -91,10 +119,20 @@ private struct ImageNotice: View {
         words("\(task.needs) needs one more download, \(Formats.bytes(progress.total - progress.received)).")
       }
     } end: {
-      if progress.isActive {
-        AsyncButton("Pause") { await downloads.pause(parts) }.noticeButton()
-      } else {
-        AsyncButton(downloads.isPaused ? "Resume" : "Download") { await downloads.start(progress.missing) }.noticeButton()
+      HStack(spacing: 12) {
+        if let license, let url = license.url {
+          Link("\(license.tag) license", destination: url)
+            .font(.ui(.footnote, .medium))
+            .foregroundStyle(Tone.warning.ink)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+            .accessibilityLabel("Read the \(license.title) on Hugging Face")
+        }
+        if progress.isActive {
+          AsyncButton("Pause") { await downloads.pause(parts) }.noticeButton()
+        } else {
+          AsyncButton(downloads.isPaused ? "Resume" : "Download") { await downloads.start(progress.missing) }.noticeButton()
+        }
       }
     }
   }
@@ -139,6 +177,7 @@ private struct ImageBox: View {
   @State private var isAdjusting = false
   @State private var stopping: String?
   @State private var sent = 0
+  @AppStorage(ImageLicenseMemory.key) private var seenLicenses = ""
   @Environment(\.dynamicTypeSize) private var typeSize
   @FocusState private var isFocused: Bool
 
@@ -318,6 +357,9 @@ private struct ImageBox: View {
 
   private func submit() {
     guard canSend else { return }
+    if let license = images.state?.model(images.task).license {
+      ImageLicenseMemory.markSeen(license, in: &seenLicenses)
+    }
     sent += 1
     isFocused = false
     Task { await images.send() }

@@ -1922,23 +1922,26 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
     // Apply optional 1D bias directly into FP32 `cf` once before epilogue/store.
     // Bit-exact with `q4_t64_bias_bf16` / `q4_t64_bias_gelu_approx_bf16` while keeping
     // bias registers dead during GELU/store and eliminating duplicate GELU code paths.
-    if ((p.epilogue & QWEN4_T64_FLAG_HAS_BIAS) != 0u) {
-      const float4 b_lo = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run)));
-      const float4 b_hi = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run + 16u)));
+    // Guarded against `QWEN4_TILED64_EP_SWIGLU` where `aux` is the `[M, N]` BF16 gate tensor.
+    if constexpr (Ep != QWEN4_TILED64_EP_SWIGLU) {
+      if ((p.epilogue & QWEN4_T64_FLAG_HAS_BIAS) != 0u) {
+        const float4 b_lo = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run)));
+        const float4 b_hi = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run + 16u)));
 #pragma unroll
-      for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+        for (uint i = 0u; i < kT64I8RowFrags; ++i) {
 #pragma unroll
-        for (uint r = 0u; r < 2u; ++r) {
-          const uint eb0 = r * 4u;
-          const uint eb1 = 8u + r * 4u;
-          cf[i][eb0 + 0u] += b_lo.x;
-          cf[i][eb0 + 1u] += b_lo.y;
-          cf[i][eb0 + 2u] += b_lo.z;
-          cf[i][eb0 + 3u] += b_lo.w;
-          cf[i][eb1 + 0u] += b_hi.x;
-          cf[i][eb1 + 1u] += b_hi.y;
-          cf[i][eb1 + 2u] += b_hi.z;
-          cf[i][eb1 + 3u] += b_hi.w;
+          for (uint r = 0u; r < 2u; ++r) {
+            const uint eb0 = r * 4u;
+            const uint eb1 = 8u + r * 4u;
+            cf[i][eb0 + 0u] += b_lo.x;
+            cf[i][eb0 + 1u] += b_lo.y;
+            cf[i][eb0 + 2u] += b_lo.z;
+            cf[i][eb0 + 3u] += b_lo.w;
+            cf[i][eb1 + 0u] += b_hi.x;
+            cf[i][eb1 + 1u] += b_hi.y;
+            cf[i][eb1 + 2u] += b_hi.z;
+            cf[i][eb1 + 3u] += b_hi.w;
+          }
         }
       }
     }
@@ -2001,6 +2004,7 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
         float rmax = 0.0f;
         uint rnf = 0u;
         if (m < M) {
+          const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
           bfloat4 bv0;
           bfloat4 bv1;
           if constexpr (Ep == QWEN4_TILED64_EP_BIAS_GELU_APPROX) {
@@ -2014,6 +2018,19 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
                 q4_t64_gelu_approx_bf16(cf[i][eb1 + 1u]),
                 q4_t64_gelu_approx_bf16(cf[i][eb1 + 2u]),
                 q4_t64_gelu_approx_bf16(cf[i][eb1 + 3u]));
+          } else if constexpr (Ep == QWEN4_TILED64_EP_SWIGLU) {
+            const bfloat4 g0 = *reinterpret_cast<const device bfloat4*>(aux + o0);
+            const bfloat4 g1 = *reinterpret_cast<const device bfloat4*>(aux + o0 + 16ul);
+            bv0 = bfloat4(
+                q4_t64_swiglu_bf16(g0.x, cf[i][eb0 + 0u]),
+                q4_t64_swiglu_bf16(g0.y, cf[i][eb0 + 1u]),
+                q4_t64_swiglu_bf16(g0.z, cf[i][eb0 + 2u]),
+                q4_t64_swiglu_bf16(g0.w, cf[i][eb0 + 3u]));
+            bv1 = bfloat4(
+                q4_t64_swiglu_bf16(g1.x, cf[i][eb1 + 0u]),
+                q4_t64_swiglu_bf16(g1.y, cf[i][eb1 + 1u]),
+                q4_t64_swiglu_bf16(g1.z, cf[i][eb1 + 2u]),
+                q4_t64_swiglu_bf16(g1.w, cf[i][eb1 + 3u]));
           } else {
             bv0 = bfloat4(
                 bfloat(cf[i][eb0 + 0u]),
@@ -2027,7 +2044,6 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
                 bfloat(cf[i][eb1 + 3u]));
           }
           if (emit_bf16) {
-            const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
             *reinterpret_cast<device bfloat4*>(y + o0) = bv0;
             *reinterpret_cast<device bfloat4*>(y + o0 + 16ul) = bv1;
           }
@@ -2584,6 +2600,41 @@ qwen4_tiled64_q8_prefill_int8_nax_bm64_lora_gelu_i8out_bf16(
       sg,
       lora_h,
       lora_up,
+      out_xq,
+      out_x_sa,
+      tg_amax);
+}
+
+// Regime 3E: Splash INT8-Act Prefill BM=64 + Fused SwiGLU (`silu(gate) * up`) +
+// INT8 `(out_xq, out_x_sa)` emission (512 B TG, 1 barrier, optional BF16 `y`).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_tiled64_q8_prefill_int8_nax_bm64_swiglu_i8out_bf16(
+    const device int8_t* xq [[buffer(0)]],
+    const device float* x_sa [[buffer(1)]],
+    const device uchar* plane0 [[buffer(2)]],
+    const device half* meta [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    const device bfloat* aux [[buffer(5)]],
+    constant Qwen4Tiled64LinearParams& p [[buffer(6)]],
+    device int8_t* out_xq [[buffer(9)]],
+    device float* out_x_sa [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_amax[2][2][32];
+  q4_t64_prefill_int8_nax_bm64_impl<QWEN4_TILED64_EP_SWIGLU, false, true>(
+      xq,
+      x_sa,
+      plane0,
+      meta,
+      y,
+      aux,
+      p,
+      group,
+      lane,
+      sg,
+      nullptr,
+      nullptr,
       out_xq,
       out_x_sa,
       tg_amax);

@@ -1502,15 +1502,18 @@ describe('DownloadManager', () => {
   });
 
   describe('a part of the picture models', () => {
-    const slug = 'qwen-image-2512';
+    const slug = 'qwen-image-2.1';
     const files = [
       'vae/config.json',
       'vae/diffusion_pytorch_model.safetensors',
-      'tokenizer/vocab.json',
-      'tokenizer/merges.txt',
-      'tokenizer/tokenizer_config.json',
-      'tokenizer/special_tokens_map.json',
-      'tokenizer/added_tokens.json',
+      'transformer/config.json',
+      'scheduler/scheduler_config.json',
+      'processor/vocab.json',
+      'processor/merges.txt',
+      'processor/tokenizer.json',
+      'processor/tokenizer_config.json',
+      'processor/special_tokens_map.json',
+      'processor/added_tokens.json',
     ];
     const listing = (paths: readonly string[]) => [
       { type: 'directory' as const, path: 'vae', size: 0 },
@@ -1541,7 +1544,9 @@ describe('DownloadManager', () => {
       expect([...hub.downloaded].sort()).toEqual([...files].sort());
       for (const path of files) expect(existsSync(join(modelsDir, slug, path)), path).toBe(true);
       expect(existsSync(join(modelsDir, slug, 'config.json'))).toBe(false);
-      expect(existsSync(join(modelsDir, slug, 'transformer'))).toBe(false);
+      expect(
+        existsSync(join(modelsDir, slug, 'transformer', 'diffusion_pytorch_model-00001-of-00009.safetensors')),
+      ).toBe(false);
       expect(installed).toBe(1);
       expect(discoverLocalModels(modelsDir)).toMatchObject({ models: [], companions: [], warnings: [] });
 
@@ -1551,12 +1556,12 @@ describe('DownloadManager', () => {
       expect(hub.downloaded).toEqual([]);
 
       // A file is gone: it is.
-      rmSync(join(modelsDir, slug, 'tokenizer', 'merges.txt'));
+      rmSync(join(modelsDir, slug, 'processor', 'merges.txt'));
       expect(await finish(manager)).toMatchObject({ state: 'done' });
-      expect(existsSync(join(modelsDir, slug, 'tokenizer', 'merges.txt'))).toBe(true);
+      expect(existsSync(join(modelsDir, slug, 'processor', 'merges.txt'))).toBe(true);
 
       // The install replaces the folder, so it stops before a person's file in it would go.
-      rmSync(join(modelsDir, slug, 'tokenizer', 'merges.txt'));
+      rmSync(join(modelsDir, slug, 'processor', 'merges.txt'));
       writeFileSync(join(modelsDir, slug, 'notes.txt'), 'mine');
       expect(await finish(manager)).toMatchObject({ state: 'error' });
       expect(() => deleteLocalModel(modelsDir, slug)).toThrow('holds other files too');
@@ -1569,7 +1574,7 @@ describe('DownloadManager', () => {
     });
 
     it('fails by name when the repository lacks one of its files, and leaves no folder', async () => {
-      hub.manifest = listing(files.filter((path) => path !== 'tokenizer/merges.txt'));
+      hub.manifest = listing(files.filter((path) => path !== 'processor/merges.txt'));
       const manager = open();
       const errors: string[] = [];
       const id = manager.start(slug).id;
@@ -1577,7 +1582,7 @@ describe('DownloadManager', () => {
         if (event.type === 'error') errors.push(event.message);
       });
       await waitFor(() => errors.length > 0);
-      expect(errors).toEqual(['Repo "Qwen/Qwen-Image-2512" has no file "tokenizer/merges.txt".']);
+      expect(errors).toEqual(['Repo "Qwen/Qwen-Image-2.1" has no file "processor/merges.txt".']);
       expect(hub.downloaded).toEqual([]);
       expect(existsSync(join(modelsDir, slug))).toBe(false);
       await manager.shutdown();

@@ -1,6 +1,5 @@
 /**
- * Native image generation (`Qwen-Image-2512`) and multi-image editing
- * (`Qwen-Image-Edit-2511`) on Apple Silicon via MLX.
+ * Native image generation and multi-image editing (`Qwen-Image-2.1`) on Apple Silicon via MLX.
  */
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -28,15 +27,15 @@ export {
   type QwenImageStep,
 };
 
-/** Recommended `[width, height]` presets for Qwen-Image generation (multiples of 16). */
+/** Recommended `[width, height]` presets for Qwen-Image-2.1 generation (multiples of 32). */
 export const QWEN_IMAGE_ASPECT_RATIOS = {
-  '1:1': [1328, 1328],
-  '16:9': [1664, 928],
-  '9:16': [928, 1664],
-  '4:3': [1472, 1104],
-  '3:4': [1104, 1472],
-  '3:2': [1584, 1056],
-  '2:3': [1056, 1584],
+  '1:1': [2048, 2048],
+  '16:9': [2752, 1536],
+  '9:16': [1536, 2752],
+  '4:3': [2400, 1792],
+  '3:4': [1792, 2400],
+  '3:2': [2528, 1696],
+  '2:3': [1696, 2528],
 } as const satisfies Record<string, readonly [width: number, height: number]>;
 
 export type QwenImageAspectRatio = keyof typeof QWEN_IMAGE_ASPECT_RATIOS;
@@ -50,7 +49,7 @@ export interface QwenImageEditInputOptions extends Omit<QwenImageEditOptions, 'i
   images: readonly ImageInput[];
 }
 
-/** Load a Qwen-Image pipeline (`Qwen-Image-2512` or `Qwen-Image-Edit-2511`). */
+/** Load a Qwen-Image pipeline (`Qwen-Image-2.1`). */
 export function loadQwenImage(options: QwenImageLoadOptions): Promise<QwenImageModel> {
   return QwenImageModel.load(options);
 }

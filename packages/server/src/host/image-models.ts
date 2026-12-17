@@ -3,6 +3,7 @@ import { totalmem } from 'node:os';
 
 import { hostRuntimeStats, memoryStats } from '@mlx-node/core';
 import {
+  fileIdentityStamp,
   IMAGE_MIN_MEMORY_GB,
   vaeConfigPath,
   type DiscoveredImageModel,
@@ -17,7 +18,7 @@ import type { CapabilityAdapter } from './capability-models.js';
 
 const GIB = 1024 ** 3;
 /** Below this much memory the pipeline keeps one stage loaded at a time. */
-const WHOLE_PIPELINE_MIN_BYTES = 48 * GIB;
+const WHOLE_PIPELINE_MIN_BYTES = 32 * GIB;
 /** What a run needs beside the weights: latents, attention buffers and the VAE's decode. */
 const WORKING_BYTES = 4 * GIB;
 /** Part of the memory MLX may wire that a chat model and an image model may fill together. */
@@ -49,10 +50,12 @@ export function planImageLoad(sizes: Partial<Record<ImageFileRole, number>>, mem
   const of = (...roles: ImageFileRole[]): number =>
     entries.reduce((sum, [role, bytes]) => (roles.includes(role) ? sum + bytes : sum), 0);
   const encoder = of('textEncoder', 'visionProjector');
-  const transformer = of('createTransformer', 'editTransformer', 'createFastLora', 'editFastLora');
+  const transformer = of('transformer');
   const vae = of('vae');
   const offload = memory.totalBytes < WHOLE_PIPELINE_MIN_BYTES;
-  const needBytes = (offload ? Math.max(encoder, transformer, vae) : encoder + transformer + vae) + WORKING_BYTES;
+  // Sequential offload retains the VAE alongside the encoder (during edits) and alongside the
+  // transformer (during previewed denoising), so budget the VAE together with the largest stage.
+  const needBytes = (offload ? Math.max(encoder, transformer) + vae : encoder + transformer + vae) + WORKING_BYTES;
   const limit = (memory.wiredLimitBytes || memory.totalBytes * 0.75) * SHARED_FILL;
   const available = memory.availableBytes();
   return {
@@ -72,49 +75,70 @@ const machineMemory = (): ImageMemory => {
   };
 };
 
-const fileSizes = async (
-  entry: DiscoveredImageModel,
-  speed: ImageSpeed,
-): Promise<Partial<Record<ImageFileRole, number>>> => {
+const isAbsent = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+};
+
+const fileSizes = async (entry: DiscoveredImageModel): Promise<Partial<Record<ImageFileRole, number>>> => {
   const sizes: Partial<Record<ImageFileRole, number>> = {};
   for (const [role, path] of Object.entries(entry.files) as [ImageFileRole, string][]) {
     if (role === 'tokenizer') continue;
-    if (speed === 'fine' && (role === 'createFastLora' || role === 'editFastLora')) continue;
-    sizes[role] = (await stat(path)).size;
+    try {
+      sizes[role] = (await stat(path)).size;
+    } catch (error) {
+      if (role === 'visionProjector' && isAbsent(error)) continue;
+      throw error;
+    }
   }
   return sizes;
 };
 
-/** Loads the native pipeline of `entry`. */
+const projectorStamp = (path: string | undefined): Promise<string | undefined> => fileIdentityStamp(path);
+
+/** Loads the native pipeline of `entry`. Falls back to create-only if the optional vision projector fails to load. */
 export async function loadImagePipeline(
   entry: DiscoveredImageModel,
-  speed: ImageSpeed,
+  _speed: ImageSpeed,
   offload: boolean,
 ): Promise<ImagePipeline> {
-  const { files, task } = entry;
-  const transformer = task === 'edit' ? files.editTransformer : files.createTransformer;
-  const lora = task === 'edit' ? files.editFastLora : files.createFastLora;
+  const { files } = entry;
   if (
-    transformer === undefined ||
+    files.transformer === undefined ||
     files.textEncoder === undefined ||
     files.vae === undefined ||
     files.tokenizer === undefined
   )
     throw new Error(`${entry.name} is not complete`);
   const { editImages, generateImage, loadQwenImage } = await import('@mlx-node/image');
-  const model = await loadQwenImage({
-    transformerPath: transformer,
+  const baseOptions = {
+    transformerPath: files.transformer,
     textEncoderPath: files.textEncoder,
-    ...(task === 'edit' && files.visionProjector !== undefined ? { mmprojPath: files.visionProjector } : {}),
     vaePath: files.vae,
     vaeConfigPath: vaeConfigPath(files.vae),
     tokenizerDir: files.tokenizer,
-    ...(speed === 'fast' && lora !== undefined ? { loraPath: lora, lightning: true } : {}),
     offload,
-  });
+  };
+  let model;
+  let createOnlyFallback = false;
+  if (files.visionProjector !== undefined) {
+    try {
+      model = await loadQwenImage({ ...baseOptions, mmprojPath: files.visionProjector });
+    } catch {
+      model = await loadQwenImage(baseOptions);
+      createOnlyFallback = true;
+    }
+  } else {
+    model = await loadQwenImage(baseOptions);
+  }
   return {
+    ...(createOnlyFallback ? { tasks: ['create'] as const } : {}),
     generate: (options, run) => generateImage(model, options, run),
-    edit: (options, run) => editImages(model, options, run),
+    edit: createOnlyFallback
+      ? async () => {
+          throw new Error(`${entry.name} cannot edit because its vision projector could not be loaded`);
+        }
+      : (options, run) => editImages(model, options, run),
     dispose: () => model.dispose(),
     isModelThreadHealthy: () => model.isModelThreadHealthy(),
     modelThreadPanicReason: () => model.modelThreadPanicReason(),
@@ -139,12 +163,20 @@ export interface ImageCapability extends CapabilityAdapter {
 export function imageCapability(options: ImageCapabilityOptions): ImageCapability {
   const { entries, registry, load, releaseChat, memory = machineMemory } = options;
   const created = Math.floor(Date.now() / 1000);
+  let loadedProjector: string | undefined;
   const resolve = async (name: string, speed: ImageSpeed): Promise<void> => {
-    if (registry.images.holds(name, speed)) return;
     const entry = entries().find((e) => e.name === name);
     if (entry === undefined) throw new Error(`Unknown image model ${name}`);
-    const sizes = await fileSizes(entry, speed);
+    const projector = await projectorStamp(entry.files.visionProjector);
+    if (
+      registry.images.holds(name, speed) &&
+      (entry.tasks.every((task) => registry.images.resident?.tasks.includes(task)) ||
+        (projector !== undefined && projector === loadedProjector))
+    )
+      return;
+    const sizes = await fileSizes(entry);
     await registry.images.disposeAll();
+    loadedProjector = undefined;
     const now = memory();
     if (now.totalBytes < IMAGE_MIN_MEMORY_GB * GIB)
       throw new ImageError('out_of_memory', `Pictures need ${IMAGE_MIN_MEMORY_GB} GB of memory`, 503);
@@ -154,14 +186,27 @@ export function imageCapability(options: ImageCapabilityOptions): ImageCapabilit
     if (available !== undefined && available < plan.needBytes * MIN_AVAILABLE_PART)
       throw new ImageError('out_of_memory', 'Not enough free memory to load the image model', 503);
     const pipeline = await load(entry, speed, plan.offload);
-    registry.images.set({ name: entry.name, task: entry.task, speed, pipeline });
+    const loadedTasks = pipeline.tasks ?? entry.tasks;
+    const failedProjector =
+      projector !== undefined && entry.tasks.includes('edit') && !loadedTasks.includes('edit') ? projector : undefined;
+    registry.images.set({
+      name: entry.name,
+      tasks: loadedTasks,
+      speed,
+      pipeline,
+      ...(failedProjector !== undefined ? { failedProjector } : {}),
+    });
+    loadedProjector = projector;
   };
   return {
     kind: 'image',
-    listModels: () => entries().map((entry) => imageModelEntry(entry.name, created)),
+    listModels: () => entries().map((entry) => imageModelEntry(entry.name, created, entry.tasks)),
     hasResident: (name) => registry.images.resident?.name === name,
     resolve,
     resolveModel: (name) => resolve(name, 'fast'),
-    disposeAll: () => registry.images.disposeAll(),
+    disposeAll: async () => {
+      loadedProjector = undefined;
+      await registry.images.disposeAll();
+    },
   };
 }

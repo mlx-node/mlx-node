@@ -13,6 +13,7 @@ import { join, relative, sep } from 'node:path';
 
 import { type CatalogPart, catalogPartTargets } from '@mlx-node/agent/catalog';
 import {
+  fileIdentityStamp,
   findImageFiles,
   IMAGE_MIN_MEMORY_GB,
   IMAGE_MODEL_NAMES,
@@ -133,8 +134,9 @@ export function partRoles(part: Pick<CatalogPart, 'files'>): ImageFileRole[] {
     const slash = file.lastIndexOf('/');
     const name = file.slice(slash + 1);
     const folder = slash === -1 ? '' : file.slice(0, slash);
-    if (folder === 'vae' || folder === 'tokenizer') roles.add(folder);
-    else if (name.startsWith('mmproj')) roles.add('visionProjector');
+    if (folder === 'vae') roles.add('vae');
+    else if (folder === 'tokenizer' || folder === 'processor') roles.add('tokenizer');
+    else if (name.toLowerCase().startsWith('mmproj')) roles.add('visionProjector');
     else {
       const role = imageFileRole(name);
       if (role !== undefined) roles.add(role);
@@ -144,7 +146,19 @@ export function partRoles(part: Pick<CatalogPart, 'files'>): ImageFileRole[] {
 }
 
 function checkSide(side: number): boolean {
-  return Number.isInteger(side) && side >= 16 && side <= MAX_SIDE && side % 16 === 0;
+  return Number.isInteger(side) && side >= 32 && side <= MAX_SIDE && side % 32 === 0;
+}
+
+/** Older paired clients (e.g. an un-upgraded iOS app) sent Qwen-Image-2512 multiples of 16 such as 1280x720 and 1328x1328. */
+function checkAcceptedSide(side: number): boolean {
+  return Number.isInteger(side) && side >= 32 && side <= MAX_SIDE && side % 16 === 0;
+}
+
+/** Keeps valid sizes as-is and snaps legacy (e.g. multiple-of-16) dimensions to valid multiples of 32. */
+function normalizeImageSize(width: number, height: number): { width: number; height: number } {
+  if (checkSide(width) && checkSide(height)) return { width, height };
+  const snap = (side: number): number => Math.min(MAX_SIDE, Math.max(32, Math.round(side / 32) * 32));
+  return { width: snap(width), height: snap(height) };
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -197,15 +211,32 @@ export class ImagesService {
       findImageFiles(this.modelsDir),
     ]);
     if (changed) this.emit({ images: true });
-    const resident = endpoint === null ? null : await residentImageModel(endpoint, ENGINE_STATE_MAX_MS);
+    const [resident, diskProjectorStamp] = await Promise.all([
+      endpoint === null ? Promise.resolve(null) : residentImageModel(endpoint, ENGINE_STATE_MAX_MS),
+      fileIdentityStamp(files.visionProjector),
+    ]);
+    // Only mask edit capability when the exact projector currently on disk is the one whose native
+    // load failed. If create-only was loaded before installing a projector—or after replacing a broken
+    // projector—the new on-disk projector immediately re-enables editing so the next edit reloads.
+    const editDegraded =
+      resident !== null &&
+      resident.model === IMAGE_MODEL_NAMES.edit &&
+      resident.failedProjector !== null &&
+      diskProjectorStamp === resident.failedProjector;
+    const effectiveFiles: ImageFiles = editDegraded ? { ...files, visionProjector: undefined } : files;
     const parts = catalogPartTargets(this.host.platform).map(({ slug, part }) => ({ slug, part }));
     const model = (task: ImageTask): ImageModelState => {
-      const missing = missingImageRoles(task, files);
+      const missing = missingImageRoles(task, effectiveFiles);
+      const loaded =
+        missing.length === 0 &&
+        resident !== null &&
+        resident.model === IMAGE_MODEL_NAMES[task] &&
+        (resident.tasks === null || resident.tasks.includes(task));
       return {
         task,
         name: IMAGE_MODEL_NAMES[task],
         ready: missing.length === 0,
-        loaded: resident === IMAGE_MODEL_NAMES[task],
+        loaded,
         missing: parts
           .filter(({ part }) => part.tasks.includes(task) && partRoles(part).some((role) => missing.includes(role)))
           .map(({ slug }) => slug),
@@ -217,7 +248,7 @@ export class ImagesService {
       minMemoryGb: IMAGE_MIN_MEMORY_GB,
       memoryGb: Math.round(this.host.memoryBytes / GIB),
       models: { create: model('create'), edit: model('edit') },
-      parts: parts.map(({ slug, part }) => this.partState(slug, part, files)),
+      parts: parts.map(({ slug, part }) => this.partState(slug, part, effectiveFiles)),
       timings: this.timings.all(),
       images: this.store.list(),
       ...this.line(),
@@ -429,15 +460,15 @@ export class ImagesService {
   private draft(input: ImageRunInput): Draft {
     if (input.variationOf !== undefined) return this.variation(input.variationOf);
     if (input.prompt.trim() === '') throw ApiError.badRequest('Write what the picture shows.');
-    const leaveOut = input.speed === 'fine' ? (input.leaveOut ?? '') : '';
+    const leaveOut = (input.leaveOut ?? '').trim();
     if (utf8Bytes(input.prompt) > MAX_PROMPT_BYTES || utf8Bytes(leaveOut) > MAX_PROMPT_BYTES) {
       throw ApiError.badRequest('The text is too long.');
     }
     if (input.seed !== undefined && (!Number.isSafeInteger(input.seed) || input.seed < 0)) {
       throw ApiError.badRequest('The seed is a whole number from 0.');
     }
-    if (input.size !== undefined && !(checkSide(input.size.width) && checkSide(input.size.height))) {
-      throw ApiError.badRequest(`Each side is a multiple of 16, from 16 to ${MAX_SIDE}.`);
+    if (input.size !== undefined && !(checkAcceptedSide(input.size.width) && checkAcceptedSide(input.size.height))) {
+      throw ApiError.badRequest(`Each side is a multiple of 32, from 32 to ${MAX_SIDE}.`);
     }
     if (input.sources.length > MAX_EDIT_IMAGES) {
       throw ApiError.badRequest(`An edit can use at most ${MAX_EDIT_IMAGES} pictures.`);
@@ -445,7 +476,9 @@ export class ImagesService {
     const sources = this.checkSources(input.sources);
     const last = sources.at(-1);
     const shape = last === undefined ? null : typeof last === 'string' ? this.store.get(last)! : last.info;
-    const size = input.size ?? (shape === null ? { width: DEFAULT_SIDE, height: DEFAULT_SIDE } : editSize(shape));
+    const requestedSize =
+      input.size === undefined ? undefined : normalizeImageSize(input.size.width, input.size.height);
+    const size = requestedSize ?? (shape === null ? { width: DEFAULT_SIDE, height: DEFAULT_SIDE } : editSize(shape));
     const task = sources.length === 0 ? 'create' : 'edit';
     return {
       request: {
@@ -471,6 +504,7 @@ export class ImagesService {
     if (!image.sourceIds.every((source) => this.store.get(source) !== undefined)) {
       throw ApiError.badRequest(SOURCE_GONE);
     }
+    const size = normalizeImageSize(image.width, image.height);
     return {
       request: {
         task: image.sourceIds.length === 0 ? 'create' : 'edit',
@@ -479,8 +513,8 @@ export class ImagesService {
         leaveOut: image.leaveOut,
         speed: image.speed ?? 'fast',
         seed: this.randomSeed(),
-        width: image.width,
-        height: image.height,
+        width: size.width,
+        height: size.height,
         sendSize: true,
       },
       sources: image.sourceIds,
@@ -621,8 +655,7 @@ export class ImagesService {
           task: request.task,
           model: IMAGE_MODEL_NAMES[request.task],
           prompt: request.prompt,
-          // The engine guides a fine picture only when there is something to leave out.
-          ...(request.speed === 'fine' ? { negativePrompt: request.leaveOut || ' ' } : {}),
+          ...(request.leaveOut !== '' ? { negativePrompt: request.leaveOut } : {}),
           ...(request.sendSize ? { size: { width: request.width, height: request.height } } : {}),
           speed: request.speed,
           seed: request.seed,

@@ -1183,6 +1183,245 @@ impl SplashTiled64Q8Linear {
         };
         Ok(Some((y, xq_res?, x_sa_res?)))
     }
+
+    /// Forward pass with fused SwiGLU epilogue: `silu(gate) * (x @ W^T)`.
+    ///
+    /// Dispatches `mlx_qwen4_tiled64_q8_linear_ex` with `epilogue = 2` (`QWEN4_TILED64_EP_SWIGLU`)
+    /// on BF16 bias-free weights (chunking batches `> 65_536` rows), and falls back to
+    /// `silu(gate) * self.forward(x)` for non-BF16 dtypes or biased projections.
+    pub fn forward_swiglu(&self, x: &MxArray, gate: &MxArray) -> Result<MxArray> {
+        use crate::array::DType;
+        const MAX_SPLASH_Q8_ROWS: i64 = 65_536;
+
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        let orig_dtype = x.dtype()?;
+        let x_shape = x.shape()?;
+        let x_ndim = x_shape.len();
+        if x_ndim == 0 || x_shape[x_ndim - 1] != self.in_features {
+            return Err(Error::from_reason(format!(
+                "SplashTiled64Q8Linear::forward_swiglu: expected trailing dim {}, got {:?}",
+                self.in_features,
+                x_shape.as_ref(),
+            )));
+        }
+
+        let mut out_shape: Vec<i64> = x_shape.to_vec();
+        out_shape[x_ndim - 1] = self.out_features;
+        let gate_shape = gate.shape()?;
+        if gate_shape.as_ref() != out_shape.as_slice() {
+            return Err(Error::from_reason(format!(
+                "SplashTiled64Q8Linear::forward_swiglu: gate shape {:?} does not match expected {:?}",
+                gate_shape.as_ref(),
+                out_shape,
+            )));
+        }
+
+        let total_rows: i64 = x_shape[..x_ndim - 1].iter().copied().product();
+        if total_rows == 0 {
+            return MxArray::zeros(&out_shape, Some(orig_dtype));
+        }
+
+        if orig_dtype != DType::BFloat16 || gate.dtype()? != DType::BFloat16 || self.bias.is_some()
+        {
+            let up = self.forward(x)?;
+            return Activations::silu(gate)?.mul(&up);
+        }
+
+        let allow_int8_act = qwen_image_q8_int8_act_enabled();
+        let call_native = |input: &MxArray, gate_in: &MxArray| -> Result<MxArray> {
+            // SAFETY: live `MxArray` handles; `epilogue = 2` consumes `gate_in` as `[M, N]` BF16 aux.
+            let raw = unsafe {
+                sys::mlx_qwen4_tiled64_q8_linear_ex(
+                    input.as_raw_ptr(),
+                    self.plane0.as_raw_ptr(),
+                    self.meta.as_raw_ptr(),
+                    gate_in.as_raw_ptr(),
+                    2,
+                    allow_int8_act,
+                )
+            };
+            if raw.is_null() {
+                return Err(Error::from_reason(format!(
+                    "SplashTiled64Q8Linear::forward_swiglu failed (x shape={:?}, dtype={orig_dtype:?}, out={}, in={})",
+                    input.shape()?.as_ref(),
+                    self.out_features,
+                    self.in_features,
+                )));
+            }
+            MxArray::from_handle(raw, "splash_tiled64_q8_linear_ex_swiglu")
+        };
+
+        if total_rows > MAX_SPLASH_Q8_ROWS {
+            let flat_x = x.reshape(&[total_rows, self.in_features])?;
+            let flat_gate = gate.reshape(&[total_rows, self.out_features])?;
+            let num_chunks = ((total_rows + MAX_SPLASH_Q8_ROWS - 1) / MAX_SPLASH_Q8_ROWS) as usize;
+            let mut chunks = Vec::with_capacity(num_chunks);
+            let mut start = 0i64;
+            while start < total_rows {
+                let end = (start + MAX_SPLASH_Q8_ROWS).min(total_rows);
+                let x_slice = flat_x.slice_axis(0, start, end)?;
+                let g_slice = flat_gate.slice_axis(0, start, end)?;
+                chunks.push(call_native(&x_slice, &g_slice)?);
+                start = end;
+            }
+            let refs: Vec<&MxArray> = chunks.iter().collect();
+            MxArray::concatenate_many(refs, Some(0))?.reshape(&out_shape)
+        } else if x_ndim == 1 {
+            let x_2d = x.reshape(&[1, self.in_features])?;
+            let g_2d = gate.reshape(&[1, self.out_features])?;
+            call_native(&x_2d, &g_2d)?.reshape(&out_shape)
+        } else {
+            call_native(x, gate)
+        }
+    }
+
+    /// Forward pass consuming pre-quantized INT8 activation `(x_q, x_sa)` with fused SwiGLU
+    /// epilogue `silu(gate) * (x @ W^T)`. Returns `Ok(None)` if unsupported or declined.
+    pub fn forward_prequantized_swiglu(
+        &self,
+        x_q: &MxArray,
+        x_sa: &MxArray,
+        gate: &MxArray,
+        orig_m: i32,
+        out_shape: &[i32],
+    ) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        if self.bias.is_some()
+            || !qwen_image_q8_int8_act_enabled()
+            || orig_m <= 0
+            || out_shape.len() < 2
+            || gate.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        if i64::from(*out_shape.last().unwrap_or(&0)) != self.out_features {
+            return Ok(None);
+        }
+        let mut leading: i64 = 1;
+        for &d in &out_shape[..out_shape.len() - 1] {
+            if d <= 0 {
+                return Ok(None);
+            }
+            let Some(next) = leading.checked_mul(i64::from(d)) else {
+                return Ok(None);
+            };
+            leading = next;
+        }
+        if leading != i64::from(orig_m) {
+            return Ok(None);
+        }
+        let ffi_out_ndim = if out_shape.len() == 3 && out_shape[0] == 1 {
+            3
+        } else {
+            2
+        };
+        // SAFETY: live `MxArray` handles; `epilogue = 2` uses `gate` as `[orig_m, N]` BF16 aux.
+        let raw = unsafe {
+            sys::mlx_qwen4_tiled64_q8_prefill_int8(
+                x_q.as_raw_ptr(),
+                x_sa.as_raw_ptr(),
+                self.plane0.as_raw_ptr(),
+                self.meta.as_raw_ptr(),
+                gate.as_raw_ptr(),
+                orig_m,
+                2,
+                ffi_out_ndim,
+            )
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let mut out = MxArray::from_handle(raw, "splash_tiled64_q8_prefill_int8_swiglu")?;
+        if out_shape.len() != ffi_out_ndim as usize || (out_shape.len() == 3 && out_shape[0] != 1) {
+            let target_shape: Vec<i64> = out_shape.iter().map(|&d| i64::from(d)).collect();
+            out = out.reshape(&target_shape)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// Forward pass consuming pre-quantized INT8 activation `(x_q, x_sa)` with fused SwiGLU
+    /// (`silu(gate) * (x @ W^T)`) and direct Splash Tiled64 INT8 `(out_xq, out_x_sa)` emission
+    /// (`emit_bf16 = false`), skipping the intermediate BF16 tensor for downstream `w2`.
+    /// Returns `Ok(None)` when off-contract or declined.
+    pub fn forward_prequantized_swiglu_i8out(
+        &self,
+        x_q: &MxArray,
+        x_sa: &MxArray,
+        gate: &MxArray,
+        orig_m: i32,
+        out_shape: &[i32],
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        use crate::array::DType;
+        let _ = crate::models::qwen4_exp::precision::Plan::current();
+        if self.bias.is_some()
+            || !qwen_image_q8_int8_act_enabled()
+            || crate::accelerator::cuda_ops_available()
+            || !crate::accelerator::metal_ops_available()
+            || !crate::accelerator::caps().metal_nax
+        {
+            return Ok(None);
+        }
+        if !(64..=65_536).contains(&orig_m) || gate.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        if !out_shape.is_empty() {
+            if out_shape.len() < 2
+                || i64::from(*out_shape.last().unwrap_or(&0)) != self.out_features
+            {
+                return Ok(None);
+            }
+            let mut leading: i64 = 1;
+            for &d in &out_shape[..out_shape.len() - 1] {
+                if d <= 0 {
+                    return Ok(None);
+                }
+                let Some(next) = leading.checked_mul(i64::from(d)) else {
+                    return Ok(None);
+                };
+                leading = next;
+            }
+            if leading != i64::from(orig_m) {
+                return Ok(None);
+            }
+        }
+        let mut out_xq = std::ptr::null_mut();
+        let mut out_x_sa = std::ptr::null_mut();
+        let (out_ndim, out_shape_ptr) = if out_shape.is_empty() {
+            (0i32, std::ptr::null())
+        } else {
+            (out_shape.len() as i32, out_shape.as_ptr())
+        };
+        // SAFETY: live `MxArray` handles; `emit_bf16 = false` with null `out_y` and writable i8 out slots.
+        let ok = unsafe {
+            sys::mlx_qwen4_tiled64_q8_prefill_int8_swiglu_i8out(
+                x_q.as_raw_ptr().cast_const(),
+                x_sa.as_raw_ptr().cast_const(),
+                self.plane0.as_raw_ptr().cast_const(),
+                self.meta.as_raw_ptr().cast_const(),
+                gate.as_raw_ptr().cast_const(),
+                orig_m,
+                out_ndim,
+                out_shape_ptr,
+                false,
+                std::ptr::null_mut(),
+                &mut out_xq,
+                &mut out_x_sa,
+            )
+        };
+        if !ok || out_xq.is_null() || out_x_sa.is_null() {
+            if !out_xq.is_null() {
+                unsafe { sys::mlx_array_delete(out_xq) };
+            }
+            if !out_x_sa.is_null() {
+                unsafe { sys::mlx_array_delete(out_x_sa) };
+            }
+            return Ok(None);
+        }
+        let xq_res = MxArray::from_handle(out_xq, "splash_tiled64_q8_swiglu_i8out:xq");
+        let x_sa_res = MxArray::from_handle(out_x_sa, "splash_tiled64_q8_swiglu_i8out:x_sa");
+        Ok(Some((xq_res?, x_sa_res?)))
+    }
 }
 
 /// A linear projection that can be either standard, quantized, or Metal NAX Splash Tiled64 Q8.

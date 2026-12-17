@@ -164,9 +164,10 @@ std::optional<mlx::core::array> qwen_image_int8_lora_down_nax_metal(
     int32_t orig_m,
     const mlx::core::Shape& out_shape);
 
-// AOT Metal 4 NAX (Apple10+ M5) bidirectional FlashAttention for D=384 (BF16, VAE MidBlock).
-// Inputs: q [B, H, Q_len, 384], k/v [B, H_kv, KV_len, 384] with H % H_kv == 0.
-// Output: [B, Q_len, H * 384] if `out_bshd` else [B, H, Q_len, 384].
+// AOT Metal 4 NAX (Apple10+ M5) bidirectional FlashAttention for D in {384, 768, 1152}
+// (BF16, VAE MidBlock: v1 D=384, v2.1 encoder D=768, v2.1 decoder D=1152).
+// Inputs: q [B, H, Q_len, D], k/v [B, H_kv, KV_len, D] with H % H_kv == 0.
+// Output: [B, Q_len, H * D] if `out_bshd` else [B, H, Q_len, D].
 std::optional<mlx::core::array> qwen_image_sdpa_nax_metal(
     const mlx::core::array& q,
     const mlx::core::array& k,
@@ -191,8 +192,8 @@ std::optional<mlx::core::array> qwen_image_upsample2x_conv2d_3x3_nax_metal(
     const mlx::core::array* bias_opt);
 
 // AOT Metal 4 NAX (Apple10+ M5) 3x3 Conv2d (NHWC BF16, OHWI weights, stride=1, pad=1)
-// for small output channels `1 <= C_out <= 32` (`C_in >= 32, C_in % 32 == 0`, e.g. VAE conv_out
-// 96->3), with optional 1D bias `[C_out]` and optional fused `clamp(-1.0, 1.0)`.
+// for small output channels `1 <= C_out <= 32` (`C_in >= 16, C_in % 16 == 0`, e.g. VAE conv_out
+// 96->3 or v2.1 144->4), with optional 1D bias `[C_out]` and optional fused `clamp(-1.0, 1.0)`.
 std::optional<mlx::core::array> qwen_image_conv2d_3x3_small_out_nax_metal(
     const mlx::core::array& x_nhwc,
     const mlx::core::array& w_ohwi,
@@ -226,6 +227,107 @@ qwen_image_lm_qkv_mrope_split_metal(
     int32_t h_q,
     int32_t h_kv,
     int32_t head_dim);
+
+// AOT universal Qwen-Image-2.1 scale-only AdaLN + LayerNorm:
+//   LayerNorm(x, eps) * (1 + scale)
+// When `scale_0_opt` is provided, tokens `s < prefix_len` use `scale_0`, `s >= prefix_len` use `scale_t`.
+std::optional<mlx::core::array> qwen_image_21_ln_mod_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& scale_t,
+    const mlx::core::array* scale_0_opt,
+    int64_t prefix_len,
+    float eps);
+
+// AOT universal Qwen-Image-2.1 B == 1, C == 4096, BF16 scale-only AdaLN + LayerNorm +
+// per-64 symmetric INT8 activation quantization `(optional<out_m>, xq [M_pad, 4096] i8, x_sa [64, M_pad] f32)`.
+std::optional<std::tuple<
+    std::optional<mlx::core::array>,
+    mlx::core::array,
+    mlx::core::array>>
+qwen_image_21_ln_mod_4096_i8_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& scale_t,
+    const mlx::core::array* scale_0_opt,
+    int64_t prefix_len,
+    float eps,
+    bool emit_m_out);
+
+// AOT universal Qwen-Image-2.1 tanh-gated residual add + optional scale-only AdaLN + LayerNorm:
+//   h = x + tanh(gate) * delta
+//   norm = LayerNorm(h, eps) * (1 + scale)   (when scale_t_opt != nullptr)
+// When `gate_0_opt` (and `scale_0_opt` if `emit_norm`) are provided, tokens `s < prefix_len` use `*_0`.
+std::optional<
+    std::pair<std::optional<mlx::core::array>, std::optional<mlx::core::array>>>
+qwen_image_21_tanh_gated_add_ln_mod_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array& gate_t,
+    const mlx::core::array* gate_0_opt,
+    const mlx::core::array* scale_t_opt,
+    const mlx::core::array* scale_0_opt,
+    int64_t prefix_len,
+    float eps,
+    bool emit_h_out);
+
+// AOT universal Qwen-Image-2.1 B == 1, C == 4096, BF16 tanh-gated residual add +
+// scale-only AdaLN + LayerNorm + per-64 symmetric INT8 activation quantization.
+std::optional<std::tuple<
+    std::optional<mlx::core::array>,
+    std::optional<mlx::core::array>,
+    mlx::core::array,
+    mlx::core::array>>
+qwen_image_21_tanh_gated_add_ln_mod_4096_i8_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& delta,
+    const mlx::core::array& gate_t,
+    const mlx::core::array* gate_0_opt,
+    const mlx::core::array& scale_t,
+    const mlx::core::array* scale_0_opt,
+    int64_t prefix_len,
+    float eps,
+    bool emit_h_out,
+    bool emit_m_out);
+
+// AOT universal Qwen-Image-2.1 0-barrier single-stream QKV split + QK RMSNorm +
+// interleaved FP32 3D RoPE + BHSD + optional prefix KV splice.
+std::optional<std::tuple<mlx::core::array, mlx::core::array, mlx::core::array>>
+qwen_image_21_qkv_norm_rope_metal(
+    const mlx::core::array& qkv,
+    const mlx::core::array& norm_q_w,
+    const mlx::core::array& norm_k_w,
+    const mlx::core::array& cos_arr,
+    const mlx::core::array& sin_arr,
+    const mlx::core::array* prefix_k_opt,
+    const mlx::core::array* prefix_v_opt,
+    int32_t num_heads,
+    float eps);
+
+// AOT universal Qwen-Image-2.1 0-barrier SDPA BHSD `[1, H, S, 128]` BF16 ->
+// per-64 symmetric INT8 `(xq [M_pad, H*128] int8, x_sa [H*2, M_pad] f32)`.
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+qwen_image_21_bhsd_to_i8_metal(const mlx::core::array& x);
+
+// AOT universal Qwen3-VL LM split Q/K/V + per-head QK-RMSNorm + half-split FP32 M-RoPE -> BHSD.
+std::optional<std::tuple<mlx::core::array, mlx::core::array, mlx::core::array>>
+qwen_image_21_lm_qk_norm_mrope_metal(
+    const mlx::core::array& q,
+    const mlx::core::array& k,
+    const mlx::core::array& v,
+    const mlx::core::array& q_norm_w,
+    const mlx::core::array& k_norm_w,
+    const mlx::core::array& cos_arr,
+    const mlx::core::array& sin_arr,
+    int32_t h_q,
+    int32_t h_kv,
+    int32_t head_dim,
+    float eps);
+
+// AOT universal non-NAX `simdgroup_matrix` BF16 symmetric `Q8_0` GEMM (+ optional SwiGLU).
+std::optional<mlx::core::array> qwen_image_21_q8_gemm_simd_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& w_u32,
+    const mlx::core::array& scales,
+    const mlx::core::array* gate_opt);
 
 extern "C" {
 
@@ -386,5 +488,89 @@ bool mlx_qwen_image_lm_qkv_mrope_split(
     mlx_array** out_q,
     mlx_array** out_k,
     mlx_array** out_v);
+
+mlx_array* mlx_qwen_image_21_ln_mod(
+    const mlx_array* x,
+    const mlx_array* scale_t,
+    const mlx_array* scale_0,
+    int64_t prefix_len,
+    float eps);
+
+bool mlx_qwen_image_21_ln_mod_4096_i8(
+    const mlx_array* x,
+    const mlx_array* scale_t,
+    const mlx_array* scale_0,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_m,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa);
+
+bool mlx_qwen_image_21_tanh_gated_add_ln_mod(
+    const mlx_array* x,
+    const mlx_array* delta,
+    const mlx_array* gate_t,
+    const mlx_array* gate_0,
+    const mlx_array* scale_t,
+    const mlx_array* scale_0,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_h,
+    mlx_array** out_norm);
+
+bool mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8(
+    const mlx_array* x,
+    const mlx_array* delta,
+    const mlx_array* gate_t,
+    const mlx_array* gate_0,
+    const mlx_array* scale_t,
+    const mlx_array* scale_0,
+    int64_t prefix_len,
+    float eps,
+    mlx_array** out_h,
+    mlx_array** out_m,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa);
+
+bool mlx_qwen_image_21_qkv_norm_rope(
+    const mlx_array* qkv,
+    const mlx_array* norm_q_w,
+    const mlx_array* norm_k_w,
+    const mlx_array* cos,
+    const mlx_array* sin,
+    const mlx_array* prefix_k,
+    const mlx_array* prefix_v,
+    int32_t num_heads,
+    float eps,
+    mlx_array** out_q,
+    mlx_array** out_k,
+    mlx_array** out_v);
+
+bool mlx_qwen_image_21_bhsd_to_i8(
+    const mlx_array* x,
+    mlx_array** out_xq,
+    mlx_array** out_x_sa);
+
+bool mlx_qwen_image_21_lm_qk_norm_mrope(
+    const mlx_array* q,
+    const mlx_array* k,
+    const mlx_array* v,
+    const mlx_array* q_norm_w,
+    const mlx_array* k_norm_w,
+    const mlx_array* cos,
+    const mlx_array* sin,
+    int32_t h_q,
+    int32_t h_kv,
+    int32_t head_dim,
+    float eps,
+    mlx_array** out_q,
+    mlx_array** out_k,
+    mlx_array** out_v);
+
+mlx_array* mlx_qwen_image_21_q8_gemm_simd(
+    const mlx_array* x,
+    const mlx_array* w_u32,
+    const mlx_array* scales,
+    const mlx_array* gate_opt);
 
 }  // extern "C"

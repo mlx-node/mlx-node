@@ -33,6 +33,7 @@ public struct ImageRecord: Sendable, Equatable, Identifiable {
   public var createdAt: Date
   /// Milliseconds of the run without the load of the model.
   public var elapsedMs: Double?
+  public var license: ImageModelLicense? { model.flatMap(ImageModelLicense.forModel) }
 
   init?(_ json: JSON) {
     guard let id = json.id.string else { return nil }
@@ -130,12 +131,36 @@ public struct ImagePart: Sendable, Equatable, Identifiable {
   }
 }
 
+/// License notice for a picture model with special usage restrictions.
+/// The desktop's `imageModelLicense` (`packages/dashboard/ui/src/lib/images/families.ts`). Change both together.
+public struct ImageModelLicense: Sendable, Equatable, Hashable {
+  public let tag: String
+  public let title: String
+  public let summary: String
+  public let footnote: String
+  public let urlString: String
+  public var url: URL? { URL(string: urlString) }
+
+  public static let qwenImage21 = ImageModelLicense(
+    tag: "Non-commercial",
+    title: "Qwen Research License",
+    summary: "For research and evaluation only. Commercial use needs a separate license from Qwen.",
+    footnote:
+      "Downloading or using Qwen Image 2.1 accepts the Qwen Research License Agreement. Copyright (c) 2026 Hangzhou Tongyi Laboratory Technology Co., Ltd.",
+    urlString: "https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE")
+
+  public static func forModel(_ name: String) -> ImageModelLicense? {
+    name == "Qwen-Image-2.1" ? .qwenImage21 : nil
+  }
+}
+
 public struct ImageModel: Sendable, Equatable {
   public var name: String
   /// Every file is on the host's disk.
   public var isReady: Bool
   /// The engine holds it in memory.
   public var isLoaded: Bool
+  public var license: ImageModelLicense? { ImageModelLicense.forModel(name) }
 
   init(_ json: JSON) {
     name = json.name.string ?? ""
@@ -165,7 +190,7 @@ public struct ImageTiming: Sendable, Equatable {
 
 extension ImageTask {
   /// The engine's `IMAGE_STEPS`.
-  public func steps(_ speed: ImageSpeed) -> Int { speed == .fast ? 4 : self == .edit ? 40 : 50 }
+  public func steps(_ speed: ImageSpeed) -> Int { speed == .fast ? 20 : 40 }
 }
 
 /// What the host has for the Images page.
@@ -215,6 +240,12 @@ public struct ImagesState: Sendable, Equatable {
   public func job(_ id: String?) -> ImageJob? { jobs.first { $0.id == id } }
   public func timing(_ task: ImageTask, _ speed: ImageSpeed) -> ImageTiming? { timings[task]?[speed] }
 
+  /// Distinct license notices across this host's image models, in order.
+  public var licenses: [ImageModelLicense] {
+    var seen: Set<String> = []
+    return [create.license, edit.license].compactMap { $0 }.filter { seen.insert($0.urlString).inserted }
+  }
+
   /// The pictures of a family, oldest first.
   public func versions(_ familyId: String) -> [ImageRecord] {
     images.filter { $0.familyId == familyId }.sorted { $0.createdAt < $1.createdAt }
@@ -232,7 +263,7 @@ public struct ImagesState: Sendable, Equatable {
   }
 }
 
-/// A shape of a picture. Every side is a multiple of 16, which the engine asks for.
+/// A shape of a picture. Every side is a multiple of 32, which the engine asks for.
 public struct ImageShape: Sendable, Hashable, Identifiable {
   public let ratio: ImageSize
   public let standard: ImageSize
@@ -247,13 +278,13 @@ public struct ImageShape: Sendable, Hashable, Identifiable {
 
   /// The desktop's `IMAGE_SHAPES` (`packages/dashboard/ui/src/lib/images/shapes.ts`). Change both together.
   public static let all = [
-    ImageShape(ImageSize(1, 1), ImageSize(1024, 1024), ImageSize(1328, 1328)),
-    ImageShape(ImageSize(16, 9), ImageSize(1280, 720), ImageSize(1664, 928)),
-    ImageShape(ImageSize(9, 16), ImageSize(720, 1280), ImageSize(928, 1664)),
-    ImageShape(ImageSize(4, 3), ImageSize(1152, 864), ImageSize(1472, 1104)),
-    ImageShape(ImageSize(3, 4), ImageSize(864, 1152), ImageSize(1104, 1472)),
-    ImageShape(ImageSize(3, 2), ImageSize(1248, 832), ImageSize(1584, 1056)),
-    ImageShape(ImageSize(2, 3), ImageSize(832, 1248), ImageSize(1056, 1584)),
+    ImageShape(ImageSize(1, 1), ImageSize(1024, 1024), ImageSize(2048, 2048)),
+    ImageShape(ImageSize(16, 9), ImageSize(1344, 768), ImageSize(2752, 1536)),
+    ImageShape(ImageSize(9, 16), ImageSize(768, 1344), ImageSize(1536, 2752)),
+    ImageShape(ImageSize(4, 3), ImageSize(1152, 864), ImageSize(2400, 1792)),
+    ImageShape(ImageSize(3, 4), ImageSize(864, 1152), ImageSize(1792, 2400)),
+    ImageShape(ImageSize(3, 2), ImageSize(1248, 832), ImageSize(2528, 1696)),
+    ImageShape(ImageSize(2, 3), ImageSize(832, 1248), ImageSize(1696, 2528)),
   ]
   public static let square = all[0]
 }

@@ -423,7 +423,7 @@ describe('folders with files of the picture models', () => {
     }
   };
 
-  it('are no models and no broken folders, whether the app or a person made them', () => {
+  it('are no models and no broken folders, whether the app or a person made them (including legacy 2512 folders)', () => {
     put(PART_FILES);
     put([
       'qwen-image-shared/Qwen2.5-VL-7B-Instruct-Q6_K.gguf',
@@ -431,7 +431,9 @@ describe('folders with files of the picture models', () => {
       'qwen-image-shared/vae/config.json',
       'qwen-image-shared/vae/diffusion_pytorch_model.safetensors',
       'qwen-image-shared/tokenizer/vocab.json',
-      'sorted/text_encoder/Qwen2.5-VL-7B-Instruct-Q6_K.gguf',
+      'legacy-create/qwen-image-2512-Q6_K.gguf',
+      'legacy-edit/qwen-image-edit-2511-Q6_K.gguf',
+      'sorted/text_encoder/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf',
     ]);
     const { models, companions, warnings } = discoverLocalModels(modelsDir);
     expect(models.map((model) => model.name)).toEqual(['model-a', 'model-b']);
@@ -441,15 +443,15 @@ describe('folders with files of the picture models', () => {
   });
 
   it('can be deleted, unless something else is in them', () => {
-    put([...PART_FILES, 'mine/qwen-image-2512-Q6_K.gguf', 'mine/README.md', 'mixed/vae/notes.psd']);
-    put(['mixed/qwen-image-2512-Q6_K.gguf', 'deep/qwen-image-2512-Q6_K.gguf', 'deep/a/b/c/work.json']);
+    put([...PART_FILES, 'mine/qwen-image-2.1-Q8_0.gguf', 'mine/README.md', 'mixed/vae/notes.psd']);
+    put(['mixed/qwen-image-2.1-Q8_0.gguf', 'deep/qwen-image-2.1-Q8_0.gguf', 'deep/a/b/c/work.json']);
     for (const name of new Set([...PART_FILES.map((path) => path.split('/')[0]!), 'mine'])) {
       deleteLocalModel(modelsDir, name);
       expect(existsSync(join(modelsDir, name)), name).toBe(false);
     }
     for (const name of ['mixed', 'deep']) {
       expect(() => deleteLocalModel(modelsDir, name)).toThrow('holds other files too');
-      expect(existsSync(join(modelsDir, name, 'qwen-image-2512-Q6_K.gguf'))).toBe(true);
+      expect(existsSync(join(modelsDir, name, 'qwen-image-2.1-Q8_0.gguf'))).toBe(true);
     }
     expect(() => deleteLocalModel(modelsDir, 'junk')).toThrow('not a model checkpoint directory');
   });
@@ -468,7 +470,7 @@ describe('folders with files of the picture models', () => {
   it('a linked one loses only its link, whatever is in it', () => {
     const outside = mkdtempSync(join(tmpdir(), 'dash-outside-'));
     onTestFinished(() => rmSync(outside, { recursive: true, force: true }));
-    writeFileSync(join(outside, 'qwen-image-2512-Q6_K.gguf'), 'x');
+    writeFileSync(join(outside, 'qwen-image-2.1-Q8_0.gguf'), 'x');
     writeFileSync(join(outside, 'work.psd'), 'x');
     symlinkSync(outside, join(modelsDir, 'linked'));
     deleteLocalModel(modelsDir, 'linked');

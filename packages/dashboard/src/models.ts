@@ -337,6 +337,31 @@ interface ImageModelFolder {
   others: boolean;
 }
 
+/** Legacy Qwen-Image-2512 / Edit-2511 repositories still recognized as image folders so they never break chat discovery. */
+const LEGACY_IMAGE_PART_REPOS: ReadonlySet<string> = new Set([
+  'unsloth/qwen-image-2512-gguf',
+  'lightx2v/qwen-image-2512-lightning',
+  'unsloth/qwen-image-edit-2511-gguf',
+  'lightx2v/qwen-image-edit-2511-lightning',
+  'unsloth/qwen2.5-vl-7b-instruct-gguf',
+  'qwen/qwen-image-2512',
+]);
+
+/** Whether `name` (lowercased) is a legacy Qwen-Image-2512 / Edit-2511 weight file. */
+function isLegacyImageWeightFile(name: string): boolean {
+  if (name.endsWith('.gguf')) {
+    return (
+      name.startsWith('qwen-image-2512-') ||
+      name.startsWith('qwen-image-edit-2511-') ||
+      name.startsWith('qwen2.5-vl-7b-instruct-')
+    );
+  }
+  if (name.endsWith('.safetensors') && name.includes('-lightning-4steps')) {
+    return name.startsWith('qwen-image-2512-') || name.startsWith('qwen-image-edit-2511-');
+  }
+  return false;
+}
+
 /**
  * Looks for the files of the picture models in `dir`, a child of the models folder. A folder that holds them is no
  * chat model, so it is neither listed nor reported as broken.
@@ -344,7 +369,9 @@ interface ImageModelFolder {
 export function readImageModelFolder(dir: string): ImageModelFolder {
   const marker = readCompletion(dir);
   const repo = marker?.repo.toLowerCase();
-  const isPart = IMAGE_PART_CATALOG.some((part) => part.hfRepo.toLowerCase() === repo);
+  const isPart =
+    (repo !== undefined && LEGACY_IMAGE_PART_REPOS.has(repo)) ||
+    IMAGE_PART_CATALOG.some((part) => part.hfRepo.toLowerCase() === repo);
   // What the app downloaded is known by name, so any other file there is a person's.
   const downloaded = isPart ? new Set(marker?.files) : null;
   const found: ImageModelFolder = { holds: isPart, others: false };
@@ -372,6 +399,7 @@ export function readImageModelFolder(dir: string): ImageModelFolder {
         if (!downloaded.has(inside + entry.name)) found.others = true;
       } else if (
         imageFileRole(name) !== undefined ||
+        isLegacyImageWeightFile(name) ||
         (name === 'diffusion_pytorch_model.safetensors' && basename(folder) === 'vae')
       ) {
         found.holds = true;

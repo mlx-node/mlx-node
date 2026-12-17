@@ -1,6 +1,7 @@
-import { Download, Info, Power, RotateCcw, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { ArrowUpRight, Download, Info, Power, RotateCcw, Scale, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import { useState, type ReactElement, type ReactNode } from 'react';
 
+import { ButtonLink } from '../../components/arc-x/button-link/button-link';
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { Button } from '../../components/arc/button/button';
 import { mutate } from '../../lib/api';
@@ -13,7 +14,7 @@ import {
   startPartDownloads,
   type PartDownloads,
 } from '../../lib/images/downloads';
-import { modelTitle } from '../../lib/images/families';
+import { imageModelLicense, modelTitle, type ImageModelLicense } from '../../lib/images/families';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImageFailure, ImagesState, ImageTask } from '../../lib/images/types';
 import { useRuntimeLive } from '../../lib/live';
@@ -214,6 +215,7 @@ export function ModelNotice({
 }): ReactElement {
   const progress = partsProgress(partsOf(state, task), downloads);
   const model = modelTitle(state.models[task].name);
+  const license = imageModelLicense(state.models[task].name);
   const size = partsOf(state, task)
     .filter((part) => !part.present)
     .reduce((sum, part) => sum + part.sizeBytes, 0);
@@ -221,9 +223,22 @@ export function ModelNotice({
     done: bytesText(progress.received, progress.total),
     total: bytesText(progress.total),
   });
+  const licenseLink =
+    license === null ? null : (
+      <ButtonLink
+        href={license.url}
+        variant="ghost"
+        size="sm"
+        label={fill(IMAGES.license.readLabel, { title: license.title })}
+      >
+        {fill(IMAGES.license.shortLink, { tag: license.tag })}
+        <ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />
+      </ButtonLink>
+    );
   if (progress.active) {
     return (
       <Notice icon={Download} text={fill(W.downloading, { model, done })}>
+        {licenseLink}
         <Button type="button" variant="secondary" size="sm" onClick={() => void pausePartDownloads()}>
           {W.pause}
         </Button>
@@ -234,6 +249,7 @@ export function ModelNotice({
   if (downloads.error !== null) {
     return (
       <Notice icon={TriangleAlert} tone="danger" text={fill(W.downloadFailed, { message: downloads.error })}>
+        {licenseLink}
         <Button type="button" size="sm" onClick={start}>
           {W.again}
         </Button>
@@ -243,6 +259,7 @@ export function ModelNotice({
   if (downloads.paused) {
     return (
       <Notice icon={Download} text={fill(W.paused, { done })}>
+        {licenseLink}
         <Button type="button" size="sm" onClick={start}>
           {W.resume}
         </Button>
@@ -254,9 +271,40 @@ export function ModelNotice({
       icon={Download}
       text={fill(task === 'edit' ? W.needsEdit : W.needsCreate, { model, size: bytesText(size) })}
     >
+      {licenseLink}
       <Button type="button" size="sm" onClick={start}>
         {W.download}
       </Button>
+    </Notice>
+  );
+}
+
+/** First-use license reminder inside the composer when a restricted model is already installed. */
+export function LicenseComposerNotice({
+  model,
+  license,
+  onDismiss,
+}: {
+  model: string;
+  license: ImageModelLicense;
+  onDismiss: () => void;
+}): ReactElement {
+  return (
+    <Notice
+      icon={Scale}
+      tone="warning"
+      text={fill(IMAGES.license.composer, { model: modelTitle(model) })}
+      onClose={onDismiss}
+    >
+      <ButtonLink
+        href={license.url}
+        variant="ghost"
+        size="sm"
+        label={fill(IMAGES.license.readLabel, { title: license.title })}
+      >
+        {IMAGES.license.read}
+        <ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />
+      </ButtonLink>
     </Notice>
   );
 }

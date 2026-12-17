@@ -77,6 +77,87 @@ impl QwenImageTransformerConfig {
     }
 }
 
+/// Configuration for the Qwen-Image 2.1 single-stream DiT (`QwenImage21Transformer2DModel`).
+///
+/// Defaults match HuggingFace `Qwen/Qwen-Image-2.1/transformer/config.json`:
+/// 32 single-stream blocks, shared timestep modulation, zero-centered text RMSNorm,
+/// SwiGLU MLP (`mlp_ratio = 3`), unpatched 64-channel latents (`patch_size = 1`),
+/// and `causal_condition = true` for step-invariant prefix KV caching.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct QwenImage21TransformerConfig {
+    /// Input latent channels (`64`).
+    pub in_channels: i32,
+    /// Output latent channels (`64`).
+    pub out_channels: i32,
+    /// Spatial patch size folded into the channel dim (`1` — Qwen-Image 2.1 consumes latents unpatched).
+    pub patch_size: i32,
+    /// Number of single-stream `QwenImage21TransformerBlock` layers (`32`).
+    pub num_layers: usize,
+    /// Number of multi-head attention heads (`32`).
+    pub num_attention_heads: i32,
+    /// Dimension per attention head (`128`).
+    pub attention_head_dim: i32,
+    /// Hidden size of the Qwen3-VL text encoder (`4096`).
+    pub context_in_dim: i32,
+    /// SwiGLU feed-forward expansion factor (`3`, giving `inner_dim * mlp_ratio = 12288`).
+    pub mlp_ratio: i32,
+    /// RoPE dimensions across `(frame, height, width)` axes (`[16, 56, 56]`, sum = 128).
+    pub axes_dims_rope: [i32; 3],
+    /// Epsilon for LayerNorm and RMSNorm (`1e-6`).
+    pub eps: f64,
+    /// Whether text and condition-image tokens modulate from `t = 0` (`true`; required for prefix KV caching).
+    pub causal_condition: bool,
+}
+
+impl Default for QwenImage21TransformerConfig {
+    fn default() -> Self {
+        Self {
+            in_channels: 64,
+            out_channels: 64,
+            patch_size: 1,
+            num_layers: 32,
+            num_attention_heads: 32,
+            attention_head_dim: 128,
+            context_in_dim: 4096,
+            mlp_ratio: 3,
+            axes_dims_rope: [16, 56, 56],
+            eps: 1e-6,
+            causal_condition: true,
+        }
+    }
+}
+
+impl QwenImage21TransformerConfig {
+    /// Total transformer hidden dimension (`num_attention_heads * attention_head_dim = 4096`).
+    pub fn inner_dim(&self) -> i32 {
+        self.num_attention_heads * self.attention_head_dim
+    }
+
+    /// Feed-forward SwiGLU intermediate dimension (`inner_dim * mlp_ratio = 12288`).
+    pub fn mlp_hidden_dim(&self) -> i32 {
+        self.inner_dim() * self.mlp_ratio
+    }
+
+    /// Load Qwen-Image 2.1 transformer configuration from a HuggingFace `config.json` file.
+    pub fn from_json_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let content = std::fs::read_to_string(path.as_ref()).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to read Qwen-Image 2.1 transformer config {}: {}",
+                path.as_ref().display(),
+                e
+            ))
+        })?;
+        serde_json::from_str(&content).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to parse Qwen-Image 2.1 transformer config {}: {}",
+                path.as_ref().display(),
+                e
+            ))
+        })
+    }
+}
+
 /// Configuration for the Qwen-Image 3D causal Wan-style VAE.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]

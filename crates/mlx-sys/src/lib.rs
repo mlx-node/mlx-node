@@ -6071,6 +6071,23 @@ unsafe extern "C" {
         out_x_sa: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Splash Tiled64 Q8_0 `bm64` pre-quantized INT8 GEMM + SwiGLU (`silu(gate) * up`) +
+    /// fused Splash Tiled64 INT8 `(xq, x_sa)` emission (and optional BF16 `y`).
+    pub fn mlx_qwen4_tiled64_q8_prefill_int8_swiglu_i8out(
+        x_q: *const mlx_array,
+        x_sa: *const mlx_array,
+        plane0: *const mlx_array,
+        meta: *const mlx_array,
+        gate: *const mlx_array,
+        orig_m: i32,
+        out_ndim: i32,
+        out_shape: *const i32,
+        emit_bf16: bool,
+        out_y: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_tiled64_q8_linear(
         x: *mut mlx_array,
         plane0: *mut mlx_array,
@@ -8647,7 +8664,7 @@ unsafe extern "C" {
         out_ndim: i32,
         out_shape: *const i32,
     ) -> *mut mlx_array;
-    /// Metal 4 NAX (Apple10+) bidirectional BF16 FlashAttention for `D = 384` (VAE MidBlock).
+    /// Metal 4 NAX (Apple10+) bidirectional BF16 FlashAttention for `D in {384, 768, 1152}` (VAE MidBlock).
     pub fn mlx_qwen_image_sdpa_nax(
         q: *const mlx_array,
         k: *const mlx_array,
@@ -8670,7 +8687,8 @@ unsafe extern "C" {
         bias_opt: *const mlx_array,
     ) -> *mut mlx_array;
     /// Metal 4 NAX (Apple10+) NHWC BF16 3x3 Conv2d for small `1 <= C_out <= 32`
-    /// (e.g. VAE `conv_out` 96->3) with optional bias and optional `clamp(-1, 1)`.
+    /// (`C_in >= 16, C_in % 16 == 0`, e.g. VAE `conv_out` 96->3 or 144->4)
+    /// with optional bias and optional `clamp(-1, 1)`.
     pub fn mlx_qwen_image_conv2d_3x3_small_out_nax(
         x_nhwc: *const mlx_array,
         w_ohwi: *const mlx_array,
@@ -8702,6 +8720,103 @@ unsafe extern "C" {
         out_k: *mut *mut mlx_array,
         out_v: *mut *mut mlx_array,
     ) -> bool;
+    /// Universal Qwen-Image-2.1 scale-only AdaLN + LayerNorm (`LayerNorm(x, eps) * (1 + scale)`).
+    pub fn mlx_qwen_image_21_ln_mod(
+        x: *const mlx_array,
+        scale_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+    ) -> *mut mlx_array;
+    /// Universal Qwen-Image-2.1 B == 1, C == 4096, BF16 scale-only AdaLN + LayerNorm +
+    /// per-64 symmetric INT8 activation quantization `(optional out_m, xq, x_sa)`.
+    pub fn mlx_qwen_image_21_ln_mod_4096_i8(
+        x: *const mlx_array,
+        scale_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_m: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal Qwen-Image-2.1 tanh-gated residual add (`x + tanh(gate) * delta`) +
+    /// optional scale-only AdaLN + LayerNorm.
+    pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        gate_t: *const mlx_array,
+        gate_0: *const mlx_array,
+        scale_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_h: *mut *mut mlx_array,
+        out_norm: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal Qwen-Image-2.1 B == 1, C == 4096, BF16 tanh-gated residual add +
+    /// scale-only AdaLN + LayerNorm + per-64 symmetric INT8 quantization.
+    pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        gate_t: *const mlx_array,
+        gate_0: *const mlx_array,
+        scale_t: *const mlx_array,
+        scale_0: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_h: *mut *mut mlx_array,
+        out_m: *mut *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal Qwen-Image-2.1 0-barrier single-stream QKV split + QK RMSNorm +
+    /// interleaved FP32 3D RoPE + BHSD + optional prefix KV splice.
+    pub fn mlx_qwen_image_21_qkv_norm_rope(
+        qkv: *const mlx_array,
+        norm_q_w: *const mlx_array,
+        norm_k_w: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        prefix_k: *const mlx_array,
+        prefix_v: *const mlx_array,
+        num_heads: i32,
+        eps: f32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal Qwen-Image-2.1 0-barrier SDPA BHSD `[1, H, S, 128]` BF16 ->
+    /// per-64 symmetric INT8 `(xq [M_pad, H*128], x_sa [H*2, M_pad])`.
+    pub fn mlx_qwen_image_21_bhsd_to_i8(
+        x: *const mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal Qwen3-VL LM split Q/K/V + per-head QK-RMSNorm + half-split FP32 M-RoPE -> BHSD.
+    pub fn mlx_qwen_image_21_lm_qk_norm_mrope(
+        q: *const mlx_array,
+        k: *const mlx_array,
+        v: *const mlx_array,
+        q_norm_w: *const mlx_array,
+        k_norm_w: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        h_q: i32,
+        h_kv: i32,
+        head_dim: i32,
+        eps: f32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+    ) -> bool;
+    /// Universal non-NAX `simdgroup_matrix` BF16 symmetric `Q8_0` GEMM (+ optional SwiGLU).
+    pub fn mlx_qwen_image_21_q8_gemm_simd(
+        x: *const mlx_array,
+        w_u32: *const mlx_array,
+        scales: *const mlx_array,
+        gate_opt: *const mlx_array,
+    ) -> *mut mlx_array;
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.
