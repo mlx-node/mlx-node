@@ -36,7 +36,7 @@ import { LicenseNotice } from '../pages/images/license-notice';
 import cardStyles from '../pages/images/models-drawer.module.css';
 import { PartsBar } from '../pages/images/parts-bar';
 import styles from './whats-new-demos.module.css';
-import { AppIcon } from './whats-new-icon.tsx';
+import { AppIcon } from './whats-new-icon';
 
 const DEMO = WHATS_NEW.demo;
 
