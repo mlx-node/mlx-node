@@ -104,7 +104,7 @@ describe('UploadStore', () => {
     expect(await take('b', 3, 'def')).toEqual({ received: 6, file: clip() });
   });
 
-  // Mutations: delete a file that a message names; delete what the person put in its place.
+  // Mutation: delete a file that a message names.
   it('a removed chip takes the half or the unused file away, and nothing else', async () => {
     await take('half', 0, 'abc');
     await store.drop('half');
@@ -119,14 +119,24 @@ describe('UploadStore', () => {
     store.keep([clip().path]);
     await store.drop('sent');
     expect(existsSync(clip().path)).toBe(true);
+  });
 
-    await take('replaced', 0, 'abcdef');
-    const path = clip('clip-2.mp4').path;
-    writeFileSync(`${path}.new`, 'mine');
-    rmSync(path);
-    writeFileSync(path, 'mine');
-    await store.drop('replaced');
-    expect(readFileSync(path, 'utf8')).toBe('mine');
+  // Linux gives the inode of a deleted file to the next one, so a write in place stands for a new file there.
+  // Mutation: compare only the device and the inode → both files are lost.
+  it.each([
+    ['size', (path: string) => writeFileSync(path, 'mine')],
+    [
+      'time',
+      (path: string) => {
+        writeFileSync(path, 'mine!!');
+        utimesSync(path, 1, 1);
+      },
+    ],
+  ])('keeps the file that the person put in the place of the upload (%s)', async (_, replace) => {
+    await take('a', 0, 'abcdef');
+    replace(clip().path);
+    await store.drop('a');
+    expect(readFileSync(clip().path, 'utf8')).toContain('mine');
   });
 
   it('the start of the host removes half files older than a day', async () => {

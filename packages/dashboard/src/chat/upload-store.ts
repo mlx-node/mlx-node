@@ -62,7 +62,7 @@ interface Upload {
   received: number;
   isOpen: boolean;
   file: UploadedFile | null;
-  /** The finished file's identity: a file the person put in its place is not the app's. */
+  /** The finished file's identity: a file the person changed or put in its place is not the app's. */
   identity: string;
   chain: Promise<unknown>;
 }
@@ -76,10 +76,11 @@ async function freeBytes(folder: string): Promise<number> {
   return disk.bavail * disk.bsize;
 }
 
+/** The inode alone is not enough: Linux gives the one of a deleted file to the next new file. */
 async function identityOf(path: string): Promise<string | null> {
   try {
     const info = await lstat(path, { bigint: true });
-    return `${info.dev}:${info.ino}`;
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
   } catch {
     return null;
   }
