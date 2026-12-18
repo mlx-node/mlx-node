@@ -101,12 +101,15 @@ async function ok(call: ApiCall): Promise<Json> {
 }
 
 async function asks(): Promise<{ id: string; seen: ConversationEvent[] }> {
+  // Attaching is asynchronous: with no window, the request can be denied before `seen` hears of it.
+  const leave = runtime.watchChat({ scope: 'host' }, () => {});
   const body = { mode: 'work', text: 'List the files', cwd: join(base, 'home', 'code', 'app') };
   const made = await ok({ method: 'POST', path: '/api/chat/conversations', body });
   const id = (made.conversation as Json).id as string;
   const seen: ConversationEvent[] = [];
   runtime.watchChat({ scope: 'conversation', conversationId: id }, (event) => seen.push(event as ConversationEvent));
   await until(() => cards(seen).length > 0, 10_000);
+  leave();
   return { id, seen };
 }
 
