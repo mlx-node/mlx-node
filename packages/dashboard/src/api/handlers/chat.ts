@@ -11,7 +11,7 @@ import {
   agentActionInput,
   agentWatchInput,
   agentWatchQuery,
-  attachFolderQuery,
+  attachPathQuery,
   createConversationInput,
   draftPermissionModeInput,
   forkInput,
@@ -515,7 +515,18 @@ export function handleChatWorkGit(ctx: MainApiContext, req: ApiRequest): Promise
 export function handleChatWorkAttachFolder(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => {
     noBody(req.body);
-    return service(ctx).attachFolder(attachFolderQuery(req.query));
+    return service(ctx).attachFolder(attachPathQuery(req.query));
+  });
+}
+
+/**
+ * `GET /api/chat/work/attach-file?path=`: the file a Work message would name by its path, `{ok, path, name, bytes}`
+ * with its real path, or `{ok: false, problem}`.
+ */
+export function handleChatWorkAttachFile(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => {
+    noBody(req.body);
+    return service(ctx).attachFile(attachPathQuery(req.query));
   });
 }
 

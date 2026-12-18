@@ -46,7 +46,10 @@ import Chat from '../ui/src/pages/chat.js';
 import {
   chooseFolder,
   forgetPlace,
+  moveDraft,
   NEW_PLACE,
+  readAttachments,
+  readDraft,
   writeAttachments,
   writeDraft,
   writeFailed,
@@ -2475,6 +2478,63 @@ describe('the New Work screen: a mode picked before the first message', () => {
   });
 });
 
+describe('a file only Work can open', () => {
+  const CLIP = { id: 'clip', kind: 'path', name: 'clip.mp4', path: '/m/clip.mp4', bytes: 9, long: false } as const;
+  const offer = fill(CHAT.attach.fileToWork, { name: 'clip.mp4' });
+  const form = (): HTMLFormElement =>
+    page!.container.querySelector<HTMLFormElement>(`form[aria-label="${CHAT.composerLabel}"]`)!;
+
+  // Mutation: drop the file in Chat, or keep the strip in Work → the user attaches it again.
+  it('stays attached in New Chat, and one click takes it to Work, ready to send', async () => {
+    chooseFolder({ kind: 'folder', path: FOLDER });
+    writeAttachments(NEW_PLACE, [CLIP]);
+    writeDraft(NEW_PLACE, 'What is in it?');
+    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle));
+    const send = (): HTMLButtonElement => [...form().querySelectorAll('button')].at(-1)!;
+    expect(shown(form())).toContain(offer);
+    expect(send().disabled).toBe(true);
+
+    click(buttonIn(form(), CHAT.attach.toWork));
+    await waitFor(() => shown().includes(CHAT.heroWorkTitle));
+    expect(shown(form())).toContain('clip.mp4');
+    expect(shown(form())).not.toContain(offer);
+    expect(readDraft(NEW_PLACE)).toBe('What is in it?');
+    expect(send().disabled).toBe(false);
+  });
+
+  // Mutation: keep the note over a mode switch → Work shows what only Chat refuses.
+  it('a refusal in Chat leaves when the mode switches', async () => {
+    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle));
+    const input = page!.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    Object.defineProperty(input, 'files', { value: [new File([' '], 'blank.txt')], configurable: true });
+    act(() => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const refusal = fill(CHAT.attach.errors.empty, { name: 'blank.txt' });
+    await waitFor(() => shown(form()).includes(refusal));
+    click(buttonIn(page!.container, CHAT.modeWork));
+    await waitFor(() => shown().includes(CHAT.heroWorkTitle) || shown().includes(CHAT.heroWorkNoneTitle));
+    expect(shown(form())).not.toContain(refusal);
+  });
+
+  it('goes from an open Chat to a new Work conversation with the text, after what the New screen holds', () => {
+    writeDraft('c1', 'look');
+    writeAttachments('c1', [CLIP]);
+    writeDraft(NEW_PLACE, 'first');
+    const held = [1, 2, 3, 4].map((n) => ({ ...CLIP, id: String(n) }));
+    writeAttachments(NEW_PLACE, held.slice(0, 3));
+    moveDraft('c1', NEW_PLACE);
+    expect([readDraft('c1'), readDraft(NEW_PLACE)]).toEqual(['', 'first\n\nlook']);
+    expect(readAttachments('c1')).toEqual([]);
+    expect(readAttachments(NEW_PLACE).map((item) => item.id)).toEqual(['1', '2', '3', 'clip']);
+    // Four fit: the rest stays where it was.
+    writeAttachments('c1', [{ ...CLIP, id: 'late' }]);
+    moveDraft('c1', NEW_PLACE);
+    expect(readAttachments('c1').map((item) => item.id)).toEqual(['late']);
+    expect(readAttachments(NEW_PLACE)).toHaveLength(4);
+  });
+});
+
 describe('files on the shared New screen', () => {
   it('a picture attached in Chat carries over to Work on an image model, sends in Work, and blocks on a text-only model', async () => {
     chooseFolder({ kind: 'folder', path: FOLDER });
@@ -2523,7 +2583,7 @@ describe('files on the shared New screen', () => {
     click(buttonIn(form(), CHAT.tools));
     await waitFor(() => byRole(document.body, 'menu', CHAT.tools) === null);
 
-    // Switch to a text-only model in Work: the chip stays with chipModel, Send is off, and + menu says noteNoImages.
+    // Switch to a text-only model in Work: the chip stays with chipModel, Send is off, and + menu says noteNoImagesWork.
     act(() => api!.emitChatHost({ type: 'state', state: visionHost(false) }));
     await waitFor(() => shown(form()).includes(CHAT.attach.chipModel));
     expect(shown(form())).toContain(CHAT.attach.blockedModel);
@@ -2531,7 +2591,7 @@ describe('files on the shared New screen', () => {
     click(buttonIn(form(), CHAT.tools));
     await waitFor(() => byRole(document.body, 'menu', CHAT.tools) !== null);
     const blindRow = byRole(document.body, 'menuitem', CHAT.attach.row)!;
-    expect(blindRow.textContent).toContain(CHAT.attach.noteNoImages);
+    expect(blindRow.textContent).toContain(CHAT.attach.noteNoImagesWork);
     click(buttonIn(form(), CHAT.tools));
     await waitFor(() => byRole(document.body, 'menu', CHAT.tools) === null);
 

@@ -13,6 +13,7 @@ import {
   diskPicturesRef,
   isModelNoteText,
   nameOfUri,
+  readFileNote,
   readFolderNote,
   readPdfNote,
   utf8Bytes,
@@ -505,8 +506,8 @@ function contentBlockText(block: unknown): string {
 }
 
 /**
- * A prompt block of the user that is a file, a folder or PDF note or a picture, as its view: the name from the
- * resource uri (a note's own name), the sizes of the stored text or base64, a folder's path. A message note's pages are
+ * A prompt block of the user that is a file, a folder, file or PDF note or a picture, as its view: the name from the
+ * resource uri (a note's own name), the sizes of the stored text or base64, a path note's path. A message note's pages are
  * image blocks `from` to `to` (from 1) of its message, which the reader adds to the note's view. Null for any other
  * block, and for a resource with neither text nor blob.
  */
@@ -523,6 +524,8 @@ function userAttachment(block: unknown): { view: UserAttachment; pages?: { from:
   if (text !== null) {
     const folder = readFolderNote(text);
     if (folder !== null) return { view: { kind: 'folder', name: folder.name, path: folder.path } };
+    const file = readFileNote(text);
+    if (file !== null) return { view: { kind: 'file', name: file.name, bytes: file.bytes, path: file.path } };
     const note = readPdfNote(text);
     if (note === null) return { view: { kind: 'file', name, bytes: utf8Bytes(text) } };
     const pdf = { kind: 'pdf', name: note.name, pages: note.pages, way: note.way, bytes: 0, chars: 0 } as const;

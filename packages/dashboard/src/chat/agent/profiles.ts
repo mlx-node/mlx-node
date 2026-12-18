@@ -6,14 +6,7 @@
 
 import { randomBytes } from 'node:crypto';
 
-import {
-  attachmentUri,
-  folderName,
-  folderNote,
-  isToolPdf,
-  pdfNotes,
-  type AttachmentInput,
-} from '../attachment-rule.js';
+import { attachmentUri, folderName, isToolPdf, pathNote, pdfNotes, type AttachmentInput } from '../attachment-rule.js';
 
 export const AGENT_ARGS = ['--disable-web-search', 'agent', '--no-leader', 'stdio'] as const;
 
@@ -805,12 +798,12 @@ function resource(name: string, text: string): Record<string, unknown> {
 }
 
 /**
- * One text block, then one `resource` block per text file, one `resource` note per folder, one per PDF, one `image`
- * block per picture, then one `image` block per page of the PDFs the message carries, PDF by PDF: each PDF note names
- * its pages' places among the image blocks, or the id the PDF tool reads its pages by. Last, the model note, if any. A folder note carries the
- * folder's path in its text, never in its uri, and adds no image block. No block carries `_meta` (a `bash_command`
- * there would run a shell) and no image carries `uri` (a file:// uri is read as a disk path). `meta` goes on the
- * request only.
+ * One text block, then one `resource` block per text file, one `resource` note per folder and per file sent by its
+ * path, one per PDF, one `image` block per picture, then one `image` block per page of the PDFs the message carries,
+ * PDF by PDF: each PDF note names its pages' places among the image blocks, or the id the PDF tool reads its pages by.
+ * Last, the model note, if any. A path note carries the path in its text, never in its uri, and adds no image block. No
+ * block carries `_meta` (a `bash_command` there would run a shell) and no image carries `uri` (a file:// uri is read as
+ * a disk path). `meta` goes on the request only.
  */
 export function promptParams(
   sessionId: string,
@@ -822,7 +815,8 @@ export function promptParams(
   const prompt: Array<Record<string, unknown>> = [{ type: 'text', text }];
   for (const item of attachments) if (item.kind === 'file') prompt.push(resource(item.name, item.text));
   for (const item of attachments) {
-    if (item.kind === 'folder') prompt.push(resource(folderName(item.path), folderNote(item.path)));
+    const note = pathNote(item);
+    if (note !== null && 'path' in item) prompt.push(resource(folderName(item.path), note));
   }
   const notes = pdfNotes(attachments, sessionId);
   let note = 0;

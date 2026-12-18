@@ -5099,8 +5099,8 @@ export class AgentHost {
     if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
     if (sendable?.() === false) return unsent({});
     const running = ready;
-    // An agent that does not take embedded resources would drop the file text and the PDF and folder notes.
-    const resources = attachments.some((a) => a.kind === 'file' || a.kind === 'pdf' || a.kind === 'folder');
+    // An agent that does not take embedded resources would drop the file text and every note.
+    const resources = attachments.some((a) => a.kind !== 'image');
     if (running.embeddedContext !== true && resources) {
       return unsent({ failure: 'agent-incompatible' });
     }

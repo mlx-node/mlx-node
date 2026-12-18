@@ -152,7 +152,9 @@ function Files({ item }: { item: QueuedMessage }): ReactElement | null {
           <span key={i} className={styles.file}>
             <Icon size={12} strokeWidth={1.75} aria-hidden="true" />
             <span className={styles.fileName}>{name}</span>
-            <span className={styles.fileSize}>{formatBytes(file.bytes)}</span>
+            <span className={styles.fileSize} title={file.kind === 'file' ? file.path : undefined}>
+              {formatBytes(file.bytes)}
+            </span>
           </span>
         );
       })}

@@ -22,7 +22,7 @@
  * list reaches the page — this is Electron's own documented MessagePort recipe.
  */
 
-import { ipcRenderer, type IpcRendererEvent } from 'electron';
+import { ipcRenderer, type IpcRendererEvent, webUtils } from 'electron';
 
 /** Keep in sync with the CONTROL PANEL channel constants in `src/main/window-policy.ts`. */
 const CONTROL_PANEL_PORT_CHANNEL = 'mlx:control-panel-port';
@@ -33,6 +33,19 @@ const CONTROL_PANEL_FOLDER_CHANNEL = 'mlx:control-panel-folder';
 /** The page's folder request and its answer, as `window` messages. Keep in sync with `ui/src/lib/pick-folder.ts`. */
 const PICK_FOLDER_MESSAGE = 'mlx:pick-folder';
 const FOLDER_PICKED_MESSAGE = 'mlx:folder-picked';
+
+/** The page's request for the path of a file the person picked, and its answer. Keep in sync with `ui/src/lib/attach-file.ts`. */
+const FILE_PATH_MESSAGE = 'mlx:file-path';
+const FILE_PATH_FOUND_MESSAGE = 'mlx:file-path-found';
+
+/** The path on disk of a `File` the person picked, pasted or dropped; null for anything else, a `File` the page made included. */
+function pathOfFile(file: unknown): string | null {
+  try {
+    return webUtils.getPathForFile(file as File) || null;
+  } catch {
+    return null;
+  }
+}
 
 function isRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 64;
@@ -591,6 +604,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     type?: unknown;
     requestId?: unknown;
     purpose?: unknown;
+    file?: unknown;
     kind?: unknown;
     code?: unknown;
     previewId?: unknown;
@@ -606,6 +620,11 @@ window.addEventListener('message', (event: MessageEvent) => {
   // Only a request id and one fixed purpose word cross: the dialog's folder, title and options are MAIN's alone.
   if (type === PICK_FOLDER_MESSAGE && isRequestId(message.requestId) && isFolderPurpose(message.purpose)) {
     ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose);
+  }
+  // Answered here, with nothing sent to MAIN: Electron knows the path of a picked file only.
+  if (type === FILE_PATH_MESSAGE && isRequestId(message.requestId)) {
+    const path = pathOfFile(message.file);
+    window.postMessage({ type: FILE_PATH_FOUND_MESSAGE, requestId: message.requestId, path }, '*');
   }
   // Only a request id crosses; MAIN looks up the browser itself.
   if (type === BROWSER_REQUEST_MESSAGE && isRequestId(message.requestId)) {

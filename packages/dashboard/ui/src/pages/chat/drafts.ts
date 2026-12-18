@@ -4,6 +4,7 @@
  * thinking level per mode and the last model picked per base are.
  */
 
+import { ATTACH_MAX } from '../../../../src/chat/attachment-rule.js';
 import { isThinkingLevel } from '../../../../src/chat/thinking-levels.js';
 import { attachQueue, type DraftAttachment, type PdfDrawing } from '../../lib/chat-attachments';
 import { CHAT } from '../../lib/chat-strings';
@@ -272,6 +273,16 @@ export function writeAttachments(
   else b.attachments.set(place, items);
   clearEmptyDraftWorkPlace(b, place);
   changed();
+}
+
+/** Moves the text and files of `from` to `to`, after what `to` holds. Files over {@link ATTACH_MAX} stay in `from`. */
+export function moveDraft(from: string, to: string): void {
+  const text = [readDraft(to), readDraft(from)].filter((part) => part.trim() !== '').join('\n\n');
+  const files = [...readAttachments(to), ...readAttachments(from)];
+  writeDraft(to, text);
+  writeDraft(from, '');
+  writeAttachments(to, files.slice(0, ATTACH_MAX));
+  writeAttachments(from, files.slice(ATTACH_MAX));
 }
 
 export function readPendingInScope(scope: string, place: string): readonly PendingPdf[] {

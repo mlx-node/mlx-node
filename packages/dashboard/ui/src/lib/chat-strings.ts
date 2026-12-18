@@ -132,6 +132,8 @@ export const CHAT = {
     row: 'Add files or photos',
     keys: '⌘U',
     noteNoImages: 'Text files only. This model cannot see images or PDF pages.',
+    /** The same in Work, where any other file goes by its path. */
+    noteNoImagesWork: 'This model cannot see images or PDF pages.',
     noteFull: 'Up to 4 files or folders per message',
     /** Work: a folder goes to the agent as its path; the "+" menu row, its chip and its sentences. */
     folderRow: 'Add folder',
@@ -139,6 +141,8 @@ export const CHAT = {
     folderWorkOnly: 'Work only',
     folderChecking: 'Checking…',
     folderSpoken: 'Folder {name}, {path}',
+    /** A chip of a file the message does not carry: the agent gets its path and opens it. */
+    filePath: '{size} · sent as a path',
     list: 'Attached files',
     remove: 'Remove {name}',
     image: 'Image',
@@ -176,6 +180,13 @@ export const CHAT = {
     blockedWindow: "These files do not fit in this model's context window.",
     blockedFolderChat: 'Chat cannot read folders. Remove the folder or switch to Work.',
     blockedFolderChecking: 'Checking the folder…',
+    blockedFileChat: 'Only Work can open this file.',
+    /** The strip over a file that Chat holds and only Work can open, and its button. */
+    fileToWork: 'Chat cannot read {name}, but Work can.',
+    fileToWorkLong: '{name} is too long for Chat, but Work can open it.',
+    toWork: 'Switch to Work',
+    /** The button in an open Chat conversation: the text and the files go to a new Work conversation. */
+    toNewWork: 'Open in new Work',
     chipModel: 'This model cannot see images',
     imagesUnseen: 'This model cannot see images. The images in this conversation are left out of its answers.',
     /** The chip while its pages are drawn, the caption beside it and the bar's name. */
@@ -217,7 +228,19 @@ export const CHAT = {
       },
       textTooLong: '{name} is too long. Text files can have about 5,000 tokens (20 KB).',
       textTooLongWork: '{name} is too long to attach. Put its path in your message and the agent reads it.',
-      notText: '{name} is not a text file, a PDF or a PNG, JPEG or WebP image.',
+      /** A file that is no text, PDF or picture goes by its path, so it is refused only when there is none to send. */
+      fileChat: 'Chat cannot read {name}.',
+      fileNoPath: '{name} is not saved on this disk. Save it and add it again.',
+      fileRemote:
+        '{name} is on this device, and the agent runs on another one. Copy it there and put its path in your message.',
+      /** The host's answer for a file it refused, by its problem. */
+      fileProblems: {
+        'bad-path': '{name} cannot be attached.',
+        missing: '{name} does not exist any more.',
+        'not-file': '{name} cannot be attached.',
+        unreadable: '{name} cannot be read.',
+        'app-data': '{name} is app or agent data.',
+      },
       pdfModel: '{name} was not added. This model cannot see images, and PDF pages are sent as images.',
       pdfLocked: '{name} is locked with a password. Remove the password and add it again.',
       pdfDamaged: '{name} could not be opened. The file is damaged or is not a PDF.',

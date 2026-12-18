@@ -801,6 +801,7 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/chat/work/hooks',
       'GET /api/chat/work/git',
       'GET /api/chat/work/attach-folder',
+      'GET /api/chat/work/attach-file',
       'POST /api/chat/work/git/switch',
       'GET /api/chat/work/settings',
       'PUT /api/chat/work/settings',
