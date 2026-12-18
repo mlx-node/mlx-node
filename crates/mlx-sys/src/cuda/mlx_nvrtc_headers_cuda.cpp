@@ -23,6 +23,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -145,7 +147,15 @@ std::string register_runtime_dll_dirs() {
   static std::unordered_set<std::wstring> registered_dirs;
   std::lock_guard<std::mutex> lock(mu);
 
-  auto add_module_dir = [](HMODULE mod) -> std::string {
+  std::vector<std::pair<std::wstring, DLL_DIRECTORY_COOKIE>> newly_added;
+  auto rollback = [&]() {
+    for (const auto& [key, cookie] : newly_added) {
+      RemoveDllDirectory(cookie);
+      registered_dirs.erase(key);
+    }
+  };
+
+  auto add_module_dir = [&](HMODULE mod) -> std::string {
     const std::wstring raw = module_directory(mod);
     if (raw.empty()) return {};
     const std::wstring normalized = strip_extended_length_prefix(raw);
@@ -153,22 +163,22 @@ std::string register_runtime_dll_dirs() {
     if (key.empty() || registered_dirs.find(key) != registered_dirs.end()) {
       return {};
     }
-    if (AddDllDirectory(normalized.c_str()) == nullptr) {
+    DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(normalized.c_str());
+    if (cookie == nullptr) {
       DWORD err = GetLastError();
-      bool added = false;
       if (normalized != raw) {
-        if (AddDllDirectory(raw.c_str()) != nullptr) {
-          added = true;
-        } else {
+        cookie = AddDllDirectory(raw.c_str());
+        if (cookie == nullptr) {
           err = GetLastError();
         }
       }
-      if (!added) {
+      if (cookie == nullptr) {
         return "AddDllDirectory failed for " + to_utf8(normalized) +
             " (Win32 error " + std::to_string(err) + ")";
       }
     }
     registered_dirs.insert(key);
+    newly_added.emplace_back(key, cookie);
     return {};
   };
 
@@ -182,18 +192,12 @@ std::string register_runtime_dll_dirs() {
     return "GetModuleHandleExW failed for current module (Win32 error " +
         std::to_string(err) + ")";
   }
-  if (const std::string err = add_module_dir(self); !err.empty()) {
-    return err;
-  }
-  if (const std::string err =
-          add_module_dir(GetModuleHandleW(L"nvrtc64_130_0.dll"));
-      !err.empty()) {
-    return err;
-  }
-  if (const std::string err =
-          add_module_dir(GetModuleHandleW(L"cudnn64_9.dll"));
-      !err.empty()) {
-    return err;
+  for (HMODULE mod : {self, GetModuleHandleW(L"nvrtc64_130_0.dll"),
+                      GetModuleHandleW(L"cudnn64_9.dll")}) {
+    if (const std::string err = add_module_dir(mod); !err.empty()) {
+      rollback();
+      return err;
+    }
   }
   return {};
 }
@@ -268,10 +272,21 @@ std::string preload_nvrtc_builtins(HMODULE nvrtc, int major, int minor) {
     return {};
   }
 
-  if (!LoadLibraryExW(
-          expected_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH) &&
-      expected_is_normalized && normalized_dir != raw_dir) {
-    LoadLibraryExW(raw_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  HMODULE preloaded = LoadLibraryExW(
+      expected_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  if (preloaded == nullptr) {
+    DWORD err = GetLastError();
+    if (expected_is_normalized && normalized_dir != raw_dir) {
+      preloaded = LoadLibraryExW(
+          raw_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+      if (preloaded == nullptr) {
+        err = GetLastError();
+      }
+    }
+    if (preloaded == nullptr) {
+      return "could not load " + to_utf8(expected_path.wstring()) +
+          " (Win32 error " + std::to_string(err) + ")";
+    }
   }
   return {};
 }
