@@ -106,6 +106,8 @@ Sidebar (drag right, or the menu button)     Page
   `ConversationGroup` in PortatoKit has the rules.
 - The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is
   the one of the newest Work conversation.
+- Return makes a new line in each field with several lines, on a hardware keyboard too, and it confirms the letters that
+  Pinyin composes. SwiftUI alone would end the editing there and lose the letters (`Keyboard.returnMakesNewLine`).
 - The rows of the search and of the list are in two lazy stacks. One stack uses a row again for the same conversation
   and then shows its old text. In the list, each section has its own rows for the same reason (`RowID`): a conversation
   that moves from "Needs you" to its folder would keep its dot.
