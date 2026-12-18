@@ -7,6 +7,7 @@ import { CopyButton } from '../../components/arc/copy-button/copy-button';
 import { Drawer, DrawerContent } from '../../components/arc/drawer/drawer';
 import SegmentedControl from '../../components/arc/segmented-control/segmented-control';
 import type { CodeLang } from '../../lib/code-lang';
+import { storeText } from '../../lib/gmail-view';
 import { clampUnit, type DecisionPolicy, type SystemOneMode } from '../../lib/system-one';
 import styles from './system-one.module.css';
 
@@ -98,7 +99,7 @@ export function ApiGuideDrawer({
               <p className={styles.apiStepNote}>
                 {`POST ${endpointUrl} with model "${modelId}". Models load on the first request. Add `}
                 <code>--auth-token &lt;secret&gt;</code>
-                {' before you open the port beyond this Mac.'}
+                {storeText(' before you open the port beyond {device}.')}
               </p>
             </div>
           </li>

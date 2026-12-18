@@ -23,6 +23,7 @@ import { DashboardApiError, getJson, mutate, subscribeSystemOne, type Subscripti
 import { cn } from '../lib/cn';
 import { getConnectionGeneration, subscribeConnection } from '../lib/connection';
 import { errMessage } from '../lib/errors';
+import { storeText } from '../lib/gmail-view';
 import { useHost } from '../lib/host';
 import { useRuntimeLive } from '../lib/live';
 import {
@@ -1809,7 +1810,7 @@ export default function SystemOne(): ReactElement {
     : sidecarOffline
       ? 'The engine is stopped. Start it on the Engine page.'
       : missingModelForMode
-        ? `No ${mode === 'decide' ? 'CLEF' : 'Clairic'} model on this Mac yet`
+        ? storeText('No {model} model on {device} yet', { model: mode === 'decide' ? 'CLEF' : 'Clairic' })
         : workspaceMode === 'batch' && runnableBatchCount === 0
           ? 'Add at least one case to run batch'
           : 'Run (⌘↵)';
@@ -1871,8 +1872,8 @@ export default function SystemOne(): ReactElement {
         tone="neutral"
         text={
           mode === 'decide'
-            ? 'No CLEF model on this Mac yet. You can still write questions and set thresholds.'
-            : 'No Clairic model on this Mac yet. Install one to run.'
+            ? storeText('No CLEF model on {device} yet. You can still write questions and set thresholds.')
+            : storeText('No Clairic model on {device} yet. Install one to run.')
         }
         action={
           <Button type="button" variant="ghost" size="sm" onClick={() => setModelsDrawerOpen(true)}>

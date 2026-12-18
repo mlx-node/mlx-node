@@ -102,8 +102,8 @@ export const CHAT = {
   webNeedKey: 'Add a key for {provider} in Web Search settings.',
   webCorrupt: "The app's skill files are damaged. Reinstall the app.",
   webSwitchFailed: 'Could not switch the search provider. Try again.',
-  webVanished: 'The {provider} key is no longer in the Keychain. Web search was turned off.',
-  webKeychain: 'The Keychain cannot be reached.',
+  webVanished: 'The {provider} key is no longer in the {storeShort}. Web search was turned off.',
+  webKeychain: 'The {storeShort} cannot be reached.',
   webReading: 'Reading keys…',
   webReadFailed: 'Could not read the keys.',
   webPending: 'A change applies when the running work ends.',
@@ -359,7 +359,7 @@ export const CHAT = {
   },
 
   heroChatTitle: 'Ask anything',
-  heroChatModel: 'Runs on {model} on this Mac.',
+  heroChatModel: 'Runs on {model} on {device}.',
   heroChatWeb: 'Web search via {provider}.',
   heroChatWebOff: 'Web search is off.',
   heroChatSetUp: 'Set it up',
@@ -1446,7 +1446,7 @@ export const CHAT = {
     'cwd-mismatch': ['The agent opened a different folder than the one you chose.', 'Try again'],
     'conversation-busy': ['An answer is still running.', ''],
     'slash-text': ['No such command here.', ''],
-    'keychain-unavailable': ['The Keychain cannot be reached. Web search is off for now.', 'Web Search settings'],
+    'keychain-unavailable': ['The {storeShort} cannot be reached. Web search is off for now.', 'Web Search settings'],
     'attachment-refused': ['These files or folders could not be sent. Remove them and try again.', ''],
     'pictures-full': ['This chat has too many pictures to keep. Start a new chat to send more.', ''],
     'folder-not-made': ['The app could not make a folder in {root}. Choose a folder instead.', 'Choose folder…'],
@@ -1491,7 +1491,7 @@ export const CHAT = {
   renamed: 'Conversation renamed',
   renameBusy: 'Wait for the answer to finish, then rename.',
   deleteTitle: 'Delete conversation?',
-  deleteText: '“{title}” and its messages are removed from this Mac. This cannot be undone.',
+  deleteText: '“{title}” and its messages are removed from {device}. This cannot be undone.',
   deleteWorkNotice:
     'Files in {folder} are not touched. The prompts you typed stay in the agent’s prompt history for this folder.',
   deleteWorkNoticeNone:

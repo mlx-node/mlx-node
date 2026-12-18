@@ -407,6 +407,10 @@ describe('Work permission card: what is drawn', () => {
   it('a folder is named by its last segment', () => {
     expect(folderName('/Users/me/code/app/')).toBe('app');
     expect(folderName('/')).toBe('/');
+    expect(folderName('C:\\Users\\me\\code\\app\\')).toBe('app');
+    expect(folderName('C:/Users/me/app')).toBe('app');
+    expect(folderName('C:\\')).toBe('C:');
+    expect(folderName('/Users/me/a\\b')).toBe('a\\b');
   });
 });
 

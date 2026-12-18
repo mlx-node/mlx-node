@@ -926,7 +926,7 @@ describe('page swap', () => {
           ),
         ),
       ),
-      (text) => text.includes('Checkpoints on this Mac and the recommended list.'),
+      (text) => text.includes('Checkpoints on this computer and the recommended list.'),
       { scrollRoot: false },
     );
     const { container } = page;
@@ -940,7 +940,7 @@ describe('page swap', () => {
     await act(async () => engineLink?.click());
     expect(location).toBe('/engine');
     expect(search).toBe('');
-    expect(container.textContent).toContain('Checkpoints on this Mac');
+    expect(container.textContent).toContain('Checkpoints on this computer');
     expect(container.textContent).not.toContain('The inference process, live.');
 
     heldModels.release();
@@ -955,7 +955,7 @@ describe('page swap', () => {
     expect(search).toBe('');
 
     await act(async () => void nav!(-1));
-    await waitFor(() => container.textContent?.includes('Checkpoints on this Mac') === true, 3_000);
+    await waitFor(() => container.textContent?.includes('Checkpoints on this computer') === true, 3_000);
     await waitFor(() => location === '/models' && search === '');
 
     await act(async () => void nav!(1));

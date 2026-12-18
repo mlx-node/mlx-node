@@ -24,6 +24,7 @@ import { DashboardApiError, getJson, mutate } from '../lib/api';
 import { errMessage } from '../lib/errors';
 import { EXPORT, fill, fillCount, ISSUE_URL, KIND_LABELS } from '../lib/export-strings';
 import { formatBytes } from '../lib/format';
+import { storeText } from '../lib/gmail-view';
 import { toast } from '../lib/toast';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { PathText } from './arc-x/path-text/path-text';
@@ -427,7 +428,7 @@ export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps)
           : check.at === 'failed'
             ? check.why
             : (checkOff ??
-              `${EXPORT.layers.checkNote} ${fill(EXPORT.layers.checkModel, { model: scan.check.model ?? '' })}`);
+              `${storeText(EXPORT.layers.checkNote)} ${fill(EXPORT.layers.checkModel, { model: scan.check.model ?? '' })}`);
     const personalNote =
       scan.personal.status === 'not-installed' ? EXPORT.layers.personalOffNote : EXPORT.layers.personalNaNote;
     body = (
@@ -559,7 +560,7 @@ export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps)
           {saved.canReveal ? (
             <Button variant="secondary" onClick={reveal}>
               <FolderOpen size={14} strokeWidth={1.75} aria-hidden="true" />
-              {EXPORT.reveal}
+              {storeText(EXPORT.reveal)}
             </Button>
           ) : null}
           <ButtonLink href={ISSUE_URL} variant="secondary">

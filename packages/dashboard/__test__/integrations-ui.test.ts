@@ -332,7 +332,7 @@ describe('the 1Password row', () => {
   it('reads and offers nothing while the window controls another Mac', () => {
     expect(onePasswordRemoteModel()).toEqual({
       key: 'remote',
-      line: { text: 'Not available while you control another Mac.', tone: 'quiet' },
+      line: { text: 'Not available while you control another device.', tone: 'quiet' },
       action: 'none',
       progress: null,
       details: 'none',

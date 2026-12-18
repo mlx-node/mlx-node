@@ -9,7 +9,7 @@ import { type HostOs, hostOs } from './platform';
 /** Where Gmail's settings live: Settings, Integrations. */
 export const GMAIL_SETTINGS_PATH = '/settings?section=integrations';
 
-/** A Gmail string with the platform's secret store named in it, and `values` filled. */
+/** A string with the platform's secret store, device and file manager named in it, and `values` filled. */
 export function storeText(
   template: string,
   values: Readonly<Record<string, string | number>> = {},

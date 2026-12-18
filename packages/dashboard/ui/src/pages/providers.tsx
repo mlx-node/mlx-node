@@ -9,6 +9,7 @@ import { Button } from '../components/arc/button/button';
 import { showMeHowAction, useShowMeHow } from '../components/onepassword-switch-guide';
 import { DashboardApiError, getJson, mutate } from '../lib/api';
 import { getConnectionGeneration } from '../lib/connection';
+import { storeText } from '../lib/gmail-view';
 import { INTEGRATIONS } from '../lib/integrations-strings';
 import type { PasswordBookState } from '../lib/onepassword-types';
 import { linkedPaths } from '../lib/password-book-view';
@@ -180,7 +181,7 @@ export default function Providers(): ReactElement {
         if (active.current) reload();
         if (codeOf(error) === 'E_BAD_REQUEST') return PROVIDERS.badFormat;
         if (reasonOf(error) === 'keychain-unavailable' || codeOf(error) === 'E_UNAVAILABLE') {
-          return PROVIDERS.keychainRefused;
+          return storeText(PROVIDERS.keychainRefused);
         }
         return PROVIDERS.failed;
       } finally {
@@ -227,7 +228,9 @@ export default function Providers(): ReactElement {
       } catch (error) {
         removedByPage.current = null;
         if (active.current) reload();
-        throw new Error(reasonOf(error) === 'keychain-unavailable' ? PROVIDERS.keychainTitle : PROVIDERS.failed);
+        throw new Error(
+          reasonOf(error) === 'keychain-unavailable' ? storeText(PROVIDERS.keychainTitle) : PROVIDERS.failed,
+        );
       } finally {
         settle();
       }
@@ -329,7 +332,7 @@ export default function Providers(): ReactElement {
       ) : (
         <>
           {locked ? (
-            <Alert tone="danger" title={PROVIDERS.keychainTitle}>
+            <Alert tone="danger" title={storeText(PROVIDERS.keychainTitle)}>
               <span className="grid justify-items-start gap-2">
                 <span>{PROVIDERS.keychainText}</span>
                 <Button type="button" variant="secondary" size="sm" onClick={reload}>
@@ -344,7 +347,7 @@ export default function Providers(): ReactElement {
               title={fill(PROVIDERS.vanishedTitle, { provider: providerName(gone) })}
               onDismiss={() => setGone(null)}
             >
-              {PROVIDERS.vanishedText}
+              {storeText(PROVIDERS.vanishedText)}
             </Alert>
           ) : null}
 
@@ -371,21 +374,21 @@ export default function Providers(): ReactElement {
             onSelect={(input) => void select(input)}
           />
 
-          <Alert tone="info" title={PROVIDERS.leavesTitle}>
+          <Alert tone="info" title={storeText(PROVIDERS.leavesTitle)}>
             {PROVIDERS.leavesText}
           </Alert>
           {data.search === 'brave' ? (
             <Alert tone="info" title={PROVIDERS.historyTitle}>
-              {withCacheLink(PROVIDERS.historyBrave)}
+              {withCacheLink(storeText(PROVIDERS.historyBrave))}
             </Alert>
           ) : null}
           {data.search === 'exa' ? (
             <Alert tone="info" title={PROVIDERS.historyTitle}>
-              {withCacheLink(PROVIDERS.historyExa)}
+              {withCacheLink(storeText(PROVIDERS.historyExa))}
             </Alert>
           ) : null}
 
-          <PageSection title={PROVIDERS.keys} description={PROVIDERS.keysDescription}>
+          <PageSection title={PROVIDERS.keys} description={storeText(PROVIDERS.keysDescription)}>
             {data.providers.map((p) => {
               if (p.auth === 'none' && locked) return null;
               const own = busy !== null && busy.kind !== 'select' && busy.id === p.id;
@@ -395,7 +398,7 @@ export default function Providers(): ReactElement {
                   provider={p}
                   checking={own && busy.kind !== 'remove'}
                   locked={keychainLocks(p, locked) || (!idle && !own)}
-                  lockedReason={keychainLocks(p, locked) ? PROVIDERS.keychainTitle : undefined}
+                  lockedReason={keychainLocks(p, locked) ? storeText(PROVIDERS.keychainTitle) : undefined}
                   onSave={(key) => saveKey(p.id, key)}
                   onCheck={() => checkKey(p.id)}
                   onRemove={() => removeKey(p.id)}

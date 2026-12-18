@@ -2,9 +2,10 @@ import { Copy, Pencil, Trash2 } from 'lucide-react';
 import { useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
 
 import { getJson, mutate } from '../lib/api';
-import { CHAT, fill } from '../lib/chat-strings';
+import { CHAT } from '../lib/chat-strings';
 import type { ConversationInfo } from '../lib/chat-types';
 import { formatNumber } from '../lib/format';
+import { storeText } from '../lib/gmail-view';
 import { copyResumeCommand, errMessage, isConflict, LIVE_HINT, sessionTitle } from '../lib/sessions';
 import { toast } from '../lib/toast';
 import type {
@@ -100,7 +101,7 @@ export function deleteSessionContent(
   if (isAppConversation(session.origin)) {
     return {
       title: CHAT.deleteTitle,
-      description: fill(CHAT.deleteText, { title }),
+      description: storeText(CHAT.deleteText, { title }),
       notice: session.origin === 'work' && session.cwd !== '' ? workDeleteNotice(session.cwd) : undefined,
       confirmLabel: CHAT.deleteConfirm,
       workingLabel: CHAT.deleting,

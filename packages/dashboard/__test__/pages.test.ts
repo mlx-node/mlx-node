@@ -1130,7 +1130,7 @@ describe('Models page — the Install affordance', () => {
     const text = await mount(createElement(MemoryRouter, null, createElement(Models)), floorRoutes(96), 'Hy4-flash');
     expect(mounted!.container.querySelector('[data-model="hy4-flash-gguf"]')).not.toBeNull();
     expect(text).toContain(LABEL);
-    expect(text).not.toContain("larger than this Mac's memory");
+    expect(text).not.toContain("larger than this computer's memory");
     const installs = Array.from(mounted!.container.querySelectorAll('button')).filter(
       (button) => (button.textContent ?? '').trim() === 'Install',
     );
@@ -1228,7 +1228,9 @@ describe('Models page — the Install affordance', () => {
 
   it('hostNote keeps the weights note for entries without a memory floor only', () => {
     const host = { totalMemBytes: 128 * 1024 ** 3, diskFreeBytes: null };
-    expect(hostNote({ sizeGb: 168.3, present: false }, undefined, host)).toContain("larger than this Mac's memory");
+    expect(hostNote({ sizeGb: 168.3, present: false }, undefined, host)).toContain(
+      "larger than this computer's memory",
+    );
     expect(hostNote({ sizeGb: 168.3, present: false }, 96, host)).toBeNull();
   });
 
@@ -1483,7 +1485,7 @@ describe('Models page — the Install affordance', () => {
     expect(buttonLabels()).not.toContain('Update…');
     await act(async () => buttonNamed(mounted!.container, 'Show why').click());
     expect(splitWhitespace(document.body.textContent ?? '').join(' ')).toContain(
-      `The app has no write permission on ${SLUG}, so it cannot move it or add files to it. Change its permissions (Finder, Get Info), then open this page again.`,
+      `The app has no write permission on ${SLUG}, so it cannot move it or add files to it. Change its permissions (file manager, Properties, Permissions), then open this page again.`,
     );
   });
 
@@ -4180,7 +4182,7 @@ describe('Models page — the Install affordance', () => {
         'locked',
         props({ blockedByForeignDir: true, blocker: { ...HELD, locked: true } }),
         'Show why',
-        `The app has no write permission on ${SLUG}, so it cannot move it or add files to it. Change its permissions (Finder, Get Info), then open this page again.`,
+        `The app has no write permission on ${SLUG}, so it cannot move it or add files to it. Change its permissions (file manager, Properties, Permissions), then open this page again.`,
       ],
       [
         'cleanup',
@@ -4327,7 +4329,7 @@ describe('Models page — the Install affordance', () => {
       );
       expect(
         hostLine({ sizeGb: 23.3, present: false }, undefined, { totalMemBytes: 16 * 1024 ** 3, diskFreeBytes: null }),
-      ).toBe("23.3 GB · more than this Mac's 16.0 GB");
+      ).toBe("23.3 GB · more than this computer's 16.0 GB");
     });
 
     it('starts the draft from Add with the draft folder, beside a model with no build on disk', async () => {

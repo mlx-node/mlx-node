@@ -755,7 +755,7 @@ const GLUE = [
     app: 'packages/dashboard/ui/src/pages/models.tsx',
     glue: 'website/src/portato/cp/ModelsView.tsx',
     ordered: true,
-    needles: ['title="Models"', 'Checkpoints on this Mac and the recommended list.'],
+    needles: ['title="Models"', 'Checkpoints on {device} and the recommended list.'],
   },
   {
     app: 'packages/dashboard/ui/src/pages/models.tsx',

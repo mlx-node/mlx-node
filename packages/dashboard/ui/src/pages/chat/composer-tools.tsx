@@ -333,7 +333,7 @@ function readCaption(
   read: Read,
   pending: string,
 ): Caption {
-  if (body?.keychain === 'unavailable') return { text: CHAT.webKeychain, tone: 'warning' };
+  if (body?.keychain === 'unavailable') return { text: storeText(CHAT.webKeychain), tone: 'warning' };
   if (body === null && read === 'reading') return { text: CHAT.webReading, tone: 'secondary' };
   if (body === null && read === 'failed') return { text: CHAT.webReadFailed, tone: 'secondary' };
   if (providers.applyPending) return { text: pending, tone: 'secondary' };
@@ -400,7 +400,7 @@ export function webChoices(providers: ChatHostState['providers'], panel: WebPane
   let caption: Caption;
   if (panel.error !== null) caption = { text: panel.error, tone: 'danger' };
   else if (panel.vanished !== null) {
-    caption = { text: fill(CHAT.webVanished, { provider: providerName(panel.vanished) }), tone: 'warning' };
+    caption = { text: storeText(CHAT.webVanished, { provider: providerName(panel.vanished) }), tone: 'warning' };
   } else caption = readCaption(providers, body, panel.read, CHAT.webPending);
   return { rows: [...rows, off], note, caption };
 }
@@ -631,7 +631,7 @@ function useWebPanel(
     if (vanished === null) return;
     if (!vanishedShown) {
       toast.warning(fill(PROVIDERS.vanishedTitle, { provider: providerName(vanished) }), {
-        description: PROVIDERS.vanishedText,
+        description: storeText(PROVIDERS.vanishedText),
       });
     }
     clearVanished();
