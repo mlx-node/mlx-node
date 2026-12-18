@@ -432,6 +432,84 @@
       return thread
     }
 
+    /// A file that goes to the host over a link that breaks, a message with it, and a file that nobody sent.
+    /// Fails when the phone and the host do not agree on the route, or when the host's file has other bytes.
+    @Test(.timeLimit(.minutes(2)), arguments: [LinkPath.direct, .relay])
+    func uploadAndSend(over way: LinkPath) async throws {
+      let host =
+        way == .direct
+        ? try DevHost(home: home, "--port", "18593", "--auto-approve")
+        : try DevHost(home: home, "--port", "18593", "--relay-only", "--pin")
+      let flow = flow()
+      let saved: SavedHost
+      if way == .direct {
+        _ = try await host.line("ready")
+        flow.request(address: "127.0.0.1", port: 18593)
+        saved = try await pair(flow, with: host)
+      } else {
+        let code = try await host.line("portato-pair-v1:")
+        _ = try await host.line("relay: connected")
+        flow.pair(code: code)
+        saved = try await paired(flow)
+      }
+      let session = try await open(saved)
+      try await link(session, "online") { $0 == .online(way) }
+
+      var data = Data(count: 12_000_000)
+      data.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+      data[0] = 0
+      let file = home.appending(path: "clip.mp4")
+      try data.write(to: file)
+      func pick() async throws -> (item: PortatoKit.Attachment, upload: Upload) {
+        let item = try await PortatoKit.Attachment.read(file, seesImages: false)
+        session.uploads.start([item])
+        return (item, try #require(item.upload))
+      }
+      func done(_ upload: Upload) async throws -> String {
+        try await wait("the upload (now \(upload.state))", seconds: 60) {
+          await MainActor.run { if case .done(let path) = upload.state { path } else { nil } }
+        }
+      }
+
+      let (item, upload) = try await pick()
+      _ = try await wait("the first part") { await MainActor.run { upload.sent > 0 ? true : nil } }
+      await session.pause()
+      _ = try await wait("an upload that waits") { await MainActor.run { upload.state == .waiting ? true : nil } }
+      say("the link broke at \(upload.sent) of \(upload.bytes) bytes")
+      #expect(upload.sent < upload.bytes)
+      await session.resume()
+      let path = try await done(upload)
+      say("uploaded \(upload.bytes) bytes to \(path)")
+      #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == data && upload.name == "clip.mp4")
+
+      let (_, second) = try await pick()
+      let other = try await done(second)
+      say("the second one is \(second.name)")
+      #expect(second.name == "clip-2.mp4" && other != path)
+      session.uploads.remove(second)
+      _ = try await wait("the removal") { FileManager.default.fileExists(atPath: other) ? nil : true }
+
+      let conversation = try await session.create(
+        NewConversation(
+          place: .noFolder, text: "diff", modelId: session.state?.models.first?.id, attachments: [item]))
+      let thread = session.thread(conversation.id)
+      Task { await thread.follow() }
+      try await until(thread, "the message in the transcript") { !$0.entries.isEmpty }
+      let shown = thread.state.entries.compactMap { entry in
+        if case .user(let message) = entry.body { message.attachments } else { nil }
+      }
+      say("the transcript shows \(shown)")
+      #expect(shown.first == [.file(name: "clip.mp4", bytes: data.count)])
+      // The message named it, so the chip of a message that came back can no longer remove it.
+      session.uploads.remove(upload)
+      try await Task.sleep(for: .seconds(1))
+      #expect(FileManager.default.fileExists(atPath: path))
+      try await thread.stop()
+      await session.stop()
+      try await host.stop()
+      try FileManager.default.removeItem(at: home)
+    }
+
     /// Every action that the phone offers on a conversation, with the host's own answer to it.
     @Test(.timeLimit(.minutes(5))) func everyAction() async throws {
       let host = try DevHost(home: home, "--port", "18583", "--auto-approve")

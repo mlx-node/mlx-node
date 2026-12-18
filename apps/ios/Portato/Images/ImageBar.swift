@@ -187,6 +187,7 @@ private struct ImageBox: View {
         .strokeBorder(isFocused ? Theme.foreground : Theme.borderStrong, lineWidth: 1).allowsHitTesting(false)
     }
     .contentShape(.rect(cornerRadius: 24, style: .continuous))
+    .keepsKeyboard()
     .motion(Motion.exit, value: isFocused)
     .motion(Motion.smooth, value: draft.pictures)
     .photosPicker(

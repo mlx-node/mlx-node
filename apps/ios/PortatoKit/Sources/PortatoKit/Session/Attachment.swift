@@ -29,17 +29,21 @@ public struct Attachment: Sendable, Equatable, Identifiable {
     /// JPEG pages.
     case pdf(name: String, pages: [Data])
     case folder(name: String, path: String)
+    /// Only Work takes it: its agent opens the file on the computer.
+    case upload(Upload)
   }
   public let id = UUID()
   public let body: Body
 
   public init(_ body: Body) { self.body = body }
 
+  public var upload: Upload? { if case .upload(let upload) = body { upload } else { nil } }
+
   /// The model must see pictures to read it.
   public var needsSight: Bool {
     switch body {
     case .image, .pdf: true
-    case .text, .folder: false
+    case .text, .folder, .upload: false
     }
   }
 
@@ -49,7 +53,7 @@ public struct Attachment: Sendable, Equatable, Identifiable {
     return switch body {
     case .image(let image): stored(image.jpeg)
     case .pdf(_, let pages): pages.map(stored).reduce(0, +)
-    case .text, .folder: 0
+    case .text, .folder, .upload: 0
     }
   }
 
@@ -57,6 +61,7 @@ public struct Attachment: Sendable, Equatable, Identifiable {
 
   /// Why these cannot go together with `text`; nil when they can.
   public static func problem(_ attachments: [Attachment], text: String) -> String? {
+    if attachments.count > maxPerMessage { return "Up to 4 files or folders per message. Remove one." }
     var bytes = text.utf8.count
     var folders: Set<String> = []
     for attachment in attachments {
@@ -64,7 +69,7 @@ public struct Attachment: Sendable, Equatable, Identifiable {
       case .text(_, let text): bytes += numberedBytes(text)
       case .folder(let name, let path):
         if !folders.insert(path).inserted { return "\(name) is attached twice. Remove one." }
-      case .image, .pdf: break
+      case .image, .pdf, .upload: break
       }
     }
     if !attachments.isEmpty, bytes > maxMessageBytes {
@@ -78,40 +83,54 @@ public struct Attachment: Sendable, Equatable, Identifiable {
       ? "The pictures and pages are too large for one message. Remove one." : nil
   }
 
-  var json: JSON {
+  @MainActor var json: JSON {
     switch body {
     case .image(let image): image.json
     case .text(let name, let text): ["kind": "file", "name": .string(name), "text": .string(text)]
     case .pdf(let name, let pages):
       ["kind": "pdf", "name": .string(name), "images": .array(pages.map { .string($0.base64EncodedString()) })]
     case .folder(_, let path): ["kind": "folder", "path": .string(path)]
+    case .upload(let upload): upload.json
     }
   }
 
   // MARK: Read a file
 
-  /// Reads a file that the person picked: a picture, a PDF or a text file.
+  /// Reads a file that the person picked. One that cannot go inside a message becomes an upload that has not started.
   @concurrent
   public static func read(_ url: URL, seesImages: Bool) async throws(AttachRefusal) -> Attachment {
-    let name = safeName(url.lastPathComponent)
-    let isScoped = url.startAccessingSecurityScopedResource()
-    defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
-    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-    guard size <= maxFileBytes else {
-      throw AttachRefusal(message: "\(name) is too large. Files can be up to 50 MB.")
+    let file = try UploadFile.open(url)
+    switch try await fit(file, seesImages: seesImages) {
+    case .inside(let body): return Attachment(body)
+    case .outside(let reason): return Attachment(.upload(await Upload(file, reason: reason)))
     }
-    guard let data = try? Data(contentsOf: url) else { throw AttachRefusal(message: "\(name) could not be read.") }
-    return try await read(data, name: name, seesImages: seesImages)
   }
 
-  static func read(_ data: Data, name: String, seesImages: Bool) async throws(AttachRefusal) -> Attachment {
-    guard !data.isEmpty else { throw AttachRefusal(message: "\(name) is empty.") }
-    if data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil {
+  /// Whether a file goes inside a message.
+  enum Fit: Sendable, Equatable {
+    case inside(Body)
+    case outside(Upload.Reason)
+  }
+
+  private static func fit(_ file: UploadFile, seesImages: Bool) async throws(AttachRefusal) -> Fit {
+    let unreadable = AttachRefusal(message: "\(file.name) could not be read.")
+    guard file.bytes <= maxFileBytes else {
+      guard let head = file.read(at: 0, count: headBytes) else { throw unreadable }
+      return .outside(isPdf(head) ? .large : isText(head) ? .long : .kind)
+    }
+    guard let data = file.data() else { throw unreadable }
+    return try await fit(data, name: file.name, seesImages: seesImages)
+  }
+
+  static func fit(_ data: Data, name: String, seesImages: Bool) async throws(AttachRefusal) -> Fit {
+    if isPdf(data) {
+      let document = try document(data, name: name)
+      guard document.pageCount <= maxPdfPages else { return .outside(.long) }
       guard seesImages else {
         throw AttachRefusal(
           message: "\(name) was not added. This model cannot see images, and PDF pages are sent as images.")
       }
-      return Attachment(.pdf(name: name, pages: try pages(of: data, name: name)))
+      return .inside(.pdf(name: name, pages: try pages(of: document, name: name)))
     }
     if let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetType(source) != nil,
       CGImageSourceGetCount(source) > 0
@@ -120,23 +139,28 @@ public struct Attachment: Sendable, Equatable, Identifiable {
         throw AttachRefusal(message: "\(name) was not added. This model cannot see images.")
       }
       do throws(PreparedImage.Problem) {
-        return Attachment(.image(try await PreparedImage.prepare(data)))
+        return .inside(.image(try await PreparedImage.prepare(data)))
       } catch {
         throw AttachRefusal(message: error.sentence(name))
       }
     }
-    return Attachment(.text(name: name, text: try text(of: data, name: name)))
+    guard isText(data) else { return .outside(.kind) }
+    // The line numbers only add to the size, so a long file needs no full read.
+    guard data.count <= maxTextBytes + byteOrderMark.utf8.count else { return .outside(.long) }
+    guard var text = String(validating: data, as: UTF8.self) else { return .outside(.kind) }
+    if text.hasPrefix(byteOrderMark) { text.unicodeScalars.removeFirst() }
+    return numberedBytes(text) <= maxTextBytes ? .inside(.text(name: name, text: text)) : .outside(.long)
   }
 
-  private static func text(of data: Data, name: String) throws(AttachRefusal) -> String {
-    guard !data.prefix(8192).contains(0), var text = String(validating: data, as: UTF8.self) else {
-      throw AttachRefusal(message: "\(name) is not a text file, a PDF or a picture.")
-    }
-    if text.unicodeScalars.first == "\u{FEFF}" { text.unicodeScalars.removeFirst() }
-    guard numberedBytes(text) <= maxTextBytes else {
-      throw AttachRefusal(message: "\(name) is too long. Text files can have about 5,000 tokens (20 KB).")
-    }
-    return text
+  private static let headBytes = 8192
+  private static let byteOrderMark = "\u{FEFF}"
+
+  private static func isPdf(_ data: Data) -> Bool { data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil }
+
+  /// Looks at the start only. Its end can cut a character of 2 to 4 bytes.
+  private static func isText(_ data: Data) -> Bool {
+    let head = data.prefix(headBytes)
+    return !head.contains(0) && (0...3).contains { String(validating: head.dropLast($0), as: UTF8.self) != nil }
   }
 
   /// The bytes of the text as the agent shows it to the model: each line with its number and an arrow.
@@ -168,20 +192,20 @@ public struct Attachment: Sendable, Equatable, Identifiable {
 
   // MARK: PDF
 
-  private static func pages(of data: Data, name: String) throws(AttachRefusal) -> [Data] {
+  private static func document(_ data: Data, name: String) throws(AttachRefusal) -> PDFDocument {
     guard let document = PDFDocument(data: data) else {
       throw AttachRefusal(message: "\(name) could not be opened. The file is damaged or is not a PDF.")
     }
     guard !document.isLocked || document.unlock(withPassword: "") else {
       throw AttachRefusal(message: "\(name) is locked with a password. Remove the password and add it again.")
     }
-    let count = document.pageCount
-    guard count > 0 else { throw AttachRefusal(message: "\(name) has no pages.") }
-    guard count <= maxPdfPages else {
-      throw AttachRefusal(message: "\(name) has \(count) pages. Up to \(maxPdfPages) pages fit in one message.")
-    }
+    guard document.pageCount > 0 else { throw AttachRefusal(message: "\(name) has no pages.") }
+    return document
+  }
+
+  private static func pages(of document: PDFDocument, name: String) throws(AttachRefusal) -> [Data] {
     var pages: [Data] = []
-    for number in 1...count {
+    for number in 1...document.pageCount {
       guard let page = document.page(at: number - 1).flatMap(draw) else {
         throw AttachRefusal(message: "Page \(number) of \(name) could not be drawn.")
       }

@@ -73,6 +73,7 @@ import {
   type RewindMode,
   type ThinkingLevel,
 } from './types.js';
+import { UPLOAD_CHUNK_MAX_BYTES, UPLOAD_MAX_BYTES, type UploadChunk } from './upload-store.js';
 
 export const MAX_TEXT_CHARS = 100_000;
 const MAX_ID_CHARS = 128;
@@ -392,6 +393,32 @@ export function pdfStageInput(body: unknown): PdfStageInput {
 /** `:stage` of a stage route. */
 export function stageParam(value: string | undefined): string {
   if (value === undefined || !isStageId(value)) throw bad('Not a stage id.');
+  return value;
+}
+
+const UPLOAD_CHUNK_MAX_CHARS = Math.ceil(UPLOAD_CHUNK_MAX_BYTES / 3) * 4;
+
+/**
+ * `PUT /api/chat/work/uploads/:upload`: exactly `{name, bytes, offset, data}`; `bytes` the whole size, at most
+ * {@link UPLOAD_MAX_BYTES}; `data` 1 to {@link UPLOAD_CHUNK_MAX_BYTES} bytes as padded base64 with no whitespace, inside
+ * the file. Any failure is `attachment-refused`.
+ */
+export function uploadChunkInput(body: unknown): UploadChunk {
+  const refused = chatRouteError('attachment-refused');
+  if (!isPlainObject(body) || !hasExactKeys(body, ['name', 'bytes', 'offset', 'data'])) throw refused;
+  const { name, bytes, offset, data } = body;
+  if (!checkName(name) || !wellFormed(name) || !isFileSize(bytes) || !isFileSize(offset)) throw refused;
+  if (bytes > UPLOAD_MAX_BYTES || typeof data !== 'string' || data.length > UPLOAD_CHUNK_MAX_CHARS) throw refused;
+  if (!isBase64(data)) throw refused;
+  const size = base64Bytes(data);
+  if (size === 0 || size > UPLOAD_CHUNK_MAX_BYTES || data.length !== Math.ceil(size / 3) * 4) throw refused;
+  if (offset + size > bytes) throw refused;
+  return { name, bytes, offset, data: Buffer.from(data, 'base64') };
+}
+
+/** `:upload` of an upload route: an id the phone made, used as a file name. */
+export function uploadParam(value: string | undefined): string {
+  if (value === undefined || !isIdShape(value)) throw bad('Not an upload id.');
   return value;
 }
 

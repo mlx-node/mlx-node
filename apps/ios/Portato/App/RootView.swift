@@ -33,6 +33,8 @@ struct RootView: View {
       }
     }
     .modifier(NotificationCare(portato: portato, navigators: navigators))
+    .modifier(KeepAwake(session: portato.session))
+    .foldsKeyboard()
   }
 
   @ViewBuilder private var content: some View {

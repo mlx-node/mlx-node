@@ -49,8 +49,8 @@ import Testing
   }
 
   @Test func aPageKeepsItsCover() async throws {
-    let read = try await PortatoKit.Attachment.read(try sample(rotation: 0), name: "a.pdf", seesImages: true)
-    guard case .pdf(_, let pages) = read.body else { throw CancellationError() }
+    let read = try await PortatoKit.Attachment.fit(try sample(rotation: 0), name: "a.pdf", seesImages: true)
+    guard case .inside(.pdf(_, let pages)) = read else { throw CancellationError() }
     #expect(try color(pages[0], 0.5, 0.5) == [0, 0, 0])
     #expect(try color(pages[0], 0.1, 0.8) == [1, 0, 0])
     #expect(try color(pages[0], 0.9, 0.2) == [0, 0, 1])
@@ -58,8 +58,8 @@ import Testing
   }
 
   @Test func aTurnedPageIsUpright() async throws {
-    let read = try await PortatoKit.Attachment.read(try sample(rotation: 90), name: "a.pdf", seesImages: true)
-    guard case .pdf(_, let pages) = read.body else { throw CancellationError() }
+    let read = try await PortatoKit.Attachment.fit(try sample(rotation: 90), name: "a.pdf", seesImages: true)
+    guard case .inside(.pdf(_, let pages)) = read else { throw CancellationError() }
     #expect(try color(pages[0], 0.5, 0.5) == [0, 0, 0])
     #expect(try color(pages[0], 0.2, 0.1) == [1, 0, 0])
     #expect(try color(pages[0], 0.8, 0.9) == [0, 0, 1])

@@ -8,43 +8,6 @@ enum Page: Hashable {
   case conversation(String)
 }
 
-/// Text and files that are not sent yet.
-@Observable
-final class Draft {
-  var text = ""
-  var attachments: [Attachment] = []
-  /// Nil keeps the mode that the conversation has.
-  var plan: Bool?
-  /// Groups of files that the app reads now.
-  var reads = 0
-  /// A message or a stop is on its way. The page can go and come back meanwhile.
-  var isSending = false
-  var hasText: Bool { !text.allSatisfy(\.isWhitespace) }
-  var isEmpty: Bool { !hasText && attachments.isEmpty }
-
-  /// A message that is on its way. What the person writes meanwhile is the next draft.
-  struct Sent {
-    let text: String
-    let attachments: [Attachment]
-    let plan: Bool?
-  }
-
-  func take() -> Sent {
-    defer { (text, attachments, plan) = ("", [], nil) }
-    return Sent(text: text, attachments: attachments, plan: plan)
-  }
-
-  /// Puts back a message that did not go, before the text that came after it.
-  func giveBack(_ sent: Sent) {
-    text = text.isEmpty ? sent.text : sent.text + "\n" + text
-    attachments = Array((sent.attachments + attachments).prefix(Attachment.maxPerMessage))
-    if plan == nil { plan = sent.plan }
-  }
-
-  /// The text of a message that came back, for example from a rewind.
-  func giveBack(_ text: String) { giveBack(Sent(text: text, attachments: [], plan: nil)) }
-}
-
 /// One navigator for each paired computer, so that a change of computer loses no draft.
 final class Navigators {
   private var byHost: [String: Navigator] = [:]
@@ -158,6 +121,11 @@ final class Navigator {
     drafts[key] = draft
     return draft
   }
+
+  func newDraft(_ mode: ChatMode) -> Draft { draft(mode == .chat ? "new-chat" : "new-work") }
+
+  /// Forgets the draft of a deleted conversation and returns its uploads.
+  func dropDraft(_ conversation: String) -> [Upload] { drafts.removeValue(forKey: conversation)?.uploads ?? [] }
 
   func edit(_ mail: MailAsk, in conversation: String) -> MailEdit {
     let key = conversation + "/" + mail.call

@@ -217,6 +217,7 @@ import {
   type WorkGit,
   type WorkSwitchReply,
 } from './types.js';
+import { type UploadChunk, type UploadReply, UploadStore } from './upload-store.js';
 import { checkWorkFolder, cwdError, realFolder, resolveTempRoot, type WorkFolderRules } from './work-folder.js';
 import {
   BRANCHES_SHOWN,
@@ -232,7 +233,7 @@ import {
   type GitRead,
   type SwitchRun,
 } from './work-git.js';
-import { makeScratch, removeIfEmpty, ScratchFolders, scratchRoot, stampName } from './work-scratch.js';
+import { makeScratch, removeIfEmpty, ScratchFolders, scratchRoot, stampName, UPLOADS_FOLDER } from './work-scratch.js';
 import { readWorkSettingsSync, type WorkSettings, writeWorkSettings } from './work-settings.js';
 
 /** create: agent start + `session/new` + guard must fit in this, inside the RPC client's 30 s deadline. */
@@ -744,6 +745,7 @@ export class ChatService {
   private readonly switching: string[] = [];
   /** The page files of the PDF tool while the page sends them. */
   private readonly pdfStore: PdfStore;
+  private readonly uploads: UploadStore;
   /** Work, before its first agent start: whether no file of the person's holds a PDF tool name (read once). */
   private pdfToolChecked: Promise<boolean> | null = null;
   /**
@@ -843,6 +845,8 @@ export class ChatService {
     this.workHome = workHome;
     this.scratch = scratchRoot(home);
     this.scratchFolders = new ScratchFolders(options.paths.scratchFolders);
+    this.uploads = new UploadStore(options.paths.uploadStage, join(this.scratch, UPLOADS_FOLDER), this.now);
+    void this.uploads.sweep().catch(() => {});
     this.permissionLog = new PermissionLog(options.paths.permissionLog);
     this.never = new NeverRules(options.paths.neverAllow, { now: this.now });
     this.composerStore = new ComposerStore(options.paths.composer);
@@ -1133,6 +1137,7 @@ export class ChatService {
         cwd = await this.newScratch();
         this.hold(cwd);
       }
+      this.keepUploads(input.attachments ?? []);
       this.creates += 1;
       try {
         return await this.createIn(
@@ -1518,6 +1523,33 @@ export class ChatService {
     return checkAttachFile(path, this.folderRules);
   }
 
+  /** The message passed its checks: a file a phone sent for it is no longer the app's to delete. */
+  private keepUploads(attachments: readonly AttachmentInput[]): void {
+    this.uploads.keep(attachments.flatMap((item) => (item.kind === 'path' ? [item.path] : [])));
+  }
+
+  /** Work: a chunk of a file that a paired phone sends. The answer says what the host has, and the file at the end. */
+  async upload(id: string, chunk: UploadChunk): Promise<UploadReply> {
+    this.assertOpen();
+    let reply: UploadReply | 'refused' | 'full';
+    try {
+      reply = await this.uploads.take(id, chunk);
+    } catch {
+      throw new ApiError('E_UNAVAILABLE', 'The computer could not save the file.', 'upload-save');
+    }
+    if (reply === 'refused') throw chatRouteError('attachment-refused');
+    if (reply === 'full') {
+      throw new ApiError('E_UNAVAILABLE', 'The computer has too little free space for the file.', 'upload-full');
+    }
+    return reply;
+  }
+
+  /** The chip of an upload was removed before Send. */
+  async dropUpload(id: string): Promise<Record<string, never>> {
+    await this.uploads.drop(id);
+    return {};
+  }
+
   /** The New screen's branch tray: the work tree of a Work folder, its branches and its uncommitted change count. */
   async workGit(cwd: string): Promise<WorkGit> {
     const folder = await checkWorkFolder(cwd, this.folderRules);
@@ -1751,6 +1783,7 @@ export class ChatService {
     await recheckModel();
     await this.placePdfs(conversation, attachments);
     await recheckModel();
+    this.keepUploads(attachments);
     return cwd;
   }
 

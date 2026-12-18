@@ -10,8 +10,9 @@ public final class Portato {
   public private(set) var session: HostSession?
 
   @ObservationIgnored private let defaults: UserDefaults
-  /// By host, so that a change of computer loses no words and no run.
+  /// By host, so that a change of computer loses no words, no run and no upload.
   @ObservationIgnored private var images: [String: ImagesStore] = [:]
+  @ObservationIgnored private var uploads: [String: Uploads] = [:]
   private static let openKey = "openHost"
 
   /// Without a `system` there are no notifications.
@@ -49,7 +50,9 @@ public final class Portato {
     defaults.set(host.id, forKey: Self.openKey)
     let images = images[host.id] ?? ImagesStore()
     self.images[host.id] = images
-    let session = HostSession(host: host, channel: channel, vault: vault, images: images)
+    let uploads = uploads[host.id] ?? Uploads()
+    self.uploads[host.id] = uploads
+    let session = HostSession(host: host, channel: channel, vault: vault, images: images, uploads: uploads)
     self.session = session
     session.start()
   }
@@ -74,6 +77,7 @@ public final class Portato {
     vault.forget(host.id)
     push.forget(host.id)
     images[host.id] = nil
+    uploads[host.id] = nil
     Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }
   }

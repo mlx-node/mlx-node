@@ -62,6 +62,8 @@ import {
   handleChatWorkHooks,
   handleChatWorkSettings,
   handleChatWorkSettingsPut,
+  handleChatWorkUpload,
+  handleChatWorkUploadDelete,
 } from './handlers/chat.js';
 import { handleCodingAgents, handleCodingAgentAction } from './handlers/coding-agents.js';
 import { handleContextCalls } from './handlers/context-calls.js';
@@ -401,6 +403,8 @@ export const ROUTES: Route[] = [
   mainRoute('GET', '/api/chat/work/git', handleChatWorkGit),
   mainRoute('GET', '/api/chat/work/attach-folder', handleChatWorkAttachFolder),
   mainRoute('GET', '/api/chat/work/attach-file', handleChatWorkAttachFile),
+  mainRoute('PUT', '/api/chat/work/uploads/:upload', handleChatWorkUpload),
+  mainRoute('DELETE', '/api/chat/work/uploads/:upload', handleChatWorkUploadDelete),
   mainRoute('POST', '/api/chat/work/git/switch', handleChatWorkGitSwitch),
   mainRoute('GET', '/api/chat/work/settings', handleChatWorkSettings),
   mainRoute('PUT', '/api/chat/work/settings', handleChatWorkSettingsPut),

@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
   ) -> Bool {
     // Set later, it would miss the tap that starts the app.
     UNUserNotificationCenter.current().delegate = notifications
+    UploadFile.removeOldCopies()
     return true
   }
 

@@ -85,6 +85,24 @@ import Testing
     #expect(answers(thread)[0] != answers(thread)[1])
   }
 
+  /// Fails when the demo refuses a video, or when its transcript does not show the file.
+  @Test func takesAnUpload() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(path: "demo-\(UUID().uuidString).mp4")
+    try Data(count: 300_000).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let item = try await Attachment.read(url, seesImages: false), upload = try #require(item.upload)
+    session.uploads.start([item])
+    try await eventually("the upload") { @MainActor in !upload.isRunning }
+    let name = url.lastPathComponent
+    #expect(upload.state == .done(path: "/Users/mia/Portato/Uploads/\(name)"))
+
+    let conversation = try await session.create(
+      NewConversation(place: .noFolder, text: "Cut this video", attachments: [item]))
+    let thread = try await open(conversation.id)
+    guard case .user(let message)? = thread.state.entries.first?.body else { return #expect(Bool(false), "no message") }
+    #expect(message.attachments == [.file(name: name, bytes: 300_000)])
+  }
+
   @Test func allowRunsTheCommand() async throws {
     let thread = try await open("demo-reminder")
     let card = try #require(thread.state.interactions.first)

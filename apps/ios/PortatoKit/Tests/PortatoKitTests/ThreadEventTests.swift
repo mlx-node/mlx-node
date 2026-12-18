@@ -74,10 +74,13 @@ import Testing
     #expect(Attachment.numberedBytes("ab\r\nc\n") == (2 + 4) + (1 + 4) + 1)
     #expect(Attachment.numberedBytes("ab\nc") == (2 + 4) + (1 + 4) + 1)
     #expect(Attachment.safeName("/a/b \"c\".txt") == "b _c_.txt" && Attachment.safeName("..") == "file")
-    let read = try await Attachment.read(Data("\u{FEFF}hello".utf8), name: "a.txt", seesImages: false)
-    #expect(read.body == .text(name: "a.txt", text: "hello"))
-    for data in [Data(), Data([0x61, 0, 0x62]), Data([0xFF, 0xFE, 0x61]), Data(repeating: 0x61, count: 20_000)] {
-      await #expect(throws: AttachRefusal.self) { try await Attachment.read(data, name: "a", seesImages: true) }
+    let read = try await Attachment.fit(Data("\u{FEFF}hello".utf8), name: "a.txt", seesImages: false)
+    #expect(read == .inside(.text(name: "a.txt", text: "hello")))
+    for (data, reason) in [
+      (Data([0x61, 0, 0x62]), Upload.Reason.kind), (Data([0xFF, 0xFE, 0x61]), .kind),
+      (Data(repeating: 0x61, count: 20_000), .long),
+    ] {
+      #expect(try await Attachment.fit(data, name: "a", seesImages: true) == .outside(reason))
     }
   }
 
@@ -95,15 +98,14 @@ import Testing
   }
 
   @Test func pdfPagesGoAsPictures() async throws {
-    let read = try await Attachment.read(pdf(pages: 2), name: "a.pdf", seesImages: true)
-    guard case .pdf(let name, let pages) = read.body else { return #expect(Bool(false), "not a PDF") }
+    let read = try await Attachment.fit(pdf(pages: 2), name: "a.pdf", seesImages: true)
+    guard case .inside(.pdf(let name, let pages)) = read else { return #expect(Bool(false), "not a PDF") }
     #expect(name == "a.pdf" && pages.count == 2 && pages.allSatisfy { $0.starts(with: [0xFF, 0xD8]) })
     #expect(Attachment.pageSize(600, 800) == CGSize(width: 886, height: 1182))
-    await #expect(throws: AttachRefusal(message: "a.pdf has 21 pages. Up to 20 pages fit in one message.")) {
-      try await Attachment.read(pdf(pages: 21), name: "a.pdf", seesImages: true)
-    }
+    #expect(try await Attachment.fit(pdf(pages: 20), name: "a.pdf", seesImages: true) != .outside(.long))
+    #expect(try await Attachment.fit(pdf(pages: 21), name: "a.pdf", seesImages: true) == .outside(.long))
     await #expect(throws: AttachRefusal.self) {
-      try await Attachment.read(pdf(pages: 1), name: "a.pdf", seesImages: false)
+      try await Attachment.fit(pdf(pages: 1), name: "a.pdf", seesImages: false)
     }
   }
 }

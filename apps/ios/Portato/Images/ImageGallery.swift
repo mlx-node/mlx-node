@@ -106,7 +106,6 @@ private struct ImageTileView: View {
     _ id: String, _ name: String, @ViewBuilder picture: () -> some View, @ViewBuilder label: () -> some View
   ) -> some View {
     Button {
-      Keyboard.hide()
       images.open(id)
     } label: {
       picture()

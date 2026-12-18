@@ -20,7 +20,7 @@ struct NewConversationView: View {
   @State private var read: (folder: String, git: WorkGit)?
   @State private var failures = 0
 
-  private var draft: Draft { navigator.draft(mode == .chat ? "new-chat" : "new-work") }
+  private var draft: Draft { navigator.newDraft(mode) }
   private var host: HostState? { session.state }
   private var place: WorkPlace { navigator.place }
   /// The git state of the picked folder. An answer about another folder can come late.
@@ -61,7 +61,6 @@ struct NewConversationView: View {
     }
     .defaultScrollAnchor(.center, for: .alignment)
     .scrollDismissesKeyboard(.interactively)
-    .tapHidesKeyboard()
     .background(Theme.background)
     .safeAreaBar(edge: .bottom, spacing: 0) { bar }
     .linkBanner(session)

@@ -41,7 +41,6 @@ struct ImagesView: View {
     }
     .defaultScrollAnchor(look == .gallery || look == .loading ? .top : .center, for: .alignment)
     .scrollDismissesKeyboard(.interactively)
-    .tapHidesKeyboard()
     .background(Theme.background)
     .safeAreaBar(edge: .bottom, spacing: 0) {
       if look == .gallery || look == .empty { ImageBar(session: session) }

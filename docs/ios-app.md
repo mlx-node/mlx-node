@@ -7,7 +7,7 @@ with a computer, and then shows that computer's Chat, Work, Images and engine. N
 Portato (SwiftUI)          apps/ios/Portato            PortatoNotify  apps/ios/PortatoNotify
    │  views only                                          │  the words of one notification
 PortatoKit (Swift package) apps/ios/PortatoKit            │
-   ├─ Session    HostSession, ThreadStore, the event reducer, ImagesStore
+   ├─ Session    HostSession, ThreadStore, the event reducer, ImagesStore, Uploads
    ├─ Model      wire types, read from loose JSON         │
    ├─ Code       the colors of code blocks: a scanner, no grammar files
    ├─ Pairing    Bonjour list, request to pair, codes     │
@@ -101,7 +101,9 @@ Sidebar (drag right, or the menu button)     Page
 - The sidebar is a solid panel that pushes the page, with the spring of the desktop's sidebar (`Motion.glide` =
   `motionX.spring.glide`). It follows the finger 1:1, keeps its speed, and a finger can take it in the middle of a move.
 - The sidebar opens with a drag right from any point. Code and tables that are scrolled to the right keep the drag.
-- A tap beside the buttons, or a drag down to the keyboard, hides the keyboard (`Design/Keyboard.swift`).
+- A tap outside the field folds the keyboard, on each page and each sheet: one tap gesture on the window
+  (`Design/KeyboardFold.swift`). A tap on a button does its work too. The message box, another field, a menu and an
+  alert keep the keyboard; `keepsKeyboard()` marks such a box. A drag down to the keyboard also folds it.
 - Work rows are grouped as on the desktop: newest folder first, 5 rows and the running ones, then "Show all".
   `ConversationGroup` in PortatoKit has the rules.
 - The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is
@@ -122,7 +124,7 @@ Sidebar (drag right, or the menu button)     Page
 | The "…" menu                              | Compact now, Recap, Fork, Context, Rename, Delete                                            |
 | Below an answer that did not end normally | Continue, Send again, Pick another model                                                     |
 | The queue above the message box           | Edit, Send now (Work), Remove, Clear                                                         |
-| "+" and `/` in the message box            | Photo, file, folder (Work), web search, Gmail, plan, the host's commands                     |
+| "+" and `/` in the message box            | Photo, video (Work), file, folder (Work), web search, Gmail, plan, the host's commands       |
 | Below the box of a new Work conversation  | The folder, or no folder, and the git branch of the folder                                   |
 | Long press on a row in the sidebar        | Rename, Delete                                                                               |
 | The permission sheet                      | The "never allow" rules                                                                      |
@@ -137,8 +139,55 @@ Sidebar (drag right, or the menu button)     Page
 - The files of a message have the host's limits (`packages/dashboard/src/chat/attachment-rule.ts`). The phone draws the
   pages of a PDF itself, 20 at most. It uses PDFKit: Core Graphics leaves out marks on a page, so text that a person
   covered would reach the model.
+- A file that cannot go inside a message goes to the computer first. See "Files that go to the computer".
 - `ThreadState.running`, `schedules` and `goal` (`Model/Background.swift`) follow `activity.ts` and `goal.ts` in
   `packages/dashboard/ui/src/lib`. Change both together.
+
+## Files that go to the computer
+
+The agent of Work opens files on its own computer, and the phone's files are not there. So the phone sends such a file
+first, and the message then has its path.
+
+| The picked file                                         | In Work    | In Chat                    |
+| ------------------------------------------------------- | ---------- | -------------------------- |
+| Picture, PDF up to 20 pages, text up to 20 KB           | In message | In message                 |
+| Any other file, such as a video or an archive           | Goes up    | Stays, with "Open in Work" |
+| Text over 20 KB, PDF over 20 pages, anything over 50 MB | Goes up    | Stays, with "Open in Work" |
+| Picture or short PDF, and the model cannot see images   | Not added  | Not added                  |
+| Empty file, locked or damaged PDF, file over 4 GB       | Not added  | Not added                  |
+
+```
+pick a file ──► UploadFile    open where it is, or a copy of a video from Photos
+                    │
+Attachment.read ────┤ fits      ──► in the message
+                    └ does not  ──► Upload: the chip with its progress
+                                       │ Uploads.start, in Work only
+                                       ▼
+                    PUT /api/chat/work/uploads/<id>   one part, then the next
+                                       │ the last part answers with the path
+                                       ▼
+                    Send: { kind: "path", path, bytes }
+```
+
+- The upload starts when the file is picked. Send is off until it is done, and the box says so. Each upload is one of the
+  4 files of a message.
+- The host answers each part with the bytes that it has, and the phone always goes on from there. This covers a lost
+  answer, a lost link and a host that started again.
+- Without a link the upload waits and goes on by itself. Only a refusal of the host ends it, or a file that changed
+  meanwhile, and the box shows why. A host without the route answers with 404, and the box says to update Portato on
+  that computer.
+- A part starts with 128 KB. It doubles up to 1 MB while a part takes less than 1 second, and halves down to 64 KB when one
+  takes more than 3 seconds.
+- ✕ stops an upload and sends a `DELETE`, also for a finished file that is in the box again after a failed Send. The host
+  keeps a file that a message used. Without a link the `DELETE` waits too.
+- `Uploads` belongs to one computer, as `ImagesStore` does. After a change of computer its uploads wait, and they go on
+  when that computer is open again. They end with the app.
+- iOS stops the app soon after the device locks, so the screen stays on while a file goes up. After 2 minutes without a
+  link the screen can turn off again.
+- Photos offers videos in Work only. A video is a file and never in memory, and the phone removes its copy after the
+  upload. A copy that is left when iOS ends the app goes at the next start.
+- "Open in Work" takes the text and the files to the box of a new Work conversation, after what is there. Files over the
+  limit of 4 stay in Chat.
 
 ## Images
 
@@ -397,7 +446,8 @@ PORTATO_LIVE=1 swift test --package-path apps/ios/PortatoKit --filter LiveHostTe
 ```
 
 `everyAction` there uses each action of the table above, except the email, and reads the host's answer. `pictures` goes
-through the Images page.
+through the Images page. `uploadAndSend` breaks the link in the middle of an upload, directly and over the relay, and
+compares the file on the host.
 
 #### Pushes in the Simulator
 
@@ -432,5 +482,6 @@ The pictures of this host are fake, and `MLX_DEV_IMAGES` picks what the Images p
 `empty`, `setup`, `edit-missing`, `engine-off`, `busy`, `fail`, `unsupported` or `off`.
 
 Debug builds also have fixed screens without any host: start the app with `-demo`, and with `-demoScreen <name>` for one
-screen, such as `work-queue`, `chat-code`, `images-setup` or `pair-codes` (`Portato/Debug/Demo.swift`). They look like a real paired computer. They are
-not the demo that people open with "Try the demo".
+screen, such as `work-queue`, `chat-code`, `images-setup` or `pair-codes` (`Portato/Debug/Demo.swift`). `work-upload` has one
+finished upload and one that runs, and `chat-upload` has a video that only Work can open. They look like a real paired
+computer. They are not the demo that people open with "Try the demo".

@@ -156,39 +156,3 @@ extension FolderCheck {
     }
   }
 }
-
-/// A file, a PDF or a folder that goes with the message. Pictures have their own thumbnail.
-struct AttachmentChip: View {
-  let attachment: Attachment
-  let remove: () -> Void
-
-  private var words: (icon: String, name: String, detail: String) {
-    switch attachment.body {
-    case .image: ("photo", "Picture", "")
-    case .text(let name, let text): ("doc.text", name, Formats.bytes(Double(text.utf8.count)))
-    case .pdf(let name, let pages): ("doc.richtext", name, Formats.counted(pages.count, "page", "pages"))
-    case .folder(let name, let path): ("folder", name, path)
-    }
-  }
-
-  var body: some View {
-    HStack(spacing: 8) {
-      Image(systemName: words.icon).foregroundStyle(Theme.secondary).accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 1) {
-        Text(PlainText.oneLine(words.name)).font(.ui(.footnote, .medium)).lineLimit(1)
-        Text(PlainText.oneLine(words.detail)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
-          .lineLimit(1).truncationMode(.head)
-      }
-      .frame(maxWidth: 160, alignment: .leading)
-      Button(action: remove) {
-        Image(systemName: "xmark").font(.ui(.caption, .medium)).foregroundStyle(Theme.secondary)
-          .frame(width: 36, height: 44).contentShape(.rect)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Remove \(PlainText.oneLine(words.name))")
-    }
-    .padding(.leading, 12)
-    .frame(height: 64)
-    .background(Theme.muted, in: .rect(cornerRadius: Theme.wellRadius, style: .continuous))
-  }
-}

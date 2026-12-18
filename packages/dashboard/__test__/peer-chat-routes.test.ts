@@ -695,6 +695,8 @@ const NO_AGENT_WORK = new Set([
   'GET /api/chat/work/git',
   'GET /api/chat/work/attach-folder',
   'GET /api/chat/work/attach-file',
+  'PUT /api/chat/work/uploads/:upload',
+  'DELETE /api/chat/work/uploads/:upload',
   'POST /api/chat/work/git/switch',
   'GET /api/chat/work/settings',
   'PUT /api/chat/work/settings',
