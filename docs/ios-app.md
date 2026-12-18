@@ -101,7 +101,9 @@ Sidebar (drag right, or the menu button)     Page
 - The sidebar is a solid panel that pushes the page, with the spring of the desktop's sidebar (`Motion.glide` =
   `motionX.spring.glide`). It follows the finger 1:1, keeps its speed, and a finger can take it in the middle of a move.
 - The sidebar opens with a drag right from any point. Code and tables that are scrolled to the right keep the drag.
-- A tap beside the buttons, or a drag down to the keyboard, hides the keyboard (`Design/Keyboard.swift`).
+- A tap outside the field folds the keyboard, on each page and each sheet: one tap gesture on the window
+  (`Design/KeyboardFold.swift`). A tap on a button does its work too. The message box, another field, a menu and an
+  alert keep the keyboard; `keepsKeyboard()` marks such a box. A drag down to the keyboard also folds it.
 - Work rows are grouped as on the desktop: newest folder first, 5 rows and the running ones, then "Show all".
   `ConversationGroup` in PortatoKit has the rules.
 - The start page of Work has the folder and the branch under the message box, as the desktop has. The first folder is

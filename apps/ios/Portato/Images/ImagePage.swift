@@ -53,7 +53,6 @@ struct ImagePage: View {
     }
     .onGeometryChange(for: Double.self) { $0.size.height } action: { room = $0 }
     .scrollDismissesKeyboard(.interactively)
-    .tapHidesKeyboard()
     .background(Theme.background)
     .safeAreaBar(edge: .bottom, spacing: 0) { ImageBar(session: session, problem: export.problem) }
     .linkBanner(session)

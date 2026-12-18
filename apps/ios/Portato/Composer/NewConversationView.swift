@@ -61,7 +61,6 @@ struct NewConversationView: View {
     }
     .defaultScrollAnchor(.center, for: .alignment)
     .scrollDismissesKeyboard(.interactively)
-    .tapHidesKeyboard()
     .background(Theme.background)
     .safeAreaBar(edge: .bottom, spacing: 0) { bar }
     .linkBanner(session)

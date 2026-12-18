@@ -42,7 +42,6 @@ struct EndScroll<Content: View>: View {
     .defaultScrollAnchor(isSettled ? nil : .bottom, for: .sizeChanges)
     .scrollPosition($position)
     .scrollDismissesKeyboard(.interactively)
-    .tapHidesKeyboard()
     .onScrollPhaseChange { _, phase in
       let wasTouched = isTouched
       isTouched = phase == .tracking || phase == .interacting || phase == .decelerating

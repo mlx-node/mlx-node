@@ -70,6 +70,7 @@ struct Composer<Pills: View>: View {
       }
       box
     }
+    .keepsKeyboard()
     .motion(Motion.smooth, value: Slash.typed(draft.text) == nil)
     .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
       guard case .success(let urls) = result else { return draft.problem = "The files could not be read." }
