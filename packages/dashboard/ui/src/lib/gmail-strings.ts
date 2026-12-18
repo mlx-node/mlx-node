@@ -1,16 +1,30 @@
 /**
  * Every word of Gmail in Portato: the page, the Tools row, the connect dialog, the thread rows and the draft card.
- * `{store}` / `{storeShort}` name the platform's secret store; read such strings through `storeText()` in `gmail-view`.
+ * `{store}` / `{storeShort}` name the platform's secret store, `{device}` / `{deviceName}` the device and `{files}` its
+ * file manager; read a string with one of them, of any page, through `storeText()` in `gmail-view`.
  */
 export const SECRET_STORES = {
-  mac: { store: 'macOS Keychain', storeShort: 'Keychain', device: 'this Mac', deviceName: 'This Mac' },
+  mac: {
+    store: 'macOS Keychain',
+    storeShort: 'Keychain',
+    device: 'this Mac',
+    deviceName: 'This Mac',
+    files: 'Finder',
+  },
   windows: {
     store: 'Windows Credential Manager',
     storeShort: 'Credential Manager',
     device: 'this PC',
     deviceName: 'This PC',
+    files: 'File Explorer',
   },
-  linux: { store: 'system keyring', storeShort: 'Keyring', device: 'this computer', deviceName: 'This computer' },
+  linux: {
+    store: 'system keyring',
+    storeShort: 'Keyring',
+    device: 'this computer',
+    deviceName: 'This computer',
+    files: 'the file manager',
+  },
 } as const;
 
 export const GMAIL = {

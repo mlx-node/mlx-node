@@ -52,7 +52,7 @@ export const INTEGRATIONS = {
     app: { mac: '1Password for Mac', windows: '1Password for Windows', linux: '1Password for Linux' },
     appVersion: '{app} {version}',
     unavailable: 'Not available in this build.',
-    remoteOnly: 'Not available while you control another Mac.',
+    remoteOnly: 'Not available while you control another device.',
     loadError: 'Portato could not read the 1Password state',
     tryAgain: 'Try again',
     notFound: 'Sign in to websites in Peek with your 1Password logins.',

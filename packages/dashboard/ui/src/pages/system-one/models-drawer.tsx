@@ -6,6 +6,7 @@ import { Button } from '../../components/arc/button/button';
 import { Drawer, DrawerContent } from '../../components/arc/drawer/drawer';
 import { EmptyState } from '../../components/arc/empty-state/empty-state';
 import { catalogItemsForHost } from '../../lib/catalog';
+import { storeText } from '../../lib/gmail-view';
 import type { CatalogItem, CatalogResponse, CatalogUpdatesResponse, HostResponse } from '../../lib/types';
 import type { AsyncState } from '../../lib/use-api';
 import { CatalogCardPlaceholder, CatalogEntryCard, CatalogGrid, useChosenBuilds } from '../models/catalog';
@@ -67,7 +68,7 @@ export function SystemOneModelsDrawer({
       <DrawerContent
         side="right"
         title="System One models"
-        description="Download Clairic models for extraction and CLEF models for decisions to this Mac."
+        description={storeText('Download Clairic models for extraction and CLEF models for decisions to {device}.')}
       >
         <div className="grid min-w-0 gap-4">
           {catalog.error !== undefined ? (

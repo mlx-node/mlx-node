@@ -9,7 +9,10 @@ export const IMAGES = {
   modelsDownloading: 'Downloading, {percent}%',
   loadFailed: 'Your pictures did not load',
   loadAgain: 'Try again',
-  unsupported: 'Images needs a Mac with Apple silicon and {gb} GB of memory or more.',
+  unsupported: {
+    mac: 'Images needs a Mac with Apple silicon and {gb} GB of memory or more.',
+    other: 'Images needs an NVIDIA GPU with CUDA and {gb} GB of memory or more.',
+  },
   unsupportedTitle: 'This device cannot make pictures',
 
   days: { today: 'Today', yesterday: 'Yesterday' },
@@ -132,7 +135,7 @@ export const IMAGES = {
     save: 'Save as…',
     saveFailed: 'The picture was not saved',
     more: 'More',
-    reveal: 'Show in Finder',
+    reveal: 'Show in {files}',
     revealFailed: 'The picture was not found on this device',
     delete: 'Delete',
     deleteVersion: 'Delete this version',
@@ -191,13 +194,13 @@ export const IMAGES = {
 
   empty: {
     title: 'What do you want to see?',
-    text: 'Write a prompt, or drop a picture to change it. Everything stays on this Mac.',
+    text: 'Write a prompt, or drop a picture to change it. Everything stays on {device}.',
     starters: 'Ideas to start from',
   },
 
   setup: {
-    title: 'Make pictures on this Mac',
-    text: 'Write what you want to see, then say what to change. Your prompts and pictures stay on this Mac.',
+    title: 'Make pictures on {device}',
+    text: 'Write what you want to see, then say what to change. Your prompts and pictures stay on {device}.',
     choose: 'What to download',
     both: 'Make and change pictures',
     create: 'Make pictures from words',
@@ -205,7 +208,7 @@ export const IMAGES = {
     shares: '{model}, shares {size} with the first model',
     adds: '+{size}',
     download: 'Download {size}',
-    memory: 'Needs about 15 GB of memory while it draws. This Mac has {gb} GB.',
+    memory: 'Needs about 15 GB of memory while it draws. {deviceName} has {gb} GB.',
     bothBar: 'Make and change pictures',
     createBar: 'Make pictures',
     editBar: 'Change pictures',

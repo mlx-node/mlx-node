@@ -19,6 +19,7 @@ import { Select } from '../components/arc/select/select';
 import { SessionActions, sessionUrl } from '../components/session-dialogs';
 import { CHAT } from '../lib/chat-strings';
 import { formatCount, formatNumber, formatRate, formatRelativeTime } from '../lib/format';
+import { storeText } from '../lib/gmail-view';
 import { useHeld } from '../lib/held';
 import { useHomeDir } from '../lib/home-dir';
 import { truncateMiddle } from '../lib/labels';
@@ -373,7 +374,7 @@ export default function Sessions(): ReactElement {
     <Page busy={sessions.refreshing}>
       <PageHeader
         title="Sessions"
-        description="mlx agent sessions on this Mac."
+        description={storeText('mlx agent sessions on {device}.')}
         sticky
         controls={
           <>

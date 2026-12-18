@@ -3,6 +3,7 @@ import { useState, type ReactElement } from 'react';
 
 import { Button } from '../../components/arc/button/button';
 import { fill } from '../../lib/chat-strings';
+import { storeText } from '../../lib/gmail-view';
 import {
   partsByModel,
   partsProgress,
@@ -117,8 +118,8 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
           <span className={styles.heroLine} />
         </div>
         <div className={styles.head}>
-          <h1 className={styles.title}>{W.title}</h1>
-          <p className={styles.text}>{W.text}</p>
+          <h1 className={styles.title}>{storeText(W.title)}</h1>
+          <p className={styles.text}>{storeText(W.text)}</p>
         </div>
         {started ? (
           <div className={styles.part}>
@@ -207,7 +208,7 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
               <Button type="button" size="lg" disabled={chosen.length === 0 || starting} onClick={start}>
                 {fill(W.download, { size: bytesText(total) })}
               </Button>
-              <p className={styles.note}>{fill(W.memory, { gb: state.memoryGb })}</p>
+              <p className={styles.note}>{storeText(W.memory, { gb: state.memoryGb })}</p>
             </div>
           </div>
         )}

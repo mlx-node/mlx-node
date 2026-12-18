@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { DashboardApiError } from '../ui/src/lib/api.js';
+import { CHAT } from '../ui/src/lib/chat-strings.js';
+import { EXPORT } from '../ui/src/lib/export-strings.js';
 import { formatDraftText, formatErrorText, formatSearchText } from '../ui/src/lib/gmail-result-text.js';
 import { GMAIL } from '../ui/src/lib/gmail-strings.js';
 import {
@@ -39,7 +41,9 @@ import {
   startedFlow,
   storeText,
 } from '../ui/src/lib/gmail-view.js';
+import { IMAGES } from '../ui/src/lib/images/strings.js';
 import { hostOs } from '../ui/src/lib/platform.js';
+import { PROVIDERS } from '../ui/src/lib/providers-strings.js';
 import type { TranscriptEntry } from '../ui/src/lib/types.js';
 
 type ToolEntry = Extract<TranscriptEntry, { kind: 'tool' }>;
@@ -463,5 +467,14 @@ describe('the secret store has the platform name', () => {
           ? Object.values(value).flatMap(values)
           : [];
     for (const text of values(GMAIL)) expect(text.toLowerCase()).not.toContain('keychain');
+    // The other pages: no sentence names the Mac's own words to a Windows or Linux user.
+    for (const text of [CHAT, PROVIDERS, EXPORT, IMAGES].flatMap(values)) {
+      for (const word of ['this Mac', 'This Mac', 'Keychain', 'Finder']) expect(text).not.toContain(word);
+    }
+    expect(storeText(PROVIDERS.leavesTitle, {}, 'mac')).toBe('What leaves this Mac');
+    expect(storeText(PROVIDERS.leavesTitle, {}, 'windows')).toBe('What leaves this PC');
+    expect(storeText(PROVIDERS.keychainTitle, {}, 'mac')).toBe('The Keychain cannot be reached');
+    expect(storeText(EXPORT.reveal, {}, 'mac')).toBe('Show in Finder');
+    expect(storeText(EXPORT.reveal, {}, 'windows')).toBe('Show in File Explorer');
   });
 });

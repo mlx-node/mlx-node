@@ -1749,13 +1749,17 @@ export class FilesNoLongerStayError extends Error {
   }
 }
 
+/** The system's own file manager, as a sentence names it. */
+const FILE_MANAGER =
+  process.platform === 'darwin' ? 'Finder' : process.platform === 'win32' ? 'File Explorer' : 'the file manager';
+
 /** Throws unless `dir` is a checkpoint or holds files of the picture models. `isLink`: only the link would go. */
 function assertDeletable(dir: string, name: string, isLink: boolean): void {
   if (existsSync(join(dir, 'config.json')) || configlessGguf(dir, name) !== undefined) return;
   const images = readImageModelFolder(dir);
   if (!images.holds) throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
   if (images.others && !isLink) {
-    throw new Error(`"${name}" holds other files too. Delete the files of the picture models in Finder.`);
+    throw new Error(`"${name}" holds other files too. Delete the files of the picture models in ${FILE_MANAGER}.`);
   }
 }
 

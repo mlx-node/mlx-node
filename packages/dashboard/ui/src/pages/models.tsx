@@ -10,6 +10,7 @@ import { EmptyState } from '../components/arc/empty-state/empty-state';
 import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { catalogItemsForHost, modelPresent } from '../lib/catalog';
 import { formatBytes, formatBytesParts, formatCount } from '../lib/format';
+import { storeText } from '../lib/gmail-view';
 import { useHomeDir } from '../lib/home-dir';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { joinModelUsage } from '../lib/model-usage';
@@ -218,7 +219,7 @@ function ModelsPage(): ReactElement {
         title="Models"
         description={
           on === undefined
-            ? 'Checkpoints on this Mac and the recommended list.'
+            ? storeText('Checkpoints on {device} and the recommended list.')
             : `Checkpoints on ${on.name} and the recommended list.`
         }
         meta={

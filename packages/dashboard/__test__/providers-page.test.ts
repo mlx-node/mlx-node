@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ApiCall } from '../src/runtime.js';
+import { storeText } from '../ui/src/lib/gmail-view.js';
 import { PROVIDERS } from '../ui/src/lib/providers-strings.js';
 import type { ProviderId, ProviderState, ProvidersResponse } from '../ui/src/lib/providers-types.js';
 import {
@@ -315,7 +316,7 @@ describe('Web Search page', () => {
     }
     expect(byRole(page!.container, 'switch')).toBeNull();
     expect(text).toContain(PROVIDERS.firecrawlNoKey);
-    expect(text).toContain(PROVIDERS.leavesTitle);
+    expect(text).toContain(storeText(PROVIDERS.leavesTitle));
     expect(text).not.toContain(PROVIDERS.historyTitle);
     expect(shownText(card('Brave'))).toContain(PROVIDERS.saveHelpBrave);
     expect(shownText(card('Exa'))).toContain('Saving checks the key with Exa.');
@@ -485,7 +486,7 @@ describe('Web Search page', () => {
     await typeInto(keyField(exa), MARKER);
     await click(button(exa, `${PROVIDERS.save} for Exa`));
     await waitFor(() => exa.querySelector('[role="alert"]') !== null);
-    expect(exa.querySelector('[role="alert"]')?.textContent).toBe(PROVIDERS.keychainRefused);
+    expect(exa.querySelector('[role="alert"]')?.textContent).toBe(storeText(PROVIDERS.keychainRefused));
     expect(keyField(exa).value).toBe(MARKER);
   });
 
@@ -704,7 +705,7 @@ describe('Web Search page', () => {
       return document.querySelector<HTMLElement>('[role="dialog"]')!;
     })();
     expect(dialog.textContent).toContain('Remove the Exa key?');
-    expect(dialog.textContent).toContain('The key is deleted from the Keychain. Exa is turned off for Chat and Work.');
+    expect(dialog.textContent).toContain('The key is deleted from the Keyring. Exa is turned off for Chat and Work.');
     await click(button(dialog, PROVIDERS.removeConfirm));
     await waitFor(() => page!.text().includes(PROVIDERS.offStatus));
     await waitFor(() => success.mock.calls.length > 0);
@@ -734,7 +735,7 @@ describe('Web Search page', () => {
   it('the Keychain cannot be reached: keyed controls are off and DuckDuckGo remains available', async () => {
     await open(
       { '/providers': response({ search: 'exa', configured: ['firecrawl'], keychain: 'unavailable' }) },
-      PROVIDERS.keychainTitle,
+      storeText(PROVIDERS.keychainTitle),
     );
     expect(page!.text()).toContain(PROVIDERS.keychainText);
     expect(maybeButton(page!.container, PROVIDERS.tryAgain)).toBeDefined();
@@ -789,7 +790,7 @@ describe('Web Search page', () => {
     );
     await click(button(card('Exa'), PROVIDERS.check));
     await waitFor(() => page!.text().includes('Exa key not found'));
-    expect(page!.text()).toContain(PROVIDERS.vanishedText);
+    expect(page!.text()).toContain(storeText(PROVIDERS.vanishedText));
     expect(shownText(card('Exa'))).toContain(PROVIDERS.badgeNoKey);
   });
 
@@ -833,7 +834,7 @@ describe('the Crawler list', () => {
 
   it('lists Firecrawl and Off only with a Firecrawl key', async () => {
     const names = async (setup: Setup): Promise<string[]> => {
-      await open({ '/providers': response(setup) }, PROVIDERS.leavesTitle);
+      await open({ '/providers': response(setup) }, storeText(PROVIDERS.leavesTitle));
       const out = radioNames(PROVIDERS.crawler);
       page!.unmount();
       dispose!();

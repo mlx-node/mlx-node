@@ -29,8 +29,10 @@ import { modelPresent, shownBuild } from '../../lib/catalog';
 import { cn } from '../../lib/cn';
 import { errMessage } from '../../lib/errors';
 import { formatBytes, formatBytesParts, formatCount, formatCountNoun } from '../../lib/format';
+import { storeText } from '../../lib/gmail-view';
 import { truncateMiddle } from '../../lib/labels';
 import { pickFolder } from '../../lib/pick-folder';
+import { type HostOs, hostOs } from '../../lib/platform';
 import { toast } from '../../lib/toast';
 import type {
   AdoptPlanResponse,
@@ -87,7 +89,7 @@ export function hostNote(
   const warning = hostWarning(build, minMemoryGb, host);
   if (warning === null) return null;
   if (warning.kind === 'disk') return diskText(build.sizeGb, warning.free, on);
-  return `Weights are larger than ${on === undefined ? "this Mac's memory" : `the memory of ${on}`} (${formatBytes(warning.memory)}).`;
+  return `Weights are larger than ${on === undefined ? storeText("{device}'s memory") : `the memory of ${on}`} (${formatBytes(warning.memory)}).`;
 }
 
 /** The disk half of {@link hostNote}: the line a cleanup confirmation adds when the disk is short, or null. */
@@ -111,7 +113,7 @@ export function hostLine(
   if (warning.kind === 'disk') {
     return `${build.sizeGb} GB · only ${formatBytes(warning.free)} free on ${on ?? 'this disk'}`;
   }
-  return `${build.sizeGb} GB · more than ${on === undefined ? "this Mac's" : `${on}'s`} ${formatBytes(warning.memory)}`;
+  return `${build.sizeGb} GB · more than ${on === undefined ? storeText("{device}'s") : `${on}'s`} ${formatBytes(warning.memory)}`;
 }
 
 /** `as="span"` inside an Alert, whose body is a `<p>`. */
@@ -501,9 +503,16 @@ function CleanupButton({
   );
 }
 
+/** Where each system shows who may write to a folder. */
+const PERMISSIONS_AT: Readonly<Record<HostOs, string>> = {
+  mac: 'Finder, Get Info',
+  windows: 'File Explorer, Properties, Security',
+  linux: 'file manager, Properties, Permissions',
+};
+
 /** The locked state's sentence: the one state the app cannot act on, and what the user can change. */
 function lockedSentence(slug: string): string {
-  return `The app has no write permission on ${slug}, so it cannot move it or add files to it. Change its permissions (Finder, Get Info), then open this page again.`;
+  return `The app has no write permission on ${slug}, so it cannot move it or add files to it. Change its permissions (${PERMISSIONS_AT[hostOs()]}), then open this page again.`;
 }
 
 function cleanupStatus(slug: string): string {
@@ -751,7 +760,7 @@ function LocateButton({
     </Button>
   );
   return (
-    <Tooltip content={off && reason !== undefined ? reason : 'Use model files that are already on this Mac'}>
+    <Tooltip content={off && reason !== undefined ? reason : storeText('Use model files that are already on {device}')}>
       {off ? <span className="inline-flex">{button}</span> : button}
     </Tooltip>
   );
