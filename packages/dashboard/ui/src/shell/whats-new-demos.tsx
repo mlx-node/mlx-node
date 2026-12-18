@@ -36,7 +36,7 @@ import { LicenseNotice } from '../pages/images/license-notice';
 import cardStyles from '../pages/images/models-drawer.module.css';
 import { PartsBar } from '../pages/images/parts-bar';
 import styles from './whats-new-demos.module.css';
-import appIcon from './whats-new-icon.webp';
+import { AppIcon } from './whats-new-icon.tsx';
 
 const DEMO = WHATS_NEW.demo;
 
@@ -173,7 +173,7 @@ function Notice({ on, down, body }: { on: 'desk' | 'phone'; down: boolean; body:
       exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
       transition={still ? INSTANT : motionTokens.spring.smooth}
     >
-      <img className={styles.noticeIcon} src={appIcon} alt="" draggable={false} />
+      <AppIcon className={styles.noticeIcon} />
       <span className={styles.noticeText}>
         <b>{DEMO.taskTitle}</b>
         <span>{body}</span>

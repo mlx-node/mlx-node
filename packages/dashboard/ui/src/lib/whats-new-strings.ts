@@ -63,7 +63,7 @@ export const WHATS_NEW = {
     noticeDone: 'The work is finished.',
     clock: '9:41',
     clipName: 'clip.mp4',
-    clipPath: '/Users/mia/Movies/clip.mp4',
+    clipPath: '~/Movies/clip.mp4',
     clipBytes: 40_999_322,
     clipAsk: 'How long is this clip?',
     clipCommand: 'ffprobe clip.mp4',
