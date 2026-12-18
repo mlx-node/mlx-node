@@ -247,3 +247,99 @@ fn child_restricted_default_dll_directories() {
         marker.display()
     );
 }
+
+#[test]
+fn nvrtc_headers_accepts_byte_identical_preloaded_builtins_copy() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "mlx_nvrtc_builtins_copy_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos()
+    ));
+    let _guard = TempDirGuard(temp_root.clone());
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "nvrtc_headers::child_byte_identical_preloaded_builtins",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD_SENTINEL_ENV, &temp_root)
+        .output()
+        .expect("spawn child test");
+    assert!(
+        output.status.success(),
+        "child byte-identical builtins test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "invoked in a fresh subprocess by nvrtc_headers_accepts_byte_identical_preloaded_builtins_copy"]
+fn child_byte_identical_preloaded_builtins() {
+    let Some(temp_root_os) = std::env::var_os(CHILD_SENTINEL_ENV) else {
+        return;
+    };
+    let temp_root = PathBuf::from(temp_root_os);
+
+    let nvrtc_dir = module_dir("nvrtc64_130_0.dll")
+        .expect("nvrtc64_130_0.dll must be loaded in the test process");
+    let builtins_name = find_nvrtc_builtins_name(&nvrtc_dir)
+        .expect("expected nvrtc-builtins64_*.dll beside nvrtc64_130_0.dll");
+    let src_builtins = nvrtc_dir.join(&builtins_name);
+
+    let copy_dir = temp_root.join("other_dir");
+    std::fs::create_dir_all(&copy_dir).expect("create temp copy dir");
+    let copied_builtins = copy_dir.join(&builtins_name);
+    std::fs::copy(&src_builtins, &copied_builtins).expect("copy nvrtc-builtins dll");
+
+    let copied_wide: Vec<u16> = copied_builtins
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let preloaded = unsafe { LoadLibraryW(copied_wide.as_ptr()) };
+    assert!(
+        !preloaded.is_null(),
+        "LoadLibraryW({}) failed: {}",
+        copied_builtins.display(),
+        std::io::Error::last_os_error()
+    );
+
+    let headers_root = temp_root.join("headers");
+    let wide_root: Vec<u16> = headers_root.as_os_str().encode_wide().collect();
+    let mut error_buf = [0u8; 4096];
+    let ok = unsafe {
+        mlx_sys::mlx_nvrtc_install_bundled_headers(
+            wide_root.as_ptr(),
+            wide_root.len(),
+            error_buf.as_mut_ptr().cast(),
+            error_buf.len(),
+        )
+    };
+    if !ok {
+        let reason = CStr::from_bytes_until_nul(&error_buf)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        panic!("expected byte-identical preloaded builtins copy to succeed, got: {reason}");
+    }
+
+    let cuda_home = std::env::var_os("CUDA_HOME").expect("CUDA_HOME must be set after install");
+    let marker = PathBuf::from(&cuda_home)
+        .join("include")
+        .join(".nvrtc_headers_version");
+    assert!(
+        marker.is_file(),
+        "expected NVRTC headers version marker at {}",
+        marker.display()
+    );
+
+    unsafe {
+        FreeLibrary(preloaded);
+    }
+}

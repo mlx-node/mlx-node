@@ -16,10 +16,12 @@
 #include <nvrtc.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -210,6 +212,39 @@ std::string describe(nvrtcResult rc, const char* log) {
   return text;
 }
 
+bool files_have_identical_contents(const fs::path& a, const fs::path& b) {
+  std::error_code ec;
+  const auto size_a = fs::file_size(a, ec);
+  if (ec) return false;
+  const auto size_b = fs::file_size(b, ec);
+  if (ec || size_a != size_b) return false;
+
+  std::ifstream fa(a, std::ios::binary);
+  std::ifstream fb(b, std::ios::binary);
+  if (!fa || !fb) return false;
+
+  constexpr size_t kChunkSize = 65536;
+  std::vector<char> buf_a(kChunkSize);
+  std::vector<char> buf_b(kChunkSize);
+  std::uintmax_t remaining = size_a;
+  while (remaining > 0) {
+    const size_t to_read =
+        static_cast<size_t>(std::min<std::uintmax_t>(remaining, kChunkSize));
+    fa.read(buf_a.data(), static_cast<std::streamsize>(to_read));
+    fb.read(buf_b.data(), static_cast<std::streamsize>(to_read));
+    if (fa.gcount() != static_cast<std::streamsize>(to_read) ||
+        fb.gcount() != static_cast<std::streamsize>(to_read)) {
+      return false;
+    }
+    if (std::memcmp(buf_a.data(), buf_b.data(), to_read) != 0) {
+      return false;
+    }
+    remaining -= to_read;
+  }
+  return fa.peek() == std::ifstream::traits_type::eof() &&
+      fb.peek() == std::ifstream::traits_type::eof();
+}
+
 // Preloads the exact sibling `nvrtc-builtins64_<major><minor>.dll` next to
 // `nvrtc64_130_0.dll` before NVRTC performs its own bare-name `LoadLibrary`.
 // This protects both hosts that call `SetDefaultDllDirectories` without
@@ -217,7 +252,8 @@ std::string describe(nvrtcResult rc, const char* log) {
 // omits the addon directory or lists a different CUDA toolkit first.
 //
 // If a matching-named builtins DLL is already loaded from a different
-// location than the sibling of `nvrtc64_130_0.dll`, returns a conflict error.
+// location than the sibling of `nvrtc64_130_0.dll`, accepts it only when it
+// is byte-identical to the sibling; otherwise returns a conflict error.
 std::string preload_nvrtc_builtins(HMODULE nvrtc, int major, int minor) {
   if (!nvrtc || major <= 0 || minor < 0) return {};
   const std::wstring builtins_name = L"nvrtc-builtins64_" +
@@ -253,13 +289,19 @@ std::string preload_nvrtc_builtins(HMODULE nvrtc, int major, int minor) {
       ec.clear();
       const bool equiv =
           fs::equivalent(fs::path(loaded_path), expected_path, ec);
-      if (!ec) {
-        matches = equiv;
+      if (!ec && equiv) {
+        matches = true;
       } else {
         const std::wstring loaded_dir = strip_extended_length_prefix(
             fs::path(loaded_path).parent_path().wstring());
-        matches =
-            canonical_dir_key(loaded_dir) == canonical_dir_key(normalized_dir);
+        if (ec &&
+            canonical_dir_key(loaded_dir) ==
+                canonical_dir_key(normalized_dir)) {
+          matches = true;
+        } else {
+          matches =
+              files_have_identical_contents(fs::path(loaded_path), expected_path);
+        }
       }
     }
     if (!matches) {
