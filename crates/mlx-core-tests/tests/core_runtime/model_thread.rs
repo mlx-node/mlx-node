@@ -1026,7 +1026,7 @@ fn assert_handler_panic_does_not_block_on_queued_drop(
         );
 
         handler_entered_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(DEADLOCK_WAIT)
             .expect("handler did not start");
 
         // Queue a command whose Drop is gated while the handler is still running.
@@ -1040,7 +1040,7 @@ fn assert_handler_panic_does_not_block_on_queued_drop(
             .send(())
             .expect("handler dropped release gate prematurely");
         drop_entered_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(DEADLOCK_WAIT)
             .expect("queued command Drop did not start after handler panic");
         assert!(
             !drop_completed.load(Ordering::SeqCst),
@@ -1203,7 +1203,7 @@ fn panicking_closed_waker_still_publishes_health_and_init_error() {
         |_, _| {},
     );
     init_started_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv_timeout(DEADLOCK_WAIT)
         .expect("init thread started");
     {
         let raw_tx = init_thread.cmd_sender().expect("raw sender");
