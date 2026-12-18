@@ -5,7 +5,10 @@ import SwiftUI
 struct PortatoApp: App {
   @UIApplicationDelegateAdaptor private var delegate: AppDelegate
 
-  init() { BarFonts.set() }
+  init() {
+    BarFonts.set()
+    Keyboard.returnMakesNewLine()
+  }
 
   var body: some Scene {
     WindowGroup {
