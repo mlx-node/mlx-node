@@ -37,11 +37,10 @@ pub fn install_nvrtc_bundled_headers(_exports: Object<'_>) -> napi::Result<()> {
     // (`nvrtc-builtins64_*.dll`, `nvJitLink_130_0.dll`, `cudnn_*64_9.dll`)
     // work under `SetDefaultDllDirectories` even when `HEADERS_DIR_ENV` is
     // unset, and before `install()` runs NVRTC bundled-header extraction.
-    // SAFETY: idempotent process-wide Win32 `AddDllDirectory` registration
-    // that catches all C++ exceptions internally.
-    unsafe {
-        mlx_sys::mlx_windows_register_runtime_dll_dirs();
-    }
+    // The C++ side caches successfully registered directories under a mutex,
+    // so calling this directly is O(1) after the first call and remains
+    // retryable if an earlier attempt failed.
+    register_runtime_dll_dirs().map_err(napi::Error::from_reason)?;
 
     let Some(root) = std::env::var_os(HEADERS_DIR_ENV).filter(|root| !root.is_empty()) else {
         return Ok(());
@@ -53,6 +52,24 @@ pub fn install_nvrtc_bundled_headers(_exports: Object<'_>) -> napi::Result<()> {
         .get_or_init(|| install(&root))
         .clone()
         .map_err(napi::Error::from_reason)
+}
+
+fn register_runtime_dll_dirs() -> Result<(), String> {
+    let mut error = [0u8; 4096];
+    // SAFETY: `error` outlives the call; the C++ side catches every exception
+    // and NUL-terminates `error` within its length.
+    let registered = unsafe {
+        mlx_sys::mlx_windows_register_runtime_dll_dirs(error.as_mut_ptr().cast(), error.len())
+    };
+    if registered {
+        return Ok(());
+    }
+    let reason = CStr::from_bytes_until_nul(&error)
+        .map(|reason| reason.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Err(format!(
+        "cannot register Windows runtime DLL search directories: {reason}"
+    ))
 }
 
 fn install(root: &OsString) -> Result<(), String> {

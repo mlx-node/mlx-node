@@ -1712,11 +1712,16 @@ unsafe extern "C-unwind" {
 #[cfg(windows)]
 unsafe extern "C" {
     /// Registers the addon, NVRTC, and cuDNN runtime directories with
-    /// `AddDllDirectory` once per process so dynamic bare-name DLL loads
+    /// `AddDllDirectory` so dynamic bare-name DLL loads
     /// (`nvrtc-builtins64_*.dll`, `nvJitLink_130_0.dll`, `cudnn_*64_9.dll`)
     /// succeed under hosts that restrict search order with
     /// `SetDefaultDllDirectories` (`cuda/mlx_nvrtc_headers_cuda.cpp`).
-    pub fn mlx_windows_register_runtime_dll_dirs();
+    /// False with the reason in `error_out` (NUL-terminated UTF-8, truncated
+    /// to `error_capacity`).
+    pub fn mlx_windows_register_runtime_dll_dirs(
+        error_out: *mut std::ffi::c_char,
+        error_capacity: usize,
+    ) -> bool;
 
     /// Installs NVRTC's bundled CUDA headers under `root` (UTF-16, `root_len`
     /// units) and sets `CUDA_HOME` for MLX's JIT

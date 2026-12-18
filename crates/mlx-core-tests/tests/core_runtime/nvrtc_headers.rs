@@ -15,11 +15,7 @@ const CHILD_SENTINEL_ENV: &str = "MLX_TEST_NVRTC_RESTRICTED_DLL_DIRS_CHILD";
 
 unsafe extern "system" {
     fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
-    fn LoadLibraryExW(
-        lp_lib_file_name: *const u16,
-        h_file: *mut c_void,
-        dw_flags: u32,
-    ) -> *mut c_void;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
     fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
@@ -89,12 +85,26 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn register_runtime_dll_dirs_checked() {
+    let mut error_buf = [0u8; 4096];
+    let ok = unsafe {
+        mlx_sys::mlx_windows_register_runtime_dll_dirs(
+            error_buf.as_mut_ptr().cast(),
+            error_buf.len(),
+        )
+    };
+    if !ok {
+        let reason = CStr::from_bytes_until_nul(&error_buf)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        panic!("mlx_windows_register_runtime_dll_dirs failed: {reason}");
+    }
+}
+
 #[test]
 fn register_runtime_dll_dirs_is_idempotent() {
     for _ in 0..4 {
-        unsafe {
-            mlx_sys::mlx_windows_register_runtime_dll_dirs();
-        }
+        register_runtime_dll_dirs_checked();
     }
 }
 
@@ -169,36 +179,22 @@ fn child_restricted_default_dll_directories() {
         == normalize_dir_for_compare(&exe_dir)
         || exe_dir.join(&probe_dll).is_file();
     if !is_loaded(&probe_dll) && !colocated_in_exe_dir {
-        let before = unsafe {
-            LoadLibraryExW(
-                probe_wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-            )
-        };
+        let before = unsafe { LoadLibraryW(probe_wide.as_ptr()) };
         assert!(
             before.is_null(),
-            "expected LoadLibraryExW({probe_dll}) to fail before AddDllDirectory under restricted default dirs"
+            "expected LoadLibraryW({probe_dll}) to fail before AddDllDirectory under restricted default dirs"
         );
     }
 
     // 3. Register runtime DLL directories (and verify idempotency) and confirm
-    //    bare-name `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` now
-    //    resolves the probe DLL via `AddDllDirectory` alone.
-    unsafe {
-        mlx_sys::mlx_windows_register_runtime_dll_dirs();
-        mlx_sys::mlx_windows_register_runtime_dll_dirs();
-    }
-    let after = unsafe {
-        LoadLibraryExW(
-            probe_wide.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-    };
+    //    bare-name `LoadLibraryW` now resolves the probe DLL via
+    //    `AddDllDirectory` alone.
+    register_runtime_dll_dirs_checked();
+    register_runtime_dll_dirs_checked();
+    let after = unsafe { LoadLibraryW(probe_wide.as_ptr()) };
     assert!(
         !after.is_null(),
-        "LoadLibraryExW({probe_dll}, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) failed after mlx_windows_register_runtime_dll_dirs(): {}",
+        "LoadLibraryW({probe_dll}) failed after mlx_windows_register_runtime_dll_dirs(): {}",
         std::io::Error::last_os_error()
     );
     unsafe {
