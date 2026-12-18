@@ -15,6 +15,22 @@ enum Keyboard {
   static func hide() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
   }
+
+  private static var edits: NotificationCenter.ObservationToken?
+
+  /// Return on a hardware keyboard then does what it does on the on-screen one: it confirms what Pinyin composes, or
+  /// makes a new line. In a field with several lines, SwiftUI (seen on iOS 27.0) ends the editing instead, and refuses
+  /// each change while the key is down, so the composed letters were lost. Only its two key methods do that, so those of
+  /// a plain `UITextView` replace them.
+  static func returnMakesNewLine() {
+    edits = NotificationCenter.default.addObserver(of: UITextView.self, for: .textDidBeginEditing) { edit in
+      for press in [#selector(UIResponder.pressesBegan(_:with:)), #selector(UIResponder.pressesEnded(_:with:))] {
+        guard let plain = class_getInstanceMethod(UITextView.self, press) else { continue }
+        class_replaceMethod(
+          type(of: edit.textView), press, method_getImplementation(plain), method_getTypeEncoding(plain))
+      }
+    }
+  }
 }
 
 extension View {
