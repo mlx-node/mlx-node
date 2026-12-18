@@ -773,7 +773,7 @@ mlx_array* mlx_array_addmm(
   }
 }
 
-// Extract uint8 data from a uint8 array (used for MXFP8 scales in SafeTensors writer)
+// Extract uint8 data from a uint8 array (used for MXFP8 scales in SafeTensors writer and image readback)
 bool mlx_array_to_uint8(mlx_array* handle, uint8_t* out, size_t len) {
   if (!out) {
     return false;
@@ -782,20 +782,29 @@ bool mlx_array_to_uint8(mlx_array* handle, uint8_t* out, size_t len) {
   if (!arr) {
     return false;
   }
+  if (arr->dtype() != mlx::core::uint8 || arr->size() != len) {
+    return false;
+  }
+  if (len == 0) {
+    return true;
+  }
   try {
     CudaGraphsEvalReadLock graphs_eval_lock;
-    auto flat = flatten(*arr);
-    flat.eval();
-
-    if (flat.size() != len) {
-      return false;
+    array host = *arr;
+    if (!host.is_available()) {
+      host.eval();
     }
-
-    if (flat.dtype() != mlx::core::uint8) {
-      return false;
+    if (!host.flags().row_contiguous) {
+      host = contiguous(host);
+      host.eval();
     }
-
-    const auto* data = flat.data<uint8_t>();
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (mlx_node::mlx_cuda_copy_device_array_to_host(
+            host, out, len * sizeof(uint8_t))) {
+      return true;
+    }
+#endif
+    const auto* data = host.data<uint8_t>();
     std::memcpy(out, data, len * sizeof(uint8_t));
     return true;
   } catch (const std::exception& e) {
@@ -813,20 +822,29 @@ bool mlx_array_to_int8(mlx_array* handle, int8_t* out, size_t len) {
   if (!arr) {
     return false;
   }
+  if (arr->dtype() != mlx::core::int8 || arr->size() != len) {
+    return false;
+  }
+  if (len == 0) {
+    return true;
+  }
   try {
     CudaGraphsEvalReadLock graphs_eval_lock;
-    auto flat = flatten(*arr);
-    flat.eval();
-
-    if (flat.size() != len) {
-      return false;
+    array host = *arr;
+    if (!host.is_available()) {
+      host.eval();
     }
-
-    if (flat.dtype() != mlx::core::int8) {
-      return false;
+    if (!host.flags().row_contiguous) {
+      host = contiguous(host);
+      host.eval();
     }
-
-    const auto* data = flat.data<int8_t>();
+#ifdef MLX_NODE_CUDA_ENABLED
+    if (mlx_node::mlx_cuda_copy_device_array_to_host(
+            host, out, len * sizeof(int8_t))) {
+      return true;
+    }
+#endif
+    const auto* data = host.data<int8_t>();
     std::memcpy(out, data, len * sizeof(int8_t));
     return true;
   } catch (const std::exception& e) {

@@ -11,13 +11,20 @@
 pub mod config;
 pub mod lora;
 pub mod pipeline;
+pub mod pipeline_21;
 pub mod rope;
+pub mod rope_21;
 pub mod run;
 pub mod scheduler;
 pub mod transformer;
+pub mod transformer_21;
 pub mod vae;
+pub mod vae_21;
 
-pub use config::{FlowMatchSchedulerConfig, QwenImageTransformerConfig, QwenImageVaeConfig};
+pub use config::{
+    FlowMatchSchedulerConfig, QwenImage21TransformerConfig, QwenImageTransformerConfig,
+    QwenImageVaeConfig,
+};
 pub use lora::{LoraCollection, LoraLinear, LoraWeights, MAX_LORA_TOTAL_BYTES};
 pub use pipeline::{
     CONDITION_IMAGE_AREA, EDIT_DROP_PREFIX, EDIT_PROMPT_TEMPLATE, MAX_DENOISER_IMAGE_TOKENS,
@@ -25,23 +32,47 @@ pub use pipeline::{
     MAX_INPUT_IMAGE_BYTES, MAX_OUTPUT_PIXELS, MAX_PROMPT_BYTES, MAX_PROMPT_TOKENS,
     MAX_REF_IMAGE_AREA, MAX_TOTAL_DECODED_PIXELS, MAX_TOTAL_INPUT_IMAGE_BYTES, MIN_IMAGE_DIM,
     MIN_REF_IMAGE_AREA, QwenImageEditParams, QwenImageGenerateParams, QwenImageOutput,
-    QwenImagePipeline, QwenImagePipelineConfig, T2I_DROP_PREFIX, T2I_PROMPT_TEMPLATE,
-    VAE_IMAGE_AREA, apply_cfg_norm_rescale, calculate_dimensions, image_to_vae_nhwc,
-    vae_nhwc_to_png, validate_edit_image_buffers, validate_edit_params, validate_generate_params,
-    validate_inference_steps, validate_output_dimensions, validate_prompt_bytes,
-    validate_ref_image_area, validate_true_cfg_scale,
+    QwenImagePipeline, QwenImagePipelineConfig, QwenImageV1Pipeline, T2I_DROP_PREFIX,
+    T2I_PROMPT_TEMPLATE, VAE_IMAGE_AREA, apply_cfg_norm_rescale, calculate_dimensions,
+    image_to_vae_nhwc, vae_nhwc_to_png, validate_edit_image_buffers, validate_edit_params,
+    validate_generate_params, validate_inference_steps, validate_output_dimensions,
+    validate_prompt_bytes, validate_ref_image_area, validate_true_cfg_scale,
+};
+pub use pipeline_21::{
+    ALPHA_OPAQUE_THRESHOLD, MAX_EDIT_TOTAL_TOKENS_21, MIN_IMAGE_DIM_21, QWEN_21_SYSTEM_PREFIX,
+    QWEN_21_SYSTEM_PROMPT, QwenImage21Pipeline, apply_cfg_21, composite_rgba_on_white,
+    compute_drop_prefix_21, encode_rgba_or_rgb_png, encode_rgba_png_and_thumbnail,
+    format_edit_prompt_21, format_t2i_prompt_21, has_transparency, image_to_vae_21_nhwc,
+    strip_alpha_to_rgb, vae_21_nhwc_to_png, vae_21_nhwc_to_rgba, validate_edit_params_21,
+    validate_generate_params_21, validate_output_dimensions_21,
 };
 pub use rope::{QwenEmbedRope, QwenRopeEmbeddings, apply_qwen_rope};
+pub use rope_21::{
+    QWEN_IMAGE_21_ROPE_AXES_DIMS, QWEN_IMAGE_21_ROPE_THETA, QwenImage21EmbedRope,
+    QwenImage21RopeEmbeddings, VLM_IMG_TOKENS_PER_SLOT, apply_qwen_image_21_rope,
+    compute_position_ids, expand_vlm_image_mask,
+};
 pub use run::{
-    CANCELLED_MESSAGE, QwenImagePreview, QwenImageRun, QwenImageStepEvent, THUMBNAIL_SIDE,
-    area_weights, preview_latent_dims,
+    CANCELLED_MESSAGE, PREVIEW_LATENT_SIDE, PREVIEW_LATENT_SIDE_21, QwenImagePreview, QwenImageRun,
+    QwenImageStepEvent, THUMBNAIL_SIDE, area_weights, build_preview_21, encode_preview,
+    preview_latent_dims, preview_latent_dims_21, preview_latent_dims_with_max,
 };
 pub use scheduler::{FlowMatchEulerDiscreteScheduler, calculate_shift};
 pub use transformer::{
     QwenImageTransformer, QwenImageTransformerBlock, StepSharedContext, known_lora_target_dims,
     validate_lora_collection,
 };
+pub use transformer_21::{
+    DiT21Proj, DiT21QkvProj, QwenImage21PrefixKvCache, QwenImage21TextProjection,
+    QwenImage21Transformer, QwenImage21TransformerBlock, StepMod21,
+    is_qwen_image_21_transformer_gguf, qwen_image_force_non_nax_env,
+    sinusoidal_timestep_embedding_21_f32,
+};
 pub use vae::{AutoencoderKLQwenImage, pack_latents_nhwc, unpack_latents_nhwc};
+pub use vae_21::{
+    AutoencoderKLQwenImage21, QwenImage21VaeConfig, is_qwen_image_21_vae_safetensors,
+    pack_latents_21_nhwc, unpack_latents_21_nhwc,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -256,6 +287,7 @@ struct QwenImageThreadState {
 }
 
 struct QwenImageInitMeta {
+    is_v21: bool,
     is_edit_model: bool,
     has_lora: bool,
     lightning: bool,
@@ -358,6 +390,7 @@ pub struct QwenImageModel {
     thread: Arc<ModelThread<QwenImageCmd>>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
+    is_v21: bool,
     is_edit_model: bool,
     has_lora: bool,
     lightning: bool,
@@ -403,6 +436,7 @@ impl QwenImageModel {
             move || {
                 let pipeline = QwenImagePipeline::load(config)?;
                 let meta = QwenImageInitMeta {
+                    is_v21: pipeline.is_v21(),
                     is_edit_model: pipeline.is_edit_model(),
                     has_lora: pipeline.has_lora(),
                     lightning: pipeline.is_lightning(),
@@ -425,6 +459,7 @@ impl QwenImageModel {
             thread: Arc::new(thread),
             shutdown: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            is_v21: meta.is_v21,
             is_edit_model: meta.is_edit_model,
             has_lora: meta.has_lora,
             lightning: meta.lightning,
@@ -447,8 +482,13 @@ impl QwenImageModel {
             return Err(Error::from_reason("Qwen-Image model is disposed"));
         }
 
-        let default_steps = if self.lightning { 4 } else { 50 };
-        let default_cfg = if self.lightning { 1.0 } else { 4.0 };
+        let (default_steps, default_cfg) = if self.is_v21 {
+            (40, 1.0)
+        } else if self.lightning {
+            (4, 1.0)
+        } else {
+            (50, 4.0)
+        };
         let seed = parse_optional_seed(options.seed)?;
 
         let params = QwenImageGenerateParams {
@@ -460,7 +500,11 @@ impl QwenImageModel {
             true_cfg_scale: options.true_cfg_scale.unwrap_or(default_cfg) as f32,
             seed,
         };
-        validate_generate_params(&params)?;
+        if self.is_v21 {
+            validate_generate_params_21(&params)?;
+        } else {
+            validate_generate_params(&params)?;
+        }
 
         let _permit = InFlightPermit::try_acquire(&self.in_flight)?;
 
@@ -489,8 +533,13 @@ impl QwenImageModel {
             return Err(Error::from_reason("Qwen-Image model is disposed"));
         }
 
-        let default_steps = if self.lightning { 4 } else { 40 };
-        let default_cfg = if self.lightning { 1.0 } else { 4.0 };
+        let (default_steps, default_cfg) = if self.is_v21 {
+            (40, 1.0)
+        } else if self.lightning {
+            (4, 1.0)
+        } else {
+            (40, 4.0)
+        };
         let seed = parse_optional_seed(options.seed)?;
 
         // Validate prompts, ref_image_area, input image count, and byte limits synchronously on the
@@ -572,7 +621,13 @@ impl QwenImageModel {
         })
     }
 
-    /// Whether the loaded transformer checkpoint is an Edit-2511 model (`zero_cond_t = true`).
+    /// Whether the loaded pipeline is Qwen-Image 2.1 (single-stream DiT + Qwen3-VL + RGBA VAE).
+    #[napi(getter)]
+    pub fn is_v21(&self) -> bool {
+        self.is_v21
+    }
+
+    /// Whether the loaded checkpoint supports image editing (`true` for Qwen-Image 2.1 and Edit-2511).
     #[napi(getter)]
     pub fn is_edit_model(&self) -> bool {
         self.is_edit_model

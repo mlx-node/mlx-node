@@ -1,10 +1,10 @@
-import { Clock3, Square, X } from 'lucide-react';
+import { ArrowUpRight, Clock3, Square, X } from 'lucide-react';
 import type { ReactElement, ReactNode } from 'react';
 
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { LiveDot } from '../../components/arc-x/live-dot/live-dot';
 import { fill } from '../../lib/chat-strings';
-import { madeAt, modelTitle, tookText } from '../../lib/images/families';
+import { imageModelLicense, madeAt, modelTitle, tookText } from '../../lib/images/families';
 import { useImageFile } from '../../lib/images/files';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImageJob, ImageRecord, ImagesState } from '../../lib/images/types';
@@ -106,6 +106,7 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
   const speed = job?.speed ?? record?.speed ?? null;
   const seed = job === null ? (record?.seed ?? null) : job.seed;
   const model = job === null ? (record?.model ?? null) : models[job.task].name;
+  const license = model === null ? null : imageModelLicense(model);
   const size = job ?? record;
   const prompt = (job ?? ended ?? record)?.prompt ?? '';
   return (
@@ -182,6 +183,23 @@ export function Versions({ versions, jobs, held, shown, models, onPick }: Versio
             )}
             {seed === null ? null : <Fact name={W.seed} value={String(seed)} mono />}
             {model === null ? null : <Fact name={W.model} value={modelTitle(model)} />}
+            {license === null ? null : (
+              <div className={styles.fact}>
+                <dt>{W.license}</dt>
+                <dd>
+                  <a
+                    className={styles.licenseLink}
+                    href={license.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={fill(IMAGES.license.readLabel, { title: license.title })}
+                  >
+                    <span>{license.tag}</span>
+                    <ArrowUpRight size={13} strokeWidth={1.75} aria-hidden="true" />
+                  </a>
+                </dd>
+              </div>
+            )}
           </dl>
         </section>
       )}

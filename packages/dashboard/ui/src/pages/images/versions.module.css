@@ -161,8 +161,27 @@ button.row[aria-current] {
   font-size: var(--text-mono);
 }
 
+.licenseLink {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  color: color-mix(in oklab, var(--warning) 80%, var(--foreground));
+  text-decoration: none;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+:global(:root[data-theme='dark']) .licenseLink {
+  color: var(--warning);
+}
+
+.licenseLink:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .row {
+  .row,
+  .licenseLink {
     transition: none;
   }
 }

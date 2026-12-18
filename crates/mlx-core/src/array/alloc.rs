@@ -159,6 +159,71 @@ impl MxArray {
         )?))
     }
 
+    /// Allocate `specs.len()` row-contiguous uninitialized leaf arrays in CUDA
+    /// device memory (`device == 0`, `cudaMallocAsync`) under ONE alloc-stream
+    /// lock and ONE `cudaStreamSynchronize`. Returns `Ok(None)` if any array
+    /// fails to allocate (freeing any partial handles cleanly) or on non-CUDA.
+    #[cfg(not(feature = "test-hooks"))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn alloc_gpu_uninit_batch(
+        specs: &[(&[i64], DType)],
+    ) -> Result<Option<Vec<MxArray>>> {
+        Self::alloc_gpu_uninit_batch_inner(specs)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn alloc_gpu_uninit_batch(specs: &[(&[i64], DType)]) -> Result<Option<Vec<MxArray>>> {
+        Self::alloc_gpu_uninit_batch_inner(specs)
+    }
+
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn alloc_gpu_uninit_batch_inner(specs: &[(&[i64], DType)]) -> Result<Option<Vec<MxArray>>> {
+        let count = specs.len();
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let shapes: Vec<*const i64> = specs.iter().map(|(s, _)| s.as_ptr()).collect();
+        let ndims: Vec<usize> = specs.iter().map(|(s, _)| s.len()).collect();
+        let dtypes: Vec<i32> = specs.iter().map(|(_, d)| d.code()).collect();
+        let mut outputs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); count];
+        // SAFETY: all slices have length `count` and every `shapes[i]` is valid
+        // for `ndims[i]` elements for the duration of the FFI call.
+        let produced = unsafe {
+            sys::mlx_array_alloc_gpu_uninit_batch(
+                shapes.as_ptr(),
+                ndims.as_ptr(),
+                dtypes.as_ptr(),
+                outputs.as_mut_ptr(),
+                count,
+            )
+        };
+        if produced < count {
+            // Wrap and drop any partial handles so nothing leaks on OOM.
+            for handle in outputs {
+                if !handle.is_null() {
+                    let _ = MxArray::from_handle(handle, "array_alloc_gpu_uninit_batch");
+                }
+            }
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(count);
+        for (i, handle) in outputs.iter().copied().enumerate() {
+            match MxArray::from_handle(handle, "array_alloc_gpu_uninit_batch") {
+                Ok(arr) => out.push(arr),
+                Err(err) => {
+                    for rest in &outputs[i + 1..] {
+                        if !rest.is_null() {
+                            let _ = MxArray::from_handle(*rest, "array_alloc_gpu_uninit_batch");
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// If this settled row-contiguous array resides in CUDA pinned-host memory
     /// (`device == -1`), copy it into CUDA device memory (`device >= 0`) and
     /// return the new GPU-resident array. Returns `Ok(None)` when already on
@@ -184,6 +249,153 @@ impl MxArray {
             handle,
             "array_ensure_cuda_device",
         )?))
+    }
+
+    /// Promote settled CUDA pinned-host arrays (`device == -1`) in `arrays` into
+    /// CUDA device memory (`device >= 0`) in bounded `<= 256 MiB` batches with
+    /// ONE stream sync per batch, respecting `budget` and releasing unused
+    /// budget reservations on OOM. No-op returning `0` on non-CUDA builds.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn ensure_cuda_device_batch(
+        arrays: &mut [&mut MxArray],
+        budget: &crate::utils::gguf_gpu::CudaDeviceBudget,
+    ) -> usize {
+        Self::ensure_cuda_device_batch_inner(arrays, budget)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn ensure_cuda_device_batch(
+        arrays: &mut [&mut MxArray],
+        budget: &crate::utils::gguf_gpu::CudaDeviceBudget,
+    ) -> usize {
+        Self::ensure_cuda_device_batch_inner(arrays, budget)
+    }
+
+    fn ensure_cuda_device_batch_inner(
+        arrays: &mut [&mut MxArray],
+        budget: &crate::utils::gguf_gpu::CudaDeviceBudget,
+    ) -> usize {
+        const BATCH_LIMIT_BYTES: usize = 256 << 20;
+        if arrays.is_empty() || !crate::accelerator::cuda_ops_available() || budget.is_exhausted() {
+            return 0;
+        }
+
+        let flush_chunk = |arrays: &mut [&mut MxArray],
+                           chunk: &mut Vec<(usize, usize)>,
+                           chunk_bytes: &mut usize,
+                           total_promoted: &mut usize,
+                           promoted_since_flush: &mut usize|
+         -> bool {
+            if chunk.is_empty() {
+                return true;
+            }
+            let count = chunk.len();
+            let in_ptrs: Vec<*mut sys::mlx_array> =
+                chunk.iter().map(|&(idx, _)| arrays[idx].handle.0).collect();
+            let mut out_ptrs: Vec<*mut sys::mlx_array> = vec![std::ptr::null_mut(); count];
+            // SAFETY: every handle in `in_ptrs` is a live `MxArray` for the call,
+            // and `out_ptrs` has `count` writable slots.
+            let _ = unsafe {
+                sys::mlx_array_ensure_cuda_device_batch(
+                    in_ptrs.as_ptr(),
+                    out_ptrs.as_mut_ptr(),
+                    count,
+                )
+            };
+            let mut had_oom = false;
+            for (k, &(idx, bytes)) in chunk.iter().enumerate() {
+                let handle = out_ptrs[k];
+                if !handle.is_null() {
+                    if let Ok(dev) = MxArray::from_handle(handle, "array_ensure_cuda_device_batch")
+                    {
+                        *arrays[idx] = dev;
+                        *total_promoted = total_promoted.saturating_add(bytes);
+                        *promoted_since_flush = promoted_since_flush.saturating_add(bytes);
+                    } else {
+                        budget.release(bytes as u64);
+                        had_oom = true;
+                    }
+                } else {
+                    budget.release(bytes as u64);
+                    had_oom = true;
+                }
+            }
+            chunk.clear();
+            *chunk_bytes = 0;
+            if had_oom {
+                budget.mark_exhausted();
+                return false;
+            }
+            if *promoted_since_flush >= BATCH_LIMIT_BYTES {
+                crate::array::clear_cache();
+                *promoted_since_flush = 0;
+                budget.refresh_from_free();
+                if budget.is_exhausted() {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut total_promoted = 0usize;
+        let mut promoted_since_flush = 0usize;
+        let mut chunk: Vec<(usize, usize)> = Vec::new();
+        let mut chunk_bytes = 0usize;
+
+        for i in 0..arrays.len() {
+            if budget.is_exhausted() {
+                break;
+            }
+            if !arrays[i].is_available() {
+                continue;
+            }
+            let host_bytes = arrays[i].cuda_host_bytes();
+            if host_bytes == 0 {
+                continue;
+            }
+            if !chunk.is_empty()
+                && chunk_bytes.saturating_add(host_bytes) > BATCH_LIMIT_BYTES
+                && !flush_chunk(
+                    arrays,
+                    &mut chunk,
+                    &mut chunk_bytes,
+                    &mut total_promoted,
+                    &mut promoted_since_flush,
+                )
+            {
+                break;
+            }
+            if !budget.try_reserve(host_bytes as u64) {
+                if budget.is_exhausted() {
+                    break;
+                }
+                continue;
+            }
+            chunk.push((i, host_bytes));
+            chunk_bytes = chunk_bytes.saturating_add(host_bytes);
+            if chunk_bytes >= BATCH_LIMIT_BYTES
+                && !flush_chunk(
+                    arrays,
+                    &mut chunk,
+                    &mut chunk_bytes,
+                    &mut total_promoted,
+                    &mut promoted_since_flush,
+                )
+            {
+                break;
+            }
+        }
+        if !chunk.is_empty() {
+            let _ = flush_chunk(
+                arrays,
+                &mut chunk,
+                &mut chunk_bytes,
+                &mut total_promoted,
+                &mut promoted_since_flush,
+            );
+        }
+        total_promoted
     }
 
     /// Returns this array's byte size iff it is a CUDA host-backed (`device < 0`)

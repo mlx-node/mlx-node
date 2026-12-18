@@ -58,6 +58,7 @@ pub mod qwen3_5_moe;
 pub mod qwen3_asr;
 pub mod qwen3_moe;
 pub mod qwen3_tts;
+pub mod qwen3_vl;
 pub mod qwen4_exp;
 pub mod qwen_image;
 #[cfg(not(feature = "test-hooks"))]

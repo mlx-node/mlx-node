@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import type { QwenImageResult, QwenImageStep } from '@mlx-node/image';
 import {
+  IMAGE_STEPS,
   MAX_EDIT_IMAGES,
   MAX_INPUT_IMAGE_BYTES,
   MAX_TOTAL_INPUT_IMAGE_BYTES,
@@ -14,7 +15,7 @@ import { decodeBase64Strict } from './base64.js';
 import { modelNotFoundText } from './errors.js';
 import type { PublicModelEntry } from './handler.js';
 import type { IdleSweeper } from './idle-sweeper.js';
-import { ImageQueueFullError, imageTaskOf } from './image-registry.js';
+import { ImageQueueFullError, type ImageRunControl, imageSupportsTask, imageTasksOf } from './image-registry.js';
 import type { ModelWorkCoordinator } from './model-work-coordinator.js';
 import type { ModelRegistry } from './registry.js';
 import { beginSSE, endSSE, writeSSEEvent } from './streaming.js';
@@ -67,7 +68,7 @@ export function parseImageSize(size: string): { width: number; height: number } 
   if (parts.length !== 2) return undefined;
   const [width, height] = parts.map((part) => (String(Number(part)) === part ? Number(part) : Number.NaN));
   for (const side of [width, height])
-    if (side === undefined || !Number.isInteger(side) || side < 16 || side > MAX_SIDE || side % 16 !== 0)
+    if (side === undefined || !Number.isInteger(side) || side < 32 || side > MAX_SIDE || side % 32 !== 0)
       return undefined;
   return { width: width!, height: height! };
 }
@@ -91,7 +92,7 @@ export function parseImageBody(body: unknown, task: ImageTask): ImageRequest {
     return bad('"seed" must be a whole number from 0');
   const size = body.size === undefined ? undefined : parseImageSize(typeof body.size === 'string' ? body.size : '');
   if (body.size !== undefined && size === undefined)
-    return bad(`"size" must be "<width>x<height>", each side a multiple of 16 from 16 to ${MAX_SIDE}`);
+    return bad(`"size" must be "<width>x<height>", each side a multiple of 32 from 32 to ${MAX_SIDE}`);
   const images: Buffer[] = [];
   if (task === 'create') {
     if (body.images !== undefined) return bad('"images" needs /v1/images/edits');
@@ -145,7 +146,7 @@ function imageError(error: unknown): ImageError {
 /** What a run tells its caller while it waits, loads and draws. */
 interface Progress {
   status: (status: 'waiting' | 'loading' | 'encoding') => void;
-  step: (step: QwenImageStep) => void;
+  step?: (step: QwenImageStep) => void;
 }
 
 /** One request without its words and pictures, for the request log. */
@@ -218,7 +219,15 @@ export class ImageService {
     const { images } = this.deps.registry;
     const { resident } = images;
     return {
-      resident: resident === null ? null : { model: resident.name, task: resident.task, speed: resident.speed },
+      resident:
+        resident === null
+          ? null
+          : {
+              model: resident.name,
+              tasks: resident.tasks,
+              speed: resident.speed,
+              ...(resident.failedProjector !== undefined ? { failed_projector: resident.failedProjector } : {}),
+            },
       running: images.pending > 0,
       waiting: images.queueDepth,
     };
@@ -265,20 +274,24 @@ export class ImageService {
             beginSSE(res);
             streaming = true;
           }
-          const finished = await this.run(name, request, place, signal, {
+          const finished = await this.run(name, task, request, place, signal, {
             status: (status) => send('image_generation.status', { status }),
-            step: ({ step, total, preview, previewWidth, previewHeight }) =>
-              send('image_generation.step', {
-                step,
-                total_steps: total,
-                ...(preview === undefined || previewWidth === undefined || previewHeight === undefined
-                  ? {}
-                  : {
-                      preview_b64: preview.toString('base64'),
-                      preview_width: previewWidth,
-                      preview_height: previewHeight,
+            ...(streaming
+              ? {
+                  step: ({ step, total, preview, previewWidth, previewHeight }) =>
+                    send('image_generation.step', {
+                      step,
+                      total_steps: total,
+                      ...(preview === undefined || previewWidth === undefined || previewHeight === undefined
+                        ? {}
+                        : {
+                            preview_b64: preview.toString('base64'),
+                            preview_width: previewWidth,
+                            preview_height: previewHeight,
+                          }),
                     }),
-              }),
+                }
+              : {}),
           });
           const { width, height, steps } = finished.result;
           Object.assign(record, { state: 'completed', width, height, steps, timings: timingsOf(finished) });
@@ -311,12 +324,16 @@ export class ImageService {
   /** The image model `name` names, when it is here and does `task`. */
   private admit(name: string, task: ImageTask): ImageModelName {
     const { registry, listModels, resolveImageModel } = this.deps;
-    const known = imageTaskOf(name);
     const rows = listModels?.() ?? registry.list().map((entry) => ({ ...entry, object: 'model' as const }));
-    if (!rows.some((row) => row.id === name))
-      throw new ImageError('model_not_found', modelNotFoundText(name, listModels), 404);
-    if (known === undefined) throw new ImageError('model_capability_mismatch', 'This model does not make pictures');
-    if (known !== task)
+    const row = rows.find((item) => item.id === name);
+    if (row === undefined) throw new ImageError('model_not_found', modelNotFoundText(name, listModels), 404);
+    const known = imageTasksOf(name);
+    if (known.length === 0) throw new ImageError('model_capability_mismatch', 'This model does not make pictures');
+    const rawTasks = 'capabilities' in row && isRecord(row.capabilities) ? row.capabilities.tasks : undefined;
+    const advertised = Array.isArray(rawTasks)
+      ? rawTasks.filter((item): item is ImageTask => item === 'create' || item === 'edit')
+      : known;
+    if (!imageSupportsTask(name, task) || !advertised.includes(task))
       throw new ImageError(
         'model_capability_mismatch',
         task === 'edit' ? 'This model makes pictures from words only' : 'This model needs a picture to change',
@@ -328,6 +345,7 @@ export class ImageService {
 
   private async run(
     name: ImageModelName,
+    task: ImageTask,
     request: ImageRequest,
     place: { waits: boolean; turn(signal: AbortSignal): Promise<void> },
     signal: AbortSignal,
@@ -339,7 +357,7 @@ export class ImageService {
     await place.turn(signal);
     const started = performance.now();
     for (let loads = 0; ; loads += 1) {
-      if (!registry.images.holds(name, speed)) {
+      if (!registry.images.holds(name, speed, task)) {
         if (loads === MAX_LOADS_PER_RUN || resolveImageModel === undefined)
           throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
         progress.status('waiting');
@@ -369,15 +387,25 @@ export class ImageService {
           signal.throwIfAborted();
           const { resident } = registry.images;
           if (resident === null || !registry.images.holds(name, speed)) return undefined;
+          if (!resident.tasks.includes(task))
+            throw new ImageError(
+              'model_capability_mismatch',
+              task === 'edit' ? 'This model makes pictures from words only' : 'This model needs a picture to change',
+            );
           progress.status('encoding');
+          const hasNegative = request.negativePrompt !== undefined && request.negativePrompt.trim() !== '';
           const options = {
             prompt: request.prompt,
-            ...(speed === 'fine' ? { negativePrompt: request.negativePrompt || ' ' } : {}),
+            steps: IMAGE_STEPS[task][speed],
+            ...(hasNegative ? { negativePrompt: request.negativePrompt, trueCfgScale: 4.0 } : {}),
             ...(request.width === undefined ? {} : { width: request.width, height: request.height! }),
             ...(request.seed === undefined ? {} : { seed: request.seed }),
           };
-          const control = { signal, onStep: progress.step };
-          return resident.task === 'edit'
+          // Omit `onStep` for non-streaming requests so the native pipeline skips per-step VAE preview decodes.
+          const control = (
+            request.stream && progress.step !== undefined ? { signal, onStep: progress.step } : { signal }
+          ) as ImageRunControl;
+          return task === 'edit'
             ? await resident.pipeline.edit({ ...options, images: request.images }, control)
             : await resident.pipeline.generate(options, control);
         }, signal);

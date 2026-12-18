@@ -3,6 +3,9 @@
 // before the sum-of-squares, matching a separate Add -> fast::rms_norm pair
 // bit-for-bit (the element mapping below mirrors rms_looped: N_READS-wide
 // contiguous chunks striding by lsize * N_READS).
+// When AXIS <= 4096, lsize * N_READS >= AXIS so each thread holds its N_READS
+// elements in registers across the barrier and avoids re-reading h_out from
+// device memory.
 R"(
   {
     constexpr int N_READS = 4;
@@ -16,16 +19,42 @@ R"(
     threadgroup float local_inv[1];
     threadgroup float sums[SIMD_SIZE];
 
-    const uint base = gid * AXIS;
+    const ulong base = ulong(gid) * ulong(AXIS);
     float acc = 0.0f;
-    for (uint r = lid * N_READS; r < AXIS; r += lsize * N_READS) {
-      for (int i = 0; i < N_READS; ++i) {
-        uint c = r + i;
-        if (c < AXIS) {
-          float hv = float(x[base + c]) + float(res[base + c]);
+    T cached[N_READS];
+    if (AXIS <= 4096) {
+      const uint r = lid * N_READS;
+      if (r + N_READS <= uint(AXIS)) {
+        for (int i = 0; i < N_READS; ++i) {
+          uint c = r + i;
+          float hv = float(x[base + ulong(c)]) + float(res[base + ulong(c)]);
           T ht = T(hv);
-          h_out[base + c] = ht;
+          h_out[base + ulong(c)] = ht;
+          cached[i] = ht;
           acc += float(ht) * float(ht);
+        }
+      } else {
+        for (int i = 0; i < N_READS; ++i) {
+          uint c = r + i;
+          if (c < uint(AXIS)) {
+            float hv = float(x[base + ulong(c)]) + float(res[base + ulong(c)]);
+            T ht = T(hv);
+            h_out[base + ulong(c)] = ht;
+            cached[i] = ht;
+            acc += float(ht) * float(ht);
+          }
+        }
+      }
+    } else {
+      for (uint r = lid * N_READS; r < uint(AXIS); r += lsize * N_READS) {
+        for (int i = 0; i < N_READS; ++i) {
+          uint c = r + i;
+          if (c < uint(AXIS)) {
+            float hv = float(x[base + ulong(c)]) + float(res[base + ulong(c)]);
+            T ht = T(hv);
+            h_out[base + ulong(c)] = ht;
+            acc += float(ht) * float(ht);
+          }
         }
       }
     }
@@ -46,11 +75,28 @@ R"(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = local_inv[0];
-    for (uint r = lid * N_READS; r < AXIS; r += lsize * N_READS) {
-      for (int i = 0; i < N_READS; ++i) {
-        uint c = r + i;
-        if (c < AXIS) {
-          normed[base + c] = w[c] * T(float(h_out[base + c]) * inv);
+    if (AXIS <= 4096) {
+      const uint r = lid * N_READS;
+      if (r + N_READS <= uint(AXIS)) {
+        for (int i = 0; i < N_READS; ++i) {
+          uint c = r + i;
+          normed[base + ulong(c)] = w[c] * T(float(cached[i]) * inv);
+        }
+      } else {
+        for (int i = 0; i < N_READS; ++i) {
+          uint c = r + i;
+          if (c < uint(AXIS)) {
+            normed[base + ulong(c)] = w[c] * T(float(cached[i]) * inv);
+          }
+        }
+      }
+    } else {
+      for (uint r = lid * N_READS; r < uint(AXIS); r += lsize * N_READS) {
+        for (int i = 0; i < N_READS; ++i) {
+          uint c = r + i;
+          if (c < uint(AXIS)) {
+            normed[base + ulong(c)] = w[c] * T(float(h_out[base + ulong(c)]) * inv);
+          }
         }
       }
     }

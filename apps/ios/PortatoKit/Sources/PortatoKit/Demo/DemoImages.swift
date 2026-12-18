@@ -29,7 +29,7 @@ struct DemoImages: Sendable {
     add("Make it night, with a full moon", .night, 3, ImageSize(1248, 832), 0.4 * hour, parent: pictures[0])
     add("A calm paper sea under a low sun", .sea, 8, ImageSize(1024, 1024), 1.5 * hour)
     add("Dunes of orange paper in the evening", .desert, 5, ImageSize(864, 1152), 25 * hour)
-    add("Forest hills in fog, layers of green card", .forest, 12, ImageSize(1280, 720), 27 * hour)
+    add("Forest hills in fog, layers of green card", .forest, 12, ImageSize(1344, 768), 27 * hour)
   }
 
   private mutating func add(
@@ -41,14 +41,14 @@ struct DemoImages: Sendable {
       "id": .string(id), "familyId": parent?.record["familyId"] ?? .string(id),
       "parentId": parent?.record["id"] ?? .null, "kind": .string(task.rawValue), "prompt": .string(prompt),
       "width": .number(Double(size.width)), "height": .number(Double(size.height)),
-      "seed": .number(Double(41_873 + shape * 977)), "steps": 4, "speed": "fast", "model": Self.name(task),
+      "seed": .number(Double(41_873 + shape * 977)), "steps": 20, "speed": "fast", "model": Self.name(task),
       "sourceIds": .array(parent.map { [.string($0.id)] } ?? []), "createdAt": DemoData.time(ago),
       "elapsedMs": task == .create ? 5_700 : 13_100,
     ]
     pictures.append(Picture(record: record, light: light, shape: shape))
   }
 
-  static func name(_ task: ImageTask) -> JSON { task == .create ? "Qwen-Image-2512" : "Qwen-Image-Edit-2511" }
+  static func name(_ task: ImageTask) -> JSON { "Qwen-Image-2.1" }
 
   private var images: JSON {
     .array(
@@ -67,7 +67,7 @@ struct DemoImages: Sendable {
     func model(_ task: ImageTask) -> JSON {
       [
         "task": .string(task.rawValue), "name": Self.name(task), "ready": .bool(isHere),
-        "loaded": .bool(loaded == task.rawValue), "missing": [],
+        "loaded": .bool(loaded != nil), "missing": [],
       ]
     }
     func part(_ slug: String, _ label: JSON, _ gigabytes: Double, _ tasks: JSON) -> JSON {
@@ -77,12 +77,12 @@ struct DemoImages: Sendable {
       ]
     }
     let state: [String: JSON] = [
-      "engineRunning": .bool(isEngineOn), "supported": .bool(start != .unsupported), "minMemoryGb": 48,
-      "memoryGb": start == .unsupported ? 16 : 128, "models": ["create": model(.create), "edit": model(.edit)],
+      "engineRunning": .bool(isEngineOn), "supported": .bool(start != .unsupported), "minMemoryGb": 16,
+      "memoryGb": start == .unsupported ? 8 : 128, "models": ["create": model(.create), "edit": model(.edit)],
       "parts": [
-        part("text-encoder", "Text encoder", 15.4, ["create", "edit"]),
-        part("vae", "Picture decoder", 0.2, ["create", "edit"]),
-        part("create", Self.name(.create), 21.8, ["create"]), part("edit", Self.name(.edit), 21.8, ["edit"]),
+        part("qwen-image-2.1-gguf", "Qwen-Image-2.1", 7.1, ["create", "edit"]),
+        part("qwen3-vl-8b-instruct-gguf", "Text encoder", 5.9, ["create", "edit"]),
+        part("qwen-image-2.1", "Picture decoder and tokenizer", 1.3, ["create", "edit"]),
       ],
     ]
     return .object(state.merging(event(images: true).object ?? [:]) { $1 })
@@ -198,17 +198,17 @@ extension DemoChannel {
       sendImages()
       return true
     }
-    if shelf.loaded != task {
+    if shelf.loaded == nil {
       guard set(["status": "loading"]) else { return }
       await wait(1.8)
       shelf.loaded = task
     }
     guard set(["status": "drawing"]), let job = shelf.jobs.first else { return }
-    let size = ImageSize(.object(job)), steps = job["totalSteps"]?.int ?? 4
+    let size = ImageSize(.object(job)), steps = job["totalSteps"]?.int ?? 20
     let parent = job["parentId"]?.string.flatMap(shelf.picture), number = shelf.pictures.count
     let light = DemoPainter.Light(rawValue: ((parent?.light.rawValue ?? number) + 1) % 5) ?? .sea
     let shape = parent?.given == nil ? parent?.shape ?? number * 7 : number * 7
-    let pause = steps > 4 ? 0.25 : 1.2
+    let pause = steps > 20 ? 0.1 : 0.25
     for step in 1...steps {
       await wait(pause)
       let side = max(20, 220 * step / steps)

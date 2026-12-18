@@ -3454,7 +3454,9 @@ export declare class QwenImageModel {
     onStep?: ((step: QwenImageStep) => void) | undefined | null,
     cancellation?: QwenImageCancellation | undefined | null,
   ): Promise<QwenImageResult>;
-  /** Whether the loaded transformer checkpoint is an Edit-2511 model (`zero_cond_t = true`). */
+  /** Whether the loaded pipeline is Qwen-Image 2.1 (single-stream DiT + Qwen3-VL + RGBA VAE). */
+  get isV21(): boolean;
+  /** Whether the loaded checkpoint supports image editing (`true` for Qwen-Image 2.1 and Edit-2511). */
   get isEditModel(): boolean;
   /** Whether a LoRA adapter is configured on this model. */
   get hasLora(): boolean;

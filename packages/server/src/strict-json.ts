@@ -34,8 +34,8 @@
  * verbatim (the caller's downstream parser reports the malformed input;
  * the sanitizer only ever FIXES control characters, never corrupts).
  */
-/** Escape sequence (with leading backslash) for a C0/DEL control char. */
-function escapeControl(code: number): string {
+/** Escape sequence (with leading backslash) for a C0/DEL control char or lone UTF-16 surrogate. */
+function escapeCodeUnit(code: number): string {
   switch (code) {
     case 0x0a:
       return '\\n';
@@ -52,51 +52,88 @@ function escapeControl(code: number): string {
   }
 }
 
+const isControlCode = (code: number): boolean => code <= 0x1f || code === 0x7f;
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
+
 export function sanitizeJsonString(input: string): string {
-  let out = '';
-  let inString = false;
-  let i = 0;
   const len = input.length;
-  while (i < len) {
-    const c = input.charAt(i);
-    i += 1;
-    if (inString) {
-      if (c === '\\') {
-        // Escaped character — copy the backslash and the next char as-is,
-        // except when the "escape" is a raw control char (malformed
-        // input): then emit `\\` + the escaped control so the output
-        // stays strictly parseable.
-        const next = i < len ? input.charAt(i) : '';
-        const nextCode = next.charCodeAt(0);
-        if (nextCode <= 0x1f || nextCode === 0x7f) {
-          out += '\\\\';
-          out += escapeControl(nextCode);
-          i += 1;
-        } else {
-          out += c;
-          if (i < len) {
-            out += input.charAt(i);
-            i += 1;
-          }
-        }
-      } else if (c === '"') {
-        inString = false;
-        out += c;
-      } else {
-        const code = c.charCodeAt(0);
-        if (code <= 0x1f || code === 0x7f) {
-          out += escapeControl(code);
-        } else {
-          out += c;
-        }
-      }
-    } else {
-      if (c === '"') {
-        inString = true;
-      }
-      out += c;
+  // Fast path: scan UTF-16 code units without allocating. Compliant single-line JSON
+  // (including multi-MB base64 image payloads) has no control chars or surrogates and
+  // returns `input` untouched with zero allocations.
+  let needsSlowPath = false;
+  for (let i = 0; i < len; i += 1) {
+    const code = input.charCodeAt(i);
+    if (isControlCode(code) || (code >= 0xd800 && code <= 0xdfff)) {
+      needsSlowPath = true;
+      break;
     }
   }
+  if (!needsSlowPath) return input;
+
+  let out = '';
+  let chunkStart = 0;
+  let inString = false;
+  let i = 0;
+  while (i < len) {
+    const code = input.charCodeAt(i);
+    if (inString) {
+      if (code === 0x5c /* \ */) {
+        if (i + 1 >= len) {
+          // Trailing lone backslash inside a string: copy verbatim.
+          i += 1;
+        } else {
+          // Escaped character — keep the backslash and next char as-is, except
+          // when the "escape" is a raw control char or lone surrogate (malformed
+          // input): emit `\\` + the escaped code unit so the output stays strictly
+          // parseable and valid UTF-8.
+          const nextCode = input.charCodeAt(i + 1);
+          if (isHighSurrogate(nextCode) && i + 2 < len && isLowSurrogate(input.charCodeAt(i + 2))) {
+            i += 3;
+          } else if (isControlCode(nextCode) || (nextCode >= 0xd800 && nextCode <= 0xdfff)) {
+            out += input.slice(chunkStart, i);
+            out += '\\\\';
+            out += escapeCodeUnit(nextCode);
+            i += 2;
+            chunkStart = i;
+          } else {
+            i += 2;
+          }
+        }
+      } else if (code === 0x22 /* " */) {
+        inString = false;
+        i += 1;
+      } else if (isControlCode(code)) {
+        out += input.slice(chunkStart, i);
+        out += escapeCodeUnit(code);
+        i += 1;
+        chunkStart = i;
+      } else if (isHighSurrogate(code)) {
+        if (i + 1 < len && isLowSurrogate(input.charCodeAt(i + 1))) {
+          i += 2;
+        } else {
+          out += input.slice(chunkStart, i);
+          out += escapeCodeUnit(code);
+          i += 1;
+          chunkStart = i;
+        }
+      } else if (isLowSurrogate(code)) {
+        out += input.slice(chunkStart, i);
+        out += escapeCodeUnit(code);
+        i += 1;
+        chunkStart = i;
+      } else {
+        i += 1;
+      }
+    } else {
+      if (code === 0x22 /* " */) {
+        inString = true;
+      }
+      i += 1;
+    }
+  }
+  if (chunkStart === 0) return input;
+  if (chunkStart < len) out += input.slice(chunkStart);
   return out;
 }
 

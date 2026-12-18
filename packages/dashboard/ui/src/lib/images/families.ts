@@ -82,9 +82,39 @@ export function aboutText(ms: number | null): string {
     : fill(words.minutes, { n: Math.max(1, Math.round(seconds / 60)) });
 }
 
-/** `Qwen-Image-2512` as a person reads it. */
+/** `Qwen-Image-2.1` as a person reads it. */
 export function modelTitle(name: string): string {
   return name.split('-').join(' ');
+}
+
+export interface ImageModelLicense {
+  /** Short badge label (`Non-commercial`). */
+  tag: string;
+  /** Human-readable agreement title (`Qwen Research License`). */
+  title: string;
+  /** Plain-English summary of allowed and restricted use. */
+  summary: string;
+  /** Acceptance and attribution footnote for the full setup card. */
+  footnote: string;
+  /** Official license URL on Hugging Face. */
+  url: string;
+}
+
+const QWEN_IMAGE_21_LICENSE_URL = 'https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE';
+
+/**
+ * License notice for `name`, or null when no special notice applies.
+ * Mirrors `ImageModelLicense` in `apps/ios/PortatoKit/Sources/PortatoKit/Model/Images.swift` — change both together.
+ */
+export function imageModelLicense(name: string): ImageModelLicense | null {
+  if (name !== 'Qwen-Image-2.1') return null;
+  return {
+    tag: IMAGES.license.nonCommercial,
+    title: IMAGES.license.qwenTitle,
+    summary: IMAGES.license.qwenSummary,
+    footnote: fill(IMAGES.license.qwenFootnote, { model: modelTitle(name) }),
+    url: QWEN_IMAGE_21_LICENSE_URL,
+  };
 }
 
 const MIN_RATIO = 0.5;

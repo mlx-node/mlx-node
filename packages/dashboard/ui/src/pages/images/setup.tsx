@@ -11,13 +11,14 @@ import {
   startPartDownloads,
   type PartDownloads,
 } from '../../lib/images/downloads';
-import { modelTitle } from '../../lib/images/families';
+import { imageModelLicense, modelTitle } from '../../lib/images/families';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImagesState, ImageTask } from '../../lib/images/types';
 import { useCrumbs } from '../../shell/crumbs';
 import { kept, useKept } from '../system-one/kept-state';
 import { Coast } from './art';
 import { bytesText } from './bytes';
+import { LicenseNotice, markImageLicenseSeen } from './license-notice';
 import { PartsBar } from './parts-bar';
 import styles from './setup.module.css';
 
@@ -64,6 +65,7 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
   useCrumbs([{ label: IMAGES.title }]);
   const [wanted, setWanted] = useKept(wantedCell);
   const [starting, setStarting] = useState(false);
+  const unified = state.models.create.name === state.models.edit.name;
   const running = TASKS.filter((task) =>
     partsByModel(state, [task])[0]!.parts.some((part) => downloads.parts.get(part.slug)?.active === true),
   );
@@ -74,8 +76,12 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
       (part) => part.tasks.length === 1 && part.tasks[0] === task && (part.present || downloads.parts.has(part.slug)),
     ),
   );
-  const chosen = started && !starting && asked.length > 0 ? asked : TASKS.filter((task) => wanted[task]);
-  const groups = partsByModel(state, chosen);
+  const chosen = unified
+    ? TASKS
+    : started && !starting && asked.length > 0
+      ? asked
+      : TASKS.filter((task) => wanted[task]);
+  const groups = unified ? [{ task: 'create' as ImageTask, parts: state.parts }] : partsByModel(state, chosen);
   const missing = groups.map(({ parts }) => parts.filter((part) => !part.present));
   const total = missing.reduce((sum, parts) => sum + sizeOf(parts), 0);
   const both = partsByModel(state, TASKS);
@@ -83,8 +89,17 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
   const alone = (task: ImageTask): number =>
     sizeOf(state.parts.filter((part) => part.tasks.includes(task) && !part.present));
   const shared = sizeOf(state.parts.filter((part) => part.tasks.length > 1));
+  const licenses = [
+    ...new Map(
+      (unified ? [state.models.create.name] : TASKS.map((task) => state.models[task].name))
+        .map((name) => imageModelLicense(name))
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+        .map((item) => [item.url, item] as const),
+    ).values(),
+  ];
 
   const start = (): void => {
+    for (const license of licenses) markImageLicenseSeen(license.url);
     setStarting(true);
     void startPartDownloads(missing.flatMap((parts) => parts.map((part) => part.slug))).finally(() =>
       setStarting(false),
@@ -124,8 +139,8 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
                         });
                 return (
                   <PartsBar
-                    key={task}
-                    title={task === 'create' ? W.createBar : W.editBar}
+                    key={unified ? 'unified' : task}
+                    title={unified ? W.bothBar : task === 'create' ? W.createBar : W.editBar}
                     note={note}
                     value={progress.received}
                     total={progress.total}
@@ -151,25 +166,43 @@ export function Setup({ state, downloads }: { state: ImagesState; downloads: Par
                     : W.pausedNote}
               </p>
             </div>
+            {licenses.map((license) => (
+              <LicenseNotice key={license.url} license={license} variant="compact" />
+            ))}
           </div>
         ) : (
           <div className={styles.part}>
             <div className={styles.options} role="group" aria-label={W.choose}>
-              <Option
-                title={W.create}
-                note={modelTitle(state.models.create.name)}
-                size={bytesText(alone('create'))}
-                checked={wanted.create}
-                onChange={(create) => setWanted((prev) => ({ ...prev, create }))}
-              />
-              <Option
-                title={W.edit}
-                note={fill(W.shares, { model: modelTitle(state.models.edit.name), size: bytesText(shared) })}
-                size={wanted.create ? fill(W.adds, { size: bytesText(addsToCreate) }) : bytesText(alone('edit'))}
-                checked={wanted.edit}
-                onChange={(edit) => setWanted((prev) => ({ ...prev, edit }))}
-              />
+              {unified ? (
+                <div className={styles.option} style={{ cursor: 'default' }}>
+                  <span className={styles.optionText}>
+                    <span className={styles.optionTitle}>{W.both}</span>
+                    <span className={styles.optionNote}>{modelTitle(state.models.create.name)}</span>
+                  </span>
+                  <span className={styles.size}>{bytesText(total)}</span>
+                </div>
+              ) : (
+                <>
+                  <Option
+                    title={W.create}
+                    note={modelTitle(state.models.create.name)}
+                    size={bytesText(alone('create'))}
+                    checked={wanted.create}
+                    onChange={(create) => setWanted((prev) => ({ ...prev, create }))}
+                  />
+                  <Option
+                    title={W.edit}
+                    note={fill(W.shares, { model: modelTitle(state.models.edit.name), size: bytesText(shared) })}
+                    size={wanted.create ? fill(W.adds, { size: bytesText(addsToCreate) }) : bytesText(alone('edit'))}
+                    checked={wanted.edit}
+                    onChange={(edit) => setWanted((prev) => ({ ...prev, edit }))}
+                  />
+                </>
+              )}
             </div>
+            {licenses.map((license) => (
+              <LicenseNotice key={license.url} license={license} variant="panel" />
+            ))}
             <div className={styles.actions}>
               <Button type="button" size="lg" disabled={chosen.length === 0 || starting} onClick={start}>
                 {fill(W.download, { size: bytesText(total) })}

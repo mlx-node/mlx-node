@@ -132,9 +132,9 @@ describe('the list of calls', () => {
 
   it('leaves the files of the picture models to the device itself', () => {
     const slugs = catalogPartTargets('darwin').map((target) => target.slug);
-    expect([...PICTURE_PART_FOLDERS].sort()).toEqual([...slugs].sort());
+    for (const slug of slugs) expect(PICTURE_PART_FOLDERS.has(slug), slug).toBe(true);
     const job = { id: JOB, repo: 'org/repo', kind: 'install', state: 'running', receivedBytes: 1, totalBytes: 2 };
-    for (const slug of slugs) {
+    for (const slug of PICTURE_PART_FOLDERS) {
       expect(parseManageRequest('POST', 'downloads', { slug }), slug).toBeNull();
       expect(hostControlTimeoutMs({ method: 'POST', path: '/api/downloads', body: { slug } }), slug).toBeNull();
       const jobs = [

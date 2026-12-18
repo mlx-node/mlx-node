@@ -2,13 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
 
-import type { ImageSpeed } from '../../packages/image/src/catalog.js';
-import { imageModelEntry, imageTaskOf, type ImagePipeline } from '../../packages/server/src/image-registry.js';
+import type { ImageSpeed, ImageTask } from '../../packages/image/src/catalog.js';
+import { imageModelEntry, imageTasksOf, type ImagePipeline } from '../../packages/server/src/image-registry.js';
 import { parseImageBody, parseImageSize } from '../../packages/server/src/image-service.js';
 import { createServer } from '../../packages/server/src/server.js';
 
-const CREATE = 'Qwen-Image-2512';
-const EDIT = 'Qwen-Image-Edit-2511';
+const MODEL = 'Qwen-Image-2.1';
 const PICTURE = Buffer.from('picture').toString('base64');
 
 const result = (over: Partial<Awaited<ReturnType<ImagePipeline['generate']>>> = {}) => ({
@@ -17,7 +16,7 @@ const result = (over: Partial<Awaited<ReturnType<ImagePipeline['generate']>>> = 
   width: 1024,
   height: 1024,
   seed: 7,
-  steps: 4,
+  steps: 20,
   encodeMs: 10,
   denoiseMs: 20,
   decodeMs: 30,
@@ -36,23 +35,23 @@ afterEach(async () => {
   await Promise.all(running.splice(0).map((s) => s.close()));
 });
 
-/** A server whose image models are all `made`, in load order. */
-async function server(made: ReturnType<typeof pipeline>[], onLoad: () => Promise<void> = async () => {}) {
+/** A server whose image model is `made`, in load order. */
+async function server(
+  made: ReturnType<typeof pipeline>[],
+  onLoad: () => Promise<void> = async () => {},
+  tasks: readonly ImageTask[] = imageTasksOf(MODEL),
+) {
   const loads: [string, ImageSpeed][] = [];
   const s: Server = await createServer({
     port: 0,
     disableStore: true,
-    listModels: () => [
-      imageModelEntry(CREATE),
-      imageModelEntry(EDIT),
-      { id: 'chat', object: 'model', created: 0, owned_by: 'test' },
-    ],
+    listModels: () => [imageModelEntry(MODEL, 0, tasks), { id: 'chat', object: 'model', created: 0, owned_by: 'test' }],
     resolveModel: async () => {},
     resolveImageModel: async (name, speed) => {
       await s.registry.images.disposeAll();
       await onLoad();
       loads.push([name, speed]);
-      s.registry.images.set({ name, task: imageTaskOf(name)!, speed, pipeline: made.shift() ?? pipeline() });
+      s.registry.images.set({ name, tasks, speed, pipeline: made.shift() ?? pipeline() });
     },
   });
   running.push(s);
@@ -72,7 +71,7 @@ const post = (s: Server, path: string, body: unknown, signal?: AbortSignal) =>
     ...(signal === undefined ? {} : { signal }),
   });
 const draw = (s: Server, body: object = {}, signal?: AbortSignal) =>
-  post(s, '/v1/images/generations', { model: CREATE, prompt: 'a boat', ...body }, signal);
+  post(s, '/v1/images/generations', { model: MODEL, prompt: 'a boat', ...body }, signal);
 
 const eventsOf = (text: string): Record<string, unknown>[] =>
   text
@@ -89,9 +88,22 @@ const gate = () => {
 };
 
 describe('image requests', () => {
-  it('reads sizes strictly', () => {
-    expect(parseImageSize('1328x1328')).toEqual({ width: 1328, height: 1328 });
-    for (const size of ['1024', '1024x', '1030x1024', '0x16', '8192x1024', '1e3x1024', ' 1024x1024', '1024x1024x16'])
+  it('reads sizes strictly (multiples of 32)', () => {
+    expect(parseImageSize('1344x768')).toEqual({ width: 1344, height: 768 });
+    expect(parseImageSize('2048x2048')).toEqual({ width: 2048, height: 2048 });
+    for (const size of [
+      '1024',
+      '1024x',
+      '1280x720',
+      '1328x1328',
+      '16x16',
+      '1030x1024',
+      '0x32',
+      '8192x1024',
+      '1e3x1024',
+      ' 1024x1024',
+      '1024x1024x32',
+    ])
       expect(parseImageSize(size)).toBeUndefined();
   });
 
@@ -99,14 +111,14 @@ describe('image requests', () => {
     const { s, loads } = await server([]);
     expect((await draw(s, { prompt: '  ' })).status).toBe(400);
     expect((await draw(s, { size: '10x10' })).status).toBe(400);
+    expect((await draw(s, { size: '1280x720' })).status).toBe(400);
     expect((await draw(s, { seed: -1 })).status).toBe(400);
     expect((await draw(s, { speed: 'best' })).status).toBe(400);
     expect((await draw(s, { images: [{ b64_json: PICTURE }] })).status).toBe(400);
     expect((await draw(s, { model: 'nobody' })).status).toBe(404);
     expect((await draw(s, { model: 'chat' })).status).toBe(400);
-    expect((await draw(s, { model: EDIT })).status).toBe(400);
-    expect((await post(s, '/v1/images/edits', { model: EDIT, prompt: 'x', images: [] })).status).toBe(400);
-    expect((await post(s, '/v1/images/edits', { model: EDIT, prompt: 'x', images: [{ b64_json: '%' }] })).status).toBe(
+    expect((await post(s, '/v1/images/edits', { model: MODEL, prompt: 'x', images: [] })).status).toBe(400);
+    expect((await post(s, '/v1/images/edits', { model: MODEL, prompt: 'x', images: [{ b64_json: '%' }] })).status).toBe(
       400,
     );
     expect((await fetch(`${url(s)}/v1/images/generations`)).status).toBe(405);
@@ -115,15 +127,27 @@ describe('image requests', () => {
     expect(s.registry.images.pending).toBe(0);
   });
 
+  it('refuses edits when the vision projector is missing', async () => {
+    const { s, loads } = await server([], async () => {}, ['create']);
+    const answer = await post(s, '/v1/images/edits', {
+      model: MODEL,
+      prompt: 'make it blue',
+      images: [{ b64_json: PICTURE }],
+    });
+    expect(answer.status).toBe(400);
+    expect((await answer.json()).error.code).toBe('model_capability_mismatch');
+    expect(loads).toEqual([]);
+  });
+
   it('keeps the order of the pictures', () => {
     const images = ['one', 'two'].map((word) => ({ b64_json: Buffer.from(word).toString('base64') }));
-    const request = parseImageBody({ model: EDIT, prompt: 'x', images }, 'edit');
+    const request = parseImageBody({ model: MODEL, prompt: 'x', images }, 'edit');
     expect(request.images.map(String)).toEqual(['one', 'two']);
   });
 
   it('keeps image models away from the chat endpoints', async () => {
     const { s } = await server([]);
-    const answer = await post(s, '/v1/messages', { model: CREATE, max_tokens: 8, messages: [] });
+    const answer = await post(s, '/v1/messages', { model: MODEL, max_tokens: 8, messages: [] });
     expect(answer.status).toBe(400);
     expect(JSON.stringify(await answer.json())).toContain('task-specific endpoint');
   });
@@ -132,22 +156,22 @@ describe('image requests', () => {
 describe('image runs', () => {
   it('loads, draws and reports each step', async () => {
     const drawn = pipeline(async (_, run) => {
-      run.onStep({ step: 0, total: 4 });
-      run.onStep({ step: 1, total: 4, preview: Buffer.from('small'), previewWidth: 384, previewHeight: 384 });
+      run.onStep({ step: 0, total: 20 });
+      run.onStep({ step: 1, total: 20, preview: Buffer.from('small'), previewWidth: 384, previewHeight: 384 });
       return result({ seed: 42 });
     });
     const { s, loads } = await server([drawn]);
-    const answer = await draw(s, { stream: true, size: '1280x720', seed: 42 });
+    const answer = await draw(s, { stream: true, size: '1344x768', seed: 42 });
     expect(answer.headers.get('content-type')).toBe('text/event-stream');
     expect(eventsOf(await answer.text())).toEqual([
       { type: 'image_generation.status', status: 'waiting' },
       { type: 'image_generation.status', status: 'loading' },
       { type: 'image_generation.status', status: 'encoding' },
-      { type: 'image_generation.step', step: 0, total_steps: 4 },
+      { type: 'image_generation.step', step: 0, total_steps: 20 },
       {
         type: 'image_generation.step',
         step: 1,
-        total_steps: 4,
+        total_steps: 20,
         preview_b64: Buffer.from('small').toString('base64'),
         preview_width: 384,
         preview_height: 384,
@@ -158,35 +182,90 @@ describe('image runs', () => {
         thumbnail_b64: Buffer.from('thumb').toString('base64'),
         seed: 42,
         speed: 'fast',
-        model: CREATE,
+        model: MODEL,
         timings: expect.objectContaining({ encode_ms: 10, denoise_ms: 20, decode_ms: 30 }),
       }),
     ]);
-    expect(drawn.generate.mock.calls[0]![0]).toEqual({ prompt: 'a boat', width: 1280, height: 720, seed: 42 });
-    expect(loads).toEqual([[CREATE, 'fast']]);
+    expect(drawn.generate.mock.calls[0]![0]).toEqual({
+      prompt: 'a boat',
+      steps: 20,
+      width: 1344,
+      height: 768,
+      seed: 42,
+    });
+    expect(loads).toEqual([[MODEL, 'fast']]);
     expect(await (await fetch(`${url(s)}/v1/images/state`)).json()).toEqual({
-      resident: { model: CREATE, task: 'create', speed: 'fast' },
+      resident: { model: MODEL, tasks: ['create', 'edit'], speed: 'fast' },
       running: false,
       waiting: 0,
     });
   });
 
-  it('keeps the pipeline for the same speed and loads again for the other', async () => {
-    const fast = pipeline();
-    const fine = pipeline();
-    const { s, loads } = await server([fast, fine]);
+  it('omits onStep on non-streaming generate and edit requests so native pipelines skip step previews', async () => {
+    const unified = pipeline();
+    const { s } = await server([unified]);
+    expect((await draw(s)).status).toBe(200);
+    expect((await draw(s, { stream: false })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'brighter',
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+    expect((await draw(s, { stream: true })).status).toBe(200);
+    expect(
+      (
+        await post(s, '/v1/images/edits', {
+          model: MODEL,
+          prompt: 'brighter',
+          stream: true,
+          images: [{ b64_json: PICTURE }],
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(unified.generate.mock.calls[0]![1].onStep).toBeUndefined();
+    expect(unified.generate.mock.calls[1]![1].onStep).toBeUndefined();
+    expect(typeof unified.generate.mock.calls[2]![1].onStep).toBe('function');
+    expect(unified.edit.mock.calls[0]![1].onStep).toBeUndefined();
+    expect(typeof unified.edit.mock.calls[1]![1].onStep).toBe('function');
+  });
+
+  it('reuses one pipeline across fast, fine, create, and edit, enabling CFG only for non-empty negative prompts', async () => {
+    const unified = pipeline();
+    const { s, loads } = await server([unified]);
     await (await draw(s)).json();
+    await (await draw(s, { negative_prompt: '   ' })).json();
     await (await draw(s, { negative_prompt: 'blur' })).json();
-    const answer = await (await draw(s, { speed: 'fine' })).json();
-    expect(answer.data[0].b64_json).toBe(Buffer.from('png').toString('base64'));
+    const fineAnswer = await (await draw(s, { speed: 'fine' })).json();
+    expect(fineAnswer.data[0].b64_json).toBe(Buffer.from('png').toString('base64'));
     await (await draw(s, { speed: 'fine', negative_prompt: 'blur' })).json();
-    expect(loads).toEqual([
-      [CREATE, 'fast'],
-      [CREATE, 'fine'],
+    const editAnswer = await post(s, '/v1/images/edits', {
+      model: MODEL,
+      prompt: 'make it night',
+      speed: 'fine',
+      images: [{ b64_json: PICTURE }],
+    });
+    expect(editAnswer.status).toBe(200);
+    expect(loads).toEqual([[MODEL, 'fast']]);
+    expect(unified.dispose).not.toHaveBeenCalled();
+    expect(
+      unified.generate.mock.calls.map(([options]) => [options.steps, options.negativePrompt, options.trueCfgScale]),
+    ).toEqual([
+      [20, undefined, undefined],
+      [20, undefined, undefined],
+      [20, 'blur', 4.0],
+      [40, undefined, undefined],
+      [40, 'blur', 4.0],
     ]);
-    expect(fast.dispose).toHaveBeenCalledTimes(1);
-    expect(fast.generate.mock.calls.map(([options]) => options.negativePrompt)).toEqual([undefined, undefined]);
-    expect(fine.generate.mock.calls.map(([options]) => options.negativePrompt)).toEqual([' ', 'blur']);
+    expect(unified.edit.mock.calls[0]![0]).toEqual({
+      prompt: 'make it night',
+      steps: 40,
+      images: [Buffer.from('picture')],
+    });
   });
 
   it('draws one picture at a time and refuses the sixth', async () => {
@@ -309,7 +388,7 @@ describe('image runs', () => {
     const unload = async () => (await post(s, '/v1/images/unload', {})).json();
     expect(await unload()).toEqual({ unloaded: [] });
     await (await draw(s)).json();
-    expect(await unload()).toEqual({ unloaded: [CREATE] });
+    expect(await unload()).toEqual({ unloaded: [MODEL] });
     expect(first.dispose).toHaveBeenCalledTimes(1);
     await (await draw(s)).json();
     await s.close();
@@ -333,7 +412,7 @@ describe('image runs', () => {
     // Long enough for an answer that does not wait for the load.
     await Promise.race([unloading, new Promise((resolve) => setTimeout(resolve, 100))]);
     load.open();
-    expect(await unloading).toEqual({ unloaded: [CREATE] });
+    expect(await unloading).toEqual({ unloaded: [MODEL] });
     expect(late.dispose).toHaveBeenCalledTimes(1);
   });
 });

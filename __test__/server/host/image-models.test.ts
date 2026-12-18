@@ -1,108 +1,1093 @@
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { discoverImageModels, findImageFiles, missingImageRoles } from '../../../packages/image/src/catalog.js';
-import { planImageLoad, type ImageMemory } from '../../../packages/server/src/host/image-models.js';
-import { createInferenceHost } from '../../../packages/server/src/host/index.js';
+const fsProbeHook = vi.hoisted(() => ({
+  onOpen: null as null | ((path: string) => Error | null),
+  onRead: null as null | ((path: string) => Error | null),
+  onStat: null as null | ((path: string) => Error | null),
+  statSize: null as null | ((path: string) => number | null),
+}));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs/promises')>();
+  const open: typeof real.open = async (path, ...rest) => {
+    const target = String(path);
+    const openErr = fsProbeHook.onOpen?.(target);
+    if (openErr !== null && openErr !== undefined) throw openErr;
+    const fh = await real.open(path, ...rest);
+    if (fsProbeHook.onRead === null) return fh;
+    const origRead = fh.read.bind(fh);
+    fh.read = (async (...args: Parameters<typeof fh.read>) => {
+      const readErr = fsProbeHook.onRead?.(target);
+      if (readErr !== null && readErr !== undefined) throw readErr;
+      return origRead(...args);
+    }) as typeof fh.read;
+    return fh;
+  };
+  const stat: typeof real.stat = (async (path: Parameters<typeof real.stat>[0], ...rest: unknown[]) => {
+    const target = String(path);
+    const statErr = fsProbeHook.onStat?.(target);
+    if (statErr !== null && statErr !== undefined) throw statErr;
+    const result = await (real.stat as (...args: unknown[]) => ReturnType<typeof real.stat>)(path, ...rest);
+    const fakeSize = fsProbeHook.statSize?.(target);
+    if (fakeSize !== null && fakeSize !== undefined) {
+      return Object.assign(Object.create(Object.getPrototypeOf(result)), result, { size: fakeSize });
+    }
+    return result;
+  }) as typeof real.stat;
+  const mocked = { ...real, open, stat };
+  return { ...mocked, default: mocked };
+});
+
+const imageModuleMocks = vi.hoisted(() => ({
+  loadQwenImage: vi.fn(),
+  generateImage: vi.fn(),
+  editImages: vi.fn(),
+}));
+
+vi.mock('@mlx-node/image', () => imageModuleMocks);
+
+const coreModuleMocks = vi.hoisted(() => ({
+  clearCache: vi.fn(),
+  getRuntimeCapabilities: vi.fn<() => { backend: string; isUnifiedMemory?: boolean; totalMemoryBytes?: number }>(
+    () => ({
+      backend: process.platform === 'darwin' ? 'metal' : 'cuda',
+      isUnifiedMemory: process.platform === 'darwin',
+      totalMemoryBytes: 64 * 1024 ** 3,
+    }),
+  ),
+  hostRuntimeStats: vi.fn<() => { hostAvailableBytes?: number } | null>(() => null),
+  memoryStats: vi.fn(() => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 })),
+  queryFreeDeviceMemoryBytes: vi.fn<() => number | null>(() => null),
+}));
+
+vi.mock('@mlx-node/core', () => ({
+  __internal__: { clearCache: () => coreModuleMocks.clearCache() },
+  coldCacheDrain: () => {},
+  estimateQwen35ContextWindow: () => null,
+  estimateQwen4ExpContextWindow: () => null,
+  getRuntimeCapabilities: () => coreModuleMocks.getRuntimeCapabilities(),
+  hostRuntimeStats: () => coreModuleMocks.hostRuntimeStats(),
+  memoryStats: () => coreModuleMocks.memoryStats(),
+  queryFreeDeviceMemoryBytes: () => coreModuleMocks.queryFreeDeviceMemoryBytes(),
+  releaseNativeGgufLease: () => {},
+  setResidencyKeepAlive: () => {},
+  sweepCacheLeftovers: () => {},
+}));
+
+vi.mock('@mlx-node/lm', () => ({
+  loadModel: async () => {
+    throw new Error('unexpected chat model load');
+  },
+  PagedConfigOverrideManager: class {
+    async resolve(path: string): Promise<string> {
+      return path;
+    }
+    claimPreparedLease(): undefined {
+      return undefined;
+    }
+    async cleanup(): Promise<void> {}
+  },
+  supportsAutomaticDFlash2: () => false,
+}));
+
+import {
+  discoverImageModels,
+  findImageFiles,
+  isValidVisionProjectorGguf,
+  missingImageRoles,
+} from '../../../packages/image/src/catalog.js';
+import {
+  imageCapability,
+  loadImagePipeline,
+  machineMemory,
+  planImageLoad,
+  type ImageMemory,
+} from '../../../packages/server/src/host/image-models.js';
+import { createInferenceHost, runsImageModels } from '../../../packages/server/src/host/index.js';
 import type { ImagePipeline } from '../../../packages/server/src/image-registry.js';
+import { ModelRegistry } from '../../../packages/server/src/registry.js';
 
 const GIB = 1024 ** 3;
 const roots: string[] = [];
 afterEach(async () => {
+  fsProbeHook.onOpen = null;
+  fsProbeHook.onRead = null;
+  fsProbeHook.onStat = null;
+  fsProbeHook.statSize = null;
+  imageModuleMocks.loadQwenImage.mockReset();
+  imageModuleMocks.generateImage.mockReset();
+  imageModuleMocks.editImages.mockReset();
+  coreModuleMocks.clearCache.mockReset();
+  coreModuleMocks.getRuntimeCapabilities.mockReset();
+  coreModuleMocks.getRuntimeCapabilities.mockImplementation(() => ({
+    backend: process.platform === 'darwin' ? 'metal' : 'cuda',
+    isUnifiedMemory: process.platform === 'darwin',
+    totalMemoryBytes: 64 * 1024 ** 3,
+  }));
+  coreModuleMocks.hostRuntimeStats.mockReset();
+  coreModuleMocks.hostRuntimeStats.mockReturnValue(null);
+  coreModuleMocks.memoryStats.mockReset();
+  coreModuleMocks.memoryStats.mockReturnValue({ active: 0, peak: 0, cache: 0, wiredLimit: 0 });
+  coreModuleMocks.queryFreeDeviceMemoryBytes.mockReset();
+  coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(null);
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-async function folder(files: string[]): Promise<string> {
+const VAE_21_CONFIG = JSON.stringify({ _class_name: 'AutoencoderKLQwenImage21', z_dim: 64, out_channels: 4 });
+const VAE_2512_CONFIG = JSON.stringify({ _class_name: 'AutoencoderKLQwenImage', z_dim: 16, out_channels: 3 });
+
+function ggufString(text: string): Buffer {
+  const bytes = Buffer.from(text, 'utf8');
+  const len = Buffer.alloc(8);
+  len.writeBigUInt64LE(BigInt(bytes.length), 0);
+  return Buffer.concat([len, bytes]);
+}
+
+function ggufKv(key: string, value: string | boolean | number): Buffer {
+  const type = Buffer.alloc(4);
+  if (typeof value === 'string') {
+    type.writeUInt32LE(8, 0);
+    return Buffer.concat([ggufString(key), type, ggufString(value)]);
+  }
+  if (typeof value === 'boolean') {
+    type.writeUInt32LE(7, 0);
+    return Buffer.concat([ggufString(key), type, Buffer.from([value ? 1 : 0])]);
+  }
+  type.writeUInt32LE(4, 0);
+  const num = Buffer.alloc(4);
+  num.writeUInt32LE(value, 0);
+  return Buffer.concat([ggufString(key), type, num]);
+}
+
+function buildGguf(
+  entries: readonly (readonly [string, string | boolean | number])[],
+  opts: { version?: number; tensorCount?: bigint } = {},
+): Buffer {
+  const header = Buffer.alloc(24);
+  header.write('GGUF', 0, 'latin1');
+  header.writeUInt32LE(opts.version ?? 3, 4);
+  header.writeBigUInt64LE(opts.tensorCount ?? 1n, 8);
+  header.writeBigUInt64LE(BigInt(entries.length), 16);
+  return Buffer.concat([header, ...entries.map(([key, value]) => ggufKv(key, value))]);
+}
+
+const VALID_MMPROJ_GGUF = buildGguf([
+  ['general.architecture', 'clip'],
+  ['clip.has_vision_encoder', true],
+  ['clip.projector_type', 'qwen3vl_merger'],
+]);
+
+async function folder(files: (string | readonly [string, string | Buffer])[]): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'image-models-'));
   roots.push(root);
-  for (const file of files) {
+  for (const item of files) {
+    let file: string;
+    let content: string | Buffer;
+    if (typeof item === 'string') {
+      file = item;
+      const name = basename(item).toLowerCase();
+      content = item.endsWith('vae/config.json')
+        ? VAE_21_CONFIG
+        : name.startsWith('mmproj') && name.endsWith('.gguf')
+          ? VALID_MMPROJ_GGUF
+          : 'x';
+    } else {
+      [file, content] = item;
+    }
     await mkdir(join(root, file, '..'), { recursive: true });
-    await writeFile(join(root, file), 'x');
+    await writeFile(join(root, file), content);
   }
   return root;
 }
 
-const SHARED = [
-  'vl/Qwen2.5-VL-7B-Instruct-Q6_K.gguf',
-  'vl/mmproj-BF16.gguf',
+const CREATE_FILES = [
+  'dit/qwen-image-2.1-Q8_0.gguf',
+  'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf',
   'base/vae/config.json',
   'base/vae/diffusion_pytorch_model.safetensors',
-  'base/tokenizer/vocab.json',
-  'base/tokenizer/merges.txt',
+  'base/processor/vocab.json',
+  'base/processor/merges.txt',
 ];
-const CREATE = [
-  'create/qwen-image-2512-Q6_K.gguf',
-  'create-fast/Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors',
-];
-const EDIT = [
-  'edit/qwen-image-edit-2511-Q6_K.gguf',
-  'edit-fast/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors',
-];
+const PROJECTOR = 'vl/mmproj-BF16.gguf';
+const ALL_FILES = [...CREATE_FILES, PROJECTOR];
 
 describe('the image model finder', () => {
-  it('lists a model only when every file is there', async () => {
-    const root = await folder([...SHARED, ...CREATE, EDIT[0]!]);
-    expect((await discoverImageModels(root)).map((m) => [m.name, m.task])).toEqual([['Qwen-Image-2512', 'create']]);
-    expect(missingImageRoles('edit', await findImageFiles(root))).toEqual(['editFastLora']);
+  it('lists create-only when projector is missing, and unified create+edit when all files are there', async () => {
+    const createOnly = await folder(CREATE_FILES);
+    expect((await discoverImageModels(createOnly)).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create']],
+    ]);
+    expect(missingImageRoles('edit', await findImageFiles(createOnly))).toEqual(['visionProjector']);
+
+    const full = await folder(ALL_FILES);
+    expect((await discoverImageModels(full)).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create', 'edit']],
+    ]);
+    expect(missingImageRoles('edit', await findImageFiles(full))).toEqual([]);
   });
 
-  it('counts a projector only beside its text encoder, and no 8-step LoRA', async () => {
+  it('rejects legacy 16-channel 2512 VAE folders and picks a Qwen-Image-2.1 RGBA VAE', async () => {
+    const legacyOnly = await folder([
+      'dit/qwen-image-2.1-Q8_0.gguf',
+      'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf',
+      ['a-legacy/vae/config.json', VAE_2512_CONFIG],
+      'a-legacy/vae/diffusion_pytorch_model.safetensors',
+      'a-legacy/tokenizer/vocab.json',
+      'a-legacy/tokenizer/merges.txt',
+    ]);
+    expect(await discoverImageModels(legacyOnly)).toEqual([]);
+    expect(missingImageRoles('create', await findImageFiles(legacyOnly))).toEqual(['vae', 'tokenizer']);
+
+    const both = await folder([
+      ['a-legacy/vae/config.json', VAE_2512_CONFIG],
+      'a-legacy/vae/diffusion_pytorch_model.safetensors',
+      'a-legacy/tokenizer/vocab.json',
+      'a-legacy/tokenizer/merges.txt',
+      ...ALL_FILES,
+    ]);
+    const files = await findImageFiles(both);
+    expect(files.vae).toBe(join(both, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(files.tokenizer).toBe(join(both, 'base/processor'));
+  });
+
+  it('counts a projector only beside its text encoder, and ignores legacy files and hidden folders', async () => {
     const root = await folder([
       'other/mmproj-F16.gguf',
-      'vl/Qwen2.5-VL-7B-Instruct-Q6_K.gguf',
-      'fast/Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors',
-      '.hidden/qwen-image-2512-Q6_K.gguf',
+      'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf',
+      'legacy/qwen-image-2512-Q6_K.gguf',
+      'legacy/Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors',
+      '.hidden/qwen-image-2.1-Q8_0.gguf',
     ]);
     expect(Object.keys(await findImageFiles(root))).toEqual(['textEncoder']);
   });
 
   it('takes the text encoder that has a projector before one that has none', async () => {
-    const root = await folder(['a-mine/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf', ...SHARED, ...EDIT]);
+    const root = await folder(['a-mine/Qwen3-VL-8B-Instruct-Q4_K_M.gguf', ...ALL_FILES]);
     const files = await findImageFiles(root);
     expect(missingImageRoles('edit', files)).toEqual([]);
-    expect(files.textEncoder).toBe(join(root, 'vl/Qwen2.5-VL-7B-Instruct-Q6_K.gguf'));
+    expect(files.textEncoder).toBe(join(root, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+  });
+
+  it('ignores corrupt, truncated, or incompatible mmproj files so create still works', async () => {
+    const legacyProjector = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen2.5vl_merger'],
+    ]);
+    const noVisionProjector = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', false],
+      ['clip.projector_type', 'qwen3vl_merger'],
+    ]);
+    const wrongArch = buildGguf([['general.architecture', 'qwen3vl']]);
+    const truncated = VALID_MMPROJ_GGUF.subarray(0, 40);
+
+    for (const bad of [Buffer.from('not-a-gguf'), truncated, legacyProjector, noVisionProjector, wrongArch]) {
+      const root = await folder([...CREATE_FILES, [PROJECTOR, bad]]);
+      const files = await findImageFiles(root);
+      expect(files.visionProjector).toBeUndefined();
+      expect(files.textEncoder).toBe(join(root, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+      expect((await discoverImageModels(root)).map((m) => [m.name, m.tasks])).toEqual([['Qwen-Image-2.1', ['create']]]);
+    }
+
+    // Skips an invalid mmproj that sorts first and selects a valid sibling projector.
+    const mixed = await folder([...CREATE_FILES, ['vl/mmproj-A-corrupt.gguf', truncated], PROJECTOR]);
+    const mixedFiles = await findImageFiles(mixed);
+    expect(mixedFiles.visionProjector).toBe(join(mixed, PROJECTOR));
+    expect((await discoverImageModels(mixed)).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create', 'edit']],
+    ]);
+
+    // Handles scalar and array GGUF metadata KVs placed before the clip projector metadata.
+    const floatArrayKv = (key: string, values: readonly number[]): Buffer => {
+      const type = Buffer.alloc(4);
+      type.writeUInt32LE(9, 0); // GGUF_TYPE_ARRAY
+      const elemType = Buffer.alloc(4);
+      elemType.writeUInt32LE(6, 0); // FLOAT32
+      const count = Buffer.alloc(8);
+      count.writeBigUInt64LE(BigInt(values.length), 0);
+      const body = Buffer.alloc(values.length * 4);
+      values.forEach((v, idx) => body.writeFloatLE(v, idx * 4));
+      return Buffer.concat([ggufString(key), type, elemType, count, body]);
+    };
+    const header = Buffer.alloc(24);
+    header.write('GGUF', 0, 'latin1');
+    header.writeUInt32LE(3, 4);
+    header.writeBigUInt64LE(12n, 8);
+    header.writeBigUInt64LE(5n, 16);
+    const withArrays = Buffer.concat([
+      header,
+      ggufKv('clip.vision.embedding_length', 1152),
+      floatArrayKv('clip.vision.image_mean', [0.5, 0.5, 0.5]),
+      ggufKv('general.architecture', 'clip'),
+      ggufKv('clip.has_vision_encoder', true),
+      ggufKv('clip.projector_type', 'qwen3vl_merger'),
+    ]);
+    const withArraysRoot = await folder([...CREATE_FILES, [PROJECTOR, withArrays]]);
+    expect((await findImageFiles(withArraysRoot)).visionProjector).toBe(join(withArraysRoot, PROJECTOR));
+
+    // Skips a mismatched-width projector (e.g. 4B projection_dim=2560) and selects the matching 8B (4096) sibling.
+    const encoder8b = buildGguf([
+      ['general.architecture', 'qwen3vl'],
+      ['qwen3vl.embedding_length', 4096],
+    ]);
+    const proj4b = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen3vl_merger'],
+      ['clip.vision.projection_dim', 2560],
+    ]);
+    const proj8b = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen3vl_merger'],
+      ['clip.vision.projection_dim', 4096],
+    ]);
+    const widthRoot = await folder([
+      'dit/qwen-image-2.1-Q8_0.gguf',
+      ['vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', encoder8b],
+      ['vl/mmproj-A-4B.gguf', proj4b],
+      ['vl/mmproj-B-8B.gguf', proj8b],
+      'base/vae/config.json',
+      'base/vae/diffusion_pytorch_model.safetensors',
+      'base/processor/vocab.json',
+      'base/processor/merges.txt',
+    ]);
+    expect((await findImageFiles(widthRoot)).visionProjector).toBe(join(widthRoot, 'vl/mmproj-B-8B.gguf'));
+
+    // An unreadable optional projector (EACCES) stays local to edit discovery and does not fail the scan callback.
+    if (process.getuid?.() !== 0) {
+      const unreadableRoot = await folder([...CREATE_FILES, PROJECTOR]);
+      const mmprojFull = join(unreadableRoot, PROJECTOR);
+      await chmod(mmprojFull, 0o000);
+      try {
+        const failures: unknown[] = [];
+        const files = await findImageFiles(unreadableRoot, (err) => failures.push(err));
+        expect(failures).toEqual([]);
+        expect(files.visionProjector).toBeUndefined();
+        expect(files.textEncoder).toBe(join(unreadableRoot, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+        expect(
+          (await discoverImageModels(unreadableRoot, (err) => failures.push(err))).map((m) => [m.name, m.tasks]),
+        ).toEqual([['Qwen-Image-2.1', ['create']]]);
+        expect(failures).toEqual([]);
+      } finally {
+        await chmod(mmprojFull, 0o644);
+      }
+    }
+  });
+
+  it('caches repeated scans and immediately picks up hot-installed, replaced, chmodded, and deleted files', async () => {
+    const root = await folder([...CREATE_FILES]);
+    const first = await findImageFiles(root);
+    expect(first.visionProjector).toBeUndefined();
+    // Mutating caller's returned object must not affect subsequent cached calls.
+    first.visionProjector = 'tampered';
+    expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+
+    // Hot-installing a valid projector invalidates cache immediately.
+    const projectorFull = join(root, PROJECTOR);
+    await writeFile(projectorFull, VALID_MMPROJ_GGUF);
+    expect((await findImageFiles(root)).visionProjector).toBe(projectorFull);
+
+    // Replacing projector in-place with corrupt bytes invalidates cache immediately.
+    await writeFile(projectorFull, Buffer.from('corrupt-bytes'));
+    expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+
+    // Restoring valid projector + chmod 000 -> 644 invalidates immediately on permission change.
+    await writeFile(projectorFull, VALID_MMPROJ_GGUF);
+    expect((await findImageFiles(root)).visionProjector).toBe(projectorFull);
+    if (process.getuid?.() !== 0) {
+      await chmod(projectorFull, 0o000);
+      try {
+        expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+      } finally {
+        await chmod(projectorFull, 0o644);
+      }
+      expect((await findImageFiles(root)).visionProjector).toBe(projectorFull);
+    }
+
+    // Deleting the projector invalidates cache immediately.
+    await rm(projectorFull);
+    expect((await findImageFiles(root)).visionProjector).toBeUndefined();
+
+    // Replacing a legacy 2512 VAE config in-place with a 2.1 RGBA config invalidates immediately.
+    const vaeConfig = join(root, 'base/vae/config.json');
+    await writeFile(vaeConfig, VAE_2512_CONFIG);
+    expect((await findImageFiles(root)).vae).toBeUndefined();
+    await writeFile(vaeConfig, VAE_21_CONFIG);
+    expect((await findImageFiles(root)).vae).toBe(join(root, 'base/vae/diffusion_pytorch_model.safetensors'));
+
+    // Filling a previously empty transformer file in-place invalidates immediately.
+    const ditPath = join(root, 'dit/qwen-image-2.1-Q8_0.gguf');
+    await writeFile(ditPath, '');
+    expect((await findImageFiles(root)).transformer).toBeUndefined();
+    await writeFile(ditPath, 'weights');
+    expect((await findImageFiles(root)).transformer).toBe(ditPath);
+  });
+
+  it('does not cache degraded discovery when projector open or read hits a transient I/O failure', async () => {
+    const root = await folder(ALL_FILES);
+    const projectorFull = join(root, PROJECTOR);
+    const beforeStamp = await stat(projectorFull, { bigint: true });
+
+    // Scan 1: transient `open` EBUSY on the projector still discovers create-only without calling onFailure.
+    let failOpen = true;
+    fsProbeHook.onOpen = (target) => {
+      if (failOpen && target === projectorFull) {
+        return Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY', errno: -16 });
+      }
+      return null;
+    };
+    const openFailures: unknown[] = [];
+    const scan1 = await findImageFiles(root, (err) => openFailures.push(err));
+    expect(openFailures).toEqual([]);
+    expect(scan1.visionProjector).toBeUndefined();
+    expect(scan1.textEncoder).toBe(join(root, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+    expect(scan1.transformer).toBe(join(root, 'dit/qwen-image-2.1-Q8_0.gguf'));
+
+    // Scan 2: once the transient failure clears (with identical file stamps on disk), edit discovery recovers.
+    failOpen = false;
+    fsProbeHook.onOpen = null;
+    const afterOpenStamp = await stat(projectorFull, { bigint: true });
+    expect(afterOpenStamp.mtimeNs).toBe(beforeStamp.mtimeNs);
+    expect(afterOpenStamp.ctimeNs).toBe(beforeStamp.ctimeNs);
+    expect(afterOpenStamp.ino).toBe(beforeStamp.ino);
+    const scan2 = await findImageFiles(root);
+    expect(scan2.visionProjector).toBe(projectorFull);
+    expect((await discoverImageModels(root)).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create', 'edit']],
+    ]);
+
+    // Repeat with a fresh folder for a transient `fh.read` EIO failure after `open` succeeds.
+    const readRoot = await folder(ALL_FILES);
+    const readProjector = join(readRoot, PROJECTOR);
+    const readBeforeStamp = await stat(readProjector, { bigint: true });
+    let failRead = true;
+    fsProbeHook.onRead = (target) => {
+      if (failRead && target === readProjector) {
+        return Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO', errno: -5 });
+      }
+      return null;
+    };
+    const readFailures: unknown[] = [];
+    const readScan1 = await findImageFiles(readRoot, (err) => readFailures.push(err));
+    expect(readFailures).toEqual([]);
+    expect(readScan1.visionProjector).toBeUndefined();
+    expect(readScan1.transformer).toBe(join(readRoot, 'dit/qwen-image-2.1-Q8_0.gguf'));
+
+    failRead = false;
+    fsProbeHook.onRead = null;
+    const readAfterStamp = await stat(readProjector, { bigint: true });
+    expect(readAfterStamp.mtimeNs).toBe(readBeforeStamp.mtimeNs);
+    expect(readAfterStamp.ctimeNs).toBe(readBeforeStamp.ctimeNs);
+    expect(readAfterStamp.ino).toBe(readBeforeStamp.ino);
+    const readScan2 = await findImageFiles(readRoot);
+    expect(readScan2.visionProjector).toBe(readProjector);
+
+    // Direct `isValidVisionProjectorGguf` also does not cache transient I/O errors under unchanged stamps.
+    const directRoot = await folder(ALL_FILES);
+    const directProjector = join(directRoot, PROJECTOR);
+    fsProbeHook.onOpen = (target) =>
+      target === directProjector
+        ? Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE', errno: -24 })
+        : null;
+    expect(await isValidVisionProjectorGguf(directProjector)).toBe(false);
+    fsProbeHook.onOpen = null;
+    expect(await isValidVisionProjectorGguf(directProjector)).toBe(true);
+    expect(await isValidVisionProjectorGguf(join(directRoot, 'missing-mmproj.gguf'))).toBe(false);
+  });
+
+  it('does not cache mismatched projector pairing when text-encoder header probe hits a transient I/O failure', async () => {
+    const encoder8b = buildGguf([
+      ['general.architecture', 'qwen3vl'],
+      ['qwen3vl.embedding_length', 4096],
+    ]);
+    const proj4b = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen3vl_merger'],
+      ['clip.vision.projection_dim', 2560],
+    ]);
+    const proj8b = buildGguf([
+      ['general.architecture', 'clip'],
+      ['clip.has_vision_encoder', true],
+      ['clip.projector_type', 'qwen3vl_merger'],
+      ['clip.vision.projection_dim', 4096],
+    ]);
+    const root = await folder([
+      'dit/qwen-image-2.1-Q8_0.gguf',
+      ['vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', encoder8b],
+      ['vl/mmproj-A-4B.gguf', proj4b],
+      ['vl/mmproj-B-8B.gguf', proj8b],
+      'base/vae/config.json',
+      'base/vae/diffusion_pytorch_model.safetensors',
+      'base/processor/vocab.json',
+      'base/processor/merges.txt',
+    ]);
+    const encoderPath = join(root, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf');
+    const beforeStamp = await stat(encoderPath, { bigint: true });
+
+    fsProbeHook.onOpen = (target) =>
+      target === encoderPath ? Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO', errno: -5 }) : null;
+    const failures: unknown[] = [];
+    const scan1 = await findImageFiles(root, (err) => failures.push(err));
+    expect(failures).toEqual([]);
+    expect(scan1.visionProjector).toBeUndefined();
+
+    fsProbeHook.onOpen = null;
+    const afterStamp = await stat(encoderPath, { bigint: true });
+    expect(afterStamp.mtimeNs).toBe(beforeStamp.mtimeNs);
+    const scan2 = await findImageFiles(root);
+    expect(scan2.visionProjector).toBe(join(root, 'vl/mmproj-B-8B.gguf'));
+
+    // An unreadable spare sibling encoder must not trigger `onFailure` or block pairing the healthy encoder.
+    const multiRoot = await folder([
+      'dit/qwen-image-2.1-Q8_0.gguf',
+      ['vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', encoder8b],
+      ['vl/Qwen3-VL-8B-Instruct-Q8_0.gguf', encoder8b],
+      ['vl/mmproj-B-8B.gguf', proj8b],
+      'base/vae/config.json',
+      'base/vae/diffusion_pytorch_model.safetensors',
+      'base/processor/vocab.json',
+      'base/processor/merges.txt',
+    ]);
+    const brokenSpare = join(multiRoot, 'vl/Qwen3-VL-8B-Instruct-Q8_0.gguf');
+    fsProbeHook.onOpen = (target) =>
+      target === brokenSpare ? Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO', errno: -5 }) : null;
+    const multiFailures: unknown[] = [];
+    const multiScan = await findImageFiles(multiRoot, (err) => multiFailures.push(err));
+    expect(multiFailures).toEqual([]);
+    expect(multiScan.textEncoder).toBe(join(multiRoot, 'vl/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf'));
+    expect(multiScan.visionProjector).toBe(join(multiRoot, 'vl/mmproj-B-8B.gguf'));
+  });
+
+  it('preserves processor-first discovery when tokenizer/ has I/O errors and recovers processor after transient fallback', async () => {
+    // 1. Valid processor/ + unreadable tokenizer/ (EIO on stat inside tokenizer/):
+    //    processor/ wins immediately without touching tokenizer/ or reporting a failure.
+    const root = await folder([...CREATE_FILES, 'base/tokenizer/vocab.json', 'base/tokenizer/merges.txt']);
+    const tokenizerPrefix = `${join(root, 'base/tokenizer')}${sep}`;
+    const touchedTokenizerPaths: string[] = [];
+    fsProbeHook.onStat = (target) => {
+      if (target.startsWith(tokenizerPrefix)) {
+        touchedTokenizerPaths.push(target);
+        return Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO', errno: -5 });
+      }
+      return null;
+    };
+
+    const failures: unknown[] = [];
+    const scan1 = await findImageFiles(root, (err) => failures.push(err));
+    expect(failures).toEqual([]);
+    expect(touchedTokenizerPaths).toEqual([]);
+    expect(scan1.vae).toBe(join(root, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(scan1.tokenizer).toBe(join(root, 'base/processor'));
+    expect((await discoverImageModels(root, (err) => failures.push(err))).map((m) => [m.name, m.tasks])).toEqual([
+      ['Qwen-Image-2.1', ['create']],
+    ]);
+
+    // Unchanged stamps on disk still discover the model cleanly without touching tokenizer/.
+    const scan2 = await findImageFiles(root, (err) => failures.push(err));
+    expect(failures).toEqual([]);
+    expect(touchedTokenizerPaths).toEqual([]);
+    expect(scan2.vae).toBe(join(root, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(scan2.tokenizer).toBe(join(root, 'base/processor'));
+
+    // 2. Transient EIO inside processor/ falls back to valid tokenizer/ without failing discovery or caching,
+    //    then recovers processor/ once the transient error clears under unchanged stamps.
+    const fallbackRoot = await folder([...CREATE_FILES, 'base/tokenizer/vocab.json', 'base/tokenizer/merges.txt']);
+    const processorVocab = join(fallbackRoot, 'base/processor/vocab.json');
+    fsProbeHook.onStat = null;
+    const beforeStamp = await stat(processorVocab, { bigint: true });
+
+    fsProbeHook.onStat = (target) =>
+      target === processorVocab ? Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO', errno: -5 }) : null;
+    const fallbackFailures: unknown[] = [];
+    const degraded = await findImageFiles(fallbackRoot, (err) => fallbackFailures.push(err));
+    expect(fallbackFailures).toEqual([]);
+    expect(degraded.vae).toBe(join(fallbackRoot, 'base/vae/diffusion_pytorch_model.safetensors'));
+    expect(degraded.tokenizer).toBe(join(fallbackRoot, 'base/tokenizer'));
+
+    fsProbeHook.onStat = null;
+    const afterStamp = await stat(processorVocab, { bigint: true });
+    expect(afterStamp.mtimeNs).toBe(beforeStamp.mtimeNs);
+    expect(afterStamp.ctimeNs).toBe(beforeStamp.ctimeNs);
+    expect(afterStamp.ino).toBe(beforeStamp.ino);
+    const recovered = await findImageFiles(fallbackRoot, (err) => fallbackFailures.push(err));
+    expect(fallbackFailures).toEqual([]);
+    expect(recovered.tokenizer).toBe(join(fallbackRoot, 'base/processor'));
+
+    // 3. When processor/ hits an I/O error and no valid fallback tokenizer exists, report the failure.
+    const brokenRoot = await folder([...CREATE_FILES, 'base/tokenizer/vocab.json']);
+    const brokenVocab = join(brokenRoot, 'base/processor/vocab.json');
+    fsProbeHook.onStat = (target) =>
+      target === brokenVocab ? Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO', errno: -5 }) : null;
+    const brokenFailures: unknown[] = [];
+    const broken = await findImageFiles(brokenRoot, (err) => brokenFailures.push(err));
+    expect(brokenFailures).toHaveLength(1);
+    expect(broken.vae).toBeUndefined();
+    expect(broken.tokenizer).toBeUndefined();
+  });
+
+  it('invalidates the discovery cache when a symlinked regular file target is replaced by a model directory', async () => {
+    const root = await folder(CREATE_FILES.filter((file) => !file.startsWith('dit/')));
+    const targetParent = await mkdtemp(join(tmpdir(), 'mlx-image-symlink-target-'));
+    roots.push(targetParent);
+    const targetPath = join(targetParent, 'payload');
+    await writeFile(targetPath, 'placeholder');
+    await symlink(targetPath, join(root, 'linked-dit'));
+
+    const scan1 = await findImageFiles(root);
+    expect(scan1.transformer).toBeUndefined();
+
+    // Replace the symlink target itself without modifying `root` or the symlink entry.
+    await rm(targetPath);
+    await mkdir(targetPath, { recursive: true });
+    await writeFile(join(targetPath, 'qwen-image-2.1-Q8_0.gguf'), 'x');
+
+    const scan2 = await findImageFiles(root);
+    expect(scan2.transformer).toBe(join(root, 'linked-dit/qwen-image-2.1-Q8_0.gguf'));
+  });
+});
+
+describe('loadImagePipeline vision projector fallback', () => {
+  const sampleResult = {
+    png: Buffer.from('png'),
+    thumbnail: Buffer.from('thumb'),
+    width: 1024,
+    height: 1024,
+    seed: 1,
+    steps: 20,
+    encodeMs: 1,
+    denoiseMs: 1,
+    decodeMs: 1,
+  };
+
+  it('retries without mmprojPath and runs in create-only mode when vision projector loading throws', async () => {
+    const root = await folder(ALL_FILES);
+    const [entry] = await discoverImageModels(root);
+    const fakeModel = {
+      dispose: vi.fn(async () => {}),
+      isModelThreadHealthy: () => true,
+      modelThreadPanicReason: () => null,
+    };
+    imageModuleMocks.loadQwenImage
+      .mockRejectedValueOnce(new Error('truncated mmproj tensor payload'))
+      .mockResolvedValueOnce(fakeModel);
+    imageModuleMocks.generateImage.mockResolvedValueOnce(sampleResult);
+
+    const loaded = await loadImagePipeline(entry!, 'fast', false);
+    expect(loaded.tasks).toEqual(['create']);
+    expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(2);
+    expect(imageModuleMocks.loadQwenImage.mock.calls[0]![0]).toMatchObject({
+      mmprojPath: entry!.files.visionProjector,
+    });
+    expect(imageModuleMocks.loadQwenImage.mock.calls[1]![0]).not.toHaveProperty('mmprojPath');
+
+    const controller = new AbortController();
+    await expect(
+      loaded.generate({ prompt: 'a fox', steps: 20 }, { signal: controller.signal, onStep: () => {} }),
+    ).resolves.toEqual(sampleResult);
+    await expect(
+      loaded.edit(
+        { prompt: 'edit', steps: 20, images: [Buffer.from('img')] },
+        { signal: controller.signal, onStep: () => {} },
+      ),
+    ).rejects.toThrow('Qwen-Image-2.1 cannot edit because its vision projector could not be loaded');
+    expect(imageModuleMocks.editImages).not.toHaveBeenCalled();
+  });
+
+  it('rethrows when both mmproj and create-only loads fail', async () => {
+    const root = await folder(ALL_FILES);
+    const [entry] = await discoverImageModels(root);
+    imageModuleMocks.loadQwenImage
+      .mockRejectedValueOnce(new Error('mmproj error'))
+      .mockRejectedValueOnce(new Error('corrupt transformer'));
+
+    await expect(loadImagePipeline(entry!, 'fast', false)).rejects.toThrow('corrupt transformer');
+    expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to create-only when a truncated projector fails with native vision projector (mmproj) context', async () => {
+    const root = await folder(ALL_FILES);
+    const [entry] = await discoverImageModels(root);
+    const fakeModel = {
+      dispose: vi.fn(async () => {}),
+      isModelThreadHealthy: () => true,
+      modelThreadPanicReason: () => null,
+    };
+    imageModuleMocks.loadQwenImage
+      .mockRejectedValueOnce(
+        new Error(
+          `Failed to load vision projector (mmproj) ${entry!.files.visionProjector}: Failed to read tensor name: failed to fill whole buffer`,
+        ),
+      )
+      .mockResolvedValueOnce(fakeModel);
+
+    const loaded = await loadImagePipeline(entry!, 'fast', false);
+    expect(loaded.tasks).toEqual(['create']);
+    expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(2);
+    expect(imageModuleMocks.loadQwenImage.mock.calls[0]![0]).toMatchObject({
+      mmprojPath: entry!.files.visionProjector,
+    });
+    expect(imageModuleMocks.loadQwenImage.mock.calls[1]![0]).not.toHaveProperty('mmprojPath');
+  });
+
+  it('does not retry create-only on non-projector errors such as DiT OOM or corrupt transformer', async () => {
+    const root = await folder(ALL_FILES);
+    const [entry] = await discoverImageModels(root);
+    for (const message of [
+      '[METAL] Command buffer execution failed: Insufficient Memory',
+      '[METAL] Insufficient Memory while loading vision weights',
+      `[METAL] Insufficient Memory while loading vision projector (mmproj) ${entry!.files.visionProjector}`,
+      'Failed to read tensor name: failed to fill whole buffer',
+      'corrupt transformer GGUF header',
+      'VAE safetensors file not found',
+    ]) {
+      imageModuleMocks.loadQwenImage.mockReset();
+      imageModuleMocks.loadQwenImage.mockRejectedValueOnce(new Error(message));
+      await expect(loadImagePipeline(entry!, 'fast', false)).rejects.toThrow(message);
+      expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(1);
+    }
+
+    // A generic projector basename (e.g. `model.gguf`) must not false-positive on a transformer error
+    // naming a sibling file with the same basename in a different directory.
+    imageModuleMocks.loadQwenImage.mockReset();
+    const genericEntry = {
+      ...entry!,
+      files: {
+        ...entry!.files,
+        transformer: '/models/dit/model.gguf',
+        visionProjector: '/models/vl/model.gguf',
+      },
+    };
+    imageModuleMocks.loadQwenImage.mockRejectedValueOnce(
+      new Error('Failed to parse GGUF /models/dit/model.gguf: Failed to read tensor name: failed to fill whole buffer'),
+    );
+    await expect(loadImagePipeline(genericEntry, 'fast', false)).rejects.toThrow('/models/dit/model.gguf');
+    expect(imageModuleMocks.loadQwenImage).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('the memory plan of an image load', () => {
   const sizes = {
-    createTransformer: 18 * GIB,
-    createFastLora: 1 * GIB,
-    textEncoder: 6 * GIB,
-    vae: 0.25 * GIB,
+    transformer: 7.5 * GIB,
+    textEncoder: 5 * GIB,
+    visionProjector: 1.1 * GIB,
+    vae: 1.3 * GIB,
   };
   const memory = (over: Partial<ImageMemory>): ImageMemory => ({
-    totalBytes: 128 * GIB,
+    totalBytes: 64 * GIB,
     activeBytes: 0,
-    wiredLimitBytes: 110 * GIB,
-    availableBytes: () => 100 * GIB,
+    wiredLimitBytes: 54 * GIB,
+    availableBytes: () => 50 * GIB,
     ...over,
   });
 
   it('keeps a chat model that fits beside the pictures', () => {
-    expect(planImageLoad(sizes, memory({ activeBytes: 40 * GIB }))).toEqual({
+    expect(planImageLoad(sizes, memory({ activeBytes: 20 * GIB }))).toEqual({
       offload: false,
-      needBytes: 29.25 * GIB,
+      needBytes: 18.9 * GIB,
       releaseChat: false,
     });
   });
 
   it('releases the chat model when both are too much, by the limit or by what is free', () => {
-    expect(planImageLoad(sizes, memory({ activeBytes: 80 * GIB })).releaseChat).toBe(true);
-    expect(planImageLoad(sizes, memory({ availableBytes: () => 20 * GIB })).releaseChat).toBe(true);
+    expect(planImageLoad(sizes, memory({ activeBytes: 35 * GIB })).releaseChat).toBe(true);
+    expect(planImageLoad(sizes, memory({ availableBytes: () => 15 * GIB })).releaseChat).toBe(true);
     expect(planImageLoad(sizes, memory({ availableBytes: () => undefined })).releaseChat).toBe(false);
   });
 
-  it('loads one stage at a time on a small machine', () => {
-    const plan = planImageLoad(sizes, memory({ totalBytes: 32 * GIB, wiredLimitBytes: 0 }));
-    expect(plan).toEqual({ offload: true, needBytes: 23 * GIB, releaseChat: true });
+  it('loads one stage at a time beside the retained VAE below 32 GiB and stays resident at 32 GiB', () => {
+    const small = planImageLoad(sizes, memory({ totalBytes: 16 * GIB, wiredLimitBytes: 0 }));
+    expect(small).toEqual({ offload: true, needBytes: 12.8 * GIB, releaseChat: true });
+    const resident = planImageLoad(sizes, memory({ totalBytes: 32 * GIB, wiredLimitBytes: 0 }));
+    expect(resident.offload).toBe(false);
+  });
+
+  it('uses discrete CUDA VRAM total and free device memory in machineMemory(), and host RAM on unified CUDA', () => {
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 4 * GIB, peak: 4 * GIB, cache: 0, wiredLimit: 128 * GIB });
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(20 * GIB);
+    coreModuleMocks.hostRuntimeStats.mockReturnValue({ hostAvailableBytes: 50 * GIB });
+
+    const discrete = machineMemory();
+    expect(discrete.totalBytes).toBe(24 * GIB);
+    expect(discrete.activeBytes).toBe(4 * GIB);
+    // Wired limit larger than discrete VRAM is ignored so planning uses dedicated VRAM capacity.
+    expect(discrete.wiredLimitBytes).toBe(0);
+    expect(discrete.unifiedMemory).toBe(false);
+    expect(discrete.availableBytes()).toBe(20 * GIB);
+    expect(planImageLoad(sizes, discrete).offload).toBe(true);
+
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: true,
+      totalMemoryBytes: 128 * GIB,
+    });
+    const unified = machineMemory();
+    expect(unified.unifiedMemory).toBe(true);
+    expect(unified.availableBytes()).toBe(50 * GIB);
+    expect(unified.cacheBytes).toBeUndefined();
+  });
+
+  it('counts reclaimable MLX cache on discrete CUDA in planImageLoad()', () => {
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 14 * GIB, cache: 12 * GIB, wiredLimit: 0 });
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(4 * GIB);
+
+    const discrete = machineMemory();
+    expect(discrete.cacheBytes).toBe(12 * GIB);
+    expect(planImageLoad(sizes, discrete)).toEqual({
+      offload: true,
+      needBytes: 12.8 * GIB,
+      releaseChat: false,
+    });
+  });
+
+  it('trims MLX cache and admits the image model on discrete CUDA without evicting chat when cache suffices', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    let freeVram = 1 * GIB;
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 12 * GIB, cache: 10 * GIB, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      freeVram = 11 * GIB;
+    });
+
+    const releaseChat = vi.fn(async () => {});
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+    expect(releaseChat).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(entries[0], 'fast', true);
+  });
+
+  it('evicts chat on discrete CUDA when VRAM is still too low after trimming MLX cache', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    let freeVram = 1 * GIB;
+    const events: string[] = [];
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 12 * GIB, cache: 10 * GIB, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      events.push('clearCache');
+      // Cache trim only frees 1 GiB -> still below the ~4 GiB needBytes.
+      freeVram = 2 * GIB;
+    });
+
+    const releaseChat = vi.fn(async () => {
+      events.push('releaseChat');
+      freeVram = 5 * GIB;
+    });
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(events).toEqual(['clearCache', 'releaseChat']);
+    expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+    expect(releaseChat).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not bypass admission when the post-trim VRAM probe fails (returns null/undefined)', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    let freeVram: number | null = 1 * GIB;
+    const events: string[] = [];
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 12 * GIB, cache: 10 * GIB, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      events.push('clearCache');
+      // Simulate failed NVML/CUDA free-VRAM probe after trimming cache.
+      freeVram = null;
+    });
+
+    const releaseChat = vi.fn(async () => {
+      events.push('releaseChat');
+      // Probe remains unavailable after releaseChat too.
+      freeVram = null;
+    });
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await expect(capability.resolve('Qwen-Image-2.1', 'fast')).rejects.toMatchObject({
+      code: 'out_of_memory',
+      status: 503,
+    });
+    expect(events).toEqual(['clearCache', 'releaseChat']);
+    expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+    expect(releaseChat).toHaveBeenCalledTimes(1);
+    expect(load).not.toHaveBeenCalled();
+
+    // When the post-trim probe fails transiently but recovers after releaseChat, loading proceeds.
+    events.length = 0;
+    freeVram = 1 * GIB;
+    releaseChat.mockImplementationOnce(async () => {
+      events.push('releaseChat');
+      freeVram = 11 * GIB;
+    });
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(events).toEqual(['clearCache', 'releaseChat']);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('co-resides with a small chat model on 16 GiB discrete CUDA and evicts a large resident chat model', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    const entry = entries[0]!;
+    const catalogSizes = {
+      transformer: 7.12 * GIB,
+      textEncoder: 5 * GIB,
+      visionProjector: 1.1 * GIB,
+      vae: 1.3 * GIB,
+    };
+    const fileSizeMap = new Map<string, number>([
+      [entry.files.transformer!, catalogSizes.transformer],
+      [entry.files.textEncoder!, catalogSizes.textEncoder],
+      [entry.files.visionProjector!, catalogSizes.visionProjector],
+      [entry.files.vae!, catalogSizes.vae],
+    ]);
+    fsProbeHook.statSize = (target) => fileSizeMap.get(target) ?? null;
+
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 16 * GIB,
+    });
+
+    // Small 1 GiB resident chat model + 14 GiB free VRAM on 16 GiB discrete CUDA: fits without evicting chat.
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 1 * GIB, peak: 1 * GIB, cache: 0, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(14 * GIB);
+    expect(planImageLoad(catalogSizes, machineMemory())).toEqual({
+      offload: true,
+      needBytes: 12.42 * GIB,
+      releaseChat: false,
+    });
+
+    const releaseChat = vi.fn(async () => {});
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(releaseChat).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(entry, 'fast', true);
+
+    // Large 8 GiB resident chat model on 16 GiB discrete CUDA: must evict chat even if free VRAM is unknown.
+    await capability.disposeAll();
+    load.mockClear();
+    let freeVram: number | null = 7 * GIB;
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 8 * GIB, peak: 8 * GIB, cache: 0, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(null);
+    expect(planImageLoad(catalogSizes, machineMemory()).releaseChat).toBe(true);
+
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    releaseChat.mockImplementationOnce(async () => {
+      freeVram = 15 * GIB;
+    });
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(releaseChat).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(entry, 'fast', true);
+
+    // On discrete CUDA, if another GPU process still holds VRAM so free VRAM after eviction sits
+    // between 60% and 100% of needBytes (e.g. 7.5 GiB < 12.42 GiB), admission must reject with 503
+    // out_of_memory rather than applying macOS's 60% page-reclaim slack and calling load().
+    await capability.disposeAll();
+    load.mockClear();
+    releaseChat.mockClear();
+    freeVram = 7.5 * GIB;
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 0, peak: 0, cache: 0, wiredLimit: 0 });
+    releaseChat.mockImplementationOnce(async () => {
+      freeVram = 7.5 * GIB;
+    });
+    await expect(capability.resolve('Qwen-Image-2.1', 'fast')).rejects.toMatchObject({
+      code: 'out_of_memory',
+      status: 503,
+    });
+    expect(load).not.toHaveBeenCalled();
   });
 });
 
-describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an inference host with image models', () => {
+describe.runIf(
+  (process.platform === 'darwin' && process.arch === 'arm64') ||
+    process.platform === 'win32' ||
+    process.platform === 'linux',
+)('an inference host with image models', () => {
   const pipeline = (): ImagePipeline & { dispose: ReturnType<typeof vi.fn<ImagePipeline['dispose']>> } => {
     const draw = async () => ({
       png: Buffer.from('png'),
@@ -110,7 +1095,7 @@ describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an in
       width: 1024,
       height: 1024,
       seed: 1,
-      steps: 4,
+      steps: 20,
       encodeMs: 1,
       denoiseMs: 1,
       decodeMs: 1,
@@ -124,8 +1109,8 @@ describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an in
     availableBytes: () => 100 * GIB,
   });
 
-  it('lists them, never binds one, and frees the pipeline on unload', async () => {
-    const root = await folder([...SHARED, ...CREATE, ...EDIT]);
+  it('lists unified Qwen-Image-2.1 once, serves create and edit without reloading, and frees on unload', async () => {
+    const root = await folder(ALL_FILES);
     const logDir = join(root, '.logs');
     const made: ReturnType<typeof pipeline>[] = [];
     const load = vi.fn(async () => {
@@ -141,40 +1126,61 @@ describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an in
       logDir,
     });
     try {
-      expect(host.imageModels.map((m) => m.name)).toEqual(['Qwen-Image-2512', 'Qwen-Image-Edit-2511']);
+      expect(host.imageModels.map((m) => [m.name, m.tasks])).toEqual([['Qwen-Image-2.1', ['create', 'edit']]]);
       expect(host.models).toEqual([]);
       expect(host.boundModel).toBeNull();
       const rows = await (await fetch(`${host.url}/v1/models`)).json();
       expect(rows.data.map((row: { id: string; task: string }) => [row.id, row.task])).toEqual([
-        ['Qwen-Image-2512', 'text-to-image'],
-        ['Qwen-Image-Edit-2511', 'image-to-image'],
+        ['Qwen-Image-2.1', 'text-to-image'],
       ]);
       const draw = (body: object, path = 'generations') =>
         fetch(`${host.url}/v1/images/${path}`, { method: 'POST', body: JSON.stringify({ prompt: 'x', ...body }) });
-      expect((await draw({ model: 'Qwen-Image-2512', prompt: 'SECRET_WORDS' })).status).toBe(200);
+      expect((await draw({ model: 'Qwen-Image-2.1', prompt: 'SECRET_WORDS' })).status).toBe(200);
       const images = [{ b64_json: Buffer.from('picture').toString('base64') }];
-      expect((await draw({ model: 'Qwen-Image-Edit-2511', images }, 'edits')).status).toBe(200);
-      expect(made[0]!.dispose).toHaveBeenCalledTimes(1);
-      expect(load.mock.calls.map((call: unknown[]) => call.slice(1))).toEqual([
-        ['fast', false],
-        ['fast', false],
-      ]);
+      expect((await draw({ model: 'Qwen-Image-2.1', speed: 'fine', images }, 'edits')).status).toBe(200);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(made[0]!.dispose).not.toHaveBeenCalled();
+      expect(load.mock.calls.map((call: unknown[]) => call.slice(1))).toEqual([['fast', false]]);
       const unloaded = await (await fetch(`${host.url}/v1/models/unload`, { method: 'POST' })).json();
-      expect(JSON.stringify(unloaded)).toContain('Qwen-Image-Edit-2511');
-      expect(made[1]!.dispose).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(unloaded)).toContain('Qwen-Image-2.1');
+      expect(made[0]!.dispose).toHaveBeenCalledTimes(1);
     } finally {
       await host.close();
     }
     const files = await readdir(logDir);
     const logs = (await Promise.all(files.map((file) => readFile(join(logDir, file), 'utf8')))).join('\n');
-    expect(logs).toContain('"imageMetrics":{"state":"completed","model":"Qwen-Image-2512"');
+    expect(logs).toContain('"imageMetrics":{"state":"completed","model":"Qwen-Image-2.1"');
     expect(logs).not.toContain('SECRET_WORDS');
     expect(logs).not.toContain(Buffer.from('picture').toString('base64'));
     expect(logs).not.toContain('b64_json');
   });
 
+  it('refuses /v1/images/edits when the vision projector is missing', async () => {
+    const root = await folder(CREATE_FILES);
+    const load = vi.fn(async () => pipeline());
+    const host = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      loadImagePipeline: load,
+      imageMemory: roomy,
+    });
+    try {
+      const images = [{ b64_json: Buffer.from('picture').toString('base64') }];
+      const answer = await fetch(`${host.url}/v1/images/edits`, {
+        method: 'POST',
+        body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'x', images }),
+      });
+      expect(answer.status).toBe(400);
+      expect((await answer.json()).error.code).toBe('model_capability_mismatch');
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      await host.close();
+    }
+  });
+
   it('refuses a load that has too little free memory', async () => {
-    const root = await folder([...SHARED, ...CREATE]);
+    const root = await folder(CREATE_FILES);
     const load = vi.fn(async () => pipeline());
     const host = await createInferenceHost({
       modelsDir: root,
@@ -186,7 +1192,7 @@ describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an in
     try {
       const answer = await fetch(`${host.url}/v1/images/generations`, {
         method: 'POST',
-        body: JSON.stringify({ model: 'Qwen-Image-2512', prompt: 'x' }),
+        body: JSON.stringify({ model: 'Qwen-Image-2.1', prompt: 'x' }),
       });
       expect(answer.status).toBe(503);
       expect((await answer.json()).error.code).toBe('out_of_memory');
@@ -195,4 +1201,78 @@ describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an in
       await host.close();
     }
   });
+
+  it('serves create without reloading when a broken vision projector triggers create-only fallback, and reloads once fixed', async () => {
+    const root = await folder(ALL_FILES);
+    let projectorFixed = false;
+    const load = vi.fn(async () => {
+      const base = pipeline();
+      return projectorFixed ? base : { ...base, tasks: ['create'] as const };
+    });
+    const host = await createInferenceHost({
+      modelsDir: root,
+      port: 0,
+      disableStore: true,
+      loadImagePipeline: load,
+      imageMemory: roomy,
+    });
+    try {
+      const draw = (body: object, path = 'generations') =>
+        fetch(`${host.url}/v1/images/${path}`, { method: 'POST', body: JSON.stringify({ prompt: 'x', ...body }) });
+
+      expect((await draw({ model: 'Qwen-Image-2.1' })).status).toBe(200);
+      expect((await draw({ model: 'Qwen-Image-2.1' })).status).toBe(200);
+      expect(load).toHaveBeenCalledTimes(1);
+
+      const state = await (await fetch(`${host.url}/v1/images/state`)).json();
+      expect(state.resident).toMatchObject({ model: 'Qwen-Image-2.1', tasks: ['create'] });
+
+      const images = [{ b64_json: Buffer.from('picture').toString('base64') }];
+      const refused = await draw({ model: 'Qwen-Image-2.1', images }, 'edits');
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).error.code).toBe('model_capability_mismatch');
+      // Unchanged broken projector must not trigger a pointless reload loop.
+      expect(load).toHaveBeenCalledTimes(1);
+
+      // Replacing the projector file on disk allows edit to reload and succeed.
+      projectorFixed = true;
+      await writeFile(join(root, PROJECTOR), Buffer.concat([VALID_MMPROJ_GGUF, Buffer.alloc(64)]));
+      expect((await draw({ model: 'Qwen-Image-2.1', images }, 'edits')).status).toBe(200);
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it.runIf(process.platform === 'win32' || process.platform === 'linux')(
+    'gates image model discovery on CUDA availability on Windows and Linux',
+    async () => {
+      coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+        backend: 'cuda',
+        isUnifiedMemory: false,
+        totalMemoryBytes: 24 * GIB,
+      });
+      expect(runsImageModels()).toBe(true);
+
+      coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+        backend: 'cpu',
+        isUnifiedMemory: true,
+        totalMemoryBytes: 64 * GIB,
+      });
+      expect(runsImageModels()).toBe(false);
+
+      const root = await folder(ALL_FILES);
+      const host = await createInferenceHost({
+        modelsDir: root,
+        port: 0,
+        disableStore: true,
+        allowEmpty: true,
+      });
+      try {
+        expect(host.imageModels).toEqual([]);
+      } finally {
+        await host.close();
+      }
+    },
+  );
 });

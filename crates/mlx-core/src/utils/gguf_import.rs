@@ -972,7 +972,18 @@ pub fn read_gguf_tensors_consuming(
             None => None,
         },
     };
-    let slot_len = windows.iter().map(|w| w.len).max().unwrap_or(0);
+    let raw_slot_len = windows.iter().map(|w| w.len).max().unwrap_or(0);
+    // Round pinned staging slot size up to a 4 MiB bucket on multi-window loads
+    // (capped at `cfg.slot_bytes`) so MLX's `host_buffer_cache_` reuses staging
+    // buffers across companion / sequential GGUFs with slightly different window sizes.
+    const STAGING_BUCKET_BYTES: usize = 4 << 20;
+    let slot_len = if windows.len() > 1 && cfg.slot_bytes >= STAGING_BUCKET_BYTES {
+        raw_slot_len
+            .checked_next_multiple_of(STAGING_BUCKET_BYTES)
+            .map_or(raw_slot_len, |rounded| rounded.min(cfg.slot_bytes))
+    } else {
+        raw_slot_len
+    };
     for _ in 0..cfg.slots.max(1).min(windows.len()) {
         let (array, ptr, bytes) = MxArray::alloc_uninit(&[slot_len as i64], DType::Uint8)?;
         probe.alloc(bytes);
@@ -1087,9 +1098,9 @@ impl Run<'_, '_, '_> {
     }
 
     /// Promote finished `CpuKQuant` / `CpuAffine` tensors from window `w` to
-    /// CUDA device memory (`device >= 0`) within `self.budget`, releasing their
-    /// `device == -1` host buffers back into `host_buffer_cache_` for reuse by
-    /// subsequent windows.
+    /// CUDA device memory (`device >= 0`) within `self.budget` in a single
+    /// batched H2D sync, releasing their `device == -1` host buffers back into
+    /// `host_buffer_cache_` for reuse by subsequent windows.
     fn promote_finished_cpu_repacks(&mut self, w: usize) -> Result<()> {
         if !crate::accelerator::cuda_ops_available() || self.budget.is_exhausted() {
             return Ok(());
@@ -1097,11 +1108,24 @@ impl Run<'_, '_, '_> {
         let Some(indices) = self.last_window.get(w) else {
             return Ok(());
         };
+        if indices.is_empty() {
+            return Ok(());
+        }
+        // `indices` is strictly ascending (built by iterating `0..routes.len()`),
+        // so progressive `split_at_mut` gathers disjoint `&mut MxArray` refs with
+        // zero unsafe code and promotes all finished tensors in one batch sync.
+        let mut refs: Vec<&mut MxArray> = Vec::with_capacity(indices.len() * 3);
+        let mut rest = self.guard.states.as_mut_slice();
+        let mut base = 0usize;
         for &i in indices {
-            if self.budget.is_exhausted() {
-                break;
+            if i < base || i - base >= rest.len() {
+                continue;
             }
-            let state = &mut self.guard.states[i];
+            let (_, tail) = rest.split_at_mut(i - base);
+            let (head, next) = tail.split_at_mut(1);
+            rest = next;
+            base = i + 1;
+            let state = &mut head[0];
             if state.bands_left != 0 {
                 continue;
             }
@@ -1109,68 +1133,17 @@ impl Run<'_, '_, '_> {
                 dst: Some(repack), ..
             } = &mut state.dst
             {
-                let w_bytes = repack.weight.cuda_host_bytes() as u64;
-                let s_bytes = repack
-                    .scales
-                    .as_ref()
-                    .map_or(0, |s| s.cuda_host_bytes() as u64);
-                let b_bytes = repack
-                    .biases
-                    .as_ref()
-                    .map_or(0, |b| b.cuda_host_bytes() as u64);
-                let Some(total_bytes) = w_bytes
-                    .checked_add(s_bytes)
-                    .and_then(|v| v.checked_add(b_bytes))
-                else {
-                    continue;
-                };
-                if total_bytes == 0 || !self.budget.try_reserve(total_bytes) {
-                    continue;
+                refs.push(&mut repack.weight);
+                if let Some(scales) = repack.scales.as_mut() {
+                    refs.push(scales);
                 }
-                let mut allocated = 0u64;
-                let promote_part =
-                    |arr: &mut MxArray, bytes: u64, allocated: &mut u64| -> Result<bool> {
-                        if bytes == 0 {
-                            return Ok(true);
-                        }
-                        match arr.ensure_cuda_device() {
-                            Ok(Some(dev)) => {
-                                *arr = dev;
-                                *allocated = allocated.saturating_add(bytes);
-                                Ok(true)
-                            }
-                            Ok(None) => Ok(false),
-                            Err(err) => Err(err),
-                        }
-                    };
-                let step = (|| -> Result<bool> {
-                    if !promote_part(&mut repack.weight, w_bytes, &mut allocated)? {
-                        return Ok(false);
-                    }
-                    if let Some(scales) = repack.scales.as_mut()
-                        && !promote_part(scales, s_bytes, &mut allocated)?
-                    {
-                        return Ok(false);
-                    }
-                    if let Some(biases) = repack.biases.as_mut()
-                        && !promote_part(biases, b_bytes, &mut allocated)?
-                    {
-                        return Ok(false);
-                    }
-                    Ok(true)
-                })();
-                match step {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.budget.mark_exhausted();
-                        break;
-                    }
-                    Err(err) => {
-                        self.budget.release(total_bytes.saturating_sub(allocated));
-                        return Err(err);
-                    }
+                if let Some(biases) = repack.biases.as_mut() {
+                    refs.push(biases);
                 }
             }
+        }
+        if !refs.is_empty() {
+            MxArray::ensure_cuda_device_batch(&mut refs, self.budget);
         }
         Ok(())
     }
@@ -1741,56 +1714,9 @@ fn eval_lazy<'a>(arrays: impl Iterator<Item = &'a MxArray>) -> Result<()> {
     MxArray::eval_arrays_with_context(&batch, "GGUF import transform")
 }
 
-/// Promoted CUDA byte threshold before clearing MLX's host buffer cache.
-const CUDA_PROMOTE_FLUSH_BYTES: usize = 256 << 20;
-
-/// Promote a settled `device == -1` array to CUDA device memory (`device >= 0`)
-/// within `budget`, clearing MLX's host buffer cache and refreshing live VRAM
-/// every 256 MiB of promoted bytes so freed pinned-host buffers do not balloon
-/// peak RAM and external GPU allocations cannot erode the reserve.
-///
-/// Returns `Ok(true)` if the caller should continue checking later arrays, or
-/// `Ok(false)` if the CUDA device budget is exhausted and promotion should stop.
-fn promote_array_with_budget(
-    arr: &mut MxArray,
-    promoted_bytes: &mut usize,
-    budget: &CudaDeviceBudget,
-) -> Result<bool> {
-    if budget.is_exhausted() {
-        return Ok(false);
-    }
-    let host_bytes = arr.cuda_host_bytes();
-    if host_bytes == 0 {
-        return Ok(true);
-    }
-    let host_bytes_u64 = host_bytes as u64;
-    if !budget.try_reserve(host_bytes_u64) {
-        return Ok(!budget.is_exhausted());
-    }
-    match arr.ensure_cuda_device() {
-        Ok(Some(dev)) => {
-            *arr = dev;
-            *promoted_bytes = promoted_bytes.saturating_add(host_bytes);
-            if *promoted_bytes >= CUDA_PROMOTE_FLUSH_BYTES {
-                clear_cache();
-                *promoted_bytes = 0;
-                budget.refresh_from_free();
-            }
-            Ok(!budget.is_exhausted())
-        }
-        Ok(None) => {
-            budget.mark_exhausted();
-            Ok(false)
-        }
-        Err(err) => {
-            budget.release(host_bytes_u64);
-            Err(err)
-        }
-    }
-}
-
 /// Copy `views` into contiguous storage, evaluate every lazy array, and on CUDA
-/// promote any remaining pinned-host arrays to GPU device memory within `budget`.
+/// promote any remaining pinned-host arrays to GPU device memory within `budget`
+/// in bounded `<= 256 MiB` batched syncs.
 pub fn materialize(
     map: &mut HashMap<String, MxArray>,
     views: &HashSet<String>,
@@ -1804,12 +1730,8 @@ pub fn materialize(
     eval_lazy(map.values())?;
     if crate::accelerator::cuda_ops_available() {
         budget.refresh_from_free();
-        let mut promoted_bytes = 0usize;
-        for arr in map.values_mut() {
-            if !promote_array_with_budget(arr, &mut promoted_bytes, budget)? {
-                break;
-            }
-        }
+        let mut refs: Vec<&mut MxArray> = map.values_mut().collect();
+        MxArray::ensure_cuda_device_batch(&mut refs, budget);
     }
     Ok(())
 }
@@ -2091,12 +2013,8 @@ impl GgufPreload {
                 eval_lazy(shards.iter())?;
                 if crate::accelerator::cuda_ops_available() {
                     budget.refresh_from_free();
-                    let mut promoted_bytes = 0usize;
-                    for shard in &mut shards {
-                        if !promote_array_with_budget(shard, &mut promoted_bytes, &budget)? {
-                            break;
-                        }
-                    }
+                    let mut refs: Vec<&mut MxArray> = shards.iter_mut().collect();
+                    MxArray::ensure_cuda_device_batch(&mut refs, &budget);
                 }
                 Some((shards, rows_per_shard))
             }

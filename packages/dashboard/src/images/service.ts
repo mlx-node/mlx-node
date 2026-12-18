@@ -8,11 +8,18 @@
  */
 
 import { randomInt, randomUUID } from 'node:crypto';
+import type { Agent } from 'node:http';
 import { arch, totalmem } from 'node:os';
 import { join, relative, sep } from 'node:path';
 
-import { type CatalogPart, catalogPartTargets } from '@mlx-node/agent/catalog';
 import {
+  type CatalogGpuInfo,
+  type CatalogPart,
+  catalogPartSupportedOnHost,
+  catalogPartTargets,
+} from '@mlx-node/agent/catalog';
+import {
+  fileIdentityStamp,
   findImageFiles,
   IMAGE_MIN_MEMORY_GB,
   IMAGE_MODEL_NAMES,
@@ -31,7 +38,14 @@ import { safeReader, type EndpointReader, type InferenceEndpoint } from '../chat
 import { UNLOAD_MAX_MS } from '../chat/agent/select-model.js';
 import { imagesDir } from '../paths.js';
 import { moveToSystemTrash } from '../trash.js';
-import { type DrawProgress, drawPicture, ImageRunError, residentImageModel, unloadImageModel } from './engine.js';
+import {
+  createEngineAgent,
+  type DrawProgress,
+  drawPicture,
+  ImageRunError,
+  residentImageModel,
+  unloadImageModel,
+} from './engine.js';
 import { editSize, type PictureInfo, readPictureInfo } from './picture-file.js';
 import { ImageStore } from './store.js';
 import { ImageTimings } from './timings.js';
@@ -75,7 +89,9 @@ export interface ImagesServiceOptions {
   now?: () => number;
   randomSeed?: () => number;
   /** This computer. */
-  host?: { platform: NodeJS.Platform; arch: string; memoryBytes: number };
+  host?: { platform: NodeJS.Platform; arch: string; memoryBytes: number; gpu?: CatalogGpuInfo };
+  /** Async host GPU capability probe (used on non-darwin hosts when `host.gpu` is omitted). */
+  hostGpu?: () => Promise<CatalogGpuInfo | undefined>;
   /** A new run is in the line. */
   onBegan?: () => void;
   /** The line is empty, and at least one of its runs was saved or failed. A Stop that empties it tells nothing. */
@@ -133,8 +149,9 @@ export function partRoles(part: Pick<CatalogPart, 'files'>): ImageFileRole[] {
     const slash = file.lastIndexOf('/');
     const name = file.slice(slash + 1);
     const folder = slash === -1 ? '' : file.slice(0, slash);
-    if (folder === 'vae' || folder === 'tokenizer') roles.add(folder);
-    else if (name.startsWith('mmproj')) roles.add('visionProjector');
+    if (folder === 'vae') roles.add('vae');
+    else if (folder === 'tokenizer' || folder === 'processor') roles.add('tokenizer');
+    else if (name.toLowerCase().startsWith('mmproj')) roles.add('visionProjector');
     else {
       const role = imageFileRole(name);
       if (role !== undefined) roles.add(role);
@@ -144,7 +161,19 @@ export function partRoles(part: Pick<CatalogPart, 'files'>): ImageFileRole[] {
 }
 
 function checkSide(side: number): boolean {
-  return Number.isInteger(side) && side >= 16 && side <= MAX_SIDE && side % 16 === 0;
+  return Number.isInteger(side) && side >= 32 && side <= MAX_SIDE && side % 32 === 0;
+}
+
+/** Older paired clients (e.g. an un-upgraded iOS app) sent Qwen-Image-2512 multiples of 16 such as 1280x720 and 1328x1328. */
+function checkAcceptedSide(side: number): boolean {
+  return Number.isInteger(side) && side >= 32 && side <= MAX_SIDE && side % 16 === 0;
+}
+
+/** Keeps valid sizes as-is and snaps legacy (e.g. multiple-of-16) dimensions to valid multiples of 32. */
+function normalizeImageSize(width: number, height: number): { width: number; height: number } {
+  if (checkSide(width) && checkSide(height)) return { width, height };
+  const snap = (side: number): number => Math.min(MAX_SIDE, Math.max(32, Math.round(side / 32) * 32));
+  return { width: snap(width), height: snap(height) };
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -155,7 +184,8 @@ export class ImagesService {
   private readonly remoteEngine: () => boolean;
   private readonly now: () => number;
   private readonly randomSeed: () => number;
-  private readonly host: { platform: NodeJS.Platform; arch: string; memoryBytes: number };
+  private readonly host: { platform: NodeJS.Platform; arch: string; memoryBytes: number; gpu?: CatalogGpuInfo };
+  private readonly hostGpu: (() => Promise<CatalogGpuInfo | undefined>) | undefined;
   private readonly store: ImageStore;
   private readonly onBegan: ImagesServiceOptions['onBegan'];
   private readonly onEnded: ImagesServiceOptions['onEnded'];
@@ -171,6 +201,7 @@ export class ImagesService {
   private tally: { saved: number; failed: number; startedAt: number; fromPeer: boolean } | null = null;
   private readonly listeners = new Set<(event: ImagesEvent) => void>();
   private loading: Promise<void> | null = null;
+  private engineAgent: Agent | null = null;
   private closed = false;
 
   constructor(options: ImagesServiceOptions) {
@@ -180,6 +211,7 @@ export class ImagesService {
     this.now = options.now ?? Date.now;
     this.randomSeed = options.randomSeed ?? (() => randomInt(2 ** 32));
     this.host = options.host ?? { platform: process.platform, arch: arch(), memoryBytes: totalmem() };
+    this.hostGpu = options.hostGpu;
     this.onBegan = options.onBegan;
     this.onEnded = options.onEnded;
     this.store = new ImageStore({
@@ -191,33 +223,59 @@ export class ImagesService {
 
   async state(): Promise<ImagesState> {
     await this.load();
-    const [changed, endpoint, files] = await Promise.all([
+    const [changed, endpoint, files, gpu] = await Promise.all([
       this.store.refresh(),
       this.endpoint(),
       findImageFiles(this.modelsDir),
+      this.resolveGpu(),
     ]);
     if (changed) this.emit({ images: true });
-    const resident = endpoint === null ? null : await residentImageModel(endpoint, ENGINE_STATE_MAX_MS);
-    const parts = catalogPartTargets(this.host.platform).map(({ slug, part }) => ({ slug, part }));
+    const [resident, diskProjectorStamp] = await Promise.all([
+      endpoint === null
+        ? Promise.resolve(null)
+        : residentImageModel(endpoint, ENGINE_STATE_MAX_MS, this.getEngineAgent()),
+      fileIdentityStamp(files.visionProjector),
+    ]);
+    // Only mask edit capability when the exact projector currently on disk is the one whose native
+    // load failed. If create-only was loaded before installing a projector—or after replacing a broken
+    // projector—the new on-disk projector immediately re-enables editing so the next edit reloads.
+    const editDegraded =
+      resident !== null &&
+      resident.model === IMAGE_MODEL_NAMES.edit &&
+      resident.failedProjector !== null &&
+      diskProjectorStamp === resident.failedProjector;
+    const effectiveFiles: ImageFiles = editDegraded ? { ...files, visionProjector: undefined } : files;
+    const parts = catalogPartTargets(this.host.platform)
+      .filter(({ part }) => catalogPartSupportedOnHost(part, this.host.platform, gpu, this.host.memoryBytes))
+      .map(({ slug, part }) => ({ slug, part }));
     const model = (task: ImageTask): ImageModelState => {
-      const missing = missingImageRoles(task, files);
+      const missing = missingImageRoles(task, effectiveFiles);
+      const loaded =
+        missing.length === 0 &&
+        resident !== null &&
+        resident.model === IMAGE_MODEL_NAMES[task] &&
+        (resident.tasks === null || resident.tasks.includes(task));
       return {
         task,
         name: IMAGE_MODEL_NAMES[task],
         ready: missing.length === 0,
-        loaded: resident === IMAGE_MODEL_NAMES[task],
+        loaded,
         missing: parts
           .filter(({ part }) => part.tasks.includes(task) && partRoles(part).some((role) => missing.includes(role)))
           .map(({ slug }) => slug),
       };
     };
+    const usableMemoryBytes =
+      this.host.platform !== 'darwin' && gpu?.backend === 'cuda' && !gpu.isUnifiedMemory
+        ? gpu.totalMemoryBytes
+        : this.host.memoryBytes;
     return {
       engineRunning: endpoint !== null,
-      supported: this.supported(),
+      supported: this.supported(gpu),
       minMemoryGb: IMAGE_MIN_MEMORY_GB,
-      memoryGb: Math.round(this.host.memoryBytes / GIB),
+      memoryGb: Math.round(usableMemoryBytes / GIB),
       models: { create: model('create'), edit: model('edit') },
-      parts: parts.map(({ slug, part }) => this.partState(slug, part, files)),
+      parts: parts.map(({ slug, part }) => this.partState(slug, part, effectiveFiles)),
       timings: this.timings.all(),
       images: this.store.list(),
       ...this.line(),
@@ -342,6 +400,8 @@ export class ImagesService {
     if (this.closed) return;
     this.closed = true;
     this.listeners.clear();
+    this.engineAgent?.destroy();
+    this.engineAgent = null;
     const left = [...this.runs, ...this.failed].flatMap((item) => item.request.sourceIds);
     for (const run of this.runs) run.controller.abort(new Error(CLOSING));
     this.runs = [];
@@ -353,6 +413,10 @@ export class ImagesService {
     }
   }
 
+  private getEngineAgent(): Agent {
+    return (this.engineAgent ??= createEngineAgent());
+  }
+
   private load(): Promise<void> {
     return (this.loading ??= Promise.all([
       this.store.load(),
@@ -360,9 +424,26 @@ export class ImagesService {
     ]).then(() => {}));
   }
 
-  private supported(): boolean {
+  private async resolveGpu(): Promise<CatalogGpuInfo | undefined> {
+    if (this.host.gpu !== undefined) return this.host.gpu;
+    if (this.host.platform === 'darwin' || this.hostGpu === undefined) return undefined;
+    try {
+      return await this.hostGpu();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private supported(gpu: CatalogGpuInfo | undefined = this.host.gpu): boolean {
     const { platform, arch: cpu, memoryBytes } = this.host;
-    return platform === 'darwin' && cpu === 'arm64' && memoryBytes >= IMAGE_MIN_MEMORY_GB * GIB;
+    if (platform === 'darwin') {
+      return cpu === 'arm64' && memoryBytes >= IMAGE_MIN_MEMORY_GB * GIB;
+    }
+    if ((platform === 'win32' || platform === 'linux') && gpu?.backend === 'cuda') {
+      const usableBytes = gpu.isUnifiedMemory ? memoryBytes : gpu.totalMemoryBytes;
+      return usableBytes >= IMAGE_MIN_MEMORY_GB * GIB;
+    }
+    return false;
   }
 
   private async endpoint(): Promise<InferenceEndpoint | null> {
@@ -416,9 +497,10 @@ export class ImagesService {
   }
 
   private async requireModel(task: ImageTask): Promise<void> {
-    if (!this.supported()) {
+    const gpu = await this.resolveGpu();
+    if (!this.supported(gpu)) {
       throw ApiError.conflict(
-        `Picture models need a Mac with Apple silicon and at least ${IMAGE_MIN_MEMORY_GB} GB of memory.`,
+        `Picture models need Apple silicon or an NVIDIA CUDA GPU with at least ${IMAGE_MIN_MEMORY_GB} GB of memory.`,
       );
     }
     const missing = missingImageRoles(task, await findImageFiles(this.modelsDir));
@@ -429,15 +511,15 @@ export class ImagesService {
   private draft(input: ImageRunInput): Draft {
     if (input.variationOf !== undefined) return this.variation(input.variationOf);
     if (input.prompt.trim() === '') throw ApiError.badRequest('Write what the picture shows.');
-    const leaveOut = input.speed === 'fine' ? (input.leaveOut ?? '') : '';
+    const leaveOut = (input.leaveOut ?? '').trim();
     if (utf8Bytes(input.prompt) > MAX_PROMPT_BYTES || utf8Bytes(leaveOut) > MAX_PROMPT_BYTES) {
       throw ApiError.badRequest('The text is too long.');
     }
     if (input.seed !== undefined && (!Number.isSafeInteger(input.seed) || input.seed < 0)) {
       throw ApiError.badRequest('The seed is a whole number from 0.');
     }
-    if (input.size !== undefined && !(checkSide(input.size.width) && checkSide(input.size.height))) {
-      throw ApiError.badRequest(`Each side is a multiple of 16, from 16 to ${MAX_SIDE}.`);
+    if (input.size !== undefined && !(checkAcceptedSide(input.size.width) && checkAcceptedSide(input.size.height))) {
+      throw ApiError.badRequest(`Each side is a multiple of 32, from 32 to ${MAX_SIDE}.`);
     }
     if (input.sources.length > MAX_EDIT_IMAGES) {
       throw ApiError.badRequest(`An edit can use at most ${MAX_EDIT_IMAGES} pictures.`);
@@ -445,7 +527,9 @@ export class ImagesService {
     const sources = this.checkSources(input.sources);
     const last = sources.at(-1);
     const shape = last === undefined ? null : typeof last === 'string' ? this.store.get(last)! : last.info;
-    const size = input.size ?? (shape === null ? { width: DEFAULT_SIDE, height: DEFAULT_SIDE } : editSize(shape));
+    const requestedSize =
+      input.size === undefined ? undefined : normalizeImageSize(input.size.width, input.size.height);
+    const size = requestedSize ?? (shape === null ? { width: DEFAULT_SIDE, height: DEFAULT_SIDE } : editSize(shape));
     const task = sources.length === 0 ? 'create' : 'edit';
     return {
       request: {
@@ -471,6 +555,7 @@ export class ImagesService {
     if (!image.sourceIds.every((source) => this.store.get(source) !== undefined)) {
       throw ApiError.badRequest(SOURCE_GONE);
     }
+    const size = normalizeImageSize(image.width, image.height);
     return {
       request: {
         task: image.sourceIds.length === 0 ? 'create' : 'edit',
@@ -479,8 +564,8 @@ export class ImagesService {
         leaveOut: image.leaveOut,
         speed: image.speed ?? 'fast',
         seed: this.randomSeed(),
-        width: image.width,
-        height: image.height,
+        width: size.width,
+        height: size.height,
         sendSize: true,
       },
       sources: image.sourceIds,
@@ -609,20 +694,20 @@ export class ImagesService {
       const endpoint = await this.endpointOrThrow().catch((error: unknown) => {
         throw new ImageRunError('engine_off', errorText(error));
       });
-      const images: Buffer[] = [];
-      for (const id of request.sourceIds) {
-        const source = await this.store.read(id, 'full');
-        if (source === null) throw new ImageRunError('source_missing', SOURCE_GONE);
-        images.push(source.bytes);
-      }
+      const images = await Promise.all(
+        request.sourceIds.map(async (id) => {
+          const source = await this.store.read(id, 'full');
+          if (source === null) throw new ImageRunError('source_missing', SOURCE_GONE);
+          return source.bytes;
+        }),
+      );
       const picture = await drawPicture(
         endpoint,
         {
           task: request.task,
           model: IMAGE_MODEL_NAMES[request.task],
           prompt: request.prompt,
-          // The engine guides a fine picture only when there is something to leave out.
-          ...(request.speed === 'fine' ? { negativePrompt: request.leaveOut || ' ' } : {}),
+          ...(request.leaveOut !== '' ? { negativePrompt: request.leaveOut } : {}),
           ...(request.sendSize ? { size: { width: request.width, height: request.height } } : {}),
           speed: request.speed,
           seed: request.seed,

@@ -327,6 +327,30 @@ impl MxArray {
             Self::eval_arrays_with_context(arrays, context)
         }
     }
+
+    /// Single-stream GPU materialization barrier to break lazy graph growth between
+    /// blocks/layers while propagating any native C++ exception with `context` attached.
+    ///
+    /// Safe for non-blocking `async_eval` on BOTH Metal and CUDA **provided** every op
+    /// feeding `arrays` executes exclusively on `default_stream(Device::gpu)` (no
+    /// cross-stream or CPU-stream fences): in that single-stream regime, MLX-CUDA's
+    /// `mlx::core::async_eval` uses native `CopyableCudaEvent` (`signal_value = 1`) and
+    /// never touches `cu::AtomicEvent::wait`. Falls back to synchronous
+    /// [`Self::eval_arrays_with_context`] on CPU-only hosts.
+    pub fn flush_single_stream_gpu_barrier_with_context(
+        arrays: &[&MxArray],
+        context: &str,
+    ) -> Result<()> {
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available()
+        {
+            Self::async_eval_arrays_with_context(arrays, context)
+        } else {
+            Self::eval_arrays_with_context(arrays, context)
+        }
+    }
 }
 
 #[napi]
@@ -697,17 +721,28 @@ impl MxArray {
         }
     }
     /// Extract raw uint8 values from uint8 arrays.
-    /// Used by SafeTensors writer for MXFP8 scales (E8M0 format).
+    /// Used by SafeTensors writer for MXFP8 scales (E8M0 format) and image readback.
     #[cfg_attr(any(test, feature = "test-hooks"), track_caller)]
     pub fn to_uint8(&self) -> Result<Vec<u8>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
-        let mut buffer = vec![0u8; len];
+        let mut buffer: Vec<u8> = Vec::with_capacity(len);
         #[cfg(any(test, feature = "test-hooks"))]
         let watch = host_waits::begin("to_uint8", &[self.handle.0]);
-        let ok = unsafe { sys::mlx_array_to_uint8(self.handle.0, buffer.as_mut_ptr(), len) };
+        let ok = unsafe {
+            sys::mlx_array_to_uint8(
+                self.handle.0,
+                buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
+                len,
+            )
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         host_waits::end(watch);
         if ok {
+            // SAFETY: `mlx_array_to_uint8` returns `true` only after verifying `size == len`
+            // and initializing all `len` bytes in `buffer`.
+            unsafe {
+                buffer.set_len(len);
+            }
             Ok(buffer)
         } else {
             Err(Error::from_reason(

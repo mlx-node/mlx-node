@@ -57,10 +57,6 @@ inline bfloat q4_t64_silu_div4_bf16(float v) {
   return bfloat(float(scaled) * float(q4_t64_sigmoid_bf16(scaled)));
 }
 
-inline bfloat q4_t64_swiglu_bf16(bfloat gate, float up) {
-  return bfloat(float(bfloat(float(q4_t64_sigmoid_bf16(gate)) * float(gate))) * float(bfloat(up)));
-}
-
 inline bfloat q4_t64_bias_bf16(float v, bfloat bias) {
   return bfloat(v + float(bias));
 }
@@ -74,6 +70,12 @@ inline bfloat q4_t64_bias_gelu_approx_bf16(float v, bfloat bias) {
   return q4_t64_gelu_approx_bf16(v + float(bias));
 }
 #pragma clang fp contract(fast)
+
+// Fast FP32 SiLU SwiGLU epilogue (single BF16 cast, avoids precise::exp/divide + 7 BF16 round-trips).
+inline bfloat q4_t64_swiglu_bf16(bfloat gate, float up) {
+  const float g = float(gate);
+  return bfloat((g / (1.0f + metal::fast::exp2(-g * 1.4426950408889634f))) * up);
+}
 
 template <uint Ep>
 struct Q4T64ScalarEp;
@@ -1922,23 +1924,26 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
     // Apply optional 1D bias directly into FP32 `cf` once before epilogue/store.
     // Bit-exact with `q4_t64_bias_bf16` / `q4_t64_bias_gelu_approx_bf16` while keeping
     // bias registers dead during GELU/store and eliminating duplicate GELU code paths.
-    if ((p.epilogue & QWEN4_T64_FLAG_HAS_BIAS) != 0u) {
-      const float4 b_lo = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run)));
-      const float4 b_hi = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run + 16u)));
+    // Guarded against `QWEN4_TILED64_EP_SWIGLU` where `aux` is the `[M, N]` BF16 gate tensor.
+    if constexpr (Ep != QWEN4_TILED64_EP_SWIGLU) {
+      if ((p.epilogue & QWEN4_T64_FLAG_HAS_BIAS) != 0u) {
+        const float4 b_lo = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run)));
+        const float4 b_hi = float4(*reinterpret_cast<const device bfloat4*>(aux + ulong(n_run + 16u)));
 #pragma unroll
-      for (uint i = 0u; i < kT64I8RowFrags; ++i) {
+        for (uint i = 0u; i < kT64I8RowFrags; ++i) {
 #pragma unroll
-        for (uint r = 0u; r < 2u; ++r) {
-          const uint eb0 = r * 4u;
-          const uint eb1 = 8u + r * 4u;
-          cf[i][eb0 + 0u] += b_lo.x;
-          cf[i][eb0 + 1u] += b_lo.y;
-          cf[i][eb0 + 2u] += b_lo.z;
-          cf[i][eb0 + 3u] += b_lo.w;
-          cf[i][eb1 + 0u] += b_hi.x;
-          cf[i][eb1 + 1u] += b_hi.y;
-          cf[i][eb1 + 2u] += b_hi.z;
-          cf[i][eb1 + 3u] += b_hi.w;
+          for (uint r = 0u; r < 2u; ++r) {
+            const uint eb0 = r * 4u;
+            const uint eb1 = 8u + r * 4u;
+            cf[i][eb0 + 0u] += b_lo.x;
+            cf[i][eb0 + 1u] += b_lo.y;
+            cf[i][eb0 + 2u] += b_lo.z;
+            cf[i][eb0 + 3u] += b_lo.w;
+            cf[i][eb1 + 0u] += b_hi.x;
+            cf[i][eb1 + 1u] += b_hi.y;
+            cf[i][eb1 + 2u] += b_hi.z;
+            cf[i][eb1 + 3u] += b_hi.w;
+          }
         }
       }
     }
@@ -2001,6 +2006,7 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
         float rmax = 0.0f;
         uint rnf = 0u;
         if (m < M) {
+          const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
           bfloat4 bv0;
           bfloat4 bv1;
           if constexpr (Ep == QWEN4_TILED64_EP_BIAS_GELU_APPROX) {
@@ -2014,6 +2020,19 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
                 q4_t64_gelu_approx_bf16(cf[i][eb1 + 1u]),
                 q4_t64_gelu_approx_bf16(cf[i][eb1 + 2u]),
                 q4_t64_gelu_approx_bf16(cf[i][eb1 + 3u]));
+          } else if constexpr (Ep == QWEN4_TILED64_EP_SWIGLU) {
+            const bfloat4 g0 = *reinterpret_cast<const device bfloat4*>(aux + o0);
+            const bfloat4 g1 = *reinterpret_cast<const device bfloat4*>(aux + o0 + 16ul);
+            bv0 = bfloat4(
+                q4_t64_swiglu_bf16(g0.x, cf[i][eb0 + 0u]),
+                q4_t64_swiglu_bf16(g0.y, cf[i][eb0 + 1u]),
+                q4_t64_swiglu_bf16(g0.z, cf[i][eb0 + 2u]),
+                q4_t64_swiglu_bf16(g0.w, cf[i][eb0 + 3u]));
+            bv1 = bfloat4(
+                q4_t64_swiglu_bf16(g1.x, cf[i][eb1 + 0u]),
+                q4_t64_swiglu_bf16(g1.y, cf[i][eb1 + 1u]),
+                q4_t64_swiglu_bf16(g1.z, cf[i][eb1 + 2u]),
+                q4_t64_swiglu_bf16(g1.w, cf[i][eb1 + 3u]));
           } else {
             bv0 = bfloat4(
                 bfloat(cf[i][eb0 + 0u]),
@@ -2027,7 +2046,6 @@ __attribute__((always_inline)) inline void q4_t64_prefill_int8_nax_bm64_impl(
                 bfloat(cf[i][eb1 + 3u]));
           }
           if (emit_bf16) {
-            const ulong o0 = ulong(m) * ulong(N) + ulong(n_run);
             *reinterpret_cast<device bfloat4*>(y + o0) = bv0;
             *reinterpret_cast<device bfloat4*>(y + o0 + 16ul) = bv1;
           }
@@ -2166,8 +2184,9 @@ qwen4_repack_q8_to_tiled64(
   meta[idx] = scales[ulong(n) * ulong(G) + ulong(g)];
 }
 
-// Per-64 symmetric INT8 activation quantizer (exact Splash `int8_activations.h` rule).
-// Grid: (K / 64, M_pad / 4, 1), TG: (32, 4, 1) = 128 threads.
+// Vectorized per-64 symmetric INT8 activation quantizer (exact Splash `int8_activations.h` rule).
+// 4 lanes per 64-element group (16B uint4 loads/stores: 8 groups/SG, 4 rows/TG).
+// Grid: (((K / 64) + 7) / 8, M_pad / 4, 1), TG: (32, 4, 1) = 128 threads.
 [[kernel, max_total_threads_per_threadgroup(128)]] void
 qwen4_tiled64_int8_quantize(
     const device bfloat* x [[buffer(0)]],
@@ -2177,43 +2196,81 @@ qwen4_tiled64_int8_quantize(
     uint2 group [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint g64 = group.x;
+  const uint num_g64 = p.K >> 6u;
+  const uint g64 = group.x * 8u + (lane >> 2u);
   const uint m = group.y * 4u + sg;
-  if (g64 >= (p.K >> 6u) || m >= p.M_pad) {
+  if (g64 >= num_g64 || m >= p.M_pad) {
     return;
   }
 
+  const uint sub = lane & 3u;
+  const bool is_leader = (sub == 0u);
   const ulong row_base = ulong(m) * ulong(p.K) + ulong(g64) * 64ul;
   device uint* sa_out =
       reinterpret_cast<device uint*>(x_sa) + ulong(g64) * ulong(p.M_pad);
 
   if (m >= p.M) {
-    xq[row_base + ulong(lane)] = int8_t(0);
-    xq[row_base + 32ul + ulong(lane)] = int8_t(0);
-    if (lane == 0u) {
+    *reinterpret_cast<device uint4*>(xq + row_base + ulong(sub) * 16ul) = uint4(0u);
+    if (is_leader) {
       sa_out[m] = 0u;
     }
     return;
   }
 
-  const bfloat b0 = x[row_base + ulong(lane)];
-  const bfloat b1 = x[row_base + 32ul + ulong(lane)];
-  const bool nf0 = (as_type<ushort>(b0) & ushort(0x7f80u)) == ushort(0x7f80u);
-  const bool nf1 = (as_type<ushort>(b1) & ushort(0x7f80u)) == ushort(0x7f80u);
-  const float f0 = float(b0);
-  const float f1 = float(b1);
-  const float ax = max(nf0 ? 0.0f : fabs(f0), nf1 ? 0.0f : fabs(f1));
-  const float amax = simd_max(ax);
-  const bool any_nf = simd_any(nf0 || nf1);
-  const bool coded = (!any_nf) && (amax > 0x1p-100f);
-  const float scale = coded ? metal::precise::divide(amax, 127.0f) : 0.0f;
-  const float inv = coded ? metal::precise::divide(127.0f, amax) : 0.0f;
-  const int q0 = coded ? int(clamp(rint(f0 * inv), -127.0f, 127.0f)) : 0;
-  const int q1 = coded ? int(clamp(rint(f1 * inv), -127.0f, 127.0f)) : 0;
+  const device uint4* x4 =
+      reinterpret_cast<const device uint4*>(x + row_base + ulong(sub) * 16ul);
+  const uint4 v0 = x4[0];
+  const uint4 v1 = x4[1];
 
-  xq[row_base + ulong(lane)] = int8_t(q0);
-  xq[row_base + 32ul + ulong(lane)] = int8_t(q1);
-  if (lane == 0u) {
+  const ushort4 u0 = as_type<ushort4>(v0.xy);
+  const ushort4 u1 = as_type<ushort4>(v0.zw);
+  const ushort4 u2 = as_type<ushort4>(v1.xy);
+  const ushort4 u3 = as_type<ushort4>(v1.zw);
+  const bool4 nf0 = (u0 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+  const bool4 nf1 = (u1 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+  const bool4 nf2 = (u2 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+  const bool4 nf3 = (u3 & ushort4(0x7f80u)) == ushort4(0x7f80u);
+
+  const float4 f0 = float4(as_type<bfloat4>(v0.xy));
+  const float4 f1 = float4(as_type<bfloat4>(v0.zw));
+  const float4 f2 = float4(as_type<bfloat4>(v1.xy));
+  const float4 f3 = float4(as_type<bfloat4>(v1.zw));
+
+  const float4 a0 = select(fabs(f0), float4(0.0f), nf0);
+  const float4 a1 = select(fabs(f1), float4(0.0f), nf1);
+  const float4 a2 = select(fabs(f2), float4(0.0f), nf2);
+  const float4 a3 = select(fabs(f3), float4(0.0f), nf3);
+  const float4 am = max(max(a0, a1), max(a2, a3));
+  float amax = max(max(am.x, am.y), max(am.z, am.w));
+  uint nf_lane = (any(nf0) || any(nf1) || any(nf2) || any(nf3)) ? 1u : 0u;
+
+  amax = max(amax, simd_shuffle_xor(amax, 1));
+  amax = max(amax, simd_shuffle_xor(amax, 2));
+  nf_lane |= simd_shuffle_xor(nf_lane, 1);
+  nf_lane |= simd_shuffle_xor(nf_lane, 2);
+
+  const bool any_nf = (nf_lane != 0u);
+  const bool coded = (!any_nf) && (amax > 0x1p-100f);
+  const float inv = simd_shuffle(
+      (is_leader && coded) ? metal::precise::divide(127.0f, amax) : 0.0f,
+      ushort(lane & ~3u));
+
+  uint4 packed = uint4(0u);
+  if (coded) {
+    const int4 i0 = int4(clamp(rint(f0 * inv), -127.0f, 127.0f));
+    const int4 i1 = int4(clamp(rint(f1 * inv), -127.0f, 127.0f));
+    const int4 i2 = int4(clamp(rint(f2 * inv), -127.0f, 127.0f));
+    const int4 i3 = int4(clamp(rint(f3 * inv), -127.0f, 127.0f));
+    packed = uint4(
+        as_type<uint>(char4(i0)),
+        as_type<uint>(char4(i1)),
+        as_type<uint>(char4(i2)),
+        as_type<uint>(char4(i3)));
+  }
+
+  *reinterpret_cast<device uint4*>(xq + row_base + ulong(sub) * 16ul) = packed;
+  if (is_leader) {
+    const float scale = coded ? metal::precise::divide(amax, 127.0f) : 0.0f;
     sa_out[m] = any_nf ? 0x7fc00000u : as_type<uint>(scale);
   }
 }
@@ -2584,6 +2641,41 @@ qwen4_tiled64_q8_prefill_int8_nax_bm64_lora_gelu_i8out_bf16(
       sg,
       lora_h,
       lora_up,
+      out_xq,
+      out_x_sa,
+      tg_amax);
+}
+
+// Regime 3E: Splash INT8-Act Prefill BM=64 + Fused SwiGLU (`silu(gate) * up`) +
+// INT8 `(out_xq, out_x_sa)` emission (512 B TG, 1 barrier, optional BF16 `y`).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_tiled64_q8_prefill_int8_nax_bm64_swiglu_i8out_bf16(
+    const device int8_t* xq [[buffer(0)]],
+    const device float* x_sa [[buffer(1)]],
+    const device uchar* plane0 [[buffer(2)]],
+    const device half* meta [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    const device bfloat* aux [[buffer(5)]],
+    constant Qwen4Tiled64LinearParams& p [[buffer(6)]],
+    device int8_t* out_xq [[buffer(9)]],
+    device float* out_x_sa [[buffer(10)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_amax[2][2][32];
+  q4_t64_prefill_int8_nax_bm64_impl<QWEN4_TILED64_EP_SWIGLU, false, true>(
+      xq,
+      x_sa,
+      plane0,
+      meta,
+      y,
+      aux,
+      p,
+      group,
+      lane,
+      sg,
+      nullptr,
+      nullptr,
       out_xq,
       out_x_sa,
       tg_amax);

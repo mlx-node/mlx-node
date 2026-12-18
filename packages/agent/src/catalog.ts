@@ -696,65 +696,53 @@ export interface CatalogPart {
   /** The picture models that load it. */
   tasks: readonly CatalogPartTask[];
   platforms?: readonly NodeJS.Platform[];
+  /**
+   * Minimum CUDA device memory in GiB required on non-macOS hosts.
+   * When set, non-darwin hosts offer this part only when the detected runtime backend is `'cuda'`
+   * with at least `minGpuMemoryGb * GIB` bytes of usable memory (failing closed otherwise).
+   */
+  minGpuMemoryGb?: number;
 }
 
-/** The downloads of the picture models, the files of each model before the files both share. */
+/** The downloads of the picture model: transformer, text encoder and decoder. */
 export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
   {
-    label: 'Qwen-Image-2512',
-    hfRepo: 'unsloth/Qwen-Image-2512-GGUF',
-    files: ['qwen-image-2512-Q6_K.gguf'],
-    sizeBytes: 17_948_936_736,
-    tasks: ['create'],
-    platforms: ['darwin'],
-  },
-  {
-    label: 'Fast speed for Qwen-Image-2512',
-    hfRepo: 'lightx2v/Qwen-Image-2512-Lightning',
-    files: ['Qwen-Image-2512-Lightning-4steps-V1.0-bf16.safetensors'],
-    sizeBytes: 849_608_296,
-    tasks: ['create'],
-    platforms: ['darwin'],
-  },
-  {
-    label: 'Qwen-Image-Edit-2511',
-    hfRepo: 'unsloth/Qwen-Image-Edit-2511-GGUF',
-    files: ['qwen-image-edit-2511-Q6_K.gguf'],
-    sizeBytes: 17_947_757_152,
-    tasks: ['edit'],
-    platforms: ['darwin'],
-  },
-  {
-    label: 'Fast speed for Qwen-Image-Edit-2511',
-    hfRepo: 'lightx2v/Qwen-Image-Edit-2511-Lightning',
-    files: ['Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors'],
-    sizeBytes: 849_608_296,
-    tasks: ['edit'],
-    platforms: ['darwin'],
+    label: 'Qwen-Image-2.1',
+    hfRepo: 'unsloth/Qwen-Image-2.1-GGUF',
+    files: ['qwen-image-2.1-Q8_0.gguf'],
+    sizeBytes: 7_640_860_384,
+    tasks: ['create', 'edit'],
+    platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
   },
   {
     label: 'Text encoder',
-    hfRepo: 'unsloth/Qwen2.5-VL-7B-Instruct-GGUF',
-    files: ['Qwen2.5-VL-7B-Instruct-Q6_K.gguf', 'mmproj-BF16.gguf'],
-    sizeBytes: 6_254_197_632 + 1_354_163_040,
+    hfRepo: 'unsloth/Qwen3-VL-8B-Instruct-GGUF',
+    files: ['Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', 'mmproj-BF16.gguf'],
+    sizeBytes: 5_148_699_488 + 1_162_569_280,
     tasks: ['create', 'edit'],
-    platforms: ['darwin'],
+    platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
   },
   {
     label: 'Picture decoder and tokenizer',
-    hfRepo: 'Qwen/Qwen-Image-2512',
+    hfRepo: 'Qwen/Qwen-Image-2.1',
     files: [
       'vae/config.json',
       'vae/diffusion_pytorch_model.safetensors',
-      'tokenizer/vocab.json',
-      'tokenizer/merges.txt',
-      'tokenizer/tokenizer_config.json',
-      'tokenizer/special_tokens_map.json',
-      'tokenizer/added_tokens.json',
+      'transformer/config.json',
+      'scheduler/scheduler_config.json',
+      'processor/vocab.json',
+      'processor/merges.txt',
+      'processor/tokenizer.json',
+      'processor/tokenizer_config.json',
+      'processor/special_tokens_map.json',
+      'processor/added_tokens.json',
     ],
-    sizeBytes: 253_806_966,
+    sizeBytes: 1_350_989_512,
     tasks: ['create', 'edit'],
-    platforms: ['darwin'],
+    platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
   },
 ];
 
@@ -954,11 +942,46 @@ export function catalogTargets(platform: NodeJS.Platform = process.platform): Ca
   return targets;
 }
 
-/** The downloads of the picture models that `platform` supports, in the order of {@link IMAGE_PART_CATALOG}. */
+/**
+ * Whether a picture model part is supported on a host with `platform`, optional `gpu` capabilities, and optional
+ * `totalMemBytes`.
+ *
+ * On non-darwin platforms, a part declaring {@link CatalogPart.minGpuMemoryGb} fails closed: it is supported only
+ * when `gpu` reports `backend === 'cuda'` with at least `minGpuMemoryGb * GIB` bytes of usable memory (host RAM
+ * when `gpu.isUnifiedMemory` is true and `totalMemBytes` is supplied, else `gpu.totalMemoryBytes`).
+ */
+export function catalogPartSupportedOnHost(
+  part: Pick<CatalogPart, 'platforms' | 'minGpuMemoryGb'>,
+  platform: NodeJS.Platform = process.platform,
+  gpu?: CatalogGpuInfo,
+  totalMemBytes?: number,
+): boolean {
+  if (!catalogSupportedOnPlatform(part, platform)) return false;
+  if (part.minGpuMemoryGb !== undefined && platform !== 'darwin') {
+    if (gpu?.backend !== 'cuda') return false;
+    const usableBytes =
+      gpu.isUnifiedMemory === true && totalMemBytes !== undefined ? totalMemBytes : gpu.totalMemoryBytes;
+    return usableBytes >= part.minGpuMemoryGb * GIB;
+  }
+  return true;
+}
+
+/**
+ * The downloads of the picture models that `platform` (and optional `gpu` / host memory) supports, in the order of
+ * {@link IMAGE_PART_CATALOG}. When `gpu` is supplied, non-darwin hosts filter out parts whose CUDA requirements are
+ * not met; when omitted, platform support alone is checked (matching {@link catalogTargets} /
+ * {@link catalogTargetForSlug} allowlist semantics).
+ */
 export function catalogPartTargets(
   platform: NodeJS.Platform = process.platform,
+  gpu?: CatalogGpuInfo,
+  totalMemBytes?: number,
 ): Extract<CatalogTarget, { kind: 'part' }>[] {
-  return IMAGE_PART_CATALOG.filter((part) => catalogSupportedOnPlatform(part, platform)).map((part) => ({
+  return IMAGE_PART_CATALOG.filter((part) =>
+    gpu === undefined
+      ? catalogSupportedOnPlatform(part, platform)
+      : catalogPartSupportedOnHost(part, platform, gpu, totalMemBytes),
+  ).map((part) => ({
     kind: 'part',
     slug: catalogPartSlug(part),
     part,

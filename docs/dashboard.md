@@ -347,7 +347,7 @@ Fifteen routes. Eleven sit in the sidebar (`⌘1`…`⌘9` jump to the first nin
 | ------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/`                       | Overview       | Live engine panel and health list; token activity (five lifetime tiles and a 53-week day grid, see [Token activity](#token-activity)); "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                                                                                                                                | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/token-activity`, `/metrics/turns`, `/models`, `/cache`, `/downloads`                                      |
 | `/chat`                   | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work)                                                                                                        | `/chat/*` routes, the Chat host and conversation streams, live channel                                                                                                       |
-| `/images`                 | Images         | Draws pictures with Qwen-Image-2512 and changes them with Qwen-Image-Edit-2511: the gallery by day, one prompt box, the picture that is drawn now at each step, a picture with its versions, Compare, the model downloads. `?picture=<id>` opens a picture, `?drawing=<run>` a run. See [Images](#images)                                                                                                                                     | `/images/*` routes, the images channel, `/downloads`                                                                                                                         |
+| `/images`                 | Images         | Draws and changes pictures with Qwen-Image-2.1: the gallery by day, one prompt box, the picture that is drawn now at each step, a picture with its versions, Compare, the model downloads. `?picture=<id>` opens a picture, `?drawing=<run>` a run. See [Images](#images)                                                                                                                                                                     | `/images/*` routes, the images channel, `/downloads`                                                                                                                         |
 | `/system-one`             | System One     | Extract (Clairic) and Decide (CLEF) in one frame: the source on the left; on the right the fields or questions merged with their answers (and Request and Code views), routing thresholds, a run strip, a line from a selected row to its span. Batch scores cases against expected values. Saved specs, history, an API drawer                                                                                                               | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                                                                   |
 | `/sessions`               | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                                                                                                                                  | `/sessions`                                                                                                                                                                  |
 | `/sessions/:id`           | Session detail | Activity tab (session totals, per-turn charts, turn inspector with an agent timeline (one lane per agent, handoffs, replay; live while the turn runs), subagents) and Transcript tab (turn groups, find); a live session shows its open thinking block and running tool                                                                                                                                                                       | `/sessions/:id`, `/sessions/:id/timeline`                                                                                                                                    |
@@ -4079,7 +4079,7 @@ Chat / Work agent ─▶ mlx_browser (stdio MCP: src/chat/browser/)
 
 ## Images
 
-`/images` draws pictures with Qwen-Image-2512 (from words) and Qwen-Image-Edit-2511 (from 1 to 16 pictures and words).
+`/images` draws pictures from words and changes or combines 1 to 16 pictures with unified Qwen-Image-2.1.
 The page has one composer: with no picture in it a run is a create, with a picture it is an edit.
 
 ```
@@ -4098,11 +4098,18 @@ Images page ──▶ ImagesService (Control Panel process) ──HTTP, SSE─�
 - **A family** is a picture and all pictures made from it, its given pictures included. `parentId` gives the order.
 - **The time left** comes from the last 8 runs of the same task and speed on this device (`src/images/timings.ts`):
   a fixed part, and a part per step and megapixel. Before the first run there is no estimate.
-- **The downloads are parts** (`IMAGE_PART_CATALOG` in `@mlx-node/agent/catalog`), not models: exact files of six
-  repositories, 45.5 GB for both models, 27 GB for one. The Models page lists none of them. The finder reads files by
-  name (`findImageFiles` in `@mlx-node/image/catalog`), so files that a person put in the models folder work too.
-- **The engine** needs a Mac with Apple silicon and 32 GB of memory. It frees the chat model only when both do not
-  fit, loads the parts one after another below 48 GB, and frees the picture model with the chat model after 10 idle
+- **The downloads are parts** (`IMAGE_PART_CATALOG` in `@mlx-node/agent/catalog`), not models: exact files of three
+  repositories, ~14.3 GB total for both creating and editing pictures. The Models page lists none of them. The finder
+  reads files by name (`findImageFiles` in `@mlx-node/image/catalog`), so files that a person put in the models folder
+  work too.
+- **License notice.** `Qwen-Image-2.1` is licensed under the
+  [Qwen Research License Agreement](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE) (non-commercial,
+  research and evaluation only). Setup, Picture models, the missing-model composer notice (download, resume, and retry),
+  a one-time composer notice before first use when the model is already installed, and picture Details display the
+  notice and link to the full agreement whenever `Qwen-Image-2.1` is active (keyed by model name so legacy models are
+  not mislabeled).
+- **The engine** needs a Mac with Apple silicon and 16 GB of memory. It frees the chat model only when both do not
+  fit, loads the parts one after another below 32 GB, and frees the picture model with the chat model after 10 idle
   minutes, or on Free memory. See [Image generation](models.md#image-generation-qwen-image) for its HTTP routes.
 - **This device's engine only.** While the app uses the engine of another device the page draws nothing and says so.
   A device paired with Full control gets the page, without the two Finder actions.

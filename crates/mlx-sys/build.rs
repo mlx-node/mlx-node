@@ -464,6 +464,19 @@ fn compile_paged_attn_metallib(
             ],
         });
     }
+    // Universal non-NAX simdgroup_matrix Q8_0 GEMM for Qwen-Image-2.1 (M1-M5):
+    // compiled with `-O3` for peak throughput while `qwen_image_ops.metal` stays
+    // `-fno-fast-math` for bit-exact norm/RoPE/quantize.
+    jobs.push(AirJob {
+        src: bridge_dir.join("qwen_image/qwen_image_q8_simd.metal"),
+        air: out_dir.join("qwen_image_qwen_image_q8_simd.air"),
+        args: vec![
+            "-x".to_string(),
+            "metal".to_string(),
+            "-O3".to_string(),
+            min_os.clone(),
+        ],
+    });
     // Self-contained sources (no MLX headers), with the same flags. The
     // tensor-op verify kernel includes MetalPerformancePrimitives from the
     // SDK; `assert_nax_buildable` has already checked the deployment target.

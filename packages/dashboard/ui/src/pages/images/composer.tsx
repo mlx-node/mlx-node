@@ -13,12 +13,20 @@ import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
 import { fill } from '../../lib/chat-strings';
 import type { PartDownloads } from '../../lib/images/downloads';
+import { imageModelLicense } from '../../lib/images/families';
 import { useImageFile } from '../../lib/images/files';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImageFailure, ImageJob, ImagesState } from '../../lib/images/types';
 import { useKept } from '../system-one/kept-state';
 import { AdjustChoice, estimateText, ShapeChoice, SpeedChoice } from './choices';
-import { EngineNotice, FailureNotice, ModelNotice, Notice, StoppedNotice } from './composer-notice';
+import {
+  EngineNotice,
+  FailureNotice,
+  LicenseComposerNotice,
+  ModelNotice,
+  Notice,
+  StoppedNotice,
+} from './composer-notice';
 import styles from './composer.module.css';
 import {
   addPictures,
@@ -43,6 +51,7 @@ import {
   type DraftPicture,
   type WordsBack,
 } from './draft';
+import { markImageLicenseSeen, useImageLicenseSeen } from './license-notice';
 import { usePictureDrop } from './use-picture-drop';
 
 const W = IMAGES.composer;
@@ -137,6 +146,15 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
   const runs = state.jobs.length + waiting.length;
   const full = runs >= MAX_RUNS;
   const modelReady = state.models[task].ready;
+  const anyModelReady = modelReady || state.models.create.ready || state.models.edit.ready;
+  const activeModelName =
+    imageModelLicense(state.models[task].name) !== null
+      ? state.models[task].name
+      : state.models.create.ready
+        ? state.models.create.name
+        : state.models.edit.name;
+  const license = imageModelLicense(activeModelName);
+  const licenseSeen = useImageLicenseSeen(license?.url ?? null);
   const estimate = estimateText(choices.speed, count, state.timings, size);
   const canSend = hasWords && !full && modelReady && (follows !== null || state.engineRunning);
   const canStop = !hasWords && draft.pictures.length === 0 && stops !== null;
@@ -145,10 +163,14 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
     if (!canSend) return;
     if (follows !== null) {
       holdDraft(draftKey, follows.id);
+      if (license !== null) markImageLicenseSeen(license.url);
       return;
     }
     const jobId = await sendDraft(draftKey, shown);
-    if (jobId !== null) onRun(jobId);
+    if (jobId !== null) {
+      if (license !== null) markImageLicenseSeen(license.url);
+      onRun(jobId);
+    }
   };
   const latestSend = useRef(send);
   latestSend.current = send;
@@ -196,6 +218,8 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
     });
   };
 
+  const here = stoppedAt(stopped, draftKey);
+  const showsModelNotice = sendError === null && failure === null && here === null && !modelReady;
   const notice = ((): ReactElement | null => {
     if (sendError !== null) {
       return (
@@ -208,7 +232,6 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
       );
     }
     if (failure !== null) return <FailureNotice failure={failure} onRetried={onRun} />;
-    const here = stoppedAt(stopped, draftKey);
     if (here !== null) {
       return <StoppedNotice run={here} onAgain={again} onClose={dismissStopped} />;
     }
@@ -237,6 +260,13 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
   return (
     <div className={styles.box} data-over={over ? '' : undefined}>
       {notice}
+      {!showsModelNotice && anyModelReady && license !== null && !licenseSeen ? (
+        <LicenseComposerNotice
+          model={activeModelName}
+          license={license}
+          onDismiss={() => markImageLicenseSeen(license.url)}
+        />
+      ) : null}
       <div className={styles.row} data-tall={openId !== null || follows !== null ? '' : undefined}>
         {shown !== null ? (
           <SavedThumb

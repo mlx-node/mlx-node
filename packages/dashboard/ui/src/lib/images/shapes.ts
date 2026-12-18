@@ -24,15 +24,15 @@ const shape = (
   large: { width: large[0], height: large[1] },
 });
 
-/** Every side is a multiple of 16, which the engine asks for. */
+/** Every side is a multiple of 32, which the engine asks for. */
 export const IMAGE_SHAPES: readonly ImageShape[] = [
-  shape([1, 1], [1024, 1024], [1328, 1328]),
-  shape([16, 9], [1280, 720], [1664, 928]),
-  shape([9, 16], [720, 1280], [928, 1664]),
-  shape([4, 3], [1152, 864], [1472, 1104]),
-  shape([3, 4], [864, 1152], [1104, 1472]),
-  shape([3, 2], [1248, 832], [1584, 1056]),
-  shape([2, 3], [832, 1248], [1056, 1584]),
+  shape([1, 1], [1024, 1024], [2048, 2048]),
+  shape([16, 9], [1344, 768], [2752, 1536]),
+  shape([9, 16], [768, 1344], [1536, 2752]),
+  shape([4, 3], [1152, 864], [2400, 1792]),
+  shape([3, 4], [864, 1152], [1792, 2400]),
+  shape([3, 2], [1248, 832], [2528, 1696]),
+  shape([2, 3], [832, 1248], [1696, 2528]),
 ];
 
 export const DEFAULT_SHAPE = IMAGE_SHAPES[0]!;
@@ -53,8 +53,8 @@ export function ratioBox(ratio: readonly [number, number], side: number): ImageS
 
 /** Steps of a run, as the engine's `IMAGE_STEPS`. */
 export const IMAGE_STEPS: Record<ImageTask, Record<ImageSpeed, number>> = {
-  create: { fast: 4, fine: 50 },
-  edit: { fast: 4, fine: 40 },
+  create: { fast: 20, fine: 40 },
+  edit: { fast: 20, fine: 40 },
 };
 
 /** An edit with no size draws about this many pixels. */

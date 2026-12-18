@@ -20,6 +20,55 @@
 #include <vector>
 
 namespace mlx::core::kquant {
+
+inline bool validate_kquant_prefill_x(const array& x, int& out_M, int& out_K) {
+  if (x.dtype() != bfloat16 || x.ndim() < 2) {
+    return false;
+  }
+  const int K = x.shape(-1);
+  const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
+  const uint64_t m_pad64 = (M64 > 0)
+      ? static_cast<uint64_t>(((M64 + 127) / 128) * 128)
+      : 0;
+  if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
+      K < 512 || (K % 256) != 0 ||
+      m_pad64 * static_cast<uint64_t>(K) >
+          static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    return false;
+  }
+  out_M = static_cast<int>(M64);
+  out_K = K;
+  return true;
+}
+
+inline bool validate_kquant_prefill_proj(
+    int mode,
+    int K,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    int& out_N) {
+  if (mode < 0 || mode > 5 || K < 512 || (K % 256) != 0) {
+    return false;
+  }
+  const int bits = mode == 1 ? 5 : (mode == 2 ? 6 : (mode == 4 ? 3 : 4));
+  const int scale_cols = (mode == 3 || mode == 5) ? K / 32 : K / 16;
+  const int bias_cols =
+      mode == 5 ? K / 32 : ((mode == 0 || mode == 1) ? K / 128 : K / 256);
+  const Dtype scale_dtype = (mode == 0 || mode == 1) ? uint8 : int8;
+  const int64_t expected_w_cols = (static_cast<int64_t>(K) * bits) / 32;
+  if (w.ndim() != 2 || w.shape(0) < 64 || (w.shape(0) % 64) != 0 ||
+      w.dtype() != uint32 || w.shape(1) != expected_w_cols ||
+      scales.ndim() != 2 || scales.dtype() != scale_dtype ||
+      scales.shape(0) != w.shape(0) || scales.shape(1) != scale_cols ||
+      biases.ndim() != 2 || biases.dtype() != float16 ||
+      biases.shape(0) != w.shape(0) || biases.shape(1) != bias_cols) {
+    return false;
+  }
+  out_N = w.shape(0);
+  return true;
+}
+
 namespace {
 
 static const char kernel_source[] =
@@ -333,6 +382,9 @@ public:
     return rhs && rhs->mode_ == mode_ && rhs->tiled_ == tiled_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (inputs.size() != 4 || inputs[0].ndim() < 2 || inputs[1].ndim() != 2) {
+      throw std::invalid_argument("KQuantFew: invalid inputs");
+    }
     auto shape = inputs[0].shape();
     shape.back() = inputs[1].shape(0);
     return {std::move(shape)};
@@ -609,15 +661,41 @@ KQuantPrefillWorkspace& get_kquant_prefill_workspace(int dev, int stream_idx) {
 
 enum class KQuantPrefillPath {
   Bf16,
+  Bf16_64x64,
   Int8_256,
   Int8Fallback,
 };
 
+inline bool is_bf16_path(KQuantPrefillPath path) {
+  return path == KQuantPrefillPath::Bf16 ||
+      path == KQuantPrefillPath::Bf16_64x64;
+}
+
 struct KQuantPrefillDispatch {
   KQuantPrefillPath path = KQuantPrefillPath::Int8Fallback;
   CUfunction fn = nullptr;
+  CUfunction reduce_fn = nullptr;
   int smem_bytes = 0;
+  int split_k = 1;
 };
+
+int kquant_sm_count(int cuda_dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = cache.find(cuda_dev); it != cache.end()) {
+    return it->second;
+  }
+  int val = 0;
+  if (cuDeviceGetAttribute(
+          &val, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cuda_dev) !=
+          CUDA_SUCCESS ||
+      val <= 0) {
+    val = 1;
+  }
+  cache.emplace(cuda_dev, val);
+  return val;
+}
 
 int kquant_max_optin_smem(int cuda_dev) {
   static std::mutex mu;
@@ -678,7 +756,7 @@ int kquant_int8_256_smem_bytes(int mode) {
 }
 
 KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
-    cu::CommandEncoder& encoder, int mode, int M) {
+    cu::CommandEncoder& encoder, int mode, int M, int N, int K) {
   static constexpr const char* kPrefillFallbackEntries[6] = {
       "mlx_node_kquant_prefill_t64<0>",
       "mlx_node_kquant_prefill_t64<1>",
@@ -693,16 +771,26 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
       "mlx_node_kquant_prefill_t64_bf16<2>",
       "mlx_node_kquant_prefill_t64_bf16<3>",
   };
+  static constexpr const char* kPrefillBf16_64x64Entries[4][2] = {
+      {"mlx_node_kquant_prefill_t64_bf16_64x64<0, false>",
+       "mlx_node_kquant_prefill_t64_bf16_64x64<0, true>"},
+      {"mlx_node_kquant_prefill_t64_bf16_64x64<1, false>",
+       "mlx_node_kquant_prefill_t64_bf16_64x64<1, true>"},
+      {"mlx_node_kquant_prefill_t64_bf16_64x64<2, false>",
+       "mlx_node_kquant_prefill_t64_bf16_64x64<2, true>"},
+      {"mlx_node_kquant_prefill_t64_bf16_64x64<3, false>",
+       "mlx_node_kquant_prefill_t64_bf16_64x64<3, true>"},
+  };
   // Q6_K (mode == 2) is intentionally nullptr here and always routes to
-  // `mlx_node_kquant_prefill_t64_bf16<2>`: Q6_K uses 16-element sub-groups
-  // (`sc[16]` per 256-elem superblock), so a single `mma.m16n8k32.s8` (which
-  // reduces k=0..31 into one int32) cannot apply distinct sub-scales
-  // `sc[2*s]` (k=0..15) and `sc[2*s+1]` (k=16..31) without losing precision.
-  // Splitting to `mma.m16n8k16.s8` halves MACs/inst to BF16 parity (2048
-  // MACs/inst) while doubling per-MMA I2F+FFMA rescaling overhead and adding
-  // INT8 activation quantization error/launch cost, whereas `t64_bf16<2>`
-  // applies exact per-16-elem scales in BF16 SMEM unpack at 2 CTAs/SM with 0
-  // spills and full BF16 activation precision.
+  // `mlx_node_kquant_prefill_t64_bf16<2>` (or `bf16_64x64<2>`): Q6_K uses
+  // 16-element sub-groups (`sc[16]` per 256-elem superblock), so a single
+  // `mma.m16n8k32.s8` (which reduces k=0..31 into one int32) cannot apply
+  // distinct sub-scales `sc[2*s]` (k=0..15) and `sc[2*s+1]` (k=16..31) without
+  // losing precision. Splitting to `mma.m16n8k16.s8` halves MACs/inst to BF16
+  // parity (2048 MACs/inst) while doubling per-MMA I2F+FFMA rescaling overhead
+  // and adding INT8 activation quantization error/launch cost, whereas
+  // `t64_bf16<2>` applies exact per-16-elem scales in BF16 SMEM unpack at 2
+  // CTAs/SM with 0 spills and full BF16 activation precision.
   static constexpr const char* kPrefillInt8_256Entries[4] = {
       "mlx_node_kquant_prefill_t64_int8_256<0>",
       "mlx_node_kquant_prefill_t64_int8_256<1>",
@@ -712,14 +800,51 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
 
   const int sm_major = encoder.device().compute_capability_major();
   if (sm_major >= 8 && mode >= 0 && mode <= 3) {
-    const int max_optin = kquant_max_optin_smem(encoder.device().cuda_device());
+    const int cuda_dev = encoder.device().cuda_device();
+    const int sm_count = kquant_sm_count(cuda_dev);
+    const int64_t ctas_128 =
+        static_cast<int64_t>((M + 127) / 128) *
+        static_cast<int64_t>(((N / 64) + 1) / 2);
+    if (M <= 64 || ctas_128 < sm_count) {
+      const int64_t ctas_64 =
+          static_cast<int64_t>((M + 63) / 64) * static_cast<int64_t>(N / 64);
+      const int units = K / 256;
+      int split_k = 1;
+      if (ctas_64 > 0 && ctas_64 < sm_count && units >= 2) {
+        const int64_t target = (sm_count + ctas_64 - 1) / ctas_64;
+        split_k = static_cast<int>(
+            std::min<int64_t>({target, 8, static_cast<int64_t>(units)}));
+        const uint64_t out_elems =
+            static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+        constexpr uint64_t kMaxPartialBytes = 64ull << 20; // 64 MiB cap
+        while (split_k > 1 &&
+               static_cast<uint64_t>(split_k) * out_elems * 4ull >
+                   kMaxPartialBytes) {
+          --split_k;
+        }
+      }
+      CUfunction fn = cu::jit_kernel(
+          encoder.device(),
+          kquant_prefill_source,
+          kPrefillBf16_64x64Entries[mode][split_k > 1 ? 1 : 0]);
+      CUfunction reduce_fn = nullptr;
+      if (split_k > 1) {
+        reduce_fn = cu::jit_kernel(
+            encoder.device(),
+            kquant_prefill_source,
+            "kquant_splitk_reduce_f32_to_bf16");
+      }
+      return {KQuantPrefillPath::Bf16_64x64, fn, reduce_fn, 0, split_k};
+    }
+
+    const int max_optin = kquant_max_optin_smem(cuda_dev);
     if (mode == 2 || M < 256) {
       const int smem = kquant_bf16_smem_bytes(mode);
       if (max_optin >= smem) {
         CUfunction fn = cu::jit_kernel(
             encoder.device(), kquant_prefill_source, kPrefillBf16Entries[mode]);
         if (kquant_configure_kernel(fn, smem, 100)) {
-          return {KQuantPrefillPath::Bf16, fn, smem};
+          return {KQuantPrefillPath::Bf16, fn, nullptr, smem, 1};
         }
       }
     } else if (kPrefillInt8_256Entries[mode] != nullptr) {
@@ -729,48 +854,31 @@ KQuantPrefillDispatch resolve_kquant_prefill_dispatch(
             encoder.device(), kquant_prefill_source,
             kPrefillInt8_256Entries[mode]);
         if (kquant_configure_kernel(fn, smem, 100)) {
-          return {KQuantPrefillPath::Int8_256, fn, smem};
+          return {KQuantPrefillPath::Int8_256, fn, nullptr, smem, 1};
         }
       }
     }
   }
   CUfunction fn = cu::jit_kernel(
       encoder.device(), kquant_prefill_source, kPrefillFallbackEntries[mode]);
-  return {KQuantPrefillPath::Int8Fallback, fn, 0};
+  return {KQuantPrefillPath::Int8Fallback, fn, nullptr, 0, 1};
 }
 
-class KQuantPrefill : public UnaryPrimitive {
-public:
-  explicit KQuantPrefill(Stream stream, int mode)
-      : UnaryPrimitive(stream), mode_(mode) {}
-
-  void eval_cpu(const std::vector<array>&, array&) override {
-    throw std::runtime_error("KQuantPrefill requires CUDA");
-  }
-
-  void eval_gpu(const std::vector<array>& inputs, array& out) override {
-    auto& encoder = cu::get_command_encoder(stream());
-    array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
-    array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
-    array scales = cu::ensure_row_contiguous_aligned<16>(inputs[2], stream(), encoder);
-    array biases = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
-
-    if (x.ndim() < 2) {
-      throw std::invalid_argument("KQuantPrefill: unsupported replay shape");
-    }
-    const int K = x.shape(-1);
-    const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
-    const int N = w.shape(0);
-    if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
-        N <= 0 || (N % 64) != 0 || K < 256 || (K % 256) != 0) {
-      throw std::invalid_argument("KQuantPrefill: unsupported replay shape");
-    }
-    const int M = static_cast<int>(M64);
-    const auto disp = resolve_kquant_prefill_dispatch(encoder, mode_, M);
-
-    out.set_data(cu::malloc_async(out.nbytes(), encoder));
-
-    if (disp.path == KQuantPrefillPath::Bf16) {
+void launch_kquant_bf16_prefill(
+    cu::CommandEncoder& encoder,
+    const KQuantPrefillDispatch& disp,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    int M,
+    int N,
+    int K) {
+  if (disp.path == KQuantPrefillPath::Bf16_64x64) {
+    const uint32_t num_tiles = static_cast<uint32_t>(
+        static_cast<int64_t>((M + 63) / 64) * static_cast<int64_t>(N / 64));
+    if (disp.split_k <= 1) {
       encoder.set_input_array(x);
       encoder.set_input_array(w);
       encoder.set_input_array(scales);
@@ -785,21 +893,127 @@ public:
       args.append<int32_t>(M);
       args.append<int32_t>(N);
       args.append<int32_t>(K);
-      const uint32_t num_tiles = static_cast<uint32_t>(
-          static_cast<int64_t>((M + 127) / 128) *
-          static_cast<int64_t>(((N / 64) + 1) / 2));
+      args.append<int32_t>(1);
       encoder.add_kernel_node_raw(
-          disp.fn, dim3(num_tiles), dim3(256), {},
-          static_cast<uint32_t>(disp.smem_bytes), args.args());
+          disp.fn, dim3(num_tiles, 1, 1), dim3(128), {}, 0, args.args());
       return;
     }
+
+    array partials(Shape{disp.split_k, M, N}, float32, nullptr, {});
+    partials.set_data(cu::malloc_async(partials.nbytes(), encoder));
+    encoder.add_temporary(partials);
+
+    encoder.set_input_array(x);
+    encoder.set_input_array(w);
+    encoder.set_input_array(scales);
+    encoder.set_input_array(biases);
+    encoder.set_output_array(partials);
+    cu::KernelArgs args;
+    args.append(w);
+    args.append(scales);
+    args.append(biases);
+    args.append(x);
+    args.append(partials);
+    args.append<int32_t>(M);
+    args.append<int32_t>(N);
+    args.append<int32_t>(K);
+    args.append<int32_t>(disp.split_k);
+    encoder.add_kernel_node_raw(
+        disp.fn,
+        dim3(num_tiles, static_cast<uint32_t>(disp.split_k), 1),
+        dim3(128),
+        {},
+        0,
+        args.args());
+
+    encoder.set_input_array(partials);
+    encoder.set_output_array(out);
+    const uint64_t total_elems =
+        static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+    const uint32_t total_f4 = static_cast<uint32_t>(total_elems >> 2);
+    cu::KernelArgs rargs;
+    rargs.append(partials);
+    rargs.append(out);
+    rargs.append<uint64_t>(total_elems);
+    rargs.append<int32_t>(disp.split_k);
+    encoder.add_kernel_node_raw(
+        disp.reduce_fn, dim3((total_f4 + 255u) / 256u), dim3(256), {}, 0,
+        rargs.args());
+    return;
+  }
+
+  encoder.set_input_array(x);
+  encoder.set_input_array(w);
+  encoder.set_input_array(scales);
+  encoder.set_input_array(biases);
+  encoder.set_output_array(out);
+  cu::KernelArgs args;
+  args.append(w);
+  args.append(scales);
+  args.append(biases);
+  args.append(x);
+  args.append(out);
+  args.append<int32_t>(M);
+  args.append<int32_t>(N);
+  args.append<int32_t>(K);
+  const uint32_t num_tiles = static_cast<uint32_t>(
+      static_cast<int64_t>((M + 127) / 128) *
+      static_cast<int64_t>(((N / 64) + 1) / 2));
+  encoder.add_kernel_node_raw(
+      disp.fn, dim3(num_tiles), dim3(256), {},
+      static_cast<uint32_t>(disp.smem_bytes), args.args());
+}
+
+class KQuantPrefill : public UnaryPrimitive {
+public:
+  explicit KQuantPrefill(Stream stream, int mode)
+      : UnaryPrimitive(stream), mode_(mode) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("KQuantPrefill requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    int M = 0;
+    int K = 0;
+    int N = 0;
+    if (inputs.size() != 4 ||
+        !validate_kquant_prefill_x(inputs[0], M, K) ||
+        !validate_kquant_prefill_proj(
+            mode_, K, inputs[1], inputs[2], inputs[3], N) ||
+        out.dtype() != bfloat16 ||
+        out.size() != static_cast<size_t>(M) * static_cast<size_t>(N)) {
+      throw std::invalid_argument("KQuantPrefill: unsupported replay shape");
+    }
+
+    auto& encoder = cu::get_command_encoder(stream());
+    const auto disp = resolve_kquant_prefill_dispatch(encoder, mode_, M, N, K);
 
     const int M_pad = ((M + 127) / 128) * 128;
     const uint64_t need_xq64 =
         static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
-    if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
-      throw std::invalid_argument("KQuantPrefill: workspace size exceeds int32");
+    CUfunction quantize_fn = nullptr;
+    if (!is_bf16_path(disp.path)) {
+      if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
+        throw std::invalid_argument("KQuantPrefill: workspace size exceeds int32");
+      }
+      quantize_fn = cu::jit_kernel(
+          encoder.device(), kquant_prefill_source,
+          "mlx_node_kquant_quantize_prefill");
     }
+
+    array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
+    array scales = cu::ensure_row_contiguous_aligned<16>(inputs[2], stream(), encoder);
+    array biases = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    if (is_bf16_path(disp.path)) {
+      launch_kquant_bf16_prefill(encoder, disp, x, w, scales, biases, out, M, N, K);
+      return;
+    }
+
     const int units = K / 256;
     const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
 
@@ -836,8 +1050,6 @@ public:
     encoder.set_output_array(xq);
     encoder.set_output_array(x_scales);
     encoder.set_output_array(x_qsums);
-    auto quantize = cu::jit_kernel(
-        encoder.device(), kquant_prefill_source, "mlx_node_kquant_quantize_prefill");
     cu::KernelArgs qargs;
     qargs.append(x);
     qargs.append(xq);
@@ -848,7 +1060,7 @@ public:
     qargs.append<int32_t>(K);
     const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
     encoder.add_kernel_node_raw(
-        quantize, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+        quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
 
     encoder.set_input_array(w);
     encoder.set_input_array(scales);
@@ -895,6 +1107,9 @@ public:
     return rhs && rhs->mode_ == mode_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (inputs.size() != 4 || inputs[0].ndim() < 2 || inputs[1].ndim() != 2) {
+      throw std::invalid_argument("KQuantPrefill: invalid inputs");
+    }
     auto shape = inputs[0].shape();
     shape.back() = inputs[1].shape(0);
     return {std::move(shape)};
@@ -982,9 +1197,15 @@ public:
     return rhs && rhs->modes_ == modes_ && rhs->tiled_ == tiled_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (inputs.size() != 1 + modes_.size() * 3 || inputs[0].ndim() < 2) {
+      throw std::invalid_argument("KQuantFewMulti: invalid inputs");
+    }
     std::vector<Shape> shapes;
     shapes.reserve(modes_.size());
     for (size_t p = 0; p < modes_.size(); ++p) {
+      if (inputs[1 + p * 3].ndim() != 2) {
+        throw std::invalid_argument("KQuantFewMulti: invalid weight rank");
+      }
       auto shape = inputs[0].shape();
       shape.back() = inputs[1 + p * 3].shape(0);
       shapes.push_back(std::move(shape));
@@ -1007,40 +1228,60 @@ public:
   }
 
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
-    auto& encoder = cu::get_command_encoder(stream());
     const size_t count = modes_.size();
-    array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
-    if (x.ndim() < 2) {
+    int M = 0;
+    int K = 0;
+    if (inputs.size() != 1 + count * 3 || outputs.size() != count ||
+        !validate_kquant_prefill_x(inputs[0], M, K)) {
       throw std::invalid_argument("KQuantPrefillMulti: unsupported replay shape");
     }
-    const int K = x.shape(-1);
-    const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
-    if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
-        K < 256 || (K % 256) != 0) {
-      throw std::invalid_argument("KQuantPrefillMulti: unsupported replay shape");
-    }
-    const int M = static_cast<int>(M64);
 
+    std::vector<int> proj_Ns;
+    proj_Ns.reserve(count);
+    for (size_t p = 0; p < count; ++p) {
+      int N = 0;
+      if (!validate_kquant_prefill_proj(
+              modes_[p], K, inputs[1 + p * 3], inputs[2 + p * 3],
+              inputs[3 + p * 3], N) ||
+          outputs[p].dtype() != bfloat16 ||
+          outputs[p].size() !=
+              static_cast<size_t>(M) * static_cast<size_t>(N)) {
+        throw std::invalid_argument(
+            "KQuantPrefillMulti: unsupported replay projection shape");
+      }
+      proj_Ns.push_back(N);
+    }
+
+    auto& encoder = cu::get_command_encoder(stream());
     std::vector<KQuantPrefillDispatch> dispatches;
     dispatches.reserve(count);
     bool any_int8 = false;
     for (size_t p = 0; p < count; ++p) {
-      const auto disp = resolve_kquant_prefill_dispatch(encoder, modes_[p], M);
-      if (disp.path != KQuantPrefillPath::Bf16) {
+      const auto disp =
+          resolve_kquant_prefill_dispatch(encoder, modes_[p], M, proj_Ns[p], K);
+      if (!is_bf16_path(disp.path)) {
         any_int8 = true;
       }
       dispatches.push_back(disp);
     }
 
     const int M_pad = ((M + 127) / 128) * 128;
-    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
+    const uint64_t need_xq64 =
+        static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
+    CUfunction quantize_fn = nullptr;
     if (any_int8) {
-      const uint64_t need_xq64 =
-          static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
       if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
         throw std::invalid_argument(
             "KQuantPrefillMulti: workspace size exceeds int32");
       }
+      quantize_fn = cu::jit_kernel(
+          encoder.device(), kquant_prefill_source,
+          "mlx_node_kquant_quantize_prefill");
+    }
+
+    array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
+    if (any_int8) {
       const int units = K / 256;
       const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
 
@@ -1076,9 +1317,6 @@ public:
       encoder.set_output_array(xq);
       encoder.set_output_array(x_scales);
       encoder.set_output_array(x_qsums);
-      auto quantize = cu::jit_kernel(
-          encoder.device(), kquant_prefill_source,
-          "mlx_node_kquant_quantize_prefill");
       cu::KernelArgs qargs;
       qargs.append(x);
       qargs.append(xq);
@@ -1089,7 +1327,7 @@ public:
       qargs.append<int32_t>(K);
       const uint32_t q_grid = static_cast<uint32_t>((total_groups + 7) / 8);
       encoder.add_kernel_node_raw(
-          quantize, dim3(q_grid), dim3(256), {}, 0, qargs.args());
+          quantize_fn, dim3(q_grid), dim3(256), {}, 0, qargs.args());
     }
 
     for (size_t p = 0; p < count; ++p) {
@@ -1103,27 +1341,9 @@ public:
       auto& out = outputs[p];
       out.set_data(cu::malloc_async(out.nbytes(), encoder));
       const auto& disp = dispatches[p];
-      if (disp.path == KQuantPrefillPath::Bf16) {
-        encoder.set_input_array(x);
-        encoder.set_input_array(w);
-        encoder.set_input_array(scales);
-        encoder.set_input_array(biases);
-        encoder.set_output_array(out);
-        cu::KernelArgs args;
-        args.append(w);
-        args.append(scales);
-        args.append(biases);
-        args.append(x);
-        args.append(out);
-        args.append<int32_t>(M);
-        args.append<int32_t>(N);
-        args.append<int32_t>(K);
-        const uint32_t num_tiles = static_cast<uint32_t>(
-            static_cast<int64_t>((M + 127) / 128) *
-            static_cast<int64_t>(((N / 64) + 1) / 2));
-        encoder.add_kernel_node_raw(
-            disp.fn, dim3(num_tiles), dim3(256), {},
-            static_cast<uint32_t>(disp.smem_bytes), args.args());
+      if (is_bf16_path(disp.path)) {
+        launch_kquant_bf16_prefill(
+            encoder, disp, x, w, scales, biases, out, M, N, K);
       } else {
         const array& xq = *xq_ref;
         const array& x_scales = *x_scales_ref;
@@ -1175,9 +1395,15 @@ public:
     return rhs && rhs->modes_ == modes_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (inputs.size() != 1 + modes_.size() * 3 || inputs[0].ndim() < 2) {
+      throw std::invalid_argument("KQuantPrefillMulti: invalid inputs");
+    }
     std::vector<Shape> shapes;
     shapes.reserve(modes_.size());
     for (size_t p = 0; p < modes_.size(); ++p) {
+      if (inputs[1 + p * 3].ndim() != 2) {
+        throw std::invalid_argument("KQuantPrefillMulti: invalid weight rank");
+      }
       auto shape = inputs[0].shape();
       shape.back() = inputs[1 + p * 3].shape(0);
       shapes.push_back(std::move(shape));
@@ -1334,28 +1560,11 @@ extern "C" mlx_array* mlx_kquant_prefill(
     const auto& w = inputs[1];
     const auto& scales = inputs[2];
     const auto& biases = inputs[3];
-    if (x.dtype() != bfloat16 || x.ndim() < 2) {
-      return nullptr;
-    }
-    const int K = x.shape(-1);
-    const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
-    const int bits = mode == 1 ? 5 : (mode == 2 ? 6 : (mode == 4 ? 3 : 4));
-    const int scale_cols = (mode == 3 || mode == 5) ? K / 32 : K / 16;
-    const int bias_cols = mode == 5 ? K / 32 : ((mode == 0 || mode == 1) ? K / 128 : K / 256);
-    const Dtype scale_dtype = (mode == 0 || mode == 1) ? uint8 : int8;
-    const uint64_t m_pad64 = (M64 > 0)
-        ? static_cast<uint64_t>(((M64 + 127) / 128) * 128)
-        : 0;
-    if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
-        K < 512 || K % 256 != 0 ||
-        m_pad64 * static_cast<uint64_t>(K) >
-            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
-        w.ndim() != 2 || w.shape(0) <= 0 || w.shape(0) % 64 != 0 ||
-        w.dtype() != uint32 || w.shape(1) != K * bits / 32 ||
-        scales.ndim() != 2 || scales.dtype() != scale_dtype ||
-        scales.shape(0) != w.shape(0) || scales.shape(1) != scale_cols ||
-        biases.ndim() != 2 || biases.dtype() != float16 ||
-        biases.shape(0) != w.shape(0) || biases.shape(1) != bias_cols) {
+    int M = 0;
+    int K = 0;
+    int N = 0;
+    if (!kquant::validate_kquant_prefill_x(x, M, K) ||
+        !kquant::validate_kquant_prefill_proj(mode, K, w, scales, biases, N)) {
       return nullptr;
     }
     auto shape = x.shape();
@@ -1491,18 +1700,9 @@ extern "C" bool mlx_kquant_prefill_multi(
       return false;
     }
     const auto& x = *reinterpret_cast<array*>(x_handle);
-    if (x.dtype() != bfloat16 || x.ndim() < 2) {
-      return false;
-    }
-    const int K = x.shape(-1);
-    const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
-    const uint64_t m_pad64 = (M64 > 0)
-        ? static_cast<uint64_t>(((M64 + 127) / 128) * 128)
-        : 0;
-    if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
-        K < 512 || K % 256 != 0 ||
-        m_pad64 * static_cast<uint64_t>(K) >
-            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    int M = 0;
+    int K = 0;
+    if (!kquant::validate_kquant_prefill_x(x, M, K)) {
       return false;
     }
     std::vector<array> inputs;
@@ -1535,16 +1735,8 @@ extern "C" bool mlx_kquant_prefill_multi(
       const auto& w = *reinterpret_cast<array*>(weights[p]);
       const auto& sc = *reinterpret_cast<array*>(scales_arr[p]);
       const auto& bi = *reinterpret_cast<array*>(biases_arr[p]);
-      const int bits = mode == 1 ? 5 : (mode == 2 ? 6 : (mode == 4 ? 3 : 4));
-      const int scale_cols = (mode == 3 || mode == 5) ? K / 32 : K / 16;
-      const int bias_cols = mode == 5 ? K / 32 : ((mode == 0 || mode == 1) ? K / 128 : K / 256);
-      const Dtype scale_dtype = (mode == 0 || mode == 1) ? uint8 : int8;
-      if (w.ndim() != 2 || w.shape(0) <= 0 || w.shape(0) % 64 != 0 ||
-          w.dtype() != uint32 || w.shape(1) != K * bits / 32 ||
-          sc.ndim() != 2 || sc.dtype() != scale_dtype ||
-          sc.shape(0) != w.shape(0) || sc.shape(1) != scale_cols ||
-          bi.ndim() != 2 || bi.dtype() != float16 ||
-          bi.shape(0) != w.shape(0) || bi.shape(1) != bias_cols) {
+      int N = 0;
+      if (!kquant::validate_kquant_prefill_proj(mode, K, w, sc, bi, N)) {
         return false;
       }
       inputs.push_back(w);

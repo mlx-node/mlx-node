@@ -333,7 +333,7 @@ fn resolve_working_set_inner(
 }
 
 #[cfg(not(feature = "test-hooks"))]
-fn effective_working_set() -> Option<u64> {
+pub(crate) fn effective_working_set() -> Option<u64> {
     effective_working_set_inner()
 }
 

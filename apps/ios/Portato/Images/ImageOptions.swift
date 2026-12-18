@@ -47,20 +47,17 @@ struct ImageOptions: View {
             .pickerStyle(.segmented)
             note(speedNote)
           }
-          if images.choices.speed == .fine {
-            group("Leave out") {
-              TextField(
-                "", text: $images.choices.leaveOut,
-                prompt: Text("blurry text, extra fingers").foregroundStyle(Theme.tertiary), axis: .vertical
-              )
-              .lineLimit(1...3)
-              .font(.ui(.subheadline))
-              .padding(12)
-              .card(radius: Theme.controlRadius)
-              .accessibilityLabel("Leave out")
-              note("Words for things that you do not want to see.")
-            }
-            .transition(.opacity)
+          group("Leave out") {
+            TextField(
+              "", text: $images.choices.leaveOut,
+              prompt: Text("blurry text, extra fingers").foregroundStyle(Theme.tertiary), axis: .vertical
+            )
+            .lineLimit(1...3)
+            .font(.ui(.subheadline))
+            .padding(12)
+            .card(radius: Theme.controlRadius)
+            .accessibilityLabel("Leave out")
+            note("Words for things that you do not want to see.")
           }
           if let seed = images.choices.seed ?? images.openRecord?.seed {
             group("Seed") {

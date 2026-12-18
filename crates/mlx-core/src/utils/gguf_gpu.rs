@@ -712,34 +712,28 @@ impl RepackDst {
             if let Some(total_bytes) = total_bytes
                 && budget.try_reserve(total_bytes)
             {
-                let alloc_result = (|| -> Result<Option<RepackDst>> {
-                    let Some(weight) = MxArray::alloc_gpu_uninit(&w_shape, DType::Uint32)? else {
-                        return Ok(None);
-                    };
-                    let Some(scales) = MxArray::alloc_gpu_uninit(&s_shape, spec.cols.scales_dtype)?
-                    else {
-                        drop(weight);
-                        return Ok(None);
-                    };
-                    let biases = match b_shape.as_deref() {
-                        Some(bs) => match MxArray::alloc_gpu_uninit(bs, DType::Float16)? {
-                            Some(b) => Some(b),
-                            None => {
-                                drop(scales);
-                                drop(weight);
-                                return Ok(None);
-                            }
-                        },
-                        None => None,
-                    };
-                    Ok(Some(RepackDst {
-                        weight,
-                        scales: Some(scales),
-                        biases,
-                    }))
-                })();
-                match alloc_result {
-                    Ok(Some(dst)) => return Ok((dst, spec.meta)),
+                let mut specs: Vec<(&[i64], DType)> = Vec::with_capacity(3);
+                specs.push((&w_shape, DType::Uint32));
+                specs.push((&s_shape, spec.cols.scales_dtype));
+                if let Some(bs) = b_shape.as_deref() {
+                    specs.push((bs, DType::Float16));
+                }
+                match MxArray::alloc_gpu_uninit_batch(&specs) {
+                    Ok(Some(arrays)) => {
+                        let mut iter = arrays.into_iter();
+                        if let (Some(weight), Some(scales)) = (iter.next(), iter.next()) {
+                            let biases = iter.next();
+                            return Ok((
+                                RepackDst {
+                                    weight,
+                                    scales: Some(scales),
+                                    biases,
+                                },
+                                spec.meta,
+                            ));
+                        }
+                        budget.release(total_bytes);
+                    }
                     Ok(None) => {
                         budget.mark_exhausted();
                     }

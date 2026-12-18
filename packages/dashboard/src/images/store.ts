@@ -218,22 +218,34 @@ export class ImageStore {
   /** Looks at the folder again. Whether the list changed. */
   async refresh(): Promise<boolean> {
     const gone = new Set<string>();
-    const names = new Map<string, ReadonlySet<string> | null>();
+    const days = [...new Set([...this.records.values()].map((record) => dirname(record.file)))];
+    const names = new Map<string, ReadonlySet<string> | null>(
+      await Promise.all(
+        days.map(async (day): Promise<[string, ReadonlySet<string> | null]> => [
+          day,
+          await readdir(join(this.dir, day)).then(
+            (entries) => new Set(entries),
+            (error: unknown) => (isGone(error) ? new Set<string>() : null),
+          ),
+        ]),
+      ),
+    );
+    const toVerify: StoredImage[] = [];
     for (const record of this.records.values()) {
       const day = dirname(record.file);
-      let here = names.get(day);
-      if (here === undefined) {
-        here = await readdir(join(this.dir, day)).then(
-          (entries) => new Set(entries),
-          (error: unknown) => (isGone(error) ? new Set<string>() : null),
-        );
-        names.set(day, here);
-      }
+      const here = names.get(day) ?? null;
       // A folder that cannot be read says nothing about its pictures.
       if (here === null ? this.gone.has(record.id) : !here.has(record.file.slice(day.length + 1))) {
-        // Looked at again by itself: the picture may be newer than the listing.
-        if (await stat(this.path(record)).then(() => false, isGone)) gone.add(record.id);
+        toVerify.push(record);
       }
+    }
+    if (toVerify.length > 0) {
+      await Promise.all(
+        toVerify.map(async (record) => {
+          // Looked at again by itself: the picture may be newer than the listing.
+          if (await stat(this.path(record)).then(() => false, isGone)) gone.add(record.id);
+        }),
+      );
     }
     const changed = gone.size !== this.gone.size || [...gone].some((id) => !this.gone.has(id));
     this.gone = gone;
@@ -338,36 +350,45 @@ export class ImageStore {
     return join(this.hidden, `${id}.thumb.jpg`);
   }
 
-  /** Writes every file whole, then gives each its name in order. When one fails, none of them stays. */
+  /** Writes every file whole in parallel, then gives each its name in order. When one fails, none of them stays. */
   async writeWhole(files: readonly [path: string, data: Buffer | string][]): Promise<void> {
     const temps = files.map(() => join(this.hidden, `${randomUUID()}${TEMP_SUFFIX}`));
     const named: string[] = [];
     try {
-      for (const [index, [, data]] of files.entries()) {
-        await writeFile(temps[index]!, data, { mode: 0o600, flag: 'wx' });
-      }
+      // Wait for all parallel temp writes to settle before entering catch so cleanup never races an in-flight write.
+      const writeResults = await Promise.allSettled(
+        files.map(([, data], index) => writeFile(temps[index]!, data, { mode: 0o600, flag: 'wx' })),
+      );
+      const writeFailure = writeResults.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (writeFailure !== undefined) throw writeFailure.reason;
       for (const [index, [path]] of files.entries()) {
         await rename(temps[index]!, path);
         named.push(path);
       }
     } catch (error) {
-      for (const path of [...temps, ...named]) await rm(path, { force: true }).catch(() => {});
+      await Promise.all([...temps, ...named].map((path) => rm(path, { force: true }).catch(() => {})));
       throw error;
     }
   }
 
   private async forget(record: StoredImage): Promise<void> {
-    await rm(this.recordPath(record.id), { force: true }).catch(() => {});
-    await rm(this.thumbPath(record.id), { force: true }).catch(() => {});
+    await Promise.all([
+      rm(this.recordPath(record.id), { force: true }).catch(() => {}),
+      rm(this.thumbPath(record.id), { force: true }).catch(() => {}),
+    ]);
     await rmdir(join(this.dir, dirname(record.file))).catch(() => {});
   }
 
   private async readAll(): Promise<void> {
     const names = await readdir(this.hidden).catch(() => []);
     const ids: string[] = [];
+    const staleTemps: string[] = [];
     for (const name of names) {
       if (name.endsWith('.json') && isId(name.slice(0, -5))) ids.push(name.slice(0, -5));
-      else if (name.endsWith(TEMP_SUFFIX)) await this.dropStaleTemp(join(this.hidden, name));
+      else if (name.endsWith(TEMP_SUFFIX)) staleTemps.push(join(this.hidden, name));
+    }
+    if (staleTemps.length > 0) {
+      await Promise.all(staleTemps.map((path) => this.dropStaleTemp(path)));
     }
     const next = async (): Promise<void> => {
       for (let id = ids.pop(); id !== undefined; id = ids.pop()) {

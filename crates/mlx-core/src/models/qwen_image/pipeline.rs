@@ -7,14 +7,13 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{
-    DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageReader,
-    RgbImage,
-};
+use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder, RgbImage};
 use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use rand::RngExt;
@@ -25,15 +24,22 @@ use crate::array::{DType, MxArray, clear_cache, synchronize_and_clear_cache};
 use crate::models::qwen2_5_vl::{Qwen2_5VlEncoder, Qwen2_5VlVisionConfig, smart_resize};
 use crate::tokenizer::load_hf_tokenizer_from_dir;
 use crate::utils::gguf::parse_gguf;
-use crate::vision::validate::{MAX_IMAGE_BYTES, validate_and_decode_image_bytes_slice};
+use crate::vision::validate::{
+    MAX_IMAGE_BYTES, validate_and_decode_image_bytes_upright, validate_image_header_dimensions,
+};
 
 use super::config::{FlowMatchSchedulerConfig, QwenImageTransformerConfig, QwenImageVaeConfig};
 use super::lora::LoraCollection;
-use super::run::{QwenImageRun, build_preview, encode_preview, encode_thumbnail};
+use super::pipeline_21::QwenImage21Pipeline;
+use super::run::{
+    PREVIEW_LATENT_SIDE, PreviewDownsampler, QwenImageRun, build_preview_with_downsampler,
+    encode_preview, encode_thumbnail,
+};
 use super::scheduler::FlowMatchEulerDiscreteScheduler;
 use super::transformer::{
     QwenImageTransformer, infer_num_layers_from_gguf, known_lora_target_dims,
 };
+use super::transformer_21::is_qwen_image_21_transformer_gguf;
 use super::vae::{AutoencoderKLQwenImage, pack_latents_nhwc, unpack_latents_nhwc};
 
 /// Official `diffusers` prompt template for `Qwen-Image-2512` text-to-image generation.
@@ -87,6 +93,13 @@ pub const MAX_TOTAL_INPUT_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum allowed cumulative decoded pixel area across all reference images in `edit()` (128 MP).
 pub const MAX_TOTAL_DECODED_PIXELS: u64 = 128_000_000;
 
+/// Maximum per-axis dimension accepted for source reference images in `edit()`.
+pub(super) const MAX_SOURCE_IMAGE_DIM: u32 = 16_384;
+
+/// Maximum estimated concurrent decoded pixels across parallel `edit()` decode workers
+/// (~128 MiB RGBA8 live across workers: 32 MP images decode 1 at a time, 1-8 MP run 4x parallel).
+pub(super) const MAX_CONCURRENT_DECODE_PIXELS: u64 = 32_000_000;
+
 /// Minimum allowed target pixel area for VAE reference image encoding in `edit()` (`32 * 32`).
 pub const MIN_REF_IMAGE_AREA: u32 = 32 * 32;
 
@@ -102,7 +115,7 @@ pub const MAX_DENOISER_IMAGE_TOKENS: usize = 32_768;
 const ZERO_COND_T_SENTINEL: &str = "__index_timestep_zero__";
 
 /// Mask keeping randomly generated seeds within JavaScript's exact 53-bit safe integer range.
-const JS_SAFE_SEED_MASK: u64 = 0x001F_FFFF_FFFF_FFFF;
+pub(super) const JS_SAFE_SEED_MASK: u64 = 0x001F_FFFF_FFFF_FFFF;
 
 /// Validate that denoising `steps` is within `1..=MAX_INFERENCE_STEPS`.
 pub fn validate_inference_steps(steps: u32) -> Result<()> {
@@ -220,6 +233,85 @@ pub fn validate_edit_image_buffers(images: &[Vec<u8>]) -> Result<()> {
     Ok(())
 }
 
+/// Validate per-image source dimensions `(w, h)` (non-zero, no overflow, axis `<= 16_384`,
+/// aspect ratio `<= 200:1`) and return `w * h`.
+pub(super) fn validate_source_image_dimensions(
+    w: u32,
+    h: u32,
+    idx: usize,
+    label: &str,
+) -> Result<u64> {
+    if w == 0 || h == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("{label}: input image {idx} has zero dimension ({w}x{h})"),
+        ));
+    }
+    let img_pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
+        Error::new(
+            Status::InvalidArg,
+            format!("{label}: input image {idx} pixel count overflow ({w}x{h})"),
+        )
+    })?;
+    let (max_dim, min_dim) = if w >= h { (w, h) } else { (h, w) };
+    if max_dim > MAX_SOURCE_IMAGE_DIM || u64::from(max_dim) > u64::from(min_dim) * 200 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "{label}: input image {idx} dimensions ({w}x{h}) exceed max axis {MAX_SOURCE_IMAGE_DIM} or 200:1 aspect ratio"
+            ),
+        ));
+    }
+    Ok(img_pixels)
+}
+
+/// Fast header-only preflight over all `edit()` reference images BEFORE decoding any pixels:
+/// - Validates format, payload byte cap, and header dimensions (EXIF-oriented, zero pixel decode)
+/// - Enforces per-image axis (`<= 16_384`) and aspect-ratio (`<= 200:1`) caps
+/// - Enforces cumulative pixel budget (`<= MAX_TOTAL_DECODED_PIXELS`, 128 MP)
+///
+/// Returns `max_img_pixels` across the batch so callers can cap concurrent decode workers.
+pub(super) fn preflight_edit_image_headers(images: &[Vec<u8>], label: &str) -> Result<u64> {
+    let mut preflight_total_pixels: u64 = 0;
+    let mut max_img_pixels: u64 = 1;
+    for (idx, bytes) in images.iter().enumerate() {
+        let (w, h) = validate_image_header_dimensions(bytes, true).map_err(|e| {
+            Error::new(
+                Status::InvalidArg,
+                format!("{} ({label}: input image {idx})", e.reason),
+            )
+        })?;
+        let img_pixels = validate_source_image_dimensions(w, h, idx, label)?;
+        preflight_total_pixels = preflight_total_pixels
+            .checked_add(img_pixels)
+            .filter(|&sum| sum <= MAX_TOTAL_DECODED_PIXELS)
+            .ok_or_else(|| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!(
+                        "{label}: cumulative decoded pixels exceed max {MAX_TOTAL_DECODED_PIXELS} px"
+                    ),
+                )
+            })?;
+        max_img_pixels = max_img_pixels.max(img_pixels);
+    }
+    Ok(max_img_pixels)
+}
+
+/// Bound parallel decode workers by both host parallelism and estimated live decoded pixels
+/// (`MAX_CONCURRENT_DECODE_PIXELS / max_img_pixels`, clamped to `1..=4`).
+pub(super) fn edit_decode_worker_count(
+    num_images: usize,
+    max_img_pixels: u64,
+    available_parallelism: usize,
+) -> usize {
+    let pixel_capped = (MAX_CONCURRENT_DECODE_PIXELS / max_img_pixels.max(1)).clamp(1, 4) as usize;
+    available_parallelism
+        .clamp(1, 4)
+        .min(num_images.max(1))
+        .min(pixel_capped)
+}
+
 /// Validate UTF-8 byte lengths of `prompt` and optional `negative_prompt` before formatting or tokenizing.
 pub fn validate_prompt_bytes(prompt: &str, negative_prompt: Option<&str>) -> Result<()> {
     if prompt.len() > MAX_PROMPT_BYTES {
@@ -269,7 +361,11 @@ pub fn validate_ref_image_area(ref_image_area: u32) -> Result<()> {
 
 /// The size of one of `images` references when the caller names no area: 1 MP, or the largest one that leaves room for
 /// the others and `target_tokens` in [`MAX_DENOISER_IMAGE_TOKENS`].
-fn default_reference_size(ratio: f64, images: usize, target_tokens: usize) -> (u32, u32) {
+pub(super) fn default_reference_size(
+    ratio: f64,
+    images: usize,
+    target_tokens: usize,
+) -> (u32, u32) {
     let share = MAX_DENOISER_IMAGE_TOKENS.saturating_sub(target_tokens) / images.max(1);
     let mut area = VAE_IMAGE_AREA;
     loop {
@@ -342,7 +438,9 @@ pub fn calculate_dimensions(target_area: f64, ratio: f64) -> (u32, u32) {
 }
 
 /// `img` turned the way the EXIF orientation of `bytes` says: cameras store a sideways picture and a tag.
+#[cfg(test)]
 fn upright(mut img: DynamicImage, bytes: &[u8]) -> DynamicImage {
+    use image::{ImageDecoder, ImageReader};
     let orientation = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()
@@ -602,9 +700,9 @@ pub struct QwenImageOutput {
     pub decode_ms: f64,
 }
 
-/// End-to-end Qwen-Image inference pipeline supporting both `Qwen-Image-2512` T2I and
-/// `Qwen-Image-Edit-2511` multi-image editing with optional sequential offload.
-pub struct QwenImagePipeline {
+/// End-to-end Qwen-Image v1 (`Qwen-Image-2512` T2I / `Qwen-Image-Edit-2511`) inference pipeline
+/// with optional sequential offload.
+pub struct QwenImageV1Pipeline {
     config: QwenImagePipelineConfig,
     vae_config: QwenImageVaeConfig,
     scheduler_config: FlowMatchSchedulerConfig,
@@ -619,7 +717,19 @@ pub struct QwenImagePipeline {
     wired: Option<std::sync::Arc<crate::stream::WiredResidency>>,
 }
 
-fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
+enum QwenImagePipelineInner {
+    V1(Box<QwenImageV1Pipeline>),
+    V21(Box<QwenImage21Pipeline>),
+}
+
+/// End-to-end Qwen-Image inference pipeline supporting `Qwen-Image-2512` T2I,
+/// `Qwen-Image-Edit-2511` multi-image editing, and unified `Qwen-Image-2.1`
+/// (auto-detected from the transformer GGUF header) with optional sequential offload.
+pub struct QwenImagePipeline {
+    inner: QwenImagePipelineInner,
+}
+
+pub(super) fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
     if !path.is_file() {
         return Err(Error::new(
             Status::InvalidArg,
@@ -629,7 +739,7 @@ fn ensure_file_exists(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
+pub(super) fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
     if !path.is_dir() {
         return Err(Error::new(
             Status::InvalidArg,
@@ -639,7 +749,7 @@ fn ensure_dir_exists(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_optional_config<T, F>(
+pub(super) fn resolve_optional_config<T, F>(
     explicit: Option<&Path>,
     candidates: &[PathBuf],
     loader: F,
@@ -660,7 +770,7 @@ where
     Ok(None)
 }
 
-fn tokenize_formatted(
+pub(super) fn tokenize_formatted(
     tokenizer: &Tokenizer,
     formatted: &str,
     max_len: Option<usize>,
@@ -879,26 +989,26 @@ struct PreviewTarget<'a> {
 }
 
 /// A submitted denoising step: its latents and, for a watched run, its preview.
-struct SubmittedStep {
-    latents: MxArray,
-    preview: Option<MxArray>,
+pub(super) struct SubmittedStep {
+    pub(super) latents: MxArray,
+    pub(super) preview: Option<MxArray>,
 }
 
 impl SubmittedStep {
-    fn arrays(&self) -> Vec<&MxArray> {
+    pub(super) fn arrays(&self) -> Vec<&MxArray> {
         std::iter::once(&self.latents)
             .chain(self.preview.as_ref())
             .collect()
     }
 
     /// Wait for the step, then report it as `done` of `total`.
-    fn finish(&self, run: &mut QwenImageRun, done: usize, total: usize) -> Result<()> {
+    pub(super) fn finish(&self, run: &mut QwenImageRun, done: usize, total: usize) -> Result<()> {
         MxArray::eval_arrays_with_context(&self.arrays(), "qwen_image_denoise_pipeline_wait")?;
         self.report(run, done, total);
         Ok(())
     }
 
-    fn report(&self, run: &mut QwenImageRun, done: usize, total: usize) {
+    pub(super) fn report(&self, run: &mut QwenImageRun, done: usize, total: usize) {
         if !run.is_watched() {
             return;
         }
@@ -993,18 +1103,25 @@ fn denoise_latents(
     }
     MxArray::async_eval_arrays_with_context(&prepare_arrays, "qwen_image_prepare_text")?;
 
-    let mut submitted: Option<SubmittedStep> = None;
     let total_steps = timesteps.len();
+    let preview_downsampler = if total_steps > 1 {
+        preview
+            .map(|target| {
+                PreviewDownsampler::new(
+                    (target.height / 8) as usize,
+                    (target.width / 8) as usize,
+                    PREVIEW_LATENT_SIDE,
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    let mut submitted: Option<SubmittedStep> = None;
     run.emit(0, total_steps, None);
 
     for (step_idx, &timestep) in timesteps.iter().enumerate() {
-        // The transformer submits blocks while it builds a step, which waits for the GPU. A watched
-        // run therefore hears of a step before the next one is built.
-        if run.is_watched()
-            && let Some(prev) = submitted.take()
-        {
-            prev.finish(run, step_idx, total_steps)?;
-        }
         if let Err(cancelled) = run.check() {
             // Nothing may stay in flight: a later run must not meet this run's GPU error.
             if let Some(prev) = submitted.take() {
@@ -1071,43 +1188,70 @@ fn denoise_latents(
             cond_pred
         };
 
-        let step_preview = preview.and_then(|target| {
-            build_preview(
-                target.vae,
-                &latents,
-                &noise_pred,
-                timestep / num_train_timesteps,
-                target.height,
-                target.width,
-            )
-            .inspect_err(|error| warn!(%error, "Qwen-Image step preview failed"))
-            .ok()
-        });
+        let is_final_step = step_idx + 1 == total_steps;
+        // Skip preview VAE decode on the final step: full VAE decode runs immediately after
+        // denoising, and the final progress event carries `preview: None`.
+        let step_preview = if !is_final_step {
+            preview.and_then(|target| {
+                build_preview_with_downsampler(
+                    target.vae,
+                    &latents,
+                    &noise_pred,
+                    timestep / num_train_timesteps,
+                    target.height,
+                    target.width,
+                    preview_downsampler.as_ref(),
+                )
+                .inspect_err(|error| warn!(%error, "Qwen-Image step preview failed"))
+                .ok()
+            })
+        } else {
+            None
+        };
         latents = scheduler.step(&noise_pred, step_idx, &latents)?;
         let step = SubmittedStep {
             latents: latents.clone(),
             preview: step_preview,
         };
 
-        if step_idx + 1 < total_steps {
-            // Double-buffered pipelining: submit intermediate step `i` asynchronously so
-            // Metal keeps the GPU saturated with zero inter-step bubble, then wait for
-            // step `i - 1` so at most 2 steps remain in flight (bounding peak memory even
-            // for 50-step runs).
+        if !is_final_step {
+            // Double-buffered pipelining: submit step `i` asynchronously FIRST so the GPU
+            // executes step `i` while the CPU reads back and JPEG-encodes step `i - 1`'s
+            // preview, keeping at most 2 steps in flight.
             MxArray::async_eval_arrays_with_context(&step.arrays(), "qwen_image_denoise_step")?;
-            if let Some(prev) = submitted.take() {
-                prev.finish(run, step_idx, total_steps)?;
+            if let Some(prev) = submitted.take()
+                && let Err(err) = prev.finish(run, step_idx, total_steps)
+            {
+                let _ = MxArray::eval_arrays_with_context(
+                    &step.arrays(),
+                    "qwen_image_denoise_error_drain",
+                );
+                let _ = crate::array::memory::synchronize_checked("qwen_image_denoise_error_drain");
+                return Err(err);
             }
             submitted = Some(step);
         } else {
-            // Final step: evaluate synchronously and verify stream completion so any prior or
-            // final Metal command-buffer error surfaces immediately instead of being swallowed
-            // before offload/VAE decode.
-            MxArray::eval_arrays_with_context(&step.arrays(), "qwen_image_denoise_final")?;
+            // Final step: submit asynchronously before finishing step `total_steps - 1` so the
+            // GPU runs the final denoising step while the CPU encodes the previous preview, then
+            // wait and verify stream completion.
             if let Some(prev) = submitted.take() {
-                prev.finish(run, step_idx, total_steps)?;
+                MxArray::async_eval_arrays_with_context(
+                    &step.arrays(),
+                    "qwen_image_denoise_final",
+                )?;
+                if let Err(err) = prev.finish(run, step_idx, total_steps) {
+                    let _ = MxArray::eval_arrays_with_context(
+                        &step.arrays(),
+                        "qwen_image_denoise_error_drain",
+                    );
+                    let _ =
+                        crate::array::memory::synchronize_checked("qwen_image_denoise_error_drain");
+                    return Err(err);
+                }
             }
+            MxArray::eval_arrays_with_context(&step.arrays(), "qwen_image_denoise_final")?;
             crate::array::memory::synchronize_checked("qwen_image_denoise_final")?;
+            run.check()?;
             step.report(run, total_steps, total_steps);
         }
     }
@@ -1124,11 +1268,111 @@ fn decode_latents(
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let unpacked = unpack_latents_nhwc(latents, height as usize, width as usize)?;
     let rgb = vae_nhwc_to_rgb(&vae.decode(&unpacked)?)?;
-    Ok((encode_png(&rgb)?, encode_thumbnail(&rgb)?))
+    std::thread::scope(|scope| {
+        let thumb_handle = scope.spawn(|| encode_thumbnail(&rgb));
+        let png = encode_png(&rgb)?;
+        let thumbnail = thumb_handle
+            .join()
+            .map_err(|_| Error::from_reason("Thumbnail encoding thread panicked"))??;
+        Ok((png, thumbnail))
+    })
 }
 
 impl QwenImagePipeline {
-    /// Load and validate a `QwenImagePipeline`.
+    /// Load and validate a `QwenImagePipeline`, auto-detecting Qwen-Image 2.1 vs Qwen-Image v1
+    /// (`2512` / `Edit-2511`) from the transformer GGUF header.
+    pub fn load(config: QwenImagePipelineConfig) -> Result<Self> {
+        ensure_file_exists(&config.transformer_path, "Transformer GGUF")?;
+        if is_qwen_image_21_transformer_gguf(&config.transformer_path)? {
+            return Ok(Self {
+                inner: QwenImagePipelineInner::V21(Box::new(QwenImage21Pipeline::load(config)?)),
+            });
+        }
+        Ok(Self {
+            inner: QwenImagePipelineInner::V1(Box::new(QwenImageV1Pipeline::load(config)?)),
+        })
+    }
+
+    /// Whether the loaded pipeline is Qwen-Image 2.1 (single-stream DiT + Qwen3-VL + RGBA VAE).
+    pub fn is_v21(&self) -> bool {
+        matches!(self.inner, QwenImagePipelineInner::V21(_))
+    }
+
+    /// Whether the loaded checkpoint supports image editing (`true` for Qwen-Image 2.1 and Edit-2511).
+    pub fn is_edit_model(&self) -> bool {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.is_edit_model(),
+            QwenImagePipelineInner::V21(_) => true,
+        }
+    }
+
+    /// Whether a LoRA adapter is configured for this pipeline.
+    pub fn has_lora(&self) -> bool {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.has_lora(),
+            QwenImagePipelineInner::V21(_) => false,
+        }
+    }
+
+    /// Whether Lightning scheduler mode is enabled.
+    pub fn is_lightning(&self) -> bool {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.is_lightning(),
+            QwenImagePipelineInner::V21(_) => false,
+        }
+    }
+
+    /// Borrow the pipeline configuration.
+    pub fn config(&self) -> &QwenImagePipelineConfig {
+        match &self.inner {
+            QwenImagePipelineInner::V1(p) => p.config(),
+            QwenImagePipelineInner::V21(p) => p.config(),
+        }
+    }
+
+    /// Run text-to-image generation.
+    pub fn generate(&mut self, params: QwenImageGenerateParams) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.generate(params),
+            QwenImagePipelineInner::V21(p) => p.generate(params),
+        }
+    }
+
+    /// [`Self::generate`] that reports each step to `run` and stops when `run` is cancelled.
+    pub fn generate_with(
+        &mut self,
+        params: QwenImageGenerateParams,
+        run: &mut QwenImageRun,
+    ) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.generate_with(params, run),
+            QwenImagePipelineInner::V21(p) => p.generate_with(params, run),
+        }
+    }
+
+    /// Run multi-image editing.
+    pub fn edit(&mut self, params: QwenImageEditParams) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.edit(params),
+            QwenImagePipelineInner::V21(p) => p.edit(params),
+        }
+    }
+
+    /// [`Self::edit`] that reports each step to `run` and stops when `run` is cancelled.
+    pub fn edit_with(
+        &mut self,
+        params: QwenImageEditParams,
+        run: &mut QwenImageRun,
+    ) -> Result<QwenImageOutput> {
+        match &mut self.inner {
+            QwenImagePipelineInner::V1(p) => p.edit_with(params, run),
+            QwenImagePipelineInner::V21(p) => p.edit_with(params, run),
+        }
+    }
+}
+
+impl QwenImageV1Pipeline {
+    /// Load and validate a `QwenImageV1Pipeline`.
     ///
     /// Even when `config.offload == true`, validates all checkpoint paths, loads the
     /// tokenizer and JSON configs, and inspects GGUF headers (detecting Edit-2511's
@@ -1484,7 +1728,7 @@ impl QwenImagePipeline {
         let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
 
         run.check()?;
-        if run.is_watched() {
+        if run.is_watched() && params.steps > 1 {
             self.ensure_vae()?;
         }
 
@@ -1606,67 +1850,37 @@ impl QwenImagePipeline {
             .as_ref()
             .map(|e| e.config().vision_config.clone());
 
-        // Stream-decode and resize each input image one at a time under strict vision limits
-        // ({JPEG, PNG, GIF, WebP}, <= 32 MiB, <= 32 MP per image, <= 128 MP cumulative) so
-        // full-resolution DynamicImages are never held concurrently in memory.
-        let mut vlm_images = Vec::with_capacity(params.images.len());
-        let mut vae_images = Vec::with_capacity(params.images.len());
-        let mut ref_img_shapes = Vec::with_capacity(params.images.len());
-        let mut base_img_prompt = String::new();
-        let mut total_decoded_pixels: u64 = 0;
-        let mut last_dims: Option<(u32, u32)> = None;
+        // Fast header-only preflight over all reference images BEFORE decoding any pixels:
+        // enforces format/size, per-image axis/aspect limits, and cumulative 128 MP budget,
+        // and computes `max_preflight_pixels` to bound concurrent decode live bytes.
+        let max_preflight_pixels =
+            preflight_edit_image_headers(&params.images, "QwenImagePipeline::edit")?;
 
-        for (idx, bytes) in params.images.iter().enumerate() {
-            let img = validate_and_decode_image_bytes_slice(bytes).map_err(|e| {
+        // Decode, EXIF-orient, and resize reference images under strict vision limits
+        // ({JPEG, PNG, GIF, WebP}, <= 32 MiB, <= 32 MP per image, <= 128 MP cumulative).
+        // For multi-image edits, parallelize across at most `workers <= 4` (further capped by
+        // `MAX_CONCURRENT_DECODE_PIXELS / max_preflight_pixels`) while preserving exact
+        // index-order error reporting and post-decode cumulative pixel-budget re-verification.
+        let decode_one = |idx: usize,
+                          bytes: &[u8]|
+         -> Result<(
+            u32,
+            u32,
+            u64,
+            (usize, usize, usize),
+            DynamicImage,
+            DynamicImage,
+        )> {
+            let img = validate_and_decode_image_bytes_upright(bytes).map_err(|e| {
                 Error::new(
                     Status::InvalidArg,
                     format!("{} (QwenImagePipeline::edit: input image {idx})", e.reason),
                 )
             })?;
-            let img = upright(img, bytes);
             let (w, h) = img.dimensions();
-            if w == 0 || h == 0 {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "QwenImagePipeline::edit: input image {idx} has zero dimension ({w}x{h})"
-                    ),
-                ));
-            }
-            let img_pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
-                Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "QwenImagePipeline::edit: input image {idx} pixel count overflow ({w}x{h})"
-                    ),
-                )
-            })?;
-            total_decoded_pixels = total_decoded_pixels
-                .checked_add(img_pixels)
-                .filter(|&sum| sum <= MAX_TOTAL_DECODED_PIXELS)
-                .ok_or_else(|| {
-                    Error::new(
-                        Status::InvalidArg,
-                        format!(
-                            "QwenImagePipeline::edit: cumulative decoded pixels exceed max {MAX_TOTAL_DECODED_PIXELS} px"
-                        ),
-                    )
-                })?;
-
-            // Cap per-axis dimensions and aspect ratio before resizing so
-            // extreme strips (e.g. 16_000_000 x 1) cannot blow up separable
-            // filter intermediates or violate Qwen2.5-VL's 200:1 aspect cap.
-            const MAX_SOURCE_IMAGE_DIM: u32 = 16_384;
-            let (max_dim, min_dim) = if w >= h { (w, h) } else { (h, w) };
-            if max_dim > MAX_SOURCE_IMAGE_DIM || u64::from(max_dim) > u64::from(min_dim) * 200 {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    format!(
-                        "QwenImagePipeline::edit: input image {idx} dimensions ({w}x{h}) exceed max axis {MAX_SOURCE_IMAGE_DIM} or 200:1 aspect ratio"
-                    ),
-                ));
-            }
-            last_dims = Some((w, h));
+            // Re-verify actual decoded dimensions in case an image header lied.
+            let img_pixels =
+                validate_source_image_dimensions(w, h, idx, "QwenImagePipeline::edit")?;
             let ratio = (w as f64) / (h as f64);
 
             let (cond_w, cond_h) = calculate_dimensions(CONDITION_IMAGE_AREA, ratio);
@@ -1705,7 +1919,7 @@ impl QwenImagePipeline {
                 Some(area) => calculate_dimensions(f64::from(area), ratio),
                 None => default_reference_size(ratio, params.images.len(), target_tokens),
             };
-            ref_img_shapes.push((1usize, (vae_h / 16) as usize, (vae_w / 16) as usize));
+            let ref_shape = (1usize, (vae_h / 16) as usize, (vae_w / 16) as usize);
 
             // Produce `vlm_img` directly in `ImageRgb8` at `(vlm_w, vlm_h)` so
             // `preprocess_condition_image` hits its zero-copy exact-size RGB8 fast path,
@@ -1751,9 +1965,83 @@ impl QwenImagePipeline {
                 ));
                 (vlm, vae)
             };
+            Ok((w, h, img_pixels, ref_shape, vlm_img, vae_img))
+        };
+
+        let avail_parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let workers =
+            edit_decode_worker_count(params.images.len(), max_preflight_pixels, avail_parallelism);
+        let decoded_refs = if params.images.len() == 1 || workers <= 1 {
+            params
+                .images
+                .iter()
+                .enumerate()
+                .map(|(idx, bytes)| decode_one(idx, bytes))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let any_err = AtomicBool::new(false);
+            let slots: Vec<Mutex<Option<Result<_>>>> =
+                (0..params.images.len()).map(|_| Mutex::new(None)).collect();
+            let images_ref = &params.images;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            if any_err.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= images_ref.len() {
+                                break;
+                            }
+                            let res = decode_one(idx, &images_ref[idx]);
+                            if res.is_err() {
+                                any_err.store(true, Ordering::Relaxed);
+                            }
+                            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        }
+                    });
+                }
+            });
+            let mut ordered = Vec::with_capacity(params.images.len());
+            for (idx, slot) in slots.into_iter().enumerate() {
+                let res = slot
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|| decode_one(idx, &params.images[idx]));
+                ordered.push(res?);
+            }
+            ordered
+        };
+
+        let mut vlm_images = Vec::with_capacity(decoded_refs.len());
+        let mut vae_images = Vec::with_capacity(decoded_refs.len());
+        let mut ref_img_shapes = Vec::with_capacity(decoded_refs.len());
+        let mut base_img_prompt = String::new();
+        let mut total_decoded_pixels: u64 = 0;
+        let mut last_dims: Option<(u32, u32)> = None;
+
+        for (idx, (w, h, img_pixels, ref_shape, vlm_img, vae_img)) in
+            decoded_refs.into_iter().enumerate()
+        {
+            total_decoded_pixels = total_decoded_pixels
+                .checked_add(img_pixels)
+                .filter(|&sum| sum <= MAX_TOTAL_DECODED_PIXELS)
+                .ok_or_else(|| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!(
+                            "QwenImagePipeline::edit: cumulative decoded pixels exceed max {MAX_TOTAL_DECODED_PIXELS} px"
+                        ),
+                    )
+                })?;
+            last_dims = Some((w, h));
+            ref_img_shapes.push(ref_shape);
             vlm_images.push(vlm_img);
             vae_images.push(vae_img);
-
             base_img_prompt.push_str(&format!(
                 "Picture {}: <|vision_start|><|image_pad|><|vision_end|>",
                 idx + 1
@@ -2021,6 +2309,19 @@ mod tests {
             "the left side goes to the top"
         );
         assert!(turned.get_pixel(8, 28)[2] > 200);
+
+        // Single-open `validate_and_decode_image_bytes_upright` must match identically.
+        assert_eq!(
+            validate_and_decode_image_bytes_upright(&plain)
+                .unwrap()
+                .dimensions(),
+            (32, 16)
+        );
+        let single_open_turned = validate_and_decode_image_bytes_upright(&tagged)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(single_open_turned.dimensions(), (16, 32));
+        assert_eq!(single_open_turned.as_raw(), turned.as_raw());
     }
 
     #[test]
@@ -2075,6 +2376,91 @@ mod tests {
         let n1: f32 = vals[4..8].iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((n0 - 5.0).abs() < 1e-4, "token 0 norm mismatch: {n0}");
         assert!((n1 - 13.0).abs() < 1e-4, "token 1 norm mismatch: {n1}");
+    }
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// Craft a minimal PNG with valid signature + valid IHDR (with valid CRC-32) + truncated
+    /// IDAT header (zero pixel payload) so header inspection succeeds while full decode fails.
+    fn craft_png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(45);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(2); // color type: RGB
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        let crc = png_crc32(&ihdr);
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc.to_be_bytes());
+        // Truncated IDAT chunk header (stops `png::Decoder::read_info` cleanly without pixels).
+        out.extend_from_slice(&4u32.to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out
+    }
+
+    #[test]
+    fn test_edit_decode_worker_count_bounds_live_pixels() {
+        // 32 MP images decode 1 at a time (~128 MiB live RGBA8) even on 8-core hosts.
+        assert_eq!(edit_decode_worker_count(4, 32_000_000, 8), 1);
+        // 16 MP images run 2x parallel (~128 MiB live).
+        assert_eq!(edit_decode_worker_count(4, 16_000_000, 8), 2);
+        // 1-8 MP images still run full 4x parallel.
+        assert_eq!(edit_decode_worker_count(4, 8_000_000, 8), 4);
+        assert_eq!(edit_decode_worker_count(4, 1_000_000, 8), 4);
+        // Respects smaller image count and smaller host parallelism.
+        assert_eq!(edit_decode_worker_count(2, 1_000_000, 8), 2);
+        assert_eq!(edit_decode_worker_count(4, 1_000_000, 2), 2);
+        assert_eq!(edit_decode_worker_count(1, 1_000_000, 8), 1);
+    }
+
+    #[test]
+    fn test_preflight_edit_image_headers_rejects_over_128mp_before_decode() {
+        // 5 x 6000x5000 = 150 MP > 128 MP (each is 30 MP <= 32 MP per-image cap).
+        // Because these PNGs have NO pixel body, any full pixel decode would fail with
+        // `image_processing_error: Could not process image`, proving the cumulative check runs first.
+        let hdr_30mp = craft_png_header_only(6000, 5000);
+        assert!(validate_and_decode_image_bytes_upright(&hdr_30mp).is_err());
+
+        let four_ok = vec![hdr_30mp.clone(); 4]; // 120 MP <= 128 MP
+        assert_eq!(
+            preflight_edit_image_headers(&four_ok, "QwenImagePipeline::edit").unwrap(),
+            30_000_000
+        );
+
+        let five_over = vec![hdr_30mp; 5]; // 150 MP > 128 MP
+        let err = preflight_edit_image_headers(&five_over, "QwenImagePipeline::edit").unwrap_err();
+        assert_eq!(err.status, Status::InvalidArg);
+        assert!(
+            err.reason.contains("cumulative decoded pixels exceed max"),
+            "expected cumulative pixel budget rejection before decode, got: {}",
+            err.reason
+        );
+
+        // Single 6000x6000 = 36 MP > 32 MP per-image cap is also rejected by header preflight.
+        let hdr_36mp = craft_png_header_only(6000, 6000);
+        let err_single =
+            preflight_edit_image_headers(&[hdr_36mp], "QwenImagePipeline::edit").unwrap_err();
+        assert_eq!(err_single.status, Status::InvalidArg);
+        assert!(err_single.reason.contains("image_processing_error:"));
     }
 
     #[test]

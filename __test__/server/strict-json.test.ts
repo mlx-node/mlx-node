@@ -233,6 +233,29 @@ describe('sanitizeJsonString', () => {
     expect(hasRawControlChar(repaired)).toBe(false);
     expect(JSON.parse(repaired)).toEqual({ a: 'x\\\ny' });
   });
+
+  it('escapes DEL and lone UTF-16 surrogates while preserving valid surrogate pairs', () => {
+    expect(sanitizeJsonString('{"a":"x\x7fy"}')).toBe('{"a":"x\\u007fy"}');
+    expect(sanitizeJsonString('{"a":"x\uD800y"}')).toBe('{"a":"x\\ud800y"}');
+    expect(sanitizeJsonString('{"a":"x\uDC00y"}')).toBe('{"a":"x\\udc00y"}');
+    expect(sanitizeJsonString('{"a":"\uDC00\uD800"}')).toBe('{"a":"\\udc00\\ud800"}');
+    expect(sanitizeJsonString('{"a":"\uD800😀"}')).toBe('{"a":"\\ud800😀"}');
+    expect(sanitizeJsonString('{"a":"x\\\uD800y"}')).toBe('{"a":"x\\\\\\ud800y"}');
+    // Valid surrogate pair after backslash stays intact (no orphaned low surrogate).
+    expect(sanitizeJsonString('{"a":"x\\😀y"}')).toBe('{"a":"x\\😀y"}');
+  });
+
+  it('handles multi-MB ASCII/base64 payloads on the zero-allocation fast path and chunked slow path', () => {
+    const payload = Buffer.alloc(3 * 1024 * 1024, 0xab).toString('base64');
+    const clean = `{"type":"image_generation.completed","b64_json":"${payload}"}`;
+    expect(sanitizeJsonString(clean)).toBe(clean);
+
+    const dirty = `{"prompt":"line1\nline2","b64_json":"${payload}"}`;
+    const repaired = sanitizeJsonString(dirty);
+    expect(hasRawControlChar(repaired)).toBe(false);
+    expect(repaired.startsWith('{"prompt":"line1\\nline2","b64_json":"')).toBe(true);
+    expect(repaired.endsWith(`${payload}"}`)).toBe(true);
+  });
 });
 
 describe('stringifyStrictJson', () => {
