@@ -1657,7 +1657,7 @@ describe('DownloadManager', () => {
     });
 
     it('is refused where the models do not run', () => {
-      const manager = new DownloadManager({ modelsDir, cacheDir, platform: 'linux', fetchImpl: makeFetchImpl({}) });
+      const manager = new DownloadManager({ modelsDir, cacheDir, platform: 'freebsd', fetchImpl: makeFetchImpl({}) });
       expect(() => manager.start(slug)).toThrow('not a folder of the model catalog');
     });
   });
