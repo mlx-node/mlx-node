@@ -91,6 +91,8 @@ mod nn {
         mod tests;
     }
 }
+#[cfg(windows)]
+mod nvrtc_headers;
 mod optimizers {
     mod optimizers_test;
 }
