@@ -33,6 +33,7 @@ struct RootView: View {
       }
     }
     .modifier(NotificationCare(portato: portato, navigators: navigators))
+    .modifier(KeepAwake(session: portato.session))
   }
 
   @ViewBuilder private var content: some View {

@@ -9,7 +9,7 @@ actor DemoChannel: HostChannel {
   private let pace: Double
   var threads: [String: DemoThread]
   private var readers: [UUID: (topic: StreamTopic, out: AsyncStream<JSON>.Continuation)] = [:]
-  private var link: AsyncStream<LinkState>.Continuation?
+  private var links: [AsyncStream<LinkState>.Continuation] = []
   private var isOver = false
   private var work: [String: Task<Void, Never>] = [:]
   private var engine: DemoEngine?
@@ -25,6 +25,8 @@ actor DemoChannel: HostChannel {
   private var providers = DemoData.providers
   private var branches: [String: String] = [:]
   private var modes: [String: PermissionMode] = [:]
+  /// The bytes that came of each upload. The demo keeps no file.
+  private var uploads: [String: Int] = [:]
   /// Base64 by key and block.
   private(set) var pictures: [String: String]
 
@@ -41,14 +43,14 @@ actor DemoChannel: HostChannel {
 
   func states() -> AsyncStream<LinkState> {
     let (stream, link) = AsyncStream<LinkState>.makeStream()
-    self.link = link
+    if isOver { link.finish() } else { links.append(link) }
     link.yield(scene.isOffline ? .offline(.unreachable, retryAt: .now + 25) : .online(.direct))
     return stream
   }
 
   func start() {}
   func pause() {}
-  func wake() { link?.yield(.online(.direct)) }
+  func wake() { for link in links { link.yield(.online(.direct)) } }
 
   func stop() {
     isOver = true
@@ -57,7 +59,7 @@ actor DemoChannel: HostChannel {
     work = [:]
     for reader in readers.values { reader.out.finish() }
     readers = [:]
-    link?.finish()
+    for link in links { link.finish() }
   }
 
   func stream(_ topic: StreamTopic) -> AsyncStream<JSON> {
@@ -208,6 +210,7 @@ actor DemoChannel: HostChannel {
       case ("images", _): return try images(method, route, body)
       case ("chat", "drafts") where route.last == "permission-mode":
         modes[route[3]] = body.mode.string.flatMap(PermissionMode.init)
+      case ("chat", "work") where route.count == 5 && route[3] == "uploads": return upload(method, route[4], body)
       case ("chat", "conversations") where route.count > 3:
         guard threads[route[3]] != nil else { throw Self.refuse("This conversation is gone.", status: 404) }
         return try change(method, route[3], Array(route.dropFirst(4)), body)
@@ -215,6 +218,24 @@ actor DemoChannel: HostChannel {
       }
     }
     return [:]
+  }
+
+  private func upload(_ method: String, _ id: String, _ body: JSON) -> JSON {
+    guard method == "PUT" else {
+      uploads[id] = nil
+      return [:]
+    }
+    var received = uploads[id] ?? 0
+    if body.offset.int == received {
+      received += body.data.string.flatMap { Data(base64Encoded: $0) }?.count ?? 0
+      uploads[id] = received
+    }
+    let path = "\(DemoData.home)/Portato/Uploads/\(body.name.string ?? "")"
+    let isWhole = received == body.bytes.int
+    return [
+      "received": .number(Double(received)),
+      "file": isWhole ? ["path": .string(path), "name": body.name, "bytes": body.bytes] : nil,
+    ]
   }
 
   private func git(_ folder: String) -> JSON {
@@ -342,6 +363,9 @@ actor DemoChannel: HostChannel {
       case "folder":
         let path = file.path.string ?? ""
         return ["kind": "folder", "path": .string(path), "name": .string((path as NSString).lastPathComponent)]
+      case "path":
+        let name = ((file.path.string ?? "") as NSString).lastPathComponent
+        return ["kind": "file", "name": .string(name), "bytes": file.bytes, "path": file.path]
       default: return ["kind": "file", "name": file.name, "bytes": .number(Double(file.text.string?.utf8.count ?? 0))]
       }
     }

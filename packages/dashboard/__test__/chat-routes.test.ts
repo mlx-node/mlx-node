@@ -17,7 +17,7 @@ import type { ApiResponse } from '../src/api/errors.js';
 import { ROUTES } from '../src/api/routes.js';
 import { isRuleId } from '../src/chat/agent/never-rules.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
-import { folderNote, numberedBytes, pdfNote, type AttachmentInput } from '../src/chat/attachment-rule.js';
+import { fileNote, folderNote, numberedBytes, pdfNote, type AttachmentInput } from '../src/chat/attachment-rule.js';
 import { applyOp } from '../src/chat/conversation.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
 import { REDACTED } from '../src/chat/redact.js';
@@ -209,6 +209,8 @@ describe('Chat routes — threads', () => {
       'main GET /api/chat/work/git',
       'main GET /api/chat/work/attach-folder',
       'main GET /api/chat/work/attach-file',
+      'main PUT /api/chat/work/uploads/:upload',
+      'main DELETE /api/chat/work/uploads/:upload',
       'main POST /api/chat/work/git/switch',
       'main GET /api/chat/work/settings',
       'main PUT /api/chat/work/settings',
@@ -1144,6 +1146,57 @@ describe('Chat routes — attachments', () => {
     expect(folder.ok && folder.body).toEqual({ ok: false, problem: 'not-file' });
     expect(sent()).toEqual([]);
   });
+});
+
+describe('the upload routes', () => {
+  // Mutations: leave out `keepUploads` in `create` → the DELETE after the send takes the file of a sent message away;
+  // let the store answer a path the send check refuses → the send fails.
+  it('a file sent in chunks goes into a Work message by its path, and stays once the message names it', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    start('work-always', undefined, { baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home } });
+    const at = '/api/chat/work/uploads/0b9c2a54-6d4e-4f0f-9f53-0a1f3c1f7a10';
+    const put = (offset: number, data: string, more: Json = {}) =>
+      call('PUT', at, { name: 'a:b.mp4', bytes: 6, offset, data: Buffer.from(data).toString('base64'), ...more });
+    const half = await put(0, 'abcd');
+    expect(half.ok && half.body).toEqual({ received: 4, file: null });
+    const whole = await put(4, 'ef');
+    const path = join(realpathSync(home), 'Portato', 'Uploads', 'a_b.mp4');
+    expect(whole.ok && whole.body).toEqual({ received: 6, file: { path, name: 'a_b.mp4', bytes: 6 } });
+    expect(readFileSync(path, 'utf8')).toBe('abcdef');
+
+    for (const body of [
+      { offset: 5 },
+      { bytes: 0 },
+      { bytes: 2 ** 33 },
+      { name: '' },
+      { data: 'YQ' },
+      { data: '' },
+      { x: 1 },
+    ]) {
+      expect([body, failureOf(await put(4, 'ef', body)).reason]).toEqual([body, 'attachment-refused']);
+    }
+    expect(failureOf(await call('DELETE', '/api/chat/work/uploads/..%2Fa')).code).toBe('E_BAD_REQUEST');
+
+    const clip = { kind: 'path', path, bytes: 6 } as const;
+    const chat = await call('POST', '/api/chat/conversations', { mode: 'chat', text: 'look', attachments: [clip] });
+    expect(failureOf(chat).reason).toBe('attachment-refused');
+    const work = await call('POST', '/api/chat/conversations', {
+      mode: 'work',
+      noFolder: true,
+      text: 'look',
+      attachments: [clip],
+    });
+    if (!work.ok) throw new Error(work.message);
+    const { id } = (work.body as { conversation: ConversationInfo }).conversation;
+    await until(() => sent().some((m) => m.method === 'session/prompt'), 5_000);
+    const prompt = sent().find((m) => m.method === 'session/prompt');
+    expect(prompt?.params).toMatchObject({ sessionId: id });
+    expect(JSON.stringify(prompt)).toContain(fileNote(path, 6).split('\n').join('\\n'));
+    const dropped = await call('DELETE', at);
+    expect(dropped.ok && dropped.body).toEqual({});
+    expect(existsSync(path)).toBe(true);
+  }, 20_000);
 });
 
 describe('the PDF tool routes', () => {

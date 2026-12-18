@@ -21,6 +21,9 @@ const NAMES_PER_MINUTE = 9;
 /** The longest file name the agent can make: it keeps a folder's conversations under its encoded path. */
 const AGENT_NAME_BYTES = 255;
 
+/** The folder under the scratch root for the files a paired phone sends. */
+export const UPLOADS_FOLDER = 'Uploads';
+
 export function scratchRoot(home: string): string {
   return join(home, SCRATCH_FOLDER);
 }

@@ -4,9 +4,9 @@
     static func special(_ id: String) -> DemoThread? {
       switch id {
       case "work-live", "work-activity", "work-agent", "work-goal": live(id)
-      case "work-rewind", "work-context", "work-ended", "work-slash", "work-never": idle(id)
+      case "work-rewind", "work-context", "work-ended", "work-slash", "work-never", "work-upload": idle(id)
       case "chat-mail", "chat-sent": mail(id)
-      case "chat-cut", "chat-gone", "chat-rewind", "chat-context", "chat-attach", "chat-recap": ended(id)
+      case "chat-cut", "chat-gone", "chat-rewind", "chat-context", "chat-attach", "chat-recap", "chat-upload": ended(id)
       default: nil
       }
     }

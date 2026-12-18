@@ -18,6 +18,7 @@ private struct ConversationEditModifier: ViewModifier {
   @Binding var edit: ConversationEdit
   let session: HostSession
   let deleted: (Conversation) -> Void
+  @Environment(Navigator.self) private var navigator
 
   func body(content: Content) -> some View {
     content
@@ -68,6 +69,7 @@ private struct ConversationEditModifier: ViewModifier {
     Task {
       do throws(RemoteError) {
         try await session.delete(item.id)
+        navigator.dropDraft(item.id).forEach(session.uploads.remove)
         deleted(item)
       } catch {
         edit.problem = error.message

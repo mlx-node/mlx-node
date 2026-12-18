@@ -51,6 +51,7 @@ public final class HostSession: Identifiable {
   public private(set) var engineHistory = EngineHistory()
   public private(set) var listError: RemoteError?
   public let images: ImagesStore
+  public let uploads: Uploads
 
   private var lists: [ChatMode: [Conversation]] = [:]
   /// The last opened one is at the end.
@@ -64,15 +65,17 @@ public final class HostSession: Identifiable {
 
   public init(
     host: SavedHost, channel: any HostChannel, vault: HostVault? = nil, images: ImagesStore = ImagesStore(),
-    isDemo: Bool = false
+    uploads: Uploads = Uploads(), isDemo: Bool = false
   ) {
     id = host.id
     self.images = images
+    self.uploads = uploads
     self.isDemo = isDemo
     paired = host
     self.vault = vault
     self.channel = channel
     images.connect(channel)
+    uploads.connect(channel, computer: host.name)
   }
 
   /// Whether this session was opened with the pairing of `host`. A new pairing has a new token.

@@ -37,6 +37,8 @@ import {
   subagentMessageInput,
   subagentParam,
   taskParam,
+  uploadChunkInput,
+  uploadParam,
   workGitQuery,
   workHooksQuery,
   workSettingsInput,
@@ -225,6 +227,23 @@ export function handleChatGoal(ctx: MainApiContext, req: ApiRequest): Promise<un
  */
 export function handleChatPdfStage(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => service(ctx).stagePdf(pdfStageInput(requireBody(req))));
+}
+
+/** `PUT /api/chat/work/uploads/:upload {name, bytes, offset, data}`: `{received, file}`; see `UploadStore`. */
+export function handleChatWorkUpload(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => {
+    const upload = uploadParam(req.params.upload);
+    return service(ctx).upload(upload, uploadChunkInput(requireBody(req)));
+  });
+}
+
+/** `DELETE /api/chat/work/uploads/:upload`: the file's chip was removed before Send; the file goes. */
+export function handleChatWorkUploadDelete(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => {
+    const upload = uploadParam(req.params.upload);
+    noBody(req.body);
+    return service(ctx).dropUpload(upload);
+  });
 }
 
 /** `DELETE /api/chat/pdf-stage/:stage`: the PDF's chip was removed before Send; its pages go. */

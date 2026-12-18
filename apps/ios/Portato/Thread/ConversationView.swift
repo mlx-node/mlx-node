@@ -312,6 +312,19 @@ struct ConversationView: View {
           Attachment(.text(name: "lighthouse.md", text: String(repeating: "The lamp turned. ", count: 120))),
           Attachment(.folder(name: "drafts", path: "/Users/mia/Documents/drafts")),
         ]
+      case "work-upload":
+        let file = "/Users/mia/Portato/Uploads/watering.mov", size = 84_300_000
+        navigator.draft(id).text = "Cut the first ten seconds of both"
+        navigator.draft(id).attachments = [
+          Attachment(.upload(Upload(name: "watering.mov", bytes: size, sent: size, state: .done(path: file)))),
+          Attachment(.upload(Upload(name: "IMG_2041.mov", bytes: 212_600_000, sent: 89_300_000, state: .sending))),
+        ]
+      case "chat-upload":
+        let file = URL.temporaryDirectory.appending(path: "clip.mp4")
+        try? Data(count: 41_000_000).write(to: file)
+        let draft = navigator.draft(id)
+        draft.text = "What happens in this video?"
+        Task { if let item = try? await Attachment.read(file, seesImages: true) { draft.attachments = [item] } }
       default: break
       }
     }

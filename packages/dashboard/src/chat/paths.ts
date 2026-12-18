@@ -4,11 +4,12 @@
  * the messages the user queued (with their files) until they are sent, `never-allow.json`, which holds the words of
  * the commands the user never allows in a Work folder, `scratch-folders.json`, which holds the paths of the folders
  * Work without a folder made, `pdf-stage/` and `work-pdf/`, which hold the page images of the PDFs the PDF tool
- * reads, `gmail.json`, which holds the Gmail account address, and `gmail-drafts/`, which holds the To line of each
- * draft the user sent, with what was sent, `onepassword.json`, which holds the names, UUIDs and sign-in addresses of
- * the 1Password accounts Portato connects to, and `password-book.json`, which holds the titles, usernames, vault titles
- * and websites of the 1Password logins in the Password book (never a value); any other chat text is written only by
- * the agent, into its own home `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local
+ * reads, `upload-stage/`, which holds the files a paired phone is still sending, `gmail.json`, which holds the Gmail
+ * account address, and `gmail-drafts/`, which holds the To line of each draft the user sent, with what was sent,
+ * `onepassword.json`, which holds the names, UUIDs and sign-in addresses of the 1Password accounts Portato connects
+ * to, and `password-book.json`, which holds the titles, usernames, vault titles and websites of the 1Password logins in
+ * the Password book (never a value); any other chat text is written only by the agent, into its own home
+ * `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local
  * socket `mlx_gmail` asks, and `logins/` only the local socket `mlx_logins` asks.
  */
 
@@ -72,6 +73,8 @@ export interface ChatPaths {
   pdfStage: string;
   /** Work: the pages the PDF tool reads, one folder per PDF id with its `meta.json`. */
   workPdf: string;
+  /** Work: the half files a paired phone sends (`upload-store.ts`). */
+  uploadStage: string;
   /** Gmail: the account, its scopes and the two switches (`gmail-account/settings.ts`). */
   gmail: string;
   /** Gmail: the 0700 folder of the local socket `mlx_gmail` asks for reads (`gmail-account/broker.ts`); no token. */
@@ -122,6 +125,7 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     scratchFolders: join(root, 'scratch-folders.json'),
     pdfStage: join(root, 'pdf-stage'),
     workPdf: join(root, 'work-pdf'),
+    uploadStage: join(root, 'upload-stage'),
     gmail: join(root, 'gmail.json'),
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
