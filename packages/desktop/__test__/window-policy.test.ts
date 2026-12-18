@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vite-plus/test';
 // compile here instead of quietly weakening the assertion.
 import * as rpcProtocol from '../../dashboard/src/rpc/protocol.js';
 import { DASHBOARD_PORT_MESSAGE } from '../../dashboard/src/rpc/protocol.js';
+import { FILE_PATH_FOUND_MESSAGE, FILE_PATH_MESSAGE } from '../../dashboard/ui/src/lib/attach-file.js';
 import {
   NOTIFICATIONS_GET_MESSAGE as UI_NOTIFICATIONS_GET_MESSAGE,
   NOTIFICATIONS_MESSAGE as UI_NOTIFICATIONS_MESSAGE,
@@ -1095,6 +1096,12 @@ describe('the preload contract', () => {
     expect(source).toContain(`'${CONTROL_PANEL_FOLDER_CHANNEL}'`);
     expect(source).toContain(`'${PICK_FOLDER_MESSAGE}'`);
     expect(source).toContain(`'${FOLDER_PICKED_MESSAGE}'`);
+  });
+
+  it('hard-codes the page messages of a file path, and answers with the path Electron gives for that file', () => {
+    expect(source).toContain(`const FILE_PATH_MESSAGE = '${FILE_PATH_MESSAGE}';`);
+    expect(source).toContain(`const FILE_PATH_FOUND_MESSAGE = '${FILE_PATH_FOUND_MESSAGE}';`);
+    expect(source).toContain('return webUtils.getPathForFile(file as File) || null;');
   });
 
   it('hard-codes the webview command channel, its page message and every command', () => {

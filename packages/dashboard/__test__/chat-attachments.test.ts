@@ -18,6 +18,7 @@ import {
   PDF_SOURCE_MAX_BYTES,
   planPdfs,
 } from '../src/chat/attachment-rule.js';
+import type { FoundFile } from '../ui/src/lib/attach-file.js';
 import {
   attachQueue,
   type DecodedPicture,
@@ -243,7 +244,7 @@ describe('ingestFiles: content decides what is text', () => {
     const zip = file([bytesOf([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00], 'stored')], 'notes.txt', 'text/plain');
     const result = await ingestFiles([zip], CHAT_TEXT);
     expect(result.added).toEqual([]);
-    expect(result.refused).toEqual([fill(e.notText, { name: 'notes.txt' })]);
+    expect(result.refused).toEqual([fill(e.fileChat, { name: 'notes.txt' })]);
   });
 
   it('a 40 MB file with a NUL in its first 8,192 bytes: not a text file, and nothing past the first slice is read', async () => {
@@ -254,7 +255,7 @@ describe('ingestFiles: content decides what is text', () => {
     Object.defineProperty(big, 'arrayBuffer', { value: whole });
     const slice = vi.spyOn(big, 'slice');
     const result = await ingestFiles([big], CHAT_TEXT);
-    expect(result.refused).toEqual([fill(e.notText, { name: 'archive.docx' })]);
+    expect(result.refused).toEqual([fill(e.fileChat, { name: 'archive.docx' })]);
     expect(whole).not.toHaveBeenCalled();
     expect(slice.mock.calls).toEqual([[0, 8_192]]);
   });
@@ -274,6 +275,44 @@ describe('ingestFiles: content decides what is text', () => {
     expect((await ingestFiles([fits], CHAT_TEXT)).added).toHaveLength(1);
   });
 
+  it('a file the message cannot carry is held by its path: a video, and a long text file', async () => {
+    const video = file([bytesOf([0x00, 0x00, 0x00, 0x18], 'ftypmp42')], 'clip.mp4', 'video/mp4');
+    const long = file(['a'.repeat(FILE_NUMBERED_MAX_BYTES + 1)], 'long.md');
+    const note = file(['short'], 'note.txt');
+    const find = vi.fn((picked: File): Promise<FoundFile> =>
+      Promise.resolve({ ok: true, path: `/m/${picked.name}`, name: picked.name, bytes: picked.size }),
+    );
+    const result = await ingestFiles([video, long, note], { ...WORK, find });
+    expect(result.refused).toEqual([]);
+    expect(find.mock.calls.map(([picked]) => picked)).toEqual([video, long]);
+    expect(result.added.map((item) => draftInput(item))).toEqual([
+      { kind: 'path', path: '/m/clip.mp4', bytes: video.size },
+      { kind: 'path', path: '/m/long.md', bytes: long.size },
+      { kind: 'file', name: 'note.txt', text: 'short' },
+    ]);
+    // Chat holds them too, for the move to Work.
+    const inChat = await ingestFiles([video, long], { ...CHAT_TEXT, find });
+    expect(inChat.refused).toEqual([]);
+    expect(inChat.added).toMatchObject([
+      { kind: 'path', name: 'clip.mp4', long: false },
+      { kind: 'path', name: 'long.md', long: true },
+    ]);
+  });
+
+  it('Work says why a file has no path the agent can open', async () => {
+    const video = file([new Uint8Array([0, 1])], 'clip.mp4', 'video/mp4');
+    const refusedBy = async (find?: () => Promise<FoundFile>) =>
+      (await ingestFiles([video], { ...WORK, ...(find === undefined ? {} : { find }) })).refused;
+    const name = { name: 'clip.mp4' };
+    expect(await refusedBy()).toEqual([fill(e.fileNoPath, name)]);
+    expect(await refusedBy(() => Promise.resolve('none'))).toEqual([fill(e.fileNoPath, name)]);
+    expect(await refusedBy(() => Promise.resolve('remote'))).toEqual([fill(e.fileRemote, name)]);
+    expect(await refusedBy(() => Promise.resolve({ ok: false, problem: 'app-data' }))).toEqual([
+      fill(e.fileProblems['app-data'], name),
+    ]);
+    expect(await refusedBy(() => Promise.reject(new Error('down')))).toEqual([fill(e.folderCheckFailed, name)]);
+  });
+
   it('bad UTF-8, a blank file, a damaged PDF and HEIC bytes each get their sentence', async () => {
     const heic = bytesOf([0x00, 0x00, 0x00, 0x18], 'ftypheic');
     const result = await ingestFiles(
@@ -289,10 +328,10 @@ describe('ingestFiles: content decides what is text', () => {
     );
     expect(result.added).toEqual([]);
     expect(result.refused).toEqual([
-      fill(e.notText, { name: 'bad.txt' }),
+      fill(e.fileChat, { name: 'bad.txt' }),
       fill(e.empty, { name: 'blank.txt' }),
       fill(e.pdfDamaged, { name: 'paper.pdf' }),
-      fill(e.notText, { name: 'photo.heic' }),
+      fill(e.fileChat, { name: 'photo.heic' }),
     ]);
   });
 
@@ -305,13 +344,13 @@ describe('ingestFiles: content decides what is text', () => {
 
   it('a NUL past the first look still refuses the file', async () => {
     const result = await ingestFiles([file([`${'a'.repeat(9_000)}\0`], 'late.txt')], CHAT_TEXT);
-    expect(result.refused).toEqual([fill(e.notText, { name: 'late.txt' })]);
+    expect(result.refused).toEqual([fill(e.fileChat, { name: 'late.txt' })]);
   });
 
   it('names are cleaned and cut in the middle to 32 characters in a sentence', async () => {
     const name = `${'n'.repeat(40)}.bin`;
     const result = await ingestFiles([file([new Uint8Array([0, 1, 2])], `dir/${name}`)], CHAT_TEXT);
-    expect(result.refused).toEqual([fill(e.notText, { name: noteName(name) })]);
+    expect(result.refused).toEqual([fill(e.fileChat, { name: noteName(name) })]);
     expect(noteName(name)).toHaveLength(32);
     expect(noteName(name).endsWith('nnnn.bin')).toBe(true);
     expect(noteName('short.txt')).toBe('short.txt');
@@ -864,6 +903,16 @@ describe('attachProblem with PDFs', () => {
     const one = pdfDraft('a.pdf', 5);
     expect(attachProblem({ ...FACTS, files: [one] })).toBeNull();
     expect(attachProblem({ ...FACTS, files: [one], seesImages: false, reading: 1 })).toBe(CHAT.attach.reading);
+    const clip: DraftAttachment = {
+      id: 'c',
+      kind: 'path',
+      name: 'clip.mp4',
+      path: '/m/clip.mp4',
+      bytes: 9,
+      long: false,
+    };
+    expect(attachProblem({ ...FACTS, mode: 'work', files: [clip] })).toBeNull();
+    expect(attachProblem({ ...FACTS, mode: 'chat', files: [clip] })).toBe(CHAT.attach.blockedFileChat);
     expect(attachProblem({ ...FACTS, files: [one], seesImages: false, heldImages: 60 })).toBe(
       CHAT.attach.blockedPdfModel,
     );

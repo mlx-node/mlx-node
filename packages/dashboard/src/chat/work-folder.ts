@@ -110,6 +110,32 @@ export async function checkWorkFolder(path: string, rules: WorkFolderRules): Pro
   return problem === null ? { ok: true, path: real } : { ok: false, problem };
 }
 
+export type WorkFileCheck =
+  | { ok: true; path: string; bytes: number }
+  | { ok: false; problem: 'missing' | 'not-file' | 'unreadable' | 'app-data' };
+
+/** A file a Work message names by its path: an existing, readable regular file outside every refused folder. */
+export async function checkWorkFile(path: string, rules: WorkFolderRules): Promise<WorkFileCheck> {
+  let real: string;
+  let bytes: number;
+  try {
+    real = await realpath(path);
+    const info = await stat(real);
+    if (!info.isFile()) return { ok: false, problem: 'not-file' };
+    bytes = info.size;
+    await access(real, constants.R_OK);
+  } catch (error) {
+    const code = errorCode(error);
+    return { ok: false, problem: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable' };
+  }
+  const above = [...(await chain(real)), ...(await chain(resolve(path)))];
+  for (const folder of rules.refused) {
+    const id = await identity(folder);
+    if (id !== null && above.includes(id)) return { ok: false, problem: 'app-data' };
+  }
+  return { ok: true, path: real, bytes };
+}
+
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }

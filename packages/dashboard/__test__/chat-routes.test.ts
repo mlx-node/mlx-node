@@ -208,6 +208,7 @@ describe('Chat routes — threads', () => {
       'main GET /api/chat/work/hooks',
       'main GET /api/chat/work/git',
       'main GET /api/chat/work/attach-folder',
+      'main GET /api/chat/work/attach-file',
       'main POST /api/chat/work/git/switch',
       'main GET /api/chat/work/settings',
       'main PUT /api/chat/work/settings',
@@ -1134,6 +1135,13 @@ describe('Chat routes — attachments', () => {
     for (const query of ['', 'cwd=%2Fa', 'path=%2Fa&path=%2Fb', `path=${encodeURIComponent(lib)}&x=1`]) {
       expect([query, failureOf(await ask(query)).code]).toEqual([query, 'E_BAD_REQUEST']);
     }
+    const clip = join(lib, 'clip.mp4');
+    writeFileSync(clip, 'ftyp');
+    const file = (path: string) => call('GET', `/api/chat/work/attach-file?path=${encodeURIComponent(path)}`);
+    const found = await file(clip);
+    expect(found.ok && found.body).toEqual({ ok: true, path: realpathSync(clip), name: 'clip.mp4', bytes: 4 });
+    const folder = await file(lib);
+    expect(folder.ok && folder.body).toEqual({ ok: false, problem: 'not-file' });
     expect(sent()).toEqual([]);
   });
 });

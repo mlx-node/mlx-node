@@ -100,6 +100,7 @@ import type { MessageEnd, MessageTarget } from '../lib/agent-message';
 import { agentMarkCounts, neighbourAgent } from '../lib/agent-view';
 import { type AgentAsk, type AgentRow as AgentRowData, agentRowOf, runAgents, subagentRows } from '../lib/agents';
 import { DashboardApiError, getJson, mutate } from '../lib/api';
+import { findFile } from '../lib/attach-file';
 import { addFolderDraft, droppedFolderText } from '../lib/attach-folder';
 import {
   type DraftAttachment,
@@ -167,6 +168,7 @@ import {
   modeBlocker,
   sendFailure,
   type StripNotice,
+  toWorkStrip,
 } from './chat/blockers';
 import { BrowserAskCard } from './chat/browser-ask';
 import { ComposerMenu, modelBases, PerfMetricsChip, PlanChip, planChip, startModel } from './chat/composer-tools';
@@ -194,6 +196,7 @@ import {
   getDraftHostScope,
   isChatMode,
   lastPlaceOf,
+  moveDraft,
   NEW_PLACE,
   nextModeDraft,
   pickedVariants,
@@ -1753,7 +1756,7 @@ export default function Chat(): ReactElement {
     };
     attachDrafts(
       files,
-      { mode, seesImages, watch, ...(pdfTool ? { stage: PDF_STAGE } : {}) },
+      { mode, seesImages, watch, find: findFile, ...(pdfTool ? { stage: PDF_STAGE } : {}) },
       {
         read: () => (getDraftHostScope() === startedScope ? readAttachments(origin) : []),
         write: (items) => {
@@ -2104,6 +2107,15 @@ export default function Chat(): ReactElement {
         if (own !== undefined) goToAsk(own.id);
         return;
       }
+      case 'to-work':
+        if (isNew) switchMode('work');
+        else {
+          moveDraft(place, NEW_PLACE);
+          storeMode('work');
+          announce(CHAT.status.toWork);
+          void navigate(newUrl('work'));
+        }
+        return;
     }
   };
 
@@ -2181,6 +2193,8 @@ export default function Chat(): ReactElement {
     (next: ChatMode) => {
       if (next === mode) return;
       storeMode(next);
+      // The New screen is one place in both modes: a refusal of this mode may not hold in the other.
+      setAttachNote(null);
       announce(next === 'work' ? CHAT.status.toWork : CHAT.status.toChat);
       if (isNew) {
         void navigate(newUrl(next), { replace: true });
@@ -3317,6 +3331,7 @@ export default function Chat(): ReactElement {
     modeStrip ??
     stripError ??
     failed?.strip ??
+    toWorkStrip(mode, isNew, held) ??
     folderStrip ??
     askStrip ??
     turnStrip ??
@@ -3682,7 +3697,13 @@ export default function Chat(): ReactElement {
   const attachRow = {
     open: openPicker,
     full,
-    note: full ? CHAT.attach.noteFull : seesImages ? undefined : CHAT.attach.noteNoImages,
+    note: full
+      ? CHAT.attach.noteFull
+      : seesImages
+        ? undefined
+        : mode === 'work'
+          ? CHAT.attach.noteNoImagesWork
+          : CHAT.attach.noteNoImages,
   };
   const folderRow = {
     open: addFolder,
@@ -3702,6 +3723,16 @@ export default function Chat(): ReactElement {
         name: item.name,
         path: item.path,
         checking: item.checking,
+        problem: mode === 'work' ? undefined : CHAT.attach.folderWorkOnly,
+      };
+    }
+    if (item.kind === 'path') {
+      return {
+        id: item.id,
+        kind: 'file',
+        name: item.name,
+        bytes: item.bytes,
+        path: item.path,
         problem: mode === 'work' ? undefined : CHAT.attach.folderWorkOnly,
       };
     }

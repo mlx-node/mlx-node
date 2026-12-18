@@ -24,6 +24,7 @@ import {
   type TokenItem,
   utf8Bytes,
 } from '../../../src/chat/attachment-rule.js';
+import type { FoundFile } from './attach-file';
 import { CHAT, fill } from './chat-strings';
 import type { ChatMode } from './chat-types';
 import { normalizeMime, readFileAsDataUrl } from './file-read';
@@ -53,7 +54,12 @@ export type DraftAttachment =
       thumbnail: string;
     }
   /** Work: a folder by its path, never read. `checking`: the host's check runs; `path` is then the path picked. */
-  | { id: string; kind: 'folder'; name: string; path: string; checking: boolean };
+  | { id: string; kind: 'folder'; name: string; path: string; checking: boolean }
+  /**
+   * A file the message cannot carry, by its path, which only Work can send; `bytes` its size on disk, `long`: a text
+   * file over the limit.
+   */
+  | { id: string; kind: 'path'; name: string; path: string; bytes: number; long: boolean };
 
 /** A picture decoded upright (the photo's orientation applied). */
 export interface DecodedPicture {
@@ -104,6 +110,8 @@ export interface IngestOptions {
   watch?: PdfWatch;
   /** The PDF tool is in this mode: every page also goes to a stage as it is drawn, and a PDF may have 320 pages. */
   stage?: PdfStageSink;
+  /** Finds a file on the host's disk, so its path can go to the agent. Without it every such file counts as `none`. */
+  find?: (file: File) => Promise<FoundFile>;
 }
 
 export interface IngestResult {
@@ -176,29 +184,57 @@ const refuse = <T>(template: string, name: string): Read<T> => ({
   sentence: fill(template, { name: noteName(name) }),
 });
 
+/** Why a file does not go in the message as text. */
+type NoText = 'not-text' | 'too-long';
+
 /** Content decides: a NUL or bad UTF-8 in the first look is not text, whatever the type or the extension says. */
-async function readText(file: File, name: string, mode: ChatMode): Promise<Read<DraftAttachment>> {
-  const e = CHAT.attach.errors;
-  const tooLong = mode === 'work' ? e.textTooLongWork : e.textTooLong;
+async function readText(file: File, name: string): Promise<Read<DraftAttachment> | NoText> {
   const head = new Uint8Array(await file.slice(0, TEXT_SNIFF_BYTES).arrayBuffer());
-  if (hasNul(head)) return refuse(e.notText, name);
+  if (hasNul(head)) return 'not-text';
   try {
     new TextDecoder('utf-8', { fatal: true }).decode(head, { stream: true });
   } catch {
-    return refuse(e.notText, name);
+    return 'not-text';
   }
-  if (file.size > FILE_NUMBERED_MAX_BYTES) return refuse(tooLong, name);
+  if (file.size > FILE_NUMBERED_MAX_BYTES) return 'too-long';
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
   } catch {
-    return refuse(e.notText, name);
+    return 'not-text';
   }
-  if (text.includes('\0')) return refuse(e.notText, name);
-  if (text.trim() === '') return refuse(e.empty, name);
+  if (text.includes('\0')) return 'not-text';
+  if (text.trim() === '') return refuse(CHAT.attach.errors.empty, name);
   const numbered = numberedBytes(text);
-  if (numbered > FILE_NUMBERED_MAX_BYTES) return refuse(tooLong, name);
+  if (numbered > FILE_NUMBERED_MAX_BYTES) return 'too-long';
   return { ok: true, value: { id: nextDraftId('file'), kind: 'file', name, bytes: utf8Bytes(text), numbered, text } };
+}
+
+/**
+ * The path of a file the message cannot carry, for the agent of Work to open with its own tools. Chat holds it too: the
+ * composer then offers the move to Work.
+ */
+async function readPath(
+  file: File,
+  name: string,
+  why: NoText,
+  { mode, find }: IngestOptions,
+): Promise<Read<DraftAttachment>> {
+  const e = CHAT.attach.errors;
+  const long = why === 'too-long';
+  let found: FoundFile;
+  try {
+    found = (await find?.(file)) ?? 'none';
+  } catch {
+    return refuse(e.folderCheckFailed, name);
+  }
+  if (found === 'none' || found === 'remote') {
+    if (mode !== 'work') return refuse(long ? e.textTooLong : e.fileChat, name);
+    return refuse(long ? e.textTooLongWork : found === 'none' ? e.fileNoPath : e.fileRemote, name);
+  }
+  if (!found.ok) return refuse(e.fileProblems[found.problem], name);
+  const { path, name: shown, bytes } = found;
+  return { ok: true, value: { id: nextDraftId('path'), kind: 'path', name: shown, path, bytes, long } };
 }
 
 /** The encoded bytes as a data URL of `type`, or null when they are not that type's bytes. */
@@ -380,8 +416,9 @@ function isPdf(file: File, type: string): boolean {
 /**
  * Reads files into drafts, in order, until `held` plus the added ones reach {@link ATTACH_MAX}; the rest get one
  * sentence with their count. A PDF counts as one file. PNG, JPEG and WebP take the picture path; a PDF is drawn page
- * by page for a model that sees images, in either mode; anything else is judged as text by its bytes. A PDF whose
- * chip is removed after its pages are drawn, while later files of the same pick are still read, is not added.
+ * by page for a model that sees images, in either mode; anything else is judged as text by its bytes, and goes by its
+ * path when it is no text or too long. A PDF whose chip is removed after its pages are drawn, while later files of the
+ * same pick are still read, is not added.
  */
 export async function ingestFiles(
   files: readonly File[],
@@ -430,7 +467,8 @@ export async function ingestFiles(
       else read = await readPicture(file, name, type, codec);
     } else {
       try {
-        read = await readText(file, name, options.mode);
+        const text = await readText(file, name);
+        read = typeof text === 'string' ? await readPath(file, name, text, options) : text;
       } catch {
         read = refuse(e.unreadable, name);
       }
@@ -537,6 +575,7 @@ function toTool(
 export function draftInput(draft: DraftAttachment, way: PdfWay = 'message'): AttachmentInput {
   if (draft.kind === 'file') return { kind: 'file', name: draft.name, text: draft.text };
   if (draft.kind === 'folder') return { kind: 'folder', path: draft.path };
+  if (draft.kind === 'path') return { kind: 'path', path: draft.path, bytes: draft.bytes };
   if (toTool(draft, way)) return { kind: 'pdf', name: draft.name, stage: draft.stage, pages: draft.sizes.length };
   if (draft.kind === 'pdf') return { kind: 'pdf', name: draft.name, images: [...draft.images] };
   return { kind: 'image', mediaType: draft.mediaType, data: draft.dataUrl.slice(draft.dataUrl.indexOf(',') + 1) };

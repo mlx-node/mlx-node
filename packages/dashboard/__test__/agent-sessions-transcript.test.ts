@@ -1447,12 +1447,13 @@ describe('parseUpdates: attachments of a user message', () => {
   const WITH_FOLDER: AttachmentInput[] = [
     { kind: 'file', name: 'notes.md', text: 'a\n' },
     { kind: 'folder', path: '/Users/me/My code/C#' },
+    { kind: 'path', path: '/Users/me/clip.mp4', bytes: 48_211_034 },
     { kind: 'pdf', name: 'paper.pdf', images: [PAGE_A, PAGE_B] },
     { kind: 'image', mediaType: 'image/png', data: PNG },
   ];
 
   // Mutations: the folder note read as a file; the note counted among the image blocks → red.
-  it('a folder note is a folder view by its name and path; the PDF pages and the picture keep their blocks', () => {
+  it('a folder or file note is a view by its name and path; the PDF pages and the picture keep their blocks', () => {
     const [read] = users(stored('what is in here?', WITH_FOLDER));
     expect(read).toEqual({
       kind: 'user',
@@ -1463,6 +1464,7 @@ describe('parseUpdates: attachments of a user message', () => {
       attachments: [
         { kind: 'file', name: 'notes.md', bytes: 2 },
         { kind: 'folder', name: 'C_', path: '/Users/me/My code/C#' },
+        { kind: 'file', name: 'clip.mp4', bytes: 48_211_034, path: '/Users/me/clip.mp4' },
         { kind: 'pdf', name: 'paper.pdf', pages: 2, way: 'message', bytes: 9 + 12, chars: 12 + 16 },
         { kind: 'image', mediaType: 'image/png', bytes: 16, block: 0 },
       ],

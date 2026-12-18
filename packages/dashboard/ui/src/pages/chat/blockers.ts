@@ -10,10 +10,10 @@ import {
   CHAT_PICTURES_MAX_BASE64,
   conversationImagesMax,
   estimateTokens,
-  folderNotes,
   imageCount,
   MESSAGE_FILES_MAX_BYTES,
   numberedBytes,
+  pathNotes,
   pdfNotes,
   type PdfPlan,
   type PdfWay,
@@ -24,7 +24,7 @@ import {
   utf8Bytes,
   WINDOW_SHARE,
 } from '../../../../src/chat/attachment-rule.js';
-import { type DraftAttachment, draftInput, draftTokens } from '../../lib/chat-attachments';
+import { type DraftAttachment, draftInput, draftTokens, noteName } from '../../lib/chat-attachments';
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatFailure, ChatFailureCode, ChatHostState, ChatMode } from '../../lib/chat-types';
 import { scratchShown } from '../../lib/paths';
@@ -40,7 +40,8 @@ export type BlockActionKind =
   | 'retry'
   | 'pick-model'
   | 'choose-folder'
-  | 'go-to-ask';
+  | 'go-to-ask'
+  | 'to-work';
 
 export interface BlockAction {
   label: string;
@@ -301,7 +302,7 @@ export function sendFailure(
 }
 
 export interface AttachFacts {
-  /** Only Work takes folders. */
+  /** Only Work takes folders and files by their path. */
   mode: ChatMode;
   /** The model row has images = true, in either mode. */
   seesImages: boolean;
@@ -382,6 +383,18 @@ export function resendFiles(files: readonly DraftAttachment[], dropped: Readonly
   );
 }
 
+/** Chat holds a file only Work can open: the strip that names it and moves the draft to Work; null with none. */
+export function toWorkStrip(mode: ChatMode, isNew: boolean, files: readonly DraftAttachment[]): StripNotice | null {
+  const a = CHAT.attach;
+  const file = files.find((item) => item.kind === 'path');
+  if (mode === 'work' || file === undefined) return null;
+  return {
+    tone: 'neutral',
+    text: fill(file.long ? a.fileToWorkLong : a.fileToWork, { name: noteName(file.name) }),
+    action: { label: isNew ? a.toWork : a.toNewWork, kind: 'to-work' },
+  };
+}
+
 /**
  * Why a message with these files cannot go, first match wins; null when it can. The composer shows it beside Send,
  * and `send()` checks it again, so Retry and Send again cannot pass it.
@@ -393,6 +406,7 @@ export function attachProblem(facts: AttachFacts): string | null {
   const folders = facts.files.filter((file) => file.kind === 'folder');
   if (folders.length > 0 && facts.mode !== 'work') return a.blockedFolderChat;
   if (folders.some((folder) => folder.checking)) return a.blockedFolderChecking;
+  if (facts.mode !== 'work' && facts.files.some((file) => file.kind === 'path')) return a.blockedFileChat;
   const pictures = facts.files.some((file) => file.kind === 'image');
   const pdfs = facts.files.some((file) => file.kind === 'pdf');
   if (pictures && !facts.seesImages) return a.blockedModel;
@@ -412,7 +426,7 @@ export function attachProblem(facts: AttachFacts): string | null {
   const ways = fileWays(facts.files, plan);
   let bytes = utf8Bytes(facts.text);
   for (const file of facts.files) if (file.kind === 'file') bytes += file.numbered;
-  for (const note of folderNotes(inputs)) bytes += numberedBytes(note);
+  for (const note of pathNotes(inputs)) bytes += numberedBytes(note);
   for (const note of pdfNotes(inputs, SESSION_ID_SIZED)) bytes += numberedBytes(note);
   if (bytes > MESSAGE_FILES_MAX_BYTES) return a.blockedLong;
   const window = facts.windowTokens;

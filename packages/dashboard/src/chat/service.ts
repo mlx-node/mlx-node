@@ -88,8 +88,9 @@ import {
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
-import { assertSendFolders, checkAttachFolder } from './attach-folder.js';
+import { assertSendPaths, checkAttachFile, checkAttachFolder } from './attach-folder.js';
 import {
+  type AttachFileReply,
   type AttachFolderReply,
   attachmentView,
   type AttachmentInput,
@@ -1104,7 +1105,7 @@ export class ChatService {
     const mode = input.mode;
     // Before the session exists: a refused command or folder must not leave a conversation behind.
     if (checkCommand(mode, input.text, null) === 'refused') throw chatRouteError('slash-text');
-    await assertSendFolders(mode, input.attachments ?? [], this.folderRules);
+    await assertSendPaths(mode, input.attachments ?? [], this.folderRules);
     const none = mode === 'work' && input.noFolder === true;
     let cwd: string | undefined;
     if (mode === 'work' && !none) {
@@ -1512,6 +1513,11 @@ export class ChatService {
     return checkAttachFolder(path, this.folderRules);
   }
 
+  /** A file a Work message would name by its path, checked when it is added. */
+  async attachFile(path: string): Promise<AttachFileReply> {
+    return checkAttachFile(path, this.folderRules);
+  }
+
   /** The New screen's branch tray: the work tree of a Work folder, its branches and its uncommitted change count. */
   async workGit(cwd: string): Promise<WorkGit> {
     const folder = await checkWorkFolder(cwd, this.folderRules);
@@ -1711,7 +1717,7 @@ export class ChatService {
     busyFails: boolean,
   ): Promise<string | undefined> {
     const mode = conversation.info.mode;
-    await assertSendFolders(mode, attachments, this.folderRules);
+    await assertSendPaths(mode, attachments, this.folderRules);
     const hasMedia = attachments.some((a) => a.kind === 'image' || a.kind === 'pdf');
     let checkedModelId = conversation.info.modelId;
     let family = await this.checkImages(mode, checkedModelId, attachments);

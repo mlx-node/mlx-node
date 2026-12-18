@@ -1,4 +1,4 @@
-import { FileText, Folder, Image as ImageIcon, X } from 'lucide-react';
+import { File as FileIcon, FileText, Folder, Image as ImageIcon, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { type MouseEvent, type ReactElement } from 'react';
 
@@ -27,6 +27,8 @@ export interface FileChipItem {
   /** A picture's type, e.g. `image/jpeg`. */
   mediaType?: string;
   bytes: number;
+  /** A file the message names by its path only; the chip's tooltip. */
+  path?: string;
   /** A composer picture's data URL, or a composer PDF's first page, drawn as the chip's thumbnail. */
   thumbnail?: string;
   /** A PDF's pages. */
@@ -95,14 +97,14 @@ export function sentChips(
       return { id: `${index}`, kind: 'pdf', name: item.name, bytes: item.bytes, pages: item.pages, way: item.way };
     }
     if (item.kind === 'folder') return { id: `${index}`, kind: 'folder', name: item.name, path: item.path };
-    return { id: `${index}`, kind: 'file', name: item.name, bytes: item.bytes };
+    return { id: `${index}`, kind: 'file', name: item.name, bytes: item.bytes, path: item.path };
   });
 }
 
 function metaOf(item: FileChipItem): string {
   const a = CHAT.attach;
   const size = formatBytes(item.bytes);
-  if (item.kind === 'file') return size;
+  if (item.kind === 'file') return item.path === undefined ? size : fill(a.filePath, { size });
   if (item.kind === 'pdf') {
     if (item.drawing === true) return a.pdfDrawing;
     const n = item.pages ?? 0;
@@ -168,7 +170,15 @@ export function AttachmentStrip({
                 const name = item.name ?? CHAT.attach.image;
                 const thumbnail =
                   readOnly || item.kind === 'file' || item.kind === 'folder' ? undefined : item.thumbnail;
-                const Icon = item.kind === 'image' ? ImageIcon : item.kind === 'folder' ? Folder : FileText;
+                const path = item.kind === 'folder' || item.kind === 'file' ? item.path : undefined;
+                const Icon =
+                  item.kind === 'image'
+                    ? ImageIcon
+                    : item.kind === 'folder'
+                      ? Folder
+                      : path !== undefined
+                        ? FileIcon
+                        : FileText;
                 const folderNote =
                   item.kind !== 'folder'
                     ? undefined
@@ -210,11 +220,7 @@ export function AttachmentStrip({
                       <Icon className={styles.icon} size={14} strokeWidth={1.75} aria-hidden="true" />
                     )}
                     <span className={styles.text}>
-                      <MiddleText
-                        text={name}
-                        className={styles.name}
-                        title={item.kind === 'folder' ? item.path : undefined}
-                      />
+                      <MiddleText text={name} className={styles.name} title={path} />
                       {item.kind !== 'folder' ? (
                         <span className={styles.meta}>{item.problem ?? metaOf(item)}</span>
                       ) : folderNote !== undefined ? (

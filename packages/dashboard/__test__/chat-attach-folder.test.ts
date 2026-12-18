@@ -1,5 +1,5 @@
 /**
- * A folder a Work message attaches: the path text rule, the note the prompt carries and the reader's way back, the
+ * A folder or a file a Work message attaches by its path: the path text rule, the note the prompt carries and the reader's way back, the
  * prompt's block order, the check when it is added and again at send, and the queue store.
  */
 
@@ -10,24 +10,28 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vite-plus/test';
 
 import { promptParams } from '../src/chat/agent/profiles.js';
-import { assertSendFolders, checkAttachFolder } from '../src/chat/attach-folder.js';
+import { assertSendPaths, checkAttachFile, checkAttachFolder } from '../src/chat/attach-folder.js';
 import {
+  type AttachFileProblem,
   type AttachFolderProblem,
   attachmentView,
   type AttachmentInput,
   estimateTokens,
+  FILE_NOTE_MARKER,
+  fileNote,
   FOLDER_NOTE_MARKER,
   FOLDER_PATH_MAX_CHARS,
   folderName,
   folderNote,
-  folderNotes,
   IMAGE_TOKENS,
   isFolderNoteText,
   isFolderPathText,
   numberedBytes,
+  pathNotes,
   pdfNote,
   pdfNotes,
   planPdfs,
+  readFileNote,
   readFolderNote,
   sentViews,
 } from '../src/chat/attachment-rule.js';
@@ -36,6 +40,7 @@ import type { CwdProblem } from '../src/chat/types.js';
 import type { WorkFolderRules } from '../src/chat/work-folder.js';
 
 const folder = (path: string): AttachmentInput => ({ kind: 'folder', path });
+const clip = (path: string, bytes = 9): AttachmentInput => ({ kind: 'path', path, bytes });
 const PNG = 'iVBORw0KGgoAAAANSUhEUg==';
 const PAGE = '/9j/4AAQ';
 
@@ -132,9 +137,9 @@ describe('the folder note', () => {
       name: 'lib',
       path: '/Users/me/code/lib',
     });
-    expect(folderNotes([folder('/a/x'), { kind: 'file', name: 'n', text: 't' }, folder('/a/y')])).toEqual([
+    expect(pathNotes([folder('/a/x'), { kind: 'file', name: 'n', text: 't' }, clip('/a/y.mp4')])).toEqual([
       folderNote('/a/x'),
-      folderNote('/a/y'),
+      fileNote('/a/y.mp4', 9),
     ]);
   });
 
@@ -162,6 +167,47 @@ describe('the folder note', () => {
 
   it('pins its problem words to the Work folder rule plus bad-path', () => {
     expectTypeOf<Exclude<AttachFolderProblem, 'bad-path'>>().toEqualTypeOf<CwdProblem>();
+  });
+});
+
+describe('the note of a file sent by its path', () => {
+  const path = '/Users/me/My clips/a: b.mp4';
+
+  // Mutation: drop the path or the size from the note → the agent cannot open the file, or the chip loses its size.
+  it('names the path and the size, and reads back as both', () => {
+    const note = fileNote(path, 48_211_034);
+    expect(note.split('\n').slice(0, 4)).toEqual([
+      FILE_NOTE_MARKER,
+      'name: a: b.mp4',
+      `path: ${path}`,
+      'bytes: 48211034',
+    ]);
+    expect(readFileNote(note)).toEqual({ name: 'a: b.mp4', path, bytes: 48_211_034 });
+    expect(readFolderNote(note)).toBeNull();
+    expect(attachmentView(clip(path))).toEqual({ kind: 'file', name: 'a: b.mp4', bytes: 9, path });
+    expect(estimateTokens('hi', [clip(path)])).toBe(Math.ceil((2 + numberedBytes(fileNote(path, 9))) / 3));
+  });
+
+  it('anything else is no note', () => {
+    for (const lines of [
+      ['name: a.mp4', 'path: /a.mp4'],
+      ['name: a.mp4', 'path: a.mp4', 'bytes: 1'],
+      ['name: a.mp4', 'path: /a.mp4', 'bytes: 01'],
+      ['name: a.mp4', 'path: /a.mp4', 'bytes: -1'],
+      ['name: a.mp4', 'path: /a.mp4', 'bytes: '],
+    ]) {
+      expect([lines, readFileNote([FILE_NOTE_MARKER, ...lines].join('\n'))]).toEqual([lines, null]);
+    }
+  });
+
+  it('goes as one resource note after the text files', () => {
+    const prompt = promptParams('sid', 'look', [clip(path), { kind: 'file', name: 'n.md', text: 'n' }]).prompt;
+    expect((prompt as unknown[]).slice(2)).toEqual([
+      {
+        type: 'resource',
+        resource: { uri: 'file:///attached/a: b.mp4', mimeType: 'text/plain', text: fileNote(path, 9) },
+      },
+    ]);
   });
 });
 
@@ -265,6 +311,28 @@ describe('the folder checks', () => {
     expect(await checkAttachFolder(join(home, 'code', 'plain'), rules)).toEqual({ ok: false, problem: 'bad-path' });
   });
 
+  // Mutations: answer the path as given; take a folder; skip the refused folders → red.
+  it('a file answers its real path, name and size, or why it cannot be named', async () => {
+    const notes = join(home, 'code', 'notes.txt');
+    const link = join(home, 'clip');
+    symlinkSync(notes, link);
+    writeFileSync(join(home, '.mlx-agent', 'auth.json'), '{}');
+    symlinkSync(join(home, '.mlx-agent', 'auth.json'), join(home, 'auth'));
+    const found = { ok: true, path: realpathSync(notes), name: 'notes.txt', bytes: 1 };
+    expect(await checkAttachFile(notes, rules)).toEqual(found);
+    expect(await checkAttachFile(link, rules)).toEqual(found);
+    const cases: Array<[string, AttachFileProblem]> = [
+      [join(home, 'gone.mp4'), 'missing'],
+      [lib, 'not-file'],
+      [join(home, '.mlx-agent', 'auth.json'), 'app-data'],
+      [join(home, 'auth'), 'app-data'],
+      ['notes.txt', 'bad-path'],
+    ];
+    for (const [path, problem] of cases) {
+      expect([path, await checkAttachFile(path, rules)]).toEqual([path, { ok: false, problem }]);
+    }
+  });
+
   const refusal = async (run: Promise<void>): Promise<string | null> => {
     try {
       await run;
@@ -278,26 +346,31 @@ describe('the folder checks', () => {
   it('at send: Chat takes none; Work takes a folder whose real path is still the one held, each once', async () => {
     const real = realpathSync(lib);
     const text: AttachmentInput = { kind: 'file', name: 'a.md', text: 'a' };
-    expect(await refusal(assertSendFolders('chat', [text], rules))).toBeNull();
-    expect(await refusal(assertSendFolders('chat', [folder(real)], rules))).toBe('attachment-refused');
-    expect(await refusal(assertSendFolders('work', [text, folder(real)], rules))).toBeNull();
-    expect(await refusal(assertSendFolders('work', [folder(real), folder(real)], rules))).toBe('attachment-refused');
-    expect(await refusal(assertSendFolders('work', [folder(join(home, 'code', 'link'))], rules))).toBe(
+    expect(await refusal(assertSendPaths('chat', [text], rules))).toBeNull();
+    expect(await refusal(assertSendPaths('chat', [folder(real)], rules))).toBe('attachment-refused');
+    expect(await refusal(assertSendPaths('work', [text, folder(real)], rules))).toBeNull();
+    expect(await refusal(assertSendPaths('work', [folder(real), folder(real)], rules))).toBe('attachment-refused');
+    expect(await refusal(assertSendPaths('work', [folder(join(home, 'code', 'link'))], rules))).toBe(
       'attachment-refused',
     );
-    expect(await refusal(assertSendFolders('work', [folder(home)], rules))).toBe('attachment-refused');
+    expect(await refusal(assertSendPaths('work', [folder(home)], rules))).toBe('attachment-refused');
+
+    const notes = realpathSync(join(home, 'code', 'notes.txt'));
+    expect(await refusal(assertSendPaths('chat', [clip(notes)], rules))).toBe('attachment-refused');
+    expect(await refusal(assertSendPaths('work', [clip(notes)], rules))).toBeNull();
+    expect(await refusal(assertSendPaths('work', [clip(join(home, '.mlx-agent'))], rules))).toBe('attachment-refused');
 
     const other = join(home, 'code', 'other');
     mkdirSync(other);
     renameSync(lib, join(home, 'code', 'lib-old'));
     symlinkSync(other, lib);
-    expect(await refusal(assertSendFolders('work', [folder(real)], rules))).toBe('attachment-refused');
+    expect(await refusal(assertSendPaths('work', [folder(real)], rules))).toBe('attachment-refused');
     rmSync(lib);
-    expect(await refusal(assertSendFolders('work', [folder(real)], rules))).toBe('attachment-refused');
+    expect(await refusal(assertSendPaths('work', [folder(real)], rules))).toBe('attachment-refused');
   });
 });
 
-describe('a queued folder', () => {
+describe('a queued folder or file sent by its path', () => {
   it('reads back from composer/<id>.json; a row with a bad folder item is dropped', () => {
     const row = (id: string, attachments: unknown[]) => ({ id, text: 'look', attachments, queuedAt: 1 });
     const record = readComposerRecord(
@@ -305,6 +378,7 @@ describe('a queued folder', () => {
         queue: [
           row('r1', [
             { kind: 'folder', path: '/Users/me/code/lib' },
+            { kind: 'path', path: '/Users/me/a.mp4', bytes: 9 },
             { kind: 'file', name: 'a.md', text: 'a' },
           ]),
           row('r2', [{ kind: 'folder', path: 'code/lib' }]),
@@ -314,12 +388,16 @@ describe('a queued folder', () => {
             { kind: 'folder', path: '/a' },
           ]),
           row('r5', [{ kind: 'file', name: 'a.md', text: `${FOLDER_NOTE_MARKER}\nname: a\npath: /a` }]),
+          row('r6', [{ kind: 'file', name: 'a.md', text: fileNote('/a', 1) }]),
+          row('r7', [{ kind: 'path', path: 'a.mp4', bytes: 9 }]),
+          row('r8', [{ kind: 'path', path: '/a.mp4', bytes: -1 }]),
         ],
       }),
     );
     expect(record.queue).toEqual([
       row('r1', [
         { kind: 'folder', path: '/Users/me/code/lib' },
+        { kind: 'path', path: '/Users/me/a.mp4', bytes: 9 },
         { kind: 'file', name: 'a.md', text: 'a' },
       ]),
     ]);
