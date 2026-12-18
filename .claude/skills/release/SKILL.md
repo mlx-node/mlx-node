@@ -7,7 +7,7 @@ description: Release a new mlx-node / Portato version (npm packages + desktop ap
 
 One release = ONE commit on `main` whose message is exactly the version (`0.0.28`), plus a signed tag `v0.0.28` on it.
 
-- The commit starts CI. CI's `Publish` job publishes the 14 public npm packages.
+- The commit starts CI. CI's `Publish` job publishes the 15 public npm packages.
 - The tag starts `Desktop Release`. It signs, notarizes and publishes the macOS, Windows and Linux apps, and submits WinGet.
 - The commit also starts the `Website` workflow, because it changes `changelog.ts`. Its `deploy` job deploys
   https://portato.si, so `/changelog` lists the version.
@@ -96,11 +96,11 @@ The release commit also runs the Windows ARM64 CUDA build, which PRs skip. It ca
 
 **CI `Publish` is done when:**
 
-- the job log has `Package archive published` 14 times, one for each public package.
+- the job log has `Package archive published` 15 times, one for each public package.
 - every tarball answers 200. npm can show the new version in its metadata while the tarball still answers 404 for
   up to about 12 minutes. A missing platform tarball makes `core` install with no addon, so check the tarballs:
   ```bash
-  for p in agent asr cli core core-darwin-arm64 core-linux-arm64-gnu core-win32-arm64-msvc lm privacy rerank server trl tts vlm; do
+  for p in agent asr cli core core-darwin-arm64 core-linux-arm64-gnu core-win32-arm64-msvc image lm privacy rerank server trl tts vlm; do
     printf '%s ' $p; curl -s -o /dev/null -w '%{http_code}\n' "https://registry.npmjs.org/@mlx-node/$p/-/$p-$NEW.tgz"
   done
   ```
@@ -156,7 +156,7 @@ Never deploy to the `mlx` project (mlx.void.app).
 ## 7. Clean up and report
 
 1. Remove the release worktree: `git worktree remove .worktrees/release-<new>`.
-2. Report to the owner: the release commit and tag, the CI and Desktop Release run links, the 14 published packages,
+2. Report to the owner: the release commit and tag, the CI and Desktop Release run links, the 15 published packages,
    the 7 release assets, and the Website deploy run.
 
 ## Write the What's new

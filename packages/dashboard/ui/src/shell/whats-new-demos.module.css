@@ -94,101 +94,7 @@
   margin-inline: calc(-1 * var(--space-2-5));
 }
 
-/* Images: the picture over its box, and its versions beside it. */
-.images {
-  --h: 232px;
-  --min-w: 460px;
-
-  background: var(--background);
-}
-
-.imagesMain {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-2);
-}
-
-.imagesMain .imagesStage {
-  min-height: 0;
-  margin: 0;
-  border-radius: var(--radius-inset);
-}
-
-.imagesStage .imagesFrame {
-  --ratio: calc(16 / 9);
-
-  width: min(calc(100cqw - 8px), calc((100cqh - 8px) * var(--ratio)));
-}
-
-.imagesStage > * {
-  grid-area: 1 / 1;
-}
-
-.imagesTitle {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: 500;
-}
-
-.imagesFrame > span {
-  bottom: 8px;
-}
-
-/* One line: the box's other tools are left out, the demo is about the words. */
-.imagesMain .imagesRow {
-  align-items: center;
-  flex-wrap: nowrap;
-}
-
-.imagesRow .imagesThumb,
-.imagesRow .imagesThumb > img {
-  width: 28px;
-  height: 28px;
-  margin: 0;
-  border-radius: var(--radius-mark);
-}
-
-.imagesRow textarea {
-  min-width: 0;
-  overflow: hidden;
-}
-
-.imagesVersions {
-  display: grid;
-  width: 178px;
-  box-sizing: border-box;
-  flex: none;
-  align-content: start;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  border-inline-start: 1px solid var(--border);
-  font-size: var(--text-sm);
-}
-
-.imagesVersions > p {
-  margin: 0;
-}
-
-.imagesVersions li {
-  transition: opacity var(--duration-standard) var(--ease-enter);
-
-  @starting-style {
-    opacity: 0;
-  }
-}
-
-/* An iPhone beside the computer it pairs with. */
-.pair {
-  --h: 236px;
-  --min-w: 470px;
-
-  gap: var(--space-4);
-  overflow: visible;
-}
-
+/* An iPhone, drawn: its frame. */
 .phone {
   position: relative;
   display: flex;
@@ -227,260 +133,319 @@
   background: var(--border-strong);
 }
 
-.phoneStage {
-  display: grid;
+.phoneClock {
+  margin: var(--space-2) 0 var(--space-3);
+  font-size: 34px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  text-align: center;
+}
+
+/* A computer beside an iPhone: each shows its notifications. */
+.notify {
+  --h: 248px;
+  --min-w: 480px;
+  --wallpaper: color-mix(in oklab, var(--foreground) 8%, var(--surface-muted));
+
+  gap: var(--space-4);
+  overflow: visible;
+}
+
+.desk {
+  position: relative;
   min-width: 0;
-  gap: var(--space-2);
+  flex: 1 1 0;
+  overflow: hidden;
+  border: 3px solid var(--border-strong);
+  border-radius: var(--radius-surface);
+  background: var(--wallpaper);
 }
 
-.phoneLabel {
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
+.notify .phone {
+  background: var(--wallpaper);
 }
 
-.phoneCard {
+/* Another app, in front until the notification is clicked. */
+.notes {
+  position: absolute;
+  inset: 28px 64px 20px 20px;
   display: grid;
-  gap: var(--space-2);
-  padding: var(--space-2-5);
+  align-content: start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface);
 }
 
-.phoneCard button,
-.phoneStage > span > button {
-  width: 100%;
-}
-
-.phoneCard > span:last-child,
-.phoneStage > span:last-child {
-  display: flex;
-}
-
-.phoneHost {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.phoneHost > svg {
-  flex: none;
+.notes > p {
+  margin: 0;
   color: var(--text-secondary);
-}
-
-.phoneTitle {
-  margin: 0;
-  font-weight: 500;
-  line-height: 1.35;
-  text-wrap: balance;
-}
-
-.phoneCenter {
-  display: grid;
-  min-height: 170px;
-  align-content: center;
-  justify-items: center;
-  gap: var(--space-3);
-  text-align: center;
-}
-
-.phoneAreas {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.phoneAreas > li {
-  display: flex;
-  height: 38px;
-  align-items: center;
-  gap: var(--space-2-5);
-  padding: 0 var(--space-2-5);
-  border-radius: var(--radius-panel);
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
-.phoneAreas > li[data-picked] {
+.notes > span {
+  height: 8px;
+  border-radius: var(--radius-pill);
   background: var(--row-active);
 }
 
-/* The codes fit the phone and the dialog: smaller cells, closer together. */
-.phone [data-size][data-size],
-.pairDialog [data-size][data-size] {
-  --space-2: 4px;
+.notes > span:nth-child(3) {
+  width: 84%;
 }
 
-.phone [data-size][data-size] {
-  --cell-width: 11px;
-  --cell-height: 18px;
-  --cell-text: 11px;
-  --text-sm: 11px;
-  --space-2: 2px;
-  --radius-control: 3px;
+.notes > span:last-child {
+  width: 52%;
 }
 
-.phone [data-size='lg'][data-size] {
-  --cell-width: 17px;
-  --cell-height: 24px;
-  --cell-text: var(--text-sm);
-}
-
-.pairDialog [data-size][data-size] {
-  --cell-width: 26px;
-  --cell-height: 28px;
-  --cell-text: var(--text-sm);
-}
-
-.pairDialog [data-size='lg'][data-size] {
-  --cell-width: 34px;
-  --cell-height: 38px;
-  --cell-text: var(--text-lg);
-}
-
-.pairHost {
-  position: relative;
+.task {
+  position: absolute;
+  inset: 8px;
   display: flex;
-  min-width: 0;
-  flex: 1 1 0;
   flex-direction: column;
-  gap: var(--space-2-5);
-  padding: var(--space-4);
   overflow: hidden;
+  isolation: isolate;
+  box-shadow: var(--shadow-floating);
 }
 
-.pairHost > p:nth-child(2) {
-  margin-top: var(--space-1);
-}
-
-.pairName {
+.taskHead {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
   margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
-.pairName > svg {
-  color: var(--text-secondary);
+.task .thread {
+  justify-content: flex-start;
 }
 
-.pairLayer {
+.ask button:last-child {
+  scale: var(--press);
+}
+
+.deskLock {
   position: absolute;
   inset: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-2-5);
-  background: var(--scrim);
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-1);
+  background: var(--wallpaper);
+  color: var(--foreground);
 }
 
-/* The dialog's own spacing, closer, so a step shows at a size one can read. */
-.pairDialog {
-  --space-6: 14px;
+.deskLock > span {
+  font-size: 34px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
 
-  width: min(100%, 320px);
-  overflow: hidden;
+.deskNotice,
+.phoneNotice {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
   border: 1px solid var(--border);
-  border-radius: var(--radius-surface);
   background: var(--surface-raised);
   color: var(--foreground);
   box-shadow: var(--shadow-floating);
 }
 
-.pairDialog > :first-child {
-  padding-block: 10px;
-}
-
-.pairBody {
-  --space-4: 10px;
-}
-
-.pairStage {
-  display: grid;
-  gap: var(--space-4);
-}
-
-.pairAccess,
-.pairFooter {
-  display: flex;
-  align-items: center;
+.deskNotice {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 232px;
   gap: var(--space-2-5);
+  padding: var(--space-2-5);
+  border-radius: var(--radius-surface);
+  font-size: var(--text-sm);
 }
 
-.pairAccess {
-  color: var(--text-secondary);
+.phoneNotice {
+  gap: var(--space-1-5);
+  margin-inline: -4px;
+  padding: var(--space-2) var(--space-1-5);
+  border-radius: var(--radius-surface);
+  font-size: 11px;
 }
 
-.pairFooter {
-  justify-content: flex-end;
+.noticeIcon {
+  width: 32px;
+  height: 32px;
+  flex: none;
 }
 
-/* The Cache page: the numbers of one cache over the list of them all. */
-.cache {
-  --h: 264px;
-  --min-w: 440px;
-
-  /* The list's rows, closer, so every cache shows whole. */
-  --row-height-dense: 24px;
-
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
-  background: var(--background);
+.phoneNotice .noticeIcon {
+  width: 22px;
+  height: 22px;
 }
 
-.cache th {
-  height: 28px;
+.noticeText {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+  line-height: 1.3;
 }
 
-.cacheHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-}
-
-.cacheTitle {
-  margin: 0;
-  font-size: var(--text-lg);
+.noticeText b {
   font-weight: 500;
 }
 
-.cacheType {
-  color: var(--text-secondary);
+/* Any file: the message box under its thread. */
+.file {
+  --h: 282px;
+  --min-w: 460px;
+
+  flex-direction: column;
+  background: var(--background);
 }
 
-.cache [role='group'] > [role='group'] {
+.fileHead {
+  display: flex;
+  flex: none;
+  padding: var(--space-2) var(--space-3) 0;
+}
+
+.fileSent {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.fileBox {
+  flex: none;
+  padding: 0 var(--space-3) var(--space-3);
+}
+
+.fileBox button {
+  scale: var(--press);
+}
+
+/* The picture models beside a picture. */
+.pictures {
+  --h: 276px;
+  --min-w: 560px;
+
+  gap: var(--space-4);
+  padding: var(--space-3);
+  background: var(--background);
+}
+
+.picture {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.pictureArt {
+  position: relative;
   min-height: 0;
-  padding-block: 6px;
+  flex: 1 1 auto;
+  overflow: hidden;
+  border-radius: var(--radius-panel);
 }
 
-/* A narrow box has room for the picture alone, and for closer tiles. */
-@container demo (max-width: 380px) {
-  .images {
-    --min-w: 320px;
-  }
+.pictureArt > span {
+  position: absolute;
+  inset: 0;
+}
 
-  .imagesVersions {
+.pictureBox {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-1-5) var(--space-1-5) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.pictureSend {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+  background: var(--control-on);
+  color: var(--control-glyph);
+  place-items: center;
+}
+
+.pictureBox[data-off] .pictureSend {
+  background: var(--row-active);
+  color: var(--text-muted);
+}
+
+.models {
+  width: 344px;
+  flex: none;
+}
+
+.modelsHead {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.modelsHead > span {
+  font-variant-numeric: tabular-nums;
+}
+
+.modelList {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.models .model {
+  gap: var(--space-2-5);
+  padding: var(--space-3);
+  background: var(--surface);
+  font-size: var(--text-sm);
+}
+
+/* The link of the license has no place in a picture. */
+.model aside > :last-child > :last-child {
+  display: none;
+}
+
+.modelFoot {
+  display: grid;
+  min-height: 32px;
+  align-items: center;
+  justify-items: start;
+}
+
+.modelBar {
+  justify-self: stretch;
+}
+
+/* A narrow box has room for the computer, then the phone, and for the models alone. */
+@container demo (max-width: 380px) {
+  .picture {
     display: none;
   }
 
-  .cache {
-    padding-inline: var(--space-3);
+  .pictures {
+    --min-w: 316px;
   }
 
-  .cache [role='group'] > [role='group'] {
-    padding-inline: var(--space-2);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .imagesVersions li {
-    transition: none;
+  .models {
+    width: 100%;
   }
 }

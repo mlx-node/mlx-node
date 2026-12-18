@@ -52,21 +52,30 @@ export const WHATS_NEW = {
     remoteModel: 'Qwen4-35B-A3B',
     remoteAsk: 'Review this diff',
     remoteAnswer: 'The change moves the retry into one helper and keeps the old timeout.',
-    picturePrompt: 'A small cabin by a lake',
-    pictureChange: 'Make it night',
-    phoneName: 'iPhone',
-    /** The iPhone app's own words (apps/ios/Portato/Pair). */
-    phoneNearby: 'On this network',
-    phoneAsks: 'Approve this device on {host}',
-    phoneEnterPin: 'Enter the PIN from {host}',
-    phoneConnected: '{host} is connected',
-    phoneAreas: ['Chat', 'Work', 'Images', 'Engine'],
-    /** Each model's cache: its name, its folder, the size in GB, its files, and its hits and misses. */
-    modelCaches: [
-      { model: 'Qwen3.8-27B', namespace: 'a3f19c07', gb: 12.4, objects: 312, hits: 148, misses: 19, inUse: true },
-      { model: 'Qwen4-35B-A3B', namespace: '5d20e8b1', gb: 8.2, objects: 204, hits: 96, misses: 11, inUse: false },
+    notesApp: 'Notes',
+    /** The conversation that asks, and its title on each notification. */
+    taskTitle: 'Fix the login test',
+    taskFolder: '~/Code/shop',
+    taskFile: 'src/login.ts',
+    taskCommand: 'yarn test login',
+    /** The fixed words of a notification (packages/dashboard/src/notices/tracker.ts). */
+    noticeRun: 'Wants to run a command.',
+    noticeDone: 'The work is finished.',
+    clock: '9:41',
+    clipName: 'clip.mp4',
+    clipPath: '/Users/mia/Movies/clip.mp4',
+    clipBytes: 40_999_322,
+    clipAsk: 'How long is this clip?',
+    clipCommand: 'ffprobe clip.mp4',
+    clipAnswer: 'The clip is 59 seconds long, in 4K.',
+    /** The picture models of 0.0.35, and the one that takes their place, with what each download brings. */
+    picturesBefore: [
+      { name: 'Qwen-Image-2512', task: 'create' },
+      { name: 'Qwen-Image-Edit-2511', task: 'edit' },
     ],
-    cacheLimitGb: 32,
-    pagedCache: { gb: 6.7, objects: 5140, hits: 1204, misses: 188 },
+    picturesBeforeBytes: 45_458_078_128,
+    pictureModel: 'Qwen-Image-2.1',
+    pictureModelBytes: 15_303_118_664,
+    pictureChange: 'Make it night',
   },
 } as const;
