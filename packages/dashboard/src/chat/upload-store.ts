@@ -71,6 +71,11 @@ function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
 
+async function freeBytes(folder: string): Promise<number> {
+  const disk = await statfs(folder);
+  return disk.bavail * disk.bsize;
+}
+
 async function identityOf(path: string): Promise<string | null> {
   try {
     const info = await lstat(path, { bigint: true });
@@ -110,18 +115,21 @@ export class UploadStore {
   private readonly stage: string;
   private readonly folder: string;
   private readonly now: () => number;
+  private readonly free: (folder: string) => Promise<number>;
   private readonly uploads = new Map<string, Upload>();
 
   /** `stage`: the half files. `folder`: the finished ones. */
-  constructor(stage: string, folder: string, now: () => number = Date.now) {
+  constructor(stage: string, folder: string, now: () => number = Date.now, free = freeBytes) {
     this.stage = stage;
     this.folder = folder;
     this.now = now;
+    this.free = free;
   }
 
   /**
    * Takes the chunk when it starts where the file ends now, and answers what the host has either way. An upload it does
-   * not hold starts with the first chunk. `refused`: the name or the size changed. `full`: the disk has no room.
+   * not hold starts with the first chunk. `refused`: the name or the size changed. `full`: the disk has no room, and
+   * the half file is gone, so that another upload can use its space.
    */
   async take(id: string, chunk: UploadChunk): Promise<UploadReply | 'refused' | 'full'> {
     let upload = this.uploads.get(id);
@@ -136,10 +144,15 @@ export class UploadStore {
     return this.serial(held, async () => {
       if (this.uploads.get(id) !== held) return { received: 0, file: null };
       try {
-        return await this.write(id, held, chunk);
-      } catch (error) {
-        if (errorCode(error) === 'ENOSPC') return 'full';
-        throw error;
+        const reply = await this.write(id, held, chunk).catch((error: unknown) => {
+          if (errorCode(error) === 'ENOSPC') return 'full' as const;
+          throw error;
+        });
+        if (reply === 'full') {
+          held.isOpen = false;
+          await rm(this.half(id), { force: true });
+        }
+        return reply;
       } finally {
         if (!held.isOpen) this.uploads.delete(id);
       }
@@ -161,12 +174,13 @@ export class UploadStore {
       await mkdir(this.stage, { recursive: true, mode: 0o700 });
       await chmod(this.stage, 0o700);
       await this.sweep().catch(() => {});
-      const disk = await statfs(this.stage);
-      if (disk.bavail * disk.bsize < upload.bytes + UPLOAD_ROOM_BYTES) return 'full';
+      if (!(await this.hasRoom(upload.bytes))) return 'full';
       await writeFile(this.half(id), '', { mode: 0o600 });
       upload.isOpen = true;
     }
     if (upload.file === null && chunk.offset === upload.received) {
+      // Other uploads and other apps use the disk too, so the check at the start is not enough.
+      if (!(await this.hasRoom(chunk.data.length))) return 'full';
       // A write that failed can have left a part of its bytes.
       await truncate(this.half(id), upload.received);
       await appendFile(this.half(id), chunk.data);
@@ -174,6 +188,10 @@ export class UploadStore {
     }
     if (upload.file === null && upload.received === upload.bytes) await this.finish(id, upload);
     return { received: upload.received, file: upload.file };
+  }
+
+  private async hasRoom(bytes: number): Promise<boolean> {
+    return (await this.free(this.stage)) >= bytes + UPLOAD_ROOM_BYTES;
   }
 
   private async finish(id: string, upload: Upload): Promise<void> {

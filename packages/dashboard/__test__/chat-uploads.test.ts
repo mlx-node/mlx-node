@@ -15,7 +15,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
-import { diskName, UPLOAD_MAX_AGE_MS, UploadStore } from '../src/chat/upload-store.js';
+import { diskName, UPLOAD_MAX_AGE_MS, UPLOAD_ROOM_BYTES, UploadStore } from '../src/chat/upload-store.js';
 
 let base: string;
 let stage: string;
@@ -88,6 +88,20 @@ describe('UploadStore', () => {
   it('refuses a file the disk has no room for, and leaves nothing', async () => {
     expect(await take('a', 0, 'abc', 'clip.mp4', Number.MAX_SAFE_INTEGER)).toBe('full');
     expect(readdirSync(stage)).toEqual([]);
+  });
+
+  // Mutations: check the space only at the start → the uploads fill the disk; keep the half file → its space is lost.
+  it('stops when the disk gets full on the way, and gives the space back', async () => {
+    let free = UPLOAD_ROOM_BYTES + 6;
+    store = new UploadStore(stage, folder, Date.now, async () => free);
+    await take('a', 0, 'abc');
+    await take('b', 0, 'abc');
+    free = UPLOAD_ROOM_BYTES + 2;
+    expect(await take('a', 3, 'def')).toBe('full');
+    expect(readdirSync(stage)).toEqual(['b']);
+    expect(await take('a', 3, 'def')).toEqual({ received: 0, file: null });
+    free = UPLOAD_ROOM_BYTES + 5;
+    expect(await take('b', 3, 'def')).toEqual({ received: 6, file: clip() });
   });
 
   // Mutations: delete a file that a message names; delete what the person put in its place.

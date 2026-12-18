@@ -2177,8 +2177,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     file). It is a folder of the person's, because the agent may not read the app's data. The host takes only the chunk
     that starts where the half file ends and always answers how many bytes it has, so the phone goes on from there after
     a lost link, and from 0 after a restart of the app. It refuses a file that would leave less than 1 GiB of free
-    space. A chip removed before Send deletes the file; once a message that names it passed its checks, only the person
-    deletes it. A half file that got no byte for a day goes at host start and when an upload starts.
+    space. It checks this again before each chunk, and deletes the half file when the disk is full. A chip removed before
+    Send deletes the file; once a message that names it passed its checks, only the person deletes it. A half file that
+    got no byte for a day goes at host start and when an upload starts.
   - Thread: the user message shows its files and folders, live and after a reload, in Chat, Work, the Sessions
     transcript and the agent view, whose find also matches file and folder names. A file chip has its name and size,
     a folder chip its name and `~` path (read "Folder {name}, {path}"), a PDF chip its name and
