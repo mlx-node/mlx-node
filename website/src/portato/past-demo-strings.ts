@@ -133,4 +133,20 @@ export const PAST_DEMO = {
     { name: 'damaged', question: 'Is the package damaged?', yes: 0.94 },
     { name: 'opened', question: 'Was it opened on the way?', yes: 0.07 },
   ],
+  picturePrompt: 'A small cabin by a lake',
+  pictureChange: 'Make it night',
+  phoneName: 'iPhone',
+  /** The iPhone app's own words (apps/ios/Portato/Pair). */
+  phoneNearby: 'On this network',
+  phoneAsks: 'Approve this device on {host}',
+  phoneEnterPin: 'Enter the PIN from {host}',
+  phoneConnected: '{host} is connected',
+  phoneAreas: ['Chat', 'Work', 'Images', 'Engine'],
+  /** Each model's cache: its name, its folder, the size in GB, its files, and its hits and misses. */
+  modelCaches: [
+    { model: 'Qwen3.8-27B', namespace: 'a3f19c07', gb: 12.4, objects: 312, hits: 148, misses: 19, inUse: true },
+    { model: 'Qwen4-35B-A3B', namespace: '5d20e8b1', gb: 8.2, objects: 204, hits: 96, misses: 11, inUse: false },
+  ],
+  cacheLimitGb: 32,
+  pagedCache: { gb: 6.7, objects: 5140, hits: 1204, misses: 188 },
 } as const;
