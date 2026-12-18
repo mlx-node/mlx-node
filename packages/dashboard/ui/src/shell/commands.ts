@@ -38,6 +38,7 @@ import type { ImageRecord } from '../lib/images/types';
 import { INTEGRATIONS } from '../lib/integrations-strings';
 import { LICENSES } from '../lib/licenses-strings';
 import { tildePath } from '../lib/paths';
+import { folderName } from '../lib/permission-text';
 import { isoMs, sessionTitle } from '../lib/sessions';
 import { SETTINGS } from '../lib/settings-strings';
 import type { LocalModel, SessionRow } from '../lib/types';
@@ -311,17 +312,19 @@ export function modelCommands(models: readonly LocalModel[], navigate: (to: stri
   }));
 }
 
+/** A folder as a command names it: its own name, or `~` for the home folder. */
+function commandFolder(path: string, home: string | null): string {
+  return tildePath(path, home) === '~' ? '~' : folderName(path);
+}
+
 export function sessionCommands(
   sessions: readonly SessionRow[],
   navigate: (to: string) => void,
   home: string | null,
 ): AppCommand[] {
   return sessions.map((session) => {
-    const shown = tildePath(session.cwd, home);
-    const parts = shown.split('/').filter((part) => part.length > 0);
-    const folder = parts[parts.length - 1] ?? shown;
     const when = formatRelativeTime(isoMs(session.lastActiveAt));
-    const description = `${folder} · ${when}`;
+    const description = `${commandFolder(session.cwd, home)} · ${when}`;
     return {
       id: `session:${session.id}`,
       label: sessionTitle(session),
@@ -365,11 +368,7 @@ export function conversationCommands(
     .map((row) => {
       const parts: string[] = [row.mode === 'work' ? CHAT.modeWork : CHAT.modeChat];
       if (row.mode === 'work' && row.noFolder === true) parts.push(CHAT.folderNone);
-      else if (row.mode === 'work' && row.cwd !== null) {
-        const shown = tildePath(row.cwd, home);
-        const segments = shown.split('/').filter((part) => part.length > 0);
-        parts.push(segments[segments.length - 1] ?? shown);
-      }
+      else if (row.mode === 'work' && row.cwd !== null) parts.push(commandFolder(row.cwd, home));
       parts.push(formatRelativeTime(row.updatedAt));
       const live = active.find((entry) => entry.conversationId === row.id);
       if (live?.waiting === true) parts.push(CHAT.waiting.toLowerCase());

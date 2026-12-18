@@ -3,6 +3,7 @@
 import { CHAT, fill } from './chat-strings';
 import type { AutoAsk, CommandFlag, PermissionInteraction, PermissionMark, PermissionMode } from './chat-types';
 import { formatCount } from './format';
+import { isWindowsPath, lastSeparator } from './paths';
 import type { TranscriptEntry } from './types';
 import { oneLine } from './web-tools';
 
@@ -33,9 +34,10 @@ export function cardWarnings(interaction: Pick<PermissionInteraction, 'flags' | 
 
 /** The last segment of a path: the folder's own name. */
 export function folderName(path: string): string {
+  const windows = isWindowsPath(path);
   let end = path.length;
-  while (end > 1 && path[end - 1] === '/') end -= 1;
-  const start = path.lastIndexOf('/', end - 1) + 1;
+  while (end > 1 && lastSeparator(path, end - 1, windows) === end - 1) end -= 1;
+  const start = lastSeparator(path, end - 1, windows) + 1;
   const name = path.slice(start, end);
   return name === '' ? path : name;
 }
@@ -181,16 +183,17 @@ export const PATH_SHOWN_MAX = 56;
 
 /**
  * A path short enough for one line of a mark or a toast: over {@link PATH_SHOWN_MAX} characters it keeps its first
- * named segment (with a leading `~` or `/`) and its last two, with `…` for the middle.
+ * named segment (with a leading `~` or `/`) and its last two, with `…` for the middle. A Windows path keeps its `\`.
  */
 export function shortPath(path: string): string {
   if (path.length <= PATH_SHOWN_MAX) return path;
-  const parts = path.split('/');
+  const sep = path.startsWith('~\\') || (isWindowsPath(path) && !path.includes('/')) ? '\\' : '/';
+  const parts = path.split(sep);
   let head = 0;
   while (head < parts.length && (parts[head] === '' || parts[head] === '~')) head += 1;
   const tailFrom = parts.length - 2;
   if (head + 1 >= tailFrom) return path;
-  const short = `${parts.slice(0, head + 1).join('/')}/…/${parts.slice(tailFrom).join('/')}`;
+  const short = [...parts.slice(0, head + 1), '…', ...parts.slice(tailFrom)].join(sep);
   return short.length < path.length ? short : path;
 }
 

@@ -382,7 +382,7 @@ describe('the System One drawer while it loads', () => {
       text.includes('drawer harness'),
     );
     expect(document.body.textContent ?? '').toContain(
-      'Download Clairic models for extraction and CLEF models for decisions to this Mac.',
+      'Download Clairic models for extraction and CLEF models for decisions to this computer.',
     );
     await waitFor(() => placeholders() === 5);
     held.release();
@@ -403,7 +403,7 @@ describe('the System One drawer while it loads', () => {
       text.includes('drawer harness'),
     );
     expect(document.body.textContent ?? '').toContain(
-      'Download Clairic models for extraction and CLEF models for decisions to this Mac.',
+      'Download Clairic models for extraction and CLEF models for decisions to this computer.',
     );
     expect(placeholders()).toBe(2);
     held.release();

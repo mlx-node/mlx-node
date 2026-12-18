@@ -7,8 +7,9 @@ import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
 import { workDeleteNotice } from '../../components/session-dialogs';
 import { DashboardApiError, mutate } from '../../lib/api';
-import { CHAT, fill } from '../../lib/chat-strings';
+import { CHAT } from '../../lib/chat-strings';
 import type { ChatMode, ConversationInfo } from '../../lib/chat-types';
+import { storeText } from '../../lib/gmail-view';
 import { toast } from '../../lib/toast';
 import { oneLine } from '../../lib/web-tools';
 
@@ -152,7 +153,7 @@ export function deleteContent(
 ): ConfirmContent {
   return {
     title: CHAT.deleteTitle,
-    description: fill(CHAT.deleteText, { title: item.title }),
+    description: storeText(CHAT.deleteText, { title: item.title }),
     notice:
       item.mode === 'work' && item.folder !== null ? workDeleteNotice(item.folder, item.noFolder === true) : undefined,
     confirmLabel: CHAT.deleteConfirm,

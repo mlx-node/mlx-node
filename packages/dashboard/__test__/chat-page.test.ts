@@ -10,6 +10,7 @@ import { getJson } from '../ui/src/lib/api.js';
 import type { DraftAttachment } from '../ui/src/lib/chat-attachments.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { ChatHostState, ChatMode, ConversationInfo, ConversationRow } from '../ui/src/lib/chat-types.js';
+import { storeText } from '../ui/src/lib/gmail-view.js';
 import { PROVIDERS } from '../ui/src/lib/providers-strings.js';
 import type { KeyCheck, ProviderId, ProvidersResponse, SearchProviderId } from '../ui/src/lib/providers-types.js';
 import type { CrawlerValue } from '../ui/src/lib/providers-view.js';
@@ -3022,7 +3023,7 @@ describe('Chat page: web calls', () => {
     ]);
     expect(down.rows[2]!.name).toBe('DeepSeek, key not read yet');
     expect(down.note).toBe(CHAT.webSettingsNote);
-    expect(down.caption).toEqual({ text: CHAT.webKeychain, tone: 'warning' });
+    expect(down.caption).toEqual({ text: storeText(CHAT.webKeychain), tone: 'warning' });
 
     const body = providersBody('exa', { exa: 'ok', brave: 'ok' });
     const busy = webChoices(exa, { ...idle, body, busy: { search: 'brave' } });
@@ -3041,9 +3042,9 @@ describe('Chat page: web calls', () => {
     const pending = { ...exa, applyPending: true };
     const downBody = providersBody('exa', { exa: 'ok' }, { keychain: 'unavailable' });
     expect(webChoices(pending, { ...idle, body }).caption).toEqual({ text: CHAT.webPending, tone: 'secondary' });
-    expect(webChoices(pending, { ...idle, body: downBody }).caption?.text).toBe(CHAT.webKeychain);
+    expect(webChoices(pending, { ...idle, body: downBody }).caption?.text).toBe(storeText(CHAT.webKeychain));
     expect(webChoices(pending, { ...idle, body: downBody, vanished: 'brave' }).caption).toEqual({
-      text: 'The Brave key is no longer in the Keychain. Web search was turned off.',
+      text: 'The Brave key is no longer in the Keyring. Web search was turned off.',
       tone: 'warning',
     });
     expect(webChoices(pending, { ...idle, body: downBody, vanished: 'brave', error: 'Nope.' }).caption).toEqual({
@@ -3237,7 +3238,7 @@ describe('Chat page: the crawler', () => {
     const down = { keychain: 'unavailable' as const };
     const cached = crawlerChoices(crawlSummary('off'), { ...idle, body: crawlerBody('off', { key: 'ok' }, down) });
     expect(cached.rows[0]).toMatchObject({ disabled: false, name: FIRECRAWL });
-    expect(cached.caption).toEqual({ text: CHAT.webKeychain, tone: 'warning' });
+    expect(cached.caption).toEqual({ text: storeText(CHAT.webKeychain), tone: 'warning' });
     const unknown = crawlerChoices(crawlSummary('off'), { ...idle, body: crawlerBody('off', {}, down) });
     expect(unknown.rows.map(view)).toEqual([
       ['firecrawl', false, true, '', ''],
@@ -3266,7 +3267,7 @@ describe('Chat page: the crawler', () => {
     });
     expect(CHAT.crawlerPending).not.toBe(CHAT.webPending);
     expect(crawlerChoices(pending, { ...idle, read: 'reading' }).caption?.text).toBe(CHAT.webReading);
-    expect(crawlerChoices(pending, { ...idle, body: downBody }).caption?.text).toBe(CHAT.webKeychain);
+    expect(crawlerChoices(pending, { ...idle, body: downBody }).caption?.text).toBe(storeText(CHAT.webKeychain));
     expect(crawlerChoices(pending, { ...idle, body: downBody, error: 'Nope.' }).caption).toEqual({
       text: 'Nope.',
       tone: 'danger',
@@ -3323,7 +3324,7 @@ describe('Chat page: conversation actions', () => {
     });
     click(button(CHAT.remove, page!.container));
     await waitFor(() => byRole(document.body, 'dialog') !== null);
-    expect(document.body.textContent).toContain(fill(CHAT.deleteText, { title: 'Title p-delete' }));
+    expect(document.body.textContent).toContain(storeText(CHAT.deleteText, { title: 'Title p-delete' }));
     const confirm = reachable(byRole(document.body, 'dialog')!).find((b) => accessibleName(b) === CHAT.deleteConfirm)!;
     click(confirm);
     await waitFor(() => writes().length === 1);
@@ -3368,7 +3369,7 @@ describe('Chat page: conversation actions', () => {
     expect(JSON.parse(localStorage.getItem('mlx-node:chat-model:v1') ?? '{}')).toEqual({ chat: 'qwen3.5-9b' });
     page!.unmount();
     api!();
-    await open('/chat?mode=chat', (text) => text.includes(fill(CHAT.heroChatModel, { model: 'qwen3.5-9b' })), {
+    await open('/chat?mode=chat', (text) => text.includes(storeText(CHAT.heroChatModel, { model: 'qwen3.5-9b' })), {
       host: two,
     });
   });
@@ -3503,7 +3504,7 @@ describe('Chat page: conversation actions', () => {
     expect(JSON.parse(localStorage.getItem('mlx-node:chat-variant:v1') ?? '{}')).toEqual({ 'qwen3.8-27b': M });
     page!.unmount();
     api!();
-    await open('/chat?mode=chat', (text) => text.includes(fill(CHAT.heroChatModel, { model: XL })), {
+    await open('/chat?mode=chat', (text) => text.includes(storeText(CHAT.heroChatModel, { model: XL })), {
       host: host({ models, resident: [{ modelId: XL, sizeBytes: null }] }),
     });
     expect(hasButton(fill(CHAT.pillName, { model: 'Qwen3.8-27B UD-Q4_K_XL', state: CHAT.pillStates.loaded }))).toBe(

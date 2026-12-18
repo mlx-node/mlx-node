@@ -12,6 +12,7 @@ import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
 import { catalogItemsForHost, modelBlurb, modelPresent, onboardingBuild } from '../lib/catalog';
+import { storeText } from '../lib/gmail-view';
 import { dismissOnboarding } from '../lib/onboarding';
 import type { CatalogBuildItem, CatalogItem, CatalogResponse, HostResponse, ModelsResponse } from '../lib/types';
 import type { AsyncState } from '../lib/use-api';
@@ -189,7 +190,7 @@ export default function Onboarding({
               badge={
                 modelPresent(item) ? (
                   <Badge tone="success" size="sm">
-                    On this Mac
+                    {storeText('On {device}')}
                   </Badge>
                 ) : item.isDefault === true ? (
                   <Badge tone="info" size="sm">
@@ -234,7 +235,7 @@ export default function Onboarding({
           <div className="grid gap-2">
             <h1 className="m-0 font-heading text-hero font-normal text-foreground">Choose your first model</h1>
             <p className="m-0 text-body text-secondary">
-              Download one model to run on this Mac. You can add more later.
+              {storeText('Download one model to run on {device}. You can add more later.')}
             </p>
           </div>
 
@@ -248,7 +249,9 @@ export default function Onboarding({
             </p>
           </div>
 
-          <p className="m-0 text-caption text-muted">Models download from Hugging Face and run on this Mac.</p>
+          <p className="m-0 text-caption text-muted">
+            {storeText('Models download from Hugging Face and run on {device}.')}
+          </p>
         </div>
       </main>
 

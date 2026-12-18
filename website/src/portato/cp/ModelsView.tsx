@@ -7,6 +7,7 @@ import { StatGroup, StatTile } from '@dashboard/components/arc-x/stat-tile/stat-
 import { Button } from '@dashboard/components/arc/button/button';
 import { catalogItemForHost, modelPresent } from '@dashboard/lib/catalog';
 import { formatBytes, formatBytesParts, formatCount } from '@dashboard/lib/format';
+import { storeText } from '@dashboard/lib/gmail-view';
 import { useHost } from '@dashboard/lib/host';
 import { joinModelUsage } from '@dashboard/lib/model-usage';
 import { alignedRange } from '@dashboard/lib/range';
@@ -102,7 +103,10 @@ export function ModelsView() {
 
   return (
     <Page>
-      <PageHeader title="Models" description="Checkpoints on this Mac and the recommended list." />
+      <PageHeader
+        title="Models"
+        description={storeText('Checkpoints on {device} and the recommended list.', {}, 'mac')}
+      />
 
       <StatGroup label="Models summary">
         <StatTile

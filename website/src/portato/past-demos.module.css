@@ -1291,6 +1291,336 @@
   container-type: size;
 }
 
+/* The 0.0.35 demos. */
+
+/* Images: the picture over its box, and its versions beside it. */
+.images {
+  --h: 232px;
+  --min-w: 460px;
+
+  background: var(--background);
+}
+
+.imagesMain {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+}
+
+.imagesMain .imagesStage {
+  min-height: 0;
+  margin: 0;
+  border-radius: var(--radius-inset);
+}
+
+.imagesStage .imagesFrame {
+  --ratio: calc(16 / 9);
+
+  width: min(calc(100cqw - 8px), calc((100cqh - 8px) * var(--ratio)));
+}
+
+.imagesStage > * {
+  grid-area: 1 / 1;
+}
+
+.imagesTitle {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 500;
+}
+
+.imagesFrame > span {
+  bottom: 8px;
+}
+
+/* One line: the box's other tools are left out, the demo is about the words. */
+.imagesMain .imagesRow {
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.imagesRow .imagesThumb,
+.imagesRow .imagesThumb > img {
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  border-radius: var(--radius-mark);
+}
+
+.imagesRow textarea {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.imagesVersions {
+  display: grid;
+  width: 178px;
+  box-sizing: border-box;
+  flex: none;
+  align-content: start;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-inline-start: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+
+.imagesVersions > p {
+  margin: 0;
+}
+
+.imagesVersions li {
+  transition: opacity var(--duration-standard) var(--ease-enter);
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+/* An iPhone beside the computer it pairs with. */
+.pair {
+  --h: 236px;
+  --min-w: 470px;
+
+  gap: var(--space-4);
+  overflow: visible;
+}
+
+.phoneStage {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.phoneLabel {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.phoneCard {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.phoneCard button,
+.phoneStage > span > button {
+  width: 100%;
+}
+
+.phoneCard > span:last-child,
+.phoneStage > span:last-child {
+  display: flex;
+}
+
+.phoneHost {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.phoneHost > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.phoneTitle {
+  margin: 0;
+  font-weight: 500;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+
+.phoneCenter {
+  display: grid;
+  min-height: 170px;
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-3);
+  text-align: center;
+}
+
+.phoneAreas {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.phoneAreas > li {
+  display: flex;
+  height: 38px;
+  align-items: center;
+  gap: var(--space-2-5);
+  padding: 0 var(--space-2-5);
+  border-radius: var(--radius-panel);
+  font-weight: 500;
+}
+
+.phoneAreas > li[data-picked] {
+  background: var(--row-active);
+}
+
+/* The codes fit the phone and the dialog: smaller cells, closer together. */
+.pairPhone [data-size][data-size],
+.pairDialog [data-size][data-size] {
+  --space-2: 4px;
+}
+
+.pairPhone [data-size][data-size] {
+  --cell-width: 11px;
+  --cell-height: 18px;
+  --cell-text: 11px;
+  --text-sm: 11px;
+  --space-2: 2px;
+  --radius-control: 3px;
+}
+
+.pairPhone [data-size='lg'][data-size] {
+  --cell-width: 17px;
+  --cell-height: 24px;
+  --cell-text: var(--text-sm);
+}
+
+.pairDialog [data-size][data-size] {
+  --cell-width: 26px;
+  --cell-height: 28px;
+  --cell-text: var(--text-sm);
+}
+
+.pairDialog [data-size='lg'][data-size] {
+  --cell-width: 34px;
+  --cell-height: 38px;
+  --cell-text: var(--text-lg);
+}
+
+.pairHost {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: var(--space-2-5);
+  padding: var(--space-4);
+  overflow: hidden;
+}
+
+.pairHost > p:nth-child(2) {
+  margin-top: var(--space-1);
+}
+
+.pairName {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-weight: 500;
+}
+
+.pairName > svg {
+  color: var(--text-secondary);
+}
+
+.pairLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2-5);
+  background: var(--scrim);
+}
+
+/* The dialog's own spacing, closer, so a step shows at a size one can read. */
+.pairDialog {
+  --space-6: 14px;
+
+  width: min(100%, 320px);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  box-shadow: var(--shadow-floating);
+}
+
+.pairDialog > :first-child {
+  padding-block: 10px;
+}
+
+.pairBody {
+  --space-4: 10px;
+}
+
+.pairStage {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.pairAccess,
+.pairFooter {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+}
+
+.pairAccess {
+  color: var(--text-secondary);
+}
+
+.pairFooter {
+  justify-content: flex-end;
+}
+
+/* The Cache page: the numbers of one cache over the list of them all. */
+.cache {
+  --h: 264px;
+  --min-w: 440px;
+
+  /* The list's rows, closer, so every cache shows whole. */
+  --row-height-dense: 24px;
+
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  background: var(--background);
+}
+
+.cache th {
+  height: 28px;
+}
+
+.cacheHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.cacheTitle {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 500;
+}
+
+.cacheType {
+  color: var(--text-secondary);
+}
+
+.cache [role='group'] > [role='group'] {
+  min-height: 0;
+  padding-block: 6px;
+}
+
 /* Where only one side fits, the two take turns. The canvas grows as the box narrows, so both panes fit down to a box
    of 380 px. */
 @container demo (max-width: 380px) {
@@ -1324,13 +1654,31 @@
   .linkRoot > svg {
     display: none;
   }
+
+  /* Room for the picture alone, and for closer tiles. */
+  .images {
+    --min-w: 320px;
+  }
+
+  .imagesVersions {
+    display: none;
+  }
+
+  .cache {
+    padding-inline: var(--space-3);
+  }
+
+  .cache [role='group'] > [role='group'] {
+    padding-inline: var(--space-2);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .s1Source > :first-child,
   .s1Source > :last-child,
   .clefPanes > :first-child,
-  .clefPanes > :last-child {
+  .clefPanes > :last-child,
+  .imagesVersions li {
     transition: none;
   }
 }

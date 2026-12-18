@@ -20,6 +20,19 @@ export function lastSeparator(text: string, from: number, windows: boolean): num
   return -1;
 }
 
+/** The named parts of `path`, in order: no empty ones. */
+export function pathParts(path: string): string[] {
+  const windows = isWindowsPath(path);
+  const parts: string[] = [];
+  let end = path.length;
+  while (end > 0) {
+    const at = lastSeparator(path, end - 1, windows);
+    if (at + 1 < end) parts.unshift(path.slice(at + 1, end));
+    end = at;
+  }
+  return parts;
+}
+
 function folded(code: number): number {
   if (code === 0x5c) return 0x2f;
   return code >= 0x41 && code <= 0x5a ? code + 0x20 : code;

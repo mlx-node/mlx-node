@@ -27,6 +27,7 @@ import {
 import { type DraftAttachment, draftInput, draftTokens, noteName } from '../../lib/chat-attachments';
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatFailure, ChatFailureCode, ChatHostState, ChatMode } from '../../lib/chat-types';
+import { storeText } from '../../lib/gmail-view';
 import { scratchShown } from '../../lib/paths';
 import type { TranscriptEntry } from '../../lib/types';
 
@@ -283,7 +284,11 @@ export function sendFailure(
     case 'slash-text':
       return strip(e['slash-text'], null);
     case 'keychain-unavailable':
-      return strip(e['keychain-unavailable'], 'open-providers', 'warning');
+      return strip(
+        [storeText(e['keychain-unavailable'][0]), e['keychain-unavailable'][1]],
+        'open-providers',
+        'warning',
+      );
     case 'attachment-refused':
       return strip(e['attachment-refused'], null);
     case 'pictures-full':

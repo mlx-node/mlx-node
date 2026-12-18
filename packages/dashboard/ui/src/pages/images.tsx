@@ -11,6 +11,7 @@ import { outcomeOf, reloadImages, runOf, useImagesData } from '../lib/images/sto
 import { IMAGES } from '../lib/images/strings';
 import type { ImageRecord, ImagesState } from '../lib/images/types';
 import { useRuntimeLive } from '../lib/live';
+import { isMacPlatform } from '../lib/platform';
 import { useRemoteSnapshot } from '../lib/remote';
 import { useCrumbs } from '../shell/crumbs';
 import styles from './images.module.css';
@@ -316,7 +317,12 @@ export default function Images(): ReactElement {
     return error === null ? <Loading /> : <Message title={IMAGES.loadFailed} text={error} onRetry={reload} />;
   }
   if (!state.supported) {
-    return <Message title={IMAGES.unsupportedTitle} text={fill(IMAGES.unsupported, { gb: state.minMemoryGb })} />;
+    return (
+      <Message
+        title={IMAGES.unsupportedTitle}
+        text={fill(isMacPlatform() ? IMAGES.unsupported.mac : IMAGES.unsupported.other, { gb: state.minMemoryGb })}
+      />
+    );
   }
   if (needsSetup) return <Setup state={state} downloads={downloads} />;
   return <Pictures state={state} downloads={downloads} />;

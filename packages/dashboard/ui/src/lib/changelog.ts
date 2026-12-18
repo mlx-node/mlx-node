@@ -8,7 +8,7 @@ import { compareAppVersions } from '../../../src/app-version.js';
 export type ChangeType = 'new' | 'improved' | 'fixed';
 
 /** A highlight's mini demo in the app dialog, drawn from the app's own components with example data. */
-export type DemoKey = 'images' | 'pair-phone' | 'cache-page';
+export type DemoKey = 'notify' | 'any-file' | 'picture-model';
 
 /** `D`: the demo keys it may name; the website's history names the demos it keeps. */
 export interface ChangelogHighlight<D extends string = DemoKey> {
@@ -38,80 +38,60 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 /** One entry: the newest version. */
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    version: '0.0.35',
-    date: '2026-12-17',
+    version: '0.0.36',
+    date: '2026-12-18',
     highlights: [
       {
-        title: 'Make pictures on your Mac',
-        text: 'On the new Images page you write what you want to see, watch the picture form step by step, then say what to change. Every version stays, and it all runs on your Mac, which needs Apple silicon and 32 GB of memory or more.',
-        demo: 'images',
+        title: 'Know when Portato needs you',
+        text: 'Your computer shows a notification when an approval or a question waits for you, and when long work is finished. Turn them on in the iPhone app too, and your phone tells you when you are away.',
+        demo: 'notify',
       },
       {
-        title: 'Use Portato from your iPhone',
-        text: "Pair an iPhone or iPad to use your computer's Chat, Work, Images and Engine pages, at home or away through Cloudflare. It is a preview for iOS 26 that you build with Xcode.",
-        demo: 'pair-phone',
+        title: 'Give Work any file',
+        text: 'Add a video, an archive or any other file to a message, and the agent in Work opens it from where it is on your disk. From an iPhone, the file goes to your computer first.',
+        demo: 'any-file',
       },
       {
-        title: 'Every disk cache on one page',
-        text: 'The Cache page now lists the cache of each model beside the shared one. Select a cache to see its size and how often it helps, or delete the ones you no longer need.',
-        demo: 'cache-page',
+        title: 'One model for all your pictures',
+        text: 'Images now makes, changes and combines pictures with Qwen-Image-2.1, a 15.3 GB download instead of 45.5 GB, on a Mac with 16 GB of memory or more. The older picture models no longer run, so download it on the Images page. Its license is for non-commercial research and evaluation.',
+        demo: 'picture-model',
       },
     ],
     changes: [
       {
         type: 'new',
-        text: 'From a chat, Make a picture sends your words to the Images page, and Open in Images takes a picture there so you can change it.',
-        pr: 579,
+        text: 'You can install the beta of Portato for iPhone with TestFlight, without Xcode. The link is on portato.si.',
+        pr: 573,
       },
       {
         type: 'new',
-        text: 'With the mlx command, mlx serve can turn speech into text with Cohere Transcribe 2.0 and give the time of each word.',
-        pr: 563,
-      },
-      {
-        type: 'new',
-        text: 'With the mlx command, mlx tts and mlx serve can read text aloud with Fish Audio S2-Pro, also in a voice you give them.',
-        pr: 571,
+        text: 'Settings › Notifications has a switch for what needs you, a switch for finished work, and the sound.',
+        pr: 586,
       },
       {
         type: 'improved',
-        text: "The Models page and the model picker mark the version of a model that fits your computer's memory as Recommended.",
-        pr: 569,
+        text: 'Large pictures on the Images page now have about 4 megapixels, for example 2048 by 2048 pixels.',
+        pr: 585,
       },
       {
         type: 'improved',
-        text: 'A new conversation starts on the model that is already in memory. With none in memory, it takes the model you picked last, or Qwen4-35B-A3B the first time.',
-        pr: 569,
-      },
-      {
-        type: 'improved',
-        text: 'On a Mac, Qwen4-35B-A3B has fewer long pauses when several answers run at the same time.',
-        pr: 564,
+        text: 'In the iPhone app, a tap outside the message box puts the keyboard away on every page.',
+        pr: 589,
       },
       {
         type: 'fixed',
-        text: 'A device that you pair again no longer shows twice in Settings › Remote, and Forget now ends the pairing on both devices.',
-        pr: 581,
+        text: 'In the iPhone app, the message box is empty after Send with a Pinyin keyboard.',
+        pr: 586,
       },
       {
         type: 'fixed',
-        text: 'An email draft in a conversation you forked can be sent only once.',
-        pr: 569,
+        text: 'In the iPhone app, Return on a hardware keyboard keeps the Pinyin letters you typed.',
+        pr: 590,
       },
       {
         type: 'fixed',
-        text: 'Open in Gmail and Check in Gmail open the right message again, not a page that is not found.',
-        pr: 565,
-      },
-      {
-        type: 'fixed',
-        text: 'Messages from QQ Mail no longer show codes such as &nbsp; in their text.',
-        pr: 565,
-      },
-      {
-        type: 'fixed',
-        text: 'On Windows, an answer no longer stops when the computer is very busy.',
-        pr: 567,
+        text: 'On the New screen, the note about a file that Chat refused goes away when you switch to Work.',
+        pr: 588,
       },
     ],
   },

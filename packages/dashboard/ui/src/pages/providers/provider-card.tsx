@@ -11,6 +11,7 @@ import { SwapCell } from '../../components/arc-x/swap-cell/swap-cell';
 import { Badge } from '../../components/arc/badge/badge';
 import { Button } from '../../components/arc/button/button';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
+import { storeText } from '../../lib/gmail-view';
 import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProviderState } from '../../lib/providers-types';
 import {
@@ -256,8 +257,8 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
       title={fill(PROVIDERS.removeTitle, { provider: name })}
       description={
         p.selected
-          ? `${PROVIDERS.removeText} ${fill(PROVIDERS.removeSelected, { provider: name })}`
-          : PROVIDERS.removeText
+          ? `${storeText(PROVIDERS.removeText)} ${fill(PROVIDERS.removeSelected, { provider: name })}`
+          : storeText(PROVIDERS.removeText)
       }
       confirmLabel={PROVIDERS.removeConfirm}
       workingLabel={PROVIDERS.removing2}

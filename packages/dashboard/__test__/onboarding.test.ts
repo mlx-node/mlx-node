@@ -177,7 +177,7 @@ describe('first model onboarding', () => {
       expect(page.text()).toContain('About 47.4 GB to download.');
       expect(page.text()).not.toContain('More builds are on the Models page.');
     }
-    if (gib >= 32) expect(page.text()).not.toContain("larger than this Mac's memory");
+    if (gib >= 32) expect(page.text()).not.toContain("larger than this computer's memory");
   });
 
   it.each([
@@ -639,7 +639,7 @@ describe('first model onboarding', () => {
     const card = choice.closest('label')!;
     // Mutation: Onboarding reads builds[0] → the first build's size and "One-time download" → red.
     expect(card.textContent).toContain(`~${second.sizeGb} GB · Downloaded`);
-    expect(card.textContent).toContain('On this Mac');
+    expect(card.textContent).toContain('On this computer');
   });
 
   it.each<[string, Partial<CatalogBuildItem>, string]>([

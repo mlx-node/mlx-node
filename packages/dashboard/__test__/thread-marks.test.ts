@@ -145,6 +145,7 @@ describe('a thread mark', () => {
     expect(shortPath(long)).toBe('/private/…/folder/.mcp.json');
     expect(shortPath(local)).toBe('~/workspace/…/.claude/settings.local.json');
     expect(shortPath('~/.claude/settings.json')).toBe('~/.claude/settings.json');
+    expect(shortPath(local.split('/').join('\\'))).toBe('~\\workspace\\…\\.claude\\settings.local.json');
     expect(shortPath(`/${'n'.repeat(PATH_SHOWN_MAX + 10)}.json`)).toBe(`/${'n'.repeat(PATH_SHOWN_MAX + 10)}.json`);
     expect(changedText([local, long])).toBe(
       'Changed: ~/workspace/…/.claude/settings.local.json and /private/…/folder/.mcp.json.',

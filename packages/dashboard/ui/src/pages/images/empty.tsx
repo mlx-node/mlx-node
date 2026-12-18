@@ -3,6 +3,7 @@ import type { ReactElement, ReactNode } from 'react';
 
 import { Button } from '../../components/arc/button/button';
 import { fill } from '../../lib/chat-strings';
+import { storeText } from '../../lib/gmail-view';
 import { IMAGES } from '../../lib/images/strings';
 import { StarterArt } from './art';
 import { choicesCell, composerRequestCell, NEW_DRAFT, patchDraft } from './draft';
@@ -30,7 +31,7 @@ export function Empty({
       </div>
       <div className={styles.head}>
         <h1 className={styles.title}>{W.title}</h1>
-        <p className={styles.text}>{W.text}</p>
+        <p className={styles.text}>{storeText(W.text)}</p>
       </div>
       <div className={styles.composer}>{composer}</div>
       <ul className={styles.starters} aria-label={W.starters}>

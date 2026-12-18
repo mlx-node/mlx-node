@@ -31,6 +31,7 @@ import { mutate } from '../../lib/api';
 import { fill } from '../../lib/chat-strings';
 import { canCopyImages, copyImage, isCopyKey, menuCopyWanted, noteKeyCopy } from '../../lib/copy-image';
 import { errMessage } from '../../lib/errors';
+import { storeText } from '../../lib/gmail-view';
 import { loadImageBlob, useImageFile } from '../../lib/images/files';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImageFailure, ImageJob, ImageRecord, ImagesState } from '../../lib/images/types';
@@ -325,7 +326,7 @@ export function PictureView({
                   <>
                     <MenuItem
                       icon={<FolderSearch size={16} strokeWidth={1.75} />}
-                      label={W.reveal}
+                      label={storeText(W.reveal)}
                       onSelect={() => {
                         if (record === null) return;
                         mutate('POST', `/images/${encodeURIComponent(record.id)}/reveal`).catch((error: unknown) => {

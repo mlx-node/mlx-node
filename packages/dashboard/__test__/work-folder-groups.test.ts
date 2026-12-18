@@ -154,6 +154,10 @@ describe('folderHints', () => {
       '/y/a/task': 'y/a',
       '/z/b/task': 'z/b',
     });
+    expect(Object.fromEntries(folderHints(['C:\\x\\a\\task', 'D:\\x\\b\\task']))).toEqual({
+      'C:\\x\\a\\task': 'a',
+      'D:\\x\\b\\task': 'b',
+    });
   });
 });
 

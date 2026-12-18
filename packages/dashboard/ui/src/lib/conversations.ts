@@ -1,6 +1,7 @@
 /** Conversation list helpers: Chat day groups and Work folder groups (local time), the cap of a long group, the search match. */
 
 import { CHAT } from './chat-strings';
+import { pathParts } from './paths';
 import { folderName } from './permission-text';
 
 const DAY_MS = 86_400_000;
@@ -105,8 +106,7 @@ export function spokenFolder(group: { name: string; hint: string | null }): stri
 }
 
 function parentParts(path: string): string[] {
-  const parts = path.split('/').filter((part) => part !== '');
-  return parts.slice(0, -1);
+  return pathParts(path).slice(0, -1);
 }
 
 /**
