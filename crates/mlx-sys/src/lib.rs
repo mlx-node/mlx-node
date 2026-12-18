@@ -8136,7 +8136,19 @@ unsafe extern "C-unwind" {
     ) -> *mut mlx_array;
     pub fn mlx_array_alloc_gpu_uninit(shape: *const i64, ndim: usize, dtype: i32)
     -> *mut mlx_array;
+    pub fn mlx_array_alloc_gpu_uninit_batch(
+        shapes: *const *const i64,
+        ndims: *const usize,
+        dtypes: *const i32,
+        outputs: *mut *mut mlx_array,
+        count: usize,
+    ) -> usize;
     pub fn mlx_array_ensure_cuda_device(arr: *mut mlx_array) -> *mut mlx_array;
+    pub fn mlx_array_ensure_cuda_device_batch(
+        inputs: *const *mut mlx_array,
+        outputs: *mut *mut mlx_array,
+        count: usize,
+    ) -> usize;
     pub fn mlx_array_cuda_host_bytes(arr: *mut mlx_array) -> usize;
     /// External zero-initialized CUDA device KV plane allocated directly via
     /// `cudaMallocAsync`/`cudaMalloc` (outside `cu::allocator()`, so MLX's
@@ -8169,6 +8181,10 @@ unsafe extern "C-unwind" {
     /// [`mlx_cuda_kv_mempool_end_resize`] restores `threshold_bytes` when done.
     /// Returns `false` on non-CUDA builds, devices without memory pools, or error.
     pub fn mlx_cuda_set_default_mempool_release_threshold(threshold_bytes: u64) -> bool;
+    /// Configure the active GPU's default CUDA mempool `ReleaseThreshold` to
+    /// `UINT64_MAX` so Windows WDDM keeps freed pool blocks committed across
+    /// inference stages. Safe no-op returning `false` on non-CUDA builds.
+    pub fn mlx_cuda_configure_mempool_for_inference() -> bool;
     /// Explicitly trim the active GPU's default CUDA mempool down to at most
     /// `min_bytes_to_keep` reserved bytes (ignoring `ReleaseThreshold`),
     /// returning unused segments to the OS/WDDM. Returns `false` on non-CUDA
@@ -8728,8 +8744,13 @@ unsafe extern "C" {
         prefix_len: i64,
         eps: f32,
     ) -> *mut mlx_array;
-    /// Universal Qwen-Image-2.1 B == 1, C == 4096, BF16 scale-only AdaLN + LayerNorm +
-    /// per-64 symmetric INT8 activation quantization `(optional out_m, xq, x_sa)`.
+    /// Universal Qwen-Image-2.1 `C == 4096` BF16 scale-only AdaLN + LayerNorm + per-64 symmetric
+    /// INT8 activation quantization `(optional out_m, xq, x_sa)`.
+    ///
+    /// Backend output layouts (callers must pair each backend's quantized outputs with that
+    /// backend's Q8 prefill entrypoint):
+    /// - Metal NAX: 32-row-padded `xq [M_pad, 4096]` (`M_pad = ceil(M / 32) * 32`) + group-major `x_sa [64, M_pad]`
+    /// - CUDA IMMA: unpadded `xq [M, 4096]` + row-major `x_sa [M, 64]`
     pub fn mlx_qwen_image_21_ln_mod_4096_i8(
         x: *const mlx_array,
         scale_t: *const mlx_array,
@@ -8754,8 +8775,13 @@ unsafe extern "C" {
         out_h: *mut *mut mlx_array,
         out_norm: *mut *mut mlx_array,
     ) -> bool;
-    /// Universal Qwen-Image-2.1 B == 1, C == 4096, BF16 tanh-gated residual add +
-    /// scale-only AdaLN + LayerNorm + per-64 symmetric INT8 quantization.
+    /// Universal Qwen-Image-2.1 `C == 4096` BF16 tanh-gated residual add + scale-only AdaLN +
+    /// LayerNorm + per-64 symmetric INT8 quantization `(optional out_h, optional out_m, xq, x_sa)`.
+    ///
+    /// Backend output layouts (callers must pair each backend's quantized outputs with that
+    /// backend's Q8 prefill entrypoint):
+    /// - Metal NAX: 32-row-padded `xq [M_pad, 4096]` (`M_pad = ceil(M / 32) * 32`) + group-major `x_sa [64, M_pad]`
+    /// - CUDA IMMA: unpadded `xq [M, 4096]` + row-major `x_sa [M, 64]`
     pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8(
         x: *const mlx_array,
         delta: *const mlx_array,
@@ -8786,8 +8812,13 @@ unsafe extern "C" {
         out_k: *mut *mut mlx_array,
         out_v: *mut *mut mlx_array,
     ) -> bool;
-    /// Universal Qwen-Image-2.1 0-barrier SDPA BHSD `[1, H, S, 128]` BF16 ->
-    /// per-64 symmetric INT8 `(xq [M_pad, H*128], x_sa [H*2, M_pad])`.
+    /// Universal Qwen-Image-2.1 0-barrier SDPA BHSD `[B, H, S, 128]` BF16 -> per-64 symmetric
+    /// INT8 `(xq, x_sa)` (`M = B * S`, `C = H * 128`).
+    ///
+    /// Backend output layouts (callers must pair each backend's quantized outputs with that
+    /// backend's Q8 prefill entrypoint):
+    /// - Metal NAX: 32-row-padded `xq [M_pad, C]` (`M_pad = ceil(M / 32) * 32`) + group-major `x_sa [C/64, M_pad]` (`[H*2, M_pad]`)
+    /// - CUDA IMMA: unpadded `xq [M, C]` + row-major `x_sa [M, C/64]` (`[M, H*2]`)
     pub fn mlx_qwen_image_21_bhsd_to_i8(
         x: *const mlx_array,
         out_xq: *mut *mut mlx_array,
@@ -8825,8 +8856,13 @@ unsafe extern "C" {
         prefix_len: i64,
         eps: f32,
     ) -> *mut mlx_array;
-    /// Qwen-Image-2.1 `B >= 1`, `C == 4096`, BF16 scale-only AdaLN + LayerNorm + INT8 quant
-    /// with precomputed FP32 `(scale + 1.0)`.
+    /// Qwen-Image-2.1 `B >= 1`, `C == 4096`, BF16 scale-only AdaLN + LayerNorm + per-64 symmetric
+    /// INT8 quant with precomputed FP32 `(scale + 1.0)`.
+    ///
+    /// Backend output layouts (callers must pair each backend's quantized outputs with that
+    /// backend's Q8 prefill entrypoint):
+    /// - Metal NAX: 32-row-padded `xq [M_pad, 4096]` (`M_pad = ceil(M / 32) * 32`) + group-major `x_sa [64, M_pad]`
+    /// - CUDA IMMA: unpadded `xq [M, 4096]` + row-major `x_sa [M, 64]`
     pub fn mlx_qwen_image_21_ln_mod_4096_i8_precomputed(
         x: *const mlx_array,
         scale_t_plus_one: *const mlx_array,
@@ -8851,8 +8887,13 @@ unsafe extern "C" {
         out_h: *mut *mut mlx_array,
         out_norm: *mut *mut mlx_array,
     ) -> bool;
-    /// Qwen-Image-2.1 `B >= 1`, `C == 4096`, BF16 tanh-gated residual add + LayerNorm + INT8 quant
-    /// with precomputed FP32 `tanh(gate)` and `(scale + 1.0)`.
+    /// Qwen-Image-2.1 `B >= 1`, `C == 4096`, BF16 tanh-gated residual add + LayerNorm + per-64
+    /// symmetric INT8 quant with precomputed FP32 `tanh(gate)` and `(scale + 1.0)`.
+    ///
+    /// Backend output layouts (callers must pair each backend's quantized outputs with that
+    /// backend's Q8 prefill entrypoint):
+    /// - Metal NAX: 32-row-padded `xq [M_pad, 4096]` (`M_pad = ceil(M / 32) * 32`) + group-major `x_sa [64, M_pad]`
+    /// - CUDA IMMA: unpadded `xq [M, 4096]` + row-major `x_sa [M, 64]`
     pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_i8_precomputed(
         x: *const mlx_array,
         delta: *const mlx_array,
@@ -8868,13 +8909,309 @@ unsafe extern "C" {
         out_x_sa: *mut *mut mlx_array,
     ) -> bool;
     /// Zero-copy pair mode for batched `B = 2` CFG: quantizes two `[1, H, S, 128]` SDPA outputs
-    /// directly into `(xq [M_pad, H*128], x_sa [H*2, M_pad])` (`M = 2 * S`).
+    /// directly into per-64 symmetric INT8 `(xq, x_sa)` (`M = 2 * S`, `C = H * 128`).
+    ///
+    /// Backend output layouts (callers must pair each backend's quantized outputs with that
+    /// backend's Q8 prefill entrypoint):
+    /// - Metal NAX: 32-row-padded `xq [M_pad, C]` (`M_pad = ceil(M / 32) * 32`) + group-major `x_sa [C/64, M_pad]` (`[H*2, M_pad]`)
+    /// - CUDA IMMA: unpadded `xq [M, C]` + row-major `x_sa [M, C/64]` (`[M, H*2]`)
     pub fn mlx_qwen_image_21_bhsd_pair_to_i8(
         x0: *const mlx_array,
         x1: *const mlx_array,
         out_xq: *mut *mut mlx_array,
         out_x_sa: *mut *mut mlx_array,
     ) -> bool;
+    /// True iff the active CUDA stream is on an SM >= 8.0 GPU with sufficient opt-in dynamic
+    /// shared memory (`>= 81920` bytes) for the Qwen-Image-2.1 INT8 TC prefill/SwiGLU chain.
+    /// Returns `false` on non-CUDA builds, CPU stream overrides, or grad tracing.
+    pub fn mlx_qwen_image_21_cuda_i8_chain_supported() -> bool;
+    /// CUDA SM80+ direct symmetric `Q8_0` prefill GEMM (`use_int8`: per-64 INT8 TC MMA vs exact BF16 TC MMA).
+    pub fn mlx_qwen_image_21_q8_prefill_cuda(
+        x: *const mlx_array,
+        w_u32: *const mlx_array,
+        scales_f16: *const mlx_array,
+        use_int8: bool,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ direct symmetric `Q8_0` prefill GEMM from pre-quantized row-major per-64 INT8 `(xq, x_sc)`.
+    pub fn mlx_qwen_image_21_q8_prefill_int8_cuda(
+        xq: *const mlx_array,
+        x_sc: *const mlx_array,
+        w_u32: *const mlx_array,
+        scales_f16: *const mlx_array,
+        out_ndim: i32,
+        out_shape: *const i32,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ fused symmetric `Q8_0` INT8 Gate+Up + SwiGLU (`emit_i8`: emits `(out_xq, out_x_sc)` or `out_bf16`).
+    pub fn mlx_qwen_image_21_q8_prefill_int8_gate_up_swiglu_cuda(
+        xq: *const mlx_array,
+        x_sc: *const mlx_array,
+        w_gate: *const mlx_array,
+        ws_gate: *const mlx_array,
+        w_up: *const mlx_array,
+        ws_up: *const mlx_array,
+        emit_i8: bool,
+        out_ndim: i32,
+        out_shape: *const i32,
+        out_xq: *mut *mut mlx_array,
+        out_x_sc: *mut *mut mlx_array,
+        out_bf16: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ fused symmetric `Q8_0` BF16 TC Gate+Up + SwiGLU -> BF16 (zero X quantization).
+    pub fn mlx_qwen_image_21_q8_prefill_bf16_gate_up_swiglu_cuda(
+        x: *const mlx_array,
+        w_gate: *const mlx_array,
+        ws_gate: *const mlx_array,
+        w_up: *const mlx_array,
+        ws_up: *const mlx_array,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ BF16 Tensor-Core FlashAttention for VAE MidBlock (`D in {384, 768, 1152}`).
+    pub fn mlx_qwen_image_vae_sdpa_cuda(
+        q: *const mlx_array,
+        k: *const mlx_array,
+        v: *const mlx_array,
+        scale: f32,
+        out_bshd: bool,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ vectorized `Q8_0` biased <-> signed INT8 XOR (`^ 0x80808080u`), returning a new `uint32` array.
+    pub fn mlx_qwen_image_21_q8_xor_sign_cuda(w_u32: *const mlx_array) -> *mut mlx_array;
+    /// CUDA SM80+ direct symmetric `Q8_0` prefill GEMM from pre-quantized per-64 INT8 `(xq, x_sc)` with optional pre-signed weights (`w_is_signed`).
+    pub fn mlx_qwen_image_21_q8_prefill_int8_signed_cuda(
+        xq: *const mlx_array,
+        x_sc: *const mlx_array,
+        w_u32: *const mlx_array,
+        scales_f16: *const mlx_array,
+        out_shape: *const i32,
+        out_ndim: i32,
+        w_is_signed: bool,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ direct symmetric `Q8_0` INT8 prefill GEMM with fused tanh-gated residual add (`residual + tanh_gate * gemm_out`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_q8_prefill_int8_gated_add_cuda(
+        xq: *const mlx_array,
+        x_sc: *const mlx_array,
+        w_u32: *const mlx_array,
+        scales_f16: *const mlx_array,
+        residual: *const mlx_array,
+        tanh_gate_t: *const mlx_array,
+        tanh_gate_0_opt: *const mlx_array,
+        prefix_len: i64,
+        seq_len: i32,
+        out_shape: *const i32,
+        out_ndim: i32,
+        w_is_signed: bool,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ fused symmetric `Q8_0` INT8 Gate+Up + SwiGLU with optional pre-signed weights (`w_is_signed`).
+    /// When `emit_i8 == true`, writes `(out_xq, out_x_sc)` to `(out_a, out_b)`; when `false`, writes `out_bf16` to `out_a`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_q8_prefill_int8_gate_up_swiglu_signed_cuda(
+        xq: *const mlx_array,
+        x_sc: *const mlx_array,
+        w_gate_u32: *const mlx_array,
+        scales_gate_f16: *const mlx_array,
+        w_up_u32: *const mlx_array,
+        scales_up_f16: *const mlx_array,
+        emit_i8: bool,
+        w_is_signed: bool,
+        out_shape: *const i32,
+        out_ndim: i32,
+        out_a: *mut *mut mlx_array,
+        out_b: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ fused symmetric `Q8_0` BF16 TC Gate+Up + SwiGLU -> BF16 with optional pre-signed weights (`w_is_signed`).
+    pub fn mlx_qwen_image_21_q8_prefill_bf16_gate_up_swiglu_signed_cuda(
+        x: *const mlx_array,
+        w_gate_u32: *const mlx_array,
+        scales_gate_f16: *const mlx_array,
+        w_up_u32: *const mlx_array,
+        scales_up_f16: *const mlx_array,
+        w_is_signed: bool,
+    ) -> *mut mlx_array;
+    /// True iff the active CUDA stream is on a Blackwell+ GPU (`compute_capability_major >= 10`) for native MXFP8 (`cuBLASLt VEC32_UE8M0`).
+    pub fn mlx_qwen_image_21_cuda_mxfp8_supported() -> bool;
+    /// CUDA SM80+ symmetric `Q8_0` -> Blackwell MXFP8 (`E4M3` packed `uint32` + `F8_128x4` swizzled `UE8M0` `uint8`) repack.
+    pub fn mlx_qwen_image_21_q8_to_mxfp8_repack_cuda(
+        w_u32: *const mlx_array,
+        w_sc_f16: *const mlx_array,
+        w_is_signed: bool,
+        out_w_u32: *mut *mut mlx_array,
+        out_s_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ paired symmetric `Q8_0` (`N0 % 128 == 0`, `K0 == K1`) -> concatenated `[N0 + N1, K/4]` MXFP8 repack.
+    pub fn mlx_qwen_image_21_q8_pair_to_mxfp8_repack_cuda(
+        w0_u32: *const mlx_array,
+        w0_sc_f16: *const mlx_array,
+        w1_u32: *const mlx_array,
+        w1_sc_f16: *const mlx_array,
+        w_is_signed: bool,
+        out_w_u32: *mut *mut mlx_array,
+        out_s_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// Blackwell (`SM >= 10`) cuBLASLt MXFP8 (`VEC32_UE8M0`) pre-quantized GEMM -> BF16.
+    pub fn mlx_qwen_image_21_mxfp8_prefill_cuda(
+        x_q_u32: *const mlx_array,
+        x_s_swz_u8: *const mlx_array,
+        w_u32: *const mlx_array,
+        w_s_swz_u8: *const mlx_array,
+        out_shape: *const i32,
+        out_ndim: i32,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ `C == 4096` BF16 scale-only AdaLN + LayerNorm + MXFP8 quantize with precomputed FP32 `(scale + 1.0)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_ln_mod_4096_mxfp8_precomputed_cuda(
+        x: *const mlx_array,
+        scale_t_plus_one: *const mlx_array,
+        scale_0_plus_one_opt: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_m_opt: *mut *mut mlx_array,
+        out_xq_u32: *mut *mut mlx_array,
+        out_xs_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ `C == 4096` BF16 tanh-gated residual add + AdaLN + LayerNorm + MXFP8 quantize with precomputed FP32 params.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_tanh_gated_add_ln_mod_4096_mxfp8_precomputed_cuda(
+        x: *const mlx_array,
+        delta: *const mlx_array,
+        tanh_gate_t: *const mlx_array,
+        tanh_gate_0_opt: *const mlx_array,
+        scale_t_plus_one: *const mlx_array,
+        scale_0_plus_one_opt: *const mlx_array,
+        prefix_len: i64,
+        eps: f32,
+        out_h_opt: *mut *mut mlx_array,
+        out_m_opt: *mut *mut mlx_array,
+        out_xq_u32: *mut *mut mlx_array,
+        out_xs_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ SDPA BHSD/BSHD `[B, H, S, 128]` BF16 -> MXFP8 `(out_xq_u32 [M, H*32], out_xs_swz_u8 [pad_128(M), H*4])`.
+    pub fn mlx_qwen_image_21_bhsd_to_mxfp8_cuda(
+        x: *const mlx_array,
+        out_xq_u32: *mut *mut mlx_array,
+        out_xs_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ paired `[1, H, S, 128]` BF16 -> MXFP8 `(out_xq_u32 [2*S, H*32], out_xs_swz_u8 [pad_128(2*S), H*4])`.
+    pub fn mlx_qwen_image_21_bhsd_pair_to_mxfp8_cuda(
+        x0: *const mlx_array,
+        x1: *const mlx_array,
+        out_xq_u32: *mut *mut mlx_array,
+        out_xs_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ fused SwiGLU (`[..., 2*N]` BF16, `N % 128 == 0`) -> MXFP8 `(out_xq_u32 [M, N/4], out_xs_swz_u8 [pad_128(M), pad_4(N/32)])`.
+    pub fn mlx_qwen_image_21_swiglu_to_mxfp8_cuda(
+        gu_bf16: *const mlx_array,
+        out_xq_u32: *mut *mut mlx_array,
+        out_xs_swz_u8: *mut *mut mlx_array,
+    ) -> bool;
+    /// True iff the active CUDA stream is on an Ada/Blackwell+ GPU (`SM >= 8.9`) supporting hardware FP8 SageAttention2.
+    pub fn mlx_qwen_image_21_cuda_sage2_supported() -> bool;
+    /// CUDA batched Split-KV QKV split + QK RMSNorm + interleaved FP32 3D RoPE (`[B, S, 3*H*D]` -> `(Q, K, V)` `[B, H, S, D]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_qkv_norm_rope_split_cuda(
+        qkv: *const mlx_array,
+        norm_q_w: *const mlx_array,
+        norm_k_w: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        num_heads: i32,
+        eps: f32,
+        out_q: *mut *mut mlx_array,
+        out_k: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ fused Split-KV QKV split + QK RMSNorm + RoPE + SageAttention1 (`sage_mode=1`) / SageAttention2 (`sage_mode=2`) quantization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_qkv_norm_rope_sage_cuda(
+        qkv: *const mlx_array,
+        norm_q_w: *const mlx_array,
+        norm_k_w: *const mlx_array,
+        cos: *const mlx_array,
+        sin: *const mlx_array,
+        num_heads: i32,
+        eps: f32,
+        sage_mode: i32,
+        out_q_i8: *mut *mut mlx_array,
+        out_q_sc: *mut *mut mlx_array,
+        out_k_i8: *mut *mut mlx_array,
+        out_k_sc: *mut *mut mlx_array,
+        out_k_mean: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+        out_v_sc_opt: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ one-shot cached prefix KV `[1, H, S_pre, 128]` BF16 -> Sage1 / Sage2 quantized prefix buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_kv_prefix_to_sage_cuda(
+        prefix_k: *const mlx_array,
+        prefix_v: *const mlx_array,
+        sage_mode: i32,
+        out_k_i8: *mut *mut mlx_array,
+        out_k_sc: *mut *mut mlx_array,
+        out_k_mean: *mut *mut mlx_array,
+        out_v: *mut *mut mlx_array,
+        out_v_sc_opt: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ DiT21 Split-KV BF16 FlashAttention-2 (`out_mode`: `0=BF16`, `1=INT8`, `2=MXFP8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_dit_sdpa_bf16_cuda(
+        q: *const mlx_array,
+        cur_k: *const mlx_array,
+        cur_v: *const mlx_array,
+        pre_k0_opt: *const mlx_array,
+        pre_v0_opt: *const mlx_array,
+        pre_k1_opt: *const mlx_array,
+        pre_v1_opt: *const mlx_array,
+        scale: f32,
+        out_mode: i32,
+        out_a: *mut *mut mlx_array,
+        out_b_opt: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA DiT21 Split-KV SageAttention1 (`sage_mode=1`, SM80+) / SageAttention2 (`sage_mode=2`, SM89+) (`out_mode`: `0=BF16`, `1=INT8`, `2=MXFP8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen_image_21_dit_sdpa_sage_cuda(
+        sage_mode: i32,
+        q_i8: *const mlx_array,
+        q_sc: *const mlx_array,
+        cur_k_i8: *const mlx_array,
+        cur_k_sc: *const mlx_array,
+        cur_k_mean_opt: *const mlx_array,
+        cur_v: *const mlx_array,
+        cur_v_sc_opt: *const mlx_array,
+        pre_k0_i8_opt: *const mlx_array,
+        pre_k0_sc_opt: *const mlx_array,
+        pre_k0_mean_opt: *const mlx_array,
+        pre_v0_opt: *const mlx_array,
+        pre_v0_sc_opt: *const mlx_array,
+        s_pre0: i64,
+        pre_k1_i8_opt: *const mlx_array,
+        pre_k1_sc_opt: *const mlx_array,
+        pre_k1_mean_opt: *const mlx_array,
+        pre_v1_opt: *const mlx_array,
+        pre_v1_sc_opt: *const mlx_array,
+        s_pre1: i64,
+        scale: f32,
+        out_mode: i32,
+        out_a: *mut *mut mlx_array,
+        out_b_opt: *mut *mut mlx_array,
+    ) -> bool;
+    /// CUDA SM80+ NHWC BF16 3x3 stride-1 pad-1 Tensor-Core Conv2d with optional bias and residual add.
+    pub fn mlx_qwen_image_vae_conv2d_3x3_cuda(
+        x: *const mlx_array,
+        w: *const mlx_array,
+        bias_opt: *const mlx_array,
+        residual_opt: *const mlx_array,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ fused 2x nearest-neighbor upsample + NHWC BF16 3x3 stride-1 pad-1 Conv2d (on-the-fly 4-phase folding).
+    pub fn mlx_qwen_image_vae_upsample2x_conv2d_3x3_cuda(
+        x: *const mlx_array,
+        w: *const mlx_array,
+        bias_opt: *const mlx_array,
+    ) -> *mut mlx_array;
+    /// CUDA SM80+ NHWC BF16 3x3 stride-1 pad-1 Conv2d for small `1 <= C_out <= 16` (`C_in % 8 == 0`) with optional bias and `clamp(-1, 1)`.
+    pub fn mlx_qwen_image_vae_conv2d_3x3_small_out_cuda(
+        x: *const mlx_array,
+        w: *const mlx_array,
+        bias_opt: *const mlx_array,
+        clamp_unit: bool,
+    ) -> *mut mlx_array;
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

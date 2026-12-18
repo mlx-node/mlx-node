@@ -682,34 +682,29 @@ fn take_required(params: &mut HashMap<String, MxArray>, key: &str) -> Result<MxA
         .ok_or_else(|| Error::from_reason(format!("{FAMILY}: missing required tensor '{key}'")))
 }
 
-/// Promote a settled CUDA pinned-host array (`device == -1`) into GPU device memory
-/// (`device >= 0`) within `budget`. No-op on non-CUDA builds or arrays already on GPU.
-fn promote_dense_if_host(arr: &mut MxArray, budget: &CudaDeviceBudget) -> Result<()> {
-    if !crate::accelerator::cuda_ops_available() || budget.is_exhausted() || !arr.is_available() {
-        return Ok(());
+/// Promote a batch of settled CUDA pinned-host arrays (`device == -1`) in `params`
+/// into GPU device memory (`device >= 0`) within `budget` using ONE batched H2D sync
+/// (per `<= 256 MiB` chunk) instead of per-tensor stream synchronizations.
+fn promote_matching_host_params(
+    params: &mut HashMap<String, MxArray>,
+    budget: &CudaDeviceBudget,
+    predicate: impl Fn(&str, &MxArray) -> bool,
+) {
+    if !crate::accelerator::cuda_ops_available() || budget.is_exhausted() {
+        return;
     }
-    let host_bytes = arr.cuda_host_bytes();
-    if host_bytes == 0 || !budget.try_reserve(host_bytes as u64) {
-        return Ok(());
-    }
-    match arr.ensure_cuda_device() {
-        Ok(Some(dev)) => {
-            *arr = dev;
-            Ok(())
-        }
-        Ok(None) => {
-            budget.mark_exhausted();
-            Ok(())
-        }
-        Err(err) => {
-            budget.release(host_bytes as u64);
-            Err(err)
-        }
+    let mut refs: Vec<&mut MxArray> = params
+        .iter_mut()
+        .filter(|(k, a)| a.is_available() && a.cuda_host_bytes() > 0 && predicate(k, a))
+        .map(|(_, a)| a)
+        .collect();
+    if !refs.is_empty() {
+        MxArray::ensure_cuda_device_batch(&mut refs, budget);
     }
 }
 
-/// Queue lazy arrays for batch evaluation, or promote already-settled CUDA host arrays
-/// onto device memory so no dense weights remain stranded in pinned host RAM.
+/// Queue lazy arrays for batch evaluation, or promote any remaining already-settled
+/// CUDA host array onto device memory (no-op once pre-promoted in batch).
 fn finalize_dense_array(
     mut arr: MxArray,
     budget: &CudaDeviceBudget,
@@ -717,8 +712,9 @@ fn finalize_dense_array(
 ) -> Result<MxArray> {
     if !arr.is_available() {
         pending_eval.push(arr.clone());
-    } else {
-        promote_dense_if_host(&mut arr, budget)?;
+    } else if crate::accelerator::cuda_ops_available() && arr.cuda_host_bytes() > 0 {
+        let mut slice = [&mut arr];
+        MxArray::ensure_cuda_device_batch(&mut slice, budget);
     }
     Ok(arr)
 }
@@ -1541,6 +1537,30 @@ fn load_vision_from_gguf_inner(
 
     let (mut params, budget) = read_gguf_fast(mmproj_gguf_path, file, meta, gguf, BTreeSet::new())?;
 
+    // Batch-promote all settled CUDA host vision tensors that are already in their
+    // final dtype and not replaced by a stack/concat (eliminates ~350+ per-tensor syncs).
+    let has_patch_split = params.contains_key("v.patch_embd.weight.1");
+    promote_matching_host_params(&mut params, &budget, |name, arr| {
+        if has_patch_split && (name == "v.patch_embd.weight" || name == "v.patch_embd.weight.1") {
+            return false;
+        }
+        if name.ends_with(".attn_q.weight")
+            || name.ends_with(".attn_k.weight")
+            || name.ends_with(".attn_v.weight")
+            || name.ends_with(".attn_q.bias")
+            || name.ends_with(".attn_k.bias")
+            || name.ends_with(".attn_v.bias")
+        {
+            return false;
+        }
+        let target = if name == "v.position_embd.weight" {
+            DType::Float32
+        } else {
+            DType::BFloat16
+        };
+        arr.dtype().ok() == Some(target)
+    });
+
     info!(
         "Loaded {} Qwen3-VL vision tensors from mmproj GGUF '{}' ({}L, h={}, heads={}, out={}, deepstack={:?})",
         params.len(),
@@ -1792,6 +1812,15 @@ impl Qwen3VlEncoder {
             config.head_dim,
             config.mrope_section,
         );
+
+        // Batch-promote all already-BF16 dense LM tensors (norms/biases) in ONE sync
+        // before running the single batched GPU cast/bias evaluation pass.
+        promote_matching_host_params(&mut params, &budget, |name, arr| {
+            tensor_types
+                .get(name)
+                .is_some_and(|&ty| gguf_type_to_plq(ty).is_none())
+                && arr.dtype().ok() == Some(DType::BFloat16)
+        });
 
         // Batch all F32/F16 -> BF16 norm/bias/dense casts and derived symmetric affine
         // `.biases` into a single GPU evaluation pass before building and merging layers.

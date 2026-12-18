@@ -696,6 +696,12 @@ export interface CatalogPart {
   /** The picture models that load it. */
   tasks: readonly CatalogPartTask[];
   platforms?: readonly NodeJS.Platform[];
+  /**
+   * Minimum CUDA device memory in GiB required on non-macOS hosts.
+   * When set, non-darwin hosts offer this part only when the detected runtime backend is `'cuda'`
+   * with at least `minGpuMemoryGb * GIB` bytes of usable memory (failing closed otherwise).
+   */
+  minGpuMemoryGb?: number;
 }
 
 /** The downloads of the picture model: transformer, text encoder and decoder. */
@@ -706,7 +712,8 @@ export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
     files: ['qwen-image-2.1-Q8_0.gguf'],
     sizeBytes: 7_640_860_384,
     tasks: ['create', 'edit'],
-    platforms: ['darwin'],
+    platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
   },
   {
     label: 'Text encoder',
@@ -714,7 +721,8 @@ export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
     files: ['Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', 'mmproj-BF16.gguf'],
     sizeBytes: 5_148_699_488 + 1_162_569_280,
     tasks: ['create', 'edit'],
-    platforms: ['darwin'],
+    platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
   },
   {
     label: 'Picture decoder and tokenizer',
@@ -733,7 +741,8 @@ export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
     ],
     sizeBytes: 1_350_989_512,
     tasks: ['create', 'edit'],
-    platforms: ['darwin'],
+    platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
   },
 ];
 
@@ -933,11 +942,46 @@ export function catalogTargets(platform: NodeJS.Platform = process.platform): Ca
   return targets;
 }
 
-/** The downloads of the picture models that `platform` supports, in the order of {@link IMAGE_PART_CATALOG}. */
+/**
+ * Whether a picture model part is supported on a host with `platform`, optional `gpu` capabilities, and optional
+ * `totalMemBytes`.
+ *
+ * On non-darwin platforms, a part declaring {@link CatalogPart.minGpuMemoryGb} fails closed: it is supported only
+ * when `gpu` reports `backend === 'cuda'` with at least `minGpuMemoryGb * GIB` bytes of usable memory (host RAM
+ * when `gpu.isUnifiedMemory` is true and `totalMemBytes` is supplied, else `gpu.totalMemoryBytes`).
+ */
+export function catalogPartSupportedOnHost(
+  part: Pick<CatalogPart, 'platforms' | 'minGpuMemoryGb'>,
+  platform: NodeJS.Platform = process.platform,
+  gpu?: CatalogGpuInfo,
+  totalMemBytes?: number,
+): boolean {
+  if (!catalogSupportedOnPlatform(part, platform)) return false;
+  if (part.minGpuMemoryGb !== undefined && platform !== 'darwin') {
+    if (gpu?.backend !== 'cuda') return false;
+    const usableBytes =
+      gpu.isUnifiedMemory === true && totalMemBytes !== undefined ? totalMemBytes : gpu.totalMemoryBytes;
+    return usableBytes >= part.minGpuMemoryGb * GIB;
+  }
+  return true;
+}
+
+/**
+ * The downloads of the picture models that `platform` (and optional `gpu` / host memory) supports, in the order of
+ * {@link IMAGE_PART_CATALOG}. When `gpu` is supplied, non-darwin hosts filter out parts whose CUDA requirements are
+ * not met; when omitted, platform support alone is checked (matching {@link catalogTargets} /
+ * {@link catalogTargetForSlug} allowlist semantics).
+ */
 export function catalogPartTargets(
   platform: NodeJS.Platform = process.platform,
+  gpu?: CatalogGpuInfo,
+  totalMemBytes?: number,
 ): Extract<CatalogTarget, { kind: 'part' }>[] {
-  return IMAGE_PART_CATALOG.filter((part) => catalogSupportedOnPlatform(part, platform)).map((part) => ({
+  return IMAGE_PART_CATALOG.filter((part) =>
+    gpu === undefined
+      ? catalogSupportedOnPlatform(part, platform)
+      : catalogPartSupportedOnHost(part, platform, gpu, totalMemBytes),
+  ).map((part) => ({
     kind: 'part',
     slug: catalogPartSlug(part),
     part,

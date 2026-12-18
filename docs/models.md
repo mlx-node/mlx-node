@@ -103,7 +103,7 @@ const result = await pipeline.analyze(imageBuffer);
 
 ## Image generation (Qwen-Image)
 
-`@mlx-node/image` draws and edits pictures with unified **Qwen-Image-2.1** on Apple silicon, combining its DiT
+`@mlx-node/image` draws and edits pictures with unified **Qwen-Image-2.1** on Apple silicon and NVIDIA CUDA, combining its DiT
 transformer (`unsloth/Qwen-Image-2.1-GGUF`), the Qwen3-VL-8B text encoder and vision projector
 (`unsloth/Qwen3-VL-8B-Instruct-GGUF`), and the RGBA VAE and processor (`Qwen/Qwen-Image-2.1`).
 
@@ -146,7 +146,7 @@ Qwen-Image-2.1 RGBA VAE config), at most 3 folders down, so it does not matter w
 ### Over HTTP
 
 The inference host (`mlx serve` and the desktop app) lists `Qwen-Image-2.1` in `GET /v1/models` with `modality: "image"`
-and `task: "text-to-image"`, on Apple silicon only. Every route takes the host's usual authentication.
+and `task: "text-to-image"`, on Apple silicon and NVIDIA CUDA. Every route takes the host's usual authentication.
 
 | Route                         | Body or answer                                                                                           |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------- |

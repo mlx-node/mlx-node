@@ -12,7 +12,12 @@ import type { Agent } from 'node:http';
 import { arch, totalmem } from 'node:os';
 import { join, relative, sep } from 'node:path';
 
-import { type CatalogPart, catalogPartTargets } from '@mlx-node/agent/catalog';
+import {
+  type CatalogGpuInfo,
+  type CatalogPart,
+  catalogPartSupportedOnHost,
+  catalogPartTargets,
+} from '@mlx-node/agent/catalog';
 import {
   fileIdentityStamp,
   findImageFiles,
@@ -84,7 +89,9 @@ export interface ImagesServiceOptions {
   now?: () => number;
   randomSeed?: () => number;
   /** This computer. */
-  host?: { platform: NodeJS.Platform; arch: string; memoryBytes: number };
+  host?: { platform: NodeJS.Platform; arch: string; memoryBytes: number; gpu?: CatalogGpuInfo };
+  /** Async host GPU capability probe (used on non-darwin hosts when `host.gpu` is omitted). */
+  hostGpu?: () => Promise<CatalogGpuInfo | undefined>;
   /** A new run is in the line. */
   onBegan?: () => void;
   /** The line is empty, and at least one of its runs was saved or failed. A Stop that empties it tells nothing. */
@@ -177,7 +184,8 @@ export class ImagesService {
   private readonly remoteEngine: () => boolean;
   private readonly now: () => number;
   private readonly randomSeed: () => number;
-  private readonly host: { platform: NodeJS.Platform; arch: string; memoryBytes: number };
+  private readonly host: { platform: NodeJS.Platform; arch: string; memoryBytes: number; gpu?: CatalogGpuInfo };
+  private readonly hostGpu: (() => Promise<CatalogGpuInfo | undefined>) | undefined;
   private readonly store: ImageStore;
   private readonly onBegan: ImagesServiceOptions['onBegan'];
   private readonly onEnded: ImagesServiceOptions['onEnded'];
@@ -203,6 +211,7 @@ export class ImagesService {
     this.now = options.now ?? Date.now;
     this.randomSeed = options.randomSeed ?? (() => randomInt(2 ** 32));
     this.host = options.host ?? { platform: process.platform, arch: arch(), memoryBytes: totalmem() };
+    this.hostGpu = options.hostGpu;
     this.onBegan = options.onBegan;
     this.onEnded = options.onEnded;
     this.store = new ImageStore({
@@ -214,10 +223,11 @@ export class ImagesService {
 
   async state(): Promise<ImagesState> {
     await this.load();
-    const [changed, endpoint, files] = await Promise.all([
+    const [changed, endpoint, files, gpu] = await Promise.all([
       this.store.refresh(),
       this.endpoint(),
       findImageFiles(this.modelsDir),
+      this.resolveGpu(),
     ]);
     if (changed) this.emit({ images: true });
     const [resident, diskProjectorStamp] = await Promise.all([
@@ -235,7 +245,9 @@ export class ImagesService {
       resident.failedProjector !== null &&
       diskProjectorStamp === resident.failedProjector;
     const effectiveFiles: ImageFiles = editDegraded ? { ...files, visionProjector: undefined } : files;
-    const parts = catalogPartTargets(this.host.platform).map(({ slug, part }) => ({ slug, part }));
+    const parts = catalogPartTargets(this.host.platform)
+      .filter(({ part }) => catalogPartSupportedOnHost(part, this.host.platform, gpu, this.host.memoryBytes))
+      .map(({ slug, part }) => ({ slug, part }));
     const model = (task: ImageTask): ImageModelState => {
       const missing = missingImageRoles(task, effectiveFiles);
       const loaded =
@@ -253,11 +265,15 @@ export class ImagesService {
           .map(({ slug }) => slug),
       };
     };
+    const usableMemoryBytes =
+      this.host.platform !== 'darwin' && gpu?.backend === 'cuda' && !gpu.isUnifiedMemory
+        ? gpu.totalMemoryBytes
+        : this.host.memoryBytes;
     return {
       engineRunning: endpoint !== null,
-      supported: this.supported(),
+      supported: this.supported(gpu),
       minMemoryGb: IMAGE_MIN_MEMORY_GB,
-      memoryGb: Math.round(this.host.memoryBytes / GIB),
+      memoryGb: Math.round(usableMemoryBytes / GIB),
       models: { create: model('create'), edit: model('edit') },
       parts: parts.map(({ slug, part }) => this.partState(slug, part, effectiveFiles)),
       timings: this.timings.all(),
@@ -408,9 +424,26 @@ export class ImagesService {
     ]).then(() => {}));
   }
 
-  private supported(): boolean {
+  private async resolveGpu(): Promise<CatalogGpuInfo | undefined> {
+    if (this.host.gpu !== undefined) return this.host.gpu;
+    if (this.host.platform === 'darwin' || this.hostGpu === undefined) return undefined;
+    try {
+      return await this.hostGpu();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private supported(gpu: CatalogGpuInfo | undefined = this.host.gpu): boolean {
     const { platform, arch: cpu, memoryBytes } = this.host;
-    return platform === 'darwin' && cpu === 'arm64' && memoryBytes >= IMAGE_MIN_MEMORY_GB * GIB;
+    if (platform === 'darwin') {
+      return cpu === 'arm64' && memoryBytes >= IMAGE_MIN_MEMORY_GB * GIB;
+    }
+    if ((platform === 'win32' || platform === 'linux') && gpu?.backend === 'cuda') {
+      const usableBytes = gpu.isUnifiedMemory ? memoryBytes : gpu.totalMemoryBytes;
+      return usableBytes >= IMAGE_MIN_MEMORY_GB * GIB;
+    }
+    return false;
   }
 
   private async endpoint(): Promise<InferenceEndpoint | null> {
@@ -464,9 +497,10 @@ export class ImagesService {
   }
 
   private async requireModel(task: ImageTask): Promise<void> {
-    if (!this.supported()) {
+    const gpu = await this.resolveGpu();
+    if (!this.supported(gpu)) {
       throw ApiError.conflict(
-        `Picture models need a Mac with Apple silicon and at least ${IMAGE_MIN_MEMORY_GB} GB of memory.`,
+        `Picture models need Apple silicon or an NVIDIA CUDA GPU with at least ${IMAGE_MIN_MEMORY_GB} GB of memory.`,
       );
     }
     const missing = missingImageRoles(task, await findImageFiles(this.modelsDir));

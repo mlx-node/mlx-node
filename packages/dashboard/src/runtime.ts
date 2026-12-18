@@ -140,6 +140,69 @@ function isRuntimeLiveBody(value: unknown): value is RuntimeLive {
 
 /** The least time between two questions to a computer that did not say what it has. */
 const REMOTE_HOST_RETRY_MS = 10_000;
+/** Minimum time before retrying a failed or empty local host GPU probe. */
+export const HOST_GPU_RETRY_MS = 5_000;
+
+export interface HostGpuCacheOptions {
+  /** Backoff cooldown after a failed or empty probe (ms). Default {@link HOST_GPU_RETRY_MS}. */
+  retryDelayMs?: number;
+  /** Monotonic clock in ms. Default `performance.now`. */
+  now?: () => number;
+  /** Stops future probe retries once aborted (e.g. during runtime shutdown). */
+  signal?: AbortSignal;
+}
+
+/**
+ * Caches successful host GPU probes permanently, deduplicates concurrent in-flight probes,
+ * and retries failed or `undefined` probes after a bounded cooldown so transient probe
+ * failures recover without hammering the child probe on every request.
+ */
+export function createHostGpuCache(
+  probe: () => Promise<CatalogGpuInfo | undefined>,
+  options: HostGpuCacheOptions = {},
+): () => Promise<CatalogGpuInfo | undefined> {
+  const retryDelayMs = options.retryDelayMs ?? HOST_GPU_RETRY_MS;
+  const now = options.now ?? (() => performance.now());
+  const { signal } = options;
+  let cached: CatalogGpuInfo | undefined;
+  let inFlight: Promise<CatalogGpuInfo | undefined> | undefined;
+  let retryAfter: number | undefined;
+
+  return (): Promise<CatalogGpuInfo | undefined> => {
+    if (cached !== undefined) return Promise.resolve(cached);
+    if (inFlight !== undefined) return inFlight;
+    if (signal?.aborted) return Promise.resolve(undefined);
+    if (retryAfter !== undefined && now() < retryAfter) return Promise.resolve(undefined);
+
+    let pending: Promise<CatalogGpuInfo | undefined>;
+    try {
+      pending = Promise.resolve(probe());
+    } catch {
+      retryAfter = now() + retryDelayMs;
+      return Promise.resolve(undefined);
+    }
+
+    const wrapped: Promise<CatalogGpuInfo | undefined> = pending.then(
+      (gpu) => {
+        if (inFlight === wrapped) inFlight = undefined;
+        if (gpu !== undefined) {
+          cached = gpu;
+          retryAfter = undefined;
+          return gpu;
+        }
+        retryAfter = now() + retryDelayMs;
+        return undefined;
+      },
+      () => {
+        if (inFlight === wrapped) inFlight = undefined;
+        retryAfter = now() + retryDelayMs;
+        return undefined;
+      },
+    );
+    inFlight = wrapped;
+    return wrapped;
+  };
+}
 
 function engineSourceKey(active: RemoteState['active']): string {
   return active.mode === 'remote-engine' ? `remote-engine:${active.hostId ?? ''}:${active.status}` : active.mode;
@@ -867,25 +930,22 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     live: localReadLive,
     historyPath: opts.systemOneHistoryPath ?? systemOneHistoryPath(),
   });
+  const hostGpuAbort = new AbortController();
+  const hostGpu = createHostGpuCache(opts.probeHostGpu ?? (() => probeHostGpu({ signal: hostGpuAbort.signal })), {
+    signal: hostGpuAbort.signal,
+  });
   const images = new ImagesService({
     modelsDir,
     readEndpoint,
     remoteEngine: isRemoteEngineActive,
+    hostGpu,
     onBegan: () => notices.picturesBegan(),
     onEnded: (line) => notices.picturesEnded(line),
     ...(opts.imagesDir === undefined ? {} : { dir: opts.imagesDir }),
     ...(opts.moveToTrash === undefined ? {} : { moveToTrash: opts.moveToTrash }),
   });
-  const hostGpuAbort = new AbortController();
-  let hostGpuPromise: Promise<CatalogGpuInfo | undefined> | undefined;
-  const hostGpu = (): Promise<CatalogGpuInfo | undefined> => {
-    hostGpuPromise ??= (opts.probeHostGpu ?? (() => probeHostGpu({ signal: hostGpuAbort.signal })))().catch(
-      () => undefined,
-    );
-    return hostGpuPromise;
-  };
   let engineGpu: CatalogGpuInfo | undefined;
-  let engineGpuAsked = false;
+  let engineGpuInFlight = false;
   /** The facts of the computer whose engine this app uses, asked once for each connection, again after a failure. */
   let remoteHost: { source: string; host?: EngineHost; askAgainAt?: number } | null = null;
   const remoteEngineHost = (active: RemoteState['active']): EngineHost | undefined => {
@@ -911,9 +971,10 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const engineHost = (): EngineHost | undefined => {
     const active = remoteFeed.current()?.active;
     if (active?.mode === 'remote-engine') return remoteEngineHost(active);
-    if (!engineGpuAsked && process.platform !== 'darwin') {
-      engineGpuAsked = true;
+    if (engineGpu === undefined && !engineGpuInFlight && process.platform !== 'darwin') {
+      engineGpuInFlight = true;
       void hostGpu().then((gpu) => {
+        engineGpuInFlight = false;
         if (gpu === undefined) return;
         engineGpu = gpu;
         chat.modelsChanged();

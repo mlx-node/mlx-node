@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1891,6 +1892,282 @@ mlx_array* mlx_array_ensure_cuda_device(mlx_array* handle) {
 #endif
 }
 
+// Allocate `count` row-contiguous uninitialized leaf arrays directly in CUDA
+// device memory (`device == 0`, `cudaMallocAsync`) under ONE alloc-stream lock
+// and ONE `cudaStreamSynchronize`. On OOM at item `i`, stops queueing, syncs
+// `0..i`, leaves `outputs[i..count] == nullptr`, and returns `i`.
+size_t mlx_array_alloc_gpu_uninit_batch(const int64_t* const* shapes,
+                                        const size_t* ndims,
+                                        const int32_t* dtypes,
+                                        mlx_array** outputs,
+                                        size_t count) {
+  if (outputs != nullptr) {
+    for (size_t i = 0; i < count; ++i) {
+      outputs[i] = nullptr;
+    }
+  }
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (count == 0 || !mlx::core::cu::is_available() || shapes == nullptr ||
+        ndims == nullptr || dtypes == nullptr || outputs == nullptr) {
+      return 0;
+    }
+    struct AllocSpec {
+      mlx::core::Shape target;
+      mlx::core::Dtype dtype{mlx::core::float32};
+      size_t bytes{0};
+    };
+    std::vector<AllocSpec> specs;
+    specs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const size_t ndim = ndims[i];
+      const int64_t* shape = shapes[i];
+      const int32_t dtype_code = dtypes[i];
+      if ((ndim > 0 && shape == nullptr) || !known_dtype_code(dtype_code)) {
+        return 0;
+      }
+      auto dtype = to_mlx_dtype(dtype_code);
+      mlx::core::Shape target;
+      target.reserve(ndim);
+      size_t numel = 1;
+      for (size_t d_idx = 0; d_idx < ndim; ++d_idx) {
+        if (shape[d_idx] <= 0 ||
+            shape[d_idx] > std::numeric_limits<mlx::core::ShapeElem>::max()) {
+          return 0;
+        }
+        const size_t d = static_cast<size_t>(shape[d_idx]);
+        if (numel > std::numeric_limits<size_t>::max() / d) {
+          return 0;
+        }
+        numel *= d;
+        target.push_back(static_cast<mlx::core::ShapeElem>(shape[d_idx]));
+      }
+      if (numel > std::numeric_limits<size_t>::max() / dtype.size()) {
+        return 0;
+      }
+      specs.push_back(AllocSpec{std::move(target), dtype, numel * dtype.size()});
+    }
+
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    struct PendingAlloc {
+      size_t idx;
+      mlx::core::allocator::Data data_owner;
+    };
+    std::vector<PendingAlloc> pending;
+    pending.reserve(count);
+    {
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> lock(s.mu);
+      cudaStream_t stream = s.ensure(dev_idx);
+      for (size_t i = 0; i < count; ++i) {
+        mlx::core::allocator::Buffer buf{nullptr};
+        try {
+          buf = mlx::core::cu::allocator().malloc_async(
+              specs[i].bytes, dev_idx, stream);
+        } catch (...) {
+          cudaGetLastError();
+          break;
+        }
+        if (buf.ptr() == nullptr) {
+          cudaGetLastError();
+          break;
+        }
+        mlx::core::allocator::Data data_owner(
+            buf, [](mlx::core::allocator::Buffer b) {
+              mlx::core::allocator::allocator().free(b);
+            });
+        pending.push_back(PendingAlloc{i, std::move(data_owner)});
+      }
+      if (pending.empty()) {
+        return 0;
+      }
+      cudaError_t err = cudaStreamSynchronize(stream);
+      if (err != cudaSuccess) {
+        std::fprintf(
+            stderr,
+            "[MLX] array_alloc_gpu_uninit_batch: cudaStreamSynchronize failed: %s\n",
+            cudaGetErrorString(err));
+        return 0;
+      }
+      s.kv_alloc_pending = false;
+    }
+
+    size_t produced = 0;
+    for (auto& p : pending) {
+      array a(
+          std::move(p.data_owner),
+          std::move(specs[p.idx].target),
+          specs[p.idx].dtype);
+      outputs[p.idx] = wrap(std::move(a));
+      ++produced;
+    }
+    return produced;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] array_alloc_gpu_uninit_batch: %s\n", e.what());
+    for (size_t i = 0; i < count; ++i) {
+      if (outputs[i] != nullptr) {
+        delete reinterpret_cast<array*>(outputs[i]);
+        outputs[i] = nullptr;
+      }
+    }
+    return 0;
+  } catch (...) {
+    for (size_t i = 0; i < count; ++i) {
+      if (outputs[i] != nullptr) {
+        delete reinterpret_cast<array*>(outputs[i]);
+        outputs[i] = nullptr;
+      }
+    }
+    return 0;
+  }
+#else
+  (void)shapes;
+  (void)ndims;
+  (void)dtypes;
+  (void)count;
+  return 0;
+#endif
+}
+
+// Promote a batch of settled, row-contiguous CUDA pinned-host arrays
+// (`device == -1`) into CUDA device memory (`device >= 0`) under ONE
+// `cuda_alloc_stream().mu` lock and ONE `cudaStreamSynchronize`.
+// On OOM at item `i`, stops queueing, syncs `0..i`, leaves `outputs[i..count]`
+// null, and returns the number of promoted arrays.
+size_t mlx_array_ensure_cuda_device_batch(mlx_array* const* inputs,
+                                          mlx_array** outputs,
+                                          size_t count) {
+  if (outputs != nullptr) {
+    for (size_t i = 0; i < count; ++i) {
+      outputs[i] = nullptr;
+    }
+  }
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (count == 0 || !mlx::core::cu::is_available() || inputs == nullptr ||
+        outputs == nullptr) {
+      return 0;
+    }
+    struct EligibleItem {
+      size_t idx;
+      const array* arr;
+      const void* src_ptr;
+      size_t bytes;
+    };
+    std::vector<EligibleItem> items;
+    items.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      if (inputs[i] == nullptr) {
+        continue;
+      }
+      auto* arr = reinterpret_cast<array*>(inputs[i]);
+      const auto* src_cbuf = eligible_cuda_host_buffer(arr);
+      if (src_cbuf == nullptr) {
+        continue;
+      }
+      const void* src_ptr =
+          static_cast<const char*>(src_cbuf->data) + arr->offset();
+      items.push_back(EligibleItem{i, arr, src_ptr, arr->nbytes()});
+    }
+    if (items.empty()) {
+      return 0;
+    }
+
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    struct PendingCopy {
+      size_t idx;
+      const array* src_arr;
+      mlx::core::allocator::Data data_owner;
+    };
+    std::vector<PendingCopy> pending;
+    pending.reserve(items.size());
+    {
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> lock(s.mu);
+      cudaStream_t stream = s.ensure(dev_idx);
+      std::optional<mlx::core::allocator::Data> failed_owner;
+      for (const auto& item : items) {
+        mlx::core::allocator::Buffer buf{nullptr};
+        try {
+          buf = mlx::core::cu::allocator().malloc_async(
+              item.bytes, dev_idx, stream);
+        } catch (...) {
+          cudaGetLastError();
+          break;
+        }
+        if (buf.ptr() == nullptr) {
+          cudaGetLastError();
+          break;
+        }
+        mlx::core::allocator::Data data_owner(
+            buf, [](mlx::core::allocator::Buffer b) {
+              mlx::core::allocator::allocator().free(b);
+            });
+        auto* dst_cbuf = static_cast<mlx::core::cu::CudaBuffer*>(buf.ptr());
+        cudaError_t err = cudaMemcpyAsync(
+            dst_cbuf->data, item.src_ptr, item.bytes, cudaMemcpyDefault, stream);
+        if (err != cudaSuccess) {
+          std::fprintf(
+              stderr,
+              "[MLX] array_ensure_cuda_device_batch: cudaMemcpyAsync H2D failed: %s\n",
+              cudaGetErrorString(err));
+          failed_owner.emplace(std::move(data_owner));
+          break;
+        }
+        pending.push_back(PendingCopy{item.idx, item.arr, std::move(data_owner)});
+      }
+      if (pending.empty() && !failed_owner) {
+        return 0;
+      }
+      cudaError_t err = cudaStreamSynchronize(stream);
+      if (err != cudaSuccess) {
+        std::fprintf(
+            stderr,
+            "[MLX] array_ensure_cuda_device_batch: cudaStreamSynchronize failed: %s\n",
+            cudaGetErrorString(err));
+        return 0;
+      }
+      s.kv_alloc_pending = false;
+      failed_owner.reset();
+      if (pending.empty()) {
+        return 0;
+      }
+    }
+
+    size_t promoted = 0;
+    for (auto& p : pending) {
+      array out(std::move(p.data_owner), p.src_arr->shape(), p.src_arr->dtype());
+      outputs[p.idx] = wrap(std::move(out));
+      ++promoted;
+    }
+    return promoted;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] array_ensure_cuda_device_batch: %s\n", e.what());
+    for (size_t i = 0; i < count; ++i) {
+      if (outputs[i] != nullptr) {
+        delete reinterpret_cast<array*>(outputs[i]);
+        outputs[i] = nullptr;
+      }
+    }
+    return 0;
+  } catch (...) {
+    for (size_t i = 0; i < count; ++i) {
+      if (outputs[i] != nullptr) {
+        delete reinterpret_cast<array*>(outputs[i]);
+        outputs[i] = nullptr;
+      }
+    }
+    return 0;
+  }
+#else
+  (void)inputs;
+  (void)count;
+  return 0;
+#endif
+}
+
 // Return `arr->nbytes()` iff `handle` is a CUDA host-backed (`device < 0`)
 // array eligible for `mlx_array_ensure_cuda_device`, else `0`.
 size_t mlx_array_cuda_host_bytes(mlx_array* handle) {
@@ -2479,6 +2756,15 @@ bool mlx_cuda_set_default_mempool_release_threshold(
   }
 #else
   (void)threshold_bytes;
+  return false;
+#endif
+}
+
+bool mlx_cuda_configure_mempool_for_inference() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return mlx_cuda_set_default_mempool_release_threshold(
+      std::numeric_limits<uint64_t>::max());
+#else
   return false;
 #endif
 }

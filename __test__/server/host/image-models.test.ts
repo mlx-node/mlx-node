@@ -8,6 +8,7 @@ const fsProbeHook = vi.hoisted(() => ({
   onOpen: null as null | ((path: string) => Error | null),
   onRead: null as null | ((path: string) => Error | null),
   onStat: null as null | ((path: string) => Error | null),
+  statSize: null as null | ((path: string) => number | null),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -30,7 +31,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     const target = String(path);
     const statErr = fsProbeHook.onStat?.(target);
     if (statErr !== null && statErr !== undefined) throw statErr;
-    return (real.stat as (...args: unknown[]) => ReturnType<typeof real.stat>)(path, ...rest);
+    const result = await (real.stat as (...args: unknown[]) => ReturnType<typeof real.stat>)(path, ...rest);
+    const fakeSize = fsProbeHook.statSize?.(target);
+    if (fakeSize !== null && fakeSize !== undefined) {
+      return Object.assign(Object.create(Object.getPrototypeOf(result)), result, { size: fakeSize });
+    }
+    return result;
   }) as typeof real.stat;
   const mocked = { ...real, open, stat };
   return { ...mocked, default: mocked };
@@ -44,13 +50,29 @@ const imageModuleMocks = vi.hoisted(() => ({
 
 vi.mock('@mlx-node/image', () => imageModuleMocks);
 
+const coreModuleMocks = vi.hoisted(() => ({
+  clearCache: vi.fn(),
+  getRuntimeCapabilities: vi.fn<() => { backend: string; isUnifiedMemory?: boolean; totalMemoryBytes?: number }>(
+    () => ({
+      backend: process.platform === 'darwin' ? 'metal' : 'cuda',
+      isUnifiedMemory: process.platform === 'darwin',
+      totalMemoryBytes: 64 * 1024 ** 3,
+    }),
+  ),
+  hostRuntimeStats: vi.fn<() => { hostAvailableBytes?: number } | null>(() => null),
+  memoryStats: vi.fn(() => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 })),
+  queryFreeDeviceMemoryBytes: vi.fn<() => number | null>(() => null),
+}));
+
 vi.mock('@mlx-node/core', () => ({
-  __internal__: { clearCache: () => {} },
+  __internal__: { clearCache: () => coreModuleMocks.clearCache() },
   coldCacheDrain: () => {},
   estimateQwen35ContextWindow: () => null,
   estimateQwen4ExpContextWindow: () => null,
-  hostRuntimeStats: () => null,
-  memoryStats: () => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }),
+  getRuntimeCapabilities: () => coreModuleMocks.getRuntimeCapabilities(),
+  hostRuntimeStats: () => coreModuleMocks.hostRuntimeStats(),
+  memoryStats: () => coreModuleMocks.memoryStats(),
+  queryFreeDeviceMemoryBytes: () => coreModuleMocks.queryFreeDeviceMemoryBytes(),
   releaseNativeGgufLease: () => {},
   setResidencyKeepAlive: () => {},
   sweepCacheLeftovers: () => {},
@@ -78,9 +100,16 @@ import {
   isValidVisionProjectorGguf,
   missingImageRoles,
 } from '../../../packages/image/src/catalog.js';
-import { loadImagePipeline, planImageLoad, type ImageMemory } from '../../../packages/server/src/host/image-models.js';
-import { createInferenceHost } from '../../../packages/server/src/host/index.js';
+import {
+  imageCapability,
+  loadImagePipeline,
+  machineMemory,
+  planImageLoad,
+  type ImageMemory,
+} from '../../../packages/server/src/host/image-models.js';
+import { createInferenceHost, runsImageModels } from '../../../packages/server/src/host/index.js';
 import type { ImagePipeline } from '../../../packages/server/src/image-registry.js';
+import { ModelRegistry } from '../../../packages/server/src/registry.js';
 
 const GIB = 1024 ** 3;
 const roots: string[] = [];
@@ -88,9 +117,23 @@ afterEach(async () => {
   fsProbeHook.onOpen = null;
   fsProbeHook.onRead = null;
   fsProbeHook.onStat = null;
+  fsProbeHook.statSize = null;
   imageModuleMocks.loadQwenImage.mockReset();
   imageModuleMocks.generateImage.mockReset();
   imageModuleMocks.editImages.mockReset();
+  coreModuleMocks.clearCache.mockReset();
+  coreModuleMocks.getRuntimeCapabilities.mockReset();
+  coreModuleMocks.getRuntimeCapabilities.mockImplementation(() => ({
+    backend: process.platform === 'darwin' ? 'metal' : 'cuda',
+    isUnifiedMemory: process.platform === 'darwin',
+    totalMemoryBytes: 64 * 1024 ** 3,
+  }));
+  coreModuleMocks.hostRuntimeStats.mockReset();
+  coreModuleMocks.hostRuntimeStats.mockReturnValue(null);
+  coreModuleMocks.memoryStats.mockReset();
+  coreModuleMocks.memoryStats.mockReturnValue({ active: 0, peak: 0, cache: 0, wiredLimit: 0 });
+  coreModuleMocks.queryFreeDeviceMemoryBytes.mockReset();
+  coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(null);
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -764,9 +807,287 @@ describe('the memory plan of an image load', () => {
     const resident = planImageLoad(sizes, memory({ totalBytes: 32 * GIB, wiredLimitBytes: 0 }));
     expect(resident.offload).toBe(false);
   });
+
+  it('uses discrete CUDA VRAM total and free device memory in machineMemory(), and host RAM on unified CUDA', () => {
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 4 * GIB, peak: 4 * GIB, cache: 0, wiredLimit: 128 * GIB });
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(20 * GIB);
+    coreModuleMocks.hostRuntimeStats.mockReturnValue({ hostAvailableBytes: 50 * GIB });
+
+    const discrete = machineMemory();
+    expect(discrete.totalBytes).toBe(24 * GIB);
+    expect(discrete.activeBytes).toBe(4 * GIB);
+    // Wired limit larger than discrete VRAM is ignored so planning uses dedicated VRAM capacity.
+    expect(discrete.wiredLimitBytes).toBe(0);
+    expect(discrete.unifiedMemory).toBe(false);
+    expect(discrete.availableBytes()).toBe(20 * GIB);
+    expect(planImageLoad(sizes, discrete).offload).toBe(true);
+
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: true,
+      totalMemoryBytes: 128 * GIB,
+    });
+    const unified = machineMemory();
+    expect(unified.unifiedMemory).toBe(true);
+    expect(unified.availableBytes()).toBe(50 * GIB);
+    expect(unified.cacheBytes).toBeUndefined();
+  });
+
+  it('counts reclaimable MLX cache on discrete CUDA in planImageLoad()', () => {
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 14 * GIB, cache: 12 * GIB, wiredLimit: 0 });
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(4 * GIB);
+
+    const discrete = machineMemory();
+    expect(discrete.cacheBytes).toBe(12 * GIB);
+    expect(planImageLoad(sizes, discrete)).toEqual({
+      offload: true,
+      needBytes: 12.8 * GIB,
+      releaseChat: false,
+    });
+  });
+
+  it('trims MLX cache and admits the image model on discrete CUDA without evicting chat when cache suffices', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    let freeVram = 1 * GIB;
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 12 * GIB, cache: 10 * GIB, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      freeVram = 11 * GIB;
+    });
+
+    const releaseChat = vi.fn(async () => {});
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+    expect(releaseChat).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(entries[0], 'fast', true);
+  });
+
+  it('evicts chat on discrete CUDA when VRAM is still too low after trimming MLX cache', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    let freeVram = 1 * GIB;
+    const events: string[] = [];
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 12 * GIB, cache: 10 * GIB, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      events.push('clearCache');
+      // Cache trim only frees 1 GiB -> still below the ~4 GiB needBytes.
+      freeVram = 2 * GIB;
+    });
+
+    const releaseChat = vi.fn(async () => {
+      events.push('releaseChat');
+      freeVram = 5 * GIB;
+    });
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(events).toEqual(['clearCache', 'releaseChat']);
+    expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+    expect(releaseChat).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not bypass admission when the post-trim VRAM probe fails (returns null/undefined)', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    let freeVram: number | null = 1 * GIB;
+    const events: string[] = [];
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 24 * GIB,
+    });
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 2 * GIB, peak: 12 * GIB, cache: 10 * GIB, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    coreModuleMocks.clearCache.mockImplementation(() => {
+      events.push('clearCache');
+      // Simulate failed NVML/CUDA free-VRAM probe after trimming cache.
+      freeVram = null;
+    });
+
+    const releaseChat = vi.fn(async () => {
+      events.push('releaseChat');
+      // Probe remains unavailable after releaseChat too.
+      freeVram = null;
+    });
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await expect(capability.resolve('Qwen-Image-2.1', 'fast')).rejects.toMatchObject({
+      code: 'out_of_memory',
+      status: 503,
+    });
+    expect(events).toEqual(['clearCache', 'releaseChat']);
+    expect(coreModuleMocks.clearCache).toHaveBeenCalledTimes(1);
+    expect(releaseChat).toHaveBeenCalledTimes(1);
+    expect(load).not.toHaveBeenCalled();
+
+    // When the post-trim probe fails transiently but recovers after releaseChat, loading proceeds.
+    events.length = 0;
+    freeVram = 1 * GIB;
+    releaseChat.mockImplementationOnce(async () => {
+      events.push('releaseChat');
+      freeVram = 11 * GIB;
+    });
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(events).toEqual(['clearCache', 'releaseChat']);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('co-resides with a small chat model on 16 GiB discrete CUDA and evicts a large resident chat model', async () => {
+    const root = await folder(ALL_FILES);
+    const entries = await discoverImageModels(root);
+    const entry = entries[0]!;
+    const catalogSizes = {
+      transformer: 7.12 * GIB,
+      textEncoder: 5 * GIB,
+      visionProjector: 1.1 * GIB,
+      vae: 1.3 * GIB,
+    };
+    const fileSizeMap = new Map<string, number>([
+      [entry.files.transformer!, catalogSizes.transformer],
+      [entry.files.textEncoder!, catalogSizes.textEncoder],
+      [entry.files.visionProjector!, catalogSizes.visionProjector],
+      [entry.files.vae!, catalogSizes.vae],
+    ]);
+    fsProbeHook.statSize = (target) => fileSizeMap.get(target) ?? null;
+
+    coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+      backend: 'cuda',
+      isUnifiedMemory: false,
+      totalMemoryBytes: 16 * GIB,
+    });
+
+    // Small 1 GiB resident chat model + 14 GiB free VRAM on 16 GiB discrete CUDA: fits without evicting chat.
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 1 * GIB, peak: 1 * GIB, cache: 0, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(14 * GIB);
+    expect(planImageLoad(catalogSizes, machineMemory())).toEqual({
+      offload: true,
+      needBytes: 12.42 * GIB,
+      releaseChat: false,
+    });
+
+    const releaseChat = vi.fn(async () => {});
+    const fakePipeline: ImagePipeline = {
+      generate: vi.fn(),
+      edit: vi.fn(),
+      dispose: vi.fn(async () => {}),
+    };
+    const load = vi.fn(async () => fakePipeline);
+    const registry = new ModelRegistry();
+    const capability = imageCapability({
+      entries: () => entries,
+      registry,
+      load,
+      releaseChat,
+    });
+
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(releaseChat).not.toHaveBeenCalled();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(entry, 'fast', true);
+
+    // Large 8 GiB resident chat model on 16 GiB discrete CUDA: must evict chat even if free VRAM is unknown.
+    await capability.disposeAll();
+    load.mockClear();
+    let freeVram: number | null = 7 * GIB;
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 8 * GIB, peak: 8 * GIB, cache: 0, wiredLimit: 0 });
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockReturnValue(null);
+    expect(planImageLoad(catalogSizes, machineMemory()).releaseChat).toBe(true);
+
+    coreModuleMocks.queryFreeDeviceMemoryBytes.mockImplementation(() => freeVram);
+    releaseChat.mockImplementationOnce(async () => {
+      freeVram = 15 * GIB;
+    });
+    await capability.resolve('Qwen-Image-2.1', 'fast');
+    expect(releaseChat).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith(entry, 'fast', true);
+
+    // On discrete CUDA, if another GPU process still holds VRAM so free VRAM after eviction sits
+    // between 60% and 100% of needBytes (e.g. 7.5 GiB < 12.42 GiB), admission must reject with 503
+    // out_of_memory rather than applying macOS's 60% page-reclaim slack and calling load().
+    await capability.disposeAll();
+    load.mockClear();
+    releaseChat.mockClear();
+    freeVram = 7.5 * GIB;
+    coreModuleMocks.memoryStats.mockReturnValue({ active: 0, peak: 0, cache: 0, wiredLimit: 0 });
+    releaseChat.mockImplementationOnce(async () => {
+      freeVram = 7.5 * GIB;
+    });
+    await expect(capability.resolve('Qwen-Image-2.1', 'fast')).rejects.toMatchObject({
+      code: 'out_of_memory',
+      status: 503,
+    });
+    expect(load).not.toHaveBeenCalled();
+  });
 });
 
-describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an inference host with image models', () => {
+describe.runIf(
+  (process.platform === 'darwin' && process.arch === 'arm64') ||
+    process.platform === 'win32' ||
+    process.platform === 'linux',
+)('an inference host with image models', () => {
   const pipeline = (): ImagePipeline & { dispose: ReturnType<typeof vi.fn<ImagePipeline['dispose']>> } => {
     const draw = async () => ({
       png: Buffer.from('png'),
@@ -922,4 +1243,36 @@ describe.runIf(process.platform === 'darwin' && process.arch === 'arm64')('an in
       await host.close();
     }
   });
+
+  it.runIf(process.platform === 'win32' || process.platform === 'linux')(
+    'gates image model discovery on CUDA availability on Windows and Linux',
+    async () => {
+      coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+        backend: 'cuda',
+        isUnifiedMemory: false,
+        totalMemoryBytes: 24 * GIB,
+      });
+      expect(runsImageModels()).toBe(true);
+
+      coreModuleMocks.getRuntimeCapabilities.mockReturnValue({
+        backend: 'cpu',
+        isUnifiedMemory: true,
+        totalMemoryBytes: 64 * GIB,
+      });
+      expect(runsImageModels()).toBe(false);
+
+      const root = await folder(ALL_FILES);
+      const host = await createInferenceHost({
+        modelsDir: root,
+        port: 0,
+        disableStore: true,
+        allowEmpty: true,
+      });
+      try {
+        expect(host.imageModels).toEqual([]);
+      } finally {
+        await host.close();
+      }
+    },
+  );
 });

@@ -13,7 +13,7 @@
 #ifdef MLX_NODE_CUDA_ENABLED
 
 #include "cuda/cuda_workspace_registry.h"
-#include "mlx/backend/cuda/cublas_utils.h"
+#include "cuda/mxfp8_lt_common.h"
 #include "mlx/backend/cuda/quantized/qqmm_utils.h"
 
 #include <algorithm>
@@ -540,21 +540,18 @@ inline array alloc_persistent(
   return a;
 }
 
-constexpr size_t kMxfp8LtWorkspaceBytes = 32u << 20;
-
-// Persistent per-(device, stream) workspace for direct cublasLtMatmul MXFP8
-// prefill. Eliminates per-projection cudaMallocAsync + 32 MiB workspace churn
-// that otherwise trips sm_121's 25 MB graph limit on every single projection,
-// and releases all buffers back to the allocator when the stream goes idle.
+// Persistent per-(device, stream) activation scratch workspace for direct
+// cublasLtMatmul MXFP8 prefill (`x_q` + `x_s_swizzled`; the shared 32 MiB
+// cuBLASLt workspace lives in `mlx_node_mxfp8_lt::Mxfp8LtWorkspace`).
+// Eliminates per-projection cudaMallocAsync churn and releases all buffers
+// back to the allocator when the stream goes idle.
 struct Mxfp8PrefillWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
   size_t cap_xq = 0;  // uint32 elements
   size_t cap_xs = 0;  // uint8 bytes
-  size_t cap_lt_ws = 0;  // uint8 bytes
   std::optional<array> x_q;
   std::optional<array> x_s_swizzled;
-  std::optional<array> lt_ws;
 
   static size_t bucket_size(
       size_t need, size_t b0, size_t b1, size_t b2, size_t b3, size_t step) {
@@ -568,31 +565,25 @@ struct Mxfp8PrefillWorkspace {
   void reset_locked() {
     x_q.reset();
     x_s_swizzled.reset();
-    lt_ws.reset();
     cap_xq = 0;
     cap_xs = 0;
-    cap_lt_ws = 0;
   }
 
   void ensure_locked(
       size_t need_xq,
       size_t need_xs,
-      size_t need_lt_ws,
       cu::CommandEncoder& encoder) {
     const bool alloc_xq = (need_xq > cap_xq || !x_q);
     const bool alloc_xs = (need_xs > cap_xs || !x_s_swizzled);
-    const bool alloc_lt = (need_lt_ws > 0) && (need_lt_ws > cap_lt_ws || !lt_ws);
-    if (!alloc_xq && !alloc_xs && !alloc_lt) {
+    if (!alloc_xq && !alloc_xs) {
       return;
     }
 
     // Allocate into locals first so OOM leaves existing workspace intact.
     size_t new_cap_xq = cap_xq;
     size_t new_cap_xs = cap_xs;
-    size_t new_cap_lt_ws = cap_lt_ws;
     std::optional<array> new_xq;
     std::optional<array> new_xs;
-    std::optional<array> new_lt;
 
     if (alloc_xq) {
       new_cap_xq = bucket_size(
@@ -613,18 +604,6 @@ struct Mxfp8PrefillWorkspace {
       new_xs.emplace(
           alloc_persistent({static_cast<int>(new_cap_xs)}, uint8, encoder));
     }
-    if (alloc_lt) {
-      if (need_lt_ws > kMxfp8LtWorkspaceBytes) {
-        throw std::overflow_error(
-            "Mxfp8PrefillWorkspace: lt_ws size exceeds max workspace");
-      }
-      new_cap_lt_ws = std::min(
-          kMxfp8LtWorkspaceBytes,
-          bucket_size(
-              need_lt_ws, 4u << 20, 8u << 20, 16u << 20, 32u << 20, 4u << 20));
-      new_lt.emplace(
-          alloc_persistent({static_cast<int>(new_cap_lt_ws)}, uint8, encoder));
-    }
 
     auto retire = [&](std::optional<array>& opt) {
       if (opt) {
@@ -641,11 +620,6 @@ struct Mxfp8PrefillWorkspace {
       retire(x_s_swizzled);
       x_s_swizzled = std::move(new_xs);
       cap_xs = new_cap_xs;
-    }
-    if (alloc_lt) {
-      retire(lt_ws);
-      lt_ws = std::move(new_lt);
-      cap_lt_ws = new_cap_lt_ws;
     }
   }
 };
@@ -677,245 +651,6 @@ Mxfp8PrefillWorkspace& get_mxfp8_prefill_workspace(int dev, int stream_idx) {
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);
   return map->try_emplace(key).first->second;
-}
-
-inline uint8_t mxfp8_ptr_align_bucket(const void* ptr) {
-  if (!ptr) {
-    return 0;
-  }
-  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-  if ((addr & 15u) == 0) {
-    return 3;
-  }
-  if ((addr & 7u) == 0) {
-    return 2;
-  }
-  return 1;
-}
-
-std::pair<cublasLtHandle_t, cublasLtMatmulPreference_t> get_mxfp8_lt_handles(
-    cu::Device& device) {
-  const int dev_id = device.cuda_device();
-  thread_local std::vector<
-      std::pair<cublasLtHandle_t, cublasLtMatmulPreference_t>>
-      tl_cache;
-  if (dev_id >= 0 && static_cast<size_t>(dev_id) < tl_cache.size() &&
-      tl_cache[static_cast<size_t>(dev_id)].first) {
-    return tl_cache[static_cast<size_t>(dev_id)];
-  }
-  static std::mutex init_mu;
-  // Intentionally leaked so cuBLASLt handles are not torn down inside loader
-  // lock on process exit.
-  static auto* dev_handles = new std::unordered_map<
-      int, std::pair<cublasLtHandle_t, cublasLtMatmulPreference_t>>();
-  std::pair<cublasLtHandle_t, cublasLtMatmulPreference_t> result{
-      nullptr, nullptr};
-  {
-    std::lock_guard<std::mutex> lk(init_mu);
-    if (auto it = dev_handles->find(dev_id); it != dev_handles->end()) {
-      result = it->second;
-    } else {
-      device.make_current();
-      cublasLtHandle_t handle = nullptr;
-      cublasLtMatmulPreference_t pref = nullptr;
-      if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) {
-        return {nullptr, nullptr};
-      }
-      if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-        (void)cublasLtDestroy(handle);
-        return {nullptr, nullptr};
-      }
-      uint64_t ws_bytes = kMxfp8LtWorkspaceBytes;
-      if (cublasLtMatmulPreferenceSetAttribute(
-              pref,
-              CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-              &ws_bytes,
-              sizeof(ws_bytes)) != CUBLAS_STATUS_SUCCESS) {
-        (void)cublasLtMatmulPreferenceDestroy(pref);
-        (void)cublasLtDestroy(handle);
-        return {nullptr, nullptr};
-      }
-      result = {handle, pref};
-      dev_handles->emplace(dev_id, result);
-    }
-  }
-  if (dev_id >= 0) {
-    if (static_cast<size_t>(dev_id) >= tl_cache.size()) {
-      tl_cache.resize(static_cast<size_t>(dev_id) + 1, {nullptr, nullptr});
-    }
-    tl_cache[static_cast<size_t>(dev_id)] = result;
-  }
-  return result;
-}
-
-struct Mxfp8LtPlanKey {
-  int dev;
-  int M;
-  int N;
-  int K;
-  uint8_t align_bits;
-
-  bool operator==(const Mxfp8LtPlanKey& o) const noexcept {
-    return dev == o.dev && M == o.M && N == o.N && K == o.K &&
-        align_bits == o.align_bits;
-  }
-};
-
-struct Mxfp8LtPlanKeyHash {
-  size_t operator()(const Mxfp8LtPlanKey& k) const noexcept {
-    size_t h = std::hash<int>{}(k.dev);
-    h ^= std::hash<int>{}(k.M) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    h ^= std::hash<int>{}(k.N) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    h ^= std::hash<int>{}(k.K) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    h ^= std::hash<uint8_t>{}(k.align_bits) + 0x9e3779b9 + (h << 6) + (h >> 2);
-    return h;
-  }
-};
-
-struct Mxfp8LtPlan {
-  cublasLtMatmulDesc_t matmul_desc{nullptr};
-  cublasLtMatrixLayout_t a_desc{nullptr};
-  cublasLtMatrixLayout_t b_desc{nullptr};
-  cublasLtMatrixLayout_t out_desc{nullptr};
-  cublasLtMatmulHeuristicResult_t heuristic{};
-  bool has_heuristic{false};
-  bool unsupported{false};
-  std::string subgraph_key;
-  bool is_updatable{true};
-  bool has_subgraph_key{false};
-
-  Mxfp8LtPlan() = default;
-  Mxfp8LtPlan(const Mxfp8LtPlan&) = delete;
-  Mxfp8LtPlan& operator=(const Mxfp8LtPlan&) = delete;
-
-  ~Mxfp8LtPlan() {
-    if (a_desc) (void)cublasLtMatrixLayoutDestroy(a_desc);
-    if (b_desc) (void)cublasLtMatrixLayoutDestroy(b_desc);
-    if (out_desc) (void)cublasLtMatrixLayoutDestroy(out_desc);
-    if (matmul_desc) (void)cublasLtMatmulDescDestroy(matmul_desc);
-  }
-};
-
-class Mxfp8LtPlanCache {
- public:
-  static constexpr size_t kMaxEntries = 512;
-
-  Mxfp8LtPlan* get_or_create(
-      const Mxfp8LtPlanKey& key,
-      cublasLtHandle_t handle,
-      cublasLtMatmulPreference_t pref,
-      const void* aligned_scale_placeholder) {
-    if (auto it = map_.find(key); it != map_.end()) {
-      lru_.splice(lru_.begin(), lru_, it->second);
-      return &it->second->second;
-    }
-
-    if (lru_.size() >= kMaxEntries) {
-      map_.erase(lru_.back().first);
-      lru_.pop_back();
-    }
-
-    lru_.emplace_front();
-    lru_.front().first = key;
-    Mxfp8LtPlan& plan = lru_.front().second;
-    map_.emplace(key, lru_.begin());
-
-    auto fail_plan = [&]() -> Mxfp8LtPlan* {
-      plan.unsupported = true;
-      plan.has_heuristic = false;
-      return &plan;
-    };
-
-    if (cublasLtMatmulDescCreate(
-            &plan.matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
-        CUBLAS_STATUS_SUCCESS) {
-      return fail_plan();
-    }
-
-    // Row-major swap: out^T [N, M] = W [N, K] @ x_q^T [K, M]
-    //   A_col = W   stored [K, N] col-major, OP_T -> [N, K]
-    //   B_col = x_q stored [K, M] col-major, OP_N -> [K, M]
-    //   D_col = out stored [N, M] col-major       -> [N, M]
-    cublasOperation_t a_op = CUBLAS_OP_T;
-    cublasOperation_t b_op = CUBLAS_OP_N;
-    cublasLtMatmulMatrixScale_t scale_mode =
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-    cublasLtPointerMode_t ptr_mode = CUBLASLT_POINTER_MODE_HOST;
-
-    if (cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &a_op,
-            sizeof(a_op)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &b_op,
-            sizeof(b_op)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode,
-            sizeof(scale_mode)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode,
-            sizeof(scale_mode)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptr_mode,
-            sizeof(ptr_mode)) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-            &aligned_scale_placeholder, sizeof(aligned_scale_placeholder)) !=
-            CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatmulDescSetAttribute(
-            plan.matmul_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-            &aligned_scale_placeholder, sizeof(aligned_scale_placeholder)) !=
-            CUBLAS_STATUS_SUCCESS) {
-      return fail_plan();
-    }
-
-    if (cublasLtMatrixLayoutCreate(
-            &plan.a_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.K),
-            static_cast<uint64_t>(key.N), key.K) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(
-            &plan.b_desc, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.K),
-            static_cast<uint64_t>(key.M), key.K) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(
-            &plan.out_desc, CUDA_R_16BF, static_cast<uint64_t>(key.N),
-            static_cast<uint64_t>(key.M), key.N) != CUBLAS_STATUS_SUCCESS) {
-      return fail_plan();
-    }
-
-    cublasLtMatmulHeuristicResult_t candidates[8]{};
-    int returned = 0;
-    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
-        handle,
-        plan.matmul_desc,
-        plan.a_desc,
-        plan.b_desc,
-        plan.out_desc,
-        plan.out_desc,
-        pref,
-        8,
-        candidates,
-        &returned);
-    if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
-      for (int i = 0; i < returned; ++i) {
-        if (candidates[i].state == CUBLAS_STATUS_SUCCESS &&
-            candidates[i].workspaceSize <= kMxfp8LtWorkspaceBytes) {
-          plan.heuristic = candidates[i];
-          plan.has_heuristic = true;
-          return &plan;
-        }
-      }
-    }
-    return fail_plan();
-  }
-
- private:
-  using Entry = std::pair<Mxfp8LtPlanKey, Mxfp8LtPlan>;
-  std::list<Entry> lru_;
-  std::unordered_map<Mxfp8LtPlanKey, std::list<Entry>::iterator, Mxfp8LtPlanKeyHash>
-      map_;
-};
-
-Mxfp8LtPlanCache& get_mxfp8_lt_plan_cache() {
-  thread_local Mxfp8LtPlanCache cache;
-  return cache;
 }
 
 // ============================================================================
@@ -1127,26 +862,30 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
 
     if (use_cublas_mxfp8) {
       // Path A: Blackwell native MXFP8 x MXFP8 direct cached cublasLtMatmul
-      // backed by a persistent per-(device, stream) workspace.
-      auto [lt_handle, lt_pref] = get_mxfp8_lt_handles(encoder.device());
+      // backed by a persistent per-(device, stream) activation workspace +
+      // shared cuBLASLt workspace in `mlx_node_mxfp8_lt`.
+      auto [lt_handle, lt_pref] =
+          mlx_node_mxfp8_lt::get_mxfp8_lt_handles(encoder.device());
       if (lt_handle && lt_pref) {
         const int dev_id = encoder.device().cuda_device();
         void* out_ptr = gpu_ptr<void>(out);
         const void* w_ptr = gpu_ptr<void>(w);
-        const uint8_t out_align = mxfp8_ptr_align_bucket(out_ptr);
-        const uint8_t w_align = mxfp8_ptr_align_bucket(w_ptr);
+        const uint8_t out_align =
+            mlx_node_mxfp8_lt::mxfp8_ptr_align_bucket(out_ptr);
+        const uint8_t w_align =
+            mlx_node_mxfp8_lt::mxfp8_ptr_align_bucket(w_ptr);
 
         // Persistent x_q buffer is >= 4 MiB (page-aligned -> bucket 3).
         // Query plan cache BEFORE allocating workspace or encoding quantize so
         // unsupported shapes fall through cleanly to Path B.
-        Mxfp8LtPlanKey plan_key{
+        mlx_node_mxfp8_lt::Mxfp8LtPlanKey plan_key{
             dev_id,
             M,
             N,
             K,
             static_cast<uint8_t>(out_align | (3u << 2) | (w_align << 4))};
-        auto& plan_cache = get_mxfp8_lt_plan_cache();
-        Mxfp8LtPlan* plan =
+        auto& plan_cache = mlx_node_mxfp8_lt::get_mxfp8_lt_plan_cache();
+        mlx_node_mxfp8_lt::Mxfp8LtPlan* plan =
             plan_cache.get_or_create(plan_key, lt_handle, lt_pref, w_ptr);
 
         if (plan && plan->has_heuristic && !plan->unsupported) {
@@ -1155,25 +894,20 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
               static_cast<size_t>(M) * static_cast<size_t>(K / 4);
           const size_t need_xs =
               static_cast<size_t>(pad_m) * static_cast<size_t>(pad_k32);
-          size_t need_lt_ws = plan->heuristic.workspaceSize;
 
           auto& ws = get_mxfp8_prefill_workspace(dev_id, stream().index);
           uint64_t my_gen = 0;
           bool has_gen = false;
           std::optional<array> xq_ref;
           std::optional<array> xs_ref;
-          std::optional<array> lt_ws_ref;
           bool reserved = false;
           try {
             std::lock_guard<std::mutex> lk(ws.mu);
-            ws.ensure_locked(need_xq, need_xs, need_lt_ws, encoder);
+            ws.ensure_locked(need_xq, need_xs, encoder);
             my_gen = ++ws.use_gen;
             has_gen = true;
             xq_ref = ws.x_q;
             xs_ref = ws.x_s_swizzled;
-            if (need_lt_ws > 0) {
-              lt_ws_ref = ws.lt_ws;
-            }
             reserved = true;
           } catch (const std::exception&) {
             // Fall back cleanly to zero-scratch BF16 prefill under OOM.
@@ -1182,34 +916,14 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
 
           if (reserved) {
             const void* xq_ptr_init = gpu_ptr<void>(*xq_ref);
-            const uint8_t xq_align = mxfp8_ptr_align_bucket(xq_ptr_init);
+            const uint8_t xq_align =
+                mlx_node_mxfp8_lt::mxfp8_ptr_align_bucket(xq_ptr_init);
             if (xq_align != 3u) {
               plan_key.align_bits = static_cast<uint8_t>(
                   out_align | (xq_align << 2) | (w_align << 4));
               plan = plan_cache.get_or_create(
                   plan_key, lt_handle, lt_pref, gpu_ptr<void>(*xs_ref));
-              if (plan && plan->has_heuristic && !plan->unsupported) {
-                const size_t new_need_lt_ws = plan->heuristic.workspaceSize;
-                if (new_need_lt_ws > need_lt_ws) {
-                  try {
-                    std::lock_guard<std::mutex> lk(ws.mu);
-                    ws.ensure_locked(need_xq, need_xs, new_need_lt_ws, encoder);
-                    my_gen = ++ws.use_gen;
-                    xq_ref = ws.x_q;
-                    xs_ref = ws.x_s_swizzled;
-                    lt_ws_ref = ws.lt_ws;
-                    need_lt_ws = new_need_lt_ws;
-                  } catch (const std::exception&) {
-                    (void)cudaGetLastError();
-                    reserved = false;
-                  }
-                } else {
-                  need_lt_ws = new_need_lt_ws;
-                  if (need_lt_ws == 0) {
-                    lt_ws_ref.reset();
-                  }
-                }
-              } else {
+              if (!plan || !plan->has_heuristic || plan->unsupported) {
                 reserved = false;
               }
             }
@@ -1227,13 +941,9 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
           if (reserved && plan && plan->has_heuristic && !plan->unsupported) {
             encoder.add_temporary(*xq_ref);
             encoder.add_temporary(*xs_ref);
-            if (lt_ws_ref) {
-              encoder.add_temporary(*lt_ws_ref);
-            }
 
             const array& x_q = *xq_ref;
             const array& x_s_swizzled = *xs_ref;
-            const void* xq_ptr = gpu_ptr<void>(x_q);
 
             auto qfn = mxfp8_dense_kernel(
                 encoder.device(), "mxfp8_quantize_x_swizzled");
@@ -1261,72 +971,19 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
                       inputs[3], stream(), encoder)
                 : mlx::core::pad_and_swizzle_scales(scales, encoder, stream());
 
-            const void* a_scale_ptr = gpu_ptr<void>(w_s_swizzled);
-            const void* b_scale_ptr = gpu_ptr<void>(x_s_swizzled);
-            cublasStatus_t st = cublasLtMatmulDescSetAttribute(
-                plan->matmul_desc,
-                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                &a_scale_ptr,
-                sizeof(a_scale_ptr));
-            if (st == CUBLAS_STATUS_SUCCESS) {
-              st = cublasLtMatmulDescSetAttribute(
-                  plan->matmul_desc,
-                  CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                  &b_scale_ptr,
-                  sizeof(b_scale_ptr));
-            }
-
-            if (st == CUBLAS_STATUS_SUCCESS) {
-              const float alpha = 1.0f;
-              const float beta = 0.0f;
-              const size_t ws_bytes = plan->heuristic.workspaceSize;
-              void* ws_ptr = (ws_bytes > 0 && lt_ws_ref)
-                  ? gpu_ptr<void>(*lt_ws_ref)
-                  : nullptr;
-
-              auto capture = encoder.capture_context();
-              st = cublasLtMatmul(
-                  lt_handle,
-                  plan->matmul_desc,
-                  &alpha,
-                  w_ptr,       // A_col = W (OP_T)
-                  plan->a_desc,
-                  xq_ptr,      // B_col = x_q (OP_N)
-                  plan->b_desc,
-                  &beta,
-                  out_ptr,
-                  plan->out_desc,
-                  out_ptr,
-                  plan->out_desc,
-                  &plan->heuristic.algo,
-                  ws_ptr,
-                  ws_bytes,
-                  encoder.stream());
-              if (st == CUBLAS_STATUS_SUCCESS) {
-                encoder.set_input_array(x_q);
-                encoder.set_input_array(w);
-                encoder.set_input_array(x_s_swizzled);
-                encoder.set_input_array(w_s_swizzled);
-                encoder.set_output_array(out);
-                // Mark persistent workspace buffers as outputs of the GEMM so
-                // CUDA Graph dependency tracking enforces happens-before
-                // before the next projection reuses them.
-                encoder.set_output_array(x_q);
-                encoder.set_output_array(x_s_swizzled);
-                if (ws_ptr) {
-                  encoder.set_output_array(*lt_ws_ref);
-                }
-                capture.discard = true;
-                encoder.add_captured_graph_cached(
-                    capture.graph,
-                    plan->subgraph_key,
-                    plan->is_updatable,
-                    plan->has_subgraph_key);
-                return;
-              }
-              capture.discard = true;
-              plan->unsupported = true;
-              plan->has_heuristic = false;
+            if (mlx_node_mxfp8_lt::try_launch_mxfp8_cublaslt_prequant(
+                    encoder,
+                    stream(),
+                    x_q,
+                    x_s_swizzled,
+                    w,
+                    w_s_swizzled,
+                    out,
+                    M,
+                    N,
+                    K,
+                    /*mark_x_as_output=*/true)) {
+              return;
             }
           }
         }

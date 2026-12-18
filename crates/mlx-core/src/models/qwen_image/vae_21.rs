@@ -37,12 +37,14 @@ use napi::bindgen_prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::info;
 
-use crate::accelerator::{caps, metal_ops_available};
+use crate::accelerator::{caps, cuda_ops_available, metal_ops_available};
 use crate::array::{DType, MxArray, clear_cache, scaled_dot_product_attention};
 use crate::nn::Activations;
 use crate::nn::normalization::rms_norm_scaled;
 use crate::utils::safetensors::{SafeTensorsFile, load_safetensors_lazy};
 use crate::vision::conv2d::conv2d_forward;
+
+use super::transformer_21::qwen_image_cuda_fast_enabled;
 
 const RMS_NORM_EPS: f64 = 1e-12;
 /// Spatial token threshold above which non-NAX VAE mid-block attention uses exact O(N) chunked
@@ -240,8 +242,8 @@ impl QwenVae21RmsNorm {
         })
     }
 
-    /// Try AOT Metal fused `h = x + bias? + residual?; out_norm = silu?(RMSNorm(h))` in one pass.
-    fn try_metal_fused(
+    /// Try AOT Metal/CUDA fused `h = x + bias? + residual?; out_norm = silu?(RMSNorm(h))` in one pass.
+    fn try_gpu_fused(
         &self,
         x: &MxArray,
         bias: Option<&MxArray>,
@@ -250,7 +252,9 @@ impl QwenVae21RmsNorm {
         emit_h: bool,
     ) -> Result<Option<(Option<MxArray>, MxArray)>> {
         let dtype = x.dtype()?;
-        if !metal_ops_available() || dtype != self.gamma.dtype()? {
+        if !(metal_ops_available() || qwen_image_cuda_fast_enabled())
+            || dtype != self.gamma.dtype()?
+        {
             return Ok(None);
         }
         if let Some(b) = bias
@@ -318,7 +322,7 @@ impl QwenVae21RmsNorm {
         apply_silu: bool,
         emit_h: bool,
     ) -> Result<(Option<MxArray>, MxArray)> {
-        if let Some(outs) = self.try_metal_fused(x, bias, residual, apply_silu, emit_h)? {
+        if let Some(outs) = self.try_gpu_fused(x, bias, residual, apply_silu, emit_h)? {
             return Ok(outs);
         }
         let mut h = x.clone();
@@ -604,6 +608,210 @@ fn try_metal_conv2d_3x3_small_out_nax(
     )?))
 }
 
+/// Whether custom CUDA SM80+ Qwen-Image 2.1 VAE BF16 NHWC Conv2d kernels are enabled.
+#[inline]
+fn qwen_image_vae_cuda_fast_enabled() -> bool {
+    cuda_ops_available()
+        && qwen_image_cuda_fast_enabled()
+        && caps().cuda_sm.is_some_and(|(maj, _)| maj >= 8)
+}
+
+/// Try custom CUDA SM80+ 3×3 NHWC BF16 Tensor-Core Conv2d (`stride = (1, 1)`, `padding = (1, 1)`)
+/// with optional fused 1D `[C_out]` bias and optional fused `[B, H, W, C_out]` residual add.
+fn try_cuda_conv2d_3x3_bf16(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    residual: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+) -> Result<Option<MxArray>> {
+    if !qwen_image_vae_cuda_fast_enabled()
+        || stride != (1, 1)
+        || padding != (1, 1)
+        || x_nhwc.dtype()? != DType::BFloat16
+        || weight.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let x_shape = x_nhwc.shape()?;
+    let w_shape = weight.shape()?;
+    if x_shape.len() != 4
+        || w_shape.len() != 4
+        || x_shape[0] < 1
+        || x_shape[1] < 1
+        || x_shape[2] < 1
+        || w_shape[1] != 3
+        || w_shape[2] != 3
+    {
+        return Ok(None);
+    }
+    let (c_out, c_in) = (w_shape[0], w_shape[3]);
+    if c_in < 16 || c_in % 16 != 0 || c_out < 16 || c_out % 16 != 0 || x_shape[3] != c_in {
+        return Ok(None);
+    }
+    if let Some(b) = bias
+        && (b.dtype()? != DType::BFloat16 || b.ndim()? != 1 || b.shape_at(0)? != c_out)
+    {
+        return Ok(None);
+    }
+    if let Some(r) = residual
+        && (r.dtype()? != DType::BFloat16
+            || r.shape()?.as_ref() != [x_shape[0], x_shape[1], x_shape[2], c_out])
+    {
+        return Ok(None);
+    }
+    let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+    let residual_ptr = residual.map_or(std::ptr::null(), |r| r.as_raw_ptr().cast_const());
+    // SAFETY: live `MxArray` handles; optional bias/residual pointers are null when absent.
+    let handle = unsafe {
+        sys::mlx_qwen_image_vae_conv2d_3x3_cuda(
+            x_nhwc.as_raw_ptr().cast_const(),
+            weight.as_raw_ptr().cast_const(),
+            bias_ptr,
+            residual_ptr,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen_image_21_vae_conv2d_3x3_cuda",
+    )?))
+}
+
+/// Try backend-accelerated 3×3 NHWC BF16 Conv2d (Metal 4 NAX or custom CUDA SM80+).
+fn try_gpu_conv2d_3x3_bf16(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    residual: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+) -> Result<Option<MxArray>> {
+    if let Some(out) = try_metal_conv2d_3x3_nax(x_nhwc, weight, bias, residual, stride, padding)? {
+        return Ok(Some(out));
+    }
+    try_cuda_conv2d_3x3_bf16(x_nhwc, weight, bias, residual, stride, padding)
+}
+
+/// Try custom CUDA SM80+ fused 2× nearest-neighbor upsample + 3×3 NHWC BF16 Conv2d
+/// (`stride = (1, 1)`, `padding = (1, 1)`) using standard 3×3 OHWI weights (on-the-fly 4-phase
+/// folding, zero intermediate 2× upsampled tensor).
+fn try_cuda_upsample2x_conv2d_3x3_bf16(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+) -> Result<Option<MxArray>> {
+    if !qwen_image_vae_cuda_fast_enabled()
+        || stride != (1, 1)
+        || padding != (1, 1)
+        || x_nhwc.dtype()? != DType::BFloat16
+        || weight.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let x_shape = x_nhwc.shape()?;
+    let w_shape = weight.shape()?;
+    if x_shape.len() != 4
+        || w_shape.len() != 4
+        || x_shape[0] < 1
+        || x_shape[1] < 1
+        || x_shape[2] < 1
+        || w_shape[1] != 3
+        || w_shape[2] != 3
+    {
+        return Ok(None);
+    }
+    let (c_out, c_in) = (w_shape[0], w_shape[3]);
+    if c_in < 16 || c_in % 16 != 0 || c_out < 16 || c_out % 16 != 0 || x_shape[3] != c_in {
+        return Ok(None);
+    }
+    if let Some(b) = bias
+        && (b.dtype()? != DType::BFloat16 || b.ndim()? != 1 || b.shape_at(0)? != c_out)
+    {
+        return Ok(None);
+    }
+    let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+    // SAFETY: live `MxArray` handles; optional bias pointer is null when absent.
+    let handle = unsafe {
+        sys::mlx_qwen_image_vae_upsample2x_conv2d_3x3_cuda(
+            x_nhwc.as_raw_ptr().cast_const(),
+            weight.as_raw_ptr().cast_const(),
+            bias_ptr,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen_image_21_vae_upsample2x_conv2d_3x3_cuda",
+    )?))
+}
+
+/// Try custom CUDA SM80+ 3×3 NHWC BF16 Conv2d for small output channels (`1 <= C_out <= 16`,
+/// `C_in % 8 == 0`, e.g. Qwen-Image 2.1 decoder `conv_out` `144 -> 4`) with optional 1D bias
+/// and optional fused `clamp(-1.0, 1.0)`.
+fn try_cuda_conv2d_3x3_small_out_bf16(
+    x_nhwc: &MxArray,
+    weight: &MxArray,
+    bias: Option<&MxArray>,
+    stride: (u32, u32),
+    padding: (u32, u32),
+    clamp_unit: bool,
+) -> Result<Option<MxArray>> {
+    if !qwen_image_vae_cuda_fast_enabled()
+        || stride != (1, 1)
+        || padding != (1, 1)
+        || x_nhwc.dtype()? != DType::BFloat16
+        || weight.dtype()? != DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let x_shape = x_nhwc.shape()?;
+    let w_shape = weight.shape()?;
+    if x_shape.len() != 4
+        || w_shape.len() != 4
+        || x_shape[0] < 1
+        || x_shape[1] < 1
+        || x_shape[2] < 1
+        || w_shape[1] != 3
+        || w_shape[2] != 3
+    {
+        return Ok(None);
+    }
+    let (c_out, c_in) = (w_shape[0], w_shape[3]);
+    if c_in < 8 || c_in % 8 != 0 || !(1..=16).contains(&c_out) || x_shape[3] != c_in {
+        return Ok(None);
+    }
+    if let Some(b) = bias
+        && (b.dtype()? != DType::BFloat16 || b.ndim()? != 1 || b.shape_at(0)? != c_out)
+    {
+        return Ok(None);
+    }
+    let bias_ptr = bias.map_or(std::ptr::null(), |b| b.as_raw_ptr().cast_const());
+    // SAFETY: live `MxArray` handles; optional bias pointer is null when absent.
+    let handle = unsafe {
+        sys::mlx_qwen_image_vae_conv2d_3x3_small_out_cuda(
+            x_nhwc.as_raw_ptr().cast_const(),
+            weight.as_raw_ptr().cast_const(),
+            bias_ptr,
+            clamp_unit,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "qwen_image_21_vae_conv2d_3x3_small_out_cuda",
+    )?))
+}
+
 /// Pointwise 1×1 convolution stored strictly in pre-transposed `[in_c, out_c]` orientation
 /// (dropping the unused `[out_c, in_c]` handle to minimize resident VAE weight memory).
 struct Vae21Linear {
@@ -711,7 +919,7 @@ impl Vae21Conv2d {
     }
 
     fn forward(&self, x_nhwc: &MxArray) -> Result<MxArray> {
-        if let Some(out) = try_metal_conv2d_3x3_nax(
+        if let Some(out) = try_gpu_conv2d_3x3_bf16(
             x_nhwc,
             &self.weight,
             self.bias.as_ref(),
@@ -745,10 +953,20 @@ impl Vae21Conv2d {
         )
     }
 
-    /// Forward pass for small output-channel 3×3 convs (`1 <= C_out <= 32`, e.g. decoder
-    /// `conv_out` `144 -> 4`) via AOT Metal 4 NAX with optional fused `clamp(-1.0, 1.0)`.
+    /// Forward pass for small output-channel 3×3 convs (e.g. decoder `conv_out` `144 -> 4`)
+    /// via AOT Metal 4 NAX or custom CUDA SM80+ with optional fused `clamp(-1.0, 1.0)`.
     fn forward_small_out(&self, x_nhwc: &MxArray, clamp_unit: bool) -> Result<MxArray> {
         if let Some(out) = try_metal_conv2d_3x3_small_out_nax(
+            x_nhwc,
+            &self.weight,
+            self.bias.as_ref(),
+            self.stride,
+            self.padding,
+            clamp_unit,
+        )? {
+            return Ok(out);
+        }
+        if let Some(out) = try_cuda_conv2d_3x3_small_out_bf16(
             x_nhwc,
             &self.weight,
             self.bias.as_ref(),
@@ -1056,9 +1274,9 @@ impl QwenVae21ResBlock {
         };
 
         // conv1 -> norm2 -> SiLU:
-        // On Metal 4 NAX routed convs (96->96, 288->144, 144->144), fuse bias inside NAX epilogue;
-        // otherwise fuse conv1 bias into norm2.
-        let h2 = if let Some(c1) = try_metal_conv2d_3x3_nax(
+        // On Metal 4 NAX routed convs (96->96, 288->144, 144->144) or custom CUDA SM80+ BF16
+        // convs, fuse bias inside the conv epilogue; otherwise fuse conv1 bias into norm2.
+        let h2 = if let Some(c1) = try_gpu_conv2d_3x3_bf16(
             h1,
             &self.conv1.weight,
             self.conv1.bias.as_ref(),
@@ -1076,7 +1294,7 @@ impl QwenVae21ResBlock {
         };
 
         // conv2 + residual (+ optional fused downstream norm/SiLU):
-        if let Some(h) = try_metal_conv2d_3x3_nax(
+        if let Some(h) = try_gpu_conv2d_3x3_bf16(
             &h2,
             &self.conv2.weight,
             self.conv2.bias.as_ref(),
@@ -1330,8 +1548,9 @@ impl QwenVae21AttentionBlock {
         let (q, k, v) = (&parts[0], &parts[1], &parts[2]);
 
         let scale = 1.0 / (c as f64).sqrt();
-        // Metal 4 NAX FlashAttention for 1-head spatial self-attention (D in {384, 768, 1152}, BF16).
-        let attn = if metal_ops_available()
+        // Metal 4 NAX / CUDA SM >= 8.0 FlashAttention for 1-head spatial self-attention
+        // (D in {384, 768, 1152}, BF16).
+        let fast_attn = if metal_ops_available()
             && caps().metal_nax
             && matches!(c, 384 | 768 | 1152)
             && q.dtype()? == DType::BFloat16
@@ -1347,16 +1566,39 @@ impl QwenVae21AttentionBlock {
                 )
             };
             if !handle.is_null() {
-                MxArray::from_handle(handle, "qwen_image_21_vae_sdpa_nax")?
-            } else if n > CHUNKED_SDPA_THRESHOLD {
-                chunked_sdpa_exact(q, k, v, scale, CHUNKED_SDPA_BQ, CHUNKED_SDPA_BK)?
+                Some(MxArray::from_handle(handle, "qwen_image_21_vae_sdpa_nax")?)
             } else {
-                scaled_dot_product_attention(q, k, v, scale, None)?
+                None
             }
-        } else if n > CHUNKED_SDPA_THRESHOLD {
-            chunked_sdpa_exact(q, k, v, scale, CHUNKED_SDPA_BQ, CHUNKED_SDPA_BK)?
+        } else if qwen_image_cuda_fast_enabled()
+            && caps().cuda_sm.is_some_and(|(maj, _)| maj >= 8)
+            && matches!(c, 384 | 768 | 1152)
+            && q.dtype()? == DType::BFloat16
+        {
+            // SAFETY: `q`, `k`, `v` are live `MxArray` handles; `out_bshd = false` returns `[B, 1, H*W, C]`.
+            let handle = unsafe {
+                sys::mlx_qwen_image_vae_sdpa_cuda(
+                    q.as_raw_ptr().cast_const(),
+                    k.as_raw_ptr().cast_const(),
+                    v.as_raw_ptr().cast_const(),
+                    scale as f32,
+                    false,
+                )
+            };
+            if !handle.is_null() {
+                Some(MxArray::from_handle(handle, "qwen_image_21_vae_sdpa_cuda")?)
+            } else {
+                None
+            }
         } else {
-            scaled_dot_product_attention(q, k, v, scale, None)?
+            None
+        };
+        let attn = match fast_attn {
+            Some(a) => a,
+            None if n > CHUNKED_SDPA_THRESHOLD => {
+                chunked_sdpa_exact(q, k, v, scale, CHUNKED_SDPA_BQ, CHUNKED_SDPA_BK)?
+            }
+            None => scaled_dot_product_attention(q, k, v, scale, None)?,
         };
 
         let attn_nhwc = attn.reshape(&[b, h, w, c])?;
@@ -1455,7 +1697,9 @@ impl QwenVae21Resample {
                 bias: conv.bias,
             }));
         }
-        if use_4phase && is_3x3_s1_p1 {
+        // 4-phase 2x2 folding avoids MLX's Metal 3x3 Winograd scratch/precision loss; on CUDA,
+        // cuDNN already executes native NHWC implicit-GEMM 3x3 Tensor Core convs in a single launch.
+        if use_4phase && is_3x3_s1_p1 && !cuda_ops_available() {
             let phases_f32 = fold_upsample2x_conv3x3_phases_f32(&conv.weight)?;
             let phases = if w_dtype == DType::Float32 {
                 phases_f32
@@ -1516,6 +1760,15 @@ impl QwenVae21Resample {
                         bias.as_ref(),
                     ),
                     UpsampleWeights::Conv(conv) => {
+                        if let Some(out) = try_cuda_upsample2x_conv2d_3x3_bf16(
+                            x,
+                            &conv.weight,
+                            conv.bias.as_ref(),
+                            conv.stride,
+                            conv.padding,
+                        )? {
+                            return Ok(out);
+                        }
                         let (b, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
                         let up = x
                             .reshape(&[b, h, 1, w, 1, c])?
@@ -1741,9 +1994,9 @@ struct QwenVae21Decoder {
 impl QwenVae21Decoder {
     fn forward(&self, z: &MxArray, clamp_unit: bool) -> Result<MxArray> {
         // Fuse conv_in bias + mid_block.res0.norm1 + SiLU (emit h0 for res0 residual).
-        // When `conv_in` routes through Metal 4 NAX BF16 (e.g. Uniform BF16 at <1K), fuse bias
-        // directly in the NAX epilogue so `h0 = c_in` avoids an extra copy inside RMSNorm.
-        let (h0, mid_pre_act) = if let Some(c_in) = try_metal_conv2d_3x3_nax(
+        // When `conv_in` routes through Metal 4 NAX or custom CUDA SM80+ BF16, fuse bias
+        // directly in the conv epilogue so `h0 = c_in` avoids an extra copy inside RMSNorm.
+        let (h0, mid_pre_act) = if let Some(c_in) = try_gpu_conv2d_3x3_bf16(
             z,
             &self.conv_in.weight,
             self.conv_in.bias.as_ref(),
@@ -1778,13 +2031,15 @@ impl QwenVae21Decoder {
         let (mut h_opt, mut first_up_pre_act) =
             self.mid_block
                 .forward_with_next(&h0, Some(&mid_pre_act), first_up_norm)?;
+        drop(h0);
+        drop(mid_pre_act);
 
         let mut pre_out_opt: Option<MxArray> = None;
         for (i, stage) in self.up_blocks.iter().enumerate() {
             let is_last_stage = i + 1 == self.up_blocks.len();
             let stage_pre_act = first_up_pre_act.take();
             let h_in = h_opt
-                .as_ref()
+                .take()
                 .ok_or_else(|| Error::from_reason("QwenVae21Decoder: missing stage input"))?;
             if is_last_stage {
                 let h_cast;
@@ -1792,7 +2047,7 @@ impl QwenVae21Decoder {
                     h_cast = h_in.astype(self.final_stage_dtype)?;
                     &h_cast
                 } else {
-                    h_in
+                    &h_in
                 };
                 // Final stage (`up_blocks[4]`, 288->144, no upsampler/shortcut):
                 // fuse last ResBlock conv2 bias + residual + decoder.norm_out + SiLU (emit_h = false)
@@ -1804,7 +2059,9 @@ impl QwenVae21Decoder {
                 )?;
                 pre_out_opt = pre_out;
             } else {
-                let (next_h, _) = stage.forward_with_next(h_in, stage_pre_act.as_ref(), None)?;
+                let (next_h, _) = stage.forward_with_next(&h_in, stage_pre_act.as_ref(), None)?;
+                drop(h_in);
+                drop(stage_pre_act);
                 let mut next_h = next_h.ok_or_else(|| {
                     Error::from_reason("QwenVae21Decoder: missing upsample stage output")
                 })?;
@@ -1813,9 +2070,18 @@ impl QwenVae21Decoder {
                 if i + 2 == self.up_blocks.len() && next_h.dtype()? != self.final_stage_dtype {
                     next_h = next_h.astype(self.final_stage_dtype)?;
                 }
-                // Flush each completed upsampling stage asynchronously so MLX can recycle
-                // intermediate buffers before allocating the next 4× larger feature map.
-                MxArray::async_eval_arrays_with_context(&[&next_h], "qwen_image_21_vae_dec_stage")?;
+                // Flush each completed upsampling stage so MLX can recycle intermediate buffers
+                // before allocating the next 4× larger feature map. On CUDA, evaluate synchronously
+                // so `cudaLaunchHostFunc` returns each 288–576 MiB stage buffer to `buffer_cache_`
+                // BEFORE the next stage allocates (avoiding multi-GiB WDDM commit spikes).
+                if cuda_ops_available() {
+                    MxArray::eval_arrays_with_context(&[&next_h], "vae21_decode_up_stage")?;
+                } else {
+                    MxArray::async_eval_arrays_with_context(
+                        &[&next_h],
+                        "qwen_image_21_vae_dec_stage",
+                    )?;
+                }
                 h_opt = Some(next_h);
             }
         }
@@ -1946,7 +2212,11 @@ impl WeightLoader21 {
         self.tensors.shrink_to_fit();
         self.flush_eval()?;
         crate::array::memory::synchronize_checked("qwen_image_21_vae_weights")?;
-        clear_cache();
+        // On CUDA, keep freed weight-loading staging blocks warm in the CUDA mempool instead of
+        // calling `cudaMemPoolTrimTo(pool, 0)` (which re-triggers WDDM cold-alloc stalls).
+        if !cuda_ops_available() {
+            clear_cache();
+        }
         Ok(())
     }
 
@@ -2044,7 +2314,7 @@ impl WeightLoader21 {
                     w_phases,
                     bias: bias_bf16,
                 })
-            } else if use_4phase && is_3x3 {
+            } else if use_4phase && is_3x3 && !cuda_ops_available() {
                 let [p0, p1, p2, p3] = fold_upsample2x_conv3x3_phases_f32(&conv.weight)?;
                 QwenVae21Resample::Upsample(UpsampleWeights::FourPhase {
                     phases: [
@@ -2236,21 +2506,42 @@ pub struct AutoencoderKLQwenImage21 {
 impl AutoencoderKLQwenImage21 {
     /// Load `AutoencoderKLQwenImage21` weights from a Diffusers/Unsloth SafeTensors file.
     ///
-    /// Defaults FP32 checkpoints (`Qwen/Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors`)
-    /// to [`Vae21Precision::Hybrid`] (BF16 encoder, FP32 decoder residual highway through
-    /// `up_blocks[3]` resnets, BF16 `decoder.mid_block.attn` unlocking `qwen_image_sdpa_d1152_nax_bf16`,
-    /// and BF16 4-phase/NAX `up_blocks[3].upsampler` + full-resolution `up_blocks[4] + norm_out + conv_out`).
-    /// Override with `MLX_QWEN_IMAGE_VAE_FP32=1` (full FP32) or `MLX_QWEN_IMAGE_VAE_BF16=1` (full BF16).
+    /// Defaults FP32 checkpoints (`Qwen/Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors`) to:
+    /// - CUDA: [`Vae21Precision::Uniform(DType::BFloat16)`] (unlocks custom SM80+ BF16 NHWC Conv2d /
+    ///   fused Upsample2x+Conv3x3 / SmallOut kernels with higher RGB & Alpha PSNR and zero workspace).
+    /// - Metal/CPU: [`Vae21Precision::Hybrid`] (BF16 encoder, FP32 decoder residual highway through
+    ///   `up_blocks[3]` resnets, BF16 `decoder.mid_block.attn` unlocking `qwen_image_sdpa_d1152_nax_bf16`,
+    ///   and BF16 4-phase/NAX `up_blocks[3].upsampler` + full-resolution `up_blocks[4] + norm_out + conv_out`).
+    ///
+    /// Override with `MLX_QWEN_IMAGE_VAE_FP32=1` (full FP32), `MLX_QWEN_IMAGE_VAE_HYBRID=1` (or
+    /// `MLX_QWEN_IMAGE_VAE_BF16=0` for hybrid), or `MLX_QWEN_IMAGE_VAE_BF16=1` (full BF16).
     pub fn from_safetensors<P: AsRef<Path>>(path: P, config: QwenImage21VaeConfig) -> Result<Self> {
+        if cuda_ops_available() {
+            // SAFETY: idempotent CUDA default-mempool configuration (safe no-op off CUDA).
+            unsafe {
+                sys::mlx_cuda_configure_mempool_for_inference();
+            }
+        }
         let tensors = load_safetensors_lazy(path.as_ref())?;
         let env_truthy = |name: &str| {
             std::env::var(name)
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
         };
+        let env_falsy = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO"))
+        };
         let precision = if env_truthy("MLX_QWEN_IMAGE_VAE_FP32") {
             Vae21Precision::Uniform(DType::Float32)
+        } else if env_truthy("MLX_QWEN_IMAGE_VAE_HYBRID") {
+            Vae21Precision::Hybrid
         } else if env_truthy("MLX_QWEN_IMAGE_VAE_BF16") {
+            Vae21Precision::Uniform(DType::BFloat16)
+        } else if env_falsy("MLX_QWEN_IMAGE_VAE_BF16") {
+            Vae21Precision::Hybrid
+        } else if cuda_ops_available() {
             Vae21Precision::Uniform(DType::BFloat16)
         } else {
             Vae21Precision::Hybrid
@@ -2744,6 +3035,12 @@ impl AutoencoderKLQwenImage21 {
     /// Decode **unnormalized** NHWC latents `[B, H_lat, W_lat, 64]` to an RGBA image
     /// `[B, H_lat*16, W_lat*16, 4]` clipped to `[-1.0, 1.0]`.
     pub fn decode_unnormalized(&self, latents_nhwc: &MxArray) -> Result<MxArray> {
+        if cuda_ops_available() {
+            // SAFETY: idempotent CUDA default-mempool configuration (safe no-op off CUDA).
+            unsafe {
+                sys::mlx_cuda_configure_mempool_for_inference();
+            }
+        }
         let shape = latents_nhwc.shape()?;
         let z_dim = self.config.z_dim as i64;
         if shape.len() != 4 || shape[3] != z_dim {
@@ -2938,7 +3235,15 @@ impl AutoencoderKLQwenImage21 {
             if blend_px > 0 {
                 prev_row = Some(cur_row);
             }
-            clear_cache();
+            if !cuda_ops_available() {
+                clear_cache();
+            } else {
+                let limit = crate::array::memory::memory_limit_bytes();
+                let active = crate::array::memory::active_memory_bytes();
+                if limit > 0 && active > (limit / 4).saturating_mul(3) {
+                    clear_cache();
+                }
+            }
 
             i += tile_latent_stride;
         }
@@ -2968,6 +3273,12 @@ impl AutoencoderKLQwenImage21 {
     /// Denormalizes via `latents * latents_std + latents_mean` in `Float32`, then runs
     /// `post_quant_conv` and the decoder in the VAE's weight dtype.
     pub fn decode(&self, latents_nhwc: &MxArray) -> Result<MxArray> {
+        if cuda_ops_available() {
+            // SAFETY: idempotent CUDA default-mempool configuration (safe no-op off CUDA).
+            unsafe {
+                sys::mlx_cuda_configure_mempool_for_inference();
+            }
+        }
         let latents_f32 = if latents_nhwc.dtype()? != DType::Float32 {
             latents_nhwc.astype(DType::Float32)?
         } else {
@@ -4063,12 +4374,19 @@ mod tests {
             vae_hybrid.decoder.up_blocks[3].post_dtype,
             Some(DType::BFloat16)
         );
-        assert!(matches!(
-            vae_hybrid.decoder.up_blocks[3].upsampler,
-            Some(QwenVae21Resample::Upsample(
-                UpsampleWeights::NaxBf16 { .. } | UpsampleWeights::FourPhase { .. }
-            ))
-        ));
+        if cuda_ops_available() {
+            assert!(matches!(
+                vae_hybrid.decoder.up_blocks[3].upsampler,
+                Some(QwenVae21Resample::Upsample(UpsampleWeights::Conv(_)))
+            ));
+        } else {
+            assert!(matches!(
+                vae_hybrid.decoder.up_blocks[3].upsampler,
+                Some(QwenVae21Resample::Upsample(
+                    UpsampleWeights::NaxBf16 { .. } | UpsampleWeights::FourPhase { .. }
+                ))
+            ));
+        }
 
         let rgba =
             MxArray::random_normal_seeded(&[1, 32, 32, 4], 0.0, 0.4, Some(DType::Float32), 910)

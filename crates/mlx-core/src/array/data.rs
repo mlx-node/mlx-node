@@ -327,6 +327,30 @@ impl MxArray {
             Self::eval_arrays_with_context(arrays, context)
         }
     }
+
+    /// Single-stream GPU materialization barrier to break lazy graph growth between
+    /// blocks/layers while propagating any native C++ exception with `context` attached.
+    ///
+    /// Safe for non-blocking `async_eval` on BOTH Metal and CUDA **provided** every op
+    /// feeding `arrays` executes exclusively on `default_stream(Device::gpu)` (no
+    /// cross-stream or CPU-stream fences): in that single-stream regime, MLX-CUDA's
+    /// `mlx::core::async_eval` uses native `CopyableCudaEvent` (`signal_value = 1`) and
+    /// never touches `cu::AtomicEvent::wait`. Falls back to synchronous
+    /// [`Self::eval_arrays_with_context`] on CPU-only hosts.
+    pub fn flush_single_stream_gpu_barrier_with_context(
+        arrays: &[&MxArray],
+        context: &str,
+    ) -> Result<()> {
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available()
+        {
+            Self::async_eval_arrays_with_context(arrays, context)
+        } else {
+            Self::eval_arrays_with_context(arrays, context)
+        }
+    }
 }
 
 #[napi]

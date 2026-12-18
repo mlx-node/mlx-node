@@ -19,6 +19,7 @@ import {
   catalogDraftSlug,
   catalogBuildsForHost,
   catalogFitsMemory,
+  catalogPartSupportedOnHost,
   catalogPartTargets,
   catalogSharesRepo,
   catalogSupportedOnPlatform,
@@ -1188,15 +1189,42 @@ describe('the files of the picture models', () => {
   });
 
   it('can be downloaded by folder, only where the models run, and in no folder of a chat model', () => {
-    for (const { slug } of parts) {
+    for (const { slug, part } of parts) {
       expect(catalogTargetForSlug(slug, 'darwin')?.kind).toBe('part');
-      expect(catalogTargetForSlug(slug, 'linux')).toBeUndefined();
-      expect(catalogTargetForSlug(slug, 'win32')).toBeUndefined();
+      expect(catalogTargetForSlug(slug, 'linux')?.kind).toBe('part');
+      expect(catalogTargetForSlug(slug, 'win32')?.kind).toBe('part');
+      expect(catalogTargetForSlug(slug, 'freebsd')).toBeUndefined();
+
+      expect(catalogPartSupportedOnHost(part, 'darwin')).toBe(true);
+      expect(catalogPartSupportedOnHost(part, 'linux', LINUX_SPARK_GPU, 128 * GIB)).toBe(true);
+      expect(catalogPartSupportedOnHost(part, 'win32', WIN_SPARK_GPU, 128 * GIB)).toBe(true);
+      expect(catalogPartSupportedOnHost(part, 'linux', DISCRETE_24G_GPU, 64 * GIB)).toBe(true);
+      expect(catalogPartSupportedOnHost(part, 'win32', { backend: 'cuda', totalMemoryBytes: 16 * GIB })).toBe(true);
+      expect(catalogPartSupportedOnHost(part, 'win32', { backend: 'cuda', totalMemoryBytes: 16 * GIB - 1 })).toBe(
+        false,
+      );
+      expect(catalogPartSupportedOnHost(part, 'linux', CPU_ONLY_128G, 128 * GIB)).toBe(false);
+      expect(catalogPartSupportedOnHost(part, 'win32', undefined, 128 * GIB)).toBe(false);
+      expect(catalogPartSupportedOnHost(part, 'freebsd', LINUX_SPARK_GPU, 128 * GIB)).toBe(false);
     }
-    expect(catalogPartTargets('linux')).toEqual([]);
+    expect(catalogPartTargets('freebsd')).toEqual([]);
+    expect(catalogPartTargets('linux', CPU_ONLY_128G)).toEqual([]);
+    expect(catalogPartTargets('win32', CPU_ONLY_128G)).toEqual([]);
+    expect(catalogPartTargets('linux', { backend: 'cuda', totalMemoryBytes: 12 * GIB })).toEqual([]);
+    expect(catalogPartTargets('linux', LINUX_SPARK_GPU).map((target) => target.slug)).toEqual(
+      parts.map((target) => target.slug),
+    );
+    expect(catalogPartTargets('win32', DISCRETE_24G_GPU).map((target) => target.slug)).toEqual(
+      parts.map((target) => target.slug),
+    );
     const slugs = new Set(parts.map((target) => target.slug));
     expect(slugs.size).toBe(parts.length);
-    expect(catalogTargets('darwin').filter((target) => slugs.has(target.slug))).toEqual([]);
+    for (const platform of ['darwin', 'win32', 'linux'] as const) {
+      expect(
+        catalogTargets(platform).filter((target) => slugs.has(target.slug)),
+        platform,
+      ).toEqual([]);
+    }
   });
 
   it('are in no list of models and in no update check', () => {

@@ -687,6 +687,20 @@ describe('a request the host refuses', () => {
     expect((await off.state()).images).toEqual([]);
     const small = open({ host: { ...MAC, memoryBytes: 8 * GIB } });
     await expect(small.run(words())).rejects.toMatchObject(refusal(409, 'at least 16 GB'));
+
+    const winCpuRun = open({
+      host: { platform: 'win32', arch: 'x64', memoryBytes: 64 * GIB },
+      hostGpu: async () => ({ backend: 'cpu', totalMemoryBytes: 64 * GIB, isUnifiedMemory: true }),
+    });
+    await expect(winCpuRun.run(words())).rejects.toMatchObject(refusal(409, 'at least 16 GB'));
+
+    const winCudaRun = open({
+      host: { platform: 'win32', arch: 'x64', memoryBytes: 64 * GIB },
+      hostGpu: async () => ({ backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false }),
+    });
+    const accepted = await winCudaRun.run(words());
+    expect(accepted).toHaveProperty('jobId');
+    (await nextDrawing()).hangUp();
   });
 });
 
@@ -911,7 +925,85 @@ describe('the state', () => {
     expect(off).toMatchObject({ engineRunning: false, models: { create: { ready: true, loaded: false } } });
     const linux = await open({ host: { platform: 'linux', arch: 'arm64', memoryBytes: 128 * GIB } }).state();
     expect(linux).toMatchObject({ supported: false, parts: [] });
+    const linuxCpu = await open({
+      host: {
+        platform: 'linux',
+        arch: 'x64',
+        memoryBytes: 128 * GIB,
+        gpu: { backend: 'cpu', totalMemoryBytes: 128 * GIB },
+      },
+    }).state();
+    expect(linuxCpu).toMatchObject({ supported: false, parts: [] });
+    const winCpu = await open({
+      host: { platform: 'win32', arch: 'x64', memoryBytes: 64 * GIB },
+    }).state();
+    expect(winCpu).toMatchObject({ supported: false, parts: [] });
     expect((await open({ host: { ...MAC, arch: 'x64' } }).state()).supported).toBe(false);
+
+    // CUDA hosts with >= 16 GiB usable memory are supported and advertise all 3 Qwen-Image-2.1 parts.
+    const winDiscrete = await open({
+      host: {
+        platform: 'win32',
+        arch: 'x64',
+        memoryBytes: 64 * GIB,
+        gpu: { backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false },
+      },
+    }).state();
+    expect(winDiscrete).toMatchObject({ supported: true, memoryGb: 24 });
+    expect(winDiscrete.parts.map((part) => part.slug)).toEqual([
+      'qwen-image-2.1-gguf',
+      'qwen3-vl-8b-instruct-gguf',
+      'qwen-image-2.1',
+    ]);
+
+    const linuxSpark = await open({
+      host: {
+        platform: 'linux',
+        arch: 'arm64',
+        memoryBytes: 128 * GIB,
+        gpu: { backend: 'cuda', totalMemoryBytes: 128 * GIB, isUnifiedMemory: true },
+      },
+    }).state();
+    expect(linuxSpark).toMatchObject({ supported: true, memoryGb: 128 });
+    expect(linuxSpark.parts).toHaveLength(3);
+
+    // Discrete CUDA below 16 GiB VRAM or unified CUDA below 16 GiB RAM stays unsupported.
+    const smallDiscrete = await open({
+      host: {
+        platform: 'win32',
+        arch: 'x64',
+        memoryBytes: 64 * GIB,
+        gpu: { backend: 'cuda', totalMemoryBytes: 12 * GIB, isUnifiedMemory: false },
+      },
+    }).state();
+    expect(smallDiscrete).toMatchObject({ supported: false, parts: [] });
+
+    const smallUnified = await open({
+      host: {
+        platform: 'linux',
+        arch: 'arm64',
+        memoryBytes: 8 * GIB,
+        gpu: { backend: 'cuda', totalMemoryBytes: 8 * GIB, isUnifiedMemory: true },
+      },
+    }).state();
+    expect(smallUnified).toMatchObject({ supported: false, parts: [] });
+
+    // Async hostGpu probe is awaited by state() and run() on non-darwin hosts when host.gpu is omitted.
+    const asyncWin = open({
+      host: { platform: 'win32', arch: 'x64', memoryBytes: 64 * GIB },
+      hostGpu: async () => ({ backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false }),
+    });
+    const asyncWinState = await asyncWin.state();
+    expect(asyncWinState).toMatchObject({ supported: true, memoryGb: 24 });
+    expect(asyncWinState.parts).toHaveLength(3);
+
+    const asyncFailed = open({
+      host: { platform: 'linux', arch: 'x64', memoryBytes: 64 * GIB },
+      hostGpu: async () => {
+        throw new Error('probe failed');
+      },
+    });
+    expect(await asyncFailed.state()).toMatchObject({ supported: false, parts: [] });
   });
 
   it('reuses keep-alive connections across state probes and recovers if the server drops an idle socket', async () => {
@@ -1061,12 +1153,20 @@ describe('the routes and the stream', () => {
       tracesDir: join(root, 'traces'),
       modelsDir,
       imagesDir: dir,
+      probeHostGpu: async () => ({ backend: 'cuda', totalMemoryBytes: 24 * GIB, isUnifiedMemory: false }),
     });
     try {
       const first = await new Promise<ImagesEvent>((resolve) => runtime.watchImages(resolve));
       expect(first).toMatchObject({ jobs: [], failures: [], images: [] });
       const state = await runtime.call({ method: 'GET', path: '/api/images/state' });
       expect(state).toMatchObject({ ok: true, status: 200, body: { engineRunning: true, folder: dir } });
+      if (process.platform === 'win32' || process.platform === 'linux') {
+        expect(state.ok && state.body).toMatchObject({
+          supported: true,
+          memoryGb: 24,
+        });
+        expect((state as { ok: true; body: ImagesState }).body.parts).toHaveLength(3);
+      }
       const reveal = await runtime.call({ method: 'POST', path: '/api/images/reveal-folder' });
       expect(reveal).toMatchObject({ ok: false, status: 503, reason: 'no-reveal' });
     } finally {

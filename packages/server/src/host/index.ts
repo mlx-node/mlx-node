@@ -44,6 +44,7 @@
 import { stat } from 'node:fs/promises';
 import type { Server } from 'node:http';
 
+import * as core from '@mlx-node/core';
 import {
   coldCacheDrain as coldCacheDrainNative,
   estimateQwen35ContextWindow,
@@ -54,6 +55,7 @@ import {
   type Qwen35ContextEstimate,
   type Qwen35LoadOptions,
   type Qwen4ExpLoadOptions,
+  type RuntimeCapabilities,
 } from '@mlx-node/core';
 import {
   discoverImageModels,
@@ -452,8 +454,18 @@ const bindable = (inventory: ModelInventory): Array<DiscoveredModel | Discovered
 
 const entriesOf = (inventory: ModelInventory): Array<{ name: string }> => [...bindable(inventory), ...inventory.image];
 
-/** The image pipeline's kernels are Metal ones, measured on Apple silicon only. */
-const runsImageModels = process.platform === 'darwin' && process.arch === 'arm64';
+/** The image pipeline runs on Apple silicon (Metal) and on Windows/Linux hosts with CUDA. */
+export function runsImageModels(): boolean {
+  if (process.platform === 'darwin') return process.arch === 'arm64';
+  if (process.platform !== 'win32' && process.platform !== 'linux') return false;
+  try {
+    const read = (core as { getRuntimeCapabilities?: () => Partial<RuntimeCapabilities> }).getRuntimeCapabilities;
+    if (typeof read !== 'function') return false;
+    return read()?.backend === 'cuda';
+  } catch {
+    return false;
+  }
+}
 
 const isChat = (entry: DiscoveredModel): boolean => familyDataFor(entry.modelType)?.kind !== 'decision';
 
@@ -479,7 +491,7 @@ async function scanModels(
   const chat = await discoverModels(modelsDir, { onEntryFailure: note });
   const audio = await discoverAudioModels(modelsDir, note);
   const rerank = await discoverRerankers(modelsDir, note);
-  const image = runsImageModels ? await discoverImageModels(modelsDir, note) : [];
+  const image = runsImageModels() ? await discoverImageModels(modelsDir, note) : [];
   const inventory = { chat, audio, rerank, image };
   const all = entriesOf(inventory);
   if (new Set(all.map((entry) => entry.name)).size !== all.length)

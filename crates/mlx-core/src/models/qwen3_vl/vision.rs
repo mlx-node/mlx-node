@@ -31,11 +31,13 @@ use super::config::Qwen3VlVisionConfig;
 /// intermediate buffers without stalling CPU graph construction.
 const VIT_PIPELINE_FLUSH_INTERVAL: usize = 6;
 
-/// Apply tanh GELU approximation (`gelu_pytorch_tanh`), preferring the AOT Metal
+/// Apply tanh GELU approximation (`gelu_pytorch_tanh`), preferring the AOT Metal/CUDA
 /// kernel when available and falling back to [`Activations::gelu`] elsewhere.
 #[inline]
 fn apply_gelu_approx_metal_or_fallback(x: &MxArray) -> Result<MxArray> {
-    if crate::accelerator::metal_ops_available() {
+    if crate::accelerator::metal_ops_available()
+        || crate::models::qwen_image::transformer_21::qwen_image_cuda_fast_enabled()
+    {
         // SAFETY: `x` is a live `MxArray` handle; null bias denotes no additive bias.
         let handle = unsafe {
             sys::mlx_qwen_image_bias_gelu_approx(x.as_raw_ptr().cast_const(), std::ptr::null())
@@ -986,7 +988,7 @@ impl Qwen3VlVisionModel {
                                 flush_refs.push(feat);
                             }
                         }
-                        MxArray::flush_graph_barrier_with_context(
+                        MxArray::flush_single_stream_gpu_barrier_with_context(
                             &flush_refs,
                             "qwen3_vl_vit_pipeline",
                         )?;

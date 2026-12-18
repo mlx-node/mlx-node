@@ -561,11 +561,71 @@ fn make_tiny_dit_21(dtype: DType, split_qkv: bool) -> QwenImage21Transformer {
     .unwrap()
 }
 
+struct CudaTf32DisableGuard(bool);
+
+impl CudaTf32DisableGuard {
+    fn new(disable: bool) -> Self {
+        if disable {
+            unsafe {
+                mlx_sys::mlx_set_thread_tf32(0);
+            }
+        }
+        Self(disable)
+    }
+}
+
+impl Drop for CudaTf32DisableGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                mlx_sys::mlx_set_thread_tf32(-1);
+            }
+        }
+    }
+}
+
+fn candidate_qwen_image_21_models_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("MLX_IMAGE_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Ok(home) = std::env::var(home_var)
+        && !home.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(home).join(".mlx-node").join("models"));
+    }
+    dirs.push(PathBuf::from("/Volumes/P4510/.cache/models"));
+    dirs
+}
+
+fn find_qwen_image_21_model_path(rel_path: &str) -> Option<PathBuf> {
+    candidate_qwen_image_21_models_dirs()
+        .into_iter()
+        .map(|root| root.join(rel_path))
+        .find(|p| p.exists())
+}
+
+fn qwen_image_21_out_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("MLX_IMAGE_OUT_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::temp_dir().join("mlx_qwen_image_21_e2e")
+}
+
 #[test]
 fn test_transformer_21_t2i_and_multi_image_edit_cached_vs_uncached_parity() {
     // Strict < 1e-5 FP32 check with total_len <= 8 (avoids M5 Metal NAX switching from IEEE FP32
-    // at M <= 8 to 10-bit-mantissa TF32 at M > 8 across split vs joint matmuls).
+    // at M <= 8 to 10-bit-mantissa TF32 at M > 8 across split vs joint matmuls, and disables cuBLAS
+    // TF32 on CUDA so FP32 parity isn't polluted by ~1.2e-4 TF32 rounding noise).
     {
+        let _tf32_guard = CudaTf32DisableGuard::new(cuda_ops_available());
         let model_f32 = make_tiny_dit_21(DType::Float32, false);
         let enc_small = make_f32_mat(2, 24, 1.5, 0.5).reshape(&[1, 2, 24]).unwrap();
         let target_small = make_f32_mat(4, 8, 1.6, 0.5).reshape(&[1, 4, 8]).unwrap();
@@ -597,6 +657,8 @@ fn test_transformer_21_t2i_and_multi_image_edit_cached_vs_uncached_parity() {
 
     let f32_tol = if caps().metal_nax { 5e-4_f32 } else { 1e-5_f32 };
     for (dtype, tol) in [(DType::Float32, f32_tol), (DType::BFloat16, 1e-3_f32)] {
+        let _tf32_guard =
+            CudaTf32DisableGuard::new(cuda_ops_available() && dtype == DType::Float32);
         let model = make_tiny_dit_21(dtype, false);
         let model_split = make_tiny_dit_21(dtype, true);
 
@@ -1006,6 +1068,1342 @@ fn test_transformer_21_q8_nax_vs_sym_q8_simd_vs_dense_bf16_parity() {
     }
 }
 
+fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value in rel_l2: {x} vs {y}"
+        );
+        let d = f64::from(x) - f64::from(y);
+        num += d * d;
+        den += f64::from(y) * f64::from(y);
+    }
+    (num / den.max(1e-24)).sqrt()
+}
+
+#[test]
+fn test_transformer_21_cuda_q8_int8_vs_bf16_vs_dense_parity() {
+    if !cuda_ops_available() {
+        return;
+    }
+    if !caps().cuda_sm.is_some_and(|(maj, _)| maj >= 8) {
+        eprintln!("skipping CUDA Q8 parity test on SM < 8.0");
+        return;
+    }
+
+    // `inner_dim = 4096` (`32 * 128`), 1 layer, `mlp_ratio = 1`, `S = 128` (`>= 33`) so `CudaQ8`
+    // hits the FULL INT8 TC chain (`can_use_nax_i8_flow`: `ln_mod_4096_i8_precomputed` ->
+    // `q8_prefill_int8_cuda` -> `qkv_norm_rope` -> SDPA -> `bhsd_to_i8` / `bhsd_pair_to_i8` ->
+    // `tanh_gated_add_ln_mod_4096_i8_precomputed` -> `q8_prefill_int8_gate_up_swiglu_cuda` ->
+    // `q8_prefill_int8_cuda`) vs `force_non_nax = true` exact BF16 TC path vs Dense BF16 reference!
+    let cfg = QwenImage21TransformerConfig {
+        in_channels: 64,
+        out_channels: 64,
+        patch_size: 1,
+        num_layers: 1,
+        num_attention_heads: 32,
+        attention_head_dim: 128,
+        context_in_dim: 64,
+        mlp_ratio: 1,
+        axes_dims_rope: [16, 56, 56],
+        eps: 1e-6,
+        causal_condition: true,
+    };
+    let inner = cfg.inner_dim() as usize; // 4096
+    let mlp_h = cfg.mlp_hidden_dim() as usize; // 4096
+    let head_dim = cfg.attention_head_dim as i64;
+    let num_heads = cfg.num_attention_heads as i64;
+
+    let make_q8_triplet = |n: usize, k: usize, seed: u64| -> (DiT21Proj, DiT21Proj, DiT21Proj) {
+        let scale = 0.0005 / ((k as f32) / 4096.0).sqrt().max(0.25);
+        let (w_u32, scales_f16, w_deq_bf16) = make_sym_q8_weight(n, k, seed, scale);
+        let cuda_i8 = DiT21Proj::from_cuda_q8(w_u32.clone(), scales_f16.clone()).unwrap();
+        let cuda_bf16 = DiT21Proj::from_cuda_q8(w_u32, scales_f16).unwrap();
+        let dense = DiT21Proj::from_linear(Linear::from_weights(&w_deq_bf16, None).unwrap());
+        (cuda_i8, cuda_bf16, dense)
+    };
+
+    let make_dense_bf16 = |rows: i64, cols: i64, seed: f32| -> DiT21Proj {
+        let w = make_f32_mat(rows, cols, seed, 0.02)
+            .astype(DType::BFloat16)
+            .unwrap();
+        DiT21Proj::from_linear(Linear::from_weights(&w, None).unwrap())
+    };
+    let make_norm_bf16 = |dim: i64, seed: f32| -> RMSNorm {
+        let w = make_f32_vec(dim, seed, 0.1, 1.0)
+            .astype(DType::BFloat16)
+            .unwrap();
+        RMSNorm::from_weight(&w, Some(cfg.eps)).unwrap()
+    };
+
+    let mut i8_blocks = Vec::new();
+    let mut bf16_blocks = Vec::new();
+    let mut dense_blocks = Vec::new();
+    for i in 0..cfg.num_layers {
+        let base_seed = 7000 + (i as u64) * 100;
+        let (qkv_i8, qkv_bf16, qkv_dense) = make_q8_triplet(inner * 3, inner, base_seed + 1);
+        let (out_i8, out_bf16, out_dense) = make_q8_triplet(inner, inner, base_seed + 2);
+        let (gate_i8, gate_bf16, gate_dense) = make_q8_triplet(mlp_h, inner, base_seed + 3);
+        let (up_i8, up_bf16, up_dense) = make_q8_triplet(mlp_h, inner, base_seed + 4);
+        let (down_i8, down_bf16, down_dense) = make_q8_triplet(inner, mlp_h, base_seed + 5);
+
+        let nq = make_norm_bf16(head_dim, (i as f32) + 0.1);
+        let nk = make_norm_bf16(head_dim, (i as f32) + 0.2);
+
+        i8_blocks.push(QwenImage21TransformerBlock::new(
+            num_heads,
+            head_dim,
+            cfg.eps as f32,
+            DiT21QkvProj::Fused(qkv_i8),
+            RMSNorm::from_weight(nq.weight(), Some(cfg.eps)).unwrap(),
+            RMSNorm::from_weight(nk.weight(), Some(cfg.eps)).unwrap(),
+            out_i8,
+            gate_i8,
+            up_i8,
+            down_i8,
+        ));
+        bf16_blocks.push(QwenImage21TransformerBlock::new(
+            num_heads,
+            head_dim,
+            cfg.eps as f32,
+            DiT21QkvProj::Fused(qkv_bf16),
+            RMSNorm::from_weight(nq.weight(), Some(cfg.eps)).unwrap(),
+            RMSNorm::from_weight(nk.weight(), Some(cfg.eps)).unwrap(),
+            out_bf16,
+            gate_bf16,
+            up_bf16,
+            down_bf16,
+        ));
+        dense_blocks.push(QwenImage21TransformerBlock::new(
+            num_heads,
+            head_dim,
+            cfg.eps as f32,
+            DiT21QkvProj::Fused(qkv_dense),
+            nq,
+            nk,
+            out_dense,
+            gate_dense,
+            up_dense,
+            down_dense,
+        ));
+    }
+
+    let (proj_out_i8, proj_out_bf16, proj_out_dense) = make_q8_triplet(64, inner, 9001);
+    let (mod_i8, mod_bf16, mod_dense) = make_q8_triplet(inner * 4, inner, 9002);
+    let (t1_i8, t1_bf16, t1_dense) = make_q8_triplet(inner, 256, 9003);
+    let (t2_i8, t2_bf16, t2_dense) = make_q8_triplet(inner, inner, 9004);
+
+    let text_norm_w = make_f32_vec(64, 0.5, 0.1, 0.0)
+        .astype(DType::BFloat16)
+        .unwrap();
+    let cfg_eps = cfg.eps;
+    let make_txt_in = || {
+        QwenImage21TextProjection::new(
+            &text_norm_w,
+            make_dense_bf16(inner as i64, 64, 0.3),
+            make_dense_bf16(inner as i64, inner as i64, 0.4),
+            cfg_eps,
+        )
+        .unwrap()
+    };
+
+    let cuda_i8_model = QwenImage21Transformer::new(
+        cfg.clone(),
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_i8,
+        t2_i8,
+        mod_i8,
+        i8_blocks,
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_i8,
+    )
+    .unwrap()
+    .with_force_non_nax(false);
+    assert!(cuda_i8_model.is_using_cuda_q8());
+
+    let cuda_bf16_model = QwenImage21Transformer::new(
+        cfg.clone(),
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_bf16,
+        t2_bf16,
+        mod_bf16,
+        bf16_blocks,
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_bf16,
+    )
+    .unwrap()
+    .with_force_non_nax(true);
+    assert!(cuda_bf16_model.is_using_cuda_q8());
+
+    let dense_model = QwenImage21Transformer::new(
+        cfg,
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_dense,
+        t2_dense,
+        mod_dense,
+        dense_blocks,
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_dense,
+    )
+    .unwrap()
+    .with_force_non_nax(true);
+
+    // Target: 16x8 = 128 tokens (32 VLM slots). Cond prefix: 64 text tokens. Neg prefix: 48 text tokens.
+    let enc_cond =
+        MxArray::random_normal_seeded(&[1, 64, 64], 0.0, 0.5, Some(DType::BFloat16), 9101).unwrap();
+    let enc_neg =
+        MxArray::random_normal_seeded(&[1, 48, 64], 0.0, 0.5, Some(DType::BFloat16), 9102).unwrap();
+    let target =
+        MxArray::random_normal_seeded(&[1, 128, 64], 0.0, 0.5, Some(DType::BFloat16), 9103)
+            .unwrap();
+    let img_shapes = [(16usize, 8usize)];
+    let mut mask_cond = vec![false; 64];
+    mask_cond.extend(std::iter::repeat_n(true, 32));
+    let mut mask_neg = vec![false; 48];
+    mask_neg.extend(std::iter::repeat_n(true, 32));
+
+    let run_both = |model: &QwenImage21Transformer| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let kv_cond = model
+            .prefill_prefix(&enc_cond, None, &img_shapes, &mask_cond)
+            .unwrap();
+        let kv_neg = model
+            .prefill_prefix(&enc_neg, None, &img_shapes, &mask_neg)
+            .unwrap();
+        let sm = model.prepare_step_modulation(0.55).unwrap();
+        let single = model.forward_step_cached(&target, &sm, &kv_cond).unwrap();
+        let target_emb = model.project_image_latents(&target).unwrap();
+        let (cfg_cond, cfg_neg) = model
+            .forward_cached_step_batched_cfg(&target_emb, &sm, &kv_cond, &kv_neg)
+            .unwrap();
+        (to_f32(&single), to_f32(&cfg_cond), to_f32(&cfg_neg))
+    };
+
+    let (i8_b1, i8_cfg_c, i8_cfg_n) = run_both(&cuda_i8_model);
+    let (bf16_b1, bf16_cfg_c, bf16_cfg_n) = run_both(&cuda_bf16_model);
+    let (dense_b1, dense_cfg_c, dense_cfg_n) = run_both(&dense_model);
+
+    for (tag, a, b, max_rel_l2, max_abs) in [
+        ("B=1 CudaQ8(BF16) vs Dense", &bf16_b1, &dense_b1, 0.02, 0.15),
+        (
+            "B=1 CudaQ8(INT8) vs CudaQ8(BF16)",
+            &i8_b1,
+            &bf16_b1,
+            0.05,
+            0.25,
+        ),
+        ("B=1 CudaQ8(INT8) vs Dense", &i8_b1, &dense_b1, 0.05, 0.25),
+        (
+            "B=2 CFG cond CudaQ8(BF16) vs Dense",
+            &bf16_cfg_c,
+            &dense_cfg_c,
+            0.02,
+            0.15,
+        ),
+        (
+            "B=2 CFG cond CudaQ8(INT8) vs CudaQ8(BF16)",
+            &i8_cfg_c,
+            &bf16_cfg_c,
+            0.05,
+            0.25,
+        ),
+        (
+            "B=2 CFG cond CudaQ8(INT8) vs Dense",
+            &i8_cfg_c,
+            &dense_cfg_c,
+            0.05,
+            0.25,
+        ),
+        (
+            "B=2 CFG neg CudaQ8(BF16) vs Dense",
+            &bf16_cfg_n,
+            &dense_cfg_n,
+            0.02,
+            0.15,
+        ),
+        (
+            "B=2 CFG neg CudaQ8(INT8) vs CudaQ8(BF16)",
+            &i8_cfg_n,
+            &bf16_cfg_n,
+            0.05,
+            0.25,
+        ),
+        (
+            "B=2 CFG neg CudaQ8(INT8) vs Dense",
+            &i8_cfg_n,
+            &dense_cfg_n,
+            0.05,
+            0.25,
+        ),
+        (
+            "B=2 CFG cond vs B=1 CudaQ8(INT8)",
+            &i8_cfg_c,
+            &i8_b1,
+            0.01,
+            0.05,
+        ),
+        (
+            "B=2 CFG cond vs B=1 CudaQ8(BF16)",
+            &bf16_cfg_c,
+            &bf16_b1,
+            0.01,
+            0.05,
+        ),
+    ] {
+        let (max_d, mean_d, cos) = diff_stats(a, b);
+        let rl2 = rel_l2(a, b);
+        eprintln!(
+            "[cuda_dit21_q8_parity] {tag}: rel_l2={rl2:.5} max_diff={max_d:.5} mean={mean_d:.5} cos={cos:.6}"
+        );
+        assert!(
+            rl2 < max_rel_l2 && max_d < max_abs && cos > 0.995,
+            "{tag} diverged: rel_l2={rl2:.5} (limit {max_rel_l2}), max_diff={max_d:.5} (limit {max_abs}), cos={cos:.6}"
+        );
+    }
+}
+
+#[test]
+fn test_dit21_proj_forward_prequantized_rejects_unsupported_rank() {
+    let (w_u32, scales_f16, _) = make_sym_q8_weight(64, 128, 9201, 0.01);
+    let proj = DiT21Proj::from_cuda_q8(w_u32, scales_f16).unwrap();
+    let xq = MxArray::zeros(&[16, 128], Some(DType::Int8)).unwrap();
+    let x_sa = MxArray::ones(&[16, 2], Some(DType::Float32)).unwrap();
+
+    // Unsupported ranks (especially `out_ndim >= 4`, which previously over-read the 3-element
+    // stack shape buffer before entering FFI) and non-positive row counts must cleanly decline
+    // with `Ok(None)` without UB or errors.
+    for out_ndim in [-1i32, 0, 1, 4, 5] {
+        let out = proj
+            .forward_prequantized(&xq, &x_sa, 16, out_ndim)
+            .expect("unsupported out_ndim should decline cleanly");
+        assert!(
+            out.is_none(),
+            "expected Ok(None) for unsupported out_ndim={out_ndim}"
+        );
+    }
+    for rows in [-4i32, 0] {
+        for out_ndim in [2i32, 3] {
+            let out = proj
+                .forward_prequantized(&xq, &x_sa, rows, out_ndim)
+                .expect("non-positive rows should decline cleanly");
+            assert!(
+                out.is_none(),
+                "expected Ok(None) for rows={rows}, out_ndim={out_ndim}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_transformer_21_cuda_q8_mlp_hidden_96_bf16_fallback() {
+    if !cuda_ops_available() {
+        return;
+    }
+    if !caps().cuda_sm.is_some_and(|(maj, _)| maj >= 8) {
+        eprintln!("skipping CUDA Q8 mlp_hidden=96 fallback test on SM < 8.0");
+        return;
+    }
+
+    // `inner_dim = 4096` with `mlp_hidden = 96` (32-aligned, NOT 64-aligned) and `S >= 33` with
+    // `force_non_nax = false`: the INT8 gate+up+SwiGLU kernel requires `mlp_hidden >= 64` and
+    // `mlp_hidden % 64 == 0`, so `can_use_nax_i8_flow` must decline the INT8 chain and fall back
+    // cleanly to the BF16 path instead of throwing inside the first block MLP.
+    let cfg = QwenImage21TransformerConfig {
+        in_channels: 64,
+        out_channels: 64,
+        patch_size: 1,
+        num_layers: 1,
+        num_attention_heads: 32,
+        attention_head_dim: 128,
+        context_in_dim: 64,
+        mlp_ratio: 1,
+        axes_dims_rope: [16, 56, 56],
+        eps: 1e-6,
+        causal_condition: true,
+    };
+    let inner = cfg.inner_dim() as usize; // 4096
+    let mlp_h = 96usize; // 32-aligned, NOT 64-aligned
+    let head_dim = cfg.attention_head_dim as i64;
+    let num_heads = cfg.num_attention_heads as i64;
+
+    let make_q8_pair = |n: usize, k: usize, seed: u64| -> (DiT21Proj, DiT21Proj) {
+        let scale = 0.0005 / ((k as f32) / 4096.0).sqrt().max(0.25);
+        let (w_u32, scales_f16, w_deq_bf16) = make_sym_q8_weight(n, k, seed, scale);
+        let cuda = DiT21Proj::from_cuda_q8(w_u32, scales_f16).unwrap();
+        let dense = DiT21Proj::from_linear(Linear::from_weights(&w_deq_bf16, None).unwrap());
+        (cuda, dense)
+    };
+    let make_dense_bf16 = |rows: i64, cols: i64, seed: f32| -> DiT21Proj {
+        let w = make_f32_mat(rows, cols, seed, 0.02)
+            .astype(DType::BFloat16)
+            .unwrap();
+        DiT21Proj::from_linear(Linear::from_weights(&w, None).unwrap())
+    };
+    let make_norm_bf16 = |dim: i64, seed: f32| -> RMSNorm {
+        let w = make_f32_vec(dim, seed, 0.1, 1.0)
+            .astype(DType::BFloat16)
+            .unwrap();
+        RMSNorm::from_weight(&w, Some(cfg.eps)).unwrap()
+    };
+
+    let (qkv_c, qkv_d) = make_q8_pair(inner * 3, inner, 9301);
+    let (out_c, out_d) = make_q8_pair(inner, inner, 9302);
+    let (gate_c, gate_d) = make_q8_pair(mlp_h, inner, 9303);
+    let (up_c, up_d) = make_q8_pair(mlp_h, inner, 9304);
+    let (down_c, down_d) = make_q8_pair(inner, mlp_h, 9305);
+
+    let nq = make_norm_bf16(head_dim, 0.1);
+    let nk = make_norm_bf16(head_dim, 0.2);
+
+    let cuda_block = QwenImage21TransformerBlock::new(
+        num_heads,
+        head_dim,
+        cfg.eps as f32,
+        DiT21QkvProj::Fused(qkv_c),
+        RMSNorm::from_weight(nq.weight(), Some(cfg.eps)).unwrap(),
+        RMSNorm::from_weight(nk.weight(), Some(cfg.eps)).unwrap(),
+        out_c,
+        gate_c,
+        up_c,
+        down_c,
+    );
+    let dense_block = QwenImage21TransformerBlock::new(
+        num_heads,
+        head_dim,
+        cfg.eps as f32,
+        DiT21QkvProj::Fused(qkv_d),
+        nq,
+        nk,
+        out_d,
+        gate_d,
+        up_d,
+        down_d,
+    );
+
+    let (proj_out_c, proj_out_d) = make_q8_pair(64, inner, 9311);
+    let (mod_c, mod_d) = make_q8_pair(inner * 4, inner, 9312);
+    let (t1_c, t1_d) = make_q8_pair(inner, 256, 9313);
+    let (t2_c, t2_d) = make_q8_pair(inner, inner, 9314);
+
+    let text_norm_w = make_f32_vec(64, 0.5, 0.1, 0.0)
+        .astype(DType::BFloat16)
+        .unwrap();
+    let cfg_eps = cfg.eps;
+    let make_txt_in = || {
+        QwenImage21TextProjection::new(
+            &text_norm_w,
+            make_dense_bf16(inner as i64, 64, 0.3),
+            make_dense_bf16(inner as i64, inner as i64, 0.4),
+            cfg_eps,
+        )
+        .unwrap()
+    };
+
+    let cuda_model = QwenImage21Transformer::new(
+        cfg.clone(),
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_c,
+        t2_c,
+        mod_c,
+        vec![cuda_block],
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_c,
+    )
+    .unwrap()
+    .with_force_non_nax(false);
+    assert!(cuda_model.is_using_cuda_q8());
+
+    let dense_model = QwenImage21Transformer::new(
+        cfg,
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_d,
+        t2_d,
+        mod_d,
+        vec![dense_block],
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_d,
+    )
+    .unwrap()
+    .with_force_non_nax(true);
+
+    // Target: 8x8 = 64 tokens (>= 33, 16 VLM slots). Prefix: 48 text tokens (>= 33).
+    let enc =
+        MxArray::random_normal_seeded(&[1, 48, 64], 0.0, 0.5, Some(DType::BFloat16), 9321).unwrap();
+    let target =
+        MxArray::random_normal_seeded(&[1, 64, 64], 0.0, 0.5, Some(DType::BFloat16), 9322).unwrap();
+    let img_shapes = [(8usize, 8usize)];
+    let mut mask = vec![false; 48];
+    mask.extend(std::iter::repeat_n(true, 16));
+
+    let run = |model: &QwenImage21Transformer| -> Vec<f32> {
+        let kv = model
+            .prefill_prefix(&enc, None, &img_shapes, &mask)
+            .expect("prefill_prefix should fall back cleanly to BF16 when mlp_hidden=96");
+        let sm = model.prepare_step_modulation(0.55).unwrap();
+        let out = model
+            .forward_step_cached(&target, &sm, &kv)
+            .expect("forward_step_cached should fall back cleanly to BF16 when mlp_hidden=96");
+        assert_eq!(out.shape().unwrap().as_ref(), &[1, 64, 64]);
+        to_f32(&out)
+    };
+
+    let cuda_out = run(&cuda_model);
+    let dense_out = run(&dense_model);
+    assert!(cuda_out.iter().all(|v| v.is_finite()));
+
+    let (max_d, mean_d, cos) = diff_stats(&cuda_out, &dense_out);
+    let rl2 = rel_l2(&cuda_out, &dense_out);
+    eprintln!(
+        "[cuda_dit21_mlp96_fallback] rel_l2={rl2:.5} max_diff={max_d:.5} mean={mean_d:.5} cos={cos:.6}"
+    );
+    assert!(
+        rl2 < 0.03 && cos > 0.995,
+        "mlp_hidden=96 BF16 fallback diverged from dense: rel_l2={rl2:.5}, max_diff={max_d:.5}, cos={cos:.6}"
+    );
+}
+
+#[test]
+fn test_transformer_21_cuda_q8_mlp_hidden_128_differs_from_config() {
+    if !cuda_ops_available() {
+        return;
+    }
+    if !caps().cuda_sm.is_some_and(|(maj, _)| maj >= 8) {
+        eprintln!("skipping CUDA Q8 mlp_hidden=128 custom-width test on SM < 8.0");
+        return;
+    }
+
+    // `inner_dim = 4096`, `config.mlp_hidden_dim() = 4096`, while each block's actual MLP projections
+    // have 64-aligned `mlp_hidden = 128` (`!= config.mlp_hidden_dim()`). With `num_layers = 2` and
+    // `S >= 33`, `prefill_prefix`, `forward_step_cached`, `forward_cached_step_batched_cfg`, and
+    // `forward_joint_uncached` all enter the CUDA INT8 chain and must derive the SwiGLU output shape
+    // from the block's actual `gate_n` (128) and match dense BF16 output.
+    let cfg = QwenImage21TransformerConfig {
+        in_channels: 64,
+        out_channels: 64,
+        patch_size: 1,
+        num_layers: 2,
+        num_attention_heads: 32,
+        attention_head_dim: 128,
+        context_in_dim: 64,
+        mlp_ratio: 1,
+        axes_dims_rope: [16, 56, 56],
+        eps: 1e-6,
+        causal_condition: true,
+    };
+    assert_eq!(cfg.mlp_hidden_dim(), 4096);
+    let inner = cfg.inner_dim() as usize; // 4096
+    let mlp_h = 128usize; // 64-aligned, differs from config.mlp_hidden_dim() (4096)
+    let head_dim = cfg.attention_head_dim as i64;
+    let num_heads = cfg.num_attention_heads as i64;
+
+    let make_q8_pair = |n: usize, k: usize, seed: u64| -> (DiT21Proj, DiT21Proj) {
+        let scale = 0.0005 / ((k as f32) / 4096.0).sqrt().max(0.25);
+        let (w_u32, scales_f16, w_deq_bf16) = make_sym_q8_weight(n, k, seed, scale);
+        let cuda = DiT21Proj::from_cuda_q8(w_u32, scales_f16).unwrap();
+        let dense = DiT21Proj::from_linear(Linear::from_weights(&w_deq_bf16, None).unwrap());
+        (cuda, dense)
+    };
+    let make_dense_bf16 = |rows: i64, cols: i64, seed: f32| -> DiT21Proj {
+        let w = make_f32_mat(rows, cols, seed, 0.02)
+            .astype(DType::BFloat16)
+            .unwrap();
+        DiT21Proj::from_linear(Linear::from_weights(&w, None).unwrap())
+    };
+    let make_norm_bf16 = |dim: i64, seed: f32| -> RMSNorm {
+        let w = make_f32_vec(dim, seed, 0.1, 1.0)
+            .astype(DType::BFloat16)
+            .unwrap();
+        RMSNorm::from_weight(&w, Some(cfg.eps)).unwrap()
+    };
+
+    let mut cuda_blocks = Vec::with_capacity(cfg.num_layers);
+    let mut dense_blocks = Vec::with_capacity(cfg.num_layers);
+    for i in 0..cfg.num_layers {
+        let base = 9400 + (i as u64) * 20;
+        let (qkv_c, qkv_d) = make_q8_pair(inner * 3, inner, base + 1);
+        let (out_c, out_d) = make_q8_pair(inner, inner, base + 2);
+        let (gate_c, gate_d) = make_q8_pair(mlp_h, inner, base + 3);
+        let (up_c, up_d) = make_q8_pair(mlp_h, inner, base + 4);
+        let (down_c, down_d) = make_q8_pair(inner, mlp_h, base + 5);
+        let nq = make_norm_bf16(head_dim, (i as f32) + 0.1);
+        let nk = make_norm_bf16(head_dim, (i as f32) + 0.2);
+
+        cuda_blocks.push(QwenImage21TransformerBlock::new(
+            num_heads,
+            head_dim,
+            cfg.eps as f32,
+            DiT21QkvProj::Fused(qkv_c),
+            RMSNorm::from_weight(nq.weight(), Some(cfg.eps)).unwrap(),
+            RMSNorm::from_weight(nk.weight(), Some(cfg.eps)).unwrap(),
+            out_c,
+            gate_c,
+            up_c,
+            down_c,
+        ));
+        dense_blocks.push(QwenImage21TransformerBlock::new(
+            num_heads,
+            head_dim,
+            cfg.eps as f32,
+            DiT21QkvProj::Fused(qkv_d),
+            nq,
+            nk,
+            out_d,
+            gate_d,
+            up_d,
+            down_d,
+        ));
+    }
+
+    let (proj_out_c, proj_out_d) = make_q8_pair(64, inner, 9451);
+    let (mod_c, mod_d) = make_q8_pair(inner * 4, inner, 9452);
+    let (t1_c, t1_d) = make_q8_pair(inner, 256, 9453);
+    let (t2_c, t2_d) = make_q8_pair(inner, inner, 9454);
+
+    let text_norm_w = make_f32_vec(64, 0.5, 0.1, 0.0)
+        .astype(DType::BFloat16)
+        .unwrap();
+    let cfg_eps = cfg.eps;
+    let make_txt_in = || {
+        QwenImage21TextProjection::new(
+            &text_norm_w,
+            make_dense_bf16(inner as i64, 64, 0.3),
+            make_dense_bf16(inner as i64, inner as i64, 0.4),
+            cfg_eps,
+        )
+        .unwrap()
+    };
+
+    let cuda_model = QwenImage21Transformer::new(
+        cfg.clone(),
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_c,
+        t2_c,
+        mod_c,
+        cuda_blocks,
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_c,
+    )
+    .unwrap()
+    .with_force_non_nax(false);
+    assert!(cuda_model.is_using_cuda_q8());
+
+    let dense_model = QwenImage21Transformer::new(
+        cfg,
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_d,
+        t2_d,
+        mod_d,
+        dense_blocks,
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_d,
+    )
+    .unwrap()
+    .with_force_non_nax(true);
+
+    let enc_cond =
+        MxArray::random_normal_seeded(&[1, 48, 64], 0.0, 0.5, Some(DType::BFloat16), 9461).unwrap();
+    let enc_neg =
+        MxArray::random_normal_seeded(&[1, 40, 64], 0.0, 0.5, Some(DType::BFloat16), 9462).unwrap();
+    let target =
+        MxArray::random_normal_seeded(&[1, 64, 64], 0.0, 0.5, Some(DType::BFloat16), 9463).unwrap();
+    let img_shapes = [(8usize, 8usize)];
+    let mut mask_cond = vec![false; 48];
+    mask_cond.extend(std::iter::repeat_n(true, 16));
+    let mut mask_neg = vec![false; 40];
+    mask_neg.extend(std::iter::repeat_n(true, 16));
+
+    let run_all = |model: &QwenImage21Transformer| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let kv_cond = model
+            .prefill_prefix(&enc_cond, None, &img_shapes, &mask_cond)
+            .expect("prefill_prefix should succeed with 64-aligned block mlp_hidden=128");
+        let kv_neg = model
+            .prefill_prefix(&enc_neg, None, &img_shapes, &mask_neg)
+            .expect("prefill_prefix(neg) should succeed with 64-aligned block mlp_hidden=128");
+        let sm = model.prepare_step_modulation(0.55).unwrap();
+        let single = model
+            .forward_step_cached(&target, &sm, &kv_cond)
+            .expect("forward_step_cached should succeed with block mlp_hidden=128");
+        let target_emb = model.project_image_latents(&target).unwrap();
+        let (cfg_cond, cfg_neg) = model
+            .forward_cached_step_batched_cfg(&target_emb, &sm, &kv_cond, &kv_neg)
+            .expect("forward_cached_step_batched_cfg should succeed with block mlp_hidden=128");
+        let joint = model
+            .forward_joint_uncached(&target, &enc_cond, None, 0.55, &img_shapes, &mask_cond)
+            .expect("forward_joint_uncached should succeed with block mlp_hidden=128");
+        assert_eq!(single.shape().unwrap().as_ref(), &[1, 64, 64]);
+        assert_eq!(cfg_cond.shape().unwrap().as_ref(), &[1, 64, 64]);
+        assert_eq!(cfg_neg.shape().unwrap().as_ref(), &[1, 64, 64]);
+        assert_eq!(joint.shape().unwrap().as_ref(), &[1, 64, 64]);
+        (
+            to_f32(&single),
+            to_f32(&cfg_cond),
+            to_f32(&cfg_neg),
+            to_f32(&joint),
+        )
+    };
+
+    let (c_single, c_cfg_c, c_cfg_n, c_joint) = run_all(&cuda_model);
+    let (d_single, d_cfg_c, d_cfg_n, d_joint) = run_all(&dense_model);
+
+    for (tag, a, b) in [
+        ("cached B=1", &c_single, &d_single),
+        ("batched CFG cond", &c_cfg_c, &d_cfg_c),
+        ("batched CFG neg", &c_cfg_n, &d_cfg_n),
+        ("joint uncached", &c_joint, &d_joint),
+    ] {
+        assert!(
+            a.iter().all(|v| v.is_finite()),
+            "{tag}: non-finite CUDA output"
+        );
+        let (max_d, mean_d, cos) = diff_stats(a, b);
+        let rl2 = rel_l2(a, b);
+        eprintln!(
+            "[cuda_dit21_mlp128_custom] {tag}: rel_l2={rl2:.5} max_diff={max_d:.5} mean={mean_d:.5} cos={cos:.6}"
+        );
+        assert!(
+            rl2 < 0.05 && cos > 0.995,
+            "mlp_hidden=128 custom-width {tag} diverged from dense: rel_l2={rl2:.5}, max_diff={max_d:.5}, cos={cos:.6}"
+        );
+    }
+}
+
+static QWEN_21_CUDA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Qwen21EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl Qwen21EnvVarGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: callers hold `QWEN_21_CUDA_ENV_LOCK` for the lifetime of this guard.
+        unsafe { std::env::set_var(key, val) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for Qwen21EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold `QWEN_21_CUDA_ENV_LOCK` for the lifetime of this guard.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cuda_sage_prefix_kv_cache_detects_mutated_layer() {
+    if !cuda_ops_available() || !caps().cuda_sm.is_some_and(|(maj, _)| maj >= 8) {
+        eprintln!("skipping CUDA Sage mutated-layer test on non-CUDA / SM < 8.0 host");
+        return;
+    }
+
+    let _env_lock = QWEN_21_CUDA_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _fast_guard = Qwen21EnvVarGuard::set("MLX_QWEN_IMAGE_CUDA_FAST", "1");
+    let _sdpa_guard = Qwen21EnvVarGuard::set("MLX_QWEN_IMAGE_CUDA_SDPA", "sage2");
+
+    let cfg = QwenImage21TransformerConfig {
+        in_channels: 64,
+        out_channels: 64,
+        patch_size: 1,
+        num_layers: 1,
+        num_attention_heads: 32,
+        attention_head_dim: 128,
+        context_in_dim: 64,
+        mlp_ratio: 1,
+        axes_dims_rope: [16, 56, 56],
+        eps: 1e-6,
+        causal_condition: true,
+    };
+    let inner = cfg.inner_dim() as usize; // 4096
+    let mlp_h = 128usize; // 64-aligned for fast CUDA INT8 chain
+    let head_dim = cfg.attention_head_dim as i64;
+    let num_heads = cfg.num_attention_heads as i64;
+
+    let make_q8_pair = |n: usize, k: usize, seed: u64| -> (DiT21Proj, DiT21Proj) {
+        let scale = 0.0005 / ((k as f32) / 4096.0).sqrt().max(0.25);
+        let (w_u32, scales_f16, _) = make_sym_q8_weight(n, k, seed, scale);
+        let a = DiT21Proj::from_cuda_q8(w_u32.clone(), scales_f16.clone()).unwrap();
+        let b = DiT21Proj::from_cuda_q8(w_u32, scales_f16).unwrap();
+        (a, b)
+    };
+    let make_dense_bf16 = |rows: i64, cols: i64, seed: f32| -> DiT21Proj {
+        let w = make_f32_mat(rows, cols, seed, 0.02)
+            .astype(DType::BFloat16)
+            .unwrap();
+        DiT21Proj::from_linear(Linear::from_weights(&w, None).unwrap())
+    };
+    let make_norm_bf16 = |dim: i64, seed: f32| -> RMSNorm {
+        let w = make_f32_vec(dim, seed, 0.1, 1.0)
+            .astype(DType::BFloat16)
+            .unwrap();
+        RMSNorm::from_weight(&w, Some(cfg.eps)).unwrap()
+    };
+
+    let (qkv_a, qkv_b) = make_q8_pair(inner * 3, inner, 9601);
+    let (out_a, out_b) = make_q8_pair(inner, inner, 9602);
+    let (gate_a, gate_b) = make_q8_pair(mlp_h, inner, 9603);
+    let (up_a, up_b) = make_q8_pair(mlp_h, inner, 9604);
+    let (down_a, down_b) = make_q8_pair(inner, mlp_h, 9605);
+    let nq = make_norm_bf16(head_dim, 0.1);
+    let nk = make_norm_bf16(head_dim, 0.2);
+
+    let sage_block = QwenImage21TransformerBlock::new(
+        num_heads,
+        head_dim,
+        cfg.eps as f32,
+        DiT21QkvProj::Fused(qkv_a),
+        RMSNorm::from_weight(nq.weight(), Some(cfg.eps)).unwrap(),
+        RMSNorm::from_weight(nk.weight(), Some(cfg.eps)).unwrap(),
+        out_a,
+        gate_a,
+        up_a,
+        down_a,
+    );
+    let bf16_block = QwenImage21TransformerBlock::new(
+        num_heads,
+        head_dim,
+        cfg.eps as f32,
+        DiT21QkvProj::Fused(qkv_b),
+        nq,
+        nk,
+        out_b,
+        gate_b,
+        up_b,
+        down_b,
+    );
+
+    let (proj_out_a, proj_out_b) = make_q8_pair(64, inner, 9611);
+    let (mod_a, mod_b) = make_q8_pair(inner * 4, inner, 9612);
+    let (t1_a, t1_b) = make_q8_pair(inner, 256, 9613);
+    let (t2_a, t2_b) = make_q8_pair(inner, inner, 9614);
+
+    let text_norm_w = make_f32_vec(64, 0.5, 0.1, 0.0)
+        .astype(DType::BFloat16)
+        .unwrap();
+    let cfg_eps = cfg.eps;
+    let make_txt_in = || {
+        QwenImage21TextProjection::new(
+            &text_norm_w,
+            make_dense_bf16(inner as i64, 64, 0.3),
+            make_dense_bf16(inner as i64, inner as i64, 0.4),
+            cfg_eps,
+        )
+        .unwrap()
+    };
+
+    let sage_model = QwenImage21Transformer::new(
+        cfg.clone(),
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_a,
+        t2_a,
+        mod_a,
+        vec![sage_block],
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_a,
+    )
+    .unwrap()
+    .with_force_non_nax(false);
+
+    let bf16_ref_model = QwenImage21Transformer::new(
+        cfg,
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        t1_b,
+        t2_b,
+        mod_b,
+        vec![bf16_block],
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        proj_out_b,
+    )
+    .unwrap()
+    .with_force_non_nax(true);
+
+    // Budget estimator must report non-zero padded Sage KV bytes for active Sage models
+    // and 0 for empty prefixes or `force_non_nax` models.
+    assert_eq!(sage_model.estimate_cuda_sage_prefix_cache_bytes(0), 0);
+    assert!(
+        sage_model.estimate_cuda_sage_prefix_cache_bytes(64) > 0,
+        "active CUDA Q8 Sage model must report positive Sage prefix cache estimate"
+    );
+    assert_eq!(bf16_ref_model.estimate_cuda_sage_prefix_cache_bytes(64), 0);
+
+    let enc_a = MxArray::random_normal_seeded(&[1, 64, 64], -1.0, 0.7, Some(DType::BFloat16), 9621)
+        .unwrap();
+    let enc_b =
+        MxArray::random_normal_seeded(&[1, 64, 64], 2.5, 1.2, Some(DType::BFloat16), 9622).unwrap();
+    let enc_neg_a =
+        MxArray::random_normal_seeded(&[1, 48, 64], -0.8, 0.6, Some(DType::BFloat16), 9623)
+            .unwrap();
+    let enc_neg_b =
+        MxArray::random_normal_seeded(&[1, 48, 64], 2.2, 1.1, Some(DType::BFloat16), 9624).unwrap();
+    let target =
+        MxArray::random_normal_seeded(&[1, 64, 64], 0.0, 0.5, Some(DType::BFloat16), 9625).unwrap();
+    let img_shapes = [(8usize, 8usize)];
+    let mut mask_cond = vec![false; 64];
+    mask_cond.extend(std::iter::repeat_n(true, 16));
+    let mut mask_neg = vec![false; 48];
+    mask_neg.extend(std::iter::repeat_n(true, 16));
+
+    let mut kv_cond = sage_model
+        .prefill_prefix(&enc_a, None, &img_shapes, &mask_cond)
+        .unwrap();
+    let kv_cond_new = sage_model
+        .prefill_prefix(&enc_b, None, &img_shapes, &mask_cond)
+        .unwrap();
+    let mut kv_neg = sage_model
+        .prefill_prefix(&enc_neg_a, None, &img_shapes, &mask_neg)
+        .unwrap();
+    let kv_neg_new = sage_model
+        .prefill_prefix(&enc_neg_b, None, &img_shapes, &mask_neg)
+        .unwrap();
+
+    // Synthesize strongly distinct same-shape `(K, V)` replacement tensors so the mutated
+    // prefix has a large, unmistakable effect on attention output.
+    let rep_cond_k = MxArray::random_normal_seeded(
+        &[1, num_heads, 64, head_dim],
+        3.0,
+        2.0,
+        Some(DType::BFloat16),
+        9631,
+    )
+    .unwrap();
+    let rep_cond_v = MxArray::random_normal_seeded(
+        &[1, num_heads, 64, head_dim],
+        -3.0,
+        2.0,
+        Some(DType::BFloat16),
+        9632,
+    )
+    .unwrap();
+    let rep_neg_k = MxArray::random_normal_seeded(
+        &[1, num_heads, 48, head_dim],
+        -2.5,
+        2.0,
+        Some(DType::BFloat16),
+        9633,
+    )
+    .unwrap();
+    let rep_neg_v = MxArray::random_normal_seeded(
+        &[1, num_heads, 48, head_dim],
+        3.5,
+        2.0,
+        Some(DType::BFloat16),
+        9634,
+    )
+    .unwrap();
+
+    let sm_sage = sage_model.prepare_step_modulation(0.55).unwrap();
+    let target_emb_sage = sage_model.project_image_latents(&target).unwrap();
+    let sm_bf16 = bf16_ref_model.prepare_step_modulation(0.55).unwrap();
+    let target_emb_bf16 = bf16_ref_model.project_image_latents(&target).unwrap();
+
+    // Baseline outputs BEFORE mutation (using original `enc_a` / `enc_neg_a` prefixes).
+    let stale_b1 = to_f32(
+        &sage_model
+            .forward_step_cached(&target, &sm_sage, &kv_cond)
+            .unwrap(),
+    );
+    let (stale_cfg_c_arr, stale_cfg_n_arr) = sage_model
+        .forward_cached_step_batched_cfg(&target_emb_sage, &sm_sage, &kv_cond, &kv_neg)
+        .unwrap();
+    let stale_cfg_c = to_f32(&stale_cfg_c_arr);
+    let stale_cfg_n = to_f32(&stale_cfg_n_arr);
+
+    // Reference BF16 outputs conditioned on the NEW replacement `(K, V)` tensors.
+    let mut kv_cond_bf16_ref = bf16_ref_model
+        .prefill_prefix(&enc_b, None, &img_shapes, &mask_cond)
+        .unwrap();
+    kv_cond_bf16_ref.layers[0] = (rep_cond_k.clone(), rep_cond_v.clone());
+    let mut kv_neg_bf16_ref = bf16_ref_model
+        .prefill_prefix(&enc_neg_b, None, &img_shapes, &mask_neg)
+        .unwrap();
+    kv_neg_bf16_ref.layers[0] = (rep_neg_k.clone(), rep_neg_v.clone());
+
+    let ref_new_b1 = to_f32(
+        &bf16_ref_model
+            .forward_step_cached(&target, &sm_bf16, &kv_cond_bf16_ref)
+            .unwrap(),
+    );
+    let (ref_new_cfg_c_arr, ref_new_cfg_n_arr) = bf16_ref_model
+        .forward_cached_step_batched_cfg(
+            &target_emb_bf16,
+            &sm_bf16,
+            &kv_cond_bf16_ref,
+            &kv_neg_bf16_ref,
+        )
+        .unwrap();
+    let ref_new_cfg_c = to_f32(&ref_new_cfg_c_arr);
+    let ref_new_cfg_n = to_f32(&ref_new_cfg_n_arr);
+
+    // Sanity-check that the replacement prefix meaningfully changes the output.
+    let stale_vs_new_b1 = rel_l2(&stale_b1, &ref_new_b1);
+    let stale_vs_new_cfg_c = rel_l2(&stale_cfg_c, &ref_new_cfg_c);
+    let stale_vs_new_cfg_n = rel_l2(&stale_cfg_n, &ref_new_cfg_n);
+    assert!(
+        stale_vs_new_b1 > 0.05 && stale_vs_new_cfg_c > 0.05 && stale_vs_new_cfg_n > 0.05,
+        "test setup must produce distinct prefix outputs (b1={stale_vs_new_b1:.4}, cfg_c={stale_vs_new_cfg_c:.4}, cfg_n={stale_vs_new_cfg_n:.4})"
+    );
+
+    // Mutate `kv_cond.layers[0]` in-place (same shape, different `(k, v)` handles).
+    // `kv_cond` still holds its stale `cuda_sage_layers` from `enc_a`, which MUST be detected
+    // via pointer identity so `forward_step_cached` and `forward_cached_step_batched_cfg`
+    // fall back to BF16 Split-KV SDPA using the updated `(rep_cond_k, rep_cond_v)`.
+    kv_cond.layers[0] = (rep_cond_k, rep_cond_v);
+
+    let mut_b1 = to_f32(
+        &sage_model
+            .forward_step_cached(&target, &sm_sage, &kv_cond)
+            .unwrap(),
+    );
+    let (mut_cfg_c_arr, mut_cfg_n_unchanged_arr) = sage_model
+        .forward_cached_step_batched_cfg(&target_emb_sage, &sm_sage, &kv_cond, &kv_neg)
+        .unwrap();
+    let mut_cfg_c = to_f32(&mut_cfg_c_arr);
+    let mut_cfg_n_unchanged = to_f32(&mut_cfg_n_unchanged_arr);
+
+    let rl2_b1_new = rel_l2(&mut_b1, &ref_new_b1);
+    let rl2_b1_stale = rel_l2(&mut_b1, &stale_b1);
+    let (_, _, cos_b1_new) = diff_stats(&mut_b1, &ref_new_b1);
+    assert!(
+        rl2_b1_new < 0.05 && cos_b1_new > 0.995 && rl2_b1_new < rl2_b1_stale * 0.25,
+        "B=1 forward_step_cached read stale Sage KV after in-place mutation: \
+         vs_new={rl2_b1_new:.5} (cos={cos_b1_new:.6}), vs_stale={rl2_b1_stale:.5}"
+    );
+
+    let rl2_cfg_c_new = rel_l2(&mut_cfg_c, &ref_new_cfg_c);
+    let rl2_cfg_c_stale = rel_l2(&mut_cfg_c, &stale_cfg_c);
+    let (_, _, cos_cfg_c_new) = diff_stats(&mut_cfg_c, &ref_new_cfg_c);
+    assert!(
+        rl2_cfg_c_new < 0.05 && cos_cfg_c_new > 0.995 && rl2_cfg_c_new < rl2_cfg_c_stale * 0.25,
+        "B=2 CFG cond read stale Sage KV after in-place mutation: \
+         vs_new={rl2_cfg_c_new:.5} (cos={cos_cfg_c_new:.6}), vs_stale={rl2_cfg_c_stale:.5}"
+    );
+    assert!(
+        rel_l2(&mut_cfg_n_unchanged, &stale_cfg_n) < 0.05,
+        "unmutated neg branch should still match its original prefix"
+    );
+
+    // Now also mutate `kv_neg.layers[0]` in-place and verify CFG neg reflects the NEW prefix too.
+    kv_neg.layers[0] = (rep_neg_k, rep_neg_v);
+    let (_mut_cfg_c2_arr, mut_cfg_n_arr) = sage_model
+        .forward_cached_step_batched_cfg(&target_emb_sage, &sm_sage, &kv_cond, &kv_neg)
+        .unwrap();
+    let mut_cfg_n = to_f32(&mut_cfg_n_arr);
+    let rl2_cfg_n_new = rel_l2(&mut_cfg_n, &ref_new_cfg_n);
+    let rl2_cfg_n_stale = rel_l2(&mut_cfg_n, &stale_cfg_n);
+    let (_, _, cos_cfg_n_new) = diff_stats(&mut_cfg_n, &ref_new_cfg_n);
+    assert!(
+        rl2_cfg_n_new < 0.05 && cos_cfg_n_new > 0.995 && rl2_cfg_n_new < rl2_cfg_n_stale * 0.25,
+        "B=2 CFG neg read stale Sage KV after in-place mutation: \
+         vs_new={rl2_cfg_n_new:.5} (cos={cos_cfg_n_new:.6}), vs_stale={rl2_cfg_n_stale:.5}"
+    );
+
+    // Also verify mutating `kv_cond.layers[0]` to a fresh `prefill_prefix` layer matches it.
+    kv_cond.layers[0] = kv_cond_new.layers[0].clone();
+    let out_fresh_prefill = to_f32(
+        &sage_model
+            .forward_step_cached(&target, &sm_sage, &kv_cond_new)
+            .unwrap(),
+    );
+    let out_mut_to_fresh = to_f32(
+        &sage_model
+            .forward_step_cached(&target, &sm_sage, &kv_cond)
+            .unwrap(),
+    );
+    let rl2_fresh = rel_l2(&out_mut_to_fresh, &out_fresh_prefill);
+    assert!(
+        rl2_fresh < 0.05,
+        "mutated layer matching fresh prefill_prefix diverged: rel_l2={rl2_fresh:.5}"
+    );
+    let _ = kv_neg_new;
+}
+
+#[test]
+fn test_cuda_mxfp8_proj_works_under_force_non_nax_and_fast_disabled() {
+    if !cuda_ops_available() || !unsafe { mlx_sys::mlx_qwen_image_21_cuda_mxfp8_supported() } {
+        eprintln!("skipping CUDA MXFP8 test: SM >= 10 MXFP8 not supported on this device");
+        return;
+    }
+
+    let _env_lock = QWEN_21_CUDA_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _fast_on = Qwen21EnvVarGuard::set("MLX_QWEN_IMAGE_CUDA_FAST", "1");
+    let _mxfp8_on = Qwen21EnvVarGuard::set("MLX_QWEN_IMAGE_CUDA_MXFP8", "1");
+
+    let cfg = QwenImage21TransformerConfig {
+        in_channels: 64,
+        out_channels: 64,
+        patch_size: 1,
+        num_layers: 1,
+        num_attention_heads: 32,
+        attention_head_dim: 128,
+        context_in_dim: 64,
+        mlp_ratio: 1,
+        axes_dims_rope: [16, 56, 56],
+        eps: 1e-6,
+        causal_condition: true,
+    };
+    let inner = cfg.inner_dim() as usize; // 4096
+    let mlp_h = 128usize; // 128-aligned for Blackwell MXFP8 SwiGLU
+    let head_dim = cfg.attention_head_dim as i64;
+    let num_heads = cfg.num_attention_heads as i64;
+
+    let make_mxfp8_pair = |n: usize, k: usize, seed: u64| -> (DiT21Proj, DiT21Proj) {
+        let scale = 0.0005 / ((k as f32) / 4096.0).sqrt().max(0.25);
+        let (w_u32, scales_f16, w_deq_bf16) = make_sym_q8_weight(n, k, seed, scale);
+        let mxfp8 = DiT21Proj::try_repack_q8_cuda_mxfp8(&w_u32, &scales_f16, false)
+            .unwrap()
+            .expect("SM >= 10 must repack Q8_0 to CudaMxfp8");
+        assert!(mxfp8.is_cuda_mxfp8());
+        let dense = DiT21Proj::from_linear(Linear::from_weights(&w_deq_bf16, None).unwrap());
+        (mxfp8, dense)
+    };
+    let make_dense_bf16 = |rows: i64, cols: i64, seed: f32| -> DiT21Proj {
+        let w = make_f32_mat(rows, cols, seed, 0.02)
+            .astype(DType::BFloat16)
+            .unwrap();
+        DiT21Proj::from_linear(Linear::from_weights(&w, None).unwrap())
+    };
+    let make_norm_bf16 = |dim: i64, seed: f32| -> RMSNorm {
+        let w = make_f32_vec(dim, seed, 0.1, 1.0)
+            .astype(DType::BFloat16)
+            .unwrap();
+        RMSNorm::from_weight(&w, Some(cfg.eps)).unwrap()
+    };
+
+    let (qkv_mx, qkv_dense) = make_mxfp8_pair(inner * 3, inner, 9701);
+    let (out_mx, out_dense) = make_mxfp8_pair(inner, inner, 9702);
+    // Concatenated `[2 * mlp_h, inner]` gate+up weight for `FusedMxfp8`, sliced into split dense gate/up.
+    let (gu_w_u32, gu_s_f16, gu_deq_bf16) = make_sym_q8_weight(mlp_h * 2, inner, 9703, 0.0005);
+    let gu_mx = DiT21Proj::try_repack_q8_cuda_mxfp8(&gu_w_u32, &gu_s_f16, false)
+        .unwrap()
+        .expect("SM >= 10 must repack fused gate+up Q8_0 to CudaMxfp8");
+    let gate_dense = DiT21Proj::from_linear(
+        Linear::from_weights(&gu_deq_bf16.slice_axis(0, 0, mlp_h as i64).unwrap(), None).unwrap(),
+    );
+    let up_dense = DiT21Proj::from_linear(
+        Linear::from_weights(
+            &gu_deq_bf16
+                .slice_axis(0, mlp_h as i64, (mlp_h * 2) as i64)
+                .unwrap(),
+            None,
+        )
+        .unwrap(),
+    );
+    let (down_mx, down_dense) = make_mxfp8_pair(inner, mlp_h, 9705);
+    let (standalone_mx, standalone_dense) = make_mxfp8_pair(256, inner, 9706);
+
+    let nq = make_norm_bf16(head_dim, 0.1);
+    let nk = make_norm_bf16(head_dim, 0.2);
+
+    let mxfp8_block = QwenImage21TransformerBlock::new_fused_mxfp8(
+        num_heads,
+        head_dim,
+        cfg.eps as f32,
+        DiT21QkvProj::Fused(qkv_mx),
+        RMSNorm::from_weight(nq.weight(), Some(cfg.eps)).unwrap(),
+        RMSNorm::from_weight(nk.weight(), Some(cfg.eps)).unwrap(),
+        out_mx,
+        gu_mx,
+        mlp_h as i64,
+        down_mx,
+    );
+    let dense_block = QwenImage21TransformerBlock::new(
+        num_heads,
+        head_dim,
+        cfg.eps as f32,
+        DiT21QkvProj::Fused(qkv_dense),
+        nq,
+        nk,
+        out_dense,
+        gate_dense,
+        up_dense,
+        down_dense,
+    );
+
+    let text_norm_w = make_f32_vec(64, 0.5, 0.1, 0.0)
+        .astype(DType::BFloat16)
+        .unwrap();
+    let cfg_eps = cfg.eps;
+    let make_txt_in = || {
+        QwenImage21TextProjection::new(
+            &text_norm_w,
+            make_dense_bf16(inner as i64, 64, 0.3),
+            make_dense_bf16(inner as i64, inner as i64, 0.4),
+            cfg_eps,
+        )
+        .unwrap()
+    };
+
+    let mxfp8_model = QwenImage21Transformer::new(
+        cfg.clone(),
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        make_dense_bf16(inner as i64, 256, 0.5),
+        make_dense_bf16(inner as i64, inner as i64, 0.6),
+        make_dense_bf16((inner * 4) as i64, inner as i64, 0.7),
+        vec![mxfp8_block],
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        make_dense_bf16(64, inner as i64, 0.9),
+    )
+    .unwrap()
+    .with_force_non_nax(false);
+    assert!(mxfp8_model.is_using_cuda_mxfp8());
+
+    let dense_model = QwenImage21Transformer::new(
+        cfg,
+        DType::BFloat16,
+        make_dense_bf16(inner as i64, 64, 0.1),
+        make_txt_in(),
+        make_dense_bf16(inner as i64, 256, 0.5),
+        make_dense_bf16(inner as i64, inner as i64, 0.6),
+        make_dense_bf16((inner * 4) as i64, inner as i64, 0.7),
+        vec![dense_block],
+        make_dense_bf16(inner as i64, inner as i64, 0.8),
+        make_dense_bf16(64, inner as i64, 0.9),
+    )
+    .unwrap()
+    .with_force_non_nax(true);
+
+    let enc =
+        MxArray::random_normal_seeded(&[1, 48, 64], 0.0, 0.5, Some(DType::BFloat16), 9721).unwrap();
+    let target =
+        MxArray::random_normal_seeded(&[1, 64, 64], 0.0, 0.5, Some(DType::BFloat16), 9722).unwrap();
+    let img_shapes = [(8usize, 8usize)];
+    let mut mask = vec![false; 48];
+    mask.extend(std::iter::repeat_n(true, 16));
+
+    let kv_dense = dense_model
+        .prefill_prefix(&enc, None, &img_shapes, &mask)
+        .unwrap();
+    let sm_dense = dense_model.prepare_step_modulation(0.55).unwrap();
+    let dense_out = to_f32(
+        &dense_model
+            .forward_step_cached(&target, &sm_dense, &kv_dense)
+            .unwrap(),
+    );
+
+    let check_close = |tag: &str, got: &[f32], expected: &[f32]| {
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "{tag}: non-finite output"
+        );
+        let (max_d, mean_d, cos) = diff_stats(got, expected);
+        let rl2 = rel_l2(got, expected);
+        eprintln!(
+            "[cuda_mxfp8_consistency] {tag}: rel_l2={rl2:.5} max_diff={max_d:.5} mean={mean_d:.5} cos={cos:.6}"
+        );
+        assert!(
+            rl2 < 0.12 && cos > 0.99,
+            "{tag} diverged from dense BF16 reference: rel_l2={rl2:.5}, max_diff={max_d:.5}, cos={cos:.6}"
+        );
+    };
+
+    // 1. Default fast MXFP8 chain (`force_non_nax = false`, `CUDA_FAST=1`, `CUDA_MXFP8=1`).
+    {
+        let kv = mxfp8_model
+            .prefill_prefix(&enc, None, &img_shapes, &mask)
+            .unwrap();
+        let sm = mxfp8_model.prepare_step_modulation(0.55).unwrap();
+        let out = to_f32(&mxfp8_model.forward_step_cached(&target, &sm, &kv).unwrap());
+        check_close("fast MXFP8 chain", &out, &dense_out);
+    }
+
+    // 2. `with_force_non_nax(true)` on a loaded `CudaMxfp8` model must bypass the fast chain,
+    //    skip Sage prefix allocation, and still execute `CudaMxfp8` projections cleanly.
+    let mxfp8_non_nax = mxfp8_model.with_force_non_nax(true);
+    assert_eq!(mxfp8_non_nax.estimate_cuda_sage_prefix_cache_bytes(48), 0);
+    {
+        let kv = mxfp8_non_nax
+            .prefill_prefix(&enc, None, &img_shapes, &mask)
+            .expect("CudaMxfp8 prefill_prefix must succeed under with_force_non_nax(true)");
+        let sm = mxfp8_non_nax.prepare_step_modulation(0.55).unwrap();
+        let out = to_f32(
+            &mxfp8_non_nax.forward_step_cached(&target, &sm, &kv).expect(
+                "CudaMxfp8 forward_step_cached must succeed under with_force_non_nax(true)",
+            ),
+        );
+        check_close("with_force_non_nax(true)", &out, &dense_out);
+    }
+
+    // 3. Disabling `MLX_QWEN_IMAGE_CUDA_FAST=0` and `MLX_QWEN_IMAGE_CUDA_MXFP8=0` AFTER weights
+    //    are already loaded as `CudaMxfp8` must NOT break `DiT21Proj::CudaMxfp8::forward` or
+    //    `forward_step_cached` (the loaded weights only exist in MXFP8 format).
+    let _fast_off = Qwen21EnvVarGuard::set("MLX_QWEN_IMAGE_CUDA_FAST", "0");
+    let _mxfp8_off = Qwen21EnvVarGuard::set("MLX_QWEN_IMAGE_CUDA_MXFP8", "0");
+    {
+        let x_3d = MxArray::random_normal_seeded(
+            &[1, 17, inner as i64],
+            0.0,
+            0.5,
+            Some(DType::BFloat16),
+            9731,
+        )
+        .unwrap();
+        let y_mx =
+            to_f32(&standalone_mx.forward(&x_3d).expect(
+                "DiT21Proj::CudaMxfp8::forward must succeed with MLX_QWEN_IMAGE_CUDA_FAST=0",
+            ));
+        let y_ref = to_f32(&standalone_dense.forward(&x_3d).unwrap());
+        check_close("DiT21Proj::CudaMxfp8::forward (CUDA_FAST=0)", &y_mx, &y_ref);
+
+        let kv = mxfp8_non_nax
+            .prefill_prefix(&enc, None, &img_shapes, &mask)
+            .expect("CudaMxfp8 prefill_prefix must succeed with MLX_QWEN_IMAGE_CUDA_FAST=0");
+        let sm = mxfp8_non_nax.prepare_step_modulation(0.55).unwrap();
+        let out = to_f32(
+            &mxfp8_non_nax.forward_step_cached(&target, &sm, &kv).expect(
+                "CudaMxfp8 forward_step_cached must succeed with MLX_QWEN_IMAGE_CUDA_FAST=0",
+            ),
+        );
+        check_close(
+            "forward_step_cached (CUDA_FAST=0, force_non_nax=true)",
+            &out,
+            &dense_out,
+        );
+
+        let mxfp8_fast_flag_false = mxfp8_non_nax.with_force_non_nax(false);
+        let out_b = to_f32(
+            &mxfp8_fast_flag_false
+                .forward_step_cached(&target, &sm, &kv)
+                .expect("CudaMxfp8 forward_step_cached must succeed with CUDA_FAST=0 & force_non_nax=false"),
+        );
+        check_close(
+            "forward_step_cached (CUDA_FAST=0, force_non_nax=false)",
+            &out_b,
+            &dense_out,
+        );
+    }
+}
+
 // ============================================================================
 // 4. `qwen3_vl` Fused `mlx_qwen_image_21_lm_qk_norm_mrope` Parity Test
 // ============================================================================
@@ -1127,16 +2525,15 @@ fn test_qwen3_vl_fused_lm_qk_norm_mrope_parity() {
 #[test]
 #[ignore]
 fn test_real_vae_21_rgba_256_encode_decode_smoke() {
-    let vae_dir = PathBuf::from("/Volumes/P4510/.cache/models/qwen-image-2.1/vae");
-    let vae_path = vae_dir.join("diffusion_pytorch_model.safetensors");
-    let cfg_path = vae_dir.join("config.json");
-    if !vae_path.exists() {
+    let Some(vae_path) =
+        find_qwen_image_21_model_path("qwen-image-2.1/vae/diffusion_pytorch_model.safetensors")
+    else {
         eprintln!(
-            "skipping real VAE 2.1 test: {} not found",
-            vae_path.display()
+            "skipping real VAE 2.1 test: qwen-image-2.1/vae/diffusion_pytorch_model.safetensors not found"
         );
         return;
-    }
+    };
+    let cfg_path = vae_path.parent().unwrap().join("config.json");
 
     assert!(
         is_qwen_image_21_vae_safetensors(&vae_path).unwrap(),
@@ -1273,15 +2670,14 @@ fn test_real_vae_21_rgba_256_encode_decode_smoke() {
 #[test]
 #[ignore]
 fn test_real_dit_21_q8_0_nax_vs_non_nax_1024_smoke() {
-    let gguf_path =
-        PathBuf::from("/Volumes/P4510/.cache/models/qwen-image-2.1-gguf/qwen-image-2.1-Q8_0.gguf");
-    if !gguf_path.exists() {
+    let Some(gguf_path) =
+        find_qwen_image_21_model_path("qwen-image-2.1-gguf/qwen-image-2.1-Q8_0.gguf")
+    else {
         eprintln!(
-            "skipping real DiT 2.1 Q8_0 test: {} not found",
-            gguf_path.display()
+            "skipping real DiT 2.1 Q8_0 test: qwen-image-2.1-gguf/qwen-image-2.1-Q8_0.gguf not found"
         );
         return;
-    }
+    };
 
     assert!(
         is_qwen_image_21_transformer_gguf(&gguf_path).unwrap(),
@@ -1551,9 +2947,10 @@ fn test_pipeline_21_prompt_formatting_and_drop_prefix() {
     let _ = std::fs::remove_dir_all(&tmp);
 
     // If the real Qwen3-VL processor tokenizer is present, verify the exact 14-token drop count.
-    let real_tok_dir = Path::new("/Volumes/P4510/.cache/models/qwen-image-2.1/processor");
-    if real_tok_dir.is_dir() {
-        let tok = load_hf_tokenizer_from_dir(real_tok_dir).unwrap();
+    if let Some(real_tok_dir) = find_qwen_image_21_model_path("qwen-image-2.1/processor")
+        && real_tok_dir.is_dir()
+    {
+        let tok = load_hf_tokenizer_from_dir(&real_tok_dir).unwrap();
         let drop_prefix = compute_drop_prefix_21(&tok).unwrap();
         assert_eq!(
             drop_prefix, 14,
@@ -2461,41 +3858,37 @@ fn test_edit_preflight_rejects_over_128mp_before_decode_in_v21_and_v1() {
 // ============================================================================
 
 fn real_qwen_image_21_config(with_mmproj: bool) -> Option<QwenImagePipelineConfig> {
-    let transformer_path =
-        PathBuf::from("/Volumes/P4510/.cache/models/qwen-image-2.1-gguf/qwen-image-2.1-Q8_0.gguf");
-    let text_encoder_path = PathBuf::from(
-        "/Volumes/P4510/.cache/models/qwen3-vl-8b-instruct-gguf/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf",
-    );
-    let mmproj_path =
-        PathBuf::from("/Volumes/P4510/.cache/models/qwen3-vl-8b-instruct-gguf/mmproj-BF16.gguf");
-    let vae_path = PathBuf::from(
-        "/Volumes/P4510/.cache/models/qwen-image-2.1/vae/diffusion_pytorch_model.safetensors",
-    );
-    let tokenizer_dir = PathBuf::from("/Volumes/P4510/.cache/models/qwen-image-2.1/processor");
+    for root in candidate_qwen_image_21_models_dirs() {
+        let transformer_path = root.join("qwen-image-2.1-gguf/qwen-image-2.1-Q8_0.gguf");
+        let text_encoder_path =
+            root.join("qwen3-vl-8b-instruct-gguf/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf");
+        let mmproj_path = root.join("qwen3-vl-8b-instruct-gguf/mmproj-BF16.gguf");
+        let vae_path = root.join("qwen-image-2.1/vae/diffusion_pytorch_model.safetensors");
+        let tokenizer_dir = root.join("qwen-image-2.1/processor");
 
-    if !transformer_path.is_file()
-        || !text_encoder_path.is_file()
-        || !vae_path.is_file()
-        || !tokenizer_dir.is_dir()
-        || (with_mmproj && !mmproj_path.is_file())
-    {
-        return None;
+        if transformer_path.is_file()
+            && text_encoder_path.is_file()
+            && vae_path.is_file()
+            && tokenizer_dir.is_dir()
+            && (!with_mmproj || mmproj_path.is_file())
+        {
+            return Some(QwenImagePipelineConfig {
+                transformer_path,
+                text_encoder_path,
+                mmproj_path: with_mmproj.then_some(mmproj_path),
+                vae_path,
+                tokenizer_dir,
+                lora_path: None,
+                lora_strength: 1.0,
+                lightning: false,
+                offload: false,
+                transformer_config_path: None,
+                vae_config_path: None,
+                scheduler_config_path: None,
+            });
+        }
     }
-
-    Some(QwenImagePipelineConfig {
-        transformer_path,
-        text_encoder_path,
-        mmproj_path: with_mmproj.then_some(mmproj_path),
-        vae_path,
-        tokenizer_dir,
-        lora_path: None,
-        lora_strength: 1.0,
-        lightning: false,
-        offload: false,
-        transformer_config_path: None,
-        vae_config_path: None,
-        scheduler_config_path: None,
-    })
+    None
 }
 
 fn assert_non_degenerate_rgb(img: &image::RgbImage, label: &str) {
@@ -2545,9 +3938,7 @@ fn test_real_qwen_image_21_t2i_e2e() {
         })
         .unwrap();
 
-    let out_path = PathBuf::from(
-        "/Users/brooklyn/.gemini/antigravity-cli/brain/626e9431-dc03-4482-91b7-9c906520284f/scratch/t2i_test.png",
-    );
+    let out_path = qwen_image_21_out_dir().join("t2i_test.png");
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
@@ -2601,9 +3992,7 @@ fn test_real_qwen_image_21_rgba_e2e() {
         })
         .unwrap();
 
-    let out_path = PathBuf::from(
-        "/Users/brooklyn/.gemini/antigravity-cli/brain/626e9431-dc03-4482-91b7-9c906520284f/scratch/rgba_test.png",
-    );
+    let out_path = qwen_image_21_out_dir().join("rgba_test.png");
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
@@ -2658,9 +4047,7 @@ fn test_real_qwen_image_21_edit_e2e() {
         return;
     };
 
-    let t2i_path = PathBuf::from(
-        "/Users/brooklyn/.gemini/antigravity-cli/brain/626e9431-dc03-4482-91b7-9c906520284f/scratch/t2i_test.png",
-    );
+    let t2i_path = qwen_image_21_out_dir().join("t2i_test.png");
     let input_png = if t2i_path.is_file() {
         std::fs::read(&t2i_path).unwrap()
     } else {
@@ -2703,9 +4090,7 @@ fn test_real_qwen_image_21_edit_e2e() {
         })
         .unwrap();
 
-    let out_path = PathBuf::from(
-        "/Users/brooklyn/.gemini/antigravity-cli/brain/626e9431-dc03-4482-91b7-9c906520284f/scratch/edit_test.png",
-    );
+    let out_path = qwen_image_21_out_dir().join("edit_test.png");
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }

@@ -7,9 +7,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import type { CatalogGpuInfo } from '@mlx-node/agent/catalog';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { probeHostGpu } from '../src/api/handlers/host.js';
+import { createHostGpuCache, HOST_GPU_RETRY_MS } from '../src/runtime.js';
 
 describe('probeHostGpu child env', () => {
   let dir: string;
@@ -53,5 +55,84 @@ describe('probeHostGpu child env', () => {
 
   it('sets no runtime env outside a packaged Windows app', async () => {
     expect(await probeEnv({})).toEqual({ headers: null, cudaHome: null, cudaPath: 'C:\\toolkit', sdpa: null });
+  });
+});
+
+describe('createHostGpuCache', () => {
+  const cudaGpu: CatalogGpuInfo = {
+    backend: 'cuda',
+    totalMemoryBytes: 24 * 1024 ** 3,
+    isUnifiedMemory: false,
+  };
+
+  it('deduplicates concurrent in-flight probes into one call', async () => {
+    let resolveProbe!: (value: CatalogGpuInfo | undefined) => void;
+    const probe = vi.fn(
+      () =>
+        new Promise<CatalogGpuInfo | undefined>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    const getGpu = createHostGpuCache(probe);
+
+    const first = getGpu();
+    const second = getGpu();
+    expect(first).toBe(second);
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    resolveProbe(cudaGpu);
+    await expect(Promise.all([first, second])).resolves.toEqual([cudaGpu, cudaGpu]);
+  });
+
+  it('retries failed and undefined probes after the cooldown and recovers with valid bytes', async () => {
+    let clock = 1_000;
+    const probe = vi
+      .fn<() => Promise<CatalogGpuInfo | undefined>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('probe timed out'))
+      .mockResolvedValueOnce(cudaGpu);
+    const getGpu = createHostGpuCache(probe, { now: () => clock });
+
+    // First probe returns undefined -> suppressed during cooldown.
+    expect(await getGpu()).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    clock += HOST_GPU_RETRY_MS - 1;
+    expect(await getGpu()).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    // Cooldown elapsed -> retries, rejects -> suppressed during next cooldown.
+    clock += 1;
+    expect(await getGpu()).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(2);
+
+    clock += HOST_GPU_RETRY_MS - 1;
+    expect(await getGpu()).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(2);
+
+    // Second cooldown elapsed -> retries and recovers with valid VRAM bytes.
+    clock += 1;
+    expect(await getGpu()).toEqual(cudaGpu);
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    // Once succeeded, stays cached permanently even after another cooldown window.
+    clock += HOST_GPU_RETRY_MS * 10;
+    expect(await getGpu()).toEqual(cudaGpu);
+    expect(probe).toHaveBeenCalledTimes(3);
+  });
+
+  it('stops retrying after abort', async () => {
+    let clock = 0;
+    const controller = new AbortController();
+    const probe = vi.fn<() => Promise<CatalogGpuInfo | undefined>>().mockResolvedValue(undefined);
+    const getGpu = createHostGpuCache(probe, { now: () => clock, signal: controller.signal });
+
+    expect(await getGpu()).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    controller.abort();
+    clock += HOST_GPU_RETRY_MS * 2;
+    expect(await getGpu()).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(1);
   });
 });

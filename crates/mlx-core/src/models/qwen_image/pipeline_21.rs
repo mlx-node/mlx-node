@@ -51,11 +51,28 @@ use super::run::{
 use super::scheduler::FlowMatchEulerDiscreteScheduler;
 use super::transformer_21::{
     PreparedUncachedContext21, QwenImage21PrefixKvCache, QwenImage21Transformer,
+    qwen_image_cuda_fast_enabled,
 };
 use super::vae_21::{
     AutoencoderKLQwenImage21, QwenImage21VaeConfig, is_qwen_image_21_vae_safetensors,
     pack_latents_21_nhwc, unpack_latents_21_nhwc,
 };
+
+/// Disable MLX CUDA Graph capture across dynamic-shape Qwen-Image 2.1 GPU stages
+/// (VLM/image encode, DiT denoising, VAE decode) unless explicitly opted in via
+/// `MLX_QWEN_IMAGE_CUDA_GRAPHS=1` or disabled via `MLX_QWEN_IMAGE_CUDA_FAST=0`.
+fn acquire_qwen_image_cuda_graphs_guard() -> Option<crate::accelerator::CudaGraphsGuard> {
+    if !qwen_image_cuda_fast_enabled() {
+        return None;
+    }
+    if let Ok(val) = std::env::var("MLX_QWEN_IMAGE_CUDA_GRAPHS") {
+        let trimmed = val.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return None;
+        }
+    }
+    Some(crate::accelerator::CudaGraphsGuard::disable_for_prefill())
+}
 
 /// Official `diffusers` `QwenImage21Pipeline` system prompt.
 pub const QWEN_21_SYSTEM_PROMPT: &str = "Comprehend and analyze the provided prompt.";
@@ -343,8 +360,8 @@ pub fn vae_21_nhwc_to_rgba(img_nhwc: &MxArray) -> Result<RgbaImage> {
     }
 
     // `mlx_qwen_image_to_rgb_u8` operates purely elementwise over `x.size()`, so it handles
-    // `[1, H, W, 4]` RGBA directly in one fused Metal dispatch.
-    let metal_u8 = if crate::accelerator::metal_ops_available() {
+    // `[1, H, W, 4]` RGBA directly in one fused Metal/CUDA dispatch.
+    let gpu_u8 = if crate::accelerator::metal_ops_available() || qwen_image_cuda_fast_enabled() {
         // SAFETY: `img_nhwc` is a live `MxArray` handle; C++ validates dtype and returns null on miss.
         let handle = unsafe { sys::mlx_qwen_image_to_rgb_u8(img_nhwc.as_raw_ptr().cast_const()) };
         if !handle.is_null() {
@@ -355,7 +372,7 @@ pub fn vae_21_nhwc_to_rgba(img_nhwc: &MxArray) -> Result<RgbaImage> {
     } else {
         None
     };
-    let u8_img = match metal_u8 {
+    let u8_img = match gpu_u8 {
         Some(arr) => arr,
         None => {
             let f32_img = if img_nhwc.dtype()? == DType::Float32 {
@@ -1011,13 +1028,25 @@ fn denoise_latents_21(
         DType::Float32 => 4,
         _ => 2,
     };
-    let kv_bytes = estimate_prefix_kv_cache_bytes(
+    let bf16_kv_bytes = estimate_prefix_kv_cache_bytes(
         pos_prefix_tokens,
         neg_prefix_tokens,
         transformer.num_layers(),
         usize::try_from(cfg.inner_dim()).unwrap_or(0),
         elem_bytes,
     );
+    let cfg_batch: i64 = if neg_prompt.is_some() { 2 } else { 1 };
+    let sage_kv_bytes = (transformer.estimate_cuda_sage_prefix_cache_bytes_for_shape(
+        pos_prefix_tokens,
+        target_seq_len,
+        cfg_batch,
+    ) as u64)
+        .saturating_add(transformer.estimate_cuda_sage_prefix_cache_bytes_for_shape(
+            neg_prefix_tokens,
+            target_seq_len,
+            cfg_batch,
+        ) as u64);
+    let kv_bytes = bf16_kv_bytes.saturating_add(sage_kv_bytes);
     let mem_limit = crate::array::memory::memory_limit_bytes();
     let active_bytes = crate::array::memory::active_memory_bytes();
     let kv_fits_budget = should_use_prefix_kv_cache(kv_bytes, mem_limit, active_bytes);
@@ -1446,6 +1475,14 @@ impl QwenImage21Pipeline {
         )?
         .unwrap_or_default();
 
+        if crate::accelerator::cuda_ops_available() {
+            // SAFETY: idempotent CUDA default-mempool configuration keeping `ReleaseThreshold = UINT64_MAX`
+            // so Windows WDDM keeps freed pool blocks warm across load -> encode -> denoise -> decode.
+            unsafe {
+                sys::mlx_cuda_configure_mempool_for_inference();
+            }
+        }
+
         let (wired, text_encoder, vae, transformer, transformer_identity) = if config.offload {
             info!(
                 "Initialized QwenImage21Pipeline in sequential offload mode (mmproj={}, drop_prefix={})",
@@ -1693,6 +1730,13 @@ impl QwenImage21Pipeline {
         run.check()?;
 
         let _wired_guard = self.acquire_wired_guard();
+        let _cuda_graphs_guard = acquire_qwen_image_cuda_graphs_guard();
+        if crate::accelerator::cuda_ops_available() {
+            // SAFETY: idempotent CUDA default-mempool configuration (safe no-op off CUDA).
+            unsafe {
+                sys::mlx_cuda_configure_mempool_for_inference();
+            }
+        }
 
         let seed = params
             .seed
@@ -1829,7 +1873,9 @@ impl QwenImage21Pipeline {
         drop(latents);
         if self.config.offload {
             synchronize_and_clear_cache();
-        } else if !crate::accelerator::metal_ops_available() {
+        } else if !crate::accelerator::metal_ops_available()
+            && !crate::accelerator::cuda_ops_available()
+        {
             clear_cache();
         }
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -2028,6 +2074,13 @@ impl QwenImage21Pipeline {
         img_shapes.push((target_h_lat, target_w_lat));
 
         let _wired_guard = self.acquire_wired_guard();
+        let _cuda_graphs_guard = acquire_qwen_image_cuda_graphs_guard();
+        if crate::accelerator::cuda_ops_available() {
+            // SAFETY: idempotent CUDA default-mempool configuration (safe no-op off CUDA).
+            unsafe {
+                sys::mlx_cuda_configure_mempool_for_inference();
+            }
+        }
 
         let seed = params
             .seed
@@ -2061,7 +2114,9 @@ impl QwenImage21Pipeline {
         }
 
         // Stage 1a: VAE encode reference images -> packed `ref_latents`
-        let vae_sync_eval = self.config.offload || !crate::accelerator::supports_async_overlap();
+        let vae_sync_eval = self.config.offload
+            || !(crate::accelerator::supports_async_overlap()
+                || crate::accelerator::cuda_ops_available());
         let ref_latents = {
             let vae = self.ensure_vae()?;
             encode_reference_vae_latents_21(vae, &cond_images, vae_sync_eval)?
@@ -2201,7 +2256,9 @@ impl QwenImage21Pipeline {
         drop(latents);
         if self.config.offload {
             synchronize_and_clear_cache();
-        } else if !crate::accelerator::metal_ops_available() {
+        } else if !crate::accelerator::metal_ops_available()
+            && !crate::accelerator::cuda_ops_available()
+        {
             clear_cache();
         }
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;

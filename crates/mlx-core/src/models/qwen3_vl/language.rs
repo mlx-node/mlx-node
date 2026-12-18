@@ -150,9 +150,9 @@ pub fn compute_mrope_cos_sin(
     expand_mrope_half_to_full(&cos_half, &sin_half, target_dtype)
 }
 
-/// Try the 0-barrier fused Metal kernel `mlx_qwen_image_21_lm_qk_norm_mrope` that combines
+/// Try the 0-barrier fused Metal/CUDA kernel `mlx_qwen_image_21_lm_qk_norm_mrope` that combines
 /// split Q/K/V reshape, per-head QK-RMSNorm, half-split FP32 M-RoPE, and `[B, S, H, D] -> [B, H, S, D]`
-/// transpose into a single Metal dispatch.
+/// transpose into a single GPU dispatch.
 #[allow(clippy::too_many_arguments)]
 fn try_metal_lm_qk_norm_mrope(
     q: &MxArray,
@@ -167,7 +167,9 @@ fn try_metal_lm_qk_norm_mrope(
     head_dim: usize,
     eps: f32,
 ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
-    if !metal_ops_available() {
+    if !(metal_ops_available()
+        || crate::models::qwen_image::transformer_21::qwen_image_cuda_fast_enabled())
+    {
         return Ok(None);
     }
     let (Ok(h_q), Ok(h_kv), Ok(d)) = (
@@ -1262,7 +1264,10 @@ impl Qwen3VlEncoder {
                     flush_refs.push(k);
                     flush_refs.push(v);
                 }
-                MxArray::flush_graph_barrier_with_context(&flush_refs, "qwen3_vl_lm_pipeline")?;
+                MxArray::flush_single_stream_gpu_barrier_with_context(
+                    &flush_refs,
+                    "qwen3_vl_lm_pipeline",
+                )?;
                 flushed_kv_upto = captured_kv.len();
             }
         }
@@ -1300,7 +1305,10 @@ impl Qwen3VlEncoder {
                 flush_refs.push(k);
                 flush_refs.push(v);
             }
-            MxArray::flush_graph_barrier_with_context(&flush_refs, "qwen3_vl_lm_prefix_kv")?;
+            MxArray::flush_single_stream_gpu_barrier_with_context(
+                &flush_refs,
+                "qwen3_vl_lm_prefix_kv",
+            )?;
         }
 
         Ok((final_out, captured_kv))
@@ -1475,7 +1483,10 @@ impl Qwen3VlEncoder {
             eval_refs.push(ds);
         }
         if async_eval {
-            MxArray::flush_graph_barrier_with_context(&eval_refs, "qwen3_vl vision encode")?;
+            MxArray::flush_single_stream_gpu_barrier_with_context(
+                &eval_refs,
+                "qwen3_vl vision encode",
+            )?;
         } else {
             MxArray::eval_arrays_with_context(&eval_refs, "qwen3_vl vision encode")?;
             crate::array::memory::synchronize_checked("qwen3_vl vision encode")?;

@@ -7373,6 +7373,7 @@ bool mlx_qwen_image_joint_qkv_norm_rope(
   }
 }
 
+#if !defined(MLX_NODE_CUDA_ENABLED)
 mlx_array* mlx_qwen_image_bias_gelu_approx(
     const mlx_array* x,
     const mlx_array* bias) {
@@ -7397,6 +7398,7 @@ mlx_array* mlx_qwen_image_bias_gelu_approx(
     return nullptr;
   }
 }
+#endif  // !MLX_NODE_CUDA_ENABLED
 
 bool mlx_qwen_image_vision_qkv_rope_split(
     const mlx_array* qkv,
@@ -7737,6 +7739,7 @@ mlx_array* mlx_qwen_image_conv2d_3x3_small_out_nax(
   }
 }
 
+#if !defined(MLX_NODE_CUDA_ENABLED)
 bool mlx_qwen_image_vae_rmsnorm_silu(
     const mlx_array* x,
     const mlx_array* gamma,
@@ -7823,6 +7826,7 @@ mlx_array* mlx_qwen_image_to_rgb_u8(const mlx_array* x) {
     return nullptr;
   }
 }
+#endif  // !MLX_NODE_CUDA_ENABLED
 
 bool mlx_qwen_image_lm_qkv_mrope_split(
     const mlx_array* qkv,
@@ -7896,6 +7900,7 @@ bool mlx_qwen_image_lm_qkv_mrope_split(
   }
 }
 
+#if !defined(MLX_NODE_CUDA_ENABLED)
 mlx_array* mlx_qwen_image_21_ln_mod(
     const mlx_array* x,
     const mlx_array* scale_t,
@@ -8392,6 +8397,7 @@ bool mlx_qwen_image_21_lm_qk_norm_mrope(
     return false;
   }
 }
+#endif  // !MLX_NODE_CUDA_ENABLED
 
 mlx_array* mlx_qwen_image_21_q8_gemm_simd(
     const mlx_array* x,
@@ -8423,6 +8429,7 @@ mlx_array* mlx_qwen_image_21_q8_gemm_simd(
   }
 }
 
+#if !defined(MLX_NODE_CUDA_ENABLED)
 mlx_array* mlx_qwen_image_21_ln_mod_precomputed(
     const mlx_array* x,
     const mlx_array* scale_t_plus_one,
@@ -8777,5 +8784,6 @@ bool mlx_qwen_image_21_bhsd_pair_to_i8(
     return false;
   }
 }
+#endif  // !MLX_NODE_CUDA_ENABLED
 
 }  // extern "C"
