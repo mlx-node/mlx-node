@@ -1149,8 +1149,9 @@ export interface ChatHostState {
     description?: string;
   }>;
   /**
-   * A model in memory when there is one, else any of `models`. The catalog decides between several: its first model
-   * (Qwen4-35B-A3B) and the recommended build of it come first.
+   * The model a new conversation starts on, the same for every client of this computer: the one of a message on its way
+   * to an agent, else the one in memory, else the one in load, else the one of the last message, else the catalog's
+   * first (Qwen4-35B-A3B, its recommended build). The catalog also decides between several in memory.
    */
   defaultModelId: string | null;
   agent: {

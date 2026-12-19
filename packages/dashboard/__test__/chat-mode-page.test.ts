@@ -2106,7 +2106,6 @@ describe('the New Work screen: a mode picked before the first message', () => {
     expect(creates()[0]).toEqual({
       mode: 'work',
       text: 'Fix the build',
-      modelId: 'qwen3.5-4b',
       cwd: FOLDER,
       draft: 'd1',
       shownMode: 'bypass',

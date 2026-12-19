@@ -734,12 +734,12 @@ describe('POST /v1/messages/count_tokens beside a running answer', () => {
     }
   });
 
-  it('aborts acquireRead and releases the dispatch lease immediately on disconnect while parked behind withModelLoad', async () => {
+  it('holds no dispatch lease while parked behind withModelLoad and leaves the queue at once on disconnect', async () => {
     const registry = new ModelRegistry();
     const model = createCountingModel(9);
     registry.register('vision', model);
     const coordinator = new ModelWorkCoordinator(registry.queueDepthLimit);
-    const releaseSpy = vi.spyOn(registry, 'releaseDispatchLease');
+    const leaseSpy = vi.spyOn(registry, 'acquireDispatchLease');
     const handler = createHandler(registry, { modelWorkCoordinator: coordinator });
 
     let writerEntered!: () => void;
@@ -765,20 +765,17 @@ describe('POST /v1/messages/count_tokens beside a running answer', () => {
       const r1 = createMockRes();
       const pending = handler(req, r1.res);
 
-      // Wait until the handler has acquired the dispatch lease and parked in withInference -> acquireRead.
-      await vi.waitFor(() => {
-        expect(r1.res.listenerCount('close')).toBeGreaterThan(0);
-      });
-      expect(releaseSpy).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(coordinator.waitingWriters).toBe(1));
+      expect(r1.res.listenerCount('close')).toBeGreaterThan(0);
 
       // Disconnect while withModelLoad writer is still held.
       r1.res.emit('close');
       await pending;
 
-      // Request must settle and release its dispatch lease BEFORE the writer completes!
+      // The request settles BEFORE the writer completes. A lease held here would keep the old model in memory.
       expect(coordinator.writerActive).toBe(true);
-      expect(releaseSpy).toHaveBeenCalledTimes(1);
-      expect(releaseSpy).toHaveBeenCalledWith(model);
+      expect(coordinator.waitingWriters).toBe(0);
+      expect(leaseSpy).not.toHaveBeenCalled();
       expect(r1.getBody()).toBe('');
       expect(model.applyChatTemplate).not.toHaveBeenCalled();
     } finally {

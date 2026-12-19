@@ -82,7 +82,11 @@ import {
   sendAnthropicRateLimit,
 } from '../errors.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
-import { residentSessionRegistry, withAdmissionControlledInference } from '../inference-admission.js';
+import {
+  acquireChatModelUse,
+  residentSessionRegistry,
+  withAdmissionControlledInference,
+} from '../inference-admission.js';
 import { canonicalizeSystemForCacheKey, mapAnthropicRequest } from '../mappers/anthropic-request.js';
 import {
   anthropicRequestAllowsToolUse,
@@ -106,6 +110,7 @@ import {
   type ModelLoadAdmission,
   ModelLoadCancelledError,
   ModelLoadQueueFullError,
+  type ModelUse,
   type ModelWorkCoordinator,
 } from '../model-work-coordinator.js';
 import type { ModelRegistry } from '../registry.js';
@@ -1417,7 +1422,12 @@ export async function handleCreateMessage(
   const preDispatchRegistry = residentSessionRegistry(registry, body.model, bindLoadedModel, modelWorkCoordinator);
   if (preDispatchRegistry) {
     try {
-      preDispatchAdmission = preDispatchRegistry.beginPreDispatchAdmission();
+      // Behind the coordinator the request can wait while its model is swapped out: its unit must follow the name.
+      if (modelWorkCoordinator) {
+        modelLoadAdmission = modelWorkCoordinator.beginRequestLoadAdmission(body.model, preDispatchRegistry);
+      } else {
+        preDispatchAdmission = preDispatchRegistry.beginPreDispatchAdmission();
+      }
     } catch (err) {
       if (err instanceof QueueFullError) {
         sendAnthropicRateLimit(res, `${err.message}. Retry after 1s.`);
@@ -1490,6 +1500,9 @@ export async function handleCreateMessage(
     }
     abortListenersAttached = true;
   };
+  // Held from here to the end of the request, so the model cannot be swapped
+  // out between its load and its last token. Released after the lease.
+  let modelUse: ModelUse | undefined;
   let acquiredLeaseModel: SessionCapableModel | undefined;
   let leaseReleased = false;
   // Idle-sweeper bracket flags — hoisted so the outer `finally` can
@@ -1523,8 +1536,9 @@ export async function handleCreateMessage(
 
   try {
     // Lazy-load hook for a requested name with no resident registry: give the
-    // host a chance to register it before we look it up. Resident requests skip
-    // this writer bracket so they can reach the continuous-batching lane.
+    // host a chance to register it before we look it up. Behind a coordinator a
+    // resident request takes its slot here too: at once while nobody waits, so
+    // it reaches the continuous-batching lane, else in the queue of the loads.
     //
     // The load is bracketed by `idleSweeper.withSuspendedDrains` so the
     // post-request drain timer armed by the PREVIOUS request's
@@ -1538,7 +1552,7 @@ export async function handleCreateMessage(
     // The wrapper handles try/finally itself and is a pass-through on
     // the disabled sweeper, so the bracket is unconditional whenever
     // a sweeper is supplied.
-    if (resolveModel && !preDispatchRegistry) {
+    if ((resolveModel && !preDispatchRegistry) || (modelWorkCoordinator && preDispatchRegistry)) {
       armAbortListeners();
       if (isTransportDisconnected()) {
         abortController.abort();
@@ -1553,44 +1567,43 @@ export async function handleCreateMessage(
       // the `mapAnthropicRequest` try/catch above.
       try {
         const resolveStartedAt = Date.now();
-        const runResolve = () => {
-          if (isTransportDisconnected()) {
-            abortController.abort();
-            throw new ModelLoadCancelledError();
-          }
-          return idleSweeper
-            ? idleSweeper.withSuspendedDrains(() => resolveModel(body.model))
-            : resolveModel(body.model);
-        };
+        const runResolve =
+          resolveModel &&
+          (() => {
+            if (isTransportDisconnected()) {
+              abortController.abort();
+              throw new ModelLoadCancelledError();
+            }
+            return idleSweeper
+              ? idleSweeper.withSuspendedDrains(() => resolveModel(body.model))
+              : resolveModel(body.model);
+          });
         if (modelWorkCoordinator) {
-          // Use the instrumented variant so we can tell whether this
-          // request actually drove the load (owner) or merely parked
-          // behind a peer's in-flight load. Without the split, two
-          // requests racing into a 60s cold-load both report
-          // `resolve_ms=60000` and observers can't tell which one paid
-          // the cost vs. inherited the wait.
-          //
-          // The coordinator internally partitions the call into a wait
-          // phase (`acquireWrite()`) and an own-execution phase (`fn`)
-          // so `waitMs + ownMs` covers the total elapsed time without
-          // overlap. We plumb them straight through into the matching
-          // observability fields:
-          //  - owner driving a cold load → waitMs ≈ 0, ownMs ≈ load duration
-          //  - follower parked behind peer → waitMs ≈ peer load, ownMs ≈ 0
-          // Resident requests bypass this block entirely and therefore omit all
-          // three load-timing fields.
-          // This matches the documented contract in `timing.ts` where
-          // `server_model_resolve_ms` excludes peer-wait time.
-          const outcome = await modelWorkCoordinator.withModelLoadInstrumented(
+          modelUse = await acquireChatModelUse(
+            registry,
+            body.model,
+            bindLoadedModel,
+            modelWorkCoordinator,
             runResolve,
             undefined,
             abortController.signal,
           );
-          serverLoadOwner = outcome.owner;
-          serverLoadWaitMs = outcome.waitMs;
-          serverModelResolveMs = outcome.ownMs;
+          // The coordinator partitions the call into a wait phase and an
+          // own-load phase, so `waitMs + ownMs` covers the total elapsed time
+          // without overlap. We plumb them straight through into the matching
+          // observability fields:
+          //  - owner driving a cold load → waitMs ≈ 0, ownMs ≈ load duration
+          //  - follower parked behind peer → waitMs ≈ peer load, ownMs = 0
+          // A request that waited for nothing omits all three load-timing
+          // fields. This matches the documented contract in `timing.ts` where
+          // `server_model_resolve_ms` excludes peer-wait time.
+          if (!modelUse.immediate) {
+            serverLoadOwner = modelUse.owner;
+            serverLoadWaitMs = modelUse.waitMs;
+            serverModelResolveMs = modelUse.ownMs;
+          }
         } else {
-          await runResolve();
+          await runResolve?.();
           serverModelResolveMs = Date.now() - resolveStartedAt;
         }
       } catch (err) {
@@ -1740,7 +1753,7 @@ export async function handleCreateMessage(
     try {
       const mutexQueuedAt = Date.now();
       const runInference = () => {
-        return withAdmissionControlledInference(sessionReg, modelWorkCoordinator, preDispatchAdmission, async () => {
+        return withAdmissionControlledInference(sessionReg, preDispatchAdmission, async () => {
           const serverTiming: ServerTimingForUsage = {
             server_model_resolve_ms: serverModelResolveMs,
             server_load_wait_ms: serverLoadWaitMs,
@@ -2181,6 +2194,7 @@ export async function handleCreateMessage(
       leaseReleased = true;
       registry.releaseDispatchLease(acquiredLeaseModel);
     }
+    modelUse?.release();
     // Belt-and-suspenders: call `finalize()` unconditionally here.
     // The eagerly-attached `finish`/`close`/`error` listeners almost
     // always win the race, but we still fire here to cover

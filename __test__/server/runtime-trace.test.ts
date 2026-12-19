@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   ALLOWLISTED_PERF_ENV_FLAGS,
@@ -207,6 +207,14 @@ describe('RuntimeTrace', () => {
     // The first sample was already taken by the writer; the queue held the load plus the newest samples.
     expect(trace.takeDropped()).toBe(extra + 1);
     expect(trace.takeDropped()).toBe(0);
+    // `close` gives the writer one second only, which is too short on a busy machine.
+    await vi.waitFor(
+      () => {
+        const last = readRecords(trace.fileFor(DAY1)).at(-1);
+        expect(last).toMatchObject({ k: 'sample', dtMs: SINK_QUEUE_MAX + extra });
+      },
+      { timeout: 20_000, interval: 20 },
+    );
     await trace.close();
 
     const records = readRecords(trace.fileFor(DAY1));

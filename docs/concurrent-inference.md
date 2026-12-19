@@ -41,6 +41,41 @@ model thread's PRNG in row order. The paged decode clear-cache interval is
 - Different loaded models continue to run in parallel, one native model thread
   per model.
 
+### One model in memory
+
+The inference host keeps one chat model loaded, so a request for another model
+is a swap. `ModelWorkCoordinator` (`packages/server/src/model-work-coordinator.ts`)
+orders swaps and answers: a load holds the exclusive slot, every answer a shared
+one.
+
+```text
+request ─▶ permit or 429 ─▶ acquireModelUse ─▶ dispatch lease ─▶ lane of the model
+                            │
+                            ├─ model loaded, nobody waits ─▶ shared slot at once
+                            └─ else one FIFO with the loads; on its turn
+                               ├─ model loaded by now ─▶ shared slot
+                               └─ else load in the exclusive slot, which becomes
+                                  the shared slot with no gap
+```
+
+- `/v1/messages`, `/v1/responses`, `/v1/messages/count_tokens` and
+  `/v1/systemone` hold that one slot from before their load to after their last
+  token. Nothing can swap their model in between, and a request that still waits
+  holds no lease, so it does not keep the old model in memory.
+- Each grant takes along every waiting request whose model is loaded. One load
+  serves all of them, also past a request for another model. A later arrival
+  waits behind the queue, so no model waits forever.
+- Permits are counted before the wait. The unit of a waiting request follows the
+  model name: to the cold budget while the model is out, to the new lane after
+  the load.
+- After a token count the model stays for 2 s (`MODEL_KEEP_MS`): the app selects
+  a model with a count and sends the prompt right after it. Loads for other
+  models wait; another count does not make it longer. A load or weight release
+  that is no model use (unload, shutdown, `host.loadModel`, a picture, audio or
+  rerank model) ends it at once.
+- Lock order: the coordinator's slot, then the lane of the model
+  (`SessionRegistry`). Code in a lane must never wait for the coordinator.
+
 ### Qwen3.5 decode lanes
 
 A Qwen3.5 dense or MoE load runs up to 4 lanes, computed from the machine's

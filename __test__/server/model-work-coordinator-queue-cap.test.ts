@@ -126,12 +126,12 @@ function createMockRes(): {
   };
 }
 
-async function waitForQueueDepth(registry: ModelRegistry, modelName: string, expected: number): Promise<void> {
+async function waitForPermits(registry: ModelRegistry, modelName: string, expected: number): Promise<void> {
   for (let i = 0; i < 10; i += 1) {
-    if (registry.getSessionRegistry(modelName)?.queueDepth === expected) return;
+    if (registry.getSessionRegistry(modelName)?.preDispatchAdmitCount === expected) return;
     await tick();
   }
-  expect(registry.getSessionRegistry(modelName)?.queueDepth).toBe(expected);
+  expect(registry.getSessionRegistry(modelName)?.preDispatchAdmitCount).toBe(expected);
 }
 
 describe('ModelWorkCoordinator + SessionRegistry queue cap', () => {
@@ -236,6 +236,30 @@ describe('ModelWorkCoordinator + SessionRegistry queue cap', () => {
     expect(laneB.preDispatchAdmitCount).toBe(0);
   });
 
+  it('leaves the unit of a request that holds its lane where it is when the name is bound again', () => {
+    const coordinator = new ModelWorkCoordinator();
+    const registry = new ModelRegistry({ maxQueueDepth: 1 });
+    registry.setModelLoadAdmissionCoordinator(coordinator);
+    registry.register('m', createModel());
+    const oldLane = registry.getSessionRegistry('m')!;
+    const running = coordinator.beginRequestLoadAdmission('m', oldLane);
+    running.transferToResident(oldLane);
+    const waiting = coordinator.beginRequestLoadAdmission('m', oldLane);
+    expect(oldLane.preDispatchAdmitCount).toBe(2);
+
+    registry.unregister('m');
+    expect(oldLane.preDispatchAdmitCount).toBe(1);
+    expect(coordinator.requestLoadAdmissionCount).toBe(1);
+
+    registry.register('m', createModel());
+    expect(registry.getSessionRegistry('m')!.preDispatchAdmitCount).toBe(1);
+    expect(coordinator.requestLoadAdmissionCount).toBe(0);
+    running.release();
+    waiting.release();
+    expect(oldLane.preDispatchAdmitCount).toBe(0);
+    expect(registry.getSessionRegistry('m')!.preDispatchAdmitCount).toBe(0);
+  });
+
   it('maps a resident-transfer failure to the exact Responses 429 envelope', async () => {
     const coordinator = new ModelWorkCoordinator();
     const registry = new ModelRegistry({ maxQueueDepth: 1 });
@@ -316,7 +340,7 @@ describe('ModelWorkCoordinator + SessionRegistry queue cap', () => {
         undefined,
         coordinator,
       );
-      await waitForQueueDepth(registry, 'cap-model', 1);
+      await waitForPermits(registry, 'cap-model', 2);
 
       const mockC = createMockRes();
       const requestC = handleCreateMessage(
@@ -390,7 +414,7 @@ describe('ModelWorkCoordinator + SessionRegistry queue cap', () => {
         null,
         coordinator,
       );
-      await waitForQueueDepth(registry, 'cap-model', 1);
+      await waitForPermits(registry, 'cap-model', 2);
 
       const mockC = createMockRes();
       const requestC = handleCreateResponse(

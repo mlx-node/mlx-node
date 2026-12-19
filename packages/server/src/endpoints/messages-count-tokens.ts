@@ -11,9 +11,9 @@ import {
   sendAnthropicNotImplemented,
 } from '../errors.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
-import { residentSessionRegistry } from '../inference-admission.js';
+import { acquireChatModelUse, residentSessionRegistry } from '../inference-admission.js';
 import { mapAnthropicRequest } from '../mappers/anthropic-request.js';
-import { ModelLoadCancelledError, type ModelWorkCoordinator } from '../model-work-coordinator.js';
+import { ModelLoadCancelledError, type ModelUse, type ModelWorkCoordinator } from '../model-work-coordinator.js';
 import type { ModelRegistry } from '../registry.js';
 import { stringifyStrictJson } from '../strict-json.js';
 import type { AnthropicCountTokensRequest, AnthropicCountTokensResponse } from '../types-anthropic.js';
@@ -101,31 +101,42 @@ export async function handleCountMessageTokens(
     abortListenersAttached = true;
   };
 
+  let modelUse: ModelUse | undefined;
   let acquiredLeaseModel: NonNullable<ReturnType<ModelRegistry['acquireDispatchLease']>>['model'] | undefined;
 
   try {
-    // The writer bracket waits for every running answer; a resident name must not take it, as in `/v1/messages`.
+    // A load waits for every running answer; a resident name takes its slot beside them, as in `/v1/messages`.
     const residentRegistry = residentSessionRegistry(registry, body.model, bindLoadedModel, modelWorkCoordinator);
-    if (resolveModel && !residentRegistry) {
+    if ((resolveModel && !residentRegistry) || (modelWorkCoordinator && residentRegistry)) {
       armAbortListeners();
       if (isTransportDisconnected()) {
         abortController.abort();
         return;
       }
       try {
-        const runResolve = () => {
-          if (isTransportDisconnected()) {
-            abortController.abort();
-            throw new ModelLoadCancelledError();
-          }
-          return idleSweeper
-            ? idleSweeper.withSuspendedDrains(() => resolveModel(body.model))
-            : resolveModel(body.model);
-        };
+        const runResolve =
+          resolveModel &&
+          (() => {
+            if (isTransportDisconnected()) {
+              abortController.abort();
+              throw new ModelLoadCancelledError();
+            }
+            return idleSweeper
+              ? idleSweeper.withSuspendedDrains(() => resolveModel(body.model))
+              : resolveModel(body.model);
+          });
         if (modelWorkCoordinator) {
-          await modelWorkCoordinator.withModelLoad(runResolve, undefined, abortController.signal);
+          modelUse = await acquireChatModelUse(
+            registry,
+            body.model,
+            bindLoadedModel,
+            modelWorkCoordinator,
+            runResolve,
+            undefined,
+            abortController.signal,
+          );
         } else {
-          await runResolve();
+          await runResolve?.();
         }
       } catch (err) {
         if (err instanceof ModelLoadCancelledError || isTransportDisconnected()) {
@@ -177,7 +188,7 @@ export async function handleCountMessageTokens(
     // because that serializes against multi-minute decode passes and turns a
     // millisecond call into a multi-hundred-second wait. The dispatch lease
     // already pins the model object + binding for the duration of this call,
-    // and `withInference` (a shared reader lock against `withModelLoad`) is
+    // and the model use (a shared reader slot against every load) is
     // enough to keep the model from being swapped out mid-tokenize.
     const bindingStillMatchesLease = () => {
       const lockedSessionReg = registry.getSessionRegistry(body.model);
@@ -206,7 +217,7 @@ export async function handleCountMessageTokens(
         return;
       }
       if (!bindingStillMatchesLease()) {
-        rejectChangedBinding('waiting for the model-load reader gate');
+        rejectChangedBinding('waiting to run');
         return;
       }
 
@@ -252,11 +263,7 @@ export async function handleCountMessageTokens(
     if (abortController.signal.aborted) {
       return;
     }
-    if (modelWorkCoordinator) {
-      await modelWorkCoordinator.withInference(runCountWithModelRead, abortController.signal);
-    } else {
-      await runCountWithModelRead();
-    }
+    await runCountWithModelRead();
   } catch (err) {
     if (abortController.signal.aborted) {
       return;
@@ -279,5 +286,9 @@ export async function handleCountMessageTokens(
     if (acquiredLeaseModel !== undefined) {
       registry.releaseDispatchLease(acquiredLeaseModel);
     }
+    // A client counts to select a model, then sends the prompt: the model stays for it.
+    modelUse?.release({
+      keepModel: !abortController.signal.aborted && registry.getSessionRegistry(body.model) !== undefined,
+    });
   }
 }

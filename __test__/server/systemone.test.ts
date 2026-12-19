@@ -193,7 +193,7 @@ describe('CLEF System One', () => {
     await registry.settleModelDisposals();
     expect(decisionDispose).toHaveBeenCalledTimes(1);
 
-    // 2. Unconsumed pre-dispatch permit also blocks freeFirst.
+    // 2. A pre-dispatch permit taken outside a coordinator holds the old model too.
     const registry2 = new ModelRegistry();
     const events2: string[] = [];
     const dispose2 = vi.fn(async () => {

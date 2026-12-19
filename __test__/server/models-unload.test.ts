@@ -130,7 +130,7 @@ describe('POST /v1/models/unload', () => {
     },
   );
 
-  it('a request that holds its dispatch lease but no reader slot yet is a 409, and its answer completes', async () => {
+  it('a request that waits in its model lane is a 409, and its answer completes', async () => {
     const registry = new ModelRegistry();
     registry.register('a', answeringModel());
     const coordinator = new ModelWorkCoordinator();
@@ -154,7 +154,7 @@ describe('POST /v1/models/unload', () => {
       body: JSON.stringify({ model: 'a', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
     });
     await vi.waitFor(() => expect(sessions.activeDispatches).toBe(1));
-    expect(coordinator.readerCount).toBe(0);
+    expect(coordinator.readerCount).toBe(1);
     const refused = await post(url);
     expect(refused.status).toBe(409);
     expect(unloadModels).not.toHaveBeenCalled();

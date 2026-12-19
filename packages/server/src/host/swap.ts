@@ -91,9 +91,9 @@ function hasCacheToClose(model: unknown): model is CacheClosingModel {
  * model's own.
  *
  * `loadsAlone` names the entries whose load plans from the memory live at
- * load time. A switch to one, with an old model that holds no dispatch lease,
- * no persist retention and no pre-dispatch permit, also unregisters every
- * alias of the old model, so the awaited disposal ends before the load. If
+ * load time. A switch to one, with an old model that holds no dispatch lease
+ * and no persist retention, also unregisters every alias of the old model, so
+ * the awaited disposal ends before the load. If
  * that load fails nothing stays resident and the selection stays the old
  * entry, so the next request loads the old model again.
  */
@@ -225,10 +225,11 @@ export function makeSwapController(
       const droppedCrossKindAliases = targetIsDecision ? new Set(aliases) : new Set<string>();
       // A busy old model would defer its teardown behind a request that
       // waits for this load, so it keeps its aliases until the new model is
-      // in hand. A request between its resolve and its dispatch lease holds
-      // a pre-dispatch permit, or (no permit) takes the lease in the
-      // microtasks that resume it, which the yield lets run: either one
-      // makes the old model busy.
+      // in hand. Without a coordinator a request between its resolve and its
+      // dispatch lease takes the lease in the microtasks that resume it,
+      // which the yield lets run. A pre-dispatch permit does not make the old
+      // model busy: in the exclusive slot every permit belongs to a request
+      // that waits for its turn, which resolves the name again then.
       let freeFirst =
         oldResident !== null &&
         oldResident.name !== targetEntry.name &&
@@ -236,10 +237,7 @@ export function makeSwapController(
         loadsAlone?.(targetEntry) === true;
       if (freeFirst) {
         await new Promise<void>((resume) => setImmediate(resume));
-        freeFirst =
-          registry.dispatchLeaseCount === 0 &&
-          registry.persistRetainCount === 0 &&
-          registry.preDispatchAdmitCount === 0;
+        freeFirst = registry.dispatchLeaseCount === 0 && registry.persistRetainCount === 0;
       }
       if (oldResident && oldResident.name !== targetEntry.name) {
         // Drop our local alias bookkeeping AND the old resident's primary

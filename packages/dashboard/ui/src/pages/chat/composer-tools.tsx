@@ -221,17 +221,10 @@ export function modelBases(
     .map((entry) => entry.option);
 }
 
-/**
- * The model a new conversation starts on: the model in memory of the app's engine, else the model in load, else the
- * stored choice, else the default, else the first.
- */
-export function startModel(host: ChatHostState | null, stored: string | null): string | null {
-  if (host === null || host.models.length === 0) return null;
-  const served = (id: string | null): id is string => id !== null && host.models.some((model) => model.id === id);
-  const resident = host.resident.filter((entry) => served(entry.modelId)).map((entry) => entry.modelId);
-  const inMemory = resident.find((id) => id === host.defaultModelId) ?? resident[0] ?? null;
-  for (const id of [inMemory, host.loading[0]?.modelId ?? null, stored, host.defaultModelId]) if (served(id)) return id;
-  return host.models[0]!.id;
+/** The model a new conversation starts on: the computer's choice, which every client of it shares. */
+export function startModel(host: ChatHostState | null): string | null {
+  if (host === null) return null;
+  return host.models.find((model) => model.id === host.defaultModelId)?.id ?? host.models[0]?.id ?? null;
 }
 
 export interface WebRowView {
