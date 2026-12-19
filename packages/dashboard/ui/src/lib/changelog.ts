@@ -8,7 +8,7 @@ import { compareAppVersions } from '../../../src/app-version.js';
 export type ChangeType = 'new' | 'improved' | 'fixed';
 
 /** A highlight's mini demo in the app dialog, drawn from the app's own components with example data. */
-export type DemoKey = 'notify' | 'any-file' | 'picture-model';
+export type DemoKey = 'thread-pictures' | 'start-model' | 'nemochonk';
 
 /** `D`: the demo keys it may name; the website's history names the demos it keeps. */
 export interface ChangelogHighlight<D extends string = DemoKey> {
@@ -38,60 +38,70 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 /** One entry: the newest version. */
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    version: '0.0.36',
-    date: '2026-12-18',
+    version: '0.0.38',
+    date: null,
     highlights: [
       {
-        title: 'Know when Portato needs you',
-        text: 'Your computer shows a notification when an approval or a question waits for you, and when long work is finished. Turn them on in the iPhone app too, and your phone tells you when you are away.',
-        demo: 'notify',
+        title: 'See the pictures the model reads',
+        text: 'When the model opens a picture or a PDF page, or takes a screenshot of a web page, you now see it in the conversation, on your computer and on your iPhone. Click or tap it for the full size.',
+        demo: 'thread-pictures',
       },
       {
-        title: 'Give Work any file',
-        text: 'Add a video, an archive or any other file to a message, and the agent in Work opens it from where it is on your disk. From an iPhone, the file goes to your computer first.',
-        demo: 'any-file',
+        title: 'One model on all your devices',
+        text: 'Your computer, a paired computer and your iPhone now start a new conversation on the same model: the one your computer has in memory, or the one it used last. A model you pick in one conversation changes no other one.',
+        demo: 'start-model',
       },
       {
-        title: 'One model for all your pictures',
-        text: 'Images now makes, changes and combines pictures with Qwen-Image-2.1, a 15.3 GB download instead of 45.5 GB, on a Mac with 16 GB of memory or more. The older picture models no longer run, so download it on the Images page. Its license is for non-commercial research and evaluation.',
-        demo: 'picture-model',
+        title: "Run Mistral's NemoChonk Nano",
+        text: 'This preview model reads text and pictures, on a Mac with Apple silicon. Run "~/.mlx-node/bin/mlx download model -m mistralai/NemoChonk-Nano-95B-A7B-Preview" in a terminal to download it (63.3 GB), then pick it in the model menu. We tested it on a Mac with 128 GB of memory.',
+        demo: 'nemochonk',
       },
     ],
     changes: [
       {
         type: 'new',
-        text: 'You can install the beta of Portato for iPhone with TestFlight, without Xcode. The link is on portato.si.',
-        pr: 573,
-      },
-      {
-        type: 'new',
-        text: 'Settings › Notifications has a switch for what needs you, a switch for finished work, and the sound.',
-        pr: 586,
+        text: 'The Engine page shows how much memory the cache of your conversations uses, as "KV cache pool".',
+        pr: 596,
       },
       {
         type: 'improved',
-        text: 'Large pictures on the Images page now have about 4 megapixels, for example 2048 by 2048 pixels.',
-        pr: 585,
+        text: 'On Windows and Linux, Portato uses the words of that system, such as "this PC" and "File Explorer", and Work shows only the name of a Windows folder, not its whole path.',
+        pr: 592,
       },
       {
         type: 'improved',
-        text: 'In the iPhone app, a tap outside the message box puts the keyboard away on every page.',
-        pr: 589,
+        text: 'In Work, the model waits for the report of a workflow it started and no longer does the same research again.',
+        pr: 594,
+      },
+      {
+        type: 'improved',
+        text: 'The side menu of the iPhone app opens faster.',
+        pr: 598,
       },
       {
         type: 'fixed',
-        text: 'In the iPhone app, the message box is empty after Send with a Pinyin keyboard.',
-        pr: 586,
+        text: 'On Windows, Portato now brings its own agent, so Work uses the newest one, and the model no longer reads a long conversation from the start again at each message.',
+        pr: 599,
       },
       {
         type: 'fixed',
-        text: 'In the iPhone app, Return on a hardware keyboard keeps the Pinyin letters you typed.',
-        pr: 590,
+        text: 'In the Microsoft Store version on Windows, the engine no longer stops right after it starts.',
+        pr: 593,
       },
       {
         type: 'fixed',
-        text: 'On the New screen, the note about a file that Chat refused goes away when you switch to Work.',
-        pr: 588,
+        text: "Two conversations on different models no longer unload each other's model before the answer starts.",
+        pr: 597,
+      },
+      {
+        type: 'fixed',
+        text: 'The iPhone app no longer shows "Connecting to" your computer each time you return to it.',
+        pr: 598,
+      },
+      {
+        type: 'fixed',
+        text: 'In the iPhone app, closing a long thought no longer leaves a large empty space.',
+        pr: 597,
       },
     ],
   },

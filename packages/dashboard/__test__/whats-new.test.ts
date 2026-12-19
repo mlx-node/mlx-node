@@ -205,7 +205,7 @@ describe('the What’s new routes', () => {
 });
 
 /** The app's demos: only the newest entry's. */
-const DEMOS: readonly DemoKey[] = ['notify', 'any-file', 'picture-model'];
+const DEMOS: readonly DemoKey[] = ['thread-pictures', 'start-model', 'nemochonk'];
 
 /** Every version, as the site's `/changelog` composes it (website/src/portato/changelog.ts). */
 const ALL: readonly ChangelogEntry<string>[] = [...CHANGELOG, ...CHANGELOG_HISTORY];

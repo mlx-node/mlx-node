@@ -1,11 +1,16 @@
+import {
+  type AttachmentChipItem,
+  AttachmentStrip,
+} from '@dashboard/components/arc-x/attachment-strip/attachment-strip';
 import { ChatMarkdown } from '@dashboard/components/arc-x/chat-markdown/chat-markdown';
 import { CodeField } from '@dashboard/components/arc-x/code-field/code-field';
 import { CodePanel } from '@dashboard/components/arc-x/code-panel/code-panel';
 import { CompactField } from '@dashboard/components/arc-x/compact-field/compact-field';
+import { Composer, type ComposerNotice } from '@dashboard/components/arc-x/composer/composer';
 import { ConnectorList, ConnectorRow } from '@dashboard/components/arc-x/connector-list/connector-list';
 import { type DataColumn, DataTable } from '@dashboard/components/arc-x/data-table/data-table';
 import { DrawnCheck } from '@dashboard/components/arc-x/drawn-check/drawn-check';
-import { InteractionPresence } from '@dashboard/components/arc-x/interaction-card/interaction-card';
+import { InteractionCard, InteractionPresence } from '@dashboard/components/arc-x/interaction-card/interaction-card';
 import { LiveDot } from '@dashboard/components/arc-x/live-dot/live-dot';
 import { LiveLabel } from '@dashboard/components/arc-x/live-label/live-label';
 import { LoadCard } from '@dashboard/components/arc-x/load-card/load-card';
@@ -59,7 +64,7 @@ import {
   formatPercent,
   formatRate,
 } from '@dashboard/lib/format';
-import { tookText } from '@dashboard/lib/images/families';
+import { imageModelLicense, modelTitle, tookText } from '@dashboard/lib/images/families';
 import { IMAGES } from '@dashboard/lib/images/strings';
 import type { ImageJob, ImageTask } from '@dashboard/lib/images/types';
 import { keyButtonModel, noticeModel, pickerModel, sheetModel } from '@dashboard/lib/peek-signin-view';
@@ -82,12 +87,20 @@ import { WEB } from '@dashboard/lib/web-strings';
 import { WEB_FETCH_TOOL, WEB_SEARCH_TOOL, webCallOf } from '@dashboard/lib/web-tools';
 import type { AgentAction, AgentLive } from '@dashboard/lib/web-view';
 import { WHATS_NEW } from '@dashboard/lib/whats-new-strings';
+import { workCallOf } from '@dashboard/lib/work-tools';
 import { type CacheLabel, CacheNameCell, StateBadge } from '@dashboard/pages/cache/caches-table';
 import cacheStyles from '@dashboard/pages/cache/caches-table.module.css';
 import { BrowserAskCard } from '@dashboard/pages/chat/browser-ask';
+import { ModeSwitch } from '@dashboard/pages/chat/thread-bar';
+import { Exact } from '@dashboard/pages/chat/work/permission';
 import { StatusBadge } from '@dashboard/pages/engine/process-section';
+import { Coast } from '@dashboard/pages/images/art';
+import { bytesText } from '@dashboard/pages/images/bytes';
 import composerStyles from '@dashboard/pages/images/composer.module.css';
 import { DrawingCanvas } from '@dashboard/pages/images/drawing-canvas';
+import { LicenseNotice } from '@dashboard/pages/images/license-notice';
+import cardStyles from '@dashboard/pages/images/models-drawer.module.css';
+import { PartsBar } from '@dashboard/pages/images/parts-bar';
 import viewStyles from '@dashboard/pages/images/picture-view.module.css';
 import { DonePill, RunPill } from '@dashboard/pages/images/run-pill';
 import { VersionRow } from '@dashboard/pages/images/versions';
@@ -120,6 +133,7 @@ import { AgentAddress, PageAddress, PeekNav } from '@dashboard/shell/peek-toolba
 import { REMOTE_PAIR_POSTER, REMOTE_SWITCH_POSTER, RemotePair, RemoteSwitch } from '@dashboard/shell/remote-demo';
 import paneStyles from '@dashboard/shell/web-pane.module.css';
 import {
+  DemoWorkRow,
   INSTANT,
   NOOP,
   PressIn,
@@ -137,11 +151,13 @@ import {
   ArrowUp,
   Compass,
   Cpu,
+  Download,
   Globe,
   Hammer,
   Images,
   Laptop,
   Link as LinkIcon,
+  Lock,
   Mail,
   MessageCircle,
   Monitor,
@@ -161,6 +177,7 @@ import { type CSSProperties, useCallback, useEffect, useRef, type ReactElement, 
 
 import { BROWSER_TOOL_PREFIX, type BrowserToolName } from '../../../packages/dashboard/src/chat/browser/args';
 import type { PastDemoKey } from '../data/changelog-history';
+import { AppIcon } from './past-demo-icon';
 import { cabin } from './past-demo-picture';
 import { PAST_DEMO } from './past-demo-strings';
 import styles from './past-demos.module.css';
@@ -2632,6 +2649,382 @@ function CachePage({ time }: { time: number }): ReactElement {
   );
 }
 
+/* The 0.0.36 demos. */
+
+/**
+ * ms: the notification comes over another app, a click on it opens the request, and the command is allowed. Then the
+ * computer is locked, and the end of the work shows on it and on the iPhone.
+ */
+const NOTIFY_AT = {
+  ask: 400,
+  press: 1500,
+  open: 1660,
+  allow: 2700,
+  allowed: 2860,
+  lock: 3700,
+  done: 4400,
+} as const;
+
+/** A notification, drawn (the system draws the real one): it comes from the right on the computer, from the top on the phone. */
+function Notice({ on, down, body }: { on: 'desk' | 'phone'; down: boolean; body: string }): ReactElement {
+  const still = useStaticMotion();
+  const from = still ? {} : on === 'desk' ? { x: 32 } : { y: -16 };
+  return (
+    <motion.div
+      className={on === 'desk' ? styles.deskNotice : styles.phoneNotice}
+      initial={{ opacity: 0, ...from }}
+      animate={{ opacity: 1, x: 0, y: 0, scale: down ? 0.97 : 1 }}
+      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+      transition={still ? INSTANT : motionTokens.spring.smooth}
+    >
+      <AppIcon className={styles.noticeIcon} />
+      <span className={styles.noticeText}>
+        <b>{DEMO.taskTitle}</b>
+        <span>{body}</span>
+      </span>
+    </motion.div>
+  );
+}
+
+/** The Work conversation that asks: the command waits on its card, then runs. */
+function TaskWindow({ time }: { time: number }): ReactElement {
+  const at = NOTIFY_AT;
+  const asks = time < at.allowed;
+  return (
+    <>
+      <p className={app.taskHead}>
+        <LiveDot
+          tone={asks ? 'warning' : 'success'}
+          pulse={time < at.done}
+          size={6}
+          label={asks ? DEMO.noticeRun : CHAT.workRun[0]}
+        />
+        {DEMO.taskTitle}
+      </p>
+      <div className={app.thread}>
+        <RowLookContext.Provider value="flush">
+          <div className={app.steps}>
+            <DemoWorkRow
+              folder={DEMO.taskFolder}
+              entry={toolAt(time, -240, 0, 'read_file', { path: `${DEMO.taskFolder}/${DEMO.taskFile}` }, '')}
+            />
+            {asks ? null : (
+              <DemoWorkRow
+                folder={DEMO.taskFolder}
+                entry={toolAt(
+                  time,
+                  at.allowed,
+                  at.done,
+                  'run_terminal_command',
+                  { command: DEMO.taskCommand },
+                  '12 passed',
+                )}
+              />
+            )}
+          </div>
+        </RowLookContext.Provider>
+        <PressIn down={pressedAt(time, at.allow)} className={styles.ask}>
+          <InteractionPresence>
+            {asks ? (
+              <InteractionCard
+                key="ask"
+                title={CHAT.permRun}
+                meta={`in ${DEMO.taskFolder}`}
+                actions={
+                  <>
+                    <Button type="button" variant="secondary" size="sm">
+                      {CHAT.deny}
+                    </Button>
+                    <Button type="button" variant="primary" size="sm">
+                      {CHAT.allowOnce}
+                    </Button>
+                  </>
+                }
+              >
+                <Exact label={CHAT.command} text={DEMO.taskCommand} />
+              </InteractionCard>
+            ) : null}
+          </InteractionPresence>
+        </PressIn>
+      </div>
+    </>
+  );
+}
+
+/** Portato asks for the person over another app, and tells the iPhone about the end while the person is away. */
+function Notify({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const at = NOTIFY_AT;
+  const layer = { initial: { opacity: 0 }, animate: { opacity: 1 }, exit: { opacity: 0 } };
+  return (
+    <div className={app.fit}>
+      <div className={`${app.stretch} ${styles.notify}`} inert>
+        <div className={`${app.window} ${app.desk}`}>
+          <div className={styles.notes}>
+            <p>{DEMO.notesApp}</p>
+            <span />
+            <span />
+            <span />
+            <span />
+          </div>
+          <AnimatePresence initial={false}>
+            {time >= at.open ? (
+              <motion.div
+                key="task"
+                className={`${app.window} ${styles.task}`}
+                initial={still ? false : { opacity: 0, scale: 0.96, y: 8 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                transition={still ? INSTANT : motionTokens.spring.smooth}
+              >
+                <TaskWindow time={time} />
+              </motion.div>
+            ) : null}
+            {time >= at.lock ? (
+              <motion.div
+                key="lock"
+                className={styles.deskLock}
+                {...layer}
+                transition={still ? INSTANT : { duration: motionTokens.duration.standard }}
+              >
+                <Lock size={18} strokeWidth={1.75} aria-hidden="true" />
+                <span>{DEMO.clock}</span>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+          <AnimatePresence initial={false}>
+            {time >= at.ask && time < at.open ? (
+              <Notice key="ask" on="desk" down={pressedAt(time, at.press)} body={DEMO.noticeRun} />
+            ) : time >= at.done ? (
+              <Notice key="done" on="desk" down={false} body={DEMO.noticeDone} />
+            ) : null}
+          </AnimatePresence>
+        </div>
+        <div className={app.phone}>
+          <span className={app.phoneIsland} />
+          <p className={styles.phoneClock}>{DEMO.clock}</p>
+          <AnimatePresence initial={false}>
+            {time >= at.done ? <Notice key="done" on="phone" down={false} body={DEMO.noticeDone} /> : null}
+          </AnimatePresence>
+          <span className={app.phoneBar} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** ms: a video joins a question in Chat, Switch to Work takes both along, and the agent opens the file by its path. */
+const FILE_AT = {
+  type: 150,
+  typed: 750,
+  file: 1000,
+  press: 2100,
+  work: 2260,
+  send: 3100,
+  sent: 3260,
+  run: 3560,
+  ran: 4260,
+  answer: 4460,
+  answerEnd: 5060,
+} as const;
+
+const FILE_ANSWER = words(DEMO.clipAnswer);
+
+/** Any file: Chat names the one it cannot read, and Work opens it. */
+function AnyFile({ time }: { time: number }): ReactElement {
+  const at = FILE_AT;
+  const mode = time < at.work ? 'chat' : 'work';
+  const sent = time >= at.sent;
+  const chip: AttachmentChipItem = {
+    id: 'clip',
+    kind: 'file',
+    name: DEMO.clipName,
+    bytes: DEMO.clipBytes,
+    path: DEMO.clipPath,
+    problem: mode === 'chat' ? CHAT.attach.folderWorkOnly : undefined,
+  };
+  const added = time >= at.file && !sent;
+  const notice: ComposerNotice | undefined =
+    added && mode === 'chat'
+      ? {
+          tone: 'neutral',
+          text: fill(CHAT.attach.fileToWork, { name: DEMO.clipName }),
+          action: { label: CHAT.attach.toWork, onSelect: NOOP },
+        }
+      : undefined;
+  const shown = Math.ceil(part(time, at.answer, at.answerEnd) * FILE_ANSWER.length);
+  const streaming = time >= at.answer && time < at.answerEnd;
+  return (
+    <div className={app.fit}>
+      <div className={`${app.stretch} ${app.window} ${styles.file}`} inert>
+        <div className={styles.fileHead}>
+          <ModeSwitch mode={mode} active={[]} onChange={NOOP} />
+        </div>
+        <div className={app.thread}>
+          {sent ? (
+            <Message role="user" variant="chat">
+              <div className={styles.fileSent}>
+                <MessageText text={DEMO.clipAsk} />
+                <AttachmentStrip readOnly items={[chip]} />
+              </div>
+            </Message>
+          ) : null}
+          {time >= at.run ? (
+            <RowLookContext.Provider value="flush">
+              <div className={app.steps}>
+                <DemoWorkRow
+                  folder={null}
+                  entry={toolAt(
+                    time,
+                    at.run,
+                    at.ran,
+                    'run_terminal_command',
+                    { command: DEMO.clipCommand },
+                    'Duration: 00:00:59',
+                  )}
+                />
+              </div>
+            </RowLookContext.Provider>
+          ) : null}
+          {time >= at.answer ? (
+            <Message role="assistant" variant="chat" streaming={streaming} status={CHAT.writing}>
+              <ChatMarkdown text={FILE_ANSWER.slice(0, shown).join('')} streaming={streaming} links={WORK_LINKS} />
+            </Message>
+          ) : null}
+        </div>
+        <PressIn down={pressedAt(time, at.press) || pressedAt(time, at.send)} className={app.box}>
+          <Composer
+            value={sent ? '' : typedAt(DEMO.clipAsk, time, at.type, at.typed)}
+            onValueChange={NOOP}
+            placeholder={sent ? CHAT.placeholderReply : CHAT.placeholderChat}
+            phase={sent && time < at.answerEnd ? 'running' : 'idle'}
+            blocked={notice === undefined ? undefined : CHAT.attach.blockedFileChat}
+            onSend={NOOP}
+            onStop={NOOP}
+            notice={notice}
+            attachments={added ? <AttachmentStrip items={[chip]} onRemove={NOOP} /> : null}
+            tools={<ModelBadge name={PAIR.remoteModel} showLogo size="sm" />}
+          />
+        </PressIn>
+      </div>
+    </div>
+  );
+}
+
+/** ms: one model takes the place of two, it is downloaded, and then the same model changes the picture. */
+const MODEL_AT = {
+  one: 1300,
+  press: 2300,
+  start: 2460,
+  ready: 3800,
+  typed: 4300,
+  send: 4500,
+  night: 4800,
+} as const;
+
+function PictureModelCard({ name, task, children }: { name: string; task: string; children?: ReactNode }) {
+  return (
+    <section className={`${cardStyles.card} ${styles.model}`}>
+      <div className={cardStyles.head}>
+        <div className={cardStyles.names}>
+          <p className={cardStyles.name}>{modelTitle(name)}</p>
+          <p className={cardStyles.task}>{task}</p>
+        </div>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** The Images page's models: two became one, which makes a picture and changes it. */
+function PictureModel({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const at = MODEL_AT;
+  const words = IMAGES.drawer;
+  const one = time >= at.one;
+  const total = DEMO.pictureModelBytes;
+  const received = Math.round(part(time, at.start, at.ready) * total);
+  const ready = time >= at.ready;
+  const license = imageModelLicense(DEMO.pictureModel);
+  return (
+    <div className={app.fit}>
+      <div className={`${app.stretch} ${app.window} ${styles.pictures}`} inert>
+        <div className={styles.picture}>
+          <div className={styles.pictureArt}>
+            <Coast time="day" />
+            <AnimatePresence initial={false}>
+              {time >= at.night ? (
+                <motion.span
+                  key="night"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={still ? INSTANT : { duration: motionTokens.duration.standard }}
+                >
+                  <Coast time="night" />
+                </motion.span>
+              ) : null}
+            </AnimatePresence>
+          </div>
+          <div className={styles.pictureBox} data-off={ready ? undefined : ''}>
+            <span>{typedAt(DEMO.pictureChange, time, at.ready, at.typed)}</span>
+            <Press down={pressedAt(time, at.send)}>
+              <span className={styles.pictureSend}>
+                <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
+              </span>
+            </Press>
+          </div>
+        </div>
+        <div className={styles.pictureModels}>
+          <p className={styles.modelsHead}>
+            {words.title}
+            <span>
+              <SwapText text={bytesText(one ? total : DEMO.picturesBeforeBytes)} />
+            </span>
+          </p>
+          <StageSwap stage={one ? 'one' : 'two'} order={one ? 1 : 0}>
+            <div className={styles.modelList}>
+              {one ? (
+                <PictureModelCard name={DEMO.pictureModel} task={words.taskUnified}>
+                  {license === null ? null : <LicenseNotice license={license} variant="compact" />}
+                  <div className={styles.modelFoot}>
+                    {ready ? (
+                      <Badge tone="success" dot size="sm">
+                        {words.ready}
+                      </Badge>
+                    ) : time >= at.start ? (
+                      <div className={styles.modelBar}>
+                        <PartsBar
+                          title={IMAGES.setup.bothBar}
+                          note={fill(IMAGES.setup.progress, {
+                            done: bytesText(received, total),
+                            total: bytesText(total),
+                          })}
+                          value={received}
+                          total={total}
+                        />
+                      </div>
+                    ) : (
+                      <Press down={pressedAt(time, at.press)}>
+                        <Button type="button" size="sm">
+                          <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+                          {fill(IMAGES.setup.download, { size: bytesText(total) })}
+                        </Button>
+                      </Press>
+                    )}
+                  </div>
+                </PictureModelCard>
+              ) : (
+                DEMO.picturesBefore.map((model) => (
+                  <PictureModelCard key={model.name} name={model.name} task={words.tasks[model.task]} />
+                ))
+              )}
+            </div>
+          </StageSwap>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** A past demo, as a function of the loop time. */
 export function pastDemoFor(key: PastDemoKey): (time: number) => ReactNode {
   switch (key) {
@@ -2681,6 +3074,12 @@ export function pastDemoFor(key: PastDemoKey): (time: number) => ReactNode {
       return (time: number) => <PairPhone time={time} />;
     case 'cache-page':
       return (time: number) => <CachePage time={time} />;
+    case 'notify':
+      return (time: number) => <Notify time={time} />;
+    case 'any-file':
+      return (time: number) => <AnyFile time={time} />;
+    case 'picture-model':
+      return (time: number) => <PictureModel time={time} />;
   }
 }
 
@@ -2735,5 +3134,11 @@ export function pastPosterFor(key: PastDemoKey): number {
       return 5200;
     case 'cache-page':
       return 3000;
+    case 'notify':
+      return 5600;
+    case 'any-file':
+      return 5600;
+    case 'picture-model':
+      return 5800;
   }
 }

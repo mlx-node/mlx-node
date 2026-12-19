@@ -1,42 +1,32 @@
 // The newest version's demos. Older versions' demos live on the website (website/src/portato/past-demos.tsx), built
 // from the parts this file exports.
-import { ArrowUp, Download, Lock, Sparkles } from 'lucide-react';
+import { Check, Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import type { ReactElement, ReactNode } from 'react';
+import { type CSSProperties, Fragment, type ReactElement, type ReactNode } from 'react';
 
-import { type AttachmentChipItem, AttachmentStrip } from '../components/arc-x/attachment-strip/attachment-strip';
 import { ChatMarkdown } from '../components/arc-x/chat-markdown/chat-markdown';
-import { Composer, type ComposerNotice } from '../components/arc-x/composer/composer';
-import { InteractionCard, InteractionPresence } from '../components/arc-x/interaction-card/interaction-card';
+import { Composer } from '../components/arc-x/composer/composer';
 import { LiveDot } from '../components/arc-x/live-dot/live-dot';
 import { Message } from '../components/arc-x/message/message';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
+import { ModelLogo, parseModelDisplay } from '../components/arc-x/model-badge/model-logos';
+import { type ModelBaseOption, ModelPicker } from '../components/arc-x/model-picker/model-picker';
+import pickerStyles from '../components/arc-x/model-picker/model-picker.module.css';
 import { motionX } from '../components/arc-x/motion/motion';
 import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
+import pictureStyles from '../components/arc-x/picture-strip/picture-strip.module.css';
 import { RowLookContext } from '../components/arc-x/row-look';
-import { StageSwap } from '../components/arc-x/stage-swap/stage-swap';
-import { SwapText } from '../components/arc-x/swap-text/swap-text';
+import { SwapCell } from '../components/arc-x/swap-cell/swap-cell';
 import { Badge } from '../components/arc/badge/badge';
-import { Button } from '../components/arc/button/button';
 import { motionTokens } from '../components/arc/motion-tokens';
 import { MessageText } from '../components/command-text';
-import { WorkRow } from '../components/tool-rows';
+import { PicturesBelowContext, WorkRow } from '../components/tool-rows';
 import type { DemoKey } from '../lib/changelog';
 import { CHAT, fill } from '../lib/chat-strings';
-import { imageModelLicense, modelTitle } from '../lib/images/families';
-import { IMAGES } from '../lib/images/strings';
 import type { TranscriptEntry } from '../lib/types';
 import { WHATS_NEW } from '../lib/whats-new-strings';
 import { workCallOf } from '../lib/work-tools';
-import { ModeSwitch } from '../pages/chat/thread-bar';
-import { Exact } from '../pages/chat/work/permission';
-import { Coast } from '../pages/images/art';
-import { bytesText } from '../pages/images/bytes';
-import { LicenseNotice } from '../pages/images/license-notice';
-import cardStyles from '../pages/images/models-drawer.module.css';
-import { PartsBar } from '../pages/images/parts-bar';
 import styles from './whats-new-demos.module.css';
-import { AppIcon } from './whats-new-icon';
 
 const DEMO = WHATS_NEW.demo;
 
@@ -49,22 +39,7 @@ export function pressedAt(time: number, at: number): boolean {
 
 export const NOOP = (): void => {};
 
-/** A press: a short scale on the snappy spring. */
-function Press({ down, children }: { down: boolean; children: ReactNode }): ReactElement {
-  const still = useStaticMotion();
-  return (
-    <motion.span
-      className={styles.press}
-      initial={false}
-      animate={{ scale: down ? 0.97 : 1 }}
-      transition={still ? INSTANT : motionTokens.spring.snappy}
-    >
-      {children}
-    </motion.span>
-  );
-}
-
-/** `Press` for a button inside a real part: `down` shrinks the buttons that `className` gives `scale: var(--press)`. */
+/** A press, a short scale on the snappy spring: `down` shrinks the buttons that `className` gives `scale: var(--press)`. */
 export function PressIn({
   down,
   className,
@@ -132,7 +107,7 @@ export function typedAt(text: string, time: number, from: number, to: number): s
 }
 
 /** A Work row as the thread draws it. */
-function DemoWorkRow({ entry, folder }: { entry: ToolEntry; folder: string | null }): ReactElement | null {
+export function DemoWorkRow({ entry, folder }: { entry: ToolEntry; folder: string | null }): ReactElement | null {
   const call = workCallOf(entry, folder);
   if (call === null) return null;
   return (
@@ -147,160 +122,216 @@ function DemoWorkRow({ entry, folder }: { entry: ToolEntry; folder: string | nul
   );
 }
 
-/**
- * ms: the notification comes over another app, a click on it opens the request, and the command is allowed. Then the
- * computer is locked, and the end of the work shows on it and on the iPhone.
- */
-const NOTIFY_AT = {
-  ask: 400,
-  press: 1500,
-  open: 1660,
-  allow: 2700,
-  allowed: 2860,
-  lock: 3700,
-  done: 4400,
-} as const;
+/** ms: a file is read, its picture comes under the row, and the answer says what it shows. */
+const PICTURE_AT = { run: 500, ran: 1500, picture: 1700, answer: 2900, answerEnd: 3900 } as const;
 
-/** A notification, drawn (the system draws the real one): it comes from the right on the computer, from the top on the phone. */
-function Notice({ on, down, body }: { on: 'desk' | 'phone'; down: boolean; body: string }): ReactElement {
-  const still = useStaticMotion();
-  const from = still ? {} : on === 'desk' ? { x: 32 } : { y: -16 };
-  return (
-    <motion.div
-      className={on === 'desk' ? styles.deskNotice : styles.phoneNotice}
-      initial={{ opacity: 0, ...from }}
-      animate={{ opacity: 1, x: 0, y: 0, scale: down ? 0.97 : 1 }}
-      exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
-      transition={still ? INSTANT : motionTokens.spring.smooth}
-    >
-      <AppIcon className={styles.noticeIcon} />
-      <span className={styles.noticeText}>
-        <b>{DEMO.taskTitle}</b>
-        <span>{body}</span>
-      </span>
-    </motion.div>
-  );
-}
+const SALES_ANSWER = words(DEMO.salesAnswer);
+const SALES_PICTURE = { n: 0, mediaType: 'image/png', bytes: DEMO.salesBytes, width: 272, height: 128 } as const;
+const BEST = Math.max(...DEMO.salesMonths.map((month) => month.orders));
+const WORK_LINKS = { mode: 'work' } as const;
+const CHAT_LINKS = { mode: 'chat', hosts: new Set<string>() } as const;
 
-/** The Work conversation that asks: the command waits on its card, then runs. */
-function TaskWindow({ time }: { time: number }): ReactElement {
-  const at = NOTIFY_AT;
-  const asks = time < at.allowed;
+/** The example picture, drawn: the orders of six months. */
+function SalesChart(): ReactElement {
+  const { width, height } = SALES_PICTURE;
+  const base = 104;
+  const step = (width - 32) / DEMO.salesMonths.length;
   return (
-    <>
-      <p className={styles.taskHead}>
-        <LiveDot
-          tone={asks ? 'warning' : 'success'}
-          pulse={time < at.done}
-          size={6}
-          label={asks ? DEMO.noticeRun : CHAT.workRun[0]}
-        />
-        {DEMO.taskTitle}
-      </p>
-      <div className={styles.thread}>
-        <RowLookContext.Provider value="flush">
-          <div className={styles.steps}>
-            <DemoWorkRow
-              folder={DEMO.taskFolder}
-              entry={toolAt(time, -240, 0, 'read_file', { path: `${DEMO.taskFolder}/${DEMO.taskFile}` }, '')}
+    <svg className={styles.chart} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      <text x={16} y={20}>
+        {DEMO.salesChart}
+      </text>
+      {DEMO.salesMonths.map(({ month, orders }, index) => {
+        const middle = 16 + step * (index + 0.5);
+        const [left, right] = [middle - 12, middle + 12];
+        const top = base - (orders / BEST) * 64;
+        const best = orders === BEST;
+        return (
+          <g key={month} data-best={best ? '' : undefined} textAnchor="middle">
+            <path
+              d={`M${left} ${base}V${top + 4}Q${left} ${top} ${left + 4} ${top}H${right - 4}Q${right} ${top} ${right} ${top + 4}V${base}Z`}
             />
-            {asks ? null : (
-              <DemoWorkRow
-                folder={DEMO.taskFolder}
-                entry={toolAt(
-                  time,
-                  at.allowed,
-                  at.done,
-                  'run_terminal_command',
-                  { command: DEMO.taskCommand },
-                  '12 passed',
-                )}
-              />
-            )}
-          </div>
-        </RowLookContext.Provider>
-        <PressIn down={pressedAt(time, at.allow)} className={styles.ask}>
-          <InteractionPresence>
-            {asks ? (
-              <InteractionCard
-                key="ask"
-                title={CHAT.permRun}
-                meta={`in ${DEMO.taskFolder}`}
-                actions={
-                  <>
-                    <Button type="button" variant="secondary" size="sm">
-                      {CHAT.deny}
-                    </Button>
-                    <Button type="button" variant="primary" size="sm">
-                      {CHAT.allowOnce}
-                    </Button>
-                  </>
-                }
-              >
-                <Exact label={CHAT.command} text={DEMO.taskCommand} />
-              </InteractionCard>
+            {best ? (
+              <text x={middle} y={top - 6}>
+                {orders}
+              </text>
             ) : null}
-          </InteractionPresence>
-        </PressIn>
-      </div>
-    </>
+            <text x={middle} y={base + 15}>
+              {month}
+            </text>
+          </g>
+        );
+      })}
+      <line x1={16} x2={width - 16} y1={base} y2={base} />
+    </svg>
   );
 }
 
-/** Portato asks for the person over another app, and tells the iPhone about the end while the person is away. */
-function Notify({ time }: { time: number }): ReactElement {
+/** Work reads a picture, and the picture stands in the thread under its row. */
+function PictureInThread({ time }: { time: number }): ReactElement {
   const still = useStaticMotion();
-  const at = NOTIFY_AT;
-  const layer = { initial: { opacity: 0 }, animate: { opacity: 1 }, exit: { opacity: 0 } };
+  const at = PICTURE_AT;
+  const entry = toolAt(time, at.run, at.ran, 'read_file', { path: `${DEMO.salesFolder}/${DEMO.salesFile}` }, '');
+  const shown = Math.ceil(part(time, at.answer, at.answerEnd) * SALES_ANSWER.length);
+  const streaming = time >= at.answer && time < at.answerEnd;
+  const { width, height } = SALES_PICTURE;
   return (
     <div className={styles.fit}>
-      <div className={`${styles.stretch} ${styles.notify}`} inert>
+      <div className={`${styles.stretch} ${styles.window} ${styles.sales}`} inert>
+        <p className={styles.taskHead}>
+          <LiveDot tone="success" pulse={time < at.answerEnd} size={6} label={CHAT.workRun[0]} />
+          {DEMO.salesTitle}
+        </p>
+        <div className={styles.thread}>
+          <Message role="user" variant="chat">
+            <MessageText text={DEMO.salesAsk} />
+          </Message>
+          {time >= at.run ? (
+            <RowLookContext.Provider value="flush">
+              <div className={styles.steps}>
+                <PicturesBelowContext.Provider value>
+                  <DemoWorkRow
+                    folder={DEMO.salesFolder}
+                    entry={time >= at.ran ? { ...entry, pictures: [SALES_PICTURE] } : entry}
+                  />
+                </PicturesBelowContext.Provider>
+                <AnimatePresence initial={false}>
+                  {time >= at.picture ? (
+                    <motion.div
+                      key="picture"
+                      className={styles.salesPicture}
+                      initial={{ opacity: 0, y: still ? 0 : motionX.reveal.rise }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={
+                        still ? INSTANT : { duration: motionX.reveal.duration, ease: [...motionX.reveal.ease] }
+                      }
+                    >
+                      <ul className={pictureStyles.list} data-one="sized">
+                        <li className={pictureStyles.item}>
+                          <span className={pictureStyles.tile} style={{ '--w': width, '--h': height } as CSSProperties}>
+                            <SalesChart />
+                          </span>
+                        </li>
+                      </ul>
+                    </motion.div>
+                  ) : null}
+                </AnimatePresence>
+              </div>
+            </RowLookContext.Provider>
+          ) : null}
+          {time >= at.answer ? (
+            <Message role="assistant" variant="chat" streaming={streaming} status={CHAT.writing}>
+              <ChatMarkdown text={SALES_ANSWER.slice(0, shown).join('')} streaming={streaming} links={WORK_LINKS} />
+            </Message>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** ms: a message goes to a model on the computer, the iPhone's next conversation takes that model, both are marked. */
+const START_AT = {
+  type: 500,
+  typed: 1300,
+  send: 1500,
+  sent: 1660,
+  same: 2400,
+  dots: 2900,
+  answer: 3200,
+  answerEnd: 4400,
+} as const;
+
+const START_ANSWER = words(DEMO.remoteAnswer);
+
+/** A model's badge and, once `on`, the dot that says both devices have it. */
+function SameModel({ on, children }: { on: boolean; children: ReactNode }): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <span className={styles.model}>
+      {children}
+      <span className={styles.modelDot}>
+        <AnimatePresence initial={false}>
+          {on ? (
+            <motion.span
+              key="dot"
+              className={styles.model}
+              initial={{ opacity: 0, scale: still ? 1 : 0.5 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={still ? INSTANT : motionTokens.spring.snappy}
+            >
+              <LiveDot tone="success" size={6} label={DEMO.sameModel} />
+            </motion.span>
+          ) : null}
+        </AnimatePresence>
+      </span>
+    </span>
+  );
+}
+
+/** A message on the computer, and the iPhone's New screen starts on the same model. */
+function StartModel({ time }: { time: number }): ReactElement {
+  const at = START_AT;
+  const sent = time >= at.sent;
+  const shown = Math.ceil(part(time, at.answer, at.answerEnd) * START_ANSWER.length);
+  const streaming = time >= at.answer && time < at.answerEnd;
+  return (
+    <div className={styles.fit}>
+      <div className={`${styles.stretch} ${styles.start}`} inert>
         <div className={`${styles.window} ${styles.desk}`}>
-          <div className={styles.notes}>
-            <p>{DEMO.notesApp}</p>
-            <span />
-            <span />
-            <span />
-            <span />
-          </div>
-          <AnimatePresence initial={false}>
-            {time >= at.open ? (
-              <motion.div
-                key="task"
-                className={`${styles.window} ${styles.task}`}
-                initial={still ? false : { opacity: 0, scale: 0.96, y: 8 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                transition={still ? INSTANT : motionTokens.spring.smooth}
-              >
-                <TaskWindow time={time} />
-              </motion.div>
-            ) : null}
-            {time >= at.lock ? (
-              <motion.div
-                key="lock"
-                className={styles.deskLock}
-                {...layer}
-                transition={still ? INSTANT : { duration: motionTokens.duration.standard }}
-              >
-                <Lock size={18} strokeWidth={1.75} aria-hidden="true" />
-                <span>{DEMO.clock}</span>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
-          <AnimatePresence initial={false}>
-            {time >= at.ask && time < at.open ? (
-              <Notice key="ask" on="desk" down={pressedAt(time, at.press)} body={DEMO.noticeRun} />
-            ) : time >= at.done ? (
-              <Notice key="done" on="desk" down={false} body={DEMO.noticeDone} />
-            ) : null}
-          </AnimatePresence>
+          {sent ? (
+            <div className={styles.thread}>
+              <Message role="user" variant="chat">
+                <MessageText text={DEMO.remoteAsk} />
+              </Message>
+              {time >= at.answer ? (
+                <Message role="assistant" variant="chat" streaming={streaming} status={CHAT.writing}>
+                  <ChatMarkdown text={START_ANSWER.slice(0, shown).join('')} streaming={streaming} links={CHAT_LINKS} />
+                </Message>
+              ) : null}
+            </div>
+          ) : (
+            <p className={styles.hero}>
+              <b>{CHAT.heroChatTitle}</b>
+              {fill(CHAT.heroChatModel, { model: DEMO.remoteModel, device: DEMO.hostName })}
+            </p>
+          )}
+          <PressIn down={pressedAt(time, at.send)} className={styles.box}>
+            <Composer
+              value={sent ? '' : typedAt(DEMO.remoteAsk, time, at.type, at.typed)}
+              onValueChange={NOOP}
+              placeholder={sent ? CHAT.placeholderReply : CHAT.placeholderChat}
+              phase={sent && time < at.answerEnd ? 'running' : 'idle'}
+              onSend={NOOP}
+              onStop={NOOP}
+              tools={
+                <SameModel on={time >= at.dots}>
+                  <ModelBadge name={DEMO.remoteModel} showLogo size="sm" />
+                </SameModel>
+              }
+            />
+          </PressIn>
         </div>
         <div className={styles.phone}>
           <span className={styles.phoneIsland} />
-          <p className={styles.phoneClock}>{DEMO.clock}</p>
-          <AnimatePresence initial={false}>
-            {time >= at.done ? <Notice key="done" on="phone" down={false} body={DEMO.noticeDone} /> : null}
-          </AnimatePresence>
+          <p className={styles.hero}>
+            <b>{DEMO.phoneTitle}</b>
+            {fill(DEMO.phoneNote, { host: DEMO.hostName })}
+          </p>
+          <div className={styles.phoneBox}>
+            <span>{DEMO.phonePrompt}</span>
+            <div className={styles.phonePill}>
+              <SameModel on={time >= at.dots}>
+                <SwapCell
+                  active={time >= at.same ? 'same' : 'own'}
+                  items={{
+                    own: <ModelBadge name={DEMO.phoneModel} showLogo size="sm" />,
+                    same: <ModelBadge name={DEMO.remoteModel} showLogo size="sm" />,
+                  }}
+                />
+              </SameModel>
+            </div>
+          </div>
           <span className={styles.phoneBar} />
         </div>
       </div>
@@ -308,215 +339,136 @@ function Notify({ time }: { time: number }): ReactElement {
   );
 }
 
-/** ms: a video joins a question in Chat, Switch to Work takes both along, and the agent opens the file by its path. */
-const FILE_AT = {
-  type: 150,
-  typed: 750,
-  file: 1000,
-  press: 2100,
-  work: 2260,
-  send: 3100,
-  sent: 3260,
-  run: 3560,
-  ran: 4260,
-  answer: 4460,
-  answerEnd: 5060,
+/** ms: the model menu opens, NemoChonk is picked, and it answers a question. */
+const NANO_AT = {
+  open: 300,
+  over: 1100,
+  pick: 1500,
+  picked: 1660,
+  type: 2000,
+  typed: 2800,
+  send: 3000,
+  sent: 3160,
+  answer: 3600,
+  answerEnd: 4700,
 } as const;
 
-const FILE_ANSWER = words(DEMO.clipAnswer);
-const FILE_LINKS = { mode: 'work' } as const;
+const NANO_ANSWER = words(DEMO.nanoAnswer);
 
-/** Any file: Chat names the one it cannot read, and Work opens it. */
-function AnyFile({ time }: { time: number }): ReactElement {
-  const at = FILE_AT;
-  const mode = time < at.work ? 'chat' : 'work';
-  const sent = time >= at.sent;
-  const chip: AttachmentChipItem = {
-    id: 'clip',
-    kind: 'file',
-    name: DEMO.clipName,
-    bytes: DEMO.clipBytes,
-    path: DEMO.clipPath,
-    problem: mode === 'chat' ? CHAT.attach.folderWorkOnly : undefined,
+function oneModel(id: string): ModelBaseOption {
+  return {
+    base: id,
+    state: 'idle',
+    facts: [],
+    variants: [{ id, label: id, state: 'idle', facts: [] }],
+    preselect: id,
   };
-  const added = time >= at.file && !sent;
-  const notice: ComposerNotice | undefined =
-    added && mode === 'chat'
-      ? {
-          tone: 'neutral',
-          text: fill(CHAT.attach.fileToWork, { name: DEMO.clipName }),
-          action: { label: CHAT.attach.toWork, onSelect: NOOP },
-        }
-      : undefined;
-  const shown = Math.ceil(part(time, at.answer, at.answerEnd) * FILE_ANSWER.length);
-  const streaming = time >= at.answer && time < at.answerEnd;
+}
+
+const NANO_MODELS: readonly ModelBaseOption[] = [oneModel(DEMO.remoteModel), oneModel(DEMO.nanoModel)];
+
+/** The menu's groups: the provider and its model. */
+const NANO_MENU = [
+  { provider: 'Qwen', model: DEMO.remoteModel },
+  { provider: 'Mistral', model: DEMO.nanoModel },
+] as const;
+
+/** The model menu, drawn with its own styles: the real one opens in a layer over the page. */
+function ModelMenu({ over }: { over: boolean }): ReactElement {
   return (
-    <div className={styles.fit}>
-      <div className={`${styles.stretch} ${styles.window} ${styles.file}`} inert>
-        <div className={styles.fileHead}>
-          <ModeSwitch mode={mode} active={[]} onChange={NOOP} />
-        </div>
-        <div className={styles.thread}>
-          {sent ? (
-            <Message role="user" variant="chat">
-              <div className={styles.fileSent}>
-                <MessageText text={DEMO.clipAsk} />
-                <AttachmentStrip readOnly items={[chip]} />
-              </div>
-            </Message>
-          ) : null}
-          {time >= at.run ? (
-            <RowLookContext.Provider value="flush">
-              <div className={styles.steps}>
-                <DemoWorkRow
-                  folder={null}
-                  entry={toolAt(
-                    time,
-                    at.run,
-                    at.ran,
-                    'run_terminal_command',
-                    { command: DEMO.clipCommand },
-                    'Duration: 00:00:59',
-                  )}
-                />
-              </div>
-            </RowLookContext.Provider>
-          ) : null}
-          {time >= at.answer ? (
-            <Message role="assistant" variant="chat" streaming={streaming} status={CHAT.writing}>
-              <ChatMarkdown text={FILE_ANSWER.slice(0, shown).join('')} streaming={streaming} links={FILE_LINKS} />
-            </Message>
-          ) : null}
-        </div>
-        <PressIn down={pressedAt(time, at.press) || pressedAt(time, at.send)} className={styles.fileBox}>
-          <Composer
-            value={sent ? '' : typedAt(DEMO.clipAsk, time, at.type, at.typed)}
-            onValueChange={NOOP}
-            placeholder={sent ? CHAT.placeholderReply : CHAT.placeholderChat}
-            phase={sent && time < at.answerEnd ? 'running' : 'idle'}
-            blocked={notice === undefined ? undefined : CHAT.attach.blockedFileChat}
-            onSend={NOOP}
-            onStop={NOOP}
-            notice={notice}
-            attachments={added ? <AttachmentStrip items={[chip]} onRemove={NOOP} /> : null}
-            tools={<ModelBadge name={DEMO.remoteModel} showLogo size="sm" />}
-          />
-        </PressIn>
-      </div>
+    <div className={pickerStyles.list}>
+      {NANO_MENU.map(({ provider, model }) => {
+        const shown = parseModelDisplay(model);
+        return (
+          <Fragment key={provider}>
+            <div className={pickerStyles.groupLabel}>{provider}</div>
+            <div
+              className={`${pickerStyles.item} ${pickerStyles.compact}`}
+              data-over={over && shown.preview ? '' : undefined}
+            >
+              <ModelLogo model={model} className={pickerStyles.compactMark} />
+              <span className={pickerStyles.compactName}>
+                <span className={pickerStyles.compactNameText}>{shown.name}</span>
+                {shown.preview ? (
+                  <Badge color="amber" size="sm" outline pill className={pickerStyles.previewBadge}>
+                    {CHAT.modelPreview.badge}
+                  </Badge>
+                ) : null}
+              </span>
+              {shown.preview ? null : (
+                <span className={pickerStyles.check}>
+                  <Check aria-hidden="true" />
+                </span>
+              )}
+            </div>
+          </Fragment>
+        );
+      })}
     </div>
   );
 }
 
-/** ms: one model takes the place of two, it is downloaded, and then the same model changes the picture. */
-const MODEL_AT = {
-  one: 1300,
-  press: 2300,
-  start: 2460,
-  ready: 3800,
-  typed: 4300,
-  send: 4500,
-  night: 4800,
-} as const;
-
-function PictureModelCard({ name, task, children }: { name: string; task: string; children?: ReactNode }) {
-  return (
-    <section className={`${cardStyles.card} ${styles.model}`}>
-      <div className={cardStyles.head}>
-        <div className={cardStyles.names}>
-          <p className={cardStyles.name}>{modelTitle(name)}</p>
-          <p className={cardStyles.task}>{task}</p>
-        </div>
-      </div>
-      {children}
-    </section>
-  );
-}
-
-/** The Images page's models: two became one, which makes a picture and changes it. */
-function PictureModel({ time }: { time: number }): ReactElement {
+/** Chat with NemoChonk Nano: picked in the model menu, then asked. */
+function Nemochonk({ time }: { time: number }): ReactElement {
   const still = useStaticMotion();
-  const at = MODEL_AT;
-  const words = IMAGES.drawer;
-  const one = time >= at.one;
-  const total = DEMO.pictureModelBytes;
-  const received = Math.round(part(time, at.start, at.ready) * total);
-  const ready = time >= at.ready;
-  const license = imageModelLicense(DEMO.pictureModel);
+  const at = NANO_AT;
+  const picked = time >= at.picked;
+  const sent = time >= at.sent;
+  const shown = Math.ceil(part(time, at.answer, at.answerEnd) * NANO_ANSWER.length);
+  const streaming = time >= at.answer && time < at.answerEnd;
   return (
     <div className={styles.fit}>
-      <div className={`${styles.stretch} ${styles.window} ${styles.pictures}`} inert>
-        <div className={styles.picture}>
-          <div className={styles.pictureArt}>
-            <Coast time="day" />
-            <AnimatePresence initial={false}>
-              {time >= at.night ? (
-                <motion.span
-                  key="night"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={still ? INSTANT : { duration: motionTokens.duration.standard }}
-                >
-                  <Coast time="night" />
-                </motion.span>
-              ) : null}
-            </AnimatePresence>
+      <div className={`${styles.stretch} ${styles.window} ${styles.nano}`} inert>
+        <p className={styles.taskHead}>{CHAT.modeChat}</p>
+        {sent ? (
+          <div className={styles.thread}>
+            <Message role="user" variant="chat">
+              <MessageText text={DEMO.nanoAsk} />
+            </Message>
+            {time >= at.answer ? (
+              <Message role="assistant" variant="chat" streaming={streaming} status={CHAT.writing}>
+                <ChatMarkdown text={NANO_ANSWER.slice(0, shown).join('')} streaming={streaming} links={CHAT_LINKS} />
+              </Message>
+            ) : null}
           </div>
-          <div className={styles.pictureBox} data-off={ready ? undefined : ''}>
-            <span>{typedAt(DEMO.pictureChange, time, at.ready, at.typed)}</span>
-            <Press down={pressedAt(time, at.send)}>
-              <span className={styles.pictureSend}>
-                <ArrowUp size={12} strokeWidth={2} aria-hidden="true" />
-              </span>
-            </Press>
-          </div>
-        </div>
-        <div className={styles.models}>
-          <p className={styles.modelsHead}>
-            {words.title}
-            <span>
-              <SwapText text={bytesText(one ? total : DEMO.picturesBeforeBytes)} />
-            </span>
+        ) : (
+          <p className={styles.hero}>
+            <b>{CHAT.heroChatTitle}</b>
           </p>
-          <StageSwap stage={one ? 'one' : 'two'} order={one ? 1 : 0}>
-            <div className={styles.modelList}>
-              {one ? (
-                <PictureModelCard name={DEMO.pictureModel} task={words.taskUnified}>
-                  {license === null ? null : <LicenseNotice license={license} variant="compact" />}
-                  <div className={styles.modelFoot}>
-                    {ready ? (
-                      <Badge tone="success" dot size="sm">
-                        {words.ready}
-                      </Badge>
-                    ) : time >= at.start ? (
-                      <div className={styles.modelBar}>
-                        <PartsBar
-                          title={IMAGES.setup.bothBar}
-                          note={fill(IMAGES.setup.progress, {
-                            done: bytesText(received, total),
-                            total: bytesText(total),
-                          })}
-                          value={received}
-                          total={total}
-                        />
-                      </div>
-                    ) : (
-                      <Press down={pressedAt(time, at.press)}>
-                        <Button type="button" size="sm">
-                          <Download size={14} strokeWidth={1.75} aria-hidden="true" />
-                          {fill(IMAGES.setup.download, { size: bytesText(total) })}
-                        </Button>
-                      </Press>
-                    )}
-                  </div>
-                </PictureModelCard>
-              ) : (
-                DEMO.picturesBefore.map((model) => (
-                  <PictureModelCard key={model.name} name={model.name} task={words.tasks[model.task]} />
-                ))
-              )}
-            </div>
-          </StageSwap>
-        </div>
+        )}
+        <PressIn down={pressedAt(time, at.send)} className={styles.box}>
+          <Composer
+            value={sent ? '' : typedAt(DEMO.nanoAsk, time, at.type, at.typed)}
+            onValueChange={NOOP}
+            placeholder={sent ? CHAT.placeholderReply : CHAT.placeholderChat}
+            phase={sent && time < at.answerEnd ? 'running' : 'idle'}
+            onSend={NOOP}
+            onStop={NOOP}
+            tools={
+              <ModelPicker
+                value={picked ? DEMO.nanoModel : DEMO.remoteModel}
+                bases={NANO_MODELS}
+                onValueChange={NOOP}
+              />
+            }
+          />
+        </PressIn>
+        <AnimatePresence initial={false}>
+          {time >= at.open && !picked ? (
+            <motion.div
+              key="menu"
+              className={`${pickerStyles.menu} ${pickerStyles.moreMenu} ${styles.modelMenu}`}
+              // The real menu's own CSS transition would run on top of this motion.
+              style={{ transition: 'none' }}
+              initial={still ? false : { opacity: 0, y: 6, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
+              transition={still ? INSTANT : motionTokens.spring.snappy}
+            >
+              <ModelMenu over={time >= at.over} />
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
       </div>
     </div>
   );
@@ -534,12 +486,12 @@ export function IconTile(): ReactElement {
 /** The demo of a highlight, as a function of the loop time; a still icon tile when it has none. */
 export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) => ReactNode) {
   switch (key) {
-    case 'notify':
-      return (time: number) => <Notify time={time} />;
-    case 'any-file':
-      return (time: number) => <AnyFile time={time} />;
-    case 'picture-model':
-      return (time: number) => <PictureModel time={time} />;
+    case 'thread-pictures':
+      return (time: number) => <PictureInThread time={time} />;
+    case 'start-model':
+      return (time: number) => <StartModel time={time} />;
+    case 'nemochonk':
+      return (time: number) => <Nemochonk time={time} />;
     case undefined:
       return <IconTile />;
   }
@@ -548,12 +500,12 @@ export function demoFor(key: DemoKey | undefined): ReactNode | ((time: number) =
 /** The still frame of each demo under reduced motion: the moment that shows the change. */
 export function posterFor(key: DemoKey | undefined): number | undefined {
   switch (key) {
-    case 'notify':
+    case 'thread-pictures':
       return 5600;
-    case 'any-file':
+    case 'start-model':
       return 5600;
-    case 'picture-model':
-      return 5800;
+    case 'nemochonk':
+      return 5600;
     case undefined:
       return undefined;
   }
