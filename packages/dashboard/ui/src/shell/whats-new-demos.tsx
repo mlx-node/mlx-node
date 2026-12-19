@@ -458,6 +458,8 @@ function Nemochonk({ time }: { time: number }): ReactElement {
             <motion.div
               key="menu"
               className={`${pickerStyles.menu} ${pickerStyles.moreMenu} ${styles.modelMenu}`}
+              // The real menu's own CSS transition would run on top of this motion.
+              style={{ transition: 'none' }}
               initial={still ? false : { opacity: 0, y: 6, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, transition: still ? INSTANT : motionX.swap.out }}
