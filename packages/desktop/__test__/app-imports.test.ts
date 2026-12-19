@@ -17,6 +17,7 @@ import { encodeMsixPartName, missingWindowsMsixEntries, packagedAppFiles } from 
 import {
   assertWindowsAppRuntimeAssets,
   WINDOWS_ADDON,
+  WINDOWS_AGENT_FILES,
   WINDOWS_APP_RUNTIME_FILES,
   WINDOWS_NVRTC_RUNTIME_HEADERS,
 } from '../scripts/windows-payload.js';
@@ -107,6 +108,7 @@ describe('the MSIX member check', () => {
     ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
     `app/resources/native/${WINDOWS_ADDON}`,
+    ...WINDOWS_AGENT_FILES.map((file) => `app/resources/native/${file}`),
   ];
   const membersOf = (appFiles: readonly string[]): string[] =>
     [...outside, ...appFiles.map((file) => `app/resources/app/${file}`)].map(encodeMsixPartName);

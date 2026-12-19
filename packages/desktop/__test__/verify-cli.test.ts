@@ -17,9 +17,32 @@ import {
   packagedNativeRuntimeEnv,
   packagedRuntimeProbeEnv,
   verifyBundledCli,
+  verifyPackagedAgent,
   verifyPackagedCoreAddon,
   verifyPackagedNativeRuntime,
 } from '../scripts/verify-cli.js';
+
+describe.skipIf(process.platform === 'win32')('verifyPackagedAgent', () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'mlx-verify-agent-'));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  const agentPrinting = (name: string, line: string): string => {
+    const path = join(dir, name);
+    writeFileSync(path, `#!/bin/sh\necho "${line}"\n`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+
+  it('returns the version the binary prints, and refuses anything else', () => {
+    const good = agentPrinting('good', 'grok 1.0.45 (23bc6bfc)');
+    expect(verifyPackagedAgent(good, dir, process.platform)).toBe('grok 1.0.45 (23bc6bfc)');
+    const bad = agentPrinting('bad', 'not an agent');
+    expect(() => verifyPackagedAgent(bad, dir, process.platform)).toThrow(/did not report its version: not an agent/);
+  });
+});
 
 describe('hasAgentVersionBanner', () => {
   it.each(['1.0.45', '0.0.17', '1.2.3-rc.1', '1.2.3.4', '  1.0.45  ', '1.0.45 (d49757ec37ce)'])(

@@ -351,6 +351,11 @@ jobs:
       - name: Build dashboard UI
         run: yarn workspace @mlx-node/dashboard build:ui
 
+      # Like the macOS and Linux jobs. A Microsoft Store build may not download the
+      # agent, so the package must ship it; package-windows.ts fails without it.
+      - name: Fetch prebuilt mlx-agent
+        run: yarn oxnode packages/desktop/scripts/fetch-agent.ts
+
       # Packaging is split in two so the app PE files AND Pass 1 Uninstall.exe are
       # Authenticode-signed BEFORE the final NSIS setup.exe / Store MSIX are built,
       # and then setup.exe itself is signed in Pass 2 before its SHA-256 is computed.
@@ -946,6 +951,8 @@ jobs:
               'resources\app\package.json',
               'resources\native\mlx-core.win32-arm64-msvc.node',
               'resources\native\openblas.dll',
+              'resources\native\mlx-agent.exe',
+              'resources\native\mlx-agent.exe.tag',
               'resources\www\index.html'
             )) {
               $target = Join-Path $smokeDir $rel

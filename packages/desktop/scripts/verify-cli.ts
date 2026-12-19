@@ -365,6 +365,18 @@ export function verifyPackagedCoreAddon(options: PackagedCoreAddonOptions): stri
   return backend;
 }
 
+/** Run the bundled agent binary itself and return its version. The Windows package has no launcher probe to do it. */
+export function verifyPackagedAgent(agent: string, home: string, platform: NodeJS.Platform): string {
+  const version = execFileSync(agent, ['--version'], {
+    env: { ...packagedRuntimeProbeEnv(home, platform), MLX_AGENT_HOME: join(home, 'agent') },
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 256 * 1024,
+  }).trim();
+  if (!hasAgentVersionBanner(version)) throw new Error(`The packaged agent did not report its version: ${version}`);
+  return version;
+}
+
 /** Where `verifyBundledCli` finds the packaged executable, resources and addon. */
 export interface BundledCliLayout {
   executable: string;
