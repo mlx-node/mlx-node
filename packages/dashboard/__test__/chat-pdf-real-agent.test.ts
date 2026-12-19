@@ -183,7 +183,10 @@ async function rig(mode: PermissionMode, launchArgs: () => Json): Promise<Rig> {
     providers: noProviders(),
     launch: { command: BIN!, args: [...AGENT_ARGS], source: 'env', tag: null, versionVerified: false },
     startEngine: async () => {
-      engine = await startScriptedEngine([{ id: MODEL, contextWindow: 262_144 }], engineReply(launchArgs));
+      engine = await startScriptedEngine(
+        [{ id: MODEL, contextWindow: 262_144, supportsImages: true }],
+        engineReply(launchArgs),
+      );
       return engine;
     },
     env: { TMPDIR: `${agentTmp}/` },

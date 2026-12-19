@@ -66,6 +66,8 @@ export interface ScriptedModel {
   contextWindow: number;
   /** The row's `reasoningEfforts`, as an engine with `thinkingLevels` lists them; absent by default. */
   reasoningEfforts?: unknown[];
+  /** The row's `supports_images`, false by default: the agent sends a model without it no image. */
+  supportsImages?: boolean;
 }
 
 export interface ScriptedEngine extends FakeEngine {
@@ -257,7 +259,7 @@ export async function startScriptedEngine(models: ScriptedModel[], reply: ModelS
           context_length: m.contextWindow,
           api_backend: 'messages',
           model_family: 'qwen3_5',
-          supports_images: false,
+          supports_images: m.supportsImages ?? false,
           ...(m.reasoningEfforts !== undefined ? { reasoningEfforts: m.reasoningEfforts } : {}),
         }));
         send(200, {
