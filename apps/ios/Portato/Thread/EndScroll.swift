@@ -85,9 +85,14 @@ struct EndScroll<Content: View>: View {
   private var isNews: Bool { hasNews || isGrowing }
 
   private func keepHeight() {
-    guard isRunning, isAtEnd else { return }
-    // A larger loss is a part that the person closed.
-    floor = floor - height > 160 ? height : max(floor, height)
+    guard isRunning else { return }
+    // A larger loss is a part that the person closed, or a guess of the stack that was too tall. It also counts while
+    // the page is not at the end: the title of a long thought is far above it.
+    if floor - height > 160 {
+      floor = height
+    } else if isAtEnd {
+      floor = max(floor, height)
+    }
   }
 
   private func goToEnd(animated: Bool) {
