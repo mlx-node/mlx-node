@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -197,9 +198,9 @@ const char* nc_kernel_symbol(NcKernel k) {
     case NcKernel::MoeRouter:
       return "nemochonk_moe_router";
     case NcKernel::Mxfp4MoeW1ActR4:
-      return "nemochonk_mxfp4_moe_w1_act_r4";
+      return "nemochonk_mxfp4_moe_w1_act_r4_v2";
     case NcKernel::Mxfp4MoeW2CombineNormT1:
-      return "nemochonk_mxfp4_moe_w2_combine_norm_t1";
+      return "nemochonk_mxfp4_moe_w2_combine_norm_t1_v2";
     case NcKernel::Mxfp4MoeW2Combine:
       return "nemochonk_mxfp4_moe_w2_combine";
     case NcKernel::Mxfp4MoeNorm:
@@ -378,6 +379,121 @@ inline uint32_t choose_pow2_threads(uint32_t max_tg, uint32_t target) {
     t *= 2u;
   }
   return t;
+}
+
+bool nemochonk_encoder_alive(int stream_index) {
+  auto& local = mlx::core::metal::get_command_encoders();
+  if (local.find(stream_index) != local.end()) {
+    return true;
+  }
+  auto& global = mlx::core::metal::get_global_command_encoders();
+  return global.find(stream_index) != global.end();
+}
+
+template <typename Map>
+void reap_destroyed_nemochonk_scratch(Map& entries) {
+  for (auto it = entries.begin(); it != entries.end();) {
+    // A missing encoder has already synchronized in its destructor.
+    if (nemochonk_encoder_alive(it->first)) {
+      ++it;
+    } else {
+      it = entries.erase(it);
+    }
+  }
+}
+
+struct NemochonkMoeT1Scratch {
+  array h_mid;
+  array z_comb;
+  array tg_sq_buf;
+  array done_cnt;
+};
+
+struct NemochonkMoeT1ScratchEntry {
+  // Owns `{h_mid, z_comb, tg_sq_buf, done_cnt}` in `owner.inputs()` so
+  // `enc.retain_inputs(owner)` pins all four Metal buffers safely without
+  // stripping cross-CB fences via `temporaries_`.
+  array owner;
+};
+
+std::unordered_map<int, NemochonkMoeT1ScratchEntry>& nemochonk_moe_t1_scratch_pool() {
+  static thread_local std::unordered_map<int, NemochonkMoeT1ScratchEntry> by_stream;
+  return by_stream;
+}
+
+constexpr size_t kNemochonkMaxMoeT1ScratchBytes = size_t(4) << 20; // 4 MiB total
+
+// Persistent per-stream scratch arena (`h_mid`, coherent FP32 `z_comb`,
+// `tg_sq_buf`, `done_cnt`) for `NemochonkMxfp4MoeDecode` T=1 2-dispatch fast
+// path (~84 KiB at D_lat=768, I_exp=4096, top_k=10). All buffers are pinned via
+// `enc.retain_inputs(owner)` before encoding; Dispatch 1 (`w1_act_r4`) resets
+// `done_cnt[0] = 0u` before Dispatch 2 on every invocation (so an aborted
+// command buffer can never poison the counter), and Dispatch 2 also resets it
+// via `split_release`.
+NemochonkMoeT1Scratch nemochonk_moe_t1_scratch(
+    const Stream& s,
+    mlx::core::metal::CommandEncoder& enc,
+    size_t min_h,
+    size_t min_z,
+    size_t min_sq) {
+  const size_t req_bytes = min_h * sizeof(uint16_t) + min_z * sizeof(float) +
+      min_sq * sizeof(float) + sizeof(uint32_t);
+  if (req_bytes > kNemochonkMaxMoeT1ScratchBytes) {
+    auto mk = [&](size_t n, Dtype dt) {
+      array tmp(Shape{static_cast<int>(std::max<size_t>(n, 1u))}, dt, nullptr, {});
+      tmp.set_data(mlx::core::allocator::malloc(tmp.nbytes()));
+      enc.add_temporary(tmp);
+      return tmp;
+    };
+    return {
+        mk(min_h, mlx::core::bfloat16),
+        mk(min_z, mlx::core::float32),
+        mk(min_sq, mlx::core::float32),
+        mk(1u, mlx::core::uint32)};
+  }
+  auto& by_stream = nemochonk_moe_t1_scratch_pool();
+  auto it = by_stream.find(s.index);
+  size_t prev_h = 0u;
+  size_t prev_z = 0u;
+  size_t prev_sq = 0u;
+  if (it != by_stream.end()) {
+    const auto& slots = it->second.owner.inputs();
+    prev_h = slots[0].size();
+    prev_z = slots[1].size();
+    prev_sq = slots[2].size();
+    if (prev_h >= min_h && prev_z >= min_z && prev_sq >= min_sq) {
+      enc.retain_inputs(it->second.owner);
+      return {slots[0], slots[1], slots[2], slots[3]};
+    }
+  } else {
+    reap_destroyed_nemochonk_scratch(by_stream);
+  }
+  const size_t alloc_h = std::max({min_h, prev_h, size_t(10u) * 4096u});
+  const size_t alloc_z = std::max({min_z, prev_z, size_t(768u)});
+  const size_t alloc_sq = std::max({min_sq, prev_sq, size_t(192u)});
+  auto mk_persist = [](size_t n, Dtype dt) {
+    array buf(Shape{static_cast<int>(n)}, dt, nullptr, {});
+    buf.set_data(mlx::core::allocator::malloc(buf.nbytes()));
+    return buf;
+  };
+  array h_mid = mk_persist(alloc_h, mlx::core::bfloat16);
+  array z_comb = mk_persist(alloc_z, mlx::core::float32);
+  array tg_sq_buf = mk_persist(alloc_sq, mlx::core::float32);
+  array done_cnt = mk_persist(1u, mlx::core::uint32);
+  array owner(
+      Shape{},
+      mlx::core::uint8,
+      nullptr,
+      std::vector<array>{h_mid, z_comb, tg_sq_buf, done_cnt});
+  enc.retain_inputs(owner);
+  if (it != by_stream.end()) {
+    // Previous dispatches on `enc` already pinned the old buffers via
+    // `enc.retain_inputs(old_owner)`, so replacing the entry is safe.
+    it->second.owner = std::move(owner);
+  } else {
+    by_stream.emplace(s.index, NemochonkMoeT1ScratchEntry{std::move(owner)});
+  }
+  return {std::move(h_mid), std::move(z_comb), std::move(tg_sq_buf), std::move(done_cnt)};
 }
 
 // ============================================================================
@@ -3129,17 +3245,20 @@ class NemochonkMxfp4MoeDecode final : public mlx::core::fast::Custom {
       auto* pipe_w2n = try_get_nc_pipe(d, NcKernel::Mxfp4MoeW2CombineNormT1);
       if (pipe_w1 && pipe_w2n) {
         const uint32_t num_tgs = D_lat >> 2u;
-        array h_mid({1, static_cast<int>(top_k), static_cast<int>(I_exp)},
-                    mlx::core::bfloat16, nullptr, {});
-        array z_comb({1, static_cast<int>(D_lat)}, mlx::core::bfloat16, nullptr, {});
-        array tg_sq_buf({static_cast<int>(num_tgs)}, mlx::core::float32, nullptr, {});
-        array done_cnt({1}, mlx::core::uint32, nullptr, {});
-        for (array* tmp : {&h_mid, &z_comb, &tg_sq_buf, &done_cnt}) {
-          tmp->set_data(mlx::core::allocator::malloc(tmp->nbytes()));
-          enc.add_temporary(*tmp);
-        }
+        auto moe_scratch = nemochonk_moe_t1_scratch(
+            s,
+            enc,
+            static_cast<size_t>(top_k) * static_cast<size_t>(I_exp),
+            static_cast<size_t>(D_lat),
+            static_cast<size_t>(num_tgs));
+        array& h_mid = moe_scratch.h_mid;
+        array& z_comb = moe_scratch.z_comb;
+        array& tg_sq_buf = moe_scratch.tg_sq_buf;
+        array& done_cnt = moe_scratch.done_cnt;
 
-        // Dispatch 1: 4-row-parallel MXFP4 w1 + ClampedReLU2 (640 TGs, zeroes done_cnt[0])
+        // Dispatch 1: 4-row-parallel MXFP4 w1 + ClampedReLU2 (640 TGs, resets done_cnt[0] = 0)
+        NemochonkMxfp4MoeParams params_t1 = params;
+        params_t1.flags |= (1u << 4u);
         enc.set_compute_pipeline_state(pipe_w1);
         enc.set_input_array(bound[0], 0);
         bind_resident_input(enc, bound[1], inputs[1], 1);
@@ -3147,10 +3266,10 @@ class NemochonkMxfp4MoeDecode final : public mlx::core::fast::Custom {
         enc.set_input_array(bound[5], 3);
         enc.set_output_array(h_mid, 4);
         enc.set_output_array(done_cnt, 5);
-        enc.set_bytes(params, 6);
+        enc.set_bytes(params_t1, 6);
         enc.dispatch_threadgroups(MTL::Size((I_exp + 63u) / 64u, top_k, 1), MTL::Size(128, 1, 1));
 
-        // Dispatch 2: 192-TG 5-SG x 4-row/SG MXFP4 w2 + combine + fused last-TG coherent RMSNorm
+        // Dispatch 2: 192-TG 4-SG x 4-row/SG MXFP4 w2 + combine + fused last-TG coherent RMSNorm
         enc.set_compute_pipeline_state(pipe_w2n);
         enc.set_input_array(h_mid, 0);
         bind_resident_input(enc, bound[3], inputs[3], 1);
@@ -3163,7 +3282,7 @@ class NemochonkMxfp4MoeDecode final : public mlx::core::fast::Custom {
         enc.set_output_array(done_cnt, 8);
         enc.set_output_array(outputs[0], 9);
         enc.set_bytes(params, 10);
-        enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(160, 1, 1));
+        enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(128, 1, 1));
         return;
       }
     }
@@ -3178,11 +3297,9 @@ class NemochonkMxfp4MoeDecode final : public mlx::core::fast::Custom {
     z_comb.set_data(mlx::core::allocator::malloc(z_comb.nbytes()));
     enc.add_temporary(z_comb);
 
-    array done_dummy({1}, mlx::core::uint32, nullptr, {});
-    done_dummy.set_data(mlx::core::allocator::malloc(done_dummy.nbytes()));
-    enc.add_temporary(done_dummy);
-
     // Fallback Dispatch 1: 4-row-parallel MXFP4 w1 GEMV + ClampedReLU2 -> h_mid [T, top_k, I_exp]
+    // (`params.flags` bit 4 is 0, so `done_cnt` slot is never written.)
+    const uint32_t dummy_done = 0u;
     auto* pipe_w1 = get_nc_pipe(d, NcKernel::Mxfp4MoeW1ActR4).pipe;
     enc.set_compute_pipeline_state(pipe_w1);
     enc.set_input_array(bound[0], 0);
@@ -3190,7 +3307,7 @@ class NemochonkMxfp4MoeDecode final : public mlx::core::fast::Custom {
     bind_resident_input(enc, bound[2], inputs[2], 2);
     enc.set_input_array(bound[5], 3);
     enc.set_output_array(h_mid, 4);
-    enc.set_output_array(done_dummy, 5);
+    enc.set_bytes(dummy_done, 5);
     enc.set_bytes(params, 6);
     enc.dispatch_threadgroups(MTL::Size((I_exp + 63u) / 64u, top_k, T), MTL::Size(128, 1, 1));
 
@@ -4506,6 +4623,16 @@ class NemochonkSparseTopk16Sample final : public mlx::core::fast::Custom {
 
 } // namespace
 
+namespace mlx::core::nemochonk_ops {
+
+void clear_nemochonk_ops_scratch() {
+#ifdef MLX_NODE_METAL_ENABLED
+  nemochonk_moe_t1_scratch_pool().clear();
+#endif
+}
+
+} // namespace mlx::core::nemochonk_ops
+
 // ============================================================================
 // C FFI Entry Points (all exceptions caught; non-Metal builds return null/false)
 // ============================================================================
@@ -4518,7 +4645,9 @@ extern "C" bool mlx_nemochonk_metal_available() {
     }
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto& dev = mlx::core::metal::device(stream.device);
-    return try_get_nc_pipe(dev, NcKernel::WideReadNorm) != nullptr;
+    return try_get_nc_pipe(dev, NcKernel::WideReadNorm) != nullptr &&
+           try_get_nc_pipe(dev, NcKernel::Mxfp4MoeW1ActR4) != nullptr &&
+           try_get_nc_pipe(dev, NcKernel::Mxfp4MoeW2CombineNormT1) != nullptr;
   } catch (...) {
     return false;
   }

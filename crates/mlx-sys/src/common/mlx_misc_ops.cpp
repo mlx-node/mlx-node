@@ -11,6 +11,9 @@ void clear_inkling2_v2_scratch();
 namespace mlx::core::inkling2_ops {
 void clear_inkling2_ops_scratch();
 }
+namespace mlx::core::nemochonk_ops {
+void clear_nemochonk_ops_scratch();
+}
 #endif
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -51,6 +54,7 @@ void mlx_clear_cache() {
 #ifdef MLX_NODE_METAL_ENABLED
     mlx::core::fast::paged::clear_inkling2_v2_scratch();
     mlx::core::inkling2_ops::clear_inkling2_ops_scratch();
+    mlx::core::nemochonk_ops::clear_nemochonk_ops_scratch();
 #endif
 #ifdef MLX_NODE_CUDA_ENABLED
     mlx_cuda_release_kv_staging();
@@ -90,6 +94,7 @@ void mlx_clear_streams() {
 #ifdef MLX_NODE_METAL_ENABLED
   mlx::core::fast::paged::clear_inkling2_v2_scratch();
   mlx::core::inkling2_ops::clear_inkling2_ops_scratch();
+  mlx::core::nemochonk_ops::clear_nemochonk_ops_scratch();
 #endif
   mlx::core::clear_streams();
 #ifdef MLX_NODE_CUDA_ENABLED

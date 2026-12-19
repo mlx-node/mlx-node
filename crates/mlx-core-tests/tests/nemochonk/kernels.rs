@@ -3659,6 +3659,149 @@ fn mxfp4_moe_t1_r4_and_fused_norm_parity() {
 }
 
 #[test]
+fn mxfp4_moe_t1_fused_atomic_split_stress_bit_exact() {
+    let mut rng = Lcg::new(3001_5712);
+    let clamp_scale = 16.0f32;
+    let norm_eps = 1e-5f32;
+
+    // Stress-test the T=1 2-dispatch coherent-atomic path (`coherent(device) float*` / `float4*`
+    // + persistent `fill_gpu`-zeroed `done_cnt` + `split_arrive_last` / `split_release`) across
+    // 384 iterations spanning both 64 TGs (D=256) and 192 TGs (D=768), including:
+    //   1. Back-to-back single-eval iterations reusing persistent per-stream scratch.
+    //   2. Chained 8-layer dispatches in ONE command buffer (no intermediate `eval()`),
+    //      verifying intra-encoder barriers + `split_release` counter reset.
+    //   3. `mlx_clear_cache()` recovery mid-stream (fresh `fill_gpu`-zeroed counter).
+    for &(d_lat, i_exp, e_dim, top_k, iters) in &[
+        (256usize, 128usize, 16usize, 8usize, 192usize),
+        (768usize, 256usize, 16usize, 10usize, 192usize),
+    ] {
+        let (w1_bf, _) = bf16_array(
+            &rng.vec_f32(e_dim * i_exp * d_lat, -0.1, 0.1),
+            &[e_dim as i64, i_exp as i64, d_lat as i64],
+        );
+        let (w2_bf, _) = bf16_array(
+            &rng.vec_f32(e_dim * d_lat * i_exp, -0.1, 0.1),
+            &[e_dim as i64, d_lat as i64, i_exp as i64],
+        );
+        let (w1_q, w1_s) = quantize_mxfp4(&w1_bf);
+        let (w2_q, w2_s) = quantize_mxfp4(&w2_bf);
+        let (norm_w, _) = bf16_array(&rng.vec_f32(d_lat, 0.5, 1.5), &[d_lat as i64]);
+        // Row 1 uses out-of-range expert IDs so every active expert of row 0 has `n_rows == 1`
+        // in `mxfp4_moe_grouped` (exact same `nc_mxfp4_dot32_4row_dev` + 8-SG norm order as T=1,
+        // completely independent 4-stage pipeline with zero coherent atomics).
+        let idx_inactive =
+            MxArray::from_uint32(&vec![e_dim as u32; top_k], &[1, top_k as i64]).unwrap();
+        let wt_zero = MxArray::from_float32(&vec![0.0f32; top_k], &[1, top_k as i64]).unwrap();
+
+        for iter in 0..iters {
+            if iter == iters / 2 {
+                unsafe {
+                    sys::mlx_clear_cache();
+                }
+            }
+            let (z_in, _) = bf16_array(&rng.vec_f32(d_lat, -1.0, 1.0), &[1, d_lat as i64]);
+            let logits =
+                MxArray::from_float32(&rng.vec_f32(e_dim, -2.0, 2.0), &[1, e_dim as i64]).unwrap();
+            let (indices, weights) = moe_router(&logits, None, top_k as u32, 3.16, false).unwrap();
+
+            let got = eval_f32(
+                &mxfp4_moe_decode(
+                    &z_in,
+                    &w1_q,
+                    &w1_s,
+                    &w2_q,
+                    &w2_s,
+                    &indices,
+                    &weights,
+                    &norm_w,
+                    clamp_scale,
+                    norm_eps,
+                    true,
+                )
+                .unwrap(),
+            );
+            let z2 = MxArray::concatenate(&z_in, &z_in, 0).unwrap();
+            let idx2 = MxArray::concatenate(&indices, &idx_inactive, 0).unwrap();
+            let wt2 = MxArray::concatenate(&weights, &wt_zero, 0).unwrap();
+            let ref_g2 = eval_f32(
+                &mxfp4_moe_grouped(
+                    &z2,
+                    &w1_q,
+                    &w1_s,
+                    &w2_q,
+                    &w2_s,
+                    &idx2,
+                    &wt2,
+                    &norm_w,
+                    clamp_scale,
+                    norm_eps,
+                    true,
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                max_abs_err(&got, &ref_g2[..d_lat]),
+                0.0,
+                "T=1 stress mismatch on iter {iter} for D={d_lat},I={i_exp},K={top_k}"
+            );
+        }
+
+        // Chained 8-layer dispatches in one command buffer without intermediate `eval()`.
+        let (z_chain_in, _) = bf16_array(&rng.vec_f32(d_lat, -1.0, 1.0), &[1, d_lat as i64]);
+        let mut idx_list = Vec::with_capacity(8);
+        let mut wt_list = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let logits =
+                MxArray::from_float32(&rng.vec_f32(e_dim, -2.0, 2.0), &[1, e_dim as i64]).unwrap();
+            let (indices, weights) = moe_router(&logits, None, top_k as u32, 3.16, false).unwrap();
+            idx_list.push(indices);
+            wt_list.push(weights);
+        }
+        let mut cur_t1 = z_chain_in.clone();
+        let mut cur_g2 = MxArray::concatenate(&z_chain_in, &z_chain_in, 0).unwrap();
+        for step in 0..8 {
+            cur_t1 = mxfp4_moe_decode(
+                &cur_t1,
+                &w1_q,
+                &w1_s,
+                &w2_q,
+                &w2_s,
+                &idx_list[step],
+                &wt_list[step],
+                &norm_w,
+                clamp_scale,
+                norm_eps,
+                true,
+            )
+            .unwrap();
+            let idx2 = MxArray::concatenate(&idx_list[step], &idx_inactive, 0).unwrap();
+            let wt2 = MxArray::concatenate(&wt_list[step], &wt_zero, 0).unwrap();
+            cur_g2 = mxfp4_moe_grouped(
+                &cur_g2,
+                &w1_q,
+                &w1_s,
+                &w2_q,
+                &w2_s,
+                &idx2,
+                &wt2,
+                &norm_w,
+                clamp_scale,
+                norm_eps,
+                true,
+            )
+            .unwrap();
+        }
+        let got_chain = eval_f32(&cur_t1);
+        let ref_chain = eval_f32(&cur_g2);
+        assert_eq!(
+            max_abs_err(&got_chain, &ref_chain[..d_lat]),
+            0.0,
+            "T=1 8-layer chained single-CB mismatch for D={d_lat},I={i_exp},K={top_k}"
+        );
+    }
+}
+
+#[test]
 fn mxfp4_moe_grouped_and_prefill_nax_parity() {
     let mut rng = Lcg::new(3002);
     let e_dim = 24usize;
@@ -7374,6 +7517,10 @@ fn bench_wave1_optimizations_m5_max() {
                 .unwrap()
                 .astype(DType::Float32)
                 .unwrap();
+            let min_norm = MxArray::scalar_float(f64::from(f32::from_bits(0x0080_0000)))
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap();
             let max_scale = MxArray::scalar_float(f64::from(f32::from_bits(0x7F00_0000)))
                 .unwrap()
                 .astype(DType::Float32)
@@ -7386,11 +7533,12 @@ fn bench_wave1_optimizations_m5_max() {
                 .unwrap()
                 .astype(DType::Float32)
                 .unwrap();
-            let two = MxArray::scalar_float(2.0)
-                .unwrap()
-                .astype(DType::Float32)
-                .unwrap();
-            MxArray::eval_arrays(&[&min_scale, &max_scale, &zero, &one, &two]).unwrap();
+            let mant_mask = MxArray::scalar_int(0x007F_FFFF).unwrap();
+            let exp_step = MxArray::scalar_int(0x0080_0000).unwrap();
+            MxArray::eval_arrays(&[
+                &min_scale, &min_norm, &max_scale, &zero, &one, &mant_mask, &exp_step,
+            ])
+            .unwrap();
 
             let before_label = format!("{label} BEFORE (18-op MLX, 16x/CB)");
             bench_sync(&before_label, 3, 15, &|| {
@@ -7399,13 +7547,27 @@ fn bench_wave1_optimizations_m5_max() {
                     let xf = cur.astype(DType::Float32).unwrap();
                     let amax = xf.abs().unwrap().max(Some(&[-1]), Some(true)).unwrap();
                     let ratio = amax.div_scalar(448.0).unwrap();
-                    let clamped_r = ratio
-                        .maximum(&min_scale)
+                    let clamped_norm = ratio
+                        .maximum(&min_norm)
                         .unwrap()
                         .minimum(&max_scale)
                         .unwrap();
-                    let exp_pow = clamped_r.log2().unwrap().ceil().unwrap();
-                    let scale = two.power(&exp_pow).unwrap();
+                    let ceil_norm = clamped_norm
+                        .view(DType::Int32)
+                        .unwrap()
+                        .add(&mant_mask)
+                        .unwrap()
+                        .floor_divide(&exp_step)
+                        .unwrap()
+                        .mul(&exp_step)
+                        .unwrap()
+                        .view(DType::Float32)
+                        .unwrap();
+                    let scale = ratio
+                        .less_equal(&min_scale)
+                        .unwrap()
+                        .where_(&min_scale, &ceil_norm)
+                        .unwrap();
                     let pos_mask = amax.greater(&zero).unwrap();
                     let safe_scale = pos_mask.where_(&scale, &one).unwrap();
                     let scaled = xf
@@ -7796,6 +7958,10 @@ fn wave1_opt4_fp8_roundtrip_128_aot_exact_bit_parity() {
             .unwrap()
             .astype(DType::Float32)
             .unwrap();
+        let min_norm = MxArray::scalar_float(f64::from(f32::from_bits(0x0080_0000)))
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap();
         let max_scale = MxArray::scalar_float(f64::from(f32::from_bits(0x7F00_0000)))
             .unwrap()
             .astype(DType::Float32)
@@ -7808,17 +7974,30 @@ fn wave1_opt4_fp8_roundtrip_128_aot_exact_bit_parity() {
             .unwrap()
             .astype(DType::Float32)
             .unwrap();
-        let two = MxArray::scalar_float(2.0)
-            .unwrap()
-            .astype(DType::Float32)
-            .unwrap();
-        let clamped_r = ratio
-            .maximum(&min_scale)
+        let mant_mask = MxArray::scalar_int(0x007F_FFFF).unwrap();
+        let exp_step = MxArray::scalar_int(0x0080_0000).unwrap();
+        // Exact IEEE-754 upward power-of-2 UE8M0 ceiling (avoids `log2`/`pow` 1-ULP drift).
+        let clamped_norm = ratio
+            .maximum(&min_norm)
             .unwrap()
             .minimum(&max_scale)
             .unwrap();
-        let exp_pow = clamped_r.log2().unwrap().ceil().unwrap();
-        let scale = two.power(&exp_pow).unwrap();
+        let ceil_norm = clamped_norm
+            .view(DType::Int32)
+            .unwrap()
+            .add(&mant_mask)
+            .unwrap()
+            .floor_divide(&exp_step)
+            .unwrap()
+            .mul(&exp_step)
+            .unwrap()
+            .view(DType::Float32)
+            .unwrap();
+        let scale = ratio
+            .less_equal(&min_scale)
+            .unwrap()
+            .where_(&min_scale, &ceil_norm)
+            .unwrap();
         let pos_mask = amax.greater(&zero).unwrap();
         let safe_scale = pos_mask.where_(&scale, &one).unwrap();
         let scaled = xf
@@ -7853,7 +8032,7 @@ fn wave1_opt4_fp8_roundtrip_128_aot_exact_bit_parity() {
                 *v *= 1e4;
             }
         }
-        let (x_bf16, _) = bf16_array(&vals, &shape);
+        let (x_bf16, x_bf16_vals) = bf16_array(&vals, &shape);
         let got = fp8_roundtrip_128(&x_bf16).unwrap();
         let expected = ref_mlx_roundtrip(&x_bf16);
         assert_eq!(got.dtype().unwrap(), DType::BFloat16);
@@ -7861,11 +8040,27 @@ fn wave1_opt4_fp8_roundtrip_128_aot_exact_bit_parity() {
 
         let got_f32 = eval_f32(&got);
         let exp_f32 = eval_f32(&expected);
-        for (idx, (&g, &e)) in got_f32.iter().zip(exp_f32.iter()).enumerate() {
+        let host_bf16_ref: Vec<f32> = x_bf16_vals
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .flat_map(|row| fp8_roundtrip_128_ref(row))
+            .collect();
+        for (idx, ((&g, &e), &h)) in got_f32
+            .iter()
+            .zip(exp_f32.iter())
+            .zip(host_bf16_ref.iter())
+            .enumerate()
+        {
             assert_eq!(
                 bf16::from_f32(g).to_bits(),
                 bf16::from_f32(e).to_bits(),
-                "Opt4 fp8_roundtrip_128 bit mismatch at shape={shape:?}, idx={idx}: got={g} vs exp={e}"
+                "Opt4 fp8_roundtrip_128 bit mismatch vs MLX ref at shape={shape:?}, idx={idx}: got={g} vs exp={e}"
+            );
+            assert_eq!(
+                bf16::from_f32(g).to_bits(),
+                bf16::from_f32(h).to_bits(),
+                "Opt4 fp8_roundtrip_128 bit mismatch vs host ref at shape={shape:?}, idx={idx}: got={g} vs host={h}"
             );
         }
 
@@ -7875,11 +8070,27 @@ fn wave1_opt4_fp8_roundtrip_128_aot_exact_bit_parity() {
         let exp_from_f32 = ref_mlx_roundtrip(&x_f32);
         let g2 = eval_f32(&got_from_f32);
         let e2 = eval_f32(&exp_from_f32);
-        for (idx, (&g, &e)) in g2.iter().zip(e2.iter()).enumerate() {
+        let host_f32_ref: Vec<f32> = vals
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .flat_map(|row| fp8_roundtrip_128_ref(row))
+            .collect();
+        for (idx, ((&g, &e), &h)) in g2
+            .iter()
+            .zip(e2.iter())
+            .zip(host_f32_ref.iter())
+            .enumerate()
+        {
             assert_eq!(
                 bf16::from_f32(g).to_bits(),
                 bf16::from_f32(e).to_bits(),
-                "Opt4 fp8_roundtrip_128 F32 fallback bit mismatch at idx={idx}: got={g} vs exp={e}"
+                "Opt4 fp8_roundtrip_128 F32 fallback bit mismatch vs MLX ref at idx={idx}: got={g} vs exp={e}"
+            );
+            assert_eq!(
+                bf16::from_f32(g).to_bits(),
+                bf16::from_f32(h).to_bits(),
+                "Opt4 fp8_roundtrip_128 F32 fallback bit mismatch vs host ref at idx={idx}: got={g} vs host={h}"
             );
         }
     }

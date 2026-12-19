@@ -5,9 +5,9 @@
 //        Single-dispatch 256-thread TG per token: sigmoid(l), "score" or "logit" bias,
 //        exact deterministic top-K (smaller expert index wins ties), unbiased renorm * routed_scale.
 //   3. C3a `nemochonk_mxfp4_moe_decode` (T == 1, 2 dispatches, 0.0 bit-exact):
-//        - `nemochonk_mxfp4_moe_w1_act_r4`: 64 rows/TG (4 rows/sub-warp, 0 B SRAM, 0 barriers, 4x MLP)
-//        - `nemochonk_mxfp4_moe_w2_combine_norm_t1`: 192 TGs x 64 threads, 4 rows/TG split across 2 SGs
-//          + fused last-TG coherent atomic RMSNorm (eliminating Dispatch 3)
+//        - `nemochonk_mxfp4_moe_w1_act_r4_v2`: 64 rows/TG (4 rows/sub-warp, 0 B SRAM, 0 barriers, 4x MLP)
+//        - `nemochonk_mxfp4_moe_w2_combine_norm_t1_v2`: 192 TGs x 128 threads (4 SGs), 4 rows/TG
+//          + fused last-TG coherent atomic RMSNorm via `split_arrive_last` / `split_release`
 //        - Fallback `nemochonk_mxfp4_moe_w2_combine` + `nemochonk_mxfp4_moe_norm` for top_k > 32 / E > 1024.
 //   4. C3b GPU-Grouped MXFP4 MoE (T >= 2, E <= 1024, MAX_TILE = 8, 0 stack spills):
 //        - `nemochonk_moe_group_plan`: 1-TG GPU counting sort + 8-token tile planner + indirect grids
@@ -18,6 +18,7 @@
 // Compiled into `paged_attn.metallib` with `-std=metal4.0 -O3 -fno-fast-math` (0 JIT).
 
 #include "nemochonk_abi.h"
+#include "../splash_gguf/metal/kernels/common/split_reduce.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 
@@ -497,22 +498,24 @@ __attribute__((noinline)) void nc_grouped_w2_nr(
 // ============================================================================
 // 3a. C3a MXFP4 MoE Decode Dispatch 1: 4-Row-Parallel w1 GEMV + ClampedReLU2
 //     Grid: (ceil(I_exp / 64), top_k, T), TG: (128, 1, 1) -> 64 rows/TG
-//     0 B TG SRAM, 0 barriers, 4x MLP, 1:1 LSU ratio, zeroes done_cnt[0] for Dispatch 2.
+//     0 B TG SRAM, 0 barriers, 4x MLP, 1:1 LSU ratio; resets done_cnt[0] = 0
+//     when `flags & (1u << 4u)` is set (C3a fused T=1 path).
 // ============================================================================
-[[kernel, max_total_threads_per_threadgroup(128)]] void nemochonk_mxfp4_moe_w1_act_r4(
-    const device uint4* z_in [[buffer(0)]],       // [T, D_lat] BF16 (as uint4 = 8 bf16)
-    const device uint4* w1_q [[buffer(1)]],       // [E, I_exp, D_lat/8] U32 (as uint4 = 32 fp4)
-    const device uint8_t* w1_s [[buffer(2)]],     // [E, I_exp, D_lat/32] U8
-    const device uint32_t* indices [[buffer(3)]], // [T, top_k] U32
-    device bfloat* h_mid [[buffer(4)]],           // [T, top_k, I_exp] BF16
-    device atomic_uint* done_cnt [[buffer(5)]],   // [1] U32 (reset to 0 before Dispatch 2)
+[[kernel, max_total_threads_per_threadgroup(128)]] void nemochonk_mxfp4_moe_w1_act_r4_v2(
+    const device uint4* z_in [[buffer(0)]],              // [T, D_lat] BF16 (as uint4 = 8 bf16)
+    const device uint4* w1_q [[buffer(1)]],              // [E, I_exp, D_lat/8] U32 (as uint4 = 32 fp4)
+    const device uint8_t* w1_s [[buffer(2)]],            // [E, I_exp, D_lat/32] U8
+    const device uint32_t* indices [[buffer(3)]],        // [T, top_k] U32
+    device bfloat* h_mid [[buffer(4)]],                  // [T, top_k, I_exp] BF16
+    device coherent(device) uint* done_cnt [[buffer(5)]], // [1] U32 (zeroed when flags bit 4 set)
     constant NemochonkMxfp4MoeParams& p [[buffer(6)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  if (group.x == 0u && group.y == 0u && group.z == 0u && tid == 0u) {
-    atomic_store_explicit(done_cnt, 0u, memory_order_relaxed);
+  if ((p.flags & (1u << 4u)) != 0u &&
+      group.x == 0u && group.y == 0u && group.z == 0u && tid == 0u) {
+    done_cnt[0] = 0u;
   }
   const uint slot = group.y;
   const uint t = group.z;
@@ -579,22 +582,24 @@ __attribute__((noinline)) void nc_grouped_w2_nr(
 }
 
 // ============================================================================
-// 3b. C3a MXFP4 MoE Decode (T == 1) Dispatch 2: 5-SG x 4-Row/SG w2 + Combine + Last-TG Norm
-//     Grid: (D_lat / 4, 1, 1) = (192, 1, 1), TG: (160, 1, 1) -> 5 SGs (960 SGs = 24 SGs/core!)
-//     All 5 SGs share 4 rows (4x MLP, 1:1 LSU ratio on h_mid) and split top_k evenly
-//     (slot = sg; slot < top_k; slot += 5 -> EXACT 2 experts/SG for top_k=10!).
+// 3b. C3a MXFP4 MoE Decode (T == 1) Dispatch 2: 4-SG x 4-Row/SG w2 + Combine + Last-TG Norm
+//     Grid: (D_lat / 4, 1, 1) = (192, 1, 1), TG: (128, 1, 1) -> 4 SGs (power-of-2 TG)
+//     All 4 SGs share 4 rows (4x MLP, 1:1 LSU ratio on h_mid) and split top_k cleanly
+//     (slot = sg; slot < top_k; slot += 4). Coherent FP32 staging + `done_cnt` reset by
+//     Dispatch 1 (`w1_act_r4`, ordered by MTLBarrierScopeBuffers) + `split_arrive_last` /
+//     `split_release` (matching `inkling2_ops.metal`).
 //     0.0 bit-exact with w2_combine + norm (exact 8-SG sum order!).
 // ============================================================================
-[[kernel, max_total_threads_per_threadgroup(160)]] void nemochonk_mxfp4_moe_w2_combine_norm_t1(
+[[kernel, max_total_threads_per_threadgroup(128)]] void nemochonk_mxfp4_moe_w2_combine_norm_t1_v2(
     const device uint4* h_mid [[buffer(0)]],             // [1, top_k, I_exp] BF16 (as uint4)
     const device uint4* w2_q [[buffer(1)]],              // [E, D_lat, I_exp/8] U32 (as uint4)
     const device uint8_t* w2_s [[buffer(2)]],            // [E, D_lat, I_exp/32] U8
     const device uint32_t* indices [[buffer(3)]],        // [1, top_k] U32
     const device uchar* weights_raw [[buffer(4)]],       // [1, top_k] F32 or BF16
     const device uchar* norm_w_raw [[buffer(5)]],        // [D_lat] BF16 or F32
-    device coherent(device) bfloat4* z_comb [[buffer(6)]],   // [D_lat / 4] BF16x4
-    device coherent(device) float* tg_sq_buf [[buffer(7)]],  // [D_lat / 4] F32
-    device atomic_uint* done_cnt [[buffer(8)]],          // [1] U32 (zeroed by Dispatch 1)
+    device coherent(device) float* z_comb [[buffer(6)]], // [D_lat] F32 (BF16-quantized)
+    device coherent(device) float* tg_sq_buf [[buffer(7)]], // [D_lat / 4] F32
+    device atomic_uint* done_cnt [[buffer(8)]],          // [1] U32 (zeroed by Dispatch 1, split_release)
     device bfloat4* z_normed [[buffer(9)]],              // [D_lat / 4] BF16x4
     constant NemochonkMxfp4MoeParams& p [[buffer(10)]],
     uint group_x [[threadgroup_position_in_grid]],
@@ -612,10 +617,12 @@ __attribute__((noinline)) void nc_grouped_w2_nr(
   const bool norm_is_f32 = ((p.flags >> 1u) & 1u) != 0u;
 
   threadgroup float tg_slot[4][32];
-  for (uint slot = sg; slot < p.top_k; slot += 5u) {
+  threadgroup float tg_rw[32];
+  for (uint slot = sg; slot < p.top_k; slot += 4u) {
     const uint expert = indices[slot];
     if (expert >= p.E) {
       if (lane == 0u) {
+        tg_rw[slot] = 0.0f;
         tg_slot[0][slot] = 0.0f;
         tg_slot[1][slot] = 0.0f;
         tg_slot[2][slot] = 0.0f;
@@ -650,11 +657,11 @@ __attribute__((noinline)) void nc_grouped_w2_nr(
     const float dot2 = float(bfloat(simd_sum(acc2)));
     const float dot3 = float(bfloat(simd_sum(acc3)));
     if (lane == 0u) {
-      const float rw = nc_moe_read_f32(weights_raw, ulong(slot), w_is_f32);
-      tg_slot[0][slot] = rw * dot0;
-      tg_slot[1][slot] = rw * dot1;
-      tg_slot[2][slot] = rw * dot2;
-      tg_slot[3][slot] = rw * dot3;
+      tg_rw[slot] = nc_moe_read_f32(weights_raw, ulong(slot), w_is_f32);
+      tg_slot[0][slot] = dot0;
+      tg_slot[1][slot] = dot1;
+      tg_slot[2][slot] = dot2;
+      tg_slot[3][slot] = dot3;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -663,37 +670,40 @@ __attribute__((noinline)) void nc_grouped_w2_nr(
     float comb = 0.0f;
     if (lane < 4u) {
       for (uint slot = 0u; slot < p.top_k; ++slot) {
-        comb += tg_slot[lane][slot];
+        const float rw = tg_rw[slot];
+        if (rw != 0.0f) {
+          comb += rw * tg_slot[lane][slot];
+        }
       }
     }
     const float c0 = float(bfloat(comb));
+    if (lane < 4u) {
+      // Publish BF16-quantized combined value via coherent scalar float store
+      // (`@air.store.device_coherent.f32`, matching `inkling2_ops.metal`).
+      z_comb[ulong(d0) + ulong(lane)] = c0;
+    }
     const float c1 = simd_shuffle(c0, ushort(1));
     const float c2 = simd_shuffle(c0, ushort(2));
     const float c3 = simd_shuffle(c0, ushort(3));
     if (lane == 0u) {
-      const bfloat4 z4 = bfloat4(bfloat(c0), bfloat(c1), bfloat(c2), bfloat(c3));
-      z_comb[group_x] = z4;
-      const float4 zf = float4(z4);
+      const float4 zf = float4(c0, c1, c2, c3);
       tg_sq_buf[group_x] = dot(zf, zf);
     }
   }
 
-  // Last-TG coherent arrival barrier (matches Splash `split_arrive_last` protocol).
-  threadgroup uint tg_arrival[1];
-  threadgroup_barrier(mem_flags::mem_device);
-  if (tid == 0u) {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    tg_arrival[0] = atomic_fetch_add_explicit(done_cnt, 1u, memory_order_relaxed);
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  if (tg_arrival[0] != num_tgs - 1u) {
-    return;
+  // Last-TG coherent arrival barrier (exact Splash `split_arrive_last` protocol).
+  threadgroup uint tg_arrival;
+  if (num_tgs > 1u) {
+    if (!split_arrive_last(done_cnt, num_tgs, tid, &tg_arrival)) {
+      return;
+    }
+  } else {
+    threadgroup_barrier(mem_flags::mem_device);
   }
 
   // Exact 8-SG-equivalent sum-of-squares reduction (bit-exact with `nemochonk_mxfp4_moe_norm`).
   threadgroup float tg_sq8[8];
-  for (uint g = sg; g < 8u; g += 5u) {
+  for (uint g = sg; g < 8u; g += 4u) {
     float ls = 0.0f;
     for (uint i = g * 32u + lane; i < num_tgs; i += 256u) {
       ls += tg_sq_buf[i];
@@ -712,10 +722,16 @@ __attribute__((noinline)) void nc_grouped_w2_nr(
   }
   const float inv_rms = 1.0f / metal::precise::sqrt(total_sq / float(p.D_lat) + p.norm_eps);
 
-  for (uint d4 = tid; d4 < num_tgs; d4 += 160u) {
-    const float4 vf = float4(z_comb[d4]);
+  device coherent(device) float4* z_comb4 =
+      reinterpret_cast<device coherent(device) float4*>(z_comb);
+  for (uint d4 = tid; d4 < num_tgs; d4 += 128u) {
+    const float4 vf = z_comb4[d4];
     const float4 nw = nc_moe_read_f32_4(norm_w_raw, ulong(d4), norm_is_f32);
     z_normed[d4] = bfloat4(vf * inv_rms * nw);
+  }
+
+  if (num_tgs > 1u) {
+    split_release(done_cnt, tid);
   }
 }
 

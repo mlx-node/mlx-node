@@ -221,6 +221,7 @@ struct NemochonkMxfp4MoeParams {
   // bit 1: norm_w_is_f32
   // bit 2: weights_is_bf16
   // bit 3: prefill_bm64 (1 = BM=64, 0 = BM=32)
+  // bit 4: reset_done_cnt (1 = w1_act_r4 resets done_cnt[0] = 0 for fused T=1 w2_combine_norm_t1)
   uint32_t flags;
   uint32_t _pad0;
   uint32_t _pad1;
