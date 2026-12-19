@@ -1134,7 +1134,7 @@ fn scheduled_prefill_excludes_host_io_wait_from_own_ms_and_preserves_step_io_wai
         .prefill_own_ms
         .expect("paused pass records non-IO GPU prefill_own_ms");
     assert!(
-        own1 >= 4.0 && own1 < 40.0,
+        (4.0..40.0).contains(&own1),
         "paused prefill_own_ms ({own1} ms) must exclude 60ms host I/O wait: {s1:?}"
     );
 

@@ -58,7 +58,8 @@ mod imp {
         SSD_KV_K_SLOT_BYTES, SSD_KV_NUM_HEADS, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
         SSD_KV_SCALE_SLOT_BYTES, SSD_KV_V_SLOT_BYTES,
     };
-    use metal::{Buffer, BufferRef, Device, MTLResourceOptions};
+    use crate::live_pool_bytes::TrackedMetalBuffer;
+    use metal::{BufferRef, Device, MTLResourceOptions};
     use std::sync::Arc;
 
     const RECORD_K_OFFSET: usize = 0;
@@ -74,11 +75,11 @@ mod imp {
     const BRIDGE_DTYPE_INT8: i32 = 6;
 
     struct SsdLayerBuffers {
-        key: Buffer,
-        value: Buffer,
-        k_scales: Buffer,
-        v_scales: Buffer,
-        index: Buffer,
+        key: TrackedMetalBuffer,
+        value: TrackedMetalBuffer,
+        k_scales: TrackedMetalBuffer,
+        v_scales: TrackedMetalBuffer,
+        index: TrackedMetalBuffer,
     }
 
     impl SsdLayerBuffers {
@@ -102,9 +103,6 @@ mod imp {
         layers: Vec<SsdLayerBuffers>,
         hot_slots: u32,
         num_idx_pages: u32,
-        // Declared after `layers` so Metal buffers release before their bytes
-        // are subtracted from `LIVE_KV_POOL_BYTES` on Drop.
-        _live_bytes: crate::live_pool_bytes::KvPoolBytesGuard,
     }
 
     // SAFETY: `metal::Buffer` and `PoolResidency` are thread-safe (`Send + Sync`);
@@ -119,7 +117,7 @@ mod imp {
         name: &str,
         len_u64: u64,
         len_usize: usize,
-    ) -> Result<Buffer, String> {
+    ) -> Result<TrackedMetalBuffer, String> {
         let buf = device
             .try_new_buffer(len_u64, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| {
@@ -128,28 +126,30 @@ mod imp {
                      ({len_u64} bytes)"
                 )
             })?;
-        if buf.length() < len_u64 {
+        let tracked = TrackedMetalBuffer::new(buf);
+        if tracked.length() < len_u64 {
             return Err(format!(
                 "SsdKvPlanes::new: layer {layer}: {name} buffer length {} < requested {len_u64}",
-                buf.length()
+                tracked.length()
             ));
         }
-        let ptr = buf.contents().cast::<u8>();
+        let ptr = tracked.contents().cast::<u8>();
         if ptr.is_null() {
             return Err(format!(
                 "SsdKvPlanes::new: layer {layer}: {name} buffer returned null contents pointer"
             ));
         }
-        // SAFETY: `buf` is freshly allocated with `StorageModeShared` and
-        // exclusively owned here; `ptr` is non-null and `buf.length() >= len_u64 == len_usize`.
+        // SAFETY: `tracked` wraps a freshly allocated `StorageModeShared`
+        // buffer exclusively owned here; `ptr` is non-null and
+        // `tracked.length() >= len_u64 == len_usize`.
         unsafe {
             std::ptr::write_bytes(ptr, 0, len_usize);
         }
-        Ok(buf)
+        Ok(tracked)
     }
 
     fn checked_slot_ptr(
-        buffer: &Buffer,
+        buffer: &BufferRef,
         index: u32,
         slot_bytes: usize,
         context: &str,
@@ -182,33 +182,12 @@ mod imp {
     }
 
     fn wrap_metal_buffer_view(
-        buffer: &Buffer,
+        buffer: &TrackedMetalBuffer,
         dims: &[i64],
         dtype_code: i32,
         context: &str,
     ) -> Result<*mut mlx_sys::mlx_array, String> {
-        if !crate::metal::is_metal_extraction_supported() {
-            return Err(format!("{context}: Metal GPU not available"));
-        }
-        // SAFETY: `buffer` is a retained `MTLBuffer` valid for this call; the
-        // C++ helper retains `MTL::Buffer` (+1) and installs a matching
-        // `release()` deleter on the returned `mlx_array*`, so the view holds
-        // an independent reference and remains sound even if `SsdKvPlanes` is
-        // dropped first.
-        let arr = unsafe {
-            mlx_sys::mlx_array_from_metal_buffer_view(
-                buffer.as_ptr().cast(),
-                dims.as_ptr(),
-                dims.len(),
-                dtype_code,
-            )
-        };
-        if arr.is_null() {
-            return Err(format!(
-                "{context}: mlx_array_from_metal_buffer_view returned null"
-            ));
-        }
-        Ok(arr)
+        buffer.wrap_mlx_array_view(dims, dtype_code, context)
     }
 
     impl SsdKvPlanes {
@@ -289,7 +268,6 @@ mod imp {
                 format!("SsdKvPlanes::new: failed to reserve layer table for {num_layers} layers")
             })?;
 
-            let mut allocated_bytes = 0u64;
             for layer in 0..num_layers {
                 let key = alloc_zeroed_shared(&device, layer, "key", kv_bytes_u64, kv_bytes)?;
                 let value = alloc_zeroed_shared(&device, layer, "value", kv_bytes_u64, kv_bytes)?;
@@ -299,17 +277,13 @@ mod imp {
                     alloc_zeroed_shared(&device, layer, "v_scales", scale_bytes_u64, scale_bytes)?;
                 let index =
                     alloc_zeroed_shared(&device, layer, "index", index_bytes_u64, index_bytes)?;
-                let layer_bufs = SsdLayerBuffers {
+                layers.push(SsdLayerBuffers {
                     key,
                     value,
                     k_scales,
                     v_scales,
                     index,
-                };
-                for buf in layer_bufs.buffers() {
-                    allocated_bytes = allocated_bytes.saturating_add(buf.length());
-                }
-                layers.push(layer_bufs);
+                });
             }
 
             let clock = Arc::clone(crate::residency::clock());
@@ -329,14 +303,11 @@ mod imp {
                 }
             };
 
-            let _live_bytes = crate::live_pool_bytes::KvPoolBytesGuard::new(allocated_bytes);
-
             Ok(Self {
                 _residency: residency,
                 layers,
                 hot_slots,
                 num_idx_pages,
-                _live_bytes,
             })
         }
 

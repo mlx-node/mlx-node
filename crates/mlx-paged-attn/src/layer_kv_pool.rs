@@ -36,6 +36,8 @@ use crate::metal::MetalDtype;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(target_os = "macos")]
+use crate::live_pool_bytes::TrackedMetalBuffer;
+#[cfg(target_os = "macos")]
 use metal::Buffer;
 use std::sync::RwLock;
 
@@ -196,18 +198,18 @@ impl Plane {
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct LayerPlanes {
-    key: Buffer,
-    value: Buffer,
-    scales: Option<(Buffer, Buffer)>,
+    key: TrackedMetalBuffer,
+    value: TrackedMetalBuffer,
+    scales: Option<(TrackedMetalBuffer, TrackedMetalBuffer)>,
     /// `[num_blocks, index_rows, index_dimension]` pooled index keys of a
     /// [`PageLayout`] with an index plane, in the pool's index dtype.
-    index: Option<Buffer>,
+    index: Option<TrackedMetalBuffer>,
 }
 
 #[cfg(target_os = "macos")]
 impl LayerPlanes {
     /// Splash `PageStorage::layerSpans` order.
-    fn planes(&self) -> impl Iterator<Item = (Plane, &Buffer)> {
+    fn planes(&self) -> impl Iterator<Item = (Plane, &TrackedMetalBuffer)> {
         let (key_scale, value_scale) = match &self.scales {
             Some((key, value)) => (Some(key), Some(value)),
             None => (None, None),
@@ -287,10 +289,11 @@ impl LayerPlanes {
                 format!("{per_block} bytes per block x {num_blocks} blocks overflows u64")
             })
         };
-        let allocate = |plane: Plane, per_block: u64| -> Result<Buffer, String> {
-            device
+        let allocate = |plane: Plane, per_block: u64| -> Result<TrackedMetalBuffer, String> {
+            let buffer = device
                 .try_new_buffer(size(per_block)?, options)
-                .ok_or_else(|| format!("Metal returned a nil {plane:?} buffer"))
+                .ok_or_else(|| format!("Metal returned a nil {plane:?} buffer"))?;
+            Ok(TrackedMetalBuffer::new(buffer))
         };
         let scales = if bytes.scale > 0 {
             Some((
@@ -1329,8 +1332,9 @@ pub struct LayerKVPool {
 /// The swappable half of a [`LayerKVPool`]: the per-layer Metal buffers and
 /// the block count every layer holds (a layer's buffer may be larger after a
 /// grow that failed part way). `grow_to` replaces a layer's pair, never a
-/// buffer's bytes in place, so a reader holding a cloned `Buffer` handle
-/// keeps a consistent older buffer.
+/// buffer's bytes in place, so a reader holding a cloned [`TrackedMetalBuffer`]
+/// or MLX cache view keeps a consistent older buffer whose bytes remain
+/// accounted in [`crate::live_kv_pool_bytes`] until its final release.
 #[cfg(target_os = "macos")]
 struct PoolInner {
     /// Indexed by `layer_idx`.
@@ -1340,32 +1344,25 @@ struct PoolInner {
     /// Diagnostic breakdown from the most recent `grow_to`:
     /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
     last_grow_stats: (u32, f64, f64, f64, u64),
-    /// Declared after `layers` so Metal buffers release before their bytes
-    /// are subtracted from `LIVE_KV_POOL_BYTES` on Drop.
-    live_bytes: crate::live_pool_bytes::KvPoolBytesGuard,
 }
 
 #[cfg(target_os = "macos")]
 impl PoolInner {
     fn new(layers: Vec<LayerPlanes>, num_blocks: u32) -> Self {
-        let resident_bytes = Self::layers_resident_bytes(&layers);
         Self {
             layers,
             num_blocks,
             last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-            live_bytes: crate::live_pool_bytes::KvPoolBytesGuard::new(resident_bytes),
         }
     }
 
-    fn layers_resident_bytes(layers: &[LayerPlanes]) -> u64 {
-        layers
-            .iter()
-            .fold(0u64, |total, layer| total.saturating_add(layer.length()))
-    }
-
-    fn sync_live_bytes(&mut self) {
-        let resident_bytes = Self::layers_resident_bytes(&self.layers);
-        self.live_bytes.update(resident_bytes);
+    #[cfg(test)]
+    fn tracked_live_bytes(&self) -> u64 {
+        self.layers.iter().fold(0u64, |total, layer| {
+            layer.planes().fold(total, |acc, (_, buf)| {
+                acc.saturating_add(buf.tracked_bytes())
+            })
+        })
     }
 }
 
@@ -2525,7 +2522,6 @@ impl LayerKVPool {
             for (layer, replacement) in staged.drain(..) {
                 inner.layers[layer] = replacement;
             }
-            inner.sync_live_bytes();
             *swapped = true;
             Ok(())
         };
@@ -4191,11 +4187,11 @@ impl LayerKVPool {
     /// Get the key cache buffer for a layer. `None` if `layer_idx` is out
     /// of range.
     ///
-    /// The returned `Buffer` is a clone of the pool's handle (a Metal
-    /// retain): it stays valid even if a later [`Self::grow_to`] swaps the
-    /// pool's buffers, but it then addresses the *old*, smaller allocation.
+    /// The returned [`TrackedMetalBuffer`] clones the pool's tracking handle:
+    /// it stays valid and accounted even if a later [`Self::grow_to`] swaps
+    /// the pool's buffers, addressing the *old*, smaller allocation.
     #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn key_cache(&self, layer_idx: u32) -> Option<Buffer> {
+    pub(crate) fn key_cache(&self, layer_idx: u32) -> Option<TrackedMetalBuffer> {
         self.inner_read()
             .layers
             .get(layer_idx as usize)
@@ -4205,7 +4201,7 @@ impl LayerKVPool {
     /// Get the value cache buffer for a layer. `None` if `layer_idx` is
     /// out of range. Same retain semantics as [`Self::key_cache`].
     #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn value_cache(&self, layer_idx: u32) -> Option<Buffer> {
+    pub(crate) fn value_cache(&self, layer_idx: u32) -> Option<TrackedMetalBuffer> {
         self.inner_read()
             .layers
             .get(layer_idx as usize)
@@ -4223,13 +4219,13 @@ impl LayerKVPool {
     ///
     /// The returned pointer is owned by the caller; drop it via
     /// `mlx_array_delete` (the typical wrapper is `MxArray::from_handle`,
-    /// which calls delete on Drop). The underlying Metal buffer is
-    /// reference-counted: the FFI helper calls `MTL::Buffer::retain()`
-    /// when building the view and the array's deleter calls
-    /// `MTL::Buffer::release()` on drop, so the array view holds an
-    /// INDEPENDENT reference to the buffer. Dropping the pool while
-    /// keeping the array view is sound — the buffer survives until the
-    /// last reference (pool or array) is released.
+    /// which calls delete on Drop). The underlying Metal buffer and its
+    /// [`crate::live_kv_pool_bytes`] accounting are both reference-counted:
+    /// the FFI helper retains the `MTL::Buffer` and holds a strong reference
+    /// to the buffer's [`TrackedMetalBuffer`], releasing both when the final
+    /// view/alias drops. Dropping or resizing the pool while keeping the array
+    /// view is sound — both the buffer and its byte accounting survive until
+    /// the last reference (pool or array) is released.
     ///
     /// Returns `Err` if:
     /// - `layer_idx` is out of range
@@ -4253,42 +4249,22 @@ impl LayerKVPool {
                     inner.layers.len()
                 ));
             };
-            // Clone the handle (a Metal retain) and drop the lock: the view
-            // built below wraps this generation of the buffer regardless of
-            // any later `grow_to`.
+            // Clone the tracking handle and drop the lock: the view built
+            // below wraps this generation of the buffer regardless of any
+            // later `grow_to` / `shrink_to`.
             key_cache.clone()
         };
 
         let dims = self.key_view_shape()?;
         let dtype_code = bridge_dtype_code(self.cache_dtype)?;
-
-        // SAFETY: `key_cache` is a retained handle valid for the rest of
-        // this call; the FFI call retains the MTL::Buffer (refcount + 1) and
-        // installs a matching `release()` deleter on the resulting array, so
-        // the array view holds its own reference independently of this pool.
-        let arr = unsafe {
-            mlx_sys::mlx_array_from_metal_buffer_view(
-                key_cache.as_ptr() as *mut _,
-                dims.as_ptr(),
-                dims.len(),
-                dtype_code,
-            )
-        };
-        if arr.is_null() {
-            return Err(
-                "mlx_array_from_metal_buffer_view returned null (Metal unavailable or invalid dtype)"
-                    .to_string(),
-            );
-        }
-        Ok(arr)
+        key_cache.wrap_mlx_array_view(&dims, dtype_code, "LayerKVPool::key_cache_array_raw")
     }
 
     /// Wrap the V cache buffer for `layer_idx` as a zero-copy MLX `array`
     /// view. Shape: `[num_blocks, num_kv_heads, head_size, block_size]`
     /// (vLLM V layout). See [`Self::key_cache_array_raw`] for ownership
-    /// semantics (the buffer is reference-counted via retain/release;
-    /// the array view holds its own reference and survives drop of
-    /// the pool).
+    /// semantics (both the Metal buffer and its byte accounting survive
+    /// pool resize and drop until the final array view is released).
     #[cfg(target_os = "macos")]
     pub fn value_cache_array_raw(&self, layer_idx: u32) -> Result<*mut mlx_sys::mlx_array, String> {
         use crate::metal::is_metal_extraction_supported;
@@ -4314,23 +4290,7 @@ impl LayerKVPool {
 
         let dims = self.value_view_shape();
         let dtype_code = bridge_dtype_code(self.cache_dtype)?;
-
-        // SAFETY: as `key_cache_array_raw`.
-        let arr = unsafe {
-            mlx_sys::mlx_array_from_metal_buffer_view(
-                value_cache.as_ptr() as *mut _,
-                dims.as_ptr(),
-                dims.len(),
-                dtype_code,
-            )
-        };
-        if arr.is_null() {
-            return Err(
-                "mlx_array_from_metal_buffer_view returned null (Metal unavailable or invalid dtype)"
-                    .to_string(),
-            );
-        }
-        Ok(arr)
+        value_cache.wrap_mlx_array_view(&dims, dtype_code, "LayerKVPool::value_cache_array_raw")
     }
 
     /// Wrap the K scale plane of `layer_idx` as a zero-copy f32 MLX view of
@@ -4381,19 +4341,13 @@ impl LayerKVPool {
             }
         };
         let dims = self.scale_shape();
-        // SAFETY: as `key_cache_array_raw`; code 0 is `BridgeDType::FLOAT32`.
-        let arr = unsafe {
-            mlx_sys::mlx_array_from_metal_buffer_view(
-                buffer.as_ptr() as *mut _,
-                dims.as_ptr(),
-                dims.len(),
-                0,
-            )
+        let ctx = if key {
+            "LayerKVPool::key_scale_array_raw"
+        } else {
+            "LayerKVPool::value_scale_array_raw"
         };
-        if arr.is_null() {
-            return Err("mlx_array_from_metal_buffer_view returned null".to_string());
-        }
-        Ok(arr)
+        // Code 0 is `BridgeDType::FLOAT32`.
+        buffer.wrap_mlx_array_view(&dims, 0, ctx)
     }
 
     /// Wrap the index plane of `layer_idx` as a zero-copy view
@@ -4426,19 +4380,7 @@ impl LayerKVPool {
             self.layout.index_dimension as i64,
         ];
         let dtype_code = bridge_dtype_code(self.index_dtype)?;
-        // SAFETY: as `key_cache_array_raw`.
-        let arr = unsafe {
-            mlx_sys::mlx_array_from_metal_buffer_view(
-                buffer.as_ptr() as *mut _,
-                dims.as_ptr(),
-                dims.len(),
-                dtype_code,
-            )
-        };
-        if arr.is_null() {
-            return Err("mlx_array_from_metal_buffer_view returned null".to_string());
-        }
-        Ok(arr)
+        buffer.wrap_mlx_array_view(&dims, dtype_code, "LayerKVPool::index_array_raw")
     }
 
     /// Clone an owning MLX `array` handle referencing the CUDA K cache plane
@@ -7295,10 +7237,12 @@ mod tests {
         let state = MetalState::get().expect("metal state for the shrink");
         let mut inner = pool.inner_write();
         let saved = inner.layers[layer_idx].clone();
-        let stub = state
-            .device
-            .try_new_buffer(1, MTLResourceOptions::StorageModePrivate)
-            .expect("stub buffer must allocate");
+        let stub = TrackedMetalBuffer::new(
+            state
+                .device
+                .try_new_buffer(1, MTLResourceOptions::StorageModePrivate)
+                .expect("stub buffer must allocate"),
+        );
         match side {
             ShrinkSide::Key => inner.layers[layer_idx].key = stub,
             ShrinkSide::Value => inner.layers[layer_idx].value = stub,
@@ -8610,7 +8554,7 @@ mod tests {
         let pool = LayerKVPool::new_for_validation_only(base_config(4), 8, 4, MetalDtype::Float16)
             .expect("validation-only pool");
         assert_eq!(pool.resident_bytes(), 0);
-        assert_eq!(pool.inner_read().live_bytes.tracked(), 0);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), 0);
     }
 
     #[cfg(target_os = "macos")]
@@ -8629,12 +8573,12 @@ mod tests {
 
         let initial_bytes = pool.resident_bytes();
         assert!(initial_bytes > 0);
-        assert_eq!(pool.inner_read().live_bytes.tracked(), initial_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), initial_bytes);
 
         // No-op grow (same size / above max) leaves tracked bytes unchanged.
         assert!(!pool.grow_to(INITIAL).unwrap());
         assert!(!pool.grow_to(MAX + 1).unwrap());
-        assert_eq!(pool.inner_read().live_bytes.tracked(), initial_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), initial_bytes);
 
         // Partial grow failure at layer 2: layers 0..2 swapped, layers 2..4 unchanged.
         GROW_FAIL_AT_LAYER.with(|cell| cell.set(Some(2)));
@@ -8643,13 +8587,13 @@ mod tests {
         assert!(grow_err.is_err());
         let partial_grow_bytes = pool.resident_bytes();
         assert!(partial_grow_bytes > initial_bytes);
-        assert_eq!(pool.inner_read().live_bytes.tracked(), partial_grow_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), partial_grow_bytes);
 
         // Retry grow completes remaining layers.
         assert!(pool.grow_to(MAX).unwrap());
         let full_grow_bytes = pool.resident_bytes();
         assert!(full_grow_bytes > partial_grow_bytes);
-        assert_eq!(pool.inner_read().live_bytes.tracked(), full_grow_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), full_grow_bytes);
 
         // Partial shrink failure at layer 2: layers 0..2 shrunk, layers 2..4 still large.
         SHRINK_FAIL_AT_LAYER.with(|cell| cell.set(Some(2)));
@@ -8658,17 +8602,17 @@ mod tests {
         assert!(shrink_err.is_err());
         let partial_shrink_bytes = pool.resident_bytes();
         assert!(partial_shrink_bytes < full_grow_bytes);
-        assert_eq!(pool.inner_read().live_bytes.tracked(), partial_shrink_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), partial_shrink_bytes);
 
         // Retry shrink completes remaining layers.
         assert!(pool.shrink_to(MID).unwrap());
         let mid_bytes = pool.resident_bytes();
         assert!(mid_bytes < partial_shrink_bytes);
-        assert_eq!(pool.inner_read().live_bytes.tracked(), mid_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), mid_bytes);
 
         // Invalid shrink to 0 returns Err without changing tracked bytes.
         assert!(pool.shrink_to(0).is_err());
-        assert_eq!(pool.inner_read().live_bytes.tracked(), mid_bytes);
+        assert_eq!(pool.inner_read().tracked_live_bytes(), mid_bytes);
     }
 }
 

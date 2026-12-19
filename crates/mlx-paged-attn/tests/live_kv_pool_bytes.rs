@@ -204,3 +204,237 @@ fn multiple_pools_and_ssd_planes_sum_and_drop_accurately() {
     drop(pool_a);
     assert_eq!(live_kv_pool_bytes(), 0);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_layer_kv_pool_resize_with_retained_views_tracks_live_bytes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(live_kv_pool_bytes(), 0);
+
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 4,
+        index_dimension: 64,
+    };
+    let pool = match LayerKVPool::new_with_layout(base_config(2), 4, 12, MetalDtype::Int8, layout) {
+        Ok(p) => p,
+        Err(e) if gpu_unavailable_err(&e) => return,
+        Err(e) => panic!("unexpected LayerKVPool::new_with_layout failure: {e}"),
+    };
+
+    let initial_bytes = pool.resident_bytes();
+    assert!(initial_bytes > 0);
+    assert_eq!(live_kv_pool_bytes(), initial_bytes);
+
+    // Retain raw MLX views across every plane type (K, V, K scales, V scales,
+    // index) on layer 0 before resizing.
+    let k0 = pool.key_cache_array_raw(0).expect("k0 view");
+    let v0 = pool.value_cache_array_raw(0).expect("v0 view");
+    let ks0 = pool.key_scale_array_raw(0).expect("ks0 view");
+    let vs0 = pool.value_scale_array_raw(0).expect("vs0 view");
+    let idx0 = pool.index_array_raw(0).expect("idx0 view");
+
+    // SAFETY: all five handles are valid non-null `mlx_array*` views returned above.
+    let (k0_bytes, v0_bytes, ks0_bytes, vs0_bytes, idx0_bytes) = unsafe {
+        (
+            mlx_sys::mlx_array_nbytes(k0) as u64,
+            mlx_sys::mlx_array_nbytes(v0) as u64,
+            mlx_sys::mlx_array_nbytes(ks0) as u64,
+            mlx_sys::mlx_array_nbytes(vs0) as u64,
+            mlx_sys::mlx_array_nbytes(idx0) as u64,
+        )
+    };
+    let old_layer0_bytes = k0_bytes + v0_bytes + ks0_bytes + vs0_bytes + idx0_bytes;
+    assert_eq!(old_layer0_bytes, pool.layer_bytes()[0]);
+    // Taking views must not double-count live bytes.
+    assert_eq!(live_kv_pool_bytes(), initial_bytes);
+
+    // Grow 4 -> 8 blocks while holding all five old layer-0 views.
+    assert!(pool.grow_to(8).expect("grow_to(8)"));
+    let grown_bytes = pool.resident_bytes();
+    assert!(grown_bytes > initial_bytes);
+    assert_eq!(
+        live_kv_pool_bytes(),
+        grown_bytes + old_layer0_bytes,
+        "grow_to must not prematurely subtract retained old Metal plane bytes"
+    );
+
+    // Release each retained old view one by one and confirm immediate exact release.
+    let mut remaining_old = old_layer0_bytes;
+    for (view, bytes) in [
+        (k0, k0_bytes),
+        (v0, v0_bytes),
+        (ks0, ks0_bytes),
+        (vs0, vs0_bytes),
+        (idx0, idx0_bytes),
+    ] {
+        // SAFETY: each handle is uniquely owned and deleted once.
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        remaining_old -= bytes;
+        assert_eq!(live_kv_pool_bytes(), grown_bytes + remaining_old);
+    }
+    assert_eq!(remaining_old, 0);
+    assert_eq!(live_kv_pool_bytes(), grown_bytes);
+
+    // Now retain views on layer 1 and shrink 8 -> 4 blocks.
+    let k1 = pool.key_cache_array_raw(1).expect("k1 view");
+    let v1 = pool.value_cache_array_raw(1).expect("v1 view");
+    let idx1 = pool.index_array_raw(1).expect("idx1 view");
+    // SAFETY: all three handles are valid non-null `mlx_array*` views returned above.
+    let (k1_bytes, v1_bytes, idx1_bytes) = unsafe {
+        (
+            mlx_sys::mlx_array_nbytes(k1) as u64,
+            mlx_sys::mlx_array_nbytes(v1) as u64,
+            mlx_sys::mlx_array_nbytes(idx1) as u64,
+        )
+    };
+    let retained_shrink_bytes = k1_bytes + v1_bytes + idx1_bytes;
+
+    assert!(pool.shrink_to(4).expect("shrink_to(4)"));
+    let shrunk_bytes = pool.resident_bytes();
+    assert!(shrunk_bytes < grown_bytes);
+    assert_eq!(
+        live_kv_pool_bytes(),
+        shrunk_bytes + retained_shrink_bytes,
+        "shrink_to must not prematurely subtract retained old Metal plane bytes"
+    );
+
+    // SAFETY: each handle is uniquely owned and deleted once.
+    unsafe {
+        mlx_sys::mlx_array_delete(k1);
+        mlx_sys::mlx_array_delete(v1);
+        mlx_sys::mlx_array_delete(idx1);
+    }
+    assert_eq!(live_kv_pool_bytes(), shrunk_bytes);
+
+    drop(pool);
+    assert_eq!(live_kv_pool_bytes(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_layer_kv_pool_drop_with_surviving_views_and_aliases_tracks_live_bytes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(live_kv_pool_bytes(), 0);
+
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 4,
+        index_dimension: 64,
+    };
+    let pool = match LayerKVPool::new_with_layout(base_config(2), 4, 8, MetalDtype::Int8, layout) {
+        Ok(p) => p,
+        Err(e) if gpu_unavailable_err(&e) => return,
+        Err(e) => panic!("unexpected LayerKVPool::new_with_layout failure: {e}"),
+    };
+
+    let initial_bytes = pool.resident_bytes();
+    assert_eq!(live_kv_pool_bytes(), initial_bytes);
+
+    // Two independent views of the same K buffer, one V view + shared-buffer
+    // MLX handle clone, and one index view on layer 1.
+    let k0_a = pool.key_cache_array_raw(0).expect("k0_a view");
+    let k0_b = pool.key_cache_array_raw(0).expect("k0_b view");
+    let v0 = pool.value_cache_array_raw(0).expect("v0 view");
+    // SAFETY: `v0` is a valid `mlx_array*`; clone shares the same `allocator::Data`.
+    let v0_alias = unsafe { mlx_sys::mlx_array_clone_handle(v0) };
+    assert!(!v0_alias.is_null());
+    let idx1 = pool.index_array_raw(1).expect("idx1 view");
+
+    // SAFETY: handles are valid non-null `mlx_array*` views.
+    let (k0_bytes, v0_bytes, idx1_bytes) = unsafe {
+        (
+            mlx_sys::mlx_array_nbytes(k0_a) as u64,
+            mlx_sys::mlx_array_nbytes(v0) as u64,
+            mlx_sys::mlx_array_nbytes(idx1) as u64,
+        )
+    };
+    assert_eq!(live_kv_pool_bytes(), initial_bytes);
+
+    // Drop the pool while views survive: all unretained planes drop
+    // immediately, while retained planes stay counted until their final views
+    // are deleted.
+    drop(pool);
+    assert_eq!(
+        live_kv_pool_bytes(),
+        k0_bytes + v0_bytes + idx1_bytes,
+        "dropping pool must keep counting surviving view buffers"
+    );
+
+    // Deleting one of two K views leaves K counted.
+    unsafe { mlx_sys::mlx_array_delete(k0_a) };
+    assert_eq!(live_kv_pool_bytes(), k0_bytes + v0_bytes + idx1_bytes);
+
+    // Deleting the second (final) K view subtracts K's exact bytes.
+    unsafe { mlx_sys::mlx_array_delete(k0_b) };
+    assert_eq!(live_kv_pool_bytes(), v0_bytes + idx1_bytes);
+
+    // Deleting original V handle leaves the cloned alias holding V counted.
+    unsafe { mlx_sys::mlx_array_delete(v0) };
+    assert_eq!(live_kv_pool_bytes(), v0_bytes + idx1_bytes);
+
+    // Deleting the final V alias subtracts V's exact bytes.
+    unsafe { mlx_sys::mlx_array_delete(v0_alias) };
+    assert_eq!(live_kv_pool_bytes(), idx1_bytes);
+
+    // Deleting the final index view returns live bytes to exact baseline (0).
+    unsafe { mlx_sys::mlx_array_delete(idx1) };
+    assert_eq!(live_kv_pool_bytes(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_ssd_kv_planes_drop_with_surviving_views_tracks_live_bytes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(live_kv_pool_bytes(), 0);
+
+    let planes = match SsdKvPlanes::new(2, 8, 2) {
+        Ok(p) => p,
+        Err(e) if gpu_unavailable_err(&e) => return,
+        Err(e) => panic!("unexpected SsdKvPlanes::new failure: {e}"),
+    };
+
+    let total_bytes = planes.allocated_bytes();
+    assert!(total_bytes > 0);
+    assert_eq!(live_kv_pool_bytes(), total_bytes);
+
+    let k0 = planes.key_array_raw(0).expect("ssd k0 view");
+    let v0 = planes.value_array_raw(0).expect("ssd v0 view");
+    let (ks0, vs0) = planes.scale_arrays_raw(0).expect("ssd scale views");
+    let idx0 = planes.index_array_raw(0).expect("ssd idx0 view");
+
+    // SAFETY: all five handles are valid non-null `mlx_array*` views.
+    let (k0_bytes, v0_bytes, ks0_bytes, vs0_bytes, idx0_bytes) = unsafe {
+        (
+            mlx_sys::mlx_array_nbytes(k0) as u64,
+            mlx_sys::mlx_array_nbytes(v0) as u64,
+            mlx_sys::mlx_array_nbytes(ks0) as u64,
+            mlx_sys::mlx_array_nbytes(vs0) as u64,
+            mlx_sys::mlx_array_nbytes(idx0) as u64,
+        )
+    };
+    let mut remaining = k0_bytes + v0_bytes + ks0_bytes + vs0_bytes + idx0_bytes;
+    assert_eq!(remaining * 2, total_bytes);
+    assert_eq!(live_kv_pool_bytes(), total_bytes);
+
+    // Dropping `SsdKvPlanes` frees layer 1 immediately while keeping layer 0's
+    // retained buffers accounted until each surviving view is deleted.
+    drop(planes);
+    assert_eq!(live_kv_pool_bytes(), remaining);
+
+    for (view, bytes) in [
+        (k0, k0_bytes),
+        (v0, v0_bytes),
+        (ks0, ks0_bytes),
+        (vs0, vs0_bytes),
+        (idx0, idx0_bytes),
+    ] {
+        // SAFETY: each handle is uniquely owned and deleted once.
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        remaining -= bytes;
+        assert_eq!(live_kv_pool_bytes(), remaining);
+    }
+    assert_eq!(live_kv_pool_bytes(), 0);
+}

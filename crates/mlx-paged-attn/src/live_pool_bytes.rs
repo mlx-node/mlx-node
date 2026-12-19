@@ -2,12 +2,16 @@
 //!
 //! Paged KV pools (`LayerKVPool`, `SsdKvPlanes`) allocate GPU buffers directly
 //! through Metal / CUDA outside MLX's own allocator, so MLX's `active` and
-//! `cache` counters cannot observe them. On macOS Metal (`PoolInner` and
-//! `SsdKvPlanes`), each live pool owns a [`KvPoolBytesGuard`] that applies
-//! exact deltas to [`LIVE_KV_POOL_BYTES`] on allocation, resize, and drop. On
-//! CUDA, VMM planes are tracked atomically at physical `cuMemMap` /
-//! `cuMemUnmap` time via `mlx_cuda_kv_vmm_live_bytes()` and legacy external
-//! planes are tracked atomically at allocation / final-deleter time via
+//! `cache` counters cannot observe them. On macOS Metal, each individual KV
+//! plane buffer is wrapped in a refcounted [`TrackedMetalBuffer`] pairing its
+//! `metal::Buffer` with a [`KvPoolBytesGuard`]; every MLX cache view retains a
+//! clone of that handle and drops it in `allocator::Data`'s final C++ deleter
+//! after `MTL::Buffer::release()`, so bytes remain accounted from allocation
+//! through pool resizes, staged batches, pool drops, and surviving MLX views
+//! until the underlying Metal buffer is finally released. On CUDA, VMM planes
+//! are tracked atomically at physical `cuMemMap` / `cuMemUnmap` time via
+//! `mlx_cuda_kv_vmm_live_bytes()` and legacy external planes are tracked
+//! atomically at allocation / final-deleter time via
 //! `mlx_cuda_kv_legacy_live_bytes()`, guaranteeing zero drift across concurrent
 //! pools and zero leaks even on retained views, deferred unmaps, early return,
 //! or panic.
@@ -16,10 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static LIVE_KV_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Exact sum of physically resident GPU KV-cache pool bytes currently owned by
-/// live [`crate::LayerKVPool`] (including any CUDA VMM tail chunks or legacy
-/// CUDA planes retained by surviving external views) and [`crate::SsdKvPlanes`]
-/// instances in this process.
+/// Exact sum of physically resident GPU KV-cache pool bytes currently alive
+/// across all [`crate::LayerKVPool`] and [`crate::SsdKvPlanes`] buffers in
+/// this process — including any Metal buffers, CUDA VMM tail chunks, or legacy
+/// CUDA planes still retained by surviving external MLX views after a resize or
+/// pool drop.
 ///
 /// Counts only actually allocated/resident KV pool buffers — excludes
 /// synthetic headroom/staging allowances (such as
@@ -33,11 +38,11 @@ pub fn live_kv_pool_bytes() -> u64 {
     tracked.saturating_add(vmm).saturating_add(legacy)
 }
 
-/// RAII guard tracking one live KV pool's exact contribution to
-/// [`LIVE_KV_POOL_BYTES`].
+/// RAII guard tracking one live KV buffer's (or test allocation's) exact
+/// contribution to [`LIVE_KV_POOL_BYTES`].
 ///
-/// Not `Clone` or `Copy` so a single pool's bytes can never be double-counted
-/// or double-subtracted.
+/// Not `Clone` or `Copy` so a single allocation's bytes can never be
+/// double-counted or double-subtracted.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct KvPoolBytesGuard {
@@ -88,6 +93,7 @@ impl KvPoolBytesGuard {
 
     /// Update this guard's tracked byte count to `new_bytes`, applying only
     /// the exact unsigned delta against `self.tracked`.
+    #[cfg(test)]
     pub(crate) fn update(&mut self, new_bytes: u64) {
         let prev = std::mem::replace(&mut self.tracked, new_bytes);
         if new_bytes > prev {
@@ -111,6 +117,130 @@ impl Drop for KvPoolBytesGuard {
         if bytes > 0 {
             self.counter().fetch_sub(bytes, Ordering::AcqRel);
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct TrackedMetalBufferInner {
+    // Field drop order is load-bearing: Rust drops fields in declaration
+    // order, so `buffer` releases its final `MTLBuffer` retain BEFORE
+    // `_live_bytes` subtracts those bytes from `LIVE_KV_POOL_BYTES`.
+    buffer: metal::Buffer,
+    _live_bytes: KvPoolBytesGuard,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn release_tracked_metal_buffer(ctx: *mut std::ffi::c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` was produced by `Arc::into_raw` on a cloned
+    // `Arc<TrackedMetalBufferInner>` and is passed here exactly once by
+    // `mlx_array_from_metal_buffer_view_with_deleter`. Catch any panic so it
+    // can never unwind across the `extern "C"` boundary.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: unique ownership of one strong reference was transferred.
+        unsafe {
+            drop(std::sync::Arc::from_raw(
+                ctx.cast::<TrackedMetalBufferInner>().cast_const(),
+            ));
+        }
+    }));
+}
+
+/// Refcounted Metal KV plane buffer whose [`LIVE_KV_POOL_BYTES`] accounting is
+/// attached to the buffer's true lifetime across pool resizes, staged batches,
+/// pool drops, Rust clones, and external MLX array views.
+///
+/// Dereferences only to `&metal::BufferRef` (never directly to `metal::Buffer`)
+/// so callers cannot accidentally clone an untracked raw `metal::Buffer` that
+/// outlives its byte accounting.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct TrackedMetalBuffer {
+    inner: std::sync::Arc<TrackedMetalBufferInner>,
+}
+
+#[cfg(target_os = "macos")]
+impl TrackedMetalBuffer {
+    /// Wrap a freshly allocated Metal KV buffer and immediately record its
+    /// exact `buffer.length()` into [`LIVE_KV_POOL_BYTES`].
+    pub(crate) fn new(buffer: metal::Buffer) -> Self {
+        let bytes = buffer.length();
+        let _live_bytes = KvPoolBytesGuard::new(bytes);
+        Self {
+            inner: std::sync::Arc::new(TrackedMetalBufferInner {
+                buffer,
+                _live_bytes,
+            }),
+        }
+    }
+
+    /// Raw `MTLBuffer*` pointer for test assertions.
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.inner.buffer.as_ptr().cast()
+    }
+
+    /// Bytes currently tracked by this buffer's [`KvPoolBytesGuard`].
+    #[cfg(test)]
+    pub(crate) fn tracked_bytes(&self) -> u64 {
+        self.inner._live_bytes.tracked()
+    }
+
+    /// Wrap this buffer as a zero-copy MLX `array` view whose final C++
+    /// deleter holds a strong reference to this [`TrackedMetalBuffer`].
+    ///
+    /// Caller owns the returned handle and must free it with
+    /// `mlx_sys::mlx_array_delete`. Even if the owning pool resizes or drops
+    /// while this view (or any MLX shared-buffer alias derived from it) stays
+    /// alive, [`LIVE_KV_POOL_BYTES`] keeps counting the buffer until the final
+    /// view releases it.
+    pub(crate) fn wrap_mlx_array_view(
+        &self,
+        dims: &[i64],
+        dtype_code: i32,
+        context: &str,
+    ) -> Result<*mut mlx_sys::mlx_array, String> {
+        if !crate::metal::is_metal_extraction_supported() {
+            return Err(format!("{context}: Metal GPU not available"));
+        }
+        let retained = std::sync::Arc::clone(&self.inner);
+        let ctx = std::sync::Arc::into_raw(retained)
+            .cast_mut()
+            .cast::<std::ffi::c_void>();
+        // SAFETY: `self.inner.buffer` is a valid retained `MTLBuffer` for the
+        // duration of this call; `dims` is valid for `dims.len()` elements;
+        // `mlx_array_from_metal_buffer_view_with_deleter` unconditionally
+        // invokes `release_tracked_metal_buffer(ctx)` exactly once on every
+        // path (immediately before returning null on error, or inside the
+        // returned array's final `allocator::Data` deleter strictly after
+        // `MTL::Buffer::release()`).
+        let arr = unsafe {
+            mlx_sys::mlx_array_from_metal_buffer_view_with_deleter(
+                self.inner.buffer.as_ptr().cast(),
+                dims.as_ptr(),
+                dims.len(),
+                dtype_code,
+                Some(release_tracked_metal_buffer),
+                ctx,
+            )
+        };
+        if arr.is_null() {
+            return Err(format!(
+                "{context}: mlx_array_from_metal_buffer_view_with_deleter returned null"
+            ));
+        }
+        Ok(arr)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl std::ops::Deref for TrackedMetalBuffer {
+    type Target = metal::BufferRef;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner.buffer
     }
 }
 
@@ -260,5 +390,53 @@ mod tests {
             assert_eq!(legacy, 0);
         }
         let _ = (vmm, legacy);
+    }
+
+    #[test]
+    fn metal_view_with_deleter_invokes_release_cb_once_on_null_return() {
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe extern "C" fn count_release(ctx: *mut std::ffi::c_void) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` points to the stack-pinned `AtomicUsize` for the
+                // synchronous duration of the FFI call.
+                unsafe {
+                    (*ctx.cast::<AtomicUsize>()).fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        let releases = AtomicUsize::new(0);
+        let dims = [4i64, 4i64];
+
+        // 1. Null Metal buffer pointer -> returns null and calls release_cb once.
+        let arr = unsafe {
+            mlx_sys::mlx_array_from_metal_buffer_view_with_deleter(
+                std::ptr::null_mut(),
+                dims.as_ptr(),
+                dims.len(),
+                2,
+                Some(count_release),
+                std::ptr::addr_of!(releases).cast_mut().cast(),
+            )
+        };
+        assert!(arr.is_null());
+        assert_eq!(releases.load(Ordering::Acquire), 1);
+
+        // 2. Empty dims (`ndim == 0`) with non-null sentinel pointer -> returns
+        //    null before touching `metal_buffer_ptr` and calls release_cb once.
+        let mut sentinel: u8 = 0;
+        let arr2 = unsafe {
+            mlx_sys::mlx_array_from_metal_buffer_view_with_deleter(
+                std::ptr::addr_of_mut!(sentinel).cast(),
+                std::ptr::null(),
+                0,
+                2,
+                Some(count_release),
+                std::ptr::addr_of!(releases).cast_mut().cast(),
+            )
+        };
+        assert!(arr2.is_null());
+        assert_eq!(releases.load(Ordering::Acquire), 2);
     }
 }

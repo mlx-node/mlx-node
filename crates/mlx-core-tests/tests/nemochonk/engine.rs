@@ -6253,13 +6253,15 @@ async fn test_29_render_prompt_counted_and_prefix_match_source() {
             }),
         },
     }];
-    let mut cfg = ChatConfig::default();
-    cfg.tools = Some(tools);
-    cfg.prefix_breakpoint_hints = Some(vec![PrefixBreakpointHint {
-        message_index: 1,
-        byte_offset: (user_text.len() / 2) as u32,
-        priority: Some(true),
-    }]);
+    let cfg = ChatConfig {
+        tools: Some(tools),
+        prefix_breakpoint_hints: Some(vec![PrefixBreakpointHint {
+            message_index: 1,
+            byte_offset: (user_text.len() / 2) as u32,
+            priority: Some(true),
+        }]),
+        ..Default::default()
+    };
 
     let (tokens, breakpoints, pending_parts) = inner
         .render_prompt_counted(&tok, &messages, &cfg, false)
@@ -6901,8 +6903,7 @@ async fn rolling_decode_checkpoint_eval_failure_propagates_and_rolls_back_ar_and
     assert_eq!(commit_results.len(), 1);
     let lane_err = commit_results[0]
         .as_ref()
-        .err()
-        .expect("verify commit lane must propagate rolling checkpoint eval failure");
+        .expect_err("verify commit lane must propagate rolling checkpoint eval failure");
     assert!(
         lane_err.reason.contains("injected_gpu_oom_mtp"),
         "unexpected MTP lane error: {}",
@@ -8383,7 +8384,7 @@ async fn test_39_governor_registration_telemetry_and_clean_drop_unregistration()
         let inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load inner");
         assert!(inner.reclaims_in_order());
         assert_eq!(inner.memory_model() >> 32, 0x4E43);
-        assert!(inner.memory_model() <= (1u64 << 53) - 1);
+        assert!(inner.memory_model() < (1u64 << 53));
         assert!(inner.memory_governor().is_some());
         assert_eq!(gov.registered_models(), baseline_registered + 1);
         let accounts = inner.memory_accounts().expect("memory_accounts");
@@ -8493,7 +8494,9 @@ async fn test_40_paged_pool_extent_shrink_preserves_bit_exact_dsa_kv_and_index_i
         );
 
         // Snapshot exact raw KV + scale + Plane::Index bytes for live seq 1's blocks.
-        let live_blocks_before: Vec<(u32, Vec<(Vec<u8>, Vec<u8>)>)> = {
+        type LayerKvBytes = (Vec<u8>, Vec<u8>);
+        type LiveBlockSnapshot = (u32, Vec<LayerKvBytes>);
+        let live_blocks_before: Vec<LiveBlockSnapshot> = {
             let adapter = inner.paged_adapter().expect("adapter");
             let table = adapter.block_table_for(1).expect("seq 1 table");
             table

@@ -23,6 +23,7 @@ import {
   globSetLacksProjector,
   globToRegex,
   hasCertifiedLocalAlignmentTokenizer,
+  hasIndexPrecedenceConfig,
   hasModelConfig,
   isAlignmentTokenizerPath,
   isCompatTokenizerPath,
@@ -35,6 +36,7 @@ import {
   isModelAlreadyDownloaded,
   isNemoChonkConfig,
   isNonEmptyRegularFile,
+  isPathOccupiedSync,
   isRetriableFetchError,
   isValidAlignmentTokenizerJson,
   isValidTekkenJson,
@@ -42,6 +44,7 @@ import {
   parseSafetensorsIndexShards,
   pickAssetSidecars,
   planGgufProjectors,
+  prefersSafetensorsIndexOverSingleFile,
   readJsonConfigObjectSync,
   readSafetensorsIndexShards,
   requiresTekkenTokenizer,
@@ -352,6 +355,30 @@ function findMissingUnindexedPrimaryReason(opts: {
 }
 
 /**
+ * Whether `candidates` holds a standalone single weight file for `indexFileName`
+ * that is NOT merely one member of a multi-shard `indexShards` manifest.
+ */
+function hasStandaloneSingleWeight(
+  indexFileName: (typeof SAFETENSORS_INDEX_FILES)[number],
+  candidates: {
+    hasModel: boolean;
+    hasWeights: boolean;
+    hasConsolidated: boolean;
+  },
+  indexShards: readonly string[] | null,
+): boolean {
+  const isMultiShardMember = (name: string): boolean =>
+    indexShards !== null && indexShards.length > 1 && indexShards.includes(name);
+  if (indexFileName === 'model.safetensors.index.json') {
+    return (
+      (candidates.hasModel && !isMultiShardMember('model.safetensors')) ||
+      (candidates.hasWeights && !isMultiShardMember('weights.safetensors'))
+    );
+  }
+  return candidates.hasConsolidated && !isMultiShardMember('consolidated.safetensors');
+}
+
+/**
  * Inspect whether a planned surviving manifest (`surviving`) omits a required
  * config, NemoChonk `tekken.json`, weight, or indexed shard BEFORE any file is
  * downloaded or pruned. Returns a human-readable missing-component reason, or
@@ -373,42 +400,40 @@ async function findIncompletePreflightReason(opts: {
   if (!hasModelConfig(surviving)) return 'config.json (or params.json + tekken.json)';
   if (!surviving.some(isLoadableWeightFile)) return 'model weights';
 
-  const survivingSet = new Set(surviving);
   const pruneSet = new Set(pruneList);
+  const activeSurviving = surviving.filter((file) => !pruneSet.has(file));
+  const activeSurvivingSet = new Set(activeSurviving);
   const allRemoteSet = new Set(allRemotePaths);
 
   // Family-aware NemoChonk check: a NemoChonk `config.json` (or `params.json`)
   // requires `tekken.json` in the surviving set even when `config.json` exists.
-  let needsTekken = !survivingSet.has('config.json') && survivingSet.has('params.json');
-  if (survivingSet.has('config.json')) {
+  let needsTekken = !activeSurvivingSet.has('config.json') && activeSurvivingSet.has('params.json');
+  if (activeSurvivingSet.has('config.json')) {
     const hfConfig = remoteConfig !== undefined ? remoteConfig : readJsonConfigObjectSync(outputDir, 'config.json');
     needsTekken =
       isNemoChonkConfig(hfConfig) ||
-      (survivingSet.has('params.json') && isNemoChonkConfig(readJsonConfigObjectSync(outputDir, 'params.json')));
-    if (needsTekken && !survivingSet.has('tekken.json')) {
+      (activeSurvivingSet.has('params.json') && isNemoChonkConfig(readJsonConfigObjectSync(outputDir, 'params.json')));
+    if (needsTekken && !activeSurvivingSet.has('tekken.json')) {
       return 'tekken.json';
     }
   }
 
-  const hasSingleHf =
-    (survivingSet.has('model.safetensors') && !pruneSet.has('model.safetensors')) ||
-    (survivingSet.has('weights.safetensors') && !pruneSet.has('weights.safetensors'));
-  const hasSingleConsolidated =
-    survivingSet.has('consolidated.safetensors') && !pruneSet.has('consolidated.safetensors');
-  const hasAnySafetensors = surviving.some((file) => !pruneSet.has(file) && file.endsWith('.safetensors'));
-  const hasNonSafetensorsWeight = surviving.some(
-    (file) =>
-      !pruneSet.has(file) &&
-      (file.endsWith('.pdiparams') || (file.endsWith('.gguf') && !isGgufCompanionName(basename(file)))),
+  const indexTakesPrecedence = prefersSafetensorsIndexOverSingleFile(outputDir, activeSurvivingSet, remoteConfig);
+  const singleWeightCandidates = {
+    hasModel: activeSurvivingSet.has('model.safetensors'),
+    hasWeights: activeSurvivingSet.has('weights.safetensors'),
+    hasConsolidated: activeSurvivingSet.has('consolidated.safetensors'),
+  };
+  const hasSingleHf = singleWeightCandidates.hasModel || singleWeightCandidates.hasWeights;
+  const hasSingleConsolidated = singleWeightCandidates.hasConsolidated;
+  const hasAnySafetensors = activeSurviving.some((file) => file.endsWith('.safetensors'));
+  const hasNonSafetensorsWeight = activeSurviving.some(
+    (file) => file.endsWith('.pdiparams') || (file.endsWith('.gguf') && !isGgufCompanionName(basename(file))),
   );
 
   let hasActiveSafetensorsIndex = false;
   for (const indexFileName of SAFETENSORS_INDEX_FILES) {
-    const inSurviving = survivingSet.has(indexFileName) && !pruneSet.has(indexFileName);
-    const singleFileOverrides =
-      indexFileName === 'model.safetensors.index.json' ? hasSingleHf : !inSurviving && hasSingleConsolidated;
-    if (singleFileOverrides) continue;
-
+    const inSurviving = activeSurvivingSet.has(indexFileName);
     const remoteHasIndex = allRemoteSet.has(indexFileName);
     const filteredOutIndex =
       !inSurviving &&
@@ -418,30 +443,49 @@ async function findIncompletePreflightReason(opts: {
       (pruneSet.has(indexFileName) || (isGlobRun && isComplete));
 
     if (!inSurviving && !filteredOutIndex) continue;
-    if (inSurviving) hasActiveSafetensorsIndex = true;
+
+    // Standard HF families whose loaders read single-file weights before
+    // `model.safetensors.index.json` skip validating a coexisting index.
+    if (indexFileName === 'model.safetensors.index.json' && !indexTakesPrecedence && hasSingleHf && inSurviving) {
+      continue;
+    }
 
     const remoteShards = remoteHasIndex
       ? await fetchRemoteIndexShards(opts.modelName, indexFileName, opts.accessToken, opts.revision)
       : null;
+    const localShards = remoteShards === null ? readSafetensorsIndexShards(outputDir, indexFileName) : null;
+    const knownShards = remoteShards ?? localShards;
+
+    const singleFileOverrides =
+      !inSurviving &&
+      (!remoteHasIndex || knownShards !== null) &&
+      hasStandaloneSingleWeight(indexFileName, singleWeightCandidates, knownShards);
+    if (singleFileOverrides) continue;
+
+    if (inSurviving) hasActiveSafetensorsIndex = true;
+
     if (remoteShards !== null) {
-      const missing = remoteShards.filter((shard) => !survivingSet.has(shard));
+      const missing = remoteShards.filter((shard) => !activeSurvivingSet.has(shard));
       if (missing.length > 0) {
         return `required shard(s) referenced by ${indexFileName}: ${missing.join(', ')}`;
       }
       if (!inSurviving) {
         return `required shard index ${indexFileName}`;
       }
+      if (needsTekken) break;
       continue;
     }
 
-    const localShards = readSafetensorsIndexShards(outputDir, indexFileName);
     if (localShards !== null) {
       // Only flag shards still present in the remote repo so a legitimate
       // upstream layout switch (where old shards disappeared remotely) is not
       // blocked when the remote index could not be fetched during preflight.
-      const missing = localShards.filter((shard) => !survivingSet.has(shard) && allRemoteSet.has(shard));
+      const missing = localShards.filter((shard) => !activeSurvivingSet.has(shard) && allRemoteSet.has(shard));
       if (missing.length > 0) {
         return `required shard(s) referenced by ${indexFileName}: ${missing.join(', ')}`;
+      }
+      if (needsTekken && inSurviving && localShards.every((shard) => activeSurvivingSet.has(shard))) {
+        break;
       }
     }
 
@@ -457,9 +501,9 @@ async function findIncompletePreflightReason(opts: {
   // unless a complete replacement primary layout survives.
   if (!hasActiveSafetensorsIndex && !hasSingleHf && !hasSingleConsolidated && !hasNonSafetensorsWeight) {
     const unindexedReason = findMissingUnindexedPrimaryReason({
-      activeSurviving: surviving.filter((file) => !pruneSet.has(file)),
+      activeSurviving,
       manifestCandidates: [...pruneList, ...allRemotePaths],
-      isShardAvailable: (shard) => survivingSet.has(shard) && !pruneSet.has(shard),
+      isShardAvailable: (shard) => activeSurvivingSet.has(shard),
       needsTekken,
     });
     if (unindexedReason !== null) {
@@ -484,58 +528,64 @@ function findIncompleteOnDiskReason(opts: {
   enforceCertifiedShardMembership: boolean;
 }): string | null {
   const { outputDir, surviving, pruneList, allRemotePaths, enforceCertifiedShardMembership } = opts;
-  const survivingSet = new Set(surviving);
   const pruneSet = new Set(pruneList);
+  const activeSurviving = surviving.filter((file) => !pruneSet.has(file));
+  const activeSurvivingSet = new Set(activeSurviving);
   const allRemoteSet = new Set(allRemotePaths);
 
-  const needsTekken = requiresTekkenTokenizer(outputDir, survivingSet);
+  const needsTekken = requiresTekkenTokenizer(outputDir, activeSurvivingSet);
   if (needsTekken) {
-    if (!survivingSet.has('tekken.json') || !isValidTekkenJson(outputDir)) {
+    if (!activeSurvivingSet.has('tekken.json') || !isValidTekkenJson(outputDir)) {
       return 'tekken.json';
     }
   }
 
-  const hasSingleHf =
-    (survivingSet.has('model.safetensors') &&
-      !pruneSet.has('model.safetensors') &&
-      isNonEmptyRegularFile(join(outputDir, 'model.safetensors'))) ||
-    (survivingSet.has('weights.safetensors') &&
-      !pruneSet.has('weights.safetensors') &&
-      isNonEmptyRegularFile(join(outputDir, 'weights.safetensors')));
-  const hasSingleConsolidated =
-    survivingSet.has('consolidated.safetensors') &&
-    !pruneSet.has('consolidated.safetensors') &&
-    isNonEmptyRegularFile(join(outputDir, 'consolidated.safetensors'));
-  const hasAnySafetensors = surviving.some((file) => !pruneSet.has(file) && file.endsWith('.safetensors'));
-  const hasNonSafetensorsWeight = surviving.some(
-    (file) =>
-      !pruneSet.has(file) &&
-      (file.endsWith('.pdiparams') || (file.endsWith('.gguf') && !isGgufCompanionName(basename(file)))),
+  const indexTakesPrecedence = prefersSafetensorsIndexOverSingleFile(outputDir, activeSurvivingSet);
+  const singleWeightCandidates = {
+    hasModel:
+      activeSurvivingSet.has('model.safetensors') && isNonEmptyRegularFile(join(outputDir, 'model.safetensors')),
+    hasWeights:
+      activeSurvivingSet.has('weights.safetensors') && isNonEmptyRegularFile(join(outputDir, 'weights.safetensors')),
+    hasConsolidated:
+      activeSurvivingSet.has('consolidated.safetensors') &&
+      isNonEmptyRegularFile(join(outputDir, 'consolidated.safetensors')),
+  };
+  const hasSingleHf = singleWeightCandidates.hasModel || singleWeightCandidates.hasWeights;
+  const hasSingleConsolidated = singleWeightCandidates.hasConsolidated;
+  const hasAnySafetensors = activeSurviving.some((file) => file.endsWith('.safetensors'));
+  const hasNonSafetensorsWeight = activeSurviving.some(
+    (file) => file.endsWith('.pdiparams') || (file.endsWith('.gguf') && !isGgufCompanionName(basename(file))),
   );
 
   let hasActiveSafetensorsIndex = false;
   for (const indexFileName of SAFETENSORS_INDEX_FILES) {
-    const indexOnDisk = existsSync(join(outputDir, indexFileName));
+    const indexOnDisk = isPathOccupiedSync(join(outputDir, indexFileName));
     const indexPruned = pruneSet.has(indexFileName);
+    if (indexFileName === 'model.safetensors.index.json' && !indexTakesPrecedence && hasSingleHf && !indexPruned) {
+      continue;
+    }
+    const shardsOnDisk = indexOnDisk ? readSafetensorsIndexShards(outputDir, indexFileName) : null;
     const singleFileOverrides =
-      indexFileName === 'model.safetensors.index.json' ? hasSingleHf : indexPruned && hasSingleConsolidated;
+      indexPruned &&
+      (!allRemoteSet.has(indexFileName) || shardsOnDisk !== null) &&
+      hasStandaloneSingleWeight(indexFileName, singleWeightCandidates, shardsOnDisk);
     if (singleFileOverrides) continue;
 
     if (indexOnDisk && !indexPruned) {
       hasActiveSafetensorsIndex = true;
-      const shards = readSafetensorsIndexShards(outputDir, indexFileName);
-      if (shards === null) {
+      if (shardsOnDisk === null) {
         return `valid shard index ${indexFileName}`;
       }
-      const missing = shards.filter(
+      const missing = shardsOnDisk.filter(
         (shard) =>
           pruneSet.has(shard) ||
-          (enforceCertifiedShardMembership && !survivingSet.has(shard)) ||
+          (enforceCertifiedShardMembership && !activeSurvivingSet.has(shard)) ||
           !isNonEmptyRegularFile(join(outputDir, shard)),
       );
       if (missing.length > 0) {
         return `required shard(s) referenced by ${indexFileName}: ${missing.join(', ')}`;
       }
+      if (needsTekken) break;
     } else if (indexPruned && allRemoteSet.has(indexFileName) && hasAnySafetensors && !hasNonSafetensorsWeight) {
       return `required shard index ${indexFileName}`;
     }
@@ -543,11 +593,11 @@ function findIncompleteOnDiskReason(opts: {
 
   if (!hasActiveSafetensorsIndex && !hasSingleHf && !hasSingleConsolidated && !hasNonSafetensorsWeight) {
     const unindexedReason = findMissingUnindexedPrimaryReason({
-      activeSurviving: surviving.filter((file) => !pruneSet.has(file)),
+      activeSurviving,
       manifestCandidates: enforceCertifiedShardMembership ? [...pruneList, ...allRemotePaths] : pruneList,
       isShardAvailable: (shard) =>
         !pruneSet.has(shard) &&
-        (!enforceCertifiedShardMembership || survivingSet.has(shard)) &&
+        (!enforceCertifiedShardMembership || activeSurvivingSet.has(shard)) &&
         isNonEmptyRegularFile(join(outputDir, shard)),
       needsTekken,
     });
@@ -580,14 +630,19 @@ async function verifyDownload(
   const tekkenValid =
     hasTekkenFile && (certifiedSet === undefined || certifiedSet.has('tekken.json')) && isValidTekkenJson(outputDir);
 
+  let indexTakesPrecedence = false;
+  let needsTekken = false;
   if (hasHfConfig) {
     console.log('  ✓ config.json');
     const hfConfig = readJsonConfigObjectSync(outputDir, 'config.json');
     const paramsConfig = hasParams ? readJsonConfigObjectSync(outputDir, 'params.json') : undefined;
-    if (
+    indexTakesPrecedence =
+      (hfConfig !== undefined && hasIndexPrecedenceConfig(hfConfig)) ||
+      (paramsConfig !== undefined && hasIndexPrecedenceConfig(paramsConfig));
+    needsTekken =
       (hfConfig !== undefined && isNemoChonkConfig(hfConfig)) ||
-      (paramsConfig !== undefined && isNemoChonkConfig(paramsConfig))
-    ) {
+      (paramsConfig !== undefined && isNemoChonkConfig(paramsConfig));
+    if (needsTekken) {
       if (tekkenValid) {
         console.log('  ✓ tekken.json');
       } else {
@@ -596,6 +651,8 @@ async function verifyDownload(
       }
     }
   } else if (hasParams) {
+    indexTakesPrecedence = true;
+    needsTekken = true;
     const paramsConfig = readJsonConfigObjectSync(outputDir, 'params.json');
     if (paramsConfig === undefined) {
       console.error('  ✗ Invalid required file: params.json');
@@ -658,13 +715,14 @@ async function verifyDownload(
     isNonEmptyRegularFile(join(outputDir, 'consolidated.safetensors')) && !pruneSet.has('consolidated.safetensors');
   let hasActiveIndex = false;
   for (const indexFileName of SAFETENSORS_INDEX_FILES) {
-    if (indexFileName === 'model.safetensors.index.json' && hasSingleHfWeight) continue;
-    if (!existsSync(join(outputDir, indexFileName)) || pruneSet.has(indexFileName)) continue;
+    if (indexFileName === 'model.safetensors.index.json' && !indexTakesPrecedence && hasSingleHfWeight) continue;
+    if (!isPathOccupiedSync(join(outputDir, indexFileName)) || pruneSet.has(indexFileName)) continue;
     hasActiveIndex = true;
     const shards = readSafetensorsIndexShards(outputDir, indexFileName);
     if (shards === null) {
       console.error(`  ✗ Invalid or empty shard index: ${indexFileName}`);
       allPresent = false;
+      if (needsTekken) break;
       continue;
     }
     for (const shard of shards) {
@@ -674,6 +732,7 @@ async function verifyDownload(
         allPresent = false;
       }
     }
+    if (needsTekken) break;
   }
 
   if (!hasActiveIndex && !hasSingleHfWeight && !hasSingleConsolidatedWeight) {

@@ -1192,7 +1192,8 @@ fn nemochonk_instruct_v15_chat_exact_parity_with_mistral_common() {
     );
 
     // 9. Image token grid sizes and 2-image multimodal chat.
-    let grid_cases: &[((u32, u32), (usize, usize))] = &[
+    type GridCase = ((u32, u32), (usize, usize));
+    let grid_cases: &[GridCase] = &[
         ((60, 40), (3, 2)),
         ((28, 28), (1, 1)),
         ((56, 28), (2, 1)),

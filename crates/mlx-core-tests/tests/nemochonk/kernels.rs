@@ -181,7 +181,7 @@ fn e4m3_decode_ref(bits: u8) -> f32 {
 
 #[inline]
 fn ue8m0_ceil_ref(r: f32) -> f32 {
-    if !(r > 0.0) {
+    if r <= 0.0 || r.is_nan() {
         return 0.0;
     }
     let min_scale = f32::from_bits(0x0040_0000);
@@ -207,7 +207,7 @@ fn ue8m0_ceil_ref(r: f32) -> f32 {
 
 fn fp8_roundtrip_128_ref(row: &[f32]) -> Vec<f32> {
     let amax = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-    if !(amax > 0.0) {
+    if amax <= 0.0 || amax.is_nan() {
         return vec![0.0; row.len()];
     }
     let scale = ue8m0_ceil_ref(amax / 448.0);
@@ -520,13 +520,13 @@ fn gdp_fp64_reference(
                     let v_slice = &conv_act[v_off..v_off + DV];
                     let beta_m = sigmoid_f64(f64::from(decay_beta[db_row + h_dim + h * n_h + m]));
 
-                    for r in 0..DV {
+                    for (r, &v_r) in v_slice.iter().enumerate() {
                         let row_off = s_base + r * DK;
                         let mut kv_mem = 0.0f64;
                         for j in 0..DK {
                             kv_mem += rec_state[row_off + j] * k_hat[j];
                         }
-                        let delta = beta_m * (v_slice[r] - kv_mem);
+                        let delta = beta_m * (v_r - kv_mem);
                         for j in 0..DK {
                             rec_state[row_off + j] += delta * k_hat[j];
                         }
@@ -973,10 +973,10 @@ fn dsa_indexer_topk_all_lengths_and_signed_weights() {
             let num_keys = (q_positions[q] + 1) as usize;
             let got_row = &got[q * topk..(q + 1) * topk];
             if num_keys <= topk {
-                for i in 0..topk {
+                for (i, &got_val) in got_row.iter().enumerate() {
                     let expected = if i < num_keys { i as i32 } else { -1 };
                     assert_eq!(
-                        got_row[i], expected,
+                        got_val, expected,
                         "dense pad mismatch seq_len={seq_len} topk={topk}"
                     );
                 }
@@ -1030,12 +1030,11 @@ fn dsa_indexer_topk_all_lengths_and_signed_weights() {
             }
             // Verify strictly greater-than-kth items are ALL included!
             let got_set: std::collections::HashSet<i32> = got_row.iter().copied().collect();
-            for s in 0..num_keys {
-                if scores[s] > kth_score + 1e-4 {
+            for (s, &score) in scores.iter().enumerate() {
+                if score > kth_score + 1e-4 {
                     assert!(
                         got_set.contains(&(s as i32)),
-                        "missed strictly-top key s={s} score={} > kth={kth_score}",
-                        scores[s]
+                        "missed strictly-top key s={s} score={score} > kth={kth_score}",
                     );
                 }
             }
@@ -1299,7 +1298,7 @@ fn moe_clamped_relu2_and_router_parity() {
         let ref_v: Vec<f32> = x_v
             .iter()
             .map(|&v| {
-                if !(v > 0.0) {
+                if v <= 0.0 || v.is_nan() {
                     return 0.0;
                 }
                 let mut t = (16.0 * ((f64::from(v) / 16.0).min(20.0)).tanh()) as f32;
@@ -2048,9 +2047,7 @@ fn lm_head_argmax_and_mxfp8_quantize_argmax_parity() {
     let n_groups = k_dim / 32;
     let mut w_raw = rng.vec_f32(v_dim * k_dim, -3.5, 3.5);
     // Include an all-zero group and an exact tie pair.
-    for k in 0..32 {
-        w_raw[k] = 0.0;
-    }
+    w_raw[..32].fill(0.0);
     let (w_arr, w_v) = bf16_array(&w_raw, &[v_dim as i64, k_dim as i64]);
     let (w_u32, s_u8) = mxfp8_quantize(&w_arr).unwrap();
     assert_eq!(w_u32.dtype().unwrap(), DType::Uint32);
@@ -3833,9 +3830,9 @@ fn mxfp4_moe_grouped_and_prefill_nax_parity() {
                 idx_v.swap(i, j);
             }
         } else {
-            for r in 0..total_routes {
+            for (r, slot) in idx_v.iter_mut().enumerate() {
                 // Leave expert 23 empty to test empty experts alongside skewed hot experts.
-                idx_v[r] = if r % 5 == 0 {
+                *slot = if r % 5 == 0 {
                     (r % 3) as u32
                 } else {
                     ((rng.next_u32() as usize) % (e_dim - 1)) as u32
@@ -6079,7 +6076,7 @@ fn brute_force_indexer_scores_paged(
     }
     let nb = ic_v.len() / (bs * 128);
     let mut out = vec![0.0f64; nk];
-    for s in 0..nk {
+    for (s, out_slot) in out.iter_mut().enumerate() {
         let page_idx = s / bs;
         if page_idx >= max_blocks {
             continue;
@@ -6100,7 +6097,7 @@ fn brute_force_indexer_scores_paged(
                 tot += f64::from(w_row[h] * scale) * dot;
             }
         }
-        out[s] = tot;
+        *out_slot = tot;
     }
     out
 }
@@ -6192,7 +6189,8 @@ fn dsa_indexer_topk_nax_q4_multi_seq_and_mixed_k_parity() {
 
         // 1. B=1 K=4 (Q=4), B=2 K=4 (Q=8), B=4 K=4 (Q=16) with H_idx=4 & H_idx=16,
         //    both fp8_round_q=false/true, signed BF16 & F32 weights, heterogeneous q_positions.
-        let configs: &[(&str, usize, usize, bool, bool, Vec<i32>, Vec<i32>)] = &[
+        type IndexerTestConfig<'a> = (&'a str, usize, usize, bool, bool, Vec<i32>, Vec<i32>);
+        let configs: &[IndexerTestConfig<'_>] = &[
             (
                 "B1_K4_H4_no_fp8",
                 4,
@@ -8066,17 +8064,16 @@ fn wave1_opt5_mxfp4_lm_head_quantize_argmax_topk16_and_sparse_sample_parity() {
                     assert_eq!(got_ids[row * 16 + pad], -1);
                     assert_eq!(got_vals[row * 16 + pad], f32::NEG_INFINITY);
                 }
-                for rank in 0..live {
+                for (rank, &(ref_val, ref_id)) in pairs.iter().take(live).enumerate() {
                     let slot = row * 16 + (15 - rank);
                     assert_eq!(
-                        got_ids[slot], pairs[rank].1,
+                        got_ids[slot], ref_id,
                         "Opt5 topk16 id mismatch at V={v}, M={m}, row={row}, rank={rank}"
                     );
                     assert!(
-                        (got_vals[slot] - pairs[rank].0).abs() <= 1e-4,
-                        "Opt5 topk16 val mismatch at V={v}, M={m}, row={row}, rank={rank}: got={} ref={}",
+                        (got_vals[slot] - ref_val).abs() <= 1e-4,
+                        "Opt5 topk16 val mismatch at V={v}, M={m}, row={row}, rank={rank}: got={} ref={ref_val}",
                         got_vals[slot],
-                        pairs[rank].0
                     );
                 }
             }
@@ -8316,8 +8313,8 @@ fn wave1_opt6_mxfp4_moe_grouped_max_tile8_and_split_combine_norm_parity() {
             }
             assert_eq!(c, 64);
         } else {
-            for r in 0..(t_dim * top_k) {
-                idx_v[r] = ((r * 3) % (e / 2)) as u32;
+            for (r, slot) in idx_v.iter_mut().enumerate() {
+                *slot = ((r * 3) % (e / 2)) as u32;
             }
         }
         let indices = MxArray::from_uint32(&idx_v, &[t_dim as i64, top_k as i64]).unwrap();

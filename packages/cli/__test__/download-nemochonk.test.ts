@@ -827,4 +827,331 @@ describe('Mistral/NemoChonk native checkpoint download verification', () => {
       }),
     ).toBeNull();
   });
+
+  it('preserves model.safetensors.index.json precedence over single-file weights for NemoChonk while keeping single-file override for standard HF families', async () => {
+    const indexJson = JSON.stringify({
+      weight_map: {
+        'tok_embeddings.weight': 'model-00001-of-00002.safetensors',
+        'output.weight': 'model-00002-of-00002.safetensors',
+      },
+    });
+
+    // 1. NemoChonk (config.json + tekken.json) with model.safetensors OR weights.safetensors
+    //    alongside model.safetensors.index.json whose shard 2 is missing must be rejected.
+    for (const singleFile of ['model.safetensors', 'weights.safetensors'] as const) {
+      const nemoDir = makeTempDir(`nemochonk-idx-prec-${singleFile}-`);
+      writeFileSync(join(nemoDir, 'config.json'), JSON.stringify({ model_type: 'nemochonk' }));
+      writeFileSync(join(nemoDir, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+      writeFileSync(join(nemoDir, singleFile), 'single-file-weights');
+      writeFileSync(join(nemoDir, 'model.safetensors.index.json'), indexJson);
+      writeFileSync(join(nemoDir, 'model-00001-of-00002.safetensors'), 'shard-1');
+
+      const files = [
+        'config.json',
+        'tekken.json',
+        singleFile,
+        'model.safetensors.index.json',
+        'model-00001-of-00002.safetensors',
+      ];
+      expect(
+        findIncompleteOnDiskReason({
+          outputDir: nemoDir,
+          surviving: files,
+          pruneList: [],
+          allRemotePaths: files,
+          enforceCertifiedShardMembership: true,
+        }),
+      ).toContain('model-00002-of-00002.safetensors');
+      expect(isModelAlreadyDownloaded(nemoDir, files)).toBe(false);
+
+      // Pruning the superseded index while keeping the single weight file remains valid.
+      expect(
+        findIncompleteOnDiskReason({
+          outputDir: nemoDir,
+          surviving: ['config.json', 'tekken.json', singleFile],
+          pruneList: ['model.safetensors.index.json', 'model-00001-of-00002.safetensors'],
+          allRemotePaths: ['config.json', 'tekken.json', singleFile],
+          enforceCertifiedShardMembership: true,
+        }),
+      ).toBeNull();
+
+      // Once every referenced shard exists, both checks pass.
+      writeFileSync(join(nemoDir, 'model-00002-of-00002.safetensors'), 'shard-2');
+      const fullFiles = [...files, 'model-00002-of-00002.safetensors'];
+      expect(
+        findIncompleteOnDiskReason({
+          outputDir: nemoDir,
+          surviving: fullFiles,
+          pruneList: [],
+          allRemotePaths: fullFiles,
+          enforceCertifiedShardMembership: true,
+        }),
+      ).toBeNull();
+      expect(isModelAlreadyDownloaded(nemoDir, fullFiles)).toBe(true);
+    }
+
+    // 2. Mistral-native NemoChonk (params.json + tekken.json) also enforces index precedence.
+    const nativeDir = makeTempDir('nemochonk-native-idx-prec-');
+    writeFileSync(join(nativeDir, 'params.json'), JSON.stringify({ dim: 64, n_layers: 2 }));
+    writeFileSync(join(nativeDir, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+    writeFileSync(join(nativeDir, 'model.safetensors'), 'single-file-weights');
+    writeFileSync(join(nativeDir, 'model.safetensors.index.json'), indexJson);
+    writeFileSync(join(nativeDir, 'model-00001-of-00002.safetensors'), 'shard-1');
+    const nativeFiles = [
+      'params.json',
+      'tekken.json',
+      'model.safetensors',
+      'model.safetensors.index.json',
+      'model-00001-of-00002.safetensors',
+    ];
+    expect(
+      findIncompleteOnDiskReason({
+        outputDir: nativeDir,
+        surviving: nativeFiles,
+        pruneList: [],
+        allRemotePaths: nativeFiles,
+        enforceCertifiedShardMembership: true,
+      }),
+    ).toContain('model-00002-of-00002.safetensors');
+    expect(isModelAlreadyDownloaded(nativeDir, nativeFiles)).toBe(false);
+
+    // 3. Standard single-file-first HF family (Qwen3) keeps the single-file override.
+    const qwenDir = makeTempDir('qwen3-single-overrides-idx-');
+    writeFileSync(join(qwenDir, 'config.json'), JSON.stringify({ model_type: 'qwen3' }));
+    writeFileSync(join(qwenDir, 'model.safetensors'), 'single-file-weights');
+    writeFileSync(join(qwenDir, 'model.safetensors.index.json'), indexJson);
+    const qwenFiles = ['config.json', 'model.safetensors', 'model.safetensors.index.json'];
+    expect(
+      findIncompleteOnDiskReason({
+        outputDir: qwenDir,
+        surviving: qwenFiles,
+        pruneList: [],
+        allRemotePaths: qwenFiles,
+        enforceCertifiedShardMembership: true,
+      }),
+    ).toBeNull();
+    expect(isModelAlreadyDownloaded(qwenDir, qwenFiles)).toBe(true);
+
+    // 4. End-to-end download verification rejects a NemoChonk repo shipping model.safetensors
+    //    alongside model.safetensors.index.json with a missing indexed shard (both preflight
+    //    with --complete and post-download verifyDownload without --complete).
+    const root = makeTempDir('nemochonk-idx-prec-e2e-');
+    const cacheDir = join(root, 'cache');
+    const fixturesDir = join(root, 'remote');
+    mkdirSync(fixturesDir, { recursive: true });
+    const remoteRevision = '9999999999999999999999999999999999999999';
+    const remoteContents: Record<string, string> = {
+      'config.json': JSON.stringify({ model_type: 'nemochonk' }),
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'model.safetensors': 'single-file-weights',
+      'model.safetensors.index.json': indexJson,
+      'model-00001-of-00002.safetensors': 'shard-1',
+    };
+    const remoteEntries = Object.entries(remoteContents).map(([path, body]) => {
+      writeFileSync(join(fixturesDir, path), body);
+      return { type: 'file' as const, path, size: Buffer.byteLength(body) };
+    });
+
+    mockModelInfo.mockResolvedValue({ sha: remoteRevision });
+    mockListFiles.mockImplementation(async function* () {
+      for (const entry of remoteEntries) yield entry;
+    });
+    mockDownloadFile.mockImplementation(async ({ path }: { path: string }) => {
+      const body = remoteContents[path];
+      return body === undefined ? undefined : new Blob([body]);
+    });
+    mockDownloadFileToCacheDir.mockImplementation(async ({ path }: { path: string }) => join(fixturesDir, path));
+
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${String(code)})`);
+    }) as never);
+
+    // Preflight (--complete) refuses before writing anything.
+    const completeOutDir = join(root, 'out-complete');
+    await expect(
+      runDownloadModel([
+        '-m',
+        'mistralai/NemoChonk-Mixed',
+        '-o',
+        completeOutDir,
+        '--cache-dir',
+        cacheDir,
+        '--complete',
+      ]),
+    ).rejects.toThrow(/model-00002-of-00002\.safetensors/);
+    expect(existsSync(completeOutDir)).toBe(false);
+    expect(mockDownloadFileToCacheDir).not.toHaveBeenCalled();
+
+    // Regular run (verifyDownload) refuses to certify and writes no completion marker.
+    const plainOutDir = join(root, 'out-plain');
+    await expect(
+      runDownloadModel(['-m', 'mistralai/NemoChonk-Mixed', '-o', plainOutDir, '--cache-dir', cacheDir]),
+    ).rejects.toThrow('process.exit(1)');
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errSpy.mock.calls.some((args) => String(args[0]).includes('model-00002-of-00002.safetensors'))).toBe(true);
+    expect(await readCompletion(plainOutDir)).toBeNull();
+  });
+
+  it('rejects --complete --glob selecting weights.safetensors alone when a shard index lists it alongside another shard', async () => {
+    const root = makeTempDir('nemochonk-weights-shard-member-');
+    const cacheDir = join(root, 'cache');
+    const remoteRevision = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    for (const indexFileName of ['consolidated.safetensors.index.json', 'model.safetensors.index.json'] as const) {
+      const fixturesDir = join(root, `remote-${indexFileName}`);
+      mkdirSync(fixturesDir, { recursive: true });
+
+      const otherShard =
+        indexFileName === 'consolidated.safetensors.index.json'
+          ? 'consolidated-00002-of-00002.safetensors'
+          : 'model-00002-of-00002.safetensors';
+      const indexJson = JSON.stringify({
+        weight_map: {
+          'tok_embeddings.weight': 'weights.safetensors',
+          'output.weight': otherShard,
+        },
+      });
+      const remoteContents: Record<string, string> = {
+        'config.json': JSON.stringify({ model_type: 'nemochonk' }),
+        'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+        [indexFileName]: indexJson,
+        'weights.safetensors': 'shard-1-named-weights',
+        [otherShard]: 'shard-2',
+      };
+      const remoteEntries = Object.entries(remoteContents).map(([path, body]) => {
+        writeFileSync(join(fixturesDir, path), body);
+        return { type: 'file' as const, path, size: Buffer.byteLength(body) };
+      });
+
+      mockModelInfo.mockResolvedValue({ sha: remoteRevision });
+      mockListFiles.mockImplementation(async function* () {
+        for (const entry of remoteEntries) yield entry;
+      });
+      mockDownloadFile.mockImplementation(async ({ path }: { path: string }) => {
+        const body = remoteContents[path];
+        return body === undefined ? undefined : new Blob([body]);
+      });
+      mockDownloadFileToCacheDir.mockImplementation(async ({ path }: { path: string }) => join(fixturesDir, path));
+
+      // Fresh --complete --glob weights.safetensors must refuse before writing anything.
+      const freshOutDir = join(root, `fresh-${indexFileName}`);
+      await expect(
+        runDownloadModel([
+          '-m',
+          'mistralai/NemoChonk-WeightsShard',
+          '-o',
+          freshOutDir,
+          '--cache-dir',
+          cacheDir,
+          '--glob',
+          'weights.safetensors',
+          '--complete',
+        ]),
+      ).rejects.toThrow(otherShard);
+      expect(existsSync(freshOutDir)).toBe(false);
+      expect(mockDownloadFileToCacheDir).not.toHaveBeenCalled();
+
+      // Post-download on-disk guard must also reject pruning the index + second shard to keep only weights.safetensors.
+      const onDiskDir = join(root, `ondisk-${indexFileName}`);
+      mkdirSync(onDiskDir, { recursive: true });
+      for (const [path, body] of Object.entries(remoteContents)) {
+        writeFileSync(join(onDiskDir, path), body);
+      }
+      expect(
+        findIncompleteOnDiskReason({
+          outputDir: onDiskDir,
+          surviving: ['config.json', 'tekken.json', 'weights.safetensors'],
+          pruneList: [indexFileName, otherShard],
+          allRemotePaths: Object.keys(remoteContents),
+          enforceCertifiedShardMembership: true,
+        }),
+      ).toContain(indexFileName);
+    }
+  });
+
+  it('prefers a complete consolidated.safetensors.index.json over a lower-priority incomplete model.safetensors.index.json for NemoChonk', async () => {
+    const root = makeTempDir('nemochonk-consolidated-precedence-');
+    const outDir = join(root, 'out');
+    const cacheDir = join(root, 'cache');
+    const fixturesDir = join(root, 'remote');
+    mkdirSync(fixturesDir, { recursive: true });
+
+    const remoteRevision = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const consolidatedIndex = JSON.stringify({
+      weight_map: {
+        'tok_embeddings.weight': 'consolidated-00001-of-00002.safetensors',
+        'output.weight': 'consolidated-00002-of-00002.safetensors',
+      },
+    });
+    const incompleteModelIndex = JSON.stringify({
+      weight_map: {
+        'tok_embeddings.weight': 'model-00001-of-00002.safetensors',
+        'output.weight': 'model-00002-of-00002.safetensors',
+      },
+    });
+    const remoteContents: Record<string, string> = {
+      'config.json': JSON.stringify({ model_type: 'nemochonk' }),
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'consolidated.safetensors.index.json': consolidatedIndex,
+      'consolidated-00001-of-00002.safetensors': 'consolidated-shard-1',
+      'consolidated-00002-of-00002.safetensors': 'consolidated-shard-2',
+      'model.safetensors.index.json': incompleteModelIndex,
+      'model-00001-of-00002.safetensors': 'hf-shard-1',
+    };
+    const remoteEntries = Object.entries(remoteContents).map(([path, body]) => {
+      writeFileSync(join(fixturesDir, path), body);
+      return { type: 'file' as const, path, size: Buffer.byteLength(body) };
+    });
+
+    mockModelInfo.mockResolvedValue({ sha: remoteRevision });
+    mockListFiles.mockImplementation(async function* () {
+      for (const entry of remoteEntries) yield entry;
+    });
+    mockDownloadFile.mockImplementation(async ({ path }: { path: string }) => {
+      const body = remoteContents[path];
+      return body === undefined ? undefined : new Blob([body]);
+    });
+    mockDownloadFileToCacheDir.mockImplementation(async ({ path }: { path: string }) => join(fixturesDir, path));
+
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((code) => {
+      throw new Error(`unexpected process.exit(${String(code)})`);
+    });
+
+    // End-to-end --complete download exercises preflight, verifyDownload, and finalizeSync (findIncompleteOnDiskReason).
+    await runDownloadModel([
+      '-m',
+      'mistralai/NemoChonk-DualIndex',
+      '-o',
+      outDir,
+      '--cache-dir',
+      cacheDir,
+      '--complete',
+    ]);
+
+    expect(exitSpy).not.toHaveBeenCalled();
+    expect(errSpy).not.toHaveBeenCalled();
+    const completion = await readCompletion(outDir);
+    expect(completion?.scope).toBe('full');
+    expect(completion?.revision).toBe(remoteRevision);
+
+    // Direct on-disk and local-completeness checks agree with the native loader and discovery.
+    const allFiles = Object.keys(remoteContents);
+    expect(
+      findIncompleteOnDiskReason({
+        outputDir: outDir,
+        surviving: allFiles,
+        pruneList: [],
+        allRemotePaths: allFiles,
+        enforceCertifiedShardMembership: true,
+      }),
+    ).toBeNull();
+    expect(isModelAlreadyDownloaded(outDir, allFiles)).toBe(true);
+  });
 });

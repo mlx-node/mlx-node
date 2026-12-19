@@ -416,6 +416,23 @@ int32_t mlx_max_recommended_working_set_size(uint64_t* out_value) {
 #endif
 }
 
+mlx_array* mlx_array_from_metal_buffer_view_with_deleter(
+    void* metal_buffer_ptr,
+    const int64_t* dims,
+    size_t ndim,
+    int32_t dtype_code,
+    void (*release_cb)(void*),
+    void* release_ctx) {
+  (void)metal_buffer_ptr;
+  (void)dims;
+  (void)ndim;
+  (void)dtype_code;
+  if (release_cb != nullptr) {
+    release_cb(release_ctx);
+  }
+  return nullptr;
+}
+
 mlx_array* mlx_array_from_metal_buffer_view(
     void* metal_buffer_ptr,
     const int64_t* dims,

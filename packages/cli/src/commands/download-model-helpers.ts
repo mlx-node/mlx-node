@@ -1,4 +1,14 @@
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
@@ -402,6 +412,16 @@ function readBoundedRegularTextSync(filePath: string, maxBytes: number): string 
   }
 }
 
+/** Whether `filePath` exists as a directory entry (including dangling symlinks, matching `symlink_metadata`). */
+export function isPathOccupiedSync(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Whether `filePath` resolves to a regular file with at least one byte. */
 export function isNonEmptyRegularFile(filePath: string): boolean {
   try {
@@ -506,10 +526,33 @@ export function findMissingUnindexedSplitShards(
   return missing;
 }
 
+const SAFETENSORS_INDEX_PRECEDENCE_FAMILIES = new Set<string>([
+  'nemochonk',
+  'qwen4_exp',
+  'jina_reranker',
+  'xlm_roberta_reranker',
+]);
+
 /** Whether a parsed `config.json` or `params.json` identifies the Mistral 5 / NemoChonk family. */
 export function isNemoChonkConfig(config: unknown): boolean {
   try {
     return matchFamily('<config>', config, { allowNullishDefault: false }) === 'nemochonk';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a parsed `config.json` or `params.json` identifies a family whose
+ * native loader resolves `model.safetensors.index.json` before considering a
+ * single-file `model.safetensors` / `weights.safetensors`:
+ * - `nemochonk` (`models/nemochonk/weights.rs::discover_safetensors_shards`)
+ * - `qwen4_exp` (`models/qwen4_exp/weights/mod.rs`)
+ * - `jina_reranker` / `xlm_roberta_reranker` (`models/rerank_checkpoint.rs`)
+ */
+export function hasIndexPrecedenceConfig(config: unknown): boolean {
+  try {
+    return SAFETENSORS_INDEX_PRECEDENCE_FAMILIES.has(matchFamily('<config>', config, { allowNullishDefault: false }));
   } catch {
     return false;
   }
@@ -553,6 +596,31 @@ export function requiresTekkenTokenizer(outputDir: string, fileSet?: ReadonlySet
     if (hasParams) {
       const paramsConfig = readJsonConfigObjectSync(outputDir, 'params.json');
       if (paramsConfig !== undefined && isNemoChonkConfig(paramsConfig)) return true;
+    }
+    return false;
+  }
+  return hasParams;
+}
+
+/**
+ * Whether `outputDir` identifies a checkpoint whose native loader gives
+ * `model.safetensors.index.json` precedence over single-file weights
+ * (`model.safetensors` / `weights.safetensors`), rather than letting a single
+ * weight file override an existing shard index.
+ */
+export function prefersSafetensorsIndexOverSingleFile(
+  outputDir: string,
+  fileSet?: ReadonlySet<string>,
+  remoteConfig?: unknown,
+): boolean {
+  const hasHfConfig = fileSet ? fileSet.has('config.json') : existsSync(join(outputDir, 'config.json'));
+  const hasParams = fileSet ? fileSet.has('params.json') : existsSync(join(outputDir, 'params.json'));
+  if (hasHfConfig) {
+    const hfConfig = remoteConfig !== undefined ? remoteConfig : readJsonConfigObjectSync(outputDir, 'config.json');
+    if (hfConfig !== undefined && hasIndexPrecedenceConfig(hfConfig)) return true;
+    if (hasParams) {
+      const paramsConfig = readJsonConfigObjectSync(outputDir, 'params.json');
+      if (paramsConfig !== undefined && hasIndexPrecedenceConfig(paramsConfig)) return true;
     }
     return false;
   }
@@ -612,6 +680,23 @@ export function isModelAlreadyDownloaded(
   // before any single file; verify every referenced shard whenever it is present.
   if (fileSet.has('consolidated.safetensors.index.json')) {
     const shards = readSafetensorsIndexShards(outputDir, 'consolidated.safetensors.index.json');
+    if (shards === null) return false;
+    for (const shard of shards) {
+      if (excludedPaths.has(shard) || !isNonEmptyRegularFile(join(outputDir, shard))) return false;
+    }
+    return true;
+  }
+
+  // Families whose loaders resolve `model.safetensors.index.json` before
+  // single-file weights (NemoChonk, Qwen4Exp, rerankers) must validate the
+  // index whenever present rather than letting `model.safetensors` /
+  // `weights.safetensors` mask missing indexed shards.
+  const indexTakesPrecedence =
+    configFile === 'params.json' ||
+    hasIndexPrecedenceConfig(parsedConfig) ||
+    (fileSet.has('params.json') && hasIndexPrecedenceConfig(readJsonConfigObjectSync(outputDir, 'params.json')));
+  if (indexTakesPrecedence && fileSet.has('model.safetensors.index.json')) {
+    const shards = readSafetensorsIndexShards(outputDir, 'model.safetensors.index.json');
     if (shards === null) return false;
     for (const shard of shards) {
       if (excludedPaths.has(shard) || !isNonEmptyRegularFile(join(outputDir, shard))) return false;

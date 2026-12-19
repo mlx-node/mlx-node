@@ -917,6 +917,24 @@ unsafe extern "C-unwind" {
         dtype_code: i32,
     ) -> *mut mlx_array;
 
+    // Same as `mlx_array_from_metal_buffer_view`, plus an optional
+    // final-release callback (`release_cb(release_ctx)`).
+    //
+    // Unconditional ownership contract: when `release_cb` is `Some(f)`, C++
+    // takes ownership of `release_ctx` immediately and guarantees calling
+    // `f(release_ctx)` exactly once — either immediately before returning null
+    // on any failure/unsupported build, or in the returned array's final
+    // `allocator::Data` deleter strictly after `MTL::Buffer::release()`.
+    // Callers must NOT also reclaim `release_ctx` when this returns null.
+    pub fn mlx_array_from_metal_buffer_view_with_deleter(
+        metal_buffer_ptr: *mut std::ffi::c_void,
+        dims: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        release_cb: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+        release_ctx: *mut std::ffi::c_void,
+    ) -> *mut mlx_array;
+
     /// Segmented attention over INT8 K/V rows with one fp32 scale per
     /// (token, head): `*_k` / `*_v` int8 `[B, Hkv, n, 256]`, `*_ks` / `*_vs`
     /// float32 `[B, Hkv, n]` (token stride 1). Never falls back to the
