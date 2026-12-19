@@ -3,11 +3,36 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { compareReleaseTags, MLX_AGENT_MIN_RELEASE, readAgentTag } from '../../agent/src/binary.js';
 import { brokenAppImports } from './app-imports.js';
 import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
 import { checkPreloads, PayloadError } from './payload.js';
 
 export const WINDOWS_ADDON = 'mlx-core.win32-arm64-msvc.node';
+
+/**
+ * The bundled agent and its release tag in `resources/native`, where `probeAgentInstall` (`@mlx-node/agent/binary`)
+ * looks. Always required: a Microsoft Store build may not download an agent, so without them it has none. The app
+ * refuses an agent below `MLX_AGENT_MIN_RELEASE`, so the package does too.
+ */
+export const WINDOWS_AGENT = 'mlx-agent.exe';
+export const WINDOWS_AGENT_FILES = [WINDOWS_AGENT, `${WINDOWS_AGENT}.tag`] as const;
+
+function assertWindowsAgent(dir: string, remedy: string): void {
+  for (const file of WINDOWS_AGENT_FILES) {
+    const path = join(dir, file);
+    if (!existsSync(path) || statSync(path).size === 0) {
+      throw new PayloadError(`Missing or empty bundled agent file: ${path}`, remedy);
+    }
+  }
+  const tag = readAgentTag(join(dir, WINDOWS_AGENT)) ?? '';
+  if (compareReleaseTags(tag, MLX_AGENT_MIN_RELEASE) < 0) {
+    throw new PayloadError(
+      `The bundled agent is "${tag}", but the app needs ${MLX_AGENT_MIN_RELEASE} or later`,
+      remedy,
+    );
+  }
+}
 
 /** Bundle entries, kept packages and the Windows ARM64 native addons inside a staged Windows ARM64 app. */
 export const WINDOWS_APP_RUNTIME_FILES = [
@@ -164,6 +189,8 @@ export interface WindowsPayloadSource {
   runtimeFiles: string[];
   /** The CUDA toolkit's `include`; only {@link WINDOWS_NVRTC_RUNTIME_HEADERS} are shipped from it. */
   cudaIncludeDir: string;
+  /** Holds {@link WINDOWS_AGENT_FILES}, as `fetch-agent.ts` writes them. */
+  agentDir: string;
   wwwRoot: string;
   appDir: string;
 }
@@ -254,7 +281,10 @@ export function resolveWindowsPayload(repoRoot: string, env: NodeJS.ProcessEnv =
   }
   checkPreloads(appDir);
 
-  return { nativeDir, runtimeFiles, cudaIncludeDir, wwwRoot, appDir };
+  const agentDir = join(appDir, 'out', 'agent');
+  assertWindowsAgent(agentDir, 'yarn oxnode packages/desktop/scripts/fetch-agent.ts');
+
+  return { nativeDir, runtimeFiles, cudaIncludeDir, agentDir, wwwRoot, appDir };
 }
 
 /** Read back the version and native payload from the directory produced by Electron Packager. */
@@ -281,6 +311,7 @@ export function readPackagedWindowsApp(appPath: string): { version: string; runt
     if (statSync(path).size === 0) throw new PayloadError(`Packaged runtime file is empty: ${path}`, 'repackage');
   }
   assertNvrtcBundledHeaders(nativeDir, runtimeFiles);
+  assertWindowsAgent(nativeDir, 'repackage');
   const includeDir = join(nativeDir, 'include');
   for (const header of [
     ...WINDOWS_NVRTC_RUNTIME_HEADERS,

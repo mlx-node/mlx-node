@@ -201,11 +201,11 @@ describe('launchFromProbe', () => {
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.4.3' })).toEqual({
       failure: 'agent-too-old',
     });
-    expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.5.0' })).toEqual({
+    expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.5.2' })).toEqual({
       command: '/m',
       args: ['--disable-web-search', 'agent', '--no-leader', 'stdio'],
       source: 'managed',
-      tag: 'mlx-agent-v0.5.0',
+      tag: 'mlx-agent-v0.5.2',
       versionVerified: true,
     });
     expect(launchFromProbe({ source: 'env', path: '/e' })).toMatchObject({

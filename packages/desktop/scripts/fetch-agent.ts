@@ -1,6 +1,6 @@
 /**
- * Download the prebuilt `mlx-agent` release binary into `out/agent/mlx-agent`,
- * where package.ts stages it into `Contents/Resources/native/`.
+ * Download the prebuilt `mlx-agent` release binary into `out/agent/mlx-agent`
+ * (`mlx-agent.exe` on Windows), where the package scripts take it from.
  *
  *   yarn oxnode packages/desktop/scripts/fetch-agent.ts
  *
@@ -13,18 +13,21 @@
 
 import { chmodSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..');
 // `dist` — this script runs after `yarn build`, and the source condition does
-// not apply to the release scripts' oxnode invocation.
+// not apply to the release scripts' oxnode invocation. A file URL, because
+// Windows refuses to import a `D:\` path.
 const { downloadAgentBinary } = await import(
-  join(REPO_ROOT, 'packages', 'cli', 'dist', 'commands', 'agent', 'grok-build.js')
+  pathToFileURL(join(REPO_ROOT, 'packages', 'cli', 'dist', 'commands', 'agent', 'grok-build.js')).href
 );
-const { agentTagFromBinPath } = await import(join(REPO_ROOT, 'packages', 'agent', 'dist', 'binary.js'));
+const { agentBinName, agentTagFromBinPath } = await import(
+  pathToFileURL(join(REPO_ROOT, 'packages', 'agent', 'dist', 'binary.js')).href
+);
 
-const dest = join(HERE, '..', 'out', 'agent', 'mlx-agent');
+const dest = join(HERE, '..', 'out', 'agent', agentBinName());
 mkdirSync(dirname(dest), { recursive: true });
 // dest is the managed base path: the binary lands at the sibling
 // `mlx-agent-v<tag>` file the `.tag` pointer names. No explicit tag — the

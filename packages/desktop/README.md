@@ -125,7 +125,7 @@ The [desktop release workflow](../../.github/workflows/desktop-release.yml) prod
   its sandbox, and removes it. Both run in a dry run from any branch.
 - `latest-linux-arm64.yml` with the `.deb` version, size/hash, and rollout percentage.
 - `Portato-<version>-win32-arm64-setup.exe`, a per-user Windows ARM64 NSIS
-  installer (installs `Portato.exe`, the native addon, CUDA/cuDNN/OpenBLAS DLLs,
+  installer (installs `Portato.exe`, the native addon, the bundled agent, CUDA/cuDNN/OpenBLAS DLLs,
   and MLX's CCCL, CuTe and CUTLASS headers with `cuda_runtime.h` and
   `cuda_runtime_api.h` to `%LOCALAPPDATA%\Programs\Portato` with Start Menu and
   Desktop shortcuts and Add/Remove Programs registration; supports `/S` silent
@@ -179,7 +179,10 @@ To submit a release to the Microsoft Store:
 
 When running inside a Store MSIX container (`process.windowsStore === true`), the app
 disables in-app auto-updates, hides update menu items, and disables external `mlx agent`
-binary downloads/updates so updates flow exclusively through the Microsoft Store.
+binary downloads/updates so updates flow exclusively through the Microsoft Store. The package
+ships the agent itself (`resources/native/mlx-agent.exe` and its `.tag`, written by
+`scripts/fetch-agent.ts` before `package:windows`), and packaging fails without it. An older
+agent in `~/.mlx-node/bin` from another install does not replace it: the newer one runs.
 
 ## WinGet (Windows Package Manager)
 

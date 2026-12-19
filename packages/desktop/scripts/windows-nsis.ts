@@ -34,6 +34,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { APP_ID, APP_NAME, APP_PUBLISHER } from '../src/app-name.js';
 import { PayloadError } from './payload.js';
 import { assertSemver, ReleaseVersionError, versionFromWindowsInstallerPath } from './release-version.js';
+import { WINDOWS_AGENT } from './windows-payload.js';
 
 /** Hard 32-bit signed offset ceiling of NSIS 3.x installers (2 GiB - 1 byte). */
 export const NSIS_MAX_INSTALLER_BYTES = 2 * 1024 * 1024 * 1024 - 1;
@@ -74,8 +75,10 @@ function removeStageDirBestEffort(stageDir: string): void {
 
 /**
  * Compact PowerShell script (passed via `-EncodedCommand` with `$env:PI` = `$INSTDIR`
- * and `$env:PE` = `${APP_EXE}`) that exits 42 iff at least one running instance of
- * the target executable resides inside `$INSTDIR`, or exits 43 when none do.
+ * and `$env:PF` = `Name='${APP_EXE}' OR Name='${AGENT_EXE}'`) that exits 42 iff at least
+ * one running instance of either executable resides inside `$INSTDIR`, or exits 43 when
+ * none do. The agent can outlive the app that started it, and Windows cannot replace a
+ * running binary.
  * Uses `-EA Stop` and non-1 sentinel codes so PowerShell's default error code `1`
  * can never be mistaken for "not running".
  * Kept compact so the full `nsExec::Exec` argument stays well below stock NSIS's
@@ -83,15 +86,15 @@ function removeStageDirBestEffort(stageDir: string): void {
  * (`StartsWith($d, 5)` uses `[StringComparison]::OrdinalIgnoreCase`.)
  */
 export const PS_CHECK_RUNNING_SCRIPT =
-  "if(!$env:PI){exit 43};$d=[IO.Path]::GetFullPath($env:PI).TrimEnd('\\')+'\\';if(@(gcim Win32_Process -EA Stop -f \"Name='$env:PE'\"|?{$_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($d,5)})){exit 42};exit 43";
+  "if(!$env:PI){exit 43};$d=[IO.Path]::GetFullPath($env:PI).TrimEnd('\\')+'\\';if(@(gcim Win32_Process -EA Stop -f $env:PF|?{$_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($d,5)})){exit 42};exit 43";
 
 /**
  * Compact PowerShell script (passed via `-EncodedCommand`) that terminates only
- * the PIDs (and their child trees) of `$env:PE` running from `$env:PI`.
+ * the PIDs (and their child trees) that match `$env:PF` and run from `$env:PI`.
  * Kept compact so the full `nsExec::Exec` argument stays well below 1,024 chars.
  */
 export const PS_KILL_RUNNING_SCRIPT =
-  "if(!$env:PI){exit 0};$d=[IO.Path]::GetFullPath($env:PI).TrimEnd('\\')+'\\';gcim Win32_Process -f \"Name='$env:PE'\"|?{$_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($d,5)}|%{taskkill /F /PID $_.ProcessId /T}";
+  "if(!$env:PI){exit 0};$d=[IO.Path]::GetFullPath($env:PI).TrimEnd('\\')+'\\';gcim Win32_Process -f $env:PF|?{$_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath).StartsWith($d,5)}|%{taskkill /F /PID $_.ProcessId /T}";
 
 const PS_CHECK_RUNNING_B64 = Buffer.from(PS_CHECK_RUNNING_SCRIPT, 'utf16le').toString('base64');
 const PS_KILL_RUNNING_B64 = Buffer.from(PS_KILL_RUNNING_SCRIPT, 'utf16le').toString('base64');
@@ -455,6 +458,7 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
     '',
     `!define APP_NAME "${escapeNsisString(APP_NAME)}"`,
     `!define APP_EXE "${escapeNsisString(WINDOWS_EXECUTABLE_NAME)}"`,
+    `!define AGENT_EXE "${escapeNsisString(WINDOWS_AGENT)}"`,
     ...(hasInstallSection ? [`!define LEGACY_APP_EXE "${escapeNsisString(LEGACY_WINDOWS_EXECUTABLE_NAME)}"`] : []),
     `!define APP_ID "${escapeNsisString(APP_ID)}"`,
     `!define APP_PUBLISHER "${escapeNsisString(publisher)}"`,
@@ -520,12 +524,12 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
 
   lines.push(
     '',
-    '; Stop only Portato.exe processes whose ExecutablePath resides inside $INSTDIR',
+    '; Stop only Portato.exe and mlx-agent.exe processes whose ExecutablePath resides inside $INSTDIR',
     '; so installing or uninstalling standalone Portato never touches a Microsoft Store copy.',
     '; EncodedCommand arguments are kept well under stock NSIS 1,024-char string limits.',
     '!macro StopRunningApp LABEL_TAG',
     '  System::Call \'Kernel32::SetEnvironmentVariable(t "PI", t "$INSTDIR")\'',
-    '  System::Call \'Kernel32::SetEnvironmentVariable(t "PE", t "${APP_EXE}")\'',
+    '  System::Call `Kernel32::SetEnvironmentVariable(t "PF", t "Name=\'${APP_EXE}\' OR Name=\'${AGENT_EXE}\'")`',
     `  nsExec::Exec '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoP -NonI -EP Bypass -Enc ${PS_CHECK_RUNNING_B64}'`,
     '  Pop $0',
     '  ${If} $0 == 42',

@@ -15,6 +15,7 @@ import { msixPackageVersion } from './release-version.js';
 import {
   WINDOWS_APP_RUNTIME_DIRS,
   WINDOWS_APP_RUNTIME_FILES,
+  WINDOWS_AGENT_FILES,
   WINDOWS_NVRTC_RUNTIME_HEADERS,
 } from './windows-payload.js';
 
@@ -744,6 +745,7 @@ export function missingWindowsMsixEntries(
     ...WINDOWS_APP_RUNTIME_FILES.map((file) => `app/resources/app/${file}`),
     ...appFiles.map((file) => `app/resources/app/${file}`),
     ...runtimeFiles.map((file) => `app/resources/native/${file}`),
+    ...WINDOWS_AGENT_FILES.map((file) => `app/resources/native/${file}`),
     ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
   ]);

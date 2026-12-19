@@ -5,8 +5,10 @@
  *   yarn workspace @mlx-node/desktop package:windows --app-version 0.0.25
  *   yarn workspace @mlx-node/desktop package:windows --app-version 0.0.25 --skip-msix
  *
- * The installer installs Portato.exe, the bundled app, the native addon,
- * every CUDA/cuDNN/OpenBLAS runtime DLL, and MLX's NVRTC header trees (plus
+ * `fetch-agent.ts` must run first: it writes the agent the package ships.
+ *
+ * The installer installs Portato.exe, the bundled app, the native addon, the
+ * agent, every CUDA/cuDNN/OpenBLAS runtime DLL, and MLX's NVRTC header trees (plus
  * `cuda_runtime.h` and `cuda_runtime_api.h`) to `%LOCALAPPDATA%\Programs\Portato`.
  * The other CUDA headers are NVRTC's bundled ones, which the addon installs
  * per user under `~\.cache\mlx-node\nvrtc-headers`.
@@ -42,13 +44,15 @@ import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-clien
 import { PayloadError } from './payload.js';
 import { assertSemver, ReleaseVersionError, windowsInstallerFileName, windowsMsixFileName } from './release-version.js';
 import { describeStage, stageApp } from './stage-app.js';
-import { verifyPackagedNativeRuntime } from './verify-cli.js';
+import { verifyPackagedAgent, verifyPackagedNativeRuntime } from './verify-cli.js';
 import { buildWindowsMsix, type BuildWindowsMsixResult, verifyWindowsMsix } from './windows-msix.js';
 import { buildWindowsInstaller, buildWindowsUninstaller, WINDOWS_EXECUTABLE_NAME } from './windows-nsis.js';
 import {
   assertWindowsAppRuntimeAssets,
   readPackagedWindowsApp,
   resolveWindowsPayload,
+  WINDOWS_AGENT,
+  WINDOWS_AGENT_FILES,
   WINDOWS_NVRTC_HEADER_TREES,
   WINDOWS_NVRTC_RUNTIME_HEADERS,
 } from './windows-payload.js';
@@ -173,6 +177,9 @@ async function packageApp(appVersion: string, iconPath: string): Promise<string>
   mkdirSync(stagedNative, { recursive: true });
   for (const file of payload.runtimeFiles) {
     cpSync(join(payload.nativeDir, file), join(stagedNative, file));
+  }
+  for (const file of WINDOWS_AGENT_FILES) {
+    cpSync(join(payload.agentDir, file), join(stagedNative, file));
   }
 
   // MLX's own header trees plus the two toolkit headers NVRTC's bundle lacks. The other CUDA headers are NVRTC's
@@ -301,6 +308,8 @@ async function main(): Promise<void> {
       platform: 'win32',
     });
     console.log('packaged Windows native runtime verified (Keyring, Canvas, pdfjs-dist, Clairic PDF)');
+    const agent = verifyPackagedAgent(join(appPath, 'resources', 'native', WINDOWS_AGENT), tempHome, 'win32');
+    console.log(`packaged Windows agent verified (${agent})`);
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
   }

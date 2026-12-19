@@ -236,6 +236,15 @@ describe('renderNsisScript', () => {
     expect(PS_CHECK_RUNNING_SCRIPT).toContain('StartsWith($d,5)');
     expect(PS_KILL_RUNNING_SCRIPT).toContain('/F /PID $_.ProcessId /T');
     expect(PS_KILL_RUNNING_SCRIPT).not.toContain('/IM');
+    // Both scripts take their process names from $env:PF, so StopRunningApp must set it before the first check.
+    const stopMacro = script.slice(script.indexOf('!macro StopRunningApp'));
+    expect(stopMacro).toContain('t "PF", t "Name=\'${APP_EXE}\' OR Name=\'${AGENT_EXE}\'"');
+    expect(stopMacro.indexOf('t "PF"')).toBeLessThan(
+      stopMacro.indexOf(Buffer.from(PS_CHECK_RUNNING_SCRIPT, 'utf16le').toString('base64')),
+    );
+    expect(script).toContain('!define AGENT_EXE "mlx-agent.exe"');
+    expect(PS_CHECK_RUNNING_SCRIPT).toContain('-f $env:PF|');
+    expect(PS_KILL_RUNNING_SCRIPT).toContain('-f $env:PF|');
 
     // Verify install-only other-standalone detection scopes to the current Windows session,
     // excludes $INSTDIR and Microsoft Store WindowsApps copies, handles legacy mlx-node.exe +
