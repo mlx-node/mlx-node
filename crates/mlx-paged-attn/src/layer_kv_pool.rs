@@ -1340,9 +1340,41 @@ struct PoolInner {
     /// Diagnostic breakdown from the most recent `grow_to`:
     /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
     last_grow_stats: (u32, f64, f64, f64, u64),
+    /// Declared after `layers` so Metal buffers release before their bytes
+    /// are subtracted from `LIVE_KV_POOL_BYTES` on Drop.
+    live_bytes: crate::live_pool_bytes::KvPoolBytesGuard,
+}
+
+#[cfg(target_os = "macos")]
+impl PoolInner {
+    fn new(layers: Vec<LayerPlanes>, num_blocks: u32) -> Self {
+        let resident_bytes = Self::layers_resident_bytes(&layers);
+        Self {
+            layers,
+            num_blocks,
+            last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+            live_bytes: crate::live_pool_bytes::KvPoolBytesGuard::new(resident_bytes),
+        }
+    }
+
+    fn layers_resident_bytes(layers: &[LayerPlanes]) -> u64 {
+        layers
+            .iter()
+            .fold(0u64, |total, layer| total.saturating_add(layer.length()))
+    }
+
+    fn sync_live_bytes(&mut self) {
+        let resident_bytes = Self::layers_resident_bytes(&self.layers);
+        self.live_bytes.update(resident_bytes);
+    }
 }
 
 /// The swappable half of a CUDA [`LayerKVPool`], mirroring [`PoolInner`].
+///
+/// Both CUDA VMM planes (`mlx_cuda_kv_vmm_live_bytes()`) and legacy CUDA planes
+/// (`mlx_cuda_kv_legacy_live_bytes()`) are accounted directly in C++ at the
+/// allocation / final-deleter boundary so retained external views stay counted
+/// across resize and pool drop with zero duplicate Rust `KvPoolBytesGuard`.
 #[cfg(not(target_os = "macos"))]
 struct CudaPoolInner {
     /// Indexed by `layer_idx`.
@@ -1358,6 +1390,18 @@ struct CudaPoolInner {
     /// Diagnostic breakdown from the most recent `grow_to`:
     /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
     last_grow_stats: (u32, f64, f64, f64, u64),
+}
+
+#[cfg(not(target_os = "macos"))]
+impl CudaPoolInner {
+    fn new(layers: Vec<CudaLayerPlanes>, num_blocks: u32) -> Self {
+        Self {
+            layers,
+            num_blocks,
+            dirty_tail_after_shrink: false,
+            last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+        }
+    }
 }
 
 impl LayerKVPool {
@@ -2013,11 +2057,7 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(PoolInner {
-                    layers,
-                    num_blocks,
-                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-                }),
+                inner: RwLock::new(PoolInner::new(layers, num_blocks)),
                 restore_staging: std::sync::Mutex::new(None),
                 residency: std::sync::OnceLock::new(),
             })
@@ -2060,12 +2100,7 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner {
-                    layers,
-                    num_blocks,
-                    dirty_tail_after_shrink: false,
-                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-                }),
+                inner: RwLock::new(CudaPoolInner::new(layers, num_blocks)),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -2216,11 +2251,7 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(PoolInner {
-                    layers,
-                    num_blocks,
-                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-                }),
+                inner: RwLock::new(PoolInner::new(layers, num_blocks)),
                 restore_staging: std::sync::Mutex::new(None),
                 residency: std::sync::OnceLock::new(),
             })
@@ -2281,12 +2312,7 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner {
-                    layers,
-                    num_blocks,
-                    dirty_tail_after_shrink: false,
-                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-                }),
+                inner: RwLock::new(CudaPoolInner::new(layers, num_blocks)),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -2351,11 +2377,7 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(PoolInner {
-                    layers: Vec::new(),
-                    num_blocks,
-                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-                }),
+                inner: RwLock::new(PoolInner::new(Vec::new(), num_blocks)),
                 restore_staging: std::sync::Mutex::new(None),
                 residency: std::sync::OnceLock::new(),
             })
@@ -2373,12 +2395,7 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner {
-                    layers: Vec::new(),
-                    num_blocks,
-                    dirty_tail_after_shrink: false,
-                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
-                }),
+                inner: RwLock::new(CudaPoolInner::new(Vec::new(), num_blocks)),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -2508,6 +2525,7 @@ impl LayerKVPool {
             for (layer, replacement) in staged.drain(..) {
                 inner.layers[layer] = replacement;
             }
+            inner.sync_live_bytes();
             *swapped = true;
             Ok(())
         };
@@ -8585,6 +8603,73 @@ mod tests {
         assert_eq!(bridge_dtype_code(MetalDtype::BFloat16).unwrap(), 3);
         assert!(bridge_dtype_code(MetalDtype::Float32).is_err());
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn validation_only_pool_tracks_zero_live_bytes() {
+        let pool = LayerKVPool::new_for_validation_only(base_config(4), 8, 4, MetalDtype::Float16)
+            .expect("validation-only pool");
+        assert_eq!(pool.resident_bytes(), 0);
+        assert_eq!(pool.inner_read().live_bytes.tracked(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_bytes_guard_tracks_partial_resize_failures_and_retries() {
+        const LAYERS: u32 = 4;
+        const INITIAL: u32 = 4;
+        const MID: u32 = 8;
+        const MAX: u32 = 16;
+
+        let pool = match LayerKVPool::new(base_config(LAYERS), INITIAL, MAX, MetalDtype::Float16) {
+            Ok(p) => p,
+            Err(e) if e.contains("No Metal device") => return,
+            Err(e) => panic!("unexpected LayerKVPool::new failure: {e}"),
+        };
+
+        let initial_bytes = pool.resident_bytes();
+        assert!(initial_bytes > 0);
+        assert_eq!(pool.inner_read().live_bytes.tracked(), initial_bytes);
+
+        // No-op grow (same size / above max) leaves tracked bytes unchanged.
+        assert!(!pool.grow_to(INITIAL).unwrap());
+        assert!(!pool.grow_to(MAX + 1).unwrap());
+        assert_eq!(pool.inner_read().live_bytes.tracked(), initial_bytes);
+
+        // Partial grow failure at layer 2: layers 0..2 swapped, layers 2..4 unchanged.
+        GROW_FAIL_AT_LAYER.with(|cell| cell.set(Some(2)));
+        let grow_err = pool.grow_to(MAX);
+        GROW_FAIL_AT_LAYER.with(|cell| cell.set(None));
+        assert!(grow_err.is_err());
+        let partial_grow_bytes = pool.resident_bytes();
+        assert!(partial_grow_bytes > initial_bytes);
+        assert_eq!(pool.inner_read().live_bytes.tracked(), partial_grow_bytes);
+
+        // Retry grow completes remaining layers.
+        assert!(pool.grow_to(MAX).unwrap());
+        let full_grow_bytes = pool.resident_bytes();
+        assert!(full_grow_bytes > partial_grow_bytes);
+        assert_eq!(pool.inner_read().live_bytes.tracked(), full_grow_bytes);
+
+        // Partial shrink failure at layer 2: layers 0..2 shrunk, layers 2..4 still large.
+        SHRINK_FAIL_AT_LAYER.with(|cell| cell.set(Some(2)));
+        let shrink_err = pool.shrink_to(MID);
+        SHRINK_FAIL_AT_LAYER.with(|cell| cell.set(None));
+        assert!(shrink_err.is_err());
+        let partial_shrink_bytes = pool.resident_bytes();
+        assert!(partial_shrink_bytes < full_grow_bytes);
+        assert_eq!(pool.inner_read().live_bytes.tracked(), partial_shrink_bytes);
+
+        // Retry shrink completes remaining layers.
+        assert!(pool.shrink_to(MID).unwrap());
+        let mid_bytes = pool.resident_bytes();
+        assert!(mid_bytes < partial_shrink_bytes);
+        assert_eq!(pool.inner_read().live_bytes.tracked(), mid_bytes);
+
+        // Invalid shrink to 0 returns Err without changing tracked bytes.
+        assert!(pool.shrink_to(0).is_err());
+        assert_eq!(pool.inner_read().live_bytes.tracked(), mid_bytes);
+    }
 }
 
 /// Measurement-only harness (temporary, `#[ignore]`d, not part of any gate).
@@ -11540,12 +11625,14 @@ mod cuda_tests {
         let boundary_blocks = (gran / per_plane_block) as u32;
         let max_blocks = boundary_blocks * 2;
         let cfg = vllm_config(4, 32, 4, 256);
+        let baseline_live = crate::live_kv_pool_bytes();
         let pool = LayerKVPool::new(cfg, boundary_blocks, max_blocks, MetalDtype::BFloat16)
             .expect("vmm pool");
         assert!(pool.is_zero_copy_resizable());
         assert!(pool.has_vmm_planes());
         assert_eq!(pool.total_bytes(), 8 * gran);
         assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert_eq!(crate::live_kv_pool_bytes(), baseline_live + 8 * gran);
 
         // Growing by 1 block crosses the `gran` boundary on all 8 planes:
         // logical delta = 8 * 64 KiB = 512 KiB, physical delta = 8 * gran (16 MiB).
@@ -11558,6 +11645,7 @@ mod cuda_tests {
 
         assert!(pool.grow_to(boundary_blocks + 1).unwrap());
         assert_eq!(pool.resident_bytes(), 16 * gran);
+        assert_eq!(crate::live_kv_pool_bytes(), baseline_live + 16 * gran);
         assert_eq!(
             pool.total_bytes(),
             8 * gran + logical_1blk_delta,
@@ -11578,19 +11666,148 @@ mod cuda_tests {
         assert!(pool.shrink_to(boundary_blocks / 2).unwrap());
         assert_eq!(pool.resident_bytes(), 9 * gran);
         assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + 9 * gran,
+            "live_kv_pool_bytes must include retained VMM tail granule while old view lives"
+        );
+        assert_eq!(
             pool.projected_grow_delta_bytes(boundary_blocks + 1)
                 .unwrap(),
             7 * gran,
             "retained old view on layer 0 K must reduce projected re-grow delta by 1 * gran"
         );
 
-        // Drop the surviving old view: layer 0 K immediately unmaps tail chunk.
+        // Drop the surviving old view: layer 0 K immediately unmaps tail chunk
+        // and `live_kv_pool_bytes()` drops immediately without another pool resize.
         unsafe { mlx_sys::mlx_array_delete(k_raw) };
         assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + 8 * gran,
+            "live_kv_pool_bytes must drop immediately when deferred VMM view unmaps tail granule"
+        );
         assert_eq!(
             pool.projected_grow_delta_bytes(boundary_blocks + 1)
                 .unwrap(),
             8 * gran
+        );
+
+        // Retain a view across pool drop: its 1 * gran remains accounted until
+        // the surviving view itself is destroyed.
+        let v_raw = pool.value_cache_array_raw(0).unwrap();
+        drop(pool);
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + gran,
+            "retained VMM view surviving pool drop must stay accounted until deleted"
+        );
+        unsafe { mlx_sys::mlx_array_delete(v_raw) };
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live,
+            "deleting final retained VMM view must return live_kv_pool_bytes to baseline"
+        );
+
+        // Mixed VMM + Legacy Int8 pool: K/V planes use VMM (max = 2 * gran >= gran)
+        // while f32 scale planes stay Legacy (max = 2 * gran / 64 < gran).
+        // Verify legacy plane bytes stay counted across resize and pool drop
+        // until the last surviving legacy view is deleted.
+        let mixed_cfg = vllm_config(2, 32, 4, 256);
+        let kv_int8_per_block = 32u64 << 10;
+        assert_eq!(gran % kv_int8_per_block, 0);
+        let mixed_init_blocks = (gran / kv_int8_per_block) as u32;
+        let mixed_max_blocks = mixed_init_blocks * 2;
+        let baseline_vmm = unsafe { mlx_sys::mlx_cuda_kv_vmm_live_bytes() };
+        let baseline_legacy = unsafe { mlx_sys::mlx_cuda_kv_legacy_live_bytes() };
+        let mixed = LayerKVPool::new(
+            mixed_cfg,
+            mixed_init_blocks,
+            mixed_max_blocks,
+            MetalDtype::Int8,
+        )
+        .expect("mixed int8 vmm+legacy pool");
+        assert!(mixed.has_vmm_planes());
+        assert!(!mixed.is_zero_copy_resizable());
+        let mixed_pb = mixed.plane_bytes().unwrap();
+        let init_scale_plane = u64::from(mixed_init_blocks) * mixed_pb.scale;
+        assert!(init_scale_plane > 0 && u64::from(mixed_max_blocks) * mixed_pb.scale < gran);
+        assert_eq!(mixed.resident_bytes(), 4 * gran + 4 * init_scale_plane);
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_live_bytes() },
+            baseline_vmm + 4 * gran
+        );
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_legacy_live_bytes() },
+            baseline_legacy + 4 * init_scale_plane
+        );
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + 4 * gran + 4 * init_scale_plane
+        );
+
+        // Hold an external raw view on layer 0's legacy K-scale plane across
+        // `grow_to`: the pool reallocates all 4 legacy scale planes at the new
+        // size while the retained old legacy buffer remains counted until freed.
+        let ks_old_raw = mixed.key_scale_array_raw(0).unwrap();
+        let grown_blocks = mixed_init_blocks + 1;
+        let grown_scale_plane = u64::from(grown_blocks) * mixed_pb.scale;
+        assert!(mixed.grow_to(grown_blocks).unwrap());
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_live_bytes() },
+            baseline_vmm + 8 * gran
+        );
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_legacy_live_bytes() },
+            baseline_legacy + 4 * grown_scale_plane + init_scale_plane,
+            "retained legacy scale view must remain counted across resize"
+        );
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + 8 * gran + 4 * grown_scale_plane + init_scale_plane,
+            "live_kv_pool_bytes must include retained old legacy plane bytes across resize"
+        );
+
+        // Deleting the retained old legacy view immediately subtracts its bytes.
+        unsafe { mlx_sys::mlx_array_delete(ks_old_raw) };
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_legacy_live_bytes() },
+            baseline_legacy + 4 * grown_scale_plane
+        );
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + 8 * gran + 4 * grown_scale_plane
+        );
+
+        // Hold a legacy V-scale view across pool drop: all VMM planes and the
+        // other 3 legacy scale planes release immediately while the surviving
+        // legacy view keeps its bytes counted until destroyed.
+        let vs_raw = mixed.value_scale_array_raw(0).unwrap();
+        drop(mixed);
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_live_bytes() },
+            baseline_vmm,
+            "dropping mixed pool with only a legacy view retained must release all VMM bytes"
+        );
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_legacy_live_bytes() },
+            baseline_legacy + grown_scale_plane,
+            "retained legacy scale view surviving pool drop must stay counted until deleted"
+        );
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live + grown_scale_plane,
+            "live_kv_pool_bytes must retain surviving legacy view bytes across pool drop"
+        );
+
+        unsafe { mlx_sys::mlx_array_delete(vs_raw) };
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_legacy_live_bytes() },
+            baseline_legacy
+        );
+        assert_eq!(
+            crate::live_kv_pool_bytes(),
+            baseline_live,
+            "deleting final retained legacy view must return live_kv_pool_bytes to baseline"
         );
     }
 

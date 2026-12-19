@@ -34,7 +34,7 @@ use crate::{BlockAllocator, LayerKVPool, PhysicalBlock};
 
 mod aligned_io;
 mod hybrid;
-pub use hybrid::{ColdObject, VerifyLiveOutcome};
+pub use hybrid::{ColdObject, ColdOfferOutcome, VerifyLiveOutcome};
 mod segment;
 pub use segment::{ColdStorageMode, DEFAULT_SEGMENT_BYTES, MIN_SEGMENT_BYTES};
 mod source_reader;
@@ -2539,6 +2539,14 @@ struct Shared {
     /// carry host staging buffers and bypass this counter.
     queued_blocks: AtomicUsize,
     queue_depth: usize,
+    /// Monotonic block-lane admission sequence serialized around the
+    /// non-blocking `sender.try_send`, guaranteeing channel FIFO order matches
+    /// strictly increasing sequence order across concurrent manager clones.
+    block_lane_send_seq: Mutex<u64>,
+    /// Highest block-lane sequence number completely finished by the writer
+    /// thread (published into `index`, failed, or refused on shutdown).
+    /// Lock-free and never touches the writer's `failed` latch.
+    block_writer_completed_seq: AtomicU64,
     /// Separate monotonic epochs for channel-slot frees (writer `recv`) and
     /// staging-slot frees (`QueuedSlotGuard::drop` / data-job rollback) under
     /// one leaf condvar so `drain()` can never busy-spin and data producers
@@ -2661,6 +2669,13 @@ impl Shared {
     fn slot_epochs(&self) -> SlotEpochs {
         let (lock, _) = &self.slot_freed_cv;
         *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record that the writer thread has completely finished every block-lane
+    /// job up through `seq` (published into `index`, failed, or refused).
+    fn advance_block_writer_completed_seq(&self, seq: u64) {
+        self.block_writer_completed_seq
+            .fetch_max(seq, Ordering::Release);
     }
 
     /// Advance the channel-slot epoch (called when the writer dequeues a job).
@@ -2827,11 +2842,16 @@ enum StateJob {
     },
 }
 
+struct SequencedWriteJob {
+    seq: u64,
+    job: WriteJob,
+}
+
 /// Bounded background SSD cache. Clones share one queue/index.
 #[derive(Clone)]
 pub struct ColdCacheManager {
     shared: Arc<Shared>,
-    sender: SyncSender<WriteJob>,
+    sender: SyncSender<SequencedWriteJob>,
     state_sender: SyncSender<StateJob>,
     /// One token wakes the writer to scan both lanes; a full slot means a
     /// wake is already pending.
@@ -2960,6 +2980,8 @@ impl ColdCacheManager {
             remove_tombstone_io_hook: Mutex::new(None),
             queued_blocks: AtomicUsize::new(0),
             queue_depth,
+            block_lane_send_seq: Mutex::new(0),
+            block_writer_completed_seq: AtomicU64::new(0),
             slot_freed_cv: (Mutex::new(SlotEpochs::default()), Condvar::new()),
             storage_mode,
             seg_append_mu: Mutex::new(()),
@@ -2971,7 +2993,7 @@ impl ColdCacheManager {
             evicted: Mutex::new(Vec::new()),
             held: Mutex::new(HashMap::new()),
         });
-        let (sender, receiver) = mpsc::sync_channel::<WriteJob>(queue_depth);
+        let (sender, receiver) = mpsc::sync_channel::<SequencedWriteJob>(queue_depth);
         let (state_sender, state_receiver) = mpsc::sync_channel::<StateJob>(1);
         let (wake, wake_receiver) = mpsc::sync_channel::<()>(1);
         let worker_shared = Arc::clone(&shared);
@@ -3271,6 +3293,17 @@ impl ColdCacheManager {
         self.shared.queued_blocks.load(Ordering::Acquire) < self.shared.queue_depth
     }
 
+    /// Highest block-lane sequence number completely finished by the
+    /// background writer (published into the in-memory index, failed, or
+    /// refused on shutdown). Lock-free and side-effect-free: consumes no
+    /// channel slot and never clears the writer's failure latch for explicit
+    /// durability drains.
+    pub fn block_writer_completed_seq(&self) -> u64 {
+        self.shared
+            .block_writer_completed_seq
+            .load(Ordering::Acquire)
+    }
+
     /// Snapshot one pinned full block into owned host bytes.
     fn capture_block(
         &self,
@@ -3338,7 +3371,7 @@ impl ColdCacheManager {
             .try_send_block_lane_detailed(job)
             .map_err(|refused| *refused)
         {
-            Ok(()) => {
+            Ok(_) => {
                 self.shared.stats.enqueued.fetch_add(1, Ordering::Relaxed);
                 return Ok(true);
             }
@@ -3364,7 +3397,7 @@ impl ColdCacheManager {
                 .try_send_block_lane_detailed(job)
                 .map_err(|refused| *refused)
             {
-                Ok(()) => {
+                Ok(_) => {
                     self.shared.stats.enqueued.fetch_add(1, Ordering::Relaxed);
                     return Ok(true);
                 }
@@ -3397,8 +3430,9 @@ impl ColdCacheManager {
 
     /// One `try_send` onto the block lane, enforcing the staging cap on data
     /// jobs and distinguishing staging-cap fullness from channel fullness so
-    /// each caller sleeps on the exact epoch that unblocks it.
-    fn try_send_block_lane_detailed(&self, job: WriteJob) -> Result<(), Box<BlockLaneSendErr>> {
+    /// each caller sleeps on the exact epoch that unblocks it. Returns the
+    /// strictly increasing FIFO sequence number assigned to the accepted job.
+    fn try_send_block_lane_detailed(&self, job: WriteJob) -> Result<u64, Box<BlockLaneSendErr>> {
         if self.shared.stopped.load(Ordering::Acquire) {
             return Err(Box::new(BlockLaneSendErr::Disconnected(job)));
         }
@@ -3420,12 +3454,34 @@ impl ColdCacheManager {
                 }
             }
         }
-        match self.sender.try_send(job) {
-            Ok(()) => {
-                let _ = self.wake.try_send(());
-                Ok(())
+        let send_res = {
+            let mut next_seq = self
+                .shared
+                .block_lane_send_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.shared.stopped.load(Ordering::Acquire) {
+                Err(TrySendError::Disconnected(SequencedWriteJob {
+                    seq: 0,
+                    job,
+                }))
+            } else {
+                let seq = *next_seq + 1;
+                match self.sender.try_send(SequencedWriteJob { seq, job }) {
+                    Ok(()) => {
+                        *next_seq = seq;
+                        Ok(seq)
+                    }
+                    Err(err) => Err(err),
+                }
             }
-            Err(TrySendError::Full(returned)) => {
+        };
+        match send_res {
+            Ok(seq) => {
+                let _ = self.wake.try_send(());
+                Ok(seq)
+            }
+            Err(TrySendError::Full(SequencedWriteJob { job: returned, .. })) => {
                 if is_data_job {
                     self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
                     // Wake any data producer waiting on `staging` cap; does
@@ -3435,7 +3491,7 @@ impl ColdCacheManager {
                 }
                 Err(Box::new(BlockLaneSendErr::ChannelFull(returned)))
             }
-            Err(TrySendError::Disconnected(returned)) => {
+            Err(TrySendError::Disconnected(SequencedWriteJob { job: returned, .. })) => {
                 if is_data_job {
                     self.shared.queued_blocks.fetch_sub(1, Ordering::AcqRel);
                     self.shared.notify_staging_freed();
@@ -3447,14 +3503,16 @@ impl ColdCacheManager {
 
     #[cfg(test)]
     fn try_send_block_lane(&self, job: WriteJob) -> Result<(), Box<TrySendError<WriteJob>>> {
-        self.try_send_block_lane_detailed(job).map_err(|err| {
-            Box::new(match *err {
-                BlockLaneSendErr::StagingFull(job) | BlockLaneSendErr::ChannelFull(job) => {
-                    TrySendError::Full(job)
-                }
-                BlockLaneSendErr::Disconnected(job) => TrySendError::Disconnected(job),
+        self.try_send_block_lane_detailed(job)
+            .map(|_| ())
+            .map_err(|err| {
+                Box::new(match *err {
+                    BlockLaneSendErr::StagingFull(job) | BlockLaneSendErr::ChannelFull(job) => {
+                        TrySendError::Full(job)
+                    }
+                    BlockLaneSendErr::Disconnected(job) => TrySendError::Disconnected(job),
+                })
             })
-        })
     }
 
     /// Offer one state write to the state lane (one slot: the tier has one
@@ -3552,7 +3610,7 @@ impl ColdCacheManager {
                 .try_send_block_lane_detailed(job)
                 .map_err(|refused| *refused)
             {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(BlockLaneSendErr::Disconnected(_)) => {
                     return Err("cold-cache writer stopped".to_string());
                 }
@@ -4470,7 +4528,7 @@ impl ColdCacheManager {
             .try_send_block_lane_detailed(WriteJob::Barrier(tx))
             .map_err(|refused| *refused)
         {
-            Ok(()) => None,
+            Ok(_) => None,
             // Writer thread absent/stopped: no queued block can still be in
             // flight, so the drain is trivially satisfied.
             Err(BlockLaneSendErr::Disconnected(_)) => return Some(DrainBarrier { rx: None }),
@@ -4489,7 +4547,7 @@ impl ColdCacheManager {
                 .try_send_block_lane_detailed(pending)
                 .map_err(|refused| *refused)
             {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(BlockLaneSendErr::Disconnected(_)) => return Some(DrainBarrier { rx: None }),
                 Err(
                     BlockLaneSendErr::StagingFull(returned)
@@ -6802,7 +6860,7 @@ impl Drop for QueuedSlotGuard {
 
 enum NextJob {
     State(StateJob),
-    Lane(WriteJob, QueuedSlotGuard),
+    Lane(SequencedWriteJob, QueuedSlotGuard),
 }
 
 /// Peeked jobs held back by a batch collector so neither a state job nor a
@@ -6812,7 +6870,7 @@ enum NextJob {
 #[derive(Default)]
 struct PendingJobs {
     state: Option<StateJob>,
-    lane: Option<(WriteJob, QueuedSlotGuard)>,
+    lane: Option<(SequencedWriteJob, QueuedSlotGuard)>,
 }
 
 impl PendingJobs {
@@ -6820,7 +6878,7 @@ impl PendingJobs {
         self.state.take()
     }
 
-    fn take_lane(&mut self) -> Option<(WriteJob, QueuedSlotGuard)> {
+    fn take_lane(&mut self) -> Option<(SequencedWriteJob, QueuedSlotGuard)> {
         self.lane.take()
     }
 }
@@ -6830,21 +6888,21 @@ impl PendingJobs {
 /// staging slot charged until their host buffers are released.
 fn recv_block_lane_guarded(
     shared: &Arc<Shared>,
-    blocks: &Receiver<WriteJob>,
-) -> Option<(WriteJob, QueuedSlotGuard)> {
-    let job = blocks.try_recv().ok()?;
-    let charged = is_block_lane_data_job(&job);
+    blocks: &Receiver<SequencedWriteJob>,
+) -> Option<(SequencedWriteJob, QueuedSlotGuard)> {
+    let sequenced = blocks.try_recv().ok()?;
+    let charged = is_block_lane_data_job(&sequenced.job);
     // Channel capacity freed immediately even while `QueuedSlotGuard` holds the
     // staging charge, waking `drain()` / channel-blocked callers without delay.
     shared.notify_channel_freed();
-    Some((job, QueuedSlotGuard::new(Arc::clone(shared), charged)))
+    Some((sequenced, QueuedSlotGuard::new(Arc::clone(shared), charged)))
 }
 
 /// The state lane first: a queued state never waits behind a queued KV
 /// chain (Splash keeps the state write ahead of its chain, `Cache::persist`).
 fn next_job(
     shared: &Arc<Shared>,
-    blocks: &Receiver<WriteJob>,
+    blocks: &Receiver<SequencedWriteJob>,
     states: &Receiver<StateJob>,
     pending: &mut PendingJobs,
 ) -> Option<NextJob> {
@@ -7285,6 +7343,7 @@ impl Drop for WindowsFlushPool {
 
 #[cfg(windows)]
 struct BatchJobMeta {
+    seq: u64,
     key: ColdCacheKey,
     room: MakeRoom,
     tracked_done: Option<Sender<Landed>>,
@@ -7309,7 +7368,8 @@ impl BatchJobMeta {
         self.slot.take();
     }
 
-    fn finish_tracked(mut self, ok: bool) -> bool {
+    fn finish_tracked(mut self, shared: &Shared, ok: bool) -> bool {
+        shared.advance_block_writer_completed_seq(self.seq);
         self.release_slot();
         match self.tracked_done.take() {
             None => false,
@@ -7324,10 +7384,12 @@ impl BatchJobMeta {
 #[cfg(windows)]
 enum BatchBlockJob {
     Untracked {
+        seq: u64,
         block: ColdCacheBlock,
         slot: QueuedSlotGuard,
     },
     Tracked {
+        seq: u64,
         job: Box<TrackedBlock>,
         slot: QueuedSlotGuard,
     },
@@ -7348,8 +7410,9 @@ impl BatchBlockJob {
 
     fn into_parts(self) -> (BatchJobMeta, ColdCacheBlock) {
         match self {
-            Self::Untracked { block, slot } => (
+            Self::Untracked { seq, block, slot } => (
                 BatchJobMeta {
+                    seq,
                     key: block.key,
                     room: MakeRoom::Evict,
                     tracked_done: None,
@@ -7357,10 +7420,11 @@ impl BatchBlockJob {
                 },
                 block,
             ),
-            Self::Tracked { job, slot } => {
+            Self::Tracked { seq, job, slot } => {
                 let TrackedBlock { block, room, done } = *job;
                 (
                     BatchJobMeta {
+                        seq,
                         key: block.key,
                         room,
                         tracked_done: Some(done),
@@ -7448,7 +7512,7 @@ fn commit_synced_temp(
 #[cfg(windows)]
 fn persist_block_or_batch_windows(
     shared: &Arc<Shared>,
-    blocks: &Receiver<WriteJob>,
+    blocks: &Receiver<SequencedWriteJob>,
     states: &Receiver<StateJob>,
     pending: &mut PendingJobs,
     flush_pool: &mut Option<WindowsFlushPool>,
@@ -7472,18 +7536,20 @@ fn persist_block_or_batch_windows(
             pending.state = Some(state_job);
             break;
         }
-        let Some((next, slot)) = recv_block_lane_guarded(shared, blocks) else {
+        let Some((SequencedWriteJob { seq, job: next }, slot)) =
+            recv_block_lane_guarded(shared, blocks)
+        else {
             break;
         };
         match next {
             WriteJob::Block(block) if seen_keys.insert(block.key) => {
-                jobs.push_back(BatchBlockJob::Untracked { block, slot });
+                jobs.push_back(BatchBlockJob::Untracked { seq, block, slot });
             }
             WriteJob::Tracked(job) if seen_keys.insert(job.block.key) => {
-                jobs.push_back(BatchBlockJob::Tracked { job, slot });
+                jobs.push_back(BatchBlockJob::Tracked { seq, job, slot });
             }
             other => {
-                pending.lane = Some((other, slot));
+                pending.lane = Some((SequencedWriteJob { seq, job: other }, slot));
                 break;
             }
         }
@@ -7494,7 +7560,7 @@ fn persist_block_or_batch_windows(
             return;
         };
         match job {
-            BatchBlockJob::Untracked { block, slot } => {
+            BatchBlockJob::Untracked { seq, block, slot } => {
                 // Single-job path matches Unix/macOS dequeue semantics before
                 // persisting the one block.
                 drop(slot);
@@ -7502,14 +7568,16 @@ fn persist_block_or_batch_windows(
                     shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                     *failed = true;
                 }
+                shared.advance_block_writer_completed_seq(seq);
             }
-            BatchBlockJob::Tracked { job, slot } => {
+            BatchBlockJob::Tracked { seq, job, slot } => {
                 drop(slot);
                 let ok = persist_tracked(shared, || persist_block_in(shared, &job.block, job.room));
                 if !ok {
                     shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                     *failed = true;
                 }
+                shared.advance_block_writer_completed_seq(seq);
                 let _ = job.done.send(Landed::Block {
                     key: job.block.key,
                     ok,
@@ -7796,7 +7864,7 @@ fn persist_block_or_batch_windows(
                     }
                     shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                     *failed = true;
-                    any_tracked |= meta.finish_tracked(false);
+                    any_tracked |= meta.finish_tracked(shared, false);
                 }
                 Phase1Item::Prepared {
                     meta,
@@ -7813,7 +7881,7 @@ fn persist_block_or_batch_windows(
                         }
                         shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                         *failed = true;
-                        any_tracked |= meta.finish_tracked(false);
+                        any_tracked |= meta.finish_tracked(shared, false);
                     }
                     Ok(())
                         if meta.is_tracked() && shared.tracked_failed.load(Ordering::Acquire) =>
@@ -7821,7 +7889,7 @@ fn persist_block_or_batch_windows(
                         let _ = shared.root.unlink(&temp);
                         shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                         *failed = true;
-                        any_tracked |= meta.finish_tracked(false);
+                        any_tracked |= meta.finish_tracked(shared, false);
                     }
                     Ok(()) => {
                         let key = meta.key();
@@ -7834,7 +7902,7 @@ fn persist_block_or_batch_windows(
                             size,
                         ) {
                             Ok(()) => {
-                                any_tracked |= meta.finish_tracked(true);
+                                any_tracked |= meta.finish_tracked(shared, true);
                             }
                             Err(error) => {
                                 let _ = shared.root.unlink(&temp);
@@ -7843,7 +7911,7 @@ fn persist_block_or_batch_windows(
                                 }
                                 shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                                 *failed = true;
-                                any_tracked |= meta.finish_tracked(false);
+                                any_tracked |= meta.finish_tracked(shared, false);
                             }
                         }
                     }
@@ -7858,7 +7926,7 @@ fn persist_block_or_batch_windows(
             let mut refused_tracked = false;
             while let Some(EncodedBatchJob { meta, encoded }) = encoded_jobs.pop_front() {
                 drop(encoded);
-                refused_tracked |= meta.finish_tracked(false);
+                refused_tracked |= meta.finish_tracked(shared, false);
             }
             if refused_tracked {
                 wake_after_landing(shared);
@@ -7881,16 +7949,24 @@ fn wake_after_landing(shared: &Shared) {
 
 enum SegmentBatchJob {
     Untracked {
+        seq: u64,
         block: ColdCacheBlock,
         slot: QueuedSlotGuard,
     },
     Tracked {
+        seq: u64,
         job: Box<TrackedBlock>,
         slot: QueuedSlotGuard,
     },
 }
 
 impl SegmentBatchJob {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Untracked { seq, .. } | Self::Tracked { seq, .. } => *seq,
+        }
+    }
+
     fn key(&self) -> ColdCacheKey {
         match self {
             Self::Untracked { block, .. } => block.key,
@@ -8752,6 +8828,30 @@ fn reap_dead_tombstone_cycles(
     }
 }
 
+struct CompleteBatchOnExit<'a> {
+    shared: &'a Shared,
+    max_seq: u64,
+}
+
+impl<'a> CompleteBatchOnExit<'a> {
+    fn new(shared: &'a Shared, max_seq: u64) -> Self {
+        Self { shared, max_seq }
+    }
+
+    fn finish(&mut self) {
+        let seq = std::mem::replace(&mut self.max_seq, 0);
+        if seq != 0 {
+            self.shared.advance_block_writer_completed_seq(seq);
+        }
+    }
+}
+
+impl Drop for CompleteBatchOnExit<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Coalesced `F_NOCACHE` append-only segment writer for [`ColdStorageMode::Segmented`].
 ///
 /// Greedily drains up to [`segment::MAX_SEGMENT_WRITE_BATCH`] queued KV blocks,
@@ -8761,7 +8861,7 @@ fn reap_dead_tombstone_cycles(
 /// commits all entries under one `index` lock acquisition.
 fn persist_segment_batch(
     shared: &Arc<Shared>,
-    blocks: &Receiver<WriteJob>,
+    blocks: &Receiver<SequencedWriteJob>,
     states: &Receiver<StateJob>,
     pending: &mut PendingJobs,
     segment_bytes: u64,
@@ -8804,12 +8904,12 @@ fn persist_segment_batch(
             let next = pending
                 .take_lane()
                 .or_else(|| recv_block_lane_guarded(shared, blocks));
-            let Some((job, slot)) = next else {
+            let Some((SequencedWriteJob { seq, job }, slot)) = next else {
                 break;
             };
             match job {
                 WriteJob::Block(block) => {
-                    let item = SegmentBatchJob::Untracked { block, slot };
+                    let item = SegmentBatchJob::Untracked { seq, block, slot };
                     let item_est = item.est_slot_bytes();
                     if !seen_keys.contains(&item.key())
                         && est_bytes.saturating_add(item_est) <= max_batch_bytes
@@ -8817,13 +8917,23 @@ fn persist_segment_batch(
                         seen_keys.insert(item.key());
                         est_bytes = est_bytes.saturating_add(item_est);
                         jobs.push(item);
-                    } else if let SegmentBatchJob::Untracked { block, slot } = item {
-                        pending.lane = Some((WriteJob::Block(block), slot));
+                    } else if let SegmentBatchJob::Untracked { seq, block, slot } = item {
+                        pending.lane = Some((
+                            SequencedWriteJob {
+                                seq,
+                                job: WriteJob::Block(block),
+                            },
+                            slot,
+                        ));
                         break;
                     }
                 }
                 WriteJob::Tracked(tjob) if tjob.room == MakeRoom::Evict => {
-                    let item = SegmentBatchJob::Tracked { job: tjob, slot };
+                    let item = SegmentBatchJob::Tracked {
+                        seq,
+                        job: tjob,
+                        slot,
+                    };
                     let item_est = item.est_slot_bytes();
                     if !seen_keys.contains(&item.key())
                         && est_bytes.saturating_add(item_est) <= max_batch_bytes
@@ -8831,18 +8941,32 @@ fn persist_segment_batch(
                         seen_keys.insert(item.key());
                         est_bytes = est_bytes.saturating_add(item_est);
                         jobs.push(item);
-                    } else if let SegmentBatchJob::Tracked { job: tjob, slot } = item {
-                        pending.lane = Some((WriteJob::Tracked(tjob), slot));
+                    } else if let SegmentBatchJob::Tracked {
+                        seq,
+                        job: tjob,
+                        slot,
+                    } = item
+                    {
+                        pending.lane = Some((
+                            SequencedWriteJob {
+                                seq,
+                                job: WriteJob::Tracked(tjob),
+                            },
+                            slot,
+                        ));
                         break;
                     }
                 }
                 other => {
-                    pending.lane = Some((other, slot));
+                    pending.lane = Some((SequencedWriteJob { seq, job: other }, slot));
                     break;
                 }
             }
         }
     }
+
+    let batch_max_seq = jobs.iter().map(SegmentBatchJob::seq).max().unwrap_or(0);
+    let mut complete_batch = CompleteBatchOnExit::new(shared, batch_max_seq);
 
     // Phase 1: validate and encode into 16 KiB-aligned buffers; drop raw
     // `ColdCacheBlock`s right away while keeping each `QueuedSlotGuard` alive.
@@ -8850,8 +8974,8 @@ fn persist_segment_batch(
     let mut any_early_tracked_fail = false;
     for item in jobs {
         let (block, tracked_done, slot) = match item {
-            SegmentBatchJob::Untracked { block, slot } => (block, None, slot),
-            SegmentBatchJob::Tracked { job, slot } => {
+            SegmentBatchJob::Untracked { block, slot, .. } => (block, None, slot),
+            SegmentBatchJob::Tracked { job, slot, .. } => {
                 if shared.tracked_failed.load(Ordering::Acquire) {
                     shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
                     *failed = true;
@@ -8898,37 +9022,46 @@ fn persist_segment_batch(
             }
         }
     }
+    if prepared.is_empty() {
+        complete_batch.finish();
+        if any_early_tracked_fail {
+            wake_after_landing(shared);
+        }
+        return;
+    }
     if any_early_tracked_fail {
         wake_after_landing(shared);
     }
-    if prepared.is_empty() {
-        return;
-    }
 
-    let fail_prepared =
-        |prepared: Vec<PreparedSegmentRecord>, is_space_err: bool, failed: &mut bool| {
-            let mut tracked_notified = false;
-            let mut notifications = Vec::new();
-            for rec in prepared {
-                shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
-                *failed = true;
-                if let Some(done) = rec.tracked_done {
-                    if !is_space_err {
-                        shared.tracked_failed.store(true, Ordering::Release);
-                    }
-                    notifications.push((rec.key, done));
+    let fail_prepared = |prepared: Vec<PreparedSegmentRecord>,
+                         is_space_err: bool,
+                         failed: &mut bool,
+                         complete_batch: &mut CompleteBatchOnExit<'_>| {
+        let mut tracked_notified = false;
+        let mut notifications = Vec::new();
+        let mut slots = Vec::with_capacity(prepared.len());
+        for rec in prepared {
+            shared.stats.write_errors.fetch_add(1, Ordering::Relaxed);
+            *failed = true;
+            if let Some(done) = rec.tracked_done {
+                if !is_space_err {
+                    shared.tracked_failed.store(true, Ordering::Release);
                 }
-                drop(rec.buf);
-                drop(rec.slot);
+                notifications.push((rec.key, done));
             }
-            for (key, done) in notifications {
-                let _ = done.send(Landed::Block { key, ok: false });
-                tracked_notified = true;
-            }
-            if tracked_notified {
-                wake_after_landing(shared);
-            }
-        };
+            drop(rec.buf);
+            slots.push(rec.slot);
+        }
+        complete_batch.finish();
+        drop(slots);
+        for (key, done) in notifications {
+            let _ = done.send(Landed::Block { key, ok: false });
+            tracked_notified = true;
+        }
+        if tracked_notified {
+            wake_after_landing(shared);
+        }
+    };
 
     let batch_bytes: u64 = prepared
         .iter()
@@ -8942,14 +9075,14 @@ fn persist_segment_batch(
         })
         .collect();
     if slices.len() != prepared.len() {
-        fail_prepared(prepared, false, failed);
+        fail_prepared(prepared, false, failed, &mut complete_batch);
         return;
     }
 
     // Serialize active-segment appends/rotations against caller-thread
     // tombstone writes (`remove`). Canonical lock order: `seg_append_mu -> index -> held`.
     let Ok(_append_guard) = shared.seg_append_mu.lock() else {
-        fail_prepared(prepared, false, failed);
+        fail_prepared(prepared, false, failed, &mut complete_batch);
         return;
     };
 
@@ -8973,7 +9106,7 @@ fn persist_segment_batch(
             MakeRoom::Refuse => refuse_unless_room_for(shared, None, batch_bytes),
         };
         if room_res.is_err() {
-            fail_prepared(prepared, true, failed);
+            fail_prepared(prepared, true, failed, &mut complete_batch);
             return;
         }
         // Tight-quota Pass 3 eviction may have reclaimed the active segment, or
@@ -9011,7 +9144,7 @@ fn persist_segment_batch(
                 Some((seg_id, file_name, file, cursor, busy_guard))
             });
             let Some((seg_id, seg_file_name, seg_file, start_cursor, busy_guard)) = target else {
-                fail_prepared(prepared, false, failed);
+                fail_prepared(prepared, false, failed, &mut complete_batch);
                 return;
             };
 
@@ -9044,7 +9177,12 @@ fn persist_segment_batch(
                     });
                     index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
                 }
-                fail_prepared(prepared, is_space_io_error(&err), failed);
+                fail_prepared(
+                    prepared,
+                    is_space_io_error(&err),
+                    failed,
+                    &mut complete_batch,
+                );
                 return;
             }
             (seg_id, seg_file_name, start_cursor, None, Some(busy_guard))
@@ -9061,7 +9199,7 @@ fn persist_segment_batch(
                 MakeRoom::Refuse => refuse_unless_room_for(shared, None, needed),
             };
             if room_res.is_err() {
-                fail_prepared(prepared, true, failed);
+                fail_prepared(prepared, true, failed, &mut complete_batch);
                 return;
             }
             // Preallocate ONLY `needed` (the exact bytes admitted above quota & reserve),
@@ -9075,7 +9213,7 @@ fn persist_segment_batch(
                     None,
                 ),
                 Err(err) => {
-                    fail_prepared(prepared, err.space, failed);
+                    fail_prepared(prepared, err.space, failed, &mut complete_batch);
                     return;
                 }
             }
@@ -9195,7 +9333,7 @@ fn persist_segment_batch(
     }
 
     if !committed {
-        fail_prepared(prepared, false, failed);
+        fail_prepared(prepared, false, failed, &mut complete_batch);
         return;
     }
 
@@ -9207,6 +9345,11 @@ fn persist_segment_batch(
     for name in files_to_unlink {
         let _ = shared.root.unlink(&name);
     }
+
+    // Publish completion watermark BEFORE dropping `QueuedSlotGuard`s and
+    // sending tracked acks so producers immediately observe retired entries as
+    // soon as queue slots free up.
+    complete_batch.finish();
 
     // Drop aligned buffers + `QueuedSlotGuard`s BEFORE sending tracked acks so
     // callers immediately observe freed queue slots.
@@ -9237,7 +9380,7 @@ fn persist_segment_batch(
 /// job's caller as `ok: false`.
 fn writer_loop(
     shared: &Arc<Shared>,
-    blocks: &Receiver<WriteJob>,
+    blocks: &Receiver<SequencedWriteJob>,
     states: &Receiver<StateJob>,
     wake: &Receiver<()>,
 ) {
@@ -9347,7 +9490,7 @@ fn writer_loop(
                 });
                 wake_after_landing(shared);
             }
-            Some(NextJob::Lane(lane_job, slot)) => match lane_job {
+            Some(NextJob::Lane(SequencedWriteJob { seq, job: lane_job }, slot)) => match lane_job {
                 WriteJob::Block(block) => match shared.storage_mode {
                     ColdStorageMode::Segmented { segment_bytes } => {
                         persist_segment_batch(
@@ -9356,7 +9499,7 @@ fn writer_loop(
                             states,
                             &mut pending,
                             segment_bytes,
-                            SegmentBatchJob::Untracked { block, slot },
+                            SegmentBatchJob::Untracked { seq, block, slot },
                             &mut failed,
                         );
                     }
@@ -9369,7 +9512,7 @@ fn writer_loop(
                                 states,
                                 &mut pending,
                                 &mut flush_pool,
-                                BatchBlockJob::Untracked { block, slot },
+                                BatchBlockJob::Untracked { seq, block, slot },
                                 &mut failed,
                             );
                         }
@@ -9377,6 +9520,7 @@ fn writer_loop(
                         {
                             drop(slot);
                             record(persist_block(shared, &block).is_ok(), &mut failed);
+                            shared.advance_block_writer_completed_seq(seq);
                         }
                     }
                 },
@@ -9388,7 +9532,7 @@ fn writer_loop(
                             states,
                             &mut pending,
                             segment_bytes,
-                            SegmentBatchJob::Tracked { job, slot },
+                            SegmentBatchJob::Tracked { seq, job, slot },
                             &mut failed,
                         );
                     }
@@ -9401,7 +9545,7 @@ fn writer_loop(
                                 states,
                                 &mut pending,
                                 &mut flush_pool,
-                                BatchBlockJob::Tracked { job, slot },
+                                BatchBlockJob::Tracked { seq, job, slot },
                                 &mut failed,
                             );
                         }
@@ -9412,6 +9556,7 @@ fn writer_loop(
                                 persist_block_in(shared, &job.block, job.room)
                             });
                             record(ok, &mut failed);
+                            shared.advance_block_writer_completed_seq(seq);
                             let _ = job.done.send(Landed::Block {
                                 key: job.block.key,
                                 ok,
@@ -9422,6 +9567,7 @@ fn writer_loop(
                 },
                 WriteJob::Sidecar(sidecar) => {
                     record(persist_sidecar(shared, &sidecar).is_ok(), &mut failed);
+                    shared.advance_block_writer_completed_seq(seq);
                     drop(slot);
                 }
                 // Every earlier job has already been persisted (FIFO lane, state
@@ -9430,6 +9576,7 @@ fn writer_loop(
                 // observers immediately see `queued_blocks == 0`.
                 WriteJob::Barrier(ack) => {
                     drop(slot);
+                    shared.advance_block_writer_completed_seq(seq);
                     let _ = ack.send(!failed);
                     failed = false;
                 }
@@ -9438,6 +9585,7 @@ fn writer_loop(
                     drop(slot);
                     let _ = entered.send(());
                     let _ = release.recv();
+                    shared.advance_block_writer_completed_seq(seq);
                 }
             },
             None if disconnected => return,
@@ -9468,10 +9616,19 @@ fn persist_tracked(shared: &Shared, persist: impl FnOnce() -> Result<(), Persist
 /// its payload back) and fails every queued barrier.
 fn refuse_queued(
     shared: &Arc<Shared>,
-    blocks: &Receiver<WriteJob>,
+    blocks: &Receiver<SequencedWriteJob>,
     states: &Receiver<StateJob>,
     pending: &mut PendingJobs,
 ) {
+    // Synchronize past any concurrent `try_send_block_lane_detailed` that
+    // passed the fast-path `stopped` check before `close()` stored `stopped`;
+    // every later caller observes `stopped == true` under this lock and refuses.
+    drop(
+        shared
+            .block_lane_send_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     let mut landed = false;
     while let Some(job) = next_job(shared, blocks, states, pending) {
         match job {
@@ -9494,8 +9651,9 @@ fn refuse_queued(
                 });
                 landed = true;
             }
-            NextJob::Lane(lane_job, slot) => {
+            NextJob::Lane(SequencedWriteJob { seq, job: lane_job }, slot) => {
                 drop(slot);
+                shared.advance_block_writer_completed_seq(seq);
                 match lane_job {
                     WriteJob::Tracked(job) => {
                         let _ = job.done.send(Landed::Block {
@@ -24782,5 +24940,112 @@ mod tests {
 
         assert!(manager.close(Duration::from_secs(10)));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn block_writer_completed_seq_advances_across_success_and_failure_without_clearing_failed_latch()
+     {
+        for (label, mode) in [
+            ("per-object", ColdStorageMode::PerObject),
+            (
+                "segmented",
+                ColdStorageMode::Segmented {
+                    segment_bytes: MIN_SEGMENT_BYTES,
+                },
+            ),
+        ] {
+            let root = temp_root(&format!("writer-watermark-{label}"));
+            let manager =
+                ColdCacheManager::open_at_with_mode(root.clone(), 64 << 20, 0, 8, mode).unwrap();
+            let fp = ColdCacheFingerprint::from_components([b"watermark-test".as_slice()]);
+            let layout = ColdCacheLayout {
+                block_size: 4,
+                num_layers: 1,
+                num_kv_heads: 1,
+                head_size: 4,
+                cache_dtype: "Float16".to_string(),
+                key_bytes_per_layer: 16,
+                value_bytes_per_layer: 16,
+            };
+            let make_block = |idx: u32| -> ColdObject {
+                let tokens = vec![idx, idx + 1, idx + 2, idx + 3];
+                let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &tokens, &[], 0, 0);
+                ColdObject::Block(ColdCacheBlock {
+                    key,
+                    fingerprint: fp,
+                    tokens,
+                    layout: layout.clone(),
+                    layers: vec![ColdLayerBlock {
+                        keys: vec![idx as u8; 16],
+                        values: vec![idx as u8; 16],
+                    }],
+                })
+            };
+
+            assert_eq!(manager.block_writer_completed_seq(), 0);
+
+            // Fail the first block write via space override.
+            manager.set_space_override_for_test(Some(Box::new(|| {
+                Err("injected watermark failure".to_string())
+            })));
+            let ColdOfferOutcome::Accepted(fail_seq) = manager
+                .offer_tracked(make_block(1), Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected block 1 acceptance");
+            };
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl && manager.block_writer_completed_seq() < fail_seq {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                manager.block_writer_completed_seq() >= fail_seq,
+                "failed write must still advance block_writer_completed_seq"
+            );
+            assert_eq!(manager.stats().write_errors, 1);
+
+            // Clear fault injection and offer 4 succeeding blocks; reading the
+            // lock-free watermark must observe all of them complete and visible
+            // in `contains_in`, WITHOUT clearing the earlier failure latch.
+            manager.set_space_override_for_test(None);
+            let mut last_seq = fail_seq;
+            let mut keys = Vec::new();
+            for i in 2..=5u32 {
+                let obj = make_block(i);
+                let ColdObject::Block(ref b) = obj else {
+                    unreachable!();
+                };
+                keys.push(b.key);
+                let ColdOfferOutcome::Accepted(seq) = manager
+                    .offer_tracked(obj, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                else {
+                    panic!("expected block {i} acceptance");
+                };
+                assert!(
+                    seq > last_seq,
+                    "accepted writer sequences must strictly increase"
+                );
+                last_seq = seq;
+            }
+            let dl2 = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl2 && manager.block_writer_completed_seq() < last_seq {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(manager.block_writer_completed_seq() >= last_seq);
+            for key in &keys {
+                assert!(
+                    manager.contains_in(key, ColdGroup::Kv),
+                    "completed watermark must publish index entries beforehand"
+                );
+            }
+
+            // Explicit close() / drain() must still observe the earlier failure.
+            assert!(
+                !manager.close(Duration::from_secs(5)),
+                "watermark polling must never clear failed flag for close()/drain() in {mode:?}"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
     }
 }
