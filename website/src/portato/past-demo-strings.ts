@@ -149,4 +149,28 @@ export const PAST_DEMO = {
   ],
   cacheLimitGb: 32,
   pagedCache: { gb: 6.7, objects: 5140, hits: 1204, misses: 188 },
+  notesApp: 'Notes',
+  /** The conversation that asks, and its title on each notification. */
+  taskTitle: 'Fix the login test',
+  taskFolder: '~/Code/shop',
+  taskFile: 'src/login.ts',
+  taskCommand: 'yarn test login',
+  /** The fixed words of a notification (packages/dashboard/src/notices/tracker.ts). */
+  noticeRun: 'Wants to run a command.',
+  noticeDone: 'The work is finished.',
+  clock: '9:41',
+  clipName: 'clip.mp4',
+  clipPath: '~/Movies/clip.mp4',
+  clipBytes: 40_999_322,
+  clipAsk: 'How long is this clip?',
+  clipCommand: 'ffprobe clip.mp4',
+  clipAnswer: 'The clip is 59 seconds long, in 4K.',
+  /** The picture models of 0.0.35, and the one that takes their place, with what each download brings. */
+  picturesBefore: [
+    { name: 'Qwen-Image-2512', task: 'create' },
+    { name: 'Qwen-Image-Edit-2511', task: 'edit' },
+  ],
+  picturesBeforeBytes: 45_458_078_128,
+  pictureModel: 'Qwen-Image-2.1',
+  pictureModelBytes: 15_303_118_664,
 } as const;
