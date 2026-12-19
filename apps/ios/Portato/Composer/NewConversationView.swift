@@ -7,6 +7,7 @@ struct NewConversationView: View {
   let mode: ChatMode
   @Environment(Navigator.self) private var navigator
   @Environment(Portato.self) private var portato
+  /// The picked model; nil for the one of the computer.
   @State private var modelId: String?
   @State private var thinking: ThinkingLevel?
   @State private var problem: String?
@@ -196,7 +197,7 @@ struct NewConversationView: View {
     }
     let new = NewConversation(
       place: mode == .chat ? .chat : place.path.map { .folder($0) } ?? .noFolder,
-      text: sent.text, modelId: pickedId, thinking: thinking, plan: sent.plan ?? false, permissionMode: shownMode,
+      text: sent.text, modelId: modelId, thinking: thinking, plan: sent.plan ?? false, permissionMode: shownMode,
       temp: confirmedTemp, attachments: sent.attachments)
     problem = nil
     // The branch can change on the computer while this page is open.

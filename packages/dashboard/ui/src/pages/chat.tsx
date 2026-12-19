@@ -222,10 +222,8 @@ import {
   type SettledPlace,
   settleNewPlace,
   storedMode,
-  storedModel,
   storedThinking,
   storeMode,
-  storeModel,
   storeThinking,
   stopPending,
   storeVariant,
@@ -529,6 +527,8 @@ export default function Chat(): ReactElement {
   const [lastSent, setLastSent] = useState<Resend | null>(null);
   const [lowered, setLowered] = useState<{ ts: number; mode: PermissionMode } | null>(null);
   const [born, setBorn] = useState<{ conversation: string; draft: string } | null>(null);
+  /** The model picked on the New page. It counts for the next conversation only; the others take the computer's. */
+  const [newModel, setNewModel] = useState<string | null>(null);
   if (shownHostScope !== hostScope) {
     setShownHostScope(hostScope);
     setShownPlace(place);
@@ -539,6 +539,7 @@ export default function Chat(): ReactElement {
     setSending(null);
     setCreatedId(null);
     setLowered(null);
+    setNewModel(null);
     newVisits += 1;
     setThreadKey(place === NEW_PLACE ? `${NEW_PLACE}:${newVisits}` : `${hostScope}:${place}`);
   } else if (shownPlace !== place) {
@@ -781,12 +782,11 @@ export default function Chat(): ReactElement {
           },
     [hostInference, hostLoading, unloadResident, hostAnswers, hostRequests, hostAppEnds],
   );
-  const [newModel, setNewModel] = useState<string | null>(null);
   const [newLevel, setNewLevel] = useState<{ mode: ChatMode; level: ThinkingLevel } | null>(null);
   const [modelWorking, setModelWorking] = useState(false);
   const [picked, setPicked] = useState(pickedVariants);
   const pickerRef = useRef<HTMLSpanElement>(null);
-  const startsOn = startModel(host, storedModel(mode));
+  const startsOn = startModel(host);
   const chosenNew =
     newModel !== null && host?.models.some((model) => model.id === newModel) === true ? newModel : startsOn;
   const modelValue = isNew ? chosenNew : (conv?.conversation.modelId ?? null);
@@ -891,7 +891,6 @@ export default function Chat(): ReactElement {
       announce(fill(CHAT.thinkingLevel.status, { level: levelName(lands) }));
     }
     const setLevel = level !== undefined && level !== stepped ? level : undefined;
-    storeModel(mode, id);
     const base = host?.models.find((model) => model.id === id)?.base;
     if (base !== undefined) {
       storeVariant(base, id);
@@ -1438,7 +1437,8 @@ export default function Chat(): ReactElement {
           plan?: boolean;
           thinking?: ThinkingLevel;
         } = { mode, text };
-        if (chosenNew !== null) body.modelId = chosenNew;
+        // Only a pick: without one the computer takes its own model at that moment, not the one this page last heard of.
+        if (newModel !== null && chosenNew === newModel) body.modelId = newModel;
         if (levelShown !== undefined && levelPicked !== undefined) body.thinking = levelShown;
         if (attachments !== undefined) body.attachments = attachments;
         if (planSent !== undefined) body.plan = planSent;
@@ -1472,6 +1472,8 @@ export default function Chat(): ReactElement {
           return;
         }
         const id = reply.conversation.id;
+        // A pick made for the next conversation while this one was on its way stays.
+        setNewModel((current) => (current === newModel ? null : current));
         sent();
         dropSentStages(files, inputs);
         writePlan(origin, null);

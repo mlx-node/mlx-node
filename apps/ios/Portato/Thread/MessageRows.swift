@@ -190,7 +190,8 @@ struct ThinkingRow: View {
       if isOpen {
         rail(Text(text.trimmingCharacters(in: .whitespacesAndNewlines))).textSelection(.enabled).transition(.opacity)
       } else if isLive, !text.isEmpty {
-        rail(ThoughtTail(text: text)).transition(.identity)
+        // The lines that do not show lie over the title and would take its taps.
+        rail(ThoughtTail(text: text)).allowsHitTesting(false).transition(.identity)
       }
     }
     .motion(Motion.smooth, value: isOpen)

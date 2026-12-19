@@ -38,15 +38,15 @@ export type ServerHealthStatus = 'ok' | 'loading' | 'degraded' | 'error';
 
 /**
  * Outcome of the most recent load bracket, recorded by
- * {@link ModelWorkCoordinator} in the `finally` of `withModelLoad` /
- * `withModelLoadInstrumented`.
+ * {@link ModelWorkCoordinator} in the `finally` of `withModelLoad`,
+ * `withModelLoadInstrumented` and the load of `acquireModelUse`.
  *
  * Before this existed, a `resolveModel` failure became an HTTP 500 and was
  * dropped — a supervisor polling after the fact had no way to learn WHY the
  * server had no resident model.
  *
- * Resident HTTP requests bypass the load writer and do not overwrite this
- * record with a no-op. The `'error'` rung is nevertheless gated on "no
+ * A request that finds its model loaded, at once or after a wait, runs no load
+ * and does not overwrite this record. The `'error'` rung is nevertheless gated on "no
  * resident models": a server that is answering requests is not in an error
  * state regardless of what the last load bracket did.
  */

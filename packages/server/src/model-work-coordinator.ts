@@ -73,13 +73,72 @@ export interface ModelLoadOutcome<T> {
   ownMs: number;
 }
 
+/**
+ * How long the model of a finished token count stays in memory while requests
+ * for another model wait. A client that selects a model with a token count
+ * sends the prompt milliseconds later; a swap between the two loads the model
+ * twice.
+ */
+export const MODEL_KEEP_MS = 2_000;
+
+/** What {@link ModelWorkCoordinator.acquireModelUse} needs to know of a request. */
+export interface ModelUseRequest {
+  /**
+   * Whether the requested name is bound to a loaded model now. Synchronous, and
+   * may bind the name to the loaded model itself. It also runs when another
+   * request gives its slot back, so a throw counts as "not ready": the request
+   * then runs its own `load`, which reports the error.
+   */
+  ready: () => boolean;
+  /** Runs in the exclusive slot, only when the turn comes and `ready` is still false. */
+  load: () => Promise<void> | void;
+  /** As the `label` of {@link ModelWorkCoordinator.withModelLoad}. */
+  label?: string;
+  signal?: AbortSignal;
+}
+
+/** A held reader slot: no load, swap or unload starts until {@link release}. */
+export interface ModelUse {
+  /** The slot was free on arrival: the request waited for nothing and loaded nothing. */
+  readonly immediate: boolean;
+  /** As {@link ModelLoadOutcome.owner}: this request ran the load, with no load active or queued on its arrival. */
+  readonly owner: boolean;
+  /** Time spent in the queue. */
+  readonly waitMs: number;
+  /** Time spent in this request's own load; zero when another request loaded the model. */
+  readonly ownMs: number;
+  /** Idempotent. `keepModel` holds back loads of another model for {@link MODEL_KEEP_MS}. */
+  release(options?: { keepModel?: boolean }): void;
+}
+
+interface SlotGrant {
+  shared: boolean;
+  /** Granted past an earlier request that still waits. */
+  overtook: boolean;
+}
+
+interface SlotWaiter {
+  /** Set on a model use; a load or a weight release always needs the exclusive slot. */
+  ready?: () => boolean;
+  grant(slot: SlotGrant): void;
+}
+
+function isReady(ready: (() => boolean) | undefined): boolean {
+  try {
+    return ready?.() === true;
+  } catch {
+    return false;
+  }
+}
+
 /** A bounded request admission transferred into the resident FIFO budget. */
 export interface ModelLoadAdmission {
   /**
    * Atomically move this request from the cold-load budget into the
    * resident model's ordinary pre-dispatch budget. Idempotent for the same
    * registry; transferring after a hot-swap releases the old reservation
-   * before charging the new binding.
+   * before charging the new binding. The unit then belongs to the caller: a
+   * later bind or unbind of the name does not move it.
    */
   transferToResident(registry: ModelAdmissionLane): PreDispatchAdmission;
   /** Idempotently release this request's current cold or resident unit. */
@@ -114,14 +173,20 @@ export class ModelLoadQueueFullError extends Error {
  * lazy `loadModel()` can still run load-time materialization / warmup Metal
  * work while another model is decoding. MLX's allocator and command queues are
  * process-wide, so model load/swap takes an exclusive writer slot; inference
- * takes shared reader slots.
+ * takes shared reader slots. A request that may have to load its own model
+ * takes one slot for both, {@link ModelWorkCoordinator.acquireModelUse}.
+ *
+ * Lock order: this gate, then a model's `SessionRegistry` FIFO. A caller that
+ * holds a place in that FIFO must never wait here.
  */
 export class ModelWorkCoordinator {
   private activeReaders = 0;
   private writerHeld = false;
-  private queuedWriters = 0;
-  private readonly readerWaiters: Array<() => boolean> = [];
-  private readonly writerWaiters: Array<() => boolean> = [];
+  /** Loads, weight releases and model uses, in arrival order. */
+  private readonly queue: SlotWaiter[] = [];
+  /** {@link withInference} calls; they run once {@link queue} is empty. */
+  private readonly readerWaiters: SlotWaiter[] = [];
+  private keepTimer: ReturnType<typeof setTimeout> | null = null;
   private requestLoadAdmissions = 0;
   /** Outstanding permits grouped by the requested model name. */
   private readonly requestLoadAdmissionsByModel = new Map<string, Set<ModelLoadAdmissionState>>();
@@ -152,15 +217,20 @@ export class ModelWorkCoordinator {
    * waiters plus one owner/runner. Callers retain the permit through every
    * pre-lock await; registration synchronously transfers it into the resident
    * `ModelAdmissionLane` budget before any later arrival can spend that capacity.
+   *
+   * `residentLane` is the lane the name is bound to on arrival: the request is
+   * charged there, and a full lane throws its own error. The unit still follows
+   * the name when the model is swapped out and loaded again before
+   * {@link ModelLoadAdmission.transferToResident} claims it.
    */
-  beginRequestLoadAdmission(modelId: string): ModelLoadAdmission {
+  beginRequestLoadAdmission(modelId: string, residentLane?: ModelAdmissionLane): ModelLoadAdmission {
     const limit = this.maxRequestLoadQueueDepth;
     const admissions = this.requestLoadAdmissionsByModel.get(modelId) ?? new Set<ModelLoadAdmissionState>();
     let coldFootprint = 0;
     for (const admission of admissions) {
       if (!admission.released && admission.coldCounted) coldFootprint += 1;
     }
-    if (limit !== undefined && coldFootprint >= limit + 1) {
+    if (residentLane === undefined && limit !== undefined && coldFootprint >= limit + 1) {
       noteQueueRejection('load');
       throw new ModelLoadQueueFullError(coldFootprint, limit);
     }
@@ -173,8 +243,17 @@ export class ModelWorkCoordinator {
     };
     admissions.add(state);
     this.requestLoadAdmissions += 1;
+    const forget = (): void => {
+      const active = this.requestLoadAdmissionsByModel.get(modelId);
+      active?.delete(state);
+      if (active?.size === 0) this.requestLoadAdmissionsByModel.delete(modelId);
+    };
     const admission: ModelLoadAdmission = {
-      transferToResident: (registry): PreDispatchAdmission => this.transferAdmission(state, registry),
+      transferToResident: (registry): PreDispatchAdmission => {
+        const residentAdmission = this.transferAdmission(state, registry);
+        forget();
+        return residentAdmission;
+      },
       release: (): void => {
         if (state.released) return;
         state.released = true;
@@ -186,16 +265,18 @@ export class ModelWorkCoordinator {
           this.requestLoadAdmissions -= 1;
           if (this.requestLoadAdmissions < 0) this.requestLoadAdmissions = 0;
         }
-        const active = this.requestLoadAdmissionsByModel.get(modelId);
-        active?.delete(state);
-        if (active?.size === 0) this.requestLoadAdmissionsByModel.delete(modelId);
+        forget();
       },
     };
-    const resident = this.residentRegistriesByModel.get(modelId);
+    const resident = residentLane ?? this.residentRegistriesByModel.get(modelId);
     if (resident) {
       try {
         this.transferAdmission(state, resident);
-      } catch {
+      } catch (error) {
+        if (residentLane) {
+          admission.release();
+          throw error;
+        }
         // Preserve the failure on `state`; the handler observes it from its
         // explicit transfer after resolving the binding and returns 429.
       }
@@ -225,10 +306,21 @@ export class ModelWorkCoordinator {
     }
   }
 
-  /** Forget a name only when it still points at the supplied binding. */
+  /**
+   * Forget a name only when it still points at the supplied binding. Requests
+   * that wait for the name go back to the cold budget: they stay counted while
+   * the name has no lane, and hold nothing of the model that leaves.
+   */
   unbindRequestLoadAdmissions(modelId: string, registry: ModelAdmissionLane): void {
-    if (this.residentRegistriesByModel.get(modelId) === registry) {
-      this.residentRegistriesByModel.delete(modelId);
+    if (this.residentRegistriesByModel.get(modelId) !== registry) return;
+    this.residentRegistriesByModel.delete(modelId);
+    for (const state of this.requestLoadAdmissionsByModel.get(modelId) ?? []) {
+      if (state.residentRegistry !== registry || !state.residentAdmission) continue;
+      state.residentAdmission.release();
+      state.residentAdmission = undefined;
+      state.residentRegistry = undefined;
+      state.coldCounted = true;
+      this.requestLoadAdmissions += 1;
     }
   }
 
@@ -288,9 +380,9 @@ export class ModelWorkCoordinator {
     return this.writerHeld;
   }
 
-  /** Read-only: loads parked in `acquireWrite()` waiting for the slot. */
+  /** Read-only: loads, weight releases and model uses waiting for their turn. */
   get waitingWriters(): number {
-    return this.queuedWriters;
+    return this.queue.length;
   }
 
   /** Read-only: outcome of the most recent settled load bracket, or `null`. */
@@ -367,7 +459,7 @@ export class ModelWorkCoordinator {
     // actual phase boundaries (lock acquisition, fn completion) so the
     // two intervals partition cleanly instead of both reporting total
     // elapsed time — see `ModelLoadOutcome` for the contract.
-    const owner = !this.writerHeld && this.queuedWriters === 0;
+    const owner = !this.writerHeld && this.queue.length === 0;
     const arrivedAt = Date.now();
     await this.acquireWrite(signal);
     if (signal?.aborted) {
@@ -421,75 +513,132 @@ export class ModelWorkCoordinator {
     }
   }
 
-  private acquireRead(signal?: AbortSignal): Promise<void> {
+  /**
+   * Take the reader slot of a request that runs on one model, and load that
+   * model first when it is not in memory. The slot covers the load, every later
+   * wait of the request and its inference, so no other load can replace the
+   * model in between. The caller releases it after everything that pins the
+   * model (its dispatch lease).
+   *
+   * A request whose model is ready while nobody waits gets the slot at once.
+   * Every other request waits in one FIFO with the loads. When its turn comes it
+   * takes a reader slot if the model is ready by then, else it runs `load` in
+   * the exclusive slot, which then becomes its reader slot with no gap. Each
+   * grant also takes along every waiting request whose model is ready, so one
+   * load serves all of them; a later arrival waits behind the queue.
+   */
+  async acquireModelUse({ ready, load, label, signal }: ModelUseRequest): Promise<ModelUse> {
     signal?.throwIfAborted();
-    if (!this.writerHeld && this.queuedWriters === 0) {
+    const overtakes = this.queue.length > 0;
+    if (!this.writerHeld && (!overtakes || this.keepTimer !== null) && isReady(ready)) {
+      this.activeReaders += 1;
+      return this.modelUse(overtakes, { immediate: true, owner: false, waitMs: 0, ownMs: 0 });
+    }
+    const owner = !this.writerHeld && !overtakes;
+    const arrivedAt = Date.now();
+    const granted = this.park(this.queue, signal, ready);
+    this.drain();
+    const slot = await granted;
+    if (signal?.aborted) {
+      if (slot.shared) this.releaseRead();
+      else this.releaseWrite();
+      signal.throwIfAborted();
+    }
+    const startedAt = Date.now();
+    const waitMs = Math.max(0, startedAt - arrivedAt);
+    if (slot.shared) return this.modelUse(slot.overtook, { immediate: false, owner: false, waitMs, ownMs: 0 });
+
+    let ok = false;
+    let failure: unknown;
+    try {
+      await load();
+      ok = true;
+    } catch (err) {
+      failure = err;
+      throw err;
+    } finally {
+      if (!(failure instanceof ModelLoadCancelledError)) {
+        this.recordLoad(label, startedAt, failure, ok);
+      }
+      if (!ok) this.releaseWrite();
+    }
+    const ownMs = Math.max(0, Date.now() - startedAt);
+    this.writerHeld = false;
+    this.activeReaders += 1;
+    this.grantReadyUses();
+    this.drain();
+    return this.modelUse(false, { immediate: false, owner, waitMs, ownMs });
+  }
+
+  private modelUse(overtook: boolean, outcome: Pick<ModelUse, 'immediate' | 'owner' | 'waitMs' | 'ownMs'>): ModelUse {
+    let released = false;
+    return {
+      ...outcome,
+      release: (options): void => {
+        if (released) return;
+        released = true;
+        // A use that passed a waiting request must not hold that request back
+        // again, or overlapping token counts would keep it waiting forever.
+        if (options?.keepModel === true && !overtook) this.keepModel();
+        this.releaseRead();
+      },
+    };
+  }
+
+  /** Not extended while it runs, and not started over a queued load or weight release that is no model use. */
+  private keepModel(): void {
+    if (this.keepTimer !== null || this.queue.some((waiter) => waiter.ready === undefined)) return;
+    this.keepTimer = setTimeout(() => {
+      this.keepTimer = null;
+      this.drain();
+    }, MODEL_KEEP_MS);
+    this.keepTimer.unref?.();
+  }
+
+  private acquireRead(signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
+    if (!this.writerHeld && this.queue.length === 0) {
       this.activeReaders += 1;
       return Promise.resolve();
     }
-    return this.parkWaiter(
-      this.readerWaiters,
-      () => {
-        this.activeReaders += 1;
-      },
-      signal,
-    );
+    return this.park(this.readerWaiters, signal);
   }
 
-  private acquireWrite(signal?: AbortSignal): Promise<void> {
+  private acquireWrite(signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
-    this.queuedWriters += 1;
+    if (this.keepTimer !== null) {
+      clearTimeout(this.keepTimer);
+      this.keepTimer = null;
+    }
+    // Requests may still be queued here: the ones that the keep held back.
     if (!this.writerHeld && this.activeReaders === 0) {
-      this.queuedWriters -= 1;
       this.writerHeld = true;
       return Promise.resolve();
     }
-    return this.parkWaiter(
-      this.writerWaiters,
-      () => {
-        this.queuedWriters -= 1;
-        this.writerHeld = true;
-      },
-      signal,
-      () => {
-        this.queuedWriters -= 1;
-      },
-    );
+    return this.park(this.queue, signal);
   }
 
   /**
-   * Queue `grant` on `queue`, rejecting on `signal` abort. An aborted waiter
-   * is removed from the queue — via `onCancel` bookkeeping — so it neither
-   * holds a slot nor wakes up dead.
+   * Queue on `queue` until a grant, rejecting on `signal` abort. An aborted
+   * waiter is removed from the queue, so it neither holds a slot nor wakes up
+   * dead. The caller checks `signal` again after the grant.
    */
-  private parkWaiter(
-    queue: Array<() => boolean>,
-    grant: () => void,
-    signal?: AbortSignal,
-    onCancel?: () => void,
-  ): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      const entry = (): boolean => {
-        signal?.removeEventListener('abort', onAbort);
-        if (signal?.aborted) {
-          onCancel?.();
-          reject(signal.reason ?? new Error('Request aborted'));
-          return false;
-        }
-        grant();
-        resolve();
-        return true;
+  private park(queue: SlotWaiter[], signal?: AbortSignal, ready?: () => boolean): Promise<SlotGrant> {
+    return new Promise<SlotGrant>((resolve, reject) => {
+      const waiter: SlotWaiter = {
+        ready,
+        grant: (slot) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(slot);
+        },
       };
       const onAbort = () => {
-        const index = queue.indexOf(entry);
-        if (index >= 0) {
-          queue.splice(index, 1);
-          onCancel?.();
-          this.drain();
-        }
+        const index = queue.indexOf(waiter);
+        if (index >= 0) queue.splice(index, 1);
         reject(signal?.reason ?? new Error('Request aborted'));
+        this.drain();
       };
-      queue.push(entry);
+      queue.push(waiter);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
@@ -497,7 +646,7 @@ export class ModelWorkCoordinator {
   private releaseRead(): void {
     this.activeReaders -= 1;
     if (this.activeReaders < 0) this.activeReaders = 0;
-    if (this.activeReaders === 0) this.drain();
+    this.drain();
   }
 
   private releaseWrite(): void {
@@ -505,15 +654,29 @@ export class ModelWorkCoordinator {
     this.drain();
   }
 
+  /** Give a reader slot to every queued model use whose model is ready. */
+  private grantReadyUses(): void {
+    for (const waiter of this.queue.splice(0)) {
+      if (isReady(waiter.ready)) {
+        this.activeReaders += 1;
+        waiter.grant({ shared: true, overtook: this.queue.length > 0 });
+      } else this.queue.push(waiter);
+    }
+  }
+
   private drain(): void {
     if (this.writerHeld) return;
-    while (this.activeReaders === 0 && this.writerWaiters.length > 0) {
-      const nextWriter = this.writerWaiters.shift();
-      if (nextWriter?.()) return;
+    const keeping = this.keepTimer !== null;
+    if (keeping || isReady(this.queue[0]?.ready)) this.grantReadyUses();
+    if (this.queue.length > 0) {
+      if (keeping || this.activeReaders > 0) return;
+      this.writerHeld = true;
+      this.queue.shift()!.grant({ shared: false, overtook: false });
+      return;
     }
-    if (this.queuedWriters === 0 && this.readerWaiters.length > 0) {
-      const readers = this.readerWaiters.splice(0);
-      for (const entry of readers) entry();
+    for (const reader of this.readerWaiters.splice(0)) {
+      this.activeReaders += 1;
+      reader.grant({ shared: true, overtook: false });
     }
   }
 }

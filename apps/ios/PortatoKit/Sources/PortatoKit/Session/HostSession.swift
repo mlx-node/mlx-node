@@ -10,6 +10,7 @@ public struct NewConversation: Sendable {
   }
   public var place: Place
   public var text: String
+  /// Only a model that the person picked. Nil: the computer takes its own at that moment.
   public var modelId: String?
   public var thinking: ThinkingLevel?
   public var plan: Bool

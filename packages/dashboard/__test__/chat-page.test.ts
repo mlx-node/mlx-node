@@ -404,7 +404,7 @@ describe('Chat page: sending', () => {
       {
         method: 'POST',
         path: '/chat/conversations',
-        body: { mode: 'chat', text: 'Hello there', modelId: 'qwen3.5-4b' },
+        body: { mode: 'chat', text: 'Hello there' },
       },
     ]);
     await act(async () => create.release());
@@ -3344,7 +3344,7 @@ describe('Chat page: conversation actions', () => {
     expect(button(fill(CHAT.pillName, { model: 'qwen3.5-4b MLX', state: CHAT.pillStates.idle })).disabled).toBe(true);
   });
 
-  it('picking a model in a conversation PATCHes it; on the New screen it is stored', async () => {
+  it("picking a model in a conversation PATCHes it, and the New screen keeps the computer's model", async () => {
     const two = host({
       models: [hostModel('qwen3.5-4b', 32768), hostModel('qwen3.5-9b', 32768)],
     });
@@ -3366,12 +3366,35 @@ describe('Chat page: conversation actions', () => {
       path: '/chat/conversations/p-model',
       body: { modelId: 'qwen3.5-9b' },
     });
-    expect(JSON.parse(localStorage.getItem('mlx-node:chat-model:v1') ?? '{}')).toEqual({ chat: 'qwen3.5-9b' });
     page!.unmount();
     api!();
-    await open('/chat?mode=chat', (text) => text.includes(storeText(CHAT.heroChatModel, { model: 'qwen3.5-9b' })), {
+    await open('/chat?mode=chat', (text) => text.includes(storeText(CHAT.heroChatModel, { model: 'qwen3.5-4b' })), {
       host: two,
     });
+  });
+
+  it("a model picked on the New screen counts for one conversation; the next one takes the computer's model", async () => {
+    const two = host({ models: [hostModel('qwen3.5-4b', 32768), hostModel('qwen3.5-9b', 32768)] });
+    await open('/chat?mode=chat', (text) => text.includes(storeText(CHAT.heroChatModel, { model: 'qwen3.5-4b' })), {
+      host: two,
+      routes: {
+        'POST /chat/conversations': { conversation: { ...info('p-picked'), modelId: 'qwen3.5-9b' }, turnId: 't1' },
+      },
+      conversations: { 'p-picked': sync('p-picked') },
+    });
+    key(button(fill(CHAT.pillName, { model: 'qwen3.5-4b MLX', state: CHAT.pillStates.idle })), { key: 'ArrowDown' });
+    await waitFor(() => byRole(document.body, 'menu', CHAT.model) !== null);
+    key(byRole(document.body, 'menu', CHAT.model)!, { key: 'End' });
+    await waitFor(() => document.activeElement?.textContent?.includes('qwen3.5-9b') === true);
+    key(document.activeElement!, { key: 'Enter' });
+    await waitFor(() => shown().includes(storeText(CHAT.heroChatModel, { model: 'qwen3.5-9b' })));
+    type('Hello there');
+    key(composer(), { key: 'Enter' });
+    await waitFor(() => writes().length === 1);
+    expect(writes()[0]!.body).toEqual({ mode: 'chat', text: 'Hello there', modelId: 'qwen3.5-9b' });
+    await waitFor(() => where.search === '?c=p-picked');
+    click(button(CHAT.newChat));
+    await waitFor(() => shown().includes(storeText(CHAT.heroChatModel, { model: 'qwen3.5-4b' })), 3_000);
   });
 
   it('Thinking: the menu holds the levels only when the agent lists them; a pick PATCHes the level and says it', async () => {
@@ -3463,7 +3486,7 @@ describe('Chat page: conversation actions', () => {
     expect(writes()[0]).toEqual({
       method: 'POST',
       path: '/chat/conversations',
-      body: { mode: 'chat', text: 'Fast please', modelId: 'qwen3.5-4b', thinking: 'none' },
+      body: { mode: 'chat', text: 'Fast please', thinking: 'none' },
     });
     await act(async () => create.release());
   });
@@ -3505,7 +3528,7 @@ describe('Chat page: conversation actions', () => {
     page!.unmount();
     api!();
     await open('/chat?mode=chat', (text) => text.includes(storeText(CHAT.heroChatModel, { model: XL })), {
-      host: host({ models, resident: [{ modelId: XL, sizeBytes: null }] }),
+      host: host({ models, resident: [{ modelId: XL, sizeBytes: null }], defaultModelId: XL }),
     });
     expect(hasButton(fill(CHAT.pillName, { model: 'Qwen3.8-27B UD-Q4_K_XL', state: CHAT.pillStates.loaded }))).toBe(
       true,
@@ -3714,7 +3737,6 @@ describe('Chat page: files and pictures', () => {
     expect(writes()[0]!.body).toEqual({
       mode: 'chat',
       text: 'Read this',
-      modelId: 'qwen3.5-4b',
       attachments: [{ kind: 'file', name: 'notes.ts', text: 'hello\nworld\n' }],
     });
     expect(composer().value).toBe('');

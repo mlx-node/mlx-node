@@ -639,8 +639,7 @@ export function recentFolders(
 }
 
 const MODE_KEY = 'mlx-node:chat-mode:v1';
-const MODEL_KEY = 'mlx-node:chat-model:v1';
-/** The thinking level a new conversation starts with, per mode, next to its model. */
+/** The thinking level a new conversation starts with, per mode. */
 const THINKING_KEY = 'mlx-node:chat-thinking:v1';
 /** The last model picked per base, in both modes: `{ [base in lower case]: id }`. */
 const VARIANT_KEY = 'mlx-node:chat-variant:v1';
@@ -663,33 +662,6 @@ export function storeMode(mode: ChatMode): void {
     globalThis.localStorage?.setItem(MODE_KEY, mode);
   } catch {
     // The mode still applies to this window.
-  }
-}
-
-export function storedModel(mode: ChatMode): string | null {
-  try {
-    const raw = globalThis.localStorage?.getItem(MODEL_KEY);
-    if (raw === null || raw === undefined) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return null;
-    const value = (parsed as Record<string, unknown>)[mode];
-    return typeof value === 'string' ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-export function storeModel(mode: ChatMode, id: string): void {
-  try {
-    const raw = globalThis.localStorage?.getItem(MODEL_KEY);
-    let current: Record<string, unknown> = {};
-    if (raw !== null && raw !== undefined) {
-      const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed === 'object' && parsed !== null) current = parsed as Record<string, unknown>;
-    }
-    globalThis.localStorage?.setItem(MODEL_KEY, JSON.stringify({ ...current, [mode]: id }));
-  } catch {
-    // The choice still applies to this window.
   }
 }
 

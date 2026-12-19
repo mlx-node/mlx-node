@@ -36,6 +36,7 @@ import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
 import { GmailService } from '../src/chat/gmail-account/service.js';
 import { writeGmailSettings } from '../src/chat/gmail-account/settings.js';
 import { readWorkIndexSync } from '../src/chat/index-file.js';
+import { parseLastModel } from '../src/chat/last-model.js';
 import type { ChatPaths } from '../src/chat/paths.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
 import { ProvidersService } from '../src/chat/providers/service.js';
@@ -949,6 +950,125 @@ describe('Chat service — engine facts and unload', () => {
     } finally {
       await fake.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives every client one start model: on its way, in memory, in load, last message, catalog', async () => {
+    let snapshot = liveWith([], []);
+    let failLoad: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => (failLoad = resolve));
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: ['first', 'qwen3.5-4b', 'qwen3.5-9b'].map((name) => endpointModel(name, `/models/${name}`)),
+      engine: (r) => (r.body.includes('qwen3.5-9b') ? { until: held, status: 500, json: {} } : { json: {} }),
+      live: { subscribe: () => () => {}, readNow: async () => snapshot },
+    });
+    const start = async () => (await fake.service.state()).defaultModelId;
+    const send = async (modelId?: string) => {
+      const made = await fake.service.create({
+        mode: 'chat',
+        text: 'hi',
+        ...(modelId === undefined ? {} : { modelId }),
+      });
+      return { modelId: made.conversation.modelId, page: new Page(fake.service, made.conversation.id) };
+    };
+    try {
+      expect(await start()).toBe('first');
+      const sent = await send('qwen3.5-4b');
+      expect(await start()).toBe('qwen3.5-4b');
+      await until(() => sent.page.ends().length === 1, 5_000);
+      // Nothing in memory: the last message decides, for a client that names no model as well.
+      expect(await start()).toBe('qwen3.5-4b');
+      const unnamed = await send();
+      expect(unnamed.modelId).toBe('qwen3.5-4b');
+      await until(() => unnamed.page.ends().length === 1, 5_000);
+
+      snapshot = liveWith([load('not-a-chat-model', 1), load('first', 2)], []);
+      expect(await start()).toBe('first');
+      snapshot = liveWith([load('qwen3.5-4b', 1)], ['first']);
+      expect(await start()).toBe('first');
+
+      // A heartbeat from before the last message still names the model that the load of that message replaced.
+      snapshot = liveWith([], ['first'], 1);
+      expect(await start()).toBe('qwen3.5-4b');
+      snapshot = liveWith([], ['first']);
+
+      // A message on its way is what the engine loads next. One that never reached the agent leaves no trace.
+      const failed = await send('qwen3.5-9b');
+      expect(await start()).toBe('qwen3.5-9b');
+      failLoad?.();
+      await until(() => failed.page.ends().length === 1, 5_000);
+      expect(failed.page.ends()[0]).toMatchObject({ failure: { code: 'model-load-failed' } });
+      snapshot = liveWith([], []);
+      expect(await start()).toBe('qwen3.5-4b');
+      await until(() => existsSync(fake.paths.lastModel));
+      expect(parseLastModel(readFileSync(fake.paths.lastModel, 'utf8'))).toBe('qwen3.5-4b');
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('a model choice in one conversation, and its message, changes no other conversation', async () => {
+    const requests: string[] = [];
+    const fake = fakeService('chat-basic', {
+      mutate: scripted,
+      endpointModels: ['qwen3.5-4b', 'qwen3.5-9b'].map((name) => endpointModel(name, `/models/${name}`)),
+      engine: (r) => {
+        requests.push((JSON.parse(r.body) as { model: string }).model);
+        return { json: {} };
+      },
+    });
+    try {
+      const ids: string[] = [];
+      for (const text of ['one', 'two']) {
+        const { conversation } = await fake.service.create({ mode: 'chat', text, modelId: 'qwen3.5-4b' });
+        ids.push(conversation.id);
+        const page = new Page(fake.service, conversation.id);
+        await until(() => page.ends().length === 1, 5_000);
+      }
+      const [one, two] = ids as [string, string];
+      const page = new Page(fake.service, one);
+      const other = new Page(fake.service, two);
+      const modelOf = (shown: Page) => shown.state?.conversation.modelId;
+
+      await fake.service.patch(one, { modelId: 'qwen3.5-9b' });
+      requests.length = 0;
+      const ended = page.ends().length;
+      await fake.service.prompt(one, 'again');
+      await until(() => page.ends().length === ended + 1, 5_000);
+      expect(new Set(requests)).toEqual(new Set(['qwen3.5-9b']));
+      expect(modelOf(page)).toBe('qwen3.5-9b');
+      expect((await fake.service.state()).defaultModelId).toBe('qwen3.5-9b');
+
+      requests.length = 0;
+      const before = other.ends().length;
+      expect(modelOf(other)).toBe('qwen3.5-4b');
+      await fake.service.prompt(two, 'again');
+      await until(() => other.ends().length === before + 1, 5_000);
+      expect(new Set(requests)).toEqual(new Set(['qwen3.5-4b']));
+      expect(modelOf(page)).toBe('qwen3.5-9b');
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('keeps the start model over a restart of the app, and ignores one that is not served or a broken file', async () => {
+    const models = ['first', 'qwen3.5-4b'].map((name) => endpointModel(name, `/models/${name}`));
+    for (const [text, expected] of [
+      ['{"version":1,"modelId":"qwen3.5-4b"}', 'qwen3.5-4b'],
+      ['{"version":1,"modelId":"gone"}', 'first'],
+      ['{"version":1', 'first'],
+    ] as const) {
+      const fake = fakeService('chat-basic', { mutate: scripted, endpointModels: models });
+      try {
+        mkdirSync(fake.paths.root, { recursive: true });
+        writeFileSync(fake.paths.lastModel, text);
+        await fake.service.close();
+        fake.restart();
+        expect((await fake.service.state()).defaultModelId).toBe(expected);
+      } finally {
+        await fake.close();
+      }
     }
   });
 

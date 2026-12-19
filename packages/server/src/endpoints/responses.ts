@@ -37,7 +37,11 @@ import {
   sendRequestQuarantined,
 } from '../errors.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
-import { residentSessionRegistry, withAdmissionControlledInference } from '../inference-admission.js';
+import {
+  acquireChatModelUse,
+  residentSessionRegistry,
+  withAdmissionControlledInference,
+} from '../inference-admission.js';
 import { visibleAnswerText } from '../mappers/anthropic-response.js';
 import { withoutReasoningClose } from '../mappers/reasoning-close.js';
 import {
@@ -58,6 +62,7 @@ import {
   type ModelLoadAdmission,
   ModelLoadCancelledError,
   ModelLoadQueueFullError,
+  type ModelUse,
   type ModelWorkCoordinator,
 } from '../model-work-coordinator.js';
 import { getPendingWritesFor } from '../pending-writes.js';
@@ -1619,7 +1624,12 @@ export async function handleCreateResponse(
   const preDispatchRegistry = residentSessionRegistry(registry, body.model, bindLoadedModel, modelWorkCoordinator);
   if (preDispatchRegistry) {
     try {
-      preDispatchAdmission = preDispatchRegistry.beginPreDispatchAdmission();
+      // Behind the coordinator the request can wait while its model is swapped out: its unit must follow the name.
+      if (modelWorkCoordinator) {
+        modelLoadAdmission = modelWorkCoordinator.beginRequestLoadAdmission(body.model, preDispatchRegistry);
+      } else {
+        preDispatchAdmission = preDispatchRegistry.beginPreDispatchAdmission();
+      }
     } catch (err) {
       if (err instanceof QueueFullError) {
         sendRateLimit(res, `${err.message}. Retry after 1s.`);
@@ -1691,6 +1701,9 @@ export async function handleCreateResponse(
     }
     abortListenersAttached = true;
   };
+  // Held from here until the inference and its lease are done, so the model
+  // cannot be swapped out between its load and its last token.
+  let modelUse: ModelUse | undefined;
   let acquiredLeaseModel: SessionCapableModel | undefined;
   // `runPostDispatchCleanup` runs eagerly after `withExclusive` returns
   // (so a wedged post-commit persist does not pin abort listeners or
@@ -1731,8 +1744,8 @@ export async function handleCreateResponse(
   };
 
   try {
-    // Lazy load, exactly as the Anthropic endpoints do, only when the requested
-    // name has no resident registry. Nothing is resident at boot —
+    // Lazy load, exactly as the Anthropic endpoints do. Behind a coordinator a
+    // resident name takes its slot here too. Nothing is resident at boot —
     // `createInferenceHost` only discovers — so without this the very
     // first `/v1/responses` 404s against a `/v1/models` list that advertises the
     // model, and a client id that exists only as an alias 404s forever.
@@ -1743,7 +1756,7 @@ export async function handleCreateResponse(
     // a registered name.
     let serverLoadWaitMs: number | undefined;
     let serverModelResolveMs: number | undefined;
-    if (resolveModel && !preDispatchRegistry) {
+    if ((resolveModel && !preDispatchRegistry) || (modelWorkCoordinator && preDispatchRegistry)) {
       armAbortListeners();
       if (isTransportDisconnected()) {
         abortController.abort();
@@ -1760,28 +1773,39 @@ export async function handleCreateResponse(
         // nests these the other way round, which is safe only because
         // `withSuspendedDrains` is a counter rather than a mutex.
         const load = async (): Promise<void> => {
-          const runResolve = () => {
-            if (isTransportDisconnected()) {
-              abortController.abort();
-              throw new ModelLoadCancelledError();
-            }
-            return resolveModel(body.model);
-          };
+          const runResolve =
+            resolveModel &&
+            (() => {
+              if (isTransportDisconnected()) {
+                abortController.abort();
+                throw new ModelLoadCancelledError();
+              }
+              // A resident request reaches a load only when its model was swapped out while it waited.
+              return idleSweeper && preDispatchRegistry
+                ? idleSweeper.withSuspendedDrains(() => resolveModel(body.model))
+                : resolveModel(body.model);
+            });
           if (modelWorkCoordinator) {
-            const outcome = await modelWorkCoordinator.withModelLoadInstrumented(
+            modelUse = await acquireChatModelUse(
+              registry,
+              body.model,
+              bindLoadedModel,
+              modelWorkCoordinator,
               runResolve,
               'responses',
               abortController.signal,
             );
-            serverLoadWaitMs = outcome.waitMs;
-            serverModelResolveMs = outcome.ownMs;
+            if (!modelUse.immediate) {
+              serverLoadWaitMs = modelUse.waitMs;
+              serverModelResolveMs = modelUse.ownMs;
+            }
           } else {
             const resolveStartedAt = Date.now();
-            await runResolve();
+            await runResolve?.();
             serverModelResolveMs = Date.now() - resolveStartedAt;
           }
         };
-        await (idleSweeper ? idleSweeper.withSuspendedDrains(load) : load());
+        await (idleSweeper && !preDispatchRegistry ? idleSweeper.withSuspendedDrains(load) : load());
       } catch (err) {
         if (err instanceof ModelLoadCancelledError || isTransportDisconnected()) {
           return;
@@ -2451,7 +2475,7 @@ export async function handleCreateResponse(
     try {
       const mutexQueuedAt = Date.now();
       const runInference = () => {
-        return withAdmissionControlledInference(sessionReg, modelWorkCoordinator, preDispatchAdmission, async () => {
+        return withAdmissionControlledInference(sessionReg, preDispatchAdmission, async () => {
           const serverTiming: ServerTimingForUsage = {
             server_queue_ms: Date.now() - mutexQueuedAt,
             server_pre_inference_ms: Date.now() - handlerStartedAt,
@@ -3808,6 +3832,8 @@ export async function handleCreateResponse(
       leaseReleased = true;
       registry.releaseDispatchLease(acquiredLeaseModel);
     }
+    // Before the persist wait as well: a wedged store must not hold back a load.
+    modelUse?.release();
     return true;
   }
 }

@@ -39,6 +39,8 @@ export interface ChatPaths {
   providers: string;
   conversations: string;
   modelWindows: string;
+  /** The model of the last message that reached an agent (`last-model.ts`). */
+  lastModel: string;
   /** `HOME` of the Chat agent: empty, never written by the app. */
   chatHome: string;
   /** cwd of the Chat agent process and of every Chat session: empty. */
@@ -106,6 +108,7 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     providers: join(root, 'providers.json'),
     conversations: join(root, 'conversations.json'),
     modelWindows: join(root, 'model-windows.json'),
+    lastModel: join(root, 'last-model.json'),
     chatHome: join(root, 'chat-home'),
     chatWorkspace: join(root, 'chat-workspace'),
     chatAgent,

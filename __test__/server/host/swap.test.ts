@@ -1056,43 +1056,55 @@ describe('makeSwapController, a request resolved just before a switch to a targe
     return { model, release: () => registry.releaseDispatchLease(held!.model) };
   }
 
-  // MUTATION swap-no-permit: the pre-dispatch permits are not counted -> the alias is gone -> red.
-  it('cold start: an alias request holds its permit past the resolve, then the switch is queued', async () => {
-    const { registry, coordinator, models, seen, load } = await setup(true);
+  // MUTATION: the request gives its slot back after the load, before its lease -> the switch comes first -> red.
+  it('cold start: an alias request keeps its model past the resolve, then the queued switch frees it first', async () => {
+    const { registry, coordinator, models, seen, ctrl, load } = await setup(true);
     const request = (async () => {
       const admission = coordinator.beginRequestLoadAdmission('claude-haiku');
-      await load('claude-haiku');
+      const use = await coordinator.acquireModelUse({
+        ready: () => registry.getAny('claude-haiku') !== undefined,
+        load: () => ctrl.resolveModel('claude-haiku'),
+      });
       await later();
       const held = lease(registry, 'claude-haiku');
       admission.release();
-      return held;
+      return { ...held, use };
     })();
     const swap = load('flash');
     const held = await request;
-    await swap;
+    expect(held.model).toBe(models.get('/fake/old'));
     held.release();
+    held.use.release();
+    await swap;
     expect(seen).toEqual([
       { path: '/fake/old', alias: undefined },
-      { path: '/fake/flash', alias: models.get('/fake/old') },
+      { path: '/fake/flash', alias: undefined },
     ]);
-    expect(registry.getAny('claude-haiku')).toBe(models.get('/fake/flash'));
+    expect(held.model.disposed).toBe(true);
   });
 
-  // MUTATION swap-no-permit -> red.
-  it('old resident: a bound alias request takes its permit and the switch comes in the same tick', async () => {
-    const { registry, models, seen, load } = await setup(false);
-    const request = (async () => {
-      const admission = registry.getSessionRegistry('mlx-local')!.beginPreDispatchAdmission();
-      await later();
-      const held = lease(registry, 'mlx-local');
-      admission.release();
-      return held;
-    })();
+  // MUTATION swap-counts-permits: `freeFirst` also asks for no pre-dispatch permit -> the old model stays -> red.
+  it('old resident: the permit of a request that waits for its turn does not keep the old model', async () => {
+    const { registry, coordinator, models, seen, ctrl, load } = await setup(false);
+    const old = models.get('/fake/old')!;
+    const admission = coordinator.beginRequestLoadAdmission('mlx-local', registry.getSessionRegistry('mlx-local'));
+    const foreign = registry.getSessionRegistry('old')!.beginPreDispatchAdmission();
     const swap = load('flash');
-    const held = await request;
+    const use = coordinator.acquireModelUse({
+      ready: () => registry.getAny('mlx-local') !== undefined,
+      load: () => ctrl.resolveModel('mlx-local'),
+    });
     await swap;
+    expect(seen).toEqual([{ path: '/fake/flash', alias: undefined }]);
+    expect(old.disposed).toBe(true);
+
+    const held = await use;
+    expect(registry.getAny('mlx-local')).toBe(models.get('/fake/flash'));
+    expect(registry.getSessionRegistry('mlx-local')!.preDispatchAdmitCount).toBe(1);
+    expect(coordinator.requestLoadAdmissionCount).toBe(0);
+    admission.release();
+    foreign.release();
     held.release();
-    expect(seen).toEqual([{ path: '/fake/flash', alias: models.get('/fake/old') }]);
   });
 
   // MUTATION swap-no-yield: the switch decides before the resolved request resumes -> red.
