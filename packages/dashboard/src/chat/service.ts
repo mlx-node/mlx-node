@@ -149,6 +149,7 @@ import type { GmailService } from './gmail-account/service.js';
 import type { GmailState } from './gmail-account/types.js';
 import { parseGmailResultText } from './gmail/result-text.js';
 import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.js';
+import { readLastModelSync, writeLastModel } from './last-model.js';
 import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
 import { removeChatPromptHistory, type ChatPaths } from './paths.js';
@@ -674,6 +675,12 @@ export class ChatService {
   private imagesReads = 0;
   /** The last unload: a heartbeat of that engine written before `at` still names the models it dropped. */
   private unloaded: { pid: number; names: ReadonlySet<string>; at: number } | null = null;
+  /** The model of the last message that reached the agent, in either mode (`last-model.json`). */
+  private sentModel: string | null;
+  private sentAt = 0;
+  private sentModelWrite: Promise<unknown> = Promise.resolve();
+  /** The models of the messages on their way to the agent, by turn, oldest first. */
+  private readonly sendingModels = new Map<string, string>();
   private closed = false;
   /** Work conversations not in Ask, with their mode. Memory only: never read from any file. */
   private readonly permissionModes = new Map<string, 'auto' | 'bypass'>();
@@ -766,6 +773,7 @@ export class ChatService {
     this.livePictures = new LivePictures((id, ref) => this.pictureDiskRef(id, ref), options.maxLivePicturesBase64);
     this.gitDeps = { ...GIT_DEPS, ...options.gitDeps };
     this.windows = readModelWindowsSync(options.paths.modelWindows);
+    this.sentModel = readLastModelSync(options.paths.lastModel);
     this.workSettings = readWorkSettingsSync(options.paths.workSettings);
     this.savedWorkSettings = { ...this.workSettings };
     this.appEnds = (options.appEnds ?? Promise.resolve([])).catch(() => []);
@@ -3889,6 +3897,7 @@ export class ChatService {
     for (const id of forked) await this.opts.gmail?.forgetConversation(id);
     this.hostSinks.clear();
     await this.windowsWrite;
+    await this.sentModelWrite;
     await this.composerStore.settled();
     await this.contextStore.settled();
   }
@@ -4429,6 +4438,21 @@ export class ChatService {
     this.publishQueue(conversation, queue, false);
   }
 
+  /** The message of the turn left for the agent (`sent`), or it never did and changes no start model. */
+  private modelSent(turnId: string, sent: boolean): void {
+    const model = this.sendingModels.get(turnId);
+    if (model === undefined) return;
+    this.sendingModels.delete(turnId);
+    if (sent) this.sentAt = this.now();
+    if (sent && model !== this.sentModel) {
+      this.sentModel = model;
+      this.sentModelWrite = this.sentModelWrite
+        .then(() => writeLastModel(this.opts.paths.lastModel, model))
+        .catch(() => {});
+    }
+    this.scheduleState();
+  }
+
   /** The turn of the row being sent: its prompt went to the agent (`sent`) and the row leaves, or it never did. */
   private rowStarted(conversation: Conversation, turnId: string, sent: boolean): void {
     const queue = this.queues.get(conversation.info.id);
@@ -4472,6 +4496,8 @@ export class ChatService {
       if (error instanceof AgentHostError) throw chatRouteError(error.code);
       throw error;
     }
+    this.sendingModels.set(started.turnId, conversation.info.modelId);
+    this.scheduleState();
     conversation.clearNotice('no-plan-mode');
     conversation.clearNotice('question-too-long');
     const before = plan === true ? conversation.modeState() : null;
@@ -4549,6 +4575,7 @@ export class ChatService {
           this.busyChanged();
         }
         const c = conv(id);
+        if (turn?.phase === 'running') this.modelSent(turn.turnId, true);
         if (c === undefined || turn === null) return;
         notices?.working(id, turn.startedAt, turn.origin === 'wake' ? null : turn.turnId);
         if (turn.phase === 'running') this.rowStarted(c, turn.turnId, true);
@@ -4572,6 +4599,7 @@ export class ChatService {
       onAgentEntries: (id, event) => conv(id)?.agentEntries(event),
       onTurnEnd: (id, result: TurnResult) => {
         const c = conv(id);
+        this.modelSent(result.turnId, result.unsent !== true);
         if (reachedAgent(result) && result.outcome !== 'hook-stopped') this.unstored.delete(id);
         const asked = this.planAsked.get(id);
         if (asked?.turnId === result.turnId) {
@@ -5017,6 +5045,10 @@ export class ChatService {
       }));
     const agent = this.agentState();
     const appEnds = [...(await this.appEnds)];
+    const servedModel = (id: string | null | undefined): string | null =>
+      models.some((model) => model.id === id) ? id! : null;
+    // A heartbeat written before the last message left can still name the model that its load replaced.
+    const isHeartbeatOld = running.every((process) => process.ts < this.sentAt);
     const active: ChatHostState['active'] = [];
     for (const mode of ['chat', 'work'] as const) {
       for (const a of this.hosts[mode].active()) {
@@ -5049,10 +5081,14 @@ export class ChatService {
       requests,
       models,
       defaultModelId:
+        servedModel([...this.sendingModels.values()].at(-1)) ??
+        (isHeartbeatOld ? servedModel(this.sentModel) : null) ??
         firstOf(
           resident.map((entry) => entry.modelId),
           order,
         ) ??
+        servedModel(loading.find((load) => servedModel(load.model) !== null)?.model) ??
+        servedModel(this.sentModel) ??
         firstOf(
           models.map((model) => model.id),
           order,

@@ -2460,7 +2460,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   inside the load; the card shows no step for it, so it reads as a longer plain load. Loads can overlap: the card shows the load of the conversation's own model, else the
   oldest one (`loadFor`, `ChatHostState.loading` is a list, oldest first). A model change
   in an open conversation loads nothing until the next message. A model in memory is selected at once, also while
-  answers run on it (the engine skips its load gate for a resident name). If the select still waits, the card says the
+  answers run on it, unless a request for another model waits: the select then takes its turn behind that load. The
+  engine keeps a selected model for 2 s, so the prompt runs before another model loads
+  ([concurrent-inference.md](concurrent-inference.md#one-model-in-memory)). If the select still waits, the card says the
   model is in memory and does not say it loads. When the turn has no output yet and the live file shows that the
   model runs as many answers as its limit while a request waits, and every running answer started before the turn (so
   none is its own request; `ChatHostState.answers`), the thread says "Waiting for a running answer".
@@ -2897,7 +2899,14 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   quantization opens its levels only on a click or a key, not on hover. Both lists put the model in memory first, then the model in load, then the
   rest (bases by name, quantizations by size). The quantization that is active when a base opens: the conversation's
   model, the one in memory, the one in load, the last one picked for that base (`localStorage`
-  `mlx-node:chat-variant:v1`), the smallest. `base`, `variant`, `format` and `sizeBytes` come with each entry of
+  `mlx-node:chat-variant:v1`), the smallest. The computer decides the
+  model a new conversation starts on (`ChatHostState.defaultModelId`), and every client shows that one: the app, Remote
+  and the iPhone. The engine holds one model, so two clients with a choice of their own would load two models in turns.
+  The order: the model of a message on its way to an agent, the one in memory, the one in load, the one of the last
+  message that reached an agent (`last-model.json`, so it outlives an idle unload and a restart), the catalog's first. A
+  pick on the New page counts for the next conversation only, and is dropped when the page moves to another computer.
+  Only a pick goes with the create: without one the computer takes its own model at that moment, because the state a
+  client last heard can be old. An open conversation keeps its own model, and a pick in it changes no other. `base`, `variant`, `format` and `sizeBytes` come with each entry of
   `ChatHostState.models` (discovery names them, `@mlx-node/lm` `model-variant.ts`); every other page shows the id. The
   size of a split GGUF counts the parts the loader opens beside the listed path (`ggufSplitPartNames`); a set it cannot
   open has no size, so it is never the smallest.
@@ -4140,6 +4149,7 @@ Chat and Work add, under `~/.mlx-node/chat` (0700):
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `conversations.json`                                   | the Work index: session id and creation time only, no title, no path                                                                                             |
 | `model-windows.json`                                   | the context window an agent last listed per model: model id and token count only                                                                                 |
+| `last-model.json`                                      | the model id of the last message that reached an agent, in either mode                                                                                           |
 | `providers.json`                                       | provider selection and check results; never a key                                                                                                                |
 | `plugins/<id>/`                                        | app skill folders copied from the bundle (`chat-web`, `portato`)                                                                                                 |
 | `work-guard/plugin.json`                               | the Work guard plugin: `PreToolUse` hooks that ask before every shell command and (for sessions listed in `work-guard/ask-web`) before `mlx_web` calls           |

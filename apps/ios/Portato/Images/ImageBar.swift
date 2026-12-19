@@ -149,7 +149,7 @@ private struct ImageNotice: View {
 
   private func row(@ViewBuilder _ text: () -> some View, @ViewBuilder end: () -> some View) -> some View {
     HStack(spacing: 12) {
-      text()
+      text().padding(.vertical, 12)
       Spacer(minLength: 0)
       end()
     }

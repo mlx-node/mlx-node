@@ -34,29 +34,14 @@ function host(over: Partial<ChatHostState>): ChatHostState {
 }
 
 describe('startModel', () => {
-  it('starts a new conversation on the model in memory, before the stored choice', () => {
-    const state = host({ resident: [{ modelId: 'charlie', sizeBytes: null }] });
-    expect(startModel(state, 'bravo')).toBe('charlie');
-    expect(startModel(state, null)).toBe('charlie');
-  });
-
-  it('with no model in memory: the model in load, then the stored choice, then the default, then the first', () => {
-    expect(
-      startModel(
-        host({ loading: [{ modelId: 'delta', startedAt: 1, phase: 'weights', stepsDone: 0, steps: 0 }] }),
-        'bravo',
-      ),
-    ).toBe('delta');
-    expect(startModel(host({}), 'bravo')).toBe('bravo');
-    expect(startModel(host({ defaultModelId: 'charlie' }), 'gone')).toBe('charlie');
-    expect(startModel(host({ defaultModelId: null }), null)).toBe('alpha');
-  });
-
-  it('ignores a model in memory that the engine does not serve to the app', () => {
-    const state = host({ resident: [{ modelId: 'other', sizeBytes: null }] });
-    expect(startModel(state, 'bravo')).toBe('bravo');
-    expect(startModel(null, 'bravo')).toBeNull();
-    expect(startModel(host({ models: [] }), 'bravo')).toBeNull();
+  it("starts a new conversation on the computer's choice, not on one of its own", () => {
+    expect(startModel(host({ defaultModelId: 'charlie' }))).toBe('charlie');
+    const state = host({ defaultModelId: 'bravo', resident: [{ modelId: 'charlie', sizeBytes: null }] });
+    expect(startModel(state)).toBe('bravo');
+    expect(startModel(host({ defaultModelId: null }))).toBe('alpha');
+    expect(startModel(host({ defaultModelId: 'gone' }))).toBe('alpha');
+    expect(startModel(host({ models: [] }))).toBeNull();
+    expect(startModel(null)).toBeNull();
   });
 });
 

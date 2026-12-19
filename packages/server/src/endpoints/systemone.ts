@@ -9,7 +9,7 @@ import { DecisionQueueFullError } from '../decision-registry.js';
 import { sendBadRequest, sendInternalError, sendNotFound, sendRateLimit } from '../errors.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import { MetricsTrace } from '../metrics-trace.js';
-import { ModelLoadQueueFullError, type ModelWorkCoordinator } from '../model-work-coordinator.js';
+import { ModelLoadQueueFullError, type ModelUse, type ModelWorkCoordinator } from '../model-work-coordinator.js';
 import type { ModelRegistry } from '../registry.js';
 import { stringifyStrictJson } from '../strict-json.js';
 import { recordExternalTurn } from '../turn-trace.js';
@@ -94,6 +94,8 @@ export async function handleSystemOne(
   req.once('aborted', onClose);
   if (req.aborted || res.destroyed) abort.abort();
   let loadAdmission: ReturnType<ModelWorkCoordinator['beginRequestLoadAdmission']> | undefined;
+  // Taken before the lease and released after it, as in `/v1/messages`.
+  let modelUse: ModelUse | undefined;
   let lease: ReturnType<ModelRegistry['decisions']['acquire']>;
   let resolveMs: number | undefined;
   idleSweeper?.beginRequest();
@@ -101,13 +103,20 @@ export async function handleSystemOne(
     abort.signal.throwIfAborted();
     // A resident chat model can never serve System One: skip the load queue
     // entirely and let the 400 below answer without taking a writer slot.
-    if (!registry.decisions.get(modelName) && !registry.get(modelName) && resolveModel) {
-      loadAdmission = coordinator?.beginRequestLoadAdmission(modelName);
+    const residentLane = registry.decisions.lane(modelName);
+    if (residentLane ? coordinator : !registry.get(modelName) && resolveModel) {
+      loadAdmission = coordinator?.beginRequestLoadAdmission(modelName, residentLane);
       const resolveStart = Date.now();
-      const resolve = () => resolveModel(modelName);
-      if (coordinator) await coordinator.withModelLoad(resolve, modelName, abort.signal);
-      else await resolve();
-      resolveMs = Math.max(0, Date.now() - resolveStart);
+      const load = () => resolveModel?.(modelName);
+      if (coordinator) {
+        modelUse = await coordinator.acquireModelUse({
+          ready: () => !resolveModel || registry.getAny(modelName) !== undefined,
+          load,
+          label: modelName,
+          signal: abort.signal,
+        });
+      } else await load();
+      if (!modelUse?.immediate) resolveMs = Math.max(0, Date.now() - resolveStart);
     }
     abort.signal.throwIfAborted();
     const lane = registry.decisions.lane(modelName);
@@ -217,8 +226,7 @@ export async function handleSystemOne(
           endTurn?.();
         }
       }, abort.signal);
-    if (coordinator) await coordinator.withInference(run, abort.signal);
-    else await run();
+    await run();
   } catch (error) {
     if (abort.signal.aborted || res.destroyed) return;
     if (
@@ -236,6 +244,7 @@ export async function handleSystemOne(
   } finally {
     lease?.release();
     loadAdmission?.release();
+    modelUse?.release();
     idleSweeper?.endRequest();
     res.removeListener('close', onClose);
     req.removeListener('aborted', onClose);

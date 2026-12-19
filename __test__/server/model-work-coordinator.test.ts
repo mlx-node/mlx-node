@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { ModelWorkCoordinator } from '../../packages/server/src/model-work-coordinator.js';
+import {
+  ModelLoadCancelledError,
+  ModelWorkCoordinator,
+  type ModelUse,
+} from '../../packages/server/src/model-work-coordinator.js';
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -463,4 +467,267 @@ describe('ModelWorkCoordinator', () => {
       await withDeadline(write, 2_000, 'write cleanup');
     }
   });
+});
+
+describe('ModelWorkCoordinator.acquireModelUse', () => {
+  const KEEP_MS = 2_000;
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** One model in memory at a time; `use` asks for a model by name. */
+  function single(resident: string | null = null) {
+    const coordinator = new ModelWorkCoordinator();
+    const host = { coordinator, resident, loads: [] as string[], granted: [] as string[] };
+    const use = async (name: string, signal?: AbortSignal, load?: () => Promise<void> | void): Promise<ModelUse> => {
+      const held = await coordinator.acquireModelUse({
+        ready: () => host.resident === name,
+        load: async () => {
+          host.loads.push(name);
+          await load?.();
+          host.resident = name;
+        },
+        label: name,
+        signal,
+      });
+      host.granted.push(name);
+      return held;
+    };
+    return Object.assign(host, { use });
+  }
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  };
+
+  it('takes the slot of a ready model in the same tick, beside other uses, and records no load', async () => {
+    const host = single('a');
+    const first = host.use('a');
+    expect(host.coordinator.readerCount).toBe(1);
+    const second = await host.use('a');
+    expect(second).toMatchObject({ immediate: true, owner: false, waitMs: 0, ownMs: 0 });
+    expect(host.coordinator.readerCount).toBe(2);
+    expect(host.coordinator.lastLoad).toBeNull();
+    expect(host.loads).toEqual([]);
+    (await first).release();
+    second.release();
+    expect(host.coordinator.readerCount).toBe(0);
+  });
+
+  it('turns the exclusive slot of a load into a reader slot before a waiting load can take it', async () => {
+    const host = single();
+    const gate = deferred();
+    const loading = host.use('a', undefined, () => gate.promise);
+    expect(host.coordinator.writerActive).toBe(true);
+    let next = false;
+    const other = host.coordinator.withModelLoad(() => {
+      next = true;
+    });
+    expect(host.coordinator.waitingWriters).toBe(1);
+    gate.resolve();
+    const use = await loading;
+    await flush();
+    expect(next).toBe(false);
+    expect(host.coordinator.writerActive).toBe(false);
+    expect(host.coordinator.readerCount).toBe(1);
+    use.release();
+    await other;
+    expect(next).toBe(true);
+  });
+
+  it('splits own and peer load time, and a use that loaded nothing leaves the load record alone', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const host = single();
+    const gate = deferred();
+    const first = host.use('a', undefined, () => gate.promise);
+    const second = host.use('a');
+    expect(host.coordinator.waitingWriters).toBe(1);
+    await flush();
+    vi.setSystemTime(Date.now() + 700);
+    gate.resolve();
+    const [owner, follower] = await Promise.all([first, second]);
+    expect(owner).toMatchObject({ immediate: false, owner: true, waitMs: 0, ownMs: 700 });
+    expect(follower).toMatchObject({ immediate: false, owner: false, waitMs: 700, ownMs: 0 });
+    expect(host.loads).toEqual(['a']);
+    const record = host.coordinator.lastLoad;
+    expect(record).toMatchObject({ label: 'a', ok: true, error: null });
+
+    owner.release();
+    follower.release();
+    (await host.use('a')).release();
+    expect(host.coordinator.lastLoad).toBe(record);
+  });
+
+  it('grants every waiting use of a model at once, and a later arrival waits behind the queue', async () => {
+    const host = single('a');
+    const running = await host.use('a');
+    const b1 = host.use('b');
+    const a1 = host.use('a');
+    const b2 = host.use('b');
+    expect(host.coordinator.waitingWriters).toBe(3);
+    running.release();
+    const uses = await Promise.all([b1, b2]);
+    const a2 = host.use('a');
+    const b3 = host.use('b');
+    await flush();
+    // `b` is loaded, yet its third use came after a waiting `a`.
+    expect(host.granted).toEqual(['a', 'b', 'b']);
+    for (const use of uses) use.release();
+    for (const use of await Promise.all([a1, a2])) use.release();
+    (await b3).release();
+    expect(host.loads).toEqual(['b', 'a', 'b']);
+  });
+
+  it('frees a place in the queue on abort, also between the grant and the resume', async () => {
+    const host = single('a');
+    let running = await host.use('a');
+    const waiting = new AbortController();
+    const queued = host.use('b', waiting.signal);
+    const behind = host.use('a');
+    waiting.abort();
+    await expect(queued).rejects.toThrow();
+    (await behind).release();
+
+    for (const slot of ['reader slot', 'exclusive slot']) {
+      const client = new AbortController();
+      const granted = host.use('b', client.signal);
+      const after = host.use('a');
+      if (slot === 'reader slot') host.resident = 'b';
+      running.release();
+      expect(host.coordinator.writerActive).toBe(slot === 'exclusive slot');
+      host.resident = 'a';
+      client.abort();
+      await expect(granted).rejects.toThrow();
+      running = await after;
+      expect(host.coordinator.readerCount).toBe(1);
+      expect(host.coordinator.writerActive).toBe(false);
+    }
+    expect(host.loads).toEqual([]);
+  });
+
+  it('gives the slot back after a failed or cancelled load, and records only the failed one', async () => {
+    const host = single();
+    const failed = host.use('a', undefined, () => {
+      throw new Error('no weights');
+    });
+    const next = host.use('b');
+    await expect(failed).rejects.toThrow('no weights');
+    (await next).release();
+    expect(host.loads).toEqual(['a', 'b']);
+    const record = host.coordinator.lastLoad;
+    expect(record).toMatchObject({ label: 'b', ok: true });
+
+    const cancelled = host.use('a', undefined, () => {
+      throw new ModelLoadCancelledError();
+    });
+    await expect(cancelled).rejects.toThrow(ModelLoadCancelledError);
+    expect(host.coordinator.lastLoad).toBe(record);
+    expect(host.coordinator.writerActive).toBe(false);
+
+    await expect(
+      host.use('a', undefined, () => {
+        throw new Error('still none');
+      }),
+    ).rejects.toThrow('still none');
+    expect(host.coordinator.lastLoad).toMatchObject({ label: 'a', ok: false, error: 'still none' });
+  });
+
+  it('lets a waiting request whose `ready` throws run its own load, and goes on with the others', async () => {
+    const host = single();
+    const gate = deferred();
+    const loading = host.use('a', undefined, () => gate.promise);
+    let threw = 0;
+    const broken = host.coordinator.acquireModelUse({
+      ready: () => {
+        threw += 1;
+        throw new Error('bind failed');
+      },
+      load: () => {
+        throw new Error('load failed');
+      },
+    });
+    const peer = host.use('b');
+    gate.resolve();
+    const first = await loading;
+    expect(threw).toBeGreaterThan(0);
+    first.release();
+    await expect(broken).rejects.toThrow('load failed');
+    (await peer).release();
+    expect(host.loads).toEqual(['a', 'b']);
+    expect(host.coordinator.readerCount).toBe(0);
+    expect(host.coordinator.waitingWriters).toBe(0);
+    expect(host.coordinator.writerActive).toBe(false);
+  });
+
+  it('releases once', async () => {
+    const host = single('a');
+    const first = await host.use('a');
+    const second = await host.use('a');
+    first.release();
+    first.release();
+    expect(host.coordinator.readerCount).toBe(1);
+    second.release();
+    expect(host.coordinator.readerCount).toBe(0);
+  });
+
+  it('keeps a model past a token count without holding the process, and wakes nobody when nobody waits', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const host = single('a');
+      (await host.use('a')).release({ keepModel: true });
+      const timer = timers.mock.results.at(-1)!.value as NodeJS.Timeout;
+      expect(timers.mock.calls.at(-1)![1]).toBe(KEEP_MS);
+      expect(timer.hasRef()).toBe(false);
+      clearTimeout(timer);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it('counts the keep from the first token count, also when nobody waits yet', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const host = single('a');
+    (await host.use('a')).release({ keepModel: true });
+    vi.advanceTimersByTime(KEEP_MS - 1);
+    (await host.use('a')).release({ keepModel: true });
+    const other = host.use('b');
+    await flush();
+    expect(host.loads).toEqual([]);
+    vi.advanceTimersByTime(1);
+    (await other).release();
+    expect(host.loads).toEqual(['b']);
+  });
+
+  it('starts no second keep for a use that passed a waiting request', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const host = single('a');
+    (await host.use('a')).release({ keepModel: true });
+    const other = host.use('b');
+    const passed = await host.use('a');
+    expect(passed.immediate).toBe(true);
+    vi.advanceTimersByTime(KEEP_MS);
+    await flush();
+    expect(host.loads).toEqual([]);
+    passed.release({ keepModel: true });
+    (await other).release();
+    expect(host.loads).toEqual(['b']);
+  });
+
+  it.each(['withModelLoad', 'withWeightRelease'] as const)(
+    '%s ends the keep and runs before the requests it held back',
+    async (explicit) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const host = single('a');
+      (await host.use('a')).release({ keepModel: true });
+      const other = host.use('b');
+      await flush();
+      expect(host.loads).toEqual([]);
+      await host.coordinator[explicit](() => {
+        host.resident = null;
+        expect(host.loads).toEqual([]);
+      });
+      (await other).release();
+      expect(host.loads).toEqual(['b']);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 });
