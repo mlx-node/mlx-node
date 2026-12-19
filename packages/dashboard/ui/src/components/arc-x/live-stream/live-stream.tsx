@@ -444,20 +444,40 @@ export function LiveStream(props: LiveStreamProps): ReactElement {
       data-state={state}
       style={colorStyle}
     >
-      <div className={styles.head}>
-        <div className={styles.lead}>
-          {stateNode !== undefined && stateNode !== null ? <div className={styles.state}>{stateNode}</div> : null}
-          {readouts.map((readout) => (
-            <Readout key={readout.key} readout={readout} />
-          ))}
+      {stateNode !== undefined && stateNode !== null ? (
+        <>
+          <div className={styles.head}>
+            <div className={styles.state}>{stateNode}</div>
+            {props.live ? (
+              <button type="button" className={styles.pill} aria-pressed={paused !== null} onClick={togglePause}>
+                <span className={styles.pillDot} aria-hidden="true" />
+                <PillLabel text={pillLabel} />
+              </button>
+            ) : null}
+          </div>
+          {readouts.length > 0 ? (
+            <div className={styles.readouts}>
+              {readouts.map((readout) => (
+                <Readout key={readout.key} readout={readout} />
+              ))}
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className={cn(styles.head, styles.headEnd)}>
+          <div className={styles.readouts}>
+            {readouts.map((readout) => (
+              <Readout key={readout.key} readout={readout} />
+            ))}
+          </div>
+          {props.live ? (
+            <button type="button" className={styles.pill} aria-pressed={paused !== null} onClick={togglePause}>
+              <span className={styles.pillDot} aria-hidden="true" />
+              <PillLabel text={pillLabel} />
+            </button>
+          ) : null}
         </div>
-        {props.live ? (
-          <button type="button" className={styles.pill} aria-pressed={paused !== null} onClick={togglePause}>
-            <span className={styles.pillDot} aria-hidden="true" />
-            <PillLabel text={pillLabel} />
-          </button>
-        ) : null}
-      </div>
+      )}
       <ChartFrame
         key={enough ? 'line' : 'empty'}
         figureRef={plotRef}

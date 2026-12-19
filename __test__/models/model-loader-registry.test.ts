@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +12,9 @@ import {
   Inkling2Model,
   loadModel,
   loadSession,
+  matchFamily,
   MuseGlimmerModel,
+  NemoChonkModel,
   NON_GENERATIVE_FAMILY_IDS,
   Qwen35Model,
   Qwen3MoeModel,
@@ -36,6 +39,7 @@ const RAW_MODEL_TYPE_ALIASES = {
   deepseek_v41: ['deepseek_v41'],
   hy_v4_flash: ['hy_v4_flash'],
   inkling2: ['inkling2', 'inkling2_loop', 'inkling2_text', 'inkling2_loop_text'],
+  nemochonk: ['nemochonk', 'mistral5', 'mistral_large5'],
   lfm2: ['lfm2'],
   lfm2_moe: ['lfm2_moe'],
   nemotron_h: ['nemotron_h'],
@@ -447,5 +451,68 @@ describe('declarative model loader registry', () => {
     await expect(detectModelType(tempDir)).rejects.toThrow(
       `Unsupported model_type "fish_omni" in ${tempDir}/config.json`,
     );
+  });
+
+  it('detects NemoChonk via architectures and raw Mistral params.json (without config.json) and forwards load options', async () => {
+    for (const arch of ['MistralLarge5ForCausalLM', 'MistralLarge5ForConditionalGeneration']) {
+      await writeConfig({ architectures: [arch] });
+      await expect(detectModelType(tempDir)).resolves.toBe('nemochonk');
+    }
+
+    const paramsOnlyDir = join(tempDir, 'nemochonk-params-only');
+    await mkdir(paramsOnlyDir, { recursive: true });
+    const mistralParams = {
+      dim: 3072,
+      n_layers: 72,
+      head_dim: 256,
+      hidden_dim: 12288,
+      n_heads: 16,
+      n_kv_heads: 1,
+      vocab_size: 262144,
+      max_position_embeddings: 1048576,
+      hybrid_layer_pattern: 'M-M*E',
+      gdp: { n_qk_heads: 24, n_v_heads: 24, qk_head_dim: 128, v_head_dim: 64 },
+      vision_encoder: { hidden_size: 2048, patch_size: 14, spatial_merge_size: 2, max_image_size: 1540 },
+    };
+    await writeFile(join(paramsOnlyDir, 'params.json'), JSON.stringify(mistralParams));
+    await writeFile(join(paramsOnlyDir, 'tekken.json'), '{}');
+
+    expect(matchFamily(paramsOnlyDir, mistralParams)).toBe('nemochonk');
+    await expect(detectModelType(paramsOnlyDir)).resolves.toBe('nemochonk');
+
+    const loadedModel = { model: 'nemochonk' };
+    const loadSpy = vi.spyOn(NemoChonkModel, 'load').mockResolvedValue(loadedModel as never);
+    await expect(
+      loadModel(paramsOnlyDir, {
+        kvFormat: 'int8',
+        maxMemoryBytes: 64_000_000_000,
+        maxContextTokens: 262_144,
+        cacheDisk: 'auto',
+        cacheDir: '/tmp/nemochonk-cache',
+      }),
+    ).resolves.toBe(loadedModel);
+    expect(loadSpy).toHaveBeenCalledWith(paramsOnlyDir, {
+      kvFormat: 'int8',
+      maxMemoryBytes: 64_000_000_000,
+      maxContextTokens: 262_144,
+      cacheDisk: 'auto',
+      cacheDir: '/tmp/nemochonk-cache',
+    });
+
+    await expect(loadModel(paramsOnlyDir, { draftModelPath: '/tmp/draft' })).rejects.toThrow(
+      `draftModelPath (speculative-decoding draft) is only supported by gemma4, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2 models; ${paramsOnlyDir} has model_type "nemochonk"`,
+    );
+
+    const nonNemochonkParamsDir = join(tempDir, 'generic-params-only');
+    await mkdir(nonNemochonkParamsDir, { recursive: true });
+    await writeFile(join(nonNemochonkParamsDir, 'params.json'), JSON.stringify({ dim: 4096, n_layers: 32 }));
+    await expect(detectModelType(nonNemochonkParamsDir)).rejects.toThrow(
+      `Unsupported model_type "<missing>" in ${nonNemochonkParamsDir}/config.json`,
+    );
+
+    const localCheckpoint = '/Volumes/P4510/.cache/models/mistralai-nemochonk-nano-95b-a7b-preview';
+    if (existsSync(join(localCheckpoint, 'params.json'))) {
+      await expect(detectModelType(localCheckpoint)).resolves.toBe('nemochonk');
+    }
   });
 });

@@ -28,6 +28,7 @@ import {
   type KpiTileView,
 } from '../../lib/metrics-view';
 import { modelColor } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import type { AlignedRange, RangeKey } from '../../lib/range';
 import { pivotMeasures } from '../../lib/timeseries';
 import type { MetricsSummary, MetricsTimeseries, Quantiles } from '../../lib/types';
@@ -216,10 +217,11 @@ function ByModel(props: BodyProps): ReactElement {
                 { key: 'error', label: 'Failed', value: formatNumber(row.totals.error), numeric: true },
                 { key: 'output', label: 'Output tokens', value: formatNumber(row.totals.outputTokens), numeric: true },
               ];
+    const modelLabel = parseModelDisplay(model).name;
     return (
-      <section className="grid content-start gap-2" aria-label={model}>
-        <h4 className="text-body font-medium">{model}</h4>
-        <KeyValue layout="rows" items={items} ariaLabel={`${model} numbers`} />
+      <section className="grid content-start gap-2" aria-label={modelLabel}>
+        <h4 className="text-body font-medium">{modelLabel}</h4>
+        <KeyValue layout="rows" items={items} ariaLabel={`${modelLabel} numbers`} />
       </section>
     );
   }
@@ -228,7 +230,7 @@ function ByModel(props: BodyProps): ReactElement {
     return {
       key: row.model,
       label: <ModelBadge name={row.model} size="sm" />,
-      text: row.model,
+      text: parseModelDisplay(row.model).name,
       value: row.value,
       samples: row.samples,
       ...modelPaint(row.model),

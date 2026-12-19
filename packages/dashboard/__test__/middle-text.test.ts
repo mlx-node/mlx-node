@@ -46,6 +46,13 @@ describe('MiddleText', () => {
     expect(cssValue(rules, '.root', 'white-space')).toBe('nowrap');
   });
 
+  it('omits the native title attribute when title={null} is passed', () => {
+    const short = mount(createElement(MiddleText, { text: 'Nemochonk', title: null }));
+    expect(short.firstElementChild!.hasAttribute('title')).toBe(false);
+    const long = mount(createElement(MiddleText, { text: LONG, title: null }));
+    expect(long.firstElementChild!.hasAttribute('title')).toBe(false);
+  });
+
   it('ModelBadge fit="width" prints the whole name and never cuts it by a character count', () => {
     const fit = mount(createElement(ModelBadge, { name: LONG, fit: 'width', maxChars: 10 }));
     expect([...fit.querySelectorAll('[aria-hidden="true"]')].map((n) => n.textContent).join('')).toBe(LONG);

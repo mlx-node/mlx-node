@@ -17,6 +17,7 @@ import { Button } from '../../components/arc/button/button';
 import { formatClock, formatNumber } from '../../lib/format';
 import { useHeld } from '../../lib/held';
 import { modelColor } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import type { AlignedRange, RangeKey } from '../../lib/range';
 import { LOW_SAMPLE_N, LOW_SAMPLE_TAIL_N, type Quantiles, type TurnRow } from '../../lib/types';
 import { LIVE_REFETCH_FAST_MS, useJson, type AsyncState } from '../../lib/use-api';
@@ -114,7 +115,7 @@ export function tileState(query: Query<unknown>): { loading: boolean; held: bool
 
 /** `Turns · qwen3` when a model filter is set. */
 export function withModel(text: string, model: string | null): string {
-  return model === null ? text : `${text} · ${model}`;
+  return model === null ? text : `${text} · ${parseModelDisplay(model).name}`;
 }
 
 /** Shared column scale: the largest p95 over rows with n ≥ 20, else the largest p50. */

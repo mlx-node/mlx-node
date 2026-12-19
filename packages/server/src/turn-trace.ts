@@ -1851,6 +1851,9 @@ export class TurnTraceModel implements SessionCapableModel {
       rec.prepareMs = snap.prepareMs;
       rec.setupMs = snap.setupMs;
       rec.decodeElapsedMs = snap.decodeElapsedMs;
+      if (typeof snap.prefillOwnMs === 'number' && Number.isFinite(snap.prefillOwnMs) && snap.prefillOwnMs > 0) {
+        rec.prefillOwnMs = snap.prefillOwnMs;
+      }
       const firstTokenMs = nonNeg(snap.firstTokenMs);
       if (firstTokenMs !== undefined) {
         rec.nativeFirstTokenMs = firstTokenMs;

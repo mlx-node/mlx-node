@@ -37,6 +37,7 @@ import { IMAGES } from '../lib/images/strings';
 import type { ImageRecord } from '../lib/images/types';
 import { INTEGRATIONS } from '../lib/integrations-strings';
 import { LICENSES } from '../lib/licenses-strings';
+import { parseModelDisplay } from '../lib/model-display';
 import { tildePath } from '../lib/paths';
 import { folderName } from '../lib/permission-text';
 import { isoMs, sessionTitle } from '../lib/sessions';
@@ -301,15 +302,20 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
 }
 
 export function modelCommands(models: readonly LocalModel[], navigate: (to: string) => void): AppCommand[] {
-  return models.map((model) => ({
-    id: `model:${model.name}`,
-    label: model.name,
-    description: [model.modelType, model.quant ?? 'full precision', formatBytes(model.sizeBytes)].join(' · '),
-    group: 'Models',
-    icon: glyph(Box),
-    keywords: [model.modelType, model.quant ?? ''].filter((word) => word.length > 0),
-    run: () => navigate(`/models?focus=${encodeURIComponent(model.name)}`),
-  }));
+  return models.map((model) => {
+    const displayName = parseModelDisplay(model.name).name;
+    return {
+      id: `model:${model.name}`,
+      label: displayName,
+      description: [model.modelType, model.quant ?? 'full precision', formatBytes(model.sizeBytes)].join(' · '),
+      group: 'Models',
+      icon: glyph(Box),
+      keywords: [displayName !== model.name ? model.name : '', model.modelType, model.quant ?? ''].filter(
+        (word) => word.length > 0,
+      ),
+      run: () => navigate(`/models?focus=${encodeURIComponent(model.name)}`),
+    };
+  });
 }
 
 /** A folder as a command names it: its own name, or `~` for the home folder. */

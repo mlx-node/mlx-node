@@ -4,6 +4,7 @@
  */
 
 import type { ChartSeries } from '../components/arc-x/chart/types';
+import { parseModelDisplay } from './model-display';
 
 export interface ModelColor {
   /** 0-based registration order; -1 for a name that is not registered ('unknown', or past the registry cap). */
@@ -100,7 +101,7 @@ export function modelSeries(list: readonly string[], labels?: ReadonlyMap<string
     const color = colorOf(ordinals.get(modelKey(name)));
     return {
       key: name,
-      label: labels?.get(name) ?? name,
+      label: labels?.get(name) ?? parseModelDisplay(name).name,
       color: color.color,
       pattern: color.pattern === 'alt' ? 'alt' : 'solid',
     };

@@ -2140,6 +2140,15 @@ mod spec_traits_vis {
         /// rely on the families' epilogue length-agreement checks instead.
         fn frontier(&self) -> Option<SpecFrontier>;
 
+        /// Take any error stashed by an infallible [`Self::rollback`] before
+        /// token emission or frontier checks. Unlike [`Self::take_replay_error`]
+        /// (which some CUDA/GDN backends also use to flush or settle deferred
+        /// state at turn end), this hook MUST be side-effect-free for backends
+        /// that have no rollback error to report.
+        fn take_rollback_error(&mut self) -> Option<Error> {
+            None
+        }
+
         /// Take any error stashed by an infallible [`Self::rollback`] replay,
         /// so the engine can surface it with `?` after the (infallible)
         /// rollback call. `None` = the cycle's replay (if any) succeeded.

@@ -1006,4 +1006,33 @@ describe('ingestRuntime', () => {
       MLX_QWEN4_PREFILL_CHUNK: 2048,
     });
   });
+
+  it('ingests memKvPool into runtime_samples.mem_kv_pool and stores NULL when absent or invalid', async () => {
+    const sink = sinkAt(dir);
+    sink.append(sample(T0, { memKvPool: 16_000_000_000 }));
+    sink.append(sample(T0 + 5000, { memKvPool: 0 }));
+    sink.append(sample(T0 + 10_000));
+    await sink.close();
+
+    const [fileName] = readdirSync(dir);
+    appendFileSync(
+      join(dir, fileName),
+      [
+        JSON.stringify({ ...sample(T0 + 15_000), memKvPool: -5 }),
+        JSON.stringify({ ...sample(T0 + 20_000), memKvPool: '16GB' }),
+        JSON.stringify({ ...sample(T0 + 25_000), memKvPool: null }),
+      ].join('\n') + '\n',
+    );
+
+    await ingestRuntime(dash, dir);
+    const rows = dash.db.select().from(runtimeSamples).all();
+    expect(rows.map((r) => [r.ts - T0, r.memKvPool])).toEqual([
+      [0, 16_000_000_000],
+      [5000, 0],
+      [10_000, null],
+      [15_000, null],
+      [20_000, null],
+      [25_000, null],
+    ]);
+  });
 });

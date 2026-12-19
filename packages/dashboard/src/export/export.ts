@@ -129,6 +129,7 @@ export interface EngineProcessFacts {
     active: number;
     peak: number;
     cache: number;
+    kvPool?: number;
     wiredLimit: number;
     rss: number;
     physFootprint?: number;

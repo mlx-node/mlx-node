@@ -6,13 +6,13 @@ mod tests {
 
     use mlx_core::engine::governor::allocate::Denial;
     use mlx_core::engine::scheduler::{
-        BlockTelemetry, DEFAULT_DECODE_SHARE, JudgePolicy, MAX_OVERTAKES, MeasuredConfig,
-        MeasuredUnit, MemoryTelemetry, PREFILL_CHUNK_ROWS, PREFILL_PASS_MS, PreemptedTurn,
-        PreemptionMode, Prepared, RetryClock, RowStepResult, Scheduler, SchedulerAction,
-        SchedulerCounterSnapshot, SchedulerError, SpeculativeRowResult, StepExecutor, StepKind,
-        StepPlan, StepResult, StepRow, TurnState, TurnStatus, clamp_scheduled_output_tokens,
-        install_preemption_replay, is_paged_allocation_blocked, memory_admission_decision,
-        scheduled_materialized_tokens, select_preemption_mode,
+        BlockTelemetry, DEFAULT_DECODE_SHARE, JudgePolicy, MAX_OVERTAKES, MAX_SCALED_DECODE_SHARE,
+        MeasuredConfig, MeasuredUnit, MemoryTelemetry, PREFILL_CHUNK_ROWS, PREFILL_PASS_MS,
+        PreemptedTurn, PreemptionMode, Prepared, RetryClock, RowStepResult, Scheduler,
+        SchedulerAction, SchedulerCounterSnapshot, SchedulerError, SpeculativeRowResult,
+        StepExecutor, StepKind, StepPlan, StepResult, StepRow, TurnState, TurnStatus,
+        clamp_scheduled_output_tokens, install_preemption_replay, is_paged_allocation_blocked,
+        memory_admission_decision, scheduled_materialized_tokens, select_preemption_mode,
     };
     use mlx_core::transformer::paged_kv_cache_adapter::SeqId;
 
@@ -1851,9 +1851,11 @@ mod tests {
         assert_eq!(plan.prefill_pass_ms, None);
     }
 
-    /// A pass follows every decode step while its debt (half its
-    /// wall) is within the last decode wall; a 400 ms pass owes 200 ms,
-    /// so two decode-only steps follow it.
+    /// A pass follows every decode step while net debt stays within the last
+    /// decode wall; a 400 ms pass beside a 95 ms decode step leaves
+    /// `0.5 * 400 - 95 = 105 ms` net debt (`> 95 ms`), so one decode-only step
+    /// follows it (`105 - 95 = 10 ms <= 95 ms`), while a 600 ms pass leaves
+    /// `300 - 95 = 205 ms`, taking two decode-only steps (`205 -> 110 -> 15`).
     /// Mutation: a pass waits for no debt at all → red (decode-only
     /// steps between 80 ms passes).
     #[test]
@@ -1861,15 +1863,21 @@ mod tests {
         let mut scheduler = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
         push_decoder(&mut scheduler, 2);
         push_pass_prefill(&mut scheduler, 1, 40_000, 0);
-        let mut executor = passes(20, &[80_000, 80_000, 80_000, 400_000, 80_000], 95_000);
+        let mut executor = passes(
+            20,
+            &[80_000, 80_000, 80_000, 400_000, 80_000, 600_000, 80_000],
+            95_000,
+        );
         let mut kinds = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..10 {
             let plan = step(&mut scheduler, &mut executor);
             kinds.push(plan.rows.iter().any(|row| row.kind == StepKind::Prefill));
         }
         assert_eq!(
             kinds,
-            vec![true, true, true, true, false, false, true, true],
+            vec![
+                true, true, true, true, false, true, true, false, false, true
+            ],
             "debt {}",
             decode_debt(&scheduler)
         );
@@ -1931,11 +1939,12 @@ mod tests {
         push_prefill(&mut scheduler, 1, 40_000, 0);
         push_decoder(&mut scheduler, 2);
         push_pass_prefill(&mut scheduler, 3, 1000, 0);
-        let mut executor = passes(3, &[40_000], 95_000);
+        let mut executor = passes(3, &[40_000], 15_000);
         let plan = step(&mut scheduler, &mut executor);
         assert_eq!(spans(&plan), vec![(2, 4, 5), (3, 0, 1000)]);
         assert_eq!(running_mut(&mut scheduler, 3).num_computed_tokens, 0);
-        assert!((decode_debt(&scheduler) - 20.0).abs() < 1e-9);
+        // Net debt after 15 ms decode + 40 ms pass at 0.5 share: 0.5*40 - 15 = 5 ms.
+        assert!((decode_debt(&scheduler) - 5.0).abs() < 1e-9);
         assert_eq!(running_mut(&mut scheduler, 1).overtaken, 0);
         step(&mut scheduler, &mut executor);
         step(&mut scheduler, &mut executor);
@@ -2248,8 +2257,9 @@ mod tests {
         executor.decode_micros = 30_000;
         let plan = step(&mut scheduler, &mut executor);
         assert_eq!(spans(&plan), vec![(1, 4, 5), (2, 0, 512)]);
-        assert_eq!(decode_debt(&scheduler), 256.0);
-        for (at, debt) in [226.0, 196.0, 166.0, 136.0, 106.0, 76.0, 46.0, 16.0, 0.0]
+        // Step 1 ran 30 ms decode beside 512 ms prefill: net debt = 0.5*512 - 30 = 226 ms.
+        assert_eq!(decode_debt(&scheduler), 226.0);
+        for (at, debt) in [196.0, 166.0, 136.0, 106.0, 76.0, 46.0, 16.0, 0.0]
             .into_iter()
             .enumerate()
         {
@@ -2259,11 +2269,11 @@ mod tests {
             assert_eq!(decode_debt(&scheduler), debt);
         }
         let plan = step(&mut scheduler, &mut executor);
-        assert_eq!(spans(&plan), vec![(1, 14, 15), (2, 512, 1024)]);
-        assert_eq!(decode_debt(&scheduler), 256.0);
+        assert_eq!(spans(&plan), vec![(1, 13, 14), (2, 512, 1024)]);
+        assert_eq!(decode_debt(&scheduler), 226.0);
         executor.finishing.insert(1);
         let plan = step(&mut scheduler, &mut executor);
-        assert_eq!(spans(&plan), vec![(1, 15, 16)]);
+        assert_eq!(spans(&plan), vec![(1, 14, 15)]);
         assert_eq!(decode_debt(&scheduler), 0.0);
     }
 
@@ -2827,15 +2837,15 @@ mod tests {
         push_pass_prefill(&mut scheduler, 1, 4096, 0);
 
         // Contended pass: 300 ms wall, of which 200 ms is host PLE I/O wait,
-        // leaving 100 ms of GPU prefill compute. With decode_share = 0.5,
-        // decode_debt_ms must increase by 0.5 * 100 ms = 50 ms (not 150 ms),
-        // while contended_prefill histogram records the full 300 ms wall time.
+        // leaving 100 ms of GPU prefill compute, beside a 10 ms inline decode.
+        // With decode_share = 0.5, net decode_debt_ms = 0.5 * 100 - 10 = 40 ms
+        // (not 140 ms), while contended_prefill histogram keeps full 300 ms.
         let mut exec = passes(2, &[300_000], 10_000);
         exec.prefill_io_wait_micros = 200_000;
         let _ = step(&mut scheduler, &mut exec);
         assert!(
-            (decode_debt(&scheduler) - 50.0).abs() < 1e-6,
-            "decode_debt_ms should accrue 0.5 * (300 - 200) = 50.0 ms, got {}",
+            (decode_debt(&scheduler) - 40.0).abs() < 1e-6,
+            "decode_debt_ms should accrue 0.5 * (300 - 200) - 10 = 40.0 ms, got {}",
             decode_debt(&scheduler)
         );
         let snap = scheduler.counters().snapshot();
@@ -2887,5 +2897,193 @@ mod tests {
         let sat_snap = sat_sched.counters().snapshot();
         assert_eq!(sat_snap.contended_prefill.samples, 1);
         assert!((sat_snap.contended_prefill.max_ms - 120.0).abs() < 1e-6);
+    }
+
+    /// Regression for the `decode_debt_ms` pre-clamp bug: in a contended step
+    /// running both decode (`D = 40 ms`) and a prefill pass (`P = 115 ms`,
+    /// `decode_share = 0.5`), inline decode credit must offset prefill accrual
+    /// BEFORE clamping to zero (`0.5 * 115 - 40 = 17.5 ms <= paid (40 ms)`).
+    /// Step 2 must immediately run `Dec + Pref` (no spurious extra decode-only
+    /// wave every pass), deferring prefill only once cumulative net debt
+    /// exceeds `paid`, and converging to `decode_wall / prefill_wall == 0.5`.
+    #[test]
+    fn mixed_step_decode_debt_offsets_inline_decode_before_clamping() {
+        let mut scheduler = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        push_decoder(&mut scheduler, 2);
+        push_pass_prefill(&mut scheduler, 1, 200_000, 0);
+        let mut exec = passes(200, &[115_000], 40_000);
+
+        // Step 1: Dec(40) + Pref(115) -> net debt = 57.5 - 40.0 = 17.5 ms <= 40.0 ms.
+        let p1 = step(&mut scheduler, &mut exec);
+        assert!(p1.rows.iter().any(|r| r.kind == StepKind::Prefill));
+        assert!((decode_debt(&scheduler) - 17.5).abs() < 1e-9);
+
+        // Step 2: immediately runs Dec(40) + Pref(115) -> net debt = 35.0 ms <= 40.0 ms.
+        let p2 = step(&mut scheduler, &mut exec);
+        assert!(p2.rows.iter().any(|r| r.kind == StepKind::Prefill));
+        assert!((decode_debt(&scheduler) - 35.0).abs() < 1e-9);
+
+        // Step 3: runs Dec(40) + Pref(115) -> net debt = 52.5 ms > 40.0 ms.
+        let p3 = step(&mut scheduler, &mut exec);
+        assert!(p3.rows.iter().any(|r| r.kind == StepKind::Prefill));
+        assert!((decode_debt(&scheduler) - 52.5).abs() < 1e-9);
+
+        // Step 4: decode-only wave works off 40 ms -> net debt = 12.5 ms <= 40.0 ms.
+        let p4 = step(&mut scheduler, &mut exec);
+        assert!(p4.rows.iter().all(|r| r.kind == StepKind::Decode));
+        assert!((decode_debt(&scheduler) - 12.5).abs() < 1e-9);
+
+        // Step 5: resumes Dec(40) + Pref(115) -> net debt = 30.0 ms.
+        let p5 = step(&mut scheduler, &mut exec);
+        assert!(p5.rows.iter().any(|r| r.kind == StepKind::Prefill));
+        assert!((decode_debt(&scheduler) - 30.0).abs() < 1e-9);
+
+        // Over 100 total steps, decode/prefill time ratio converges to 0.5
+        // (whereas pre-clamping forced a decode-only wave every other step,
+        // giving 80/115 = 0.696).
+        let mut decode_steps = 5u64;
+        let mut prefill_passes = 4u64;
+        for _ in 5..100 {
+            let plan = step(&mut scheduler, &mut exec);
+            decode_steps += 1;
+            if plan.rows.iter().any(|r| r.kind == StepKind::Prefill) {
+                prefill_passes += 1;
+            }
+        }
+        let ratio = (decode_steps as f64 * 40.0) / (prefill_passes as f64 * 115.0);
+        assert!(
+            (ratio - DEFAULT_DECODE_SHARE).abs() < 0.02,
+            "steady-state decode/prefill ratio should track 0.5, got {ratio:.4} \
+             (decode_steps={decode_steps}, prefill_passes={prefill_passes})"
+        );
+    }
+
+    /// `Scheduler::with_prefill_pass_ms` configures per-family contended pass
+    /// target walls while preserving `PREFILL_PASS_MS` as the default and
+    /// `None` for uncontended plans.
+    #[test]
+    fn with_prefill_pass_ms_configures_contended_pass_budget() {
+        let mut default_sched = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        push_decoder(&mut default_sched, 2);
+        push_pass_prefill(&mut default_sched, 1, 40_000, 0);
+        assert_eq!(
+            default_sched.build_plan_for_test(None).prefill_pass_ms,
+            Some(PREFILL_PASS_MS)
+        );
+
+        let mut custom =
+            measured_scheduler(262_144, DEFAULT_DECODE_SHARE).with_prefill_pass_ms(150);
+        push_decoder(&mut custom, 2);
+        push_pass_prefill(&mut custom, 1, 40_000, 0);
+        assert_eq!(custom.build_plan_for_test(None).prefill_pass_ms, Some(150));
+
+        // Uncontended plans still emit `prefill_pass_ms = None`.
+        running_mut(&mut custom, 2).status = TurnStatus::Draining;
+        assert_eq!(custom.build_plan_for_test(None).prefill_pass_ms, None);
+
+        // Zero clamps cleanly to 1 ms.
+        let mut zero_clamped =
+            measured_scheduler(262_144, DEFAULT_DECODE_SHARE).with_prefill_pass_ms(0);
+        push_decoder(&mut zero_clamped, 2);
+        push_pass_prefill(&mut zero_clamped, 1, 40_000, 0);
+        assert_eq!(
+            zero_clamped.build_plan_for_test(None).prefill_pass_ms,
+            Some(1)
+        );
+    }
+
+    /// `Scheduler::with_decode_share_per_extra_lane` scales decode debt accrual
+    /// linearly with active decoding lane count beyond the first while keeping
+    /// the default `0.0` behavior 100% flat and capping at
+    /// `MAX_SCALED_DECODE_SHARE` (`1.25`).
+    #[test]
+    fn with_decode_share_per_extra_lane_scales_debt_by_active_decoders_and_caps() {
+        // Helper: run one Dec(20 ms) + Pref(100 ms) pass with `n_decoders` active
+        // decoding lanes and return the resulting `decode_debt_ms`.
+        let debt_for = |base_share: f64, per_extra: f64, n_decoders: usize| -> f64 {
+            let mut sched =
+                measured_scheduler(262_144, base_share).with_decode_share_per_extra_lane(per_extra);
+            for i in 0..n_decoders {
+                push_decoder(&mut sched, 10 + i as SeqId);
+            }
+            push_pass_prefill(&mut sched, 1, 200_000, 0);
+            let mut exec = passes(10, &[100_000], 20_000);
+            let plan = step(&mut sched, &mut exec);
+            assert!(plan.rows.iter().any(|r| r.kind == StepKind::Prefill));
+            decode_debt(&sched)
+        };
+
+        // 1. Default `0.0` (flat) is completely unchanged regardless of decoder count.
+        let flat_1 = debt_for(0.45, 0.0, 1);
+        let flat_4 = debt_for(0.45, 0.0, 4);
+        assert!((flat_1 - 25.0).abs() < 1e-9, "got {flat_1}");
+        assert!((flat_4 - 25.0).abs() < 1e-9, "got {flat_4}");
+
+        // 2. Non-positive or NaN clamps cleanly to `0.0`.
+        assert!((debt_for(0.45, -0.5, 4) - 25.0).abs() < 1e-9);
+        assert!((debt_for(0.45, f64::NAN, 4) - 25.0).abs() < 1e-9);
+
+        // 3. `decode_share == 0.0` still accrues zero debt even with `per_extra > 0.0`.
+        assert_eq!(debt_for(0.0, 0.20, 4), 0.0);
+
+        // 4. NemoChonk Round 2 config (`0.45 + 0.20 * (active - 1)` capped at `1.25`):
+        //    1 -> 0.45 * 100 - 20 = 25 ms
+        //    2 -> 0.65 * 100 - 20 = 45 ms
+        //    3 -> 0.85 * 100 - 20 = 65 ms
+        //    4 -> 1.05 * 100 - 20 = 85 ms
+        //    5 -> min(1.25, 1.25) * 100 - 20 = 105 ms
+        //    6 -> min(1.45, 1.25) * 100 - 20 = 105 ms (capped at MAX_SCALED_DECODE_SHARE)
+        assert!((debt_for(0.45, 0.20, 1) - 25.0).abs() < 1e-9);
+        assert!((debt_for(0.45, 0.20, 2) - 45.0).abs() < 1e-9);
+        assert!((debt_for(0.45, 0.20, 3) - 65.0).abs() < 1e-9);
+        assert!((debt_for(0.45, 0.20, 4) - 85.0).abs() < 1e-9);
+        let capped_5 = debt_for(0.45, 0.20, 5);
+        let capped_6 = debt_for(0.45, 0.20, 6);
+        let expected_cap_debt = MAX_SCALED_DECODE_SHARE * 100.0 - 20.0;
+        assert!((capped_5 - expected_cap_debt).abs() < 1e-9);
+        assert!((capped_6 - expected_cap_debt).abs() < 1e-9);
+
+        // 5. Stream-paused decoders are NOT counted in `active_decoders`.
+        let mut paused_sched =
+            measured_scheduler(262_144, 0.45).with_decode_share_per_extra_lane(0.20);
+        push_decoder(&mut paused_sched, 10);
+        push_decoder(&mut paused_sched, 11);
+        push_decoder(&mut paused_sched, 12);
+        running_mut(&mut paused_sched, 11).stream_paused = true;
+        running_mut(&mut paused_sched, 12).stream_paused = true;
+        push_pass_prefill(&mut paused_sched, 1, 200_000, 0);
+        let mut exec = passes(10, &[100_000], 20_000);
+        let _ = step(&mut paused_sched, &mut exec);
+        assert!(
+            (decode_debt(&paused_sched) - 25.0).abs() < 1e-9,
+            "stream-paused decoders must not inflate effective decode_share, got {}",
+            decode_debt(&paused_sched)
+        );
+
+        // 6. Steady-state ratio at B=4 decoders with 90 ms pass and 50 ms decode wave
+        //    converges near effective share 1.05 (giving ~51% GPU time to decode instead
+        //    of 26% under flat 0.35).
+        let mut steady = measured_scheduler(262_144, 0.45)
+            .with_prefill_pass_ms(90)
+            .with_decode_share_per_extra_lane(0.20);
+        for id in 10..14 {
+            push_decoder(&mut steady, id);
+        }
+        push_pass_prefill(&mut steady, 1, 200_000, 0);
+        let mut steady_exec = passes(400, &[90_000], 50_000);
+        let mut decode_steps = 0u64;
+        let mut prefill_passes = 0u64;
+        for _ in 0..160 {
+            let plan = step(&mut steady, &mut steady_exec);
+            decode_steps += 1;
+            if plan.rows.iter().any(|r| r.kind == StepKind::Prefill) {
+                prefill_passes += 1;
+            }
+        }
+        let ratio = (decode_steps as f64 * 50.0) / (prefill_passes as f64 * 90.0);
+        assert!(
+            (ratio - 1.05).abs() < 0.05,
+            "B=4 steady-state decode/prefill ratio should track 1.05, got {ratio:.4}"
+        );
     }
 }

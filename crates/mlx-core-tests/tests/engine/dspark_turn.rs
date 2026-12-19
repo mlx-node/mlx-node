@@ -2736,7 +2736,8 @@ mod tests {
         let max_new_tokens = params.max_new_tokens;
 
         let tokenizer = tiny_tokenizer();
-        let mut decode_stream = tokenizer.decode_stream(true);
+        let mut decode_stream =
+            mlx_core::tokenizer::Qwen3DecodeStream::Hf(tokenizer.decode_stream(true));
         let sink = RecSink {
             chunks: Mutex::new(Vec::new()),
         };
@@ -2770,7 +2771,7 @@ mod tests {
                 callback: &sink,
                 cancelled: &cancelled,
                 decode_stream: &mut decode_stream,
-                tokenizer: &tokenizer,
+                tokenizer: (&tokenizer).into(),
                 streamed_text_len: &mut streamed_text_len,
                 last_is_reasoning: &mut last_is_reasoning,
                 emitter,

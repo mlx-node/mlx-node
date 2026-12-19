@@ -54,6 +54,10 @@ export type {
 // Inkling-2-Mini (hybrid SWA/Global + ShortConv + Looped MoE, GGUF + PE-Lang vision)
 export { Inkling2Model } from './stream.js';
 export type { Inkling2ContextLimits, Inkling2LoadOptions } from '@mlx-node/core';
+
+// Mistral 5 / NemoChonk (hybrid GDP + DSA + Latent Shortcut MXFP4 MoE + Pixtral vision)
+export { NemoChonkModel } from './stream.js';
+export type { NemoChonkConfigJs, NemoChonkContextLimits, NemoChonkLoadOptions } from '@mlx-node/core';
 // Nemotron H models
 //
 // The config/limits types ship alongside the class for the same reason
@@ -201,6 +205,7 @@ export {
   matchFamily,
   MODEL_FAMILY_DATA,
   MUSE_GLIMMER_SAMPLING_DEFAULTS,
+  NEMOCHONK_SAMPLING_DEFAULTS,
   NEMOTRON_SAMPLING_DEFAULTS,
   NON_GENERATIVE_FAMILY_IDS,
   QWEN3_NON_THINKING_SAMPLING_DEFAULTS,

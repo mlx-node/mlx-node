@@ -10,12 +10,12 @@ import { Meter, SplitBar } from '../../components/arc-x/split-bar/split-bar';
 import { Badge } from '../../components/arc/badge/badge';
 import { fill } from '../../lib/chat-strings';
 import { ENGINE } from '../../lib/engine-strings';
-import { engineState, nowItems, procKeyOf, rateText, stackPoints } from '../../lib/engine-view';
+import { engineState, memUsed, nowItems, procKeyOf, rateText, stackPoints } from '../../lib/engine-view';
 import { formatBytes, formatDuration, formatNumber, formatTps } from '../../lib/format';
 import type { LiveSample } from '../../lib/live-history';
 import { LANES, METRIC } from '../../lib/metric-strings';
 import { axisNumber } from '../../lib/metrics-view';
-import { SERIES_A, SERIES_B } from '../../lib/series';
+import { SERIES_A, SERIES_B, SERIES_C } from '../../lib/series';
 import type { RuntimeLive, RuntimeLiveGovernor, RuntimeProcessLive, RuntimeSeries } from '../../lib/types';
 import { PageGrid } from '../../shell/page';
 
@@ -131,7 +131,7 @@ export function NowTicker({
               <Meter
                 size="thin"
                 label="MLX memory against the wired limit"
-                value={process.mem.active}
+                value={memUsed(process)}
                 max={process.mem.wiredLimit > 0 ? process.mem.wiredLimit : null}
                 formatValue={formatBytes}
               />
@@ -185,6 +185,20 @@ export function RateAndMemory({
     },
   ];
   const mem = process.mem;
+  const kvPool = typeof mem.kvPool === 'number' && Number.isFinite(mem.kvPool) && mem.kvPool > 0 ? mem.kvPool : 0;
+  const hasKvPool = kvPool > 0;
+  const physFootprint =
+    typeof mem.physFootprint === 'number' && Number.isFinite(mem.physFootprint) && mem.physFootprint > 0
+      ? mem.physFootprint
+      : null;
+  const peakPhysFootprint =
+    typeof mem.peakPhysFootprint === 'number' && Number.isFinite(mem.peakPhysFootprint) && mem.peakPhysFootprint > 0
+      ? mem.peakPhysFootprint
+      : null;
+  const threshold =
+    peakPhysFootprint !== null
+      ? { value: peakPhysFootprint, label: 'Peak footprint' }
+      : { value: mem.peak, label: 'MLX peak' };
   const key = procKeyOf(process);
   const proc = series?.procs.find((row) => row.procKey === key);
   const pools = series?.sched.filter((row) => row.procKey === key) ?? [];
@@ -217,26 +231,59 @@ export function RateAndMemory({
             formatValue={formatBytes}
             segments={[
               { key: 'active', label: 'MLX active', value: mem.active, color: SERIES_A },
+              ...(hasKvPool ? [{ key: 'kvPool', label: 'KV cache pool', value: kvPool, color: SERIES_C }] : []),
               { key: 'cache', label: 'MLX cache (reusable)', value: mem.cache, color: SERIES_B },
             ]}
-            threshold={{ value: mem.peak, label: 'Peak' }}
+            threshold={threshold}
           />
           <KeyValue
             layout="rows"
             ariaLabel="Memory"
             items={[
-              { key: 'peak', label: 'Peak', value: formatBytes(mem.peak), hint: 'highest since start', numeric: true },
+              {
+                key: 'peak',
+                label: 'MLX peak',
+                labelTip: 'Highest MLX active allocation since start. Excludes the paged KV cache pool.',
+                value: formatBytes(mem.peak),
+                hint: 'highest since start',
+                numeric: true,
+              },
+              ...(peakPhysFootprint !== null
+                ? [
+                    {
+                      key: 'peak-footprint',
+                      label: 'Peak footprint',
+                      labelTip:
+                        'Highest physical memory charged to the engine process by the OS since start (MLX, KV cache pool, driver, and host heap).',
+                      value: formatBytes(peakPhysFootprint),
+                      hint: 'highest since start',
+                      numeric: true,
+                    },
+                  ]
+                : []),
               {
                 key: 'limit',
                 label: 'Wired limit',
                 value: mem.wiredLimit > 0 ? formatBytes(mem.wiredLimit) : null,
                 numeric: true,
               },
+              ...(physFootprint !== null
+                ? [
+                    {
+                      key: 'phys-footprint',
+                      label: 'Physical footprint',
+                      labelTip:
+                        'Total physical memory charged to the engine process by the OS (MLX, KV cache pool, driver, and host heap).',
+                      value: formatBytes(physFootprint),
+                      numeric: true,
+                    },
+                  ]
+                : []),
               {
                 key: 'rss',
                 label: 'Process RSS',
                 labelTip:
-                  'Memory the engine process holds outside Metal: its own heap and mapped files. Most MLX memory is in Metal and is not counted here.',
+                  'Pages currently mapped in the CPU page table (host heap, libraries, and CPU-touched shared Metal buffers). Overlaps with MLX active and KV cache pool rather than adding to them.',
                 value: formatBytes(mem.rss),
                 numeric: true,
               },
@@ -247,18 +294,22 @@ export function RateAndMemory({
                 numeric: true,
               },
               { key: 'chip', label: 'Chip', value: proc?.chip ?? null },
-              {
-                key: 'pools',
-                label: ENGINE.memory.pools,
-                value: pools.length === 0 ? null : formatBytes(poolBytes),
-                hint:
-                  pools.length === 0
-                    ? undefined
-                    : pools.length === 1
-                      ? ENGINE.memory.poolsHintOne
-                      : fill(ENGINE.memory.poolsHint, { n: formatNumber(pools.length) }),
-                numeric: true,
-              },
+              ...(mem.kvPool == null
+                ? [
+                    {
+                      key: 'pools',
+                      label: ENGINE.memory.pools,
+                      value: pools.length === 0 ? null : formatBytes(poolBytes),
+                      hint:
+                        pools.length === 0
+                          ? undefined
+                          : pools.length === 1
+                            ? ENGINE.memory.poolsHintOne
+                            : fill(ENGINE.memory.poolsHint, { n: formatNumber(pools.length) }),
+                      numeric: true,
+                    },
+                  ]
+                : []),
               ...governorMemoryRows(process.governor),
             ]}
           />

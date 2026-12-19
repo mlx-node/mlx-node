@@ -1,0 +1,7534 @@
+//! Core Mistral 5 / NemoChonk engine implementation:
+//! - [`NemoChonkInner`]: `ChatBackend`, `PagedBackend`, `HybridSchedulerBackend`,
+//!   `MtpBackend`, `FlatMtpBackend`
+//! - True multi-lane continuous batching via `forward_decode_paged_batched`
+//! - Scheduled MTP (depth up to 3, O(1) GDP tape rollback, batched verify bucketing)
+//! - Exclusive flat & paged MTP (`NemoChonkMtpStepper`)
+//! - Multimodal Pixtral vision turn support (`run_multimodal_turn_owned`)
+//! - SSD prefix cache integration (`PrefixDisk<NemoChonkPrefixCodec>`)
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use napi::{Error, Result};
+use rand::Rng;
+
+use super::cache::{
+    NemoChonkFlatCache, NemoChonkGdpDeferredTape, NemoChonkRecurrentState,
+    create_nemochonk_paged_adapter_with_recency, nemochonk_paged_pool_spec,
+};
+use super::config::{
+    BlockSpec, FfnKind, MixerKind, NEMOCHONK_PAGE_TOKENS, NemoChonkConfig, NemoChonkContextLimits,
+    NemoChonkLoadOptions, load_config_from_dir,
+};
+use super::forward::{
+    LmHeadMode, NemoChonkPrefillPassState, begin_prefill_paged_pass, compute_lm_logits,
+    forward_decode_paged_batched, forward_decode_paged_batched_device,
+    forward_decode_paged_batched_greedy, forward_flat, forward_prefill_paged_opt,
+    step_prefill_paged_pass,
+};
+use super::memory::{NemoChonkAllocateUnits, NemoChonkStateCounters, next_nemochonk_model_id};
+use super::mtp::{
+    MtpBatchProposalLane, NemoChonkMtpState, forward_mtp_kv_only, forward_mtp_kv_only_batched,
+    forward_mtp_step_with_embeds, propose_mtp_batch_lazy,
+};
+use super::persist::{
+    BLOCK_ROWS, DEFAULT_STATE_RAM_CAP_BYTES, MIN_DISK_PERSIST_ROWS, NemoChonkDisk,
+    NemoChonkPrefixState, NemoChonkStateStore, ROLLING_CHECKPOINT_STRIDE,
+    SMALL_HOST_STATE_RAM_CAP_BYTES, compute_prefill_publish_boundaries_for,
+    encoded_state_span_bytes, trim_state_store_ram,
+};
+use super::vision::{encode_images, merge_image_embeddings, preprocess_mistral_image};
+use super::weights::{NemoChonkWeightLoadOptions, NemoChonkWeights};
+use crate::array::{DType, MxArray};
+use crate::cache_limit::{CacheLimitGuard, PoolCacheLimitGuard};
+use crate::decode_profiler::DecodeProfiler;
+use crate::disk_tier::TierHandle;
+use crate::disk_tier::prefix_disk::{Closer, DiskRead, DiskTelemetry};
+use crate::disk_tier::state_disk::Tick;
+use crate::disk_tier::store::{EntryId, Lineage, StateClass};
+use crate::engine::backend::{
+    ChatBackend, DecodeStep, DsparkProposal, FinalizeArgs, MtpBackend, MtpStepper, MtpTurnSetup,
+    PagedBackend, PagedPrefix, PagedSpeculativeArgs, ResetScope, SaveStateArgs, SpecFrontier,
+    StreamEmitter, TurnOutput, TurnSetup, WholeTurnArgs,
+};
+use crate::engine::cmd::ChatCmd;
+use crate::engine::decode::{TurnStreaming, run_decode_loop};
+use crate::engine::finalize::compute_performance_metrics;
+use crate::engine::governor::allocate::{
+    Admission as GovernorAdmission, KvAdmission, Refusal, StateAdmission,
+    allocate as governor_allocate,
+};
+use crate::engine::governor::governor::{
+    DFlash2StateStatus, Governor, MemoryAccounts, ModelGuard, ModelRegistration, Reservation,
+    start_under_growth_lock, whole_turn_spec,
+};
+use crate::engine::governor::ledger::{
+    ClaimClass, ClaimSpec, NeedTiming, ReachClass, Taken as LedgerTaken, UnitRuns, Victim,
+    VictimQuery, WantedChains,
+};
+use crate::engine::hybrid_scheduler::{
+    HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor, NoRestoreTicket,
+    ScheduledPrefillPass, ScheduledPrefixAdmission, ScheduledProposalRequest,
+    ScheduledVerifyCommit, ScheduledVerifyRow, SchedulerOwnerContext, StepClaims,
+    execute_exclusive_owner_barrier,
+};
+use crate::engine::memory_plan::{
+    KvLayout, LaneShape, LiveMemory, Margin, MemoryFootprint, MemoryPlan, PlanError, PoolInput,
+    check_max_context, live_memory, max_memory_option, select_max_lanes_preserving_window,
+};
+use crate::engine::mtp_decode::{MtpCommitAnchor, MtpVerifyOutput};
+use crate::engine::mtp_turn::{
+    FlatMtpBackend, FlatMtpPrefill, MtpTurnArgs, MtpTurnOutcome, run_flat_mtp_turn, run_mtp_turn,
+};
+use crate::engine::paged_epilogue::FinalTokenPolicy;
+use crate::engine::paged_stepper::{EvalPolicy, PagedStepModel, PagedStepper};
+use crate::engine::params::{
+    ChatParams, ModelGenerationDefaults, ThinkingPolicy, apply_generation_defaults,
+    extract_chat_params, generated_capacity_hint,
+};
+use crate::engine::penalties::{
+    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+};
+use crate::engine::plan::{
+    ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
+    SpeculativePlan,
+};
+use crate::engine::prerender::{PromptDialect, PromptPrerenderer};
+use crate::engine::prompt_parts::PendingPromptParts;
+use crate::engine::scheduler::{
+    MeasuredConfig, PreemptionMode, StepPlan, context_output_budget, is_paged_allocation_blocked,
+};
+use crate::engine::types::{ChatConfig, ChatResult};
+use crate::models::forward::PREFILL_CANCELLED;
+use crate::nn::Embedding;
+use crate::sampling;
+use crate::stream::{Stream, StreamContext, WiredLimitContext, WiredResidency};
+use crate::tokenizer::tekken::{
+    TEKKEN_BEGIN_THINK_ID, TEKKEN_END_THINK_ID, TEKKEN_EOS_ID, apply_image_order,
+    chat_image_order_v15,
+};
+use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
+use crate::tools::mistral::{MistralStreamEmitter, parse_mistral_output, parse_mistral_tokens};
+use crate::transformer::KvFormat;
+use crate::transformer::paged_kv_cache_adapter::{
+    PagedKVCacheAdapter, PagedTurnPlan, PendingPoolWritesSnapshot, SeqId,
+    synchronize_stream_checked,
+};
+
+/// Prefill chunk size (multiple of 32) matching scheduler `PREFILL_CHUNK_ROWS = 2048`
+/// for single-pass short/medium prefills and bounded peak intermediate memory.
+pub const PREFILL_CHUNK_TOKENS: usize = 2048;
+
+/// Default & maximum native MTP speculative draft depth for NemoChonk.
+pub const DEFAULT_MTP_DEPTH: usize = 3;
+pub const MAX_MTP_DEPTH: usize = 3;
+
+/// Maximum duration deferred SSD flushes may wait during continuous multi-agent
+/// bursts (`open_turns.len() > 1`) or alongside a long-running decoder before a
+/// turn completion or regular scheduler disk tick (`Tick::Full`) runs one
+/// bounded non-blocking `DiskFlushMode::StepNow` (provided no contended prefill
+/// run is currently in flight).
+const DEFERRED_DISK_STALE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Per-sequence scheduled MTP drafting state.
+pub struct NemoChonkMtpLane {
+    /// Target token frontier (number of tokens committed in target KV + GDP).
+    pub frontier: u32,
+    /// Post-final-norm target hidden state `[1, D]` BF16 at position `frontier - 1`.
+    pub seed_hidden: Option<MxArray>,
+    /// 1-layer flat DSA cache holding `frontier - 1` committed shifted pairs.
+    pub mtp_state: NemoChonkMtpState,
+}
+
+/// Deferred or single-step GDP recurrent state held between `run_scheduled_verify(_device)`
+/// and `commit_scheduled_verify`.
+enum PendingVerifyGdp {
+    /// Multi-step verify (`K > 1`): compact deferred tape for O(1) `gdp_replay_commit_lane`.
+    Deferred {
+        tape: Arc<NemoChonkGdpDeferredTape>,
+        lane: usize,
+    },
+    /// Single-step AR peer (`K == 1`): direct post-step state (zero tape allocation).
+    SingleStep(NemoChonkRecurrentState),
+}
+
+/// Open verify state held between `run_scheduled_verify(_device)` and `commit_scheduled_verify`.
+struct PendingVerifyLane {
+    first_position: u32,
+    tokens: Vec<u32>,
+    needs_patch: bool,
+    speculative: bool,
+    gdp: PendingVerifyGdp,
+    /// `[K, D]` BFloat16 post-final-norm target hiddens for this lane's verify rows.
+    verify_hiddens: MxArray,
+}
+
+/// Resolved prefix split returned by [`NemoChonkInner::prime_prefix_state`].
+#[derive(Clone, Debug)]
+pub struct NemoChonkPrefixInfo {
+    pub effective_cached_prefix_len: usize,
+    pub suffix_len: usize,
+    pub full_tokens: Vec<u32>,
+    pub cache_salt: u64,
+    /// Whether the sequence's GDP recurrent state is already aligned at
+    /// `effective_cached_prefix_len` (either warm live continuation or restored
+    /// from RAM/SSD `HybridStateStore`).
+    pub state_aligned: bool,
+    /// Where the reused prompt prefix came from:
+    /// `"warm_live"`, `"ram_state"`, `"ssd_state"`, or `"none"`.
+    pub match_source: &'static str,
+}
+
+impl PagedPrefix for NemoChonkPrefixInfo {
+    fn effective_cached_prefix_len(&self) -> usize {
+        self.effective_cached_prefix_len
+    }
+
+    fn suffix_len(&self) -> usize {
+        self.suffix_len
+    }
+
+    fn prefix_match_source(&self) -> Option<&'static str> {
+        Some(self.match_source)
+    }
+}
+
+/// Core state owned exclusively by the NemoChonk model thread.
+pub struct NemoChonkInner {
+    pub(crate) weights: NemoChonkWeights,
+    pub(crate) tokenizer: Arc<Qwen3Tokenizer>,
+    pub(crate) embedding: Embedding,
+    pub(crate) kv_format: KvFormat,
+    pub(crate) generation_defaults: ModelGenerationDefaults,
+    pub(crate) paged_adapter: Option<PagedKVCacheAdapter>,
+    pub(crate) _cache_limit_guard: CacheLimitGuard,
+    pub(crate) _pool_cache_limit_guard: Option<PoolCacheLimitGuard>,
+    pub(crate) wired_residency: Option<Arc<WiredResidency>>,
+    pub(crate) wired_limit_bytes_val: Option<u64>,
+    pub(crate) max_lanes: u32,
+    pub(crate) effective_window_tokens: u32,
+    pub(crate) paged_block_capacity: u32,
+    pub(crate) paged_block_size: u32,
+    pub(crate) force_serial: bool,
+
+    // Flat (serial / multimodal / fallback) cache & session state.
+    pub(crate) flat_cache: NemoChonkFlatCache,
+    pub(crate) flat_caches_desynced: bool,
+    pub(crate) cached_token_history: Vec<u32>,
+    pub(crate) turn_cancel: Option<Arc<AtomicBool>>,
+
+    // Active paged sequence for single-session `PagedBackend` hooks.
+    pub(crate) active_paged_seq: SeqId,
+
+    // Per-sequence live GDP recurrent states (keyed by SeqId).
+    pub(crate) seq_recurrent: BTreeMap<SeqId, NemoChonkRecurrentState>,
+
+    // Per-sequence scheduled MTP lanes & open verify waves.
+    pub(crate) seq_mtp: HashMap<SeqId, NemoChonkMtpLane>,
+    pending_verify: HashMap<SeqId, PendingVerifyLane>,
+    pending_verify_pool_snapshot: Option<PendingPoolWritesSnapshot>,
+
+    // Pending seed handed from `prefill_flat_mtp` / `admit_paged_speculative_decode`
+    // to `MtpBackend::begin_mtp_decode`.
+    pending_mtp_seed: Option<ExclusiveMtpSeed>,
+
+    // Per-turn image permutation computed during Tekken v15 normalization in
+    // `render_prompt` / `validate_image_messages_budget` and consumed by
+    // `run_multimodal_turn_owned` so reordered parallel tool results keep each
+    // image paired with its matching `[IMG]` placeholder run.
+    pending_image_order: RefCell<Option<Vec<usize>>>,
+
+    // Per-sequence last published block-aligned depth, cache salt, lazy
+    // candidate turn-boundary snapshot `(row, state)`, mid-prefill publish
+    // boundaries, cache-reuse eligibility, static/dynamic prefix breakpoints,
+    // and resumable layer-pass prefill runs.
+    seq_published_rows: HashMap<SeqId, usize>,
+    seq_cache_salts: HashMap<SeqId, u64>,
+    seq_reuse_cache: HashMap<SeqId, bool>,
+    seq_prompt_lens: HashMap<SeqId, usize>,
+    seq_static_breaks: HashMap<SeqId, Vec<usize>>,
+    seq_dynamic_breaks: HashMap<SeqId, Vec<usize>>,
+    seq_prefill_anchor: HashMap<SeqId, usize>,
+    pub(crate) seq_boundary_candidate: HashMap<SeqId, (usize, NemoChonkRecurrentState)>,
+    pending_prefill_publishes: Vec<PendingPrefillPublish>,
+    prefill_runs: HashMap<SeqId, NemoChonkPrefillRun>,
+    prefill_ms_per_block_tok: Option<f64>,
+    pub(crate) open_turns: HashSet<SeqId>,
+    disk_flush_deferred: bool,
+    first_deferred_disk_at: Option<Instant>,
+    last_prefill_slice_synced: bool,
+
+    // Active paged sequence & governor tracking.
+    pub(crate) seq_used_state_block: HashMap<SeqId, u64>,
+    pub(crate) active_scheduled_seqs: HashSet<SeqId>,
+    pub(crate) wanted_chains: WantedChains,
+    pub(crate) published_landing_pages: u32,
+    pub(crate) state_counters: NemoChonkStateCounters,
+
+    // Content-addressed RAM + SSD prefix state tier.
+    pub(crate) states: NemoChonkStateStore,
+    pub(crate) state_ram_cap: u64,
+    pub(crate) disk: Option<NemoChonkDisk>,
+    pub(crate) telemetry: Arc<DiskTelemetry>,
+
+    // Governor model registration — MUST stay declared AFTER `paged_adapter`,
+    // `_pool_cache_limit_guard`, `states`, and `disk` so `Drop` frees disk,
+    // KV pool, and parked states BEFORE unregistering from `MemoryGovernor`.
+    pub(crate) memory_registration: Option<ModelGuard<'static>>,
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    multimodal_cancel_before_commit: Option<Arc<AtomicBool>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    recorded_prefill_chunk_ranges: Vec<(usize, usize)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    force_live_metal_disk_deferral: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    force_partial_kv_cap: Option<u32>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    force_rolling_checkpoint_stride: Option<usize>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    fail_next_rolling_checkpoint_eval: Option<String>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    force_deferred_disk_stale_interval: Option<Duration>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    prefill_error_stream_drains: usize,
+}
+
+/// How [`NemoChonkInner::flush_turn_boundary_state_with_mode`] drives
+/// [`NemoChonkDisk`] after closing a sequence's cursor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskFlushMode {
+    /// Defer synchronous `disk.step_now` (and its `PoolBlocks::begin` GPU sync)
+    /// while another peer lane is still open on live Metal; run non-blocking
+    /// `poll_landings` and record `disk_flush_deferred = true`.
+    Defer,
+    /// Flush immediately via `disk.step_now` (zero-copy `StorageModeShared`
+    /// block pinning when available) on final-peer completion.
+    StepNow,
+    /// Flush immediately via `disk.step_now_eager`, materializing victim KV
+    /// blocks synchronously into host memory without GPU pins so preemption
+    /// can immediately release and reclaim 100% of the victim's blocks under
+    /// pool pressure without losing its SSD checkpoint.
+    StepNowEager,
+}
+
+/// Resumable per-sequence layer-pass prefill state held across
+/// [`ScheduledPrefillPass::Paused`] yields so peer decode waves interleave
+/// every `~PREFILL_PASS_MS` (~100 ms) instead of blocking behind full 48-block
+/// 2048-token prefills.
+struct NemoChonkPrefillRun {
+    slice_start: usize,
+    slice_end: usize,
+    next_subchunk_start: usize,
+    total_blocks: usize,
+    active_chunk: Option<NemoChonkPrefillPassState>,
+    recorded_in_chunk: u32,
+}
+
+impl NemoChonkPrefillRun {
+    fn progress_rows(&self) -> u32 {
+        let completed_subchunks = self.next_subchunk_start.saturating_sub(self.slice_start);
+        let in_chunk = match self.active_chunk.as_ref() {
+            Some(pass) => (pass.t_len * pass.next_block_idx) / self.total_blocks.max(1),
+            None => 0,
+        };
+        (completed_subchunks + in_chunk) as u32
+    }
+}
+
+struct PendingPrefillPublish {
+    seq_id: SeqId,
+    tokens: Vec<u32>,
+    salt: u64,
+    row: usize,
+    state: NemoChonkRecurrentState,
+    class: StateClass,
+    is_head: bool,
+    expedite: bool,
+}
+
+struct ExclusiveMtpSeed {
+    mtp_state: NemoChonkMtpState,
+    committed_len: usize,
+    is_paged: bool,
+    seq_id: SeqId,
+}
+
+impl Drop for NemoChonkInner {
+    fn drop(&mut self) {
+        self.drain_pending_prefill_publishes(None);
+        if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.paged_adapter.as_mut()) {
+            disk.dispose_cleanly(&mut self.states, adapter);
+        }
+    }
+}
+
+/// Engine wrapper driven by `ModelThread`: either multi-lane `HybridSchedulerState`
+/// or serial `NemoChonkInner` when `MLX_SERVE_FORCE_SERIAL=1` or paged pool is unavailable.
+pub enum NemoChonkEngine {
+    Paged(Box<HybridSchedulerState<NemoChonkInner>>),
+    Flat(Box<NemoChonkInner>),
+}
+
+/// Default DSA K/V cache format for NemoChonk: `Int8` on Metal hosts (halving
+/// paged K/V memory with native Metal int8 attention kernels), `Bf16` elsewhere.
+#[inline]
+pub fn default_nemochonk_kv_format() -> KvFormat {
+    if crate::accelerator::host_has_metal() {
+        KvFormat::Int8
+    } else {
+        KvFormat::Bf16
+    }
+}
+
+/// Parse `kv_format` option string (`None` or empty -> [`default_nemochonk_kv_format()`],
+/// `"int8"` -> `Int8`, `"bf16"` -> `Bf16`, case-insensitive).
+pub fn resolve_kv_format(raw: Option<&str>) -> Result<KvFormat> {
+    resolve_kv_format_for_mode(raw, false)
+}
+
+/// Resolve `kv_format` for a load, honoring `force_serial`: serial mode disables
+/// paged attention and grows flat BF16 slabs (`NemoChonkFlatCache`), so omitted
+/// `kv_format` defaults to `Bf16` and explicit `"int8"` is rejected.
+fn resolve_kv_format_for_mode(raw: Option<&str>, force_serial: bool) -> Result<KvFormat> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(if force_serial {
+            KvFormat::Bf16
+        } else {
+            default_nemochonk_kv_format()
+        }),
+        Some(s) if s.eq_ignore_ascii_case("int8") => {
+            if force_serial {
+                Err(Error::from_reason(
+                    "NemoChonk serial mode (MLX_SERVE_FORCE_SERIAL=1) uses flat BF16 cache and does not support kvFormat='int8'",
+                ))
+            } else {
+                Ok(KvFormat::Int8)
+            }
+        }
+        Some(s) if s.eq_ignore_ascii_case("bf16") => Ok(KvFormat::Bf16),
+        Some(other) => Err(Error::from_reason(format!(
+            "NemoChonk unsupported kvFormat {other:?} (expected 'int8' or 'bf16')"
+        ))),
+    }
+}
+
+/// Snapshot metadata returned from the model thread after loading [`NemoChonkInner`].
+pub struct LoadedNemoChonkMeta {
+    pub config: NemoChonkConfig,
+    pub tokenizer: Arc<Qwen3Tokenizer>,
+    pub limits: NemoChonkContextLimits,
+    pub governor_model_id: Option<u64>,
+    pub max_lanes: u32,
+    pub paged_active: bool,
+    pub mtp_active: bool,
+    pub vision_active: bool,
+    pub closer: Option<Weak<Closer>>,
+    pub state_tier: TierHandle,
+    pub telemetry: Arc<DiskTelemetry>,
+}
+
+impl NemoChonkInner {
+    /// Load a NemoChonk checkpoint directory, size the paged DSA KV+index pool
+    /// via [`MemoryPlan`], wire Metal residency and cache-limit guards, and open
+    /// the optional SSD [`NemoChonkDisk`] prefix cache.
+    pub fn load_from_dir(
+        model_path: &Path,
+        options: Option<&NemoChonkLoadOptions>,
+    ) -> Result<Self> {
+        let default_opts = NemoChonkLoadOptions::default();
+        let opts = options.unwrap_or(&default_opts);
+        let force_serial = HybridSchedulerState::<NemoChonkInner>::force_serial();
+        let kv_format = resolve_kv_format_for_mode(opts.kv_format.as_deref(), force_serial)?;
+
+        let (config, _cfg_path) = load_config_from_dir(model_path)?;
+        let tokenizer = load_nemochonk_tokenizer(model_path)?;
+
+        let weight_opts = NemoChonkWeightLoadOptions {
+            load_mtp: opts.enable_mtp.unwrap_or(true),
+            load_vision: opts.load_vision.unwrap_or(true),
+        };
+        let weights = NemoChonkWeights::load_from_dir(model_path, &config, &weight_opts)?;
+        let embedding = Embedding::from_weight(&weights.tok_embeddings)?;
+
+        let eos_id = tokenizer
+            .tekken()
+            .map_or(TEKKEN_EOS_ID, |t| t.eos_token_id());
+        // Mistral 5 / NemoChonk recommended generation defaults.
+        let generation_defaults = ModelGenerationDefaults {
+            temperature: Some(1.0),
+            top_k: None,
+            top_p: Some(1.0),
+            min_p: Some(0.005),
+            repetition_penalty: None,
+            do_sample: Some(true),
+            eos_token_ids: vec![eos_id],
+        };
+
+        let max_memory_bytes = max_memory_option("nemochonk", opts.max_memory_bytes)?;
+        let max_context_tokens = parse_max_context_tokens(opts.max_context_tokens)?;
+
+        let resident_bytes = weights.resident_bytes as u64;
+        let cache_limit_guard = crate::cache_limit::coordinator().register(resident_bytes.max(1));
+
+        let num_dsa = config.num_dsa_layers();
+        let block_size = NEMOCHONK_PAGE_TOKENS;
+        let trained_window = config
+            .max_position_embeddings
+            .clamp(block_size as usize, u32::MAX as usize) as u32;
+        let gdp_state_bytes = NemoChonkRecurrentState::byte_size(&config) as u64;
+        let mtp_loaded = weights.mtp.is_some();
+        // Lightweight per-token 1-layer flat DSA MTP cache (~1.28 KB/tok).
+        let mtp_bytes_per_token: u64 = if mtp_loaded {
+            let head_dim = config.head_dim as u64;
+            let index_dim = config.dsa_index_dim() as u64;
+            (head_dim * 2 * 2).saturating_add(index_dim * 2)
+        } else {
+            0
+        };
+
+        if !force_serial && num_dsa > 0 {
+            crate::array::memory::synchronize_and_clear_cache();
+        }
+        let live = live_memory().unwrap_or(LiveMemory {
+            working_set_bytes: resident_bytes.saturating_add(16 << 30),
+            active_bytes: resident_bytes,
+            registered_pool_bytes: 0,
+        });
+
+        let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+        let (
+            paged_adapter,
+            pool_guard,
+            memory_registration,
+            max_lanes,
+            effective_window_tokens,
+            paged_block_capacity,
+            wired_limit_bytes_val,
+        ) = if num_dsa > 0 {
+            let kv_layout = KvLayout::of(
+                num_dsa,
+                config.n_kv_heads as i32,
+                config.head_dim as i32,
+                DType::BFloat16,
+                kv_format,
+            )
+            .with_index_rows(config.dsa_index_dim() as u64, u64::from(block_size));
+
+            let bytes_per_block = kv_layout.page_bytes();
+            let state_staging_bytes = if force_serial || opts.cache_disk.as_deref() == Some("0") {
+                0
+            } else {
+                encoded_state_span_bytes(&config).unwrap_or(gdp_state_bytes)
+            };
+
+            let footprint = MemoryFootprint {
+                working_set_bytes: live.working_set_bytes,
+                max_memory_bytes,
+                active_bytes: live.active_bytes.max(resident_bytes),
+                other_pool_bytes: live.registered_pool_bytes,
+                staging_bytes: if force_serial {
+                    0
+                } else {
+                    mlx_paged_attn::RESTORE_STAGING_BYTES
+                },
+                state_staging_bytes,
+                draft_weights_bytes: 0,
+                held_back_bytes: 0,
+                margin: if force_serial {
+                    Margin::Unguarded
+                } else {
+                    Margin::Ledger
+                },
+            };
+
+            // Up to 4 concurrent lanes on < 256 GiB hosts, up to 8 on >= 256 GiB.
+            let target_max_lanes: u32 = if force_serial {
+                1
+            } else if live.working_set_bytes >= (256u64 << 30) {
+                8
+            } else {
+                4
+            };
+
+            // Initial runway must exceed one lane's GDP recurrent-state block
+            // equivalent plus starter KV runway so first-turn admission fits
+            // without a forced grow stall.
+            let recurrent_equiv_blocks = gdp_state_bytes
+                .div_ceil(bytes_per_block.max(1))
+                .min(u32::MAX as u64) as u32;
+            let runway_blocks: u32 = 64u32.saturating_add(recurrent_equiv_blocks).max(256);
+            let eval_for_lanes = |lanes: u32| -> std::result::Result<MemoryPlan, PlanError> {
+                let lanes_u64 = u64::from(lanes.max(1));
+                let transient_fn = |window: u32| -> u64 {
+                    let chunk = u64::from(window).min(PREFILL_CHUNK_TOKENS as u64);
+                    // Prefill activation peak: ~8 * chunk * dim * 2 bytes.
+                    let prefill = chunk.saturating_mul(config.dim as u64).saturating_mul(16);
+                    // Decode activation peak across `lanes` concurrent lanes.
+                    let decode = lanes_u64
+                        .saturating_mul(config.dim as u64)
+                        .saturating_mul(32);
+                    prefill.max(decode)
+                };
+                let state_fn = |window: u32| -> u64 {
+                    let per_lane = gdp_state_bytes
+                        .saturating_add(mtp_bytes_per_token.saturating_mul(u64::from(window)));
+                    lanes_u64.saturating_mul(per_lane)
+                };
+                let pool_input = PoolInput {
+                    shape: LaneShape {
+                        trained: trained_window,
+                        lane_bytes: gdp_state_bytes,
+                        layout: kv_layout,
+                        scratch_rows: (MAX_MTP_DEPTH + 1) as u64,
+                        transient: &transient_fn,
+                    },
+                    bytes_per_block,
+                    layers: num_dsa as u64,
+                    runway_blocks,
+                    explicit_mib: None,
+                    lane_in_pool: false,
+                    state: &state_fn,
+                };
+                let mut plan = MemoryPlan::evaluate(footprint, Some(pool_input))?;
+                if let Some(ref mut p) = plan.pool {
+                    p.lanes = lanes;
+                }
+                Ok(plan)
+            };
+
+            let (plan, chosen_lanes) =
+                select_max_lanes_preserving_window(target_max_lanes, eval_for_lanes, |p| {
+                    p.pool.as_ref().map(|pool| pool.lane.window.maximum())
+                })
+                .map_err(|e| Error::from_reason(e.message("nemochonk")))?;
+
+            let pool_plan = plan.pool.as_ref().ok_or_else(|| {
+                Error::from_reason("nemochonk memory plan produced no paged KV pool plan")
+            })?;
+            check_max_context(pool_plan.lane.window, plan.bound, max_context_tokens)
+                .map_err(|e| Error::from_reason(e.message("nemochonk")))?;
+
+            let eff_window = max_context_tokens
+                .map_or(pool_plan.lane.window.maximum(), |req| {
+                    req.min(pool_plan.lane.window.maximum())
+                })
+                .max(block_size);
+            let wired_bytes = plan.hard_budget_bytes;
+
+            if force_serial {
+                (None, None, None, 1, eff_window, 0, Some(wired_bytes))
+            } else {
+                // Size pool block ceiling for `eff_window` plus multi-lane headroom.
+                let min_blocks_for_window = eff_window.div_ceil(block_size).saturating_add(2);
+                let max_blocks = pool_plan
+                    .max_blocks
+                    .max(min_blocks_for_window)
+                    .min(pool_plan.max_blocks.max(runway_blocks));
+                let min_initial_blocks = pool_plan.runway_blocks.min(max_blocks).max(1);
+                let initial_blocks = pool_plan
+                    .initial_blocks
+                    .max(pool_plan.runway_blocks)
+                    .min(max_blocks)
+                    .max(1);
+
+                let (pa_cfg, cache_dtype, page_layout) =
+                    nemochonk_paged_pool_spec(&config, block_size, kv_format)?;
+                let gov = crate::engine::governor::governor();
+                let model_id = next_nemochonk_model_id();
+                let registration = ModelRegistration {
+                    model_id,
+                    hard_budget: plan.hard_budget_bytes,
+                    untracked: plan.untracked_reserve_bytes(),
+                    page_bytes: bytes_per_block,
+                };
+                let load_with_blocks =
+                    |blocks: u32| -> Result<(ModelGuard<'static>, PagedKVCacheAdapter)> {
+                        let projected_bytes =
+                        mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_index_dtype(
+                            &pa_cfg,
+                            blocks,
+                            max_blocks,
+                            cache_dtype,
+                            page_layout,
+                            mlx_paged_attn::metal::MetalDtype::BFloat16,
+                        )
+                        .unwrap_or_else(|_| u64::from(blocks).saturating_mul(bytes_per_block));
+                        start_under_growth_lock(gov, || {
+                            gov.load_pool(registration, projected_bytes, || {
+                                create_nemochonk_paged_adapter_with_recency(
+                                    &config,
+                                    blocks,
+                                    max_blocks,
+                                    block_size,
+                                    kv_format,
+                                    Arc::clone(&recency),
+                                )
+                                .map_err(|e| e.reason)
+                            })
+                            .map_err(Error::from_reason)
+                        })
+                    };
+                let (reg_guard, mut adapter) = match load_with_blocks(initial_blocks) {
+                    Ok(loaded) => loaded,
+                    Err(_) if initial_blocks > min_initial_blocks => {
+                        load_with_blocks(min_initial_blocks)?
+                    }
+                    Err(err) => return Err(err),
+                };
+                adapter.set_admission(Arc::new(gov));
+
+                if pool_plan.runway_blocks < max_blocks {
+                    let actual_bpb = adapter.bytes_per_block().unwrap_or(bytes_per_block).max(1);
+                    let extent_blocks =
+                        crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(
+                            actual_bpb,
+                        )
+                        .clamp(16.min(max_blocks.max(1)), 4096.min(max_blocks.max(1)));
+                    let mut max_step =
+                        geometric_max_step_blocks(extent_blocks, max_blocks, actual_bpb);
+                    if max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable() {
+                        max_step = max_step.max(extent_blocks.saturating_mul(16));
+                    }
+                    adapter.set_extent_growth_geometric(extent_blocks, max_step);
+                    adapter.set_extent_runway_blocks(pool_plan.runway_blocks.min(initial_blocks));
+                }
+                // `set_memory_ceiling` takes the TOTAL process memory ceiling (weights + pools),
+                // matching `qwen3_5/model/lifecycle.rs`.
+                adapter.set_memory_ceiling(plan.ceiling_bytes());
+
+                let pool_guard =
+                    crate::cache_limit::coordinator().register_pool(adapter.pool_resident_bytes());
+                crate::engine::persistence::attach_pool_growth_notifier(&mut adapter, &pool_guard);
+
+                (
+                    Some(adapter),
+                    Some(pool_guard),
+                    Some(reg_guard),
+                    chosen_lanes.max(1),
+                    eff_window,
+                    max_blocks,
+                    Some(wired_bytes),
+                )
+            }
+        } else {
+            let eff_window = max_context_tokens
+                .map_or(trained_window, |req| req.min(trained_window))
+                .max(block_size);
+            (None, None, None, 1, eff_window, 0, None)
+        };
+
+        let wired_residency = wired_limit_bytes_val.map(|bytes| {
+            let limit = usize::try_from(bytes).unwrap_or(usize::MAX);
+            WiredResidency::new(move || limit)
+        });
+
+        let flat_cache = NemoChonkFlatCache::new(&config)?;
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut states = NemoChonkStateStore::new(block_size);
+        states.share_recency(recency);
+        let mut paged_adapter = paged_adapter;
+
+        let disk = if let Some(ref mut adapter) = paged_adapter {
+            let opened = NemoChonkDisk::open_and_attach(
+                opts,
+                &weights,
+                kv_format,
+                adapter,
+                &mut states,
+                mtp_loaded,
+                Arc::clone(&telemetry),
+            )?;
+            if let (Some(disk), Some(reg)) = (opened.as_ref(), memory_registration.as_ref()) {
+                disk.wake_model_on_landing(reg.model_id());
+            }
+            adapter.set_state_marks(states.marks());
+            opened
+        } else {
+            None
+        };
+
+        let base_ram_cap = if live.working_set_bytes >= (64u64 << 30) {
+            DEFAULT_STATE_RAM_CAP_BYTES
+        } else {
+            SMALL_HOST_STATE_RAM_CAP_BYTES
+        };
+        let state_ram_cap = base_ram_cap.max(gdp_state_bytes.saturating_mul(4));
+
+        Ok(Self {
+            weights,
+            tokenizer,
+            embedding,
+            kv_format,
+            generation_defaults,
+            paged_adapter,
+            _cache_limit_guard: cache_limit_guard,
+            _pool_cache_limit_guard: pool_guard,
+            wired_residency,
+            wired_limit_bytes_val,
+            max_lanes,
+            effective_window_tokens,
+            paged_block_capacity,
+            paged_block_size: block_size,
+            force_serial,
+            flat_cache,
+            flat_caches_desynced: false,
+            cached_token_history: Vec::new(),
+            turn_cancel: None,
+            active_paged_seq: 0,
+            seq_recurrent: BTreeMap::new(),
+            seq_mtp: HashMap::new(),
+            pending_verify: HashMap::new(),
+            pending_verify_pool_snapshot: None,
+            pending_mtp_seed: None,
+            pending_image_order: RefCell::new(None),
+            seq_published_rows: HashMap::new(),
+            seq_cache_salts: HashMap::new(),
+            seq_reuse_cache: HashMap::new(),
+            seq_prompt_lens: HashMap::new(),
+            seq_static_breaks: HashMap::new(),
+            seq_dynamic_breaks: HashMap::new(),
+            seq_prefill_anchor: HashMap::new(),
+            seq_boundary_candidate: HashMap::new(),
+            pending_prefill_publishes: Vec::new(),
+            prefill_runs: HashMap::new(),
+            prefill_ms_per_block_tok: None,
+            open_turns: HashSet::new(),
+            disk_flush_deferred: false,
+            first_deferred_disk_at: None,
+            last_prefill_slice_synced: false,
+            seq_used_state_block: HashMap::new(),
+            active_scheduled_seqs: HashSet::new(),
+            wanted_chains: WantedChains::default(),
+            published_landing_pages: 0,
+            state_counters: NemoChonkStateCounters::default(),
+            states,
+            state_ram_cap,
+            disk,
+            telemetry,
+            memory_registration,
+            #[cfg(any(test, feature = "test-hooks"))]
+            multimodal_cancel_before_commit: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            recorded_prefill_chunk_ranges: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            force_live_metal_disk_deferral: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            force_partial_kv_cap: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            force_rolling_checkpoint_stride: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            fail_next_rolling_checkpoint_eval: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            force_deferred_disk_stale_interval: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            prefill_error_stream_drains: 0,
+        })
+    }
+
+    /// Test-only hook: flip `flag` right before the sync multimodal commit guard
+    /// (after the decode loop finishes) to exercise late-arriving cancellation.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn arm_multimodal_cancel_before_commit(&mut self, flag: Arc<AtomicBool>) {
+        self.multimodal_cancel_before_commit = Some(flag);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn open_turns_len_for_test(&self) -> usize {
+        self.open_turns.len()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn has_open_turn_for_test(&self, seq_id: SeqId) -> bool {
+        self.open_turns.contains(&seq_id)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_live_metal_disk_deferral_for_test(&mut self, enabled: bool) {
+        self.force_live_metal_disk_deferral = enabled;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn tick_state_disk_live_metal_for_test(&mut self, tick: Tick) -> bool {
+        let active_metal_turn = self.should_defer_disk_tick(true, false);
+        self.tick_state_disk_with_defer(tick, active_metal_turn)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn finalize_paged_turn_live_metal_for_test(&mut self, reuse_cache: bool, cache_salt: u64) {
+        self.finalize_paged_turn_with_env(reuse_cache, cache_salt, true, false);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn preempt_scheduled_cache_live_metal_for_test(
+        &mut self,
+        seq_id: SeqId,
+        cache_salt: u64,
+        mode: PreemptionMode,
+    ) -> Result<()> {
+        self.preempt_scheduled_cache_impl(seq_id, cache_salt, mode)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn disk_flush_deferred_for_test(&self) -> bool {
+        self.disk_flush_deferred
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn first_deferred_disk_at_is_some_for_test(&self) -> bool {
+        self.first_deferred_disk_at.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_deferred_disk_stale_interval_for_test(&mut self, interval: Option<Duration>) {
+        self.force_deferred_disk_stale_interval = interval;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn disk_step_runs_for_test(&self) -> usize {
+        self.disk.as_ref().map_or(0, |d| d.step_runs)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_owed_items_for_test(&self) -> usize {
+        self.disk.as_ref().map_or(0, |d| d.owed_items_for_test())
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disk_cursor_count_for_test(&self) -> usize {
+        self.disk.as_ref().map_or(0, |d| d.cursor_count())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn take_recorded_prefill_chunks_for_test(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.recorded_prefill_chunk_ranges)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn prefill_error_stream_drains_for_test(&self) -> usize {
+        self.prefill_error_stream_drains
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn prefill_ms_per_block_tok_for_test(&self) -> Option<f64> {
+        self.prefill_ms_per_block_tok
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_force_partial_kv_cap_for_test(&mut self, cap: Option<u32>) {
+        self.force_partial_kv_cap = cap;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seq_recurrent_len_for_test(&self, seq_id: SeqId) -> Option<usize> {
+        self.seq_recurrent.get(&seq_id).map(|s| s.seq_len)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_force_rolling_checkpoint_stride_for_test(&mut self, stride: Option<usize>) {
+        self.force_rolling_checkpoint_stride = stride;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn fail_next_rolling_checkpoint_eval_for_test(&mut self, reason: String) {
+        self.fail_next_rolling_checkpoint_eval = Some(reason);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seq_boundary_candidate_row_for_test(&self, seq_id: SeqId) -> Option<usize> {
+        self.seq_boundary_candidate
+            .get(&seq_id)
+            .map(|(row, _)| *row)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seq_published_row_for_test(&self, seq_id: SeqId) -> Option<usize> {
+        self.seq_published_rows.get(&seq_id).copied()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn has_pending_pool_writes_for_test(&self) -> bool {
+        self.paged_adapter
+            .as_ref()
+            .is_some_and(|a| !a.pending_pool_write_arrays_for_eval().is_empty())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn states_for_test(&self) -> &NemoChonkStateStore {
+        &self.states
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seq_used_state_block_len_for_test(&self) -> usize {
+        self.seq_used_state_block.len()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn force_grow_pool_for_test(&mut self, additional_blocks: u32) -> bool {
+        let _scope = self.ensure_governor_scope();
+        self.paged_adapter
+            .as_mut()
+            .is_some_and(|adapter| adapter.try_grow_pool(additional_blocks))
+    }
+
+    #[inline]
+    fn effective_host_has_metal(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.force_live_metal_disk_deferral {
+            return true;
+        }
+        crate::accelerator::host_has_metal()
+    }
+
+    #[inline]
+    fn effective_is_test_build(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            !self.force_live_metal_disk_deferral
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn has_other_open_turn(&self, seq_id: SeqId) -> bool {
+        self.open_turns.iter().any(|&id| id != seq_id)
+    }
+
+    #[inline]
+    fn should_defer_disk_tick(&self, host_has_metal: bool, is_test_build: bool) -> bool {
+        !is_test_build && host_has_metal && !self.open_turns.is_empty()
+    }
+
+    #[inline]
+    fn should_defer_disk_for_seq(
+        &self,
+        seq_id: SeqId,
+        host_has_metal: bool,
+        is_test_build: bool,
+    ) -> bool {
+        !is_test_build && host_has_metal && self.has_other_open_turn(seq_id)
+    }
+
+    #[inline]
+    fn effective_deferred_disk_stale_interval(&self) -> Duration {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(interval) = self.force_deferred_disk_stale_interval {
+            return interval;
+        }
+        DEFERRED_DISK_STALE_INTERVAL
+    }
+
+    #[inline]
+    fn mark_disk_flush_deferred(&mut self) {
+        self.disk_flush_deferred = true;
+        self.first_deferred_disk_at.get_or_insert_with(Instant::now);
+    }
+
+    #[inline]
+    fn clear_disk_flush_deferred(&mut self) {
+        self.disk_flush_deferred = false;
+        self.first_deferred_disk_at = None;
+    }
+
+    #[inline]
+    fn take_disk_flush_deferred(&mut self) -> bool {
+        let was_deferred = std::mem::take(&mut self.disk_flush_deferred);
+        if was_deferred {
+            self.first_deferred_disk_at = None;
+        }
+        was_deferred
+    }
+
+    #[inline]
+    fn deferred_disk_flush_is_stale(&self) -> bool {
+        self.disk_flush_deferred
+            && self.prefill_runs.is_empty()
+            && self
+                .first_deferred_disk_at
+                .is_some_and(|at| at.elapsed() >= self.effective_deferred_disk_stale_interval())
+    }
+
+    /// Flush deferred SSD disk work immediately once no open peer turns remain.
+    ///
+    /// When a peer completes while another lane is still open,
+    /// `flush_turn_boundary_state_with_mode(..., DiskFlushMode::Defer)` runs
+    /// lightweight `poll_landings`, which does not install a parker wake plan
+    /// on a fresh persistent tier. If the final open peer then exits via an
+    /// abort/release path (skipping `finalize_paged_turn`),
+    /// `HybridSchedulerState::drive_pass` immediately parks on
+    /// `receiver.blocking_recv()` without invoking `Tick::Full`. Flushing here
+    /// stages deferred closed cursors and arms the parker wake plan before the
+    /// scheduler parks.
+    fn flush_deferred_disk_if_idle(&mut self) {
+        if self.open_turns.is_empty() && self.take_disk_flush_deferred() {
+            self.drain_pending_prefill_publishes_mode(None, true);
+            let durable_before = self.telemetry.durable.load(Ordering::Relaxed);
+            let gen_before = self.states.generation();
+            if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.paged_adapter.as_mut()) {
+                disk.step_now(&mut self.states, adapter);
+            }
+            let progressed = self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
+            if progressed || self.states.generation() != gen_before {
+                self.sync_state_marks_impl();
+            }
+            self.publish_disk_progress_to_governor(progressed);
+        }
+    }
+
+    pub(crate) fn tick_state_disk_with_defer(
+        &mut self,
+        tick: Tick,
+        active_metal_turn: bool,
+    ) -> bool {
+        if !matches!(tick, Tick::Poll) {
+            self.drain_pending_prefill_publishes_mode(None, active_metal_turn);
+        }
+        let stale_full_tick = matches!(tick, Tick::Full { .. })
+            && active_metal_turn
+            && self.deferred_disk_flush_is_stale();
+        let lightweight = matches!(tick, Tick::Poll) || active_metal_turn;
+        let gen_before = self.states.generation();
+        if (!lightweight && self.take_disk_flush_deferred()) || stale_full_tick {
+            if stale_full_tick {
+                self.clear_disk_flush_deferred();
+            }
+            let (landed, still_deferred) = {
+                let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.paged_adapter.as_mut())
+                else {
+                    return false;
+                };
+                let durable_before = self.telemetry.durable.load(Ordering::Relaxed);
+                disk.step_now(&mut self.states, adapter);
+                let landed = self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
+                let still_deferred = stale_full_tick && disk.is_open() && !disk.quiescent();
+                (landed, still_deferred)
+            };
+            if still_deferred {
+                self.mark_disk_flush_deferred();
+            }
+            if landed || self.states.generation() != gen_before {
+                self.sync_state_marks_impl();
+            }
+            self.publish_disk_progress_to_governor(landed);
+            return landed;
+        }
+        let durable_before = self.telemetry.durable.load(Ordering::Relaxed);
+        let (landed, should_defer, cleared_quiescent) = {
+            let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.paged_adapter.as_mut())
+            else {
+                return false;
+            };
+            let landed = disk.tick(&mut self.states, adapter, lightweight);
+            let is_active_full = matches!(tick, Tick::Full { .. }) && active_metal_turn;
+            let quiescent = disk.quiescent();
+            let should_defer = is_active_full && disk.is_open() && !quiescent;
+            let cleared_quiescent = is_active_full && disk.is_open() && quiescent;
+            (landed, should_defer, cleared_quiescent)
+        };
+        if should_defer {
+            self.mark_disk_flush_deferred();
+        } else if cleared_quiescent {
+            self.clear_disk_flush_deferred();
+        }
+        let progressed = landed || self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
+        if progressed || self.states.generation() != gen_before {
+            self.sync_state_marks_impl();
+        }
+        self.publish_disk_progress_to_governor(progressed);
+        progressed
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_verify(&self) -> bool {
+        !self.pending_verify.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn pending_prefill_publish_count(&self) -> usize {
+        self.pending_prefill_publishes.len()
+    }
+
+    pub fn eos_id(&self) -> u32 {
+        self.tokenizer
+            .tekken()
+            .map_or(TEKKEN_EOS_ID, |t| t.eos_token_id())
+    }
+
+    pub fn context_limits(&self) -> NemoChonkContextLimits {
+        let kv_str = match self.kv_format {
+            KvFormat::Bf16 => "bf16",
+            KvFormat::Int8 => "int8",
+            _ => "bf16",
+        };
+        NemoChonkContextLimits {
+            effective_window_tokens: self.effective_window_tokens,
+            paged_block_capacity: self.paged_block_capacity,
+            paged_block_size: self.paged_block_size,
+            trained_window_tokens: self
+                .weights
+                .config
+                .max_position_embeddings
+                .min(u32::MAX as usize) as u32,
+            rest_of_window_output_budget: false,
+            omitted_budget_is_rest_of_window: false,
+            kv_format: kv_str.to_string(),
+            has_mtp: self.weights.mtp.is_some(),
+            has_vision: self.weights.vision.is_some(),
+            governor_model_id: self
+                .memory_registration
+                .as_ref()
+                .map(|g| g.model_id() as f64),
+        }
+    }
+
+    pub fn meta_snapshot(&self) -> LoadedNemoChonkMeta {
+        LoadedNemoChonkMeta {
+            config: self.weights.config.clone(),
+            tokenizer: Arc::clone(&self.tokenizer),
+            limits: self.context_limits(),
+            governor_model_id: self.memory_registration.as_ref().map(ModelGuard::model_id),
+            max_lanes: self.max_lanes,
+            paged_active: self.paged_adapter.is_some(),
+            mtp_active: self.weights.mtp.is_some(),
+            vision_active: self.weights.vision.is_some(),
+            closer: self.disk.as_ref().map(NemoChonkDisk::closer),
+            state_tier: self
+                .disk
+                .as_ref()
+                .map(NemoChonkDisk::tier_handle)
+                .unwrap_or_default(),
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// Tick SSD prefix disk when running in flat/serial engine mode.
+    pub fn flat_tick(&mut self) {
+        self.drain_pending_prefill_publishes(None);
+        let durable_before = self.telemetry.durable.load(Ordering::Relaxed);
+        let gen_before = self.states.generation();
+        let landed = if let (Some(disk), Some(adapter)) =
+            (self.disk.as_mut(), self.paged_adapter.as_mut())
+        {
+            disk.tick(&mut self.states, adapter, false)
+        } else {
+            false
+        };
+        let progressed = landed || self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
+        if progressed || self.states.generation() != gen_before {
+            self.sync_state_marks_impl();
+        }
+        self.publish_disk_progress_to_governor(progressed);
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-sequence GDP recurrent state helpers
+    // -----------------------------------------------------------------------
+
+    fn ensure_seq_recurrent(&mut self, seq_id: SeqId) -> Result<&mut NemoChonkRecurrentState> {
+        if !self.seq_recurrent.contains_key(&seq_id) {
+            let zero = NemoChonkRecurrentState::zeros(&self.weights.config)?;
+            self.seq_recurrent.insert(seq_id, zero);
+        }
+        self.seq_recurrent.get_mut(&seq_id).ok_or_else(|| {
+            Error::from_reason(format!(
+                "nemochonk: missing GDP recurrent state for seq {seq_id}"
+            ))
+        })
+    }
+
+    fn reset_seq_recurrent(&mut self, seq_id: SeqId) -> Result<()> {
+        let zero = NemoChonkRecurrentState::zeros(&self.weights.config)?;
+        self.seq_recurrent.insert(seq_id, zero);
+        Ok(())
+    }
+
+    fn install_seq_recurrent(&mut self, seq_id: SeqId, state: NemoChonkRecurrentState) {
+        self.seq_recurrent.insert(seq_id, state);
+    }
+
+    /// Cleanly drop and roll back any mid-layer paused prefill run for `seq_id`.
+    ///
+    /// When a sub-chunk was paused mid-layers (`recorded_in_chunk > 0`), rewinds
+    /// the adapter's recorded tokens back to `sub_start` and restores `pre_unit_gdp`
+    /// so half-written DSA blocks can NEVER be registered into the shared prefix cache
+    /// (e.g. during preemption) or left out of sync with GDP state.
+    fn rollback_paused_prefill(&mut self, seq_id: SeqId) {
+        let Some(run) = self.prefill_runs.remove(&seq_id) else {
+            return;
+        };
+        if run.recorded_in_chunk > 0 {
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                let _ = adapter.rollback_last_tokens_for(seq_id, run.recorded_in_chunk);
+            }
+            if let Some(active) = run.active_chunk {
+                self.seq_recurrent.insert(seq_id, active.pre_unit_gdp);
+            }
+        }
+    }
+
+    fn release_seq_state(&mut self, seq_id: SeqId) {
+        self.end_seq_used_state(seq_id);
+        self.rollback_paused_prefill(seq_id);
+        self.seq_recurrent.remove(&seq_id);
+        self.seq_mtp.remove(&seq_id);
+        self.pending_verify.remove(&seq_id);
+        self.seq_published_rows.remove(&seq_id);
+        self.seq_cache_salts.remove(&seq_id);
+        self.seq_reuse_cache.remove(&seq_id);
+        self.seq_prompt_lens.remove(&seq_id);
+        self.seq_static_breaks.remove(&seq_id);
+        self.seq_dynamic_breaks.remove(&seq_id);
+        self.seq_prefill_anchor.remove(&seq_id);
+        self.seq_boundary_candidate.remove(&seq_id);
+        self.pending_prefill_publishes
+            .retain(|p| p.seq_id != seq_id);
+        if let Some(disk) = self.disk.as_mut() {
+            disk.close(seq_id);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Prefix state lookup, restore (RAM + SSD), and publication
+    // -----------------------------------------------------------------------
+
+    /// Find the deepest reusable prefix state strictly shorter than `tokens.len()`
+    /// in RAM (`HybridStateStore`) or on SSD (`NemoChonkDisk`), restoring from SSD
+    /// when `allow_ssd_restore` is `true`.
+    ///
+    /// When `allow_ssd_restore` is `false` (contended admission while peer lanes
+    /// are actively decoding on the model thread), restricts lookup strictly to
+    /// RAM-resident states whose entire KV+index block chain is already hot in RAM
+    /// so synchronous SSD reads never stall unrelated active decode lanes.
+    ///
+    /// Returns `Some((entry_id, depth, from_disk))` where `entry_id` has a live
+    /// RAM copy in `self.states` and every KV+index block `0..depth/32` is cached
+    /// in RAM (or on SSD when `allow_ssd_restore` is `true`).
+    /// Reserve `restore_bytes` under the `MemoryGovernor` (protecting
+    /// `candidate_id`, `seq_id`, and `tokens` while allowing reclaimable
+    /// extents/states/idle owners to be freed) BEFORE calling
+    /// `disk.read_persisted_state(...)` to materialize GPU arrays.
+    ///
+    /// Returns:
+    /// - `Some(Some(reservation))`: Governor admitted the restore; caller MUST
+    ///   hold `reservation` across `read_persisted_state(...)`.
+    /// - `Some(None)`: Model is not registered with Governor (unclaimed) or
+    ///   `restore_bytes == 0`.
+    /// - `None`: Governor refused the restore allocation; caller MUST preserve
+    ///   the valid SSD entry intact and fall back cleanly.
+    fn admit_ssd_state_restore(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        candidate_id: EntryId,
+        restore_bytes: u64,
+    ) -> Option<Option<Reservation<'static>>> {
+        if restore_bytes == 0 {
+            return Some(None);
+        }
+        let Some(guard) = self.memory_registration.as_ref() else {
+            return Some(None);
+        };
+        let gov = guard.governor();
+        let model_id = guard.model_id();
+        // Optional cache-promotion claim (`ClaimClass::Optional`,
+        // `ReachClass::Ordinary`, `NeedTiming::Immediate`): mirrors Splash's
+        // state-cache promotion policy so SSD restore evicts reclaimable
+        // ordinary memory when needed, never clobbers the caller's active lane
+        // claim, never evicts `InUse` peer states, and never bypasses host
+        // pressure via `InService` `host_exempt`.
+        let (request_id, rank) = match self.active_governor_claim() {
+            Some((_, _, active_spec)) => (active_spec.request_id, active_spec.rank),
+            None => {
+                let base = whole_turn_spec(0);
+                (base.request_id, base.rank)
+            }
+        };
+        let spec = ClaimSpec {
+            cls: ClaimClass::Optional,
+            request_id,
+            rank,
+            reach: ReachClass::Ordinary,
+            timing: NeedTiming::Immediate,
+        };
+        let handle = gov.open(spec, model_id);
+        let claim = handle.claim();
+        let mut units = NemoChonkAllocateUnits {
+            inner: self,
+            claimant: seq_id,
+            kept: tokens,
+            protected_store: Some(candidate_id),
+        };
+        let allocation =
+            governor_allocate(claim, spec, Refusal::Settled, false, &mut units, |_| {
+                StateAdmission(gov.try_reserve(restore_bytes))
+            });
+        match allocation.admission.0 {
+            Ok(reservation) => Some(Some(reservation)),
+            Err(_) => None,
+        }
+    }
+
+    fn lookup_or_restore_prefix_state(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        salt: u64,
+        allow_ssd_restore: bool,
+    ) -> Option<(EntryId, usize, bool)> {
+        // Always drain already-computed boundaries into RAM (and register their
+        // committed KV blocks) so contended peer lanes see them immediately, while
+        // deferring synchronous SSD `disk.top_up` transfers when contended.
+        self.drain_pending_prefill_publishes_mode(None, !allow_ssd_restore);
+        if tokens.len() <= BLOCK_ROWS {
+            return None;
+        }
+        let max_depth = tokens.len() - 1;
+        let prompt = Lineage::text(tokens, salt);
+
+        // 1. Check deepest RAM state whose KV blocks are all resident in RAM
+        //    (or intact on SSD when uncontended SSD restore is allowed).
+        let mut ram_hit: Option<(EntryId, usize)> = None;
+        {
+            let adapter = self.paged_adapter.as_ref()?;
+            let disk = allow_ssd_restore.then_some(self.disk.as_ref()).flatten();
+            let states = &self.states;
+            let ram_candidate = states.deepest_accepted_within(prompt, max_depth, |entry_id| {
+                let Some(entry) = states.get(entry_id) else {
+                    return false;
+                };
+                if entry.ram().is_none() {
+                    return false;
+                }
+                let row = entry.depth();
+                if row == 0 || !row.is_multiple_of(BLOCK_ROWS) {
+                    return false;
+                }
+                let all_hot = entry.chain().iter().all(|&h| adapter.prefix_cached(h));
+                if all_hot {
+                    return true;
+                }
+                disk.is_some_and(|d| {
+                    d.chain_intact(tokens, salt, row, &|h| adapter.prefix_cached(h))
+                })
+            });
+            if let Some(hit) = ram_candidate {
+                ram_hit = Some((hit.id, hit.depth));
+            }
+        }
+
+        // 2. Check SSD for any disk-only state deeper than `ram_hit` (only when
+        //    uncontended so blocking SSD reads never stall active peer lanes).
+        let floor = ram_hit.map_or(0, |(_, d)| d);
+        if allow_ssd_restore && self.disk.is_some() {
+            let chain = self.states.compute_chain(prompt);
+            // Collect disk-only matching entries above `floor` and <= `max_depth`,
+            // deepest first.
+            let mut disk_candidates: Vec<(EntryId, usize)> = self
+                .states
+                .entries()
+                .filter(|e| {
+                    e.ram().is_none()
+                        && e.disk().is_some_and(|d| d.landed)
+                        && e.salt() == salt
+                        && e.depth() > floor
+                        && e.depth() <= max_depth
+                        && e.depth().is_multiple_of(BLOCK_ROWS)
+                        && e.extra_keys().is_empty()
+                        && chain.starts_with(e.chain())
+                        && tokens.starts_with(e.tokens())
+                })
+                .map(|e| (e.id(), e.depth()))
+                .collect();
+            disk_candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+            let mut tried = 0usize;
+            for (id, row) in disk_candidates {
+                if tried >= 2 {
+                    break;
+                }
+                if self.states.get(id).and_then(|e| e.disk()).is_none() {
+                    continue;
+                }
+                let intact = {
+                    let Some(adapter) = self.paged_adapter.as_ref() else {
+                        break;
+                    };
+                    let Some(disk) = self.disk.as_ref() else {
+                        break;
+                    };
+                    disk.chain_intact(tokens, salt, row, &|h| adapter.prefix_cached(h))
+                };
+                if !intact {
+                    if let Some(disk) = self.disk.as_mut() {
+                        disk.discard_entry(&mut self.states, id);
+                    }
+                    self.state_counters.invalidations =
+                        self.state_counters.invalidations.saturating_add(1);
+                    self.sync_state_marks_impl();
+                    continue;
+                }
+                // Admit the restore allocation under the MemoryGovernor BEFORE
+                // materializing GPU arrays from SSD. If admission refuses,
+                // preserve the valid SSD entry intact and fall back cleanly.
+                let restore_bytes = self
+                    .recurrent_state_bytes()
+                    .max(self.disk.as_ref().map_or(0, |d| d.codec.span_bytes()));
+                let Some(restore_reservation) =
+                    self.admit_ssd_state_restore(seq_id, tokens, id, restore_bytes)
+                else {
+                    break;
+                };
+                // Re-read disk key after the governor eviction pass (candidate
+                // `id` was protected via `protected_store` and `kept`).
+                let Some(key) = self.states.get(id).and_then(|e| e.disk()).map(|d| d.key) else {
+                    drop(restore_reservation);
+                    continue;
+                };
+                tried += 1;
+                let read = {
+                    let Some(disk) = self.disk.as_mut() else {
+                        drop(restore_reservation);
+                        break;
+                    };
+                    disk.read_persisted_state(&mut self.states, key, row)
+                };
+                drop(restore_reservation);
+                match read {
+                    DiskRead::State(decoded) => {
+                        let _ = self.states.promote(id, decoded);
+                        self.state_counters.disk_promotions =
+                            self.state_counters.disk_promotions.saturating_add(1);
+                        trim_state_store_ram(&mut self.states, self.state_ram_cap, Some(id));
+                        self.sync_state_marks_impl();
+                        return Some((id, row, true));
+                    }
+                    DiskRead::Busy | DiskRead::Io => {
+                        break;
+                    }
+                    DiskRead::Failed => {
+                        let _ = self.states.remove(id);
+                        self.state_counters.invalidations =
+                            self.state_counters.invalidations.saturating_add(1);
+                        self.sync_state_marks_impl();
+                    }
+                }
+            }
+        }
+
+        ram_hit
+            .filter(|(id, _)| self.states.get(*id).and_then(|e| e.ram()).is_some())
+            .map(|(id, depth)| (id, depth, false))
+    }
+
+    /// Publish a block-aligned GDP recurrent state at `row` (`row % 32 == 0`)
+    /// into `HybridStateStore` and queue it (along with its KV+index blocks) to
+    /// `PrefixDisk`.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_prefix_state_at(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        salt: u64,
+        row: usize,
+        state: &NemoChonkRecurrentState,
+        class: StateClass,
+        is_head: bool,
+        expedite: bool,
+        defer_top_up: bool,
+    ) {
+        if row == 0 || !row.is_multiple_of(BLOCK_ROWS) || tokens.len() < row {
+            return;
+        }
+        if state.seq_len != row {
+            return;
+        }
+        if self
+            .seq_published_rows
+            .get(&seq_id)
+            .is_some_and(|&prev| prev >= row)
+        {
+            return;
+        }
+        let Some(adapter) = self.paged_adapter.as_mut() else {
+            return;
+        };
+        // Register all full KV+index blocks up to `row` in the prefix cache without
+        // latching `already_registered`, so both mid-prefill replay boundaries and
+        // deeper turn-end block boundaries register every block for `PoolBlocks`.
+        let blocks = row / BLOCK_ROWS;
+        let empty_keys: Vec<Vec<u64>> = vec![Vec::new(); blocks];
+        let prev_active = adapter.active_seq_id();
+        let reg_res = (|| -> std::result::Result<(), String> {
+            adapter.activate_request(seq_id)?;
+            adapter.register_committed_blocks(row, &empty_keys, salt)
+        })();
+        if let Some(prev) = prev_active
+            && prev != seq_id
+        {
+            let _ = adapter.activate_request(prev);
+        }
+        if let Err(err) = reg_res {
+            tracing::warn!("nemochonk: register_committed_blocks({seq_id}) at {row}: {err}");
+            return;
+        }
+        let prefix_state = NemoChonkPrefixState::from_recurrent(state, &self.weights.config);
+        let lineage = Lineage::text(&tokens[..row], salt);
+        let inserted = match self.states.insert(lineage, prefix_state.clone(), class) {
+            Ok(ins) => ins,
+            Err(err) => {
+                tracing::warn!("nemochonk: state store insert at {row}: {err}");
+                return;
+            }
+        };
+        if inserted.new {
+            match class {
+                StateClass::Checkpoint => {
+                    self.state_counters.checkpoint_publications = self
+                        .state_counters
+                        .checkpoint_publications
+                        .saturating_add(1);
+                }
+                StateClass::Ordinary => {
+                    self.state_counters.replay_state_publications = self
+                        .state_counters
+                        .replay_state_publications
+                        .saturating_add(1);
+                }
+            }
+        } else {
+            self.state_counters.deduplicated_state_publications = self
+                .state_counters
+                .deduplicated_state_publications
+                .saturating_add(1);
+            if self
+                .states
+                .get(inserted.id)
+                .is_some_and(|e| e.ram().is_none())
+            {
+                let _ = self.states.promote(inserted.id, prefix_state);
+            } else {
+                // KV blocks backing an existing RAM entry may have been re-registered
+                // after an earlier eviction; bump store generation so cached probes refresh.
+                self.states.mark_changed();
+            }
+        }
+        self.seq_published_rows.insert(seq_id, row);
+        trim_state_store_ram(&mut self.states, self.state_ram_cap, Some(inserted.id));
+        self.sync_state_marks_impl();
+
+        if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.paged_adapter.as_mut()) {
+            disk.start_lineage(seq_id, tokens, salt, row);
+            disk.notify_published(
+                &self.states,
+                seq_id,
+                row,
+                inserted.id,
+                is_head,
+                expedite,
+                defer_top_up,
+                adapter,
+            );
+        }
+    }
+
+    /// Materialize deferred mid-prefill publish boundaries into RAM (`HybridStateStore`
+    /// and `register_committed_blocks`), optionally deferring synchronous SSD `disk.top_up`
+    /// transfers when `defer_top_up` is `true` (e.g., while peer lanes are active).
+    fn drain_pending_prefill_publishes_mode(
+        &mut self,
+        filter_seq: Option<SeqId>,
+        defer_top_up: bool,
+    ) {
+        if self.pending_prefill_publishes.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut ready = Vec::new();
+        for item in self.pending_prefill_publishes.drain(..) {
+            if filter_seq.is_none_or(|sid| item.seq_id == sid) {
+                ready.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.pending_prefill_publishes = remaining;
+        for item in ready {
+            let still_live = self
+                .paged_adapter
+                .as_ref()
+                .and_then(|a| a.current_token_count_for(item.seq_id))
+                .is_some_and(|n| (n as usize) >= item.row);
+            if !still_live {
+                continue;
+            }
+            self.publish_prefix_state_at(
+                item.seq_id,
+                &item.tokens,
+                item.salt,
+                item.row,
+                &item.state,
+                item.class,
+                item.is_head,
+                item.expedite,
+                defer_top_up,
+            );
+        }
+    }
+
+    /// Materialize deferred mid-prefill publish boundaries once prefill eval
+    /// has completed and immediately top up SSD transfers (`defer_top_up = false`).
+    fn drain_pending_prefill_publishes(&mut self, filter_seq: Option<SeqId>) {
+        self.drain_pending_prefill_publishes_mode(filter_seq, false);
+    }
+
+    /// Flush any lazy block-aligned decode boundary captured during `seq_id`'s
+    /// turn onto `HybridStateStore` and `PrefixDisk`, then close its disk cursor.
+    ///
+    /// - [`DiskFlushMode::Defer`]: RAM state publication and committed block
+    ///   registration still run immediately and `disk.close(seq_id)` marks the
+    ///   cursor closed while retaining its owed blocks, whereas synchronous
+    ///   `disk.top_up` / `disk.step_now` (which trigger `PoolBlocks::begin` GPU
+    ///   stream synchronization) are deferred to non-blocking `poll_landings`
+    ///   until the last peer closes or aborts.
+    /// - [`DiskFlushMode::StepNow`]: runs `disk.step_now` immediately on final
+    ///   peer completion (using shared-memory block pinning when available).
+    /// - [`DiskFlushMode::StepNowEager`]: runs `disk.step_now_eager` immediately
+    ///   on preemption, materializing victim KV blocks into host RAM with zero
+    ///   GPU pins before `release_request_for(seq_id)` exposes them to eviction.
+    fn flush_turn_boundary_state_with_mode(&mut self, seq_id: SeqId, mode: DiskFlushMode) {
+        self.drain_pending_prefill_publishes_mode(Some(seq_id), true);
+        let candidate = self.seq_boundary_candidate.remove(&seq_id);
+        let salt = self.seq_cache_salts.get(&seq_id).copied().unwrap_or(0);
+        if let Some((row, state)) = candidate {
+            let live_tokens = self
+                .paged_adapter
+                .as_ref()
+                .and_then(|a| a.request_tokens_for(seq_id))
+                .map(|t| t.to_vec());
+            if let Some(tokens) = live_tokens
+                && row > 0
+                && row.is_multiple_of(BLOCK_ROWS)
+                && tokens.len() >= row
+                && state.seq_len == row
+                && self
+                    .seq_published_rows
+                    .get(&seq_id)
+                    .is_none_or(|&prev| prev < row)
+            {
+                let mut gdp_arrays: Vec<&MxArray> = Vec::with_capacity(state.layers.len() * 2);
+                state.collect_arrays_for_eval(&mut gdp_arrays);
+                if let Err(err) = MxArray::eval_arrays_with_context(
+                    &gdp_arrays,
+                    "nemochonk_publish_boundary_state",
+                ) {
+                    tracing::warn!(
+                        "nemochonk: discarding boundary state for seq {seq_id} at {row}: {err}"
+                    );
+                } else {
+                    self.publish_prefix_state_at(
+                        seq_id,
+                        &tokens,
+                        salt,
+                        row,
+                        &state,
+                        StateClass::Ordinary,
+                        false,
+                        true,
+                        true,
+                    );
+                }
+            }
+        }
+        if self.disk.is_some() && self.paged_adapter.is_some() {
+            let durable_before = self.telemetry.durable.load(Ordering::Relaxed);
+            let gen_before = self.states.generation();
+            let mut landed = false;
+            match mode {
+                DiskFlushMode::Defer => {
+                    self.mark_disk_flush_deferred();
+                    if let (Some(disk), Some(adapter)) =
+                        (self.disk.as_mut(), self.paged_adapter.as_mut())
+                    {
+                        disk.close(seq_id);
+                        landed = disk.tick(&mut self.states, adapter, true);
+                    }
+                }
+                DiskFlushMode::StepNow => {
+                    self.clear_disk_flush_deferred();
+                    if let (Some(disk), Some(adapter)) =
+                        (self.disk.as_mut(), self.paged_adapter.as_mut())
+                    {
+                        disk.close(seq_id);
+                        disk.step_now(&mut self.states, adapter);
+                    }
+                }
+                DiskFlushMode::StepNowEager => {
+                    self.clear_disk_flush_deferred();
+                    if let (Some(disk), Some(adapter)) =
+                        (self.disk.as_mut(), self.paged_adapter.as_mut())
+                    {
+                        disk.close(seq_id);
+                        disk.step_now_eager(&mut self.states, adapter);
+                    }
+                }
+            }
+            let progressed =
+                landed || self.telemetry.durable.load(Ordering::Relaxed) != durable_before;
+            if progressed || self.states.generation() != gen_before {
+                self.sync_state_marks_impl();
+            }
+            self.publish_disk_progress_to_governor(progressed);
+        }
+    }
+
+    fn flush_turn_boundary_state(&mut self, seq_id: SeqId) {
+        let mode = if self.should_defer_disk_for_seq(
+            seq_id,
+            self.effective_host_has_metal(),
+            self.effective_is_test_build(),
+        ) && !self.deferred_disk_flush_is_stale()
+        {
+            DiskFlushMode::Defer
+        } else {
+            DiskFlushMode::StepNow
+        };
+        self.flush_turn_boundary_state_with_mode(seq_id, mode);
+    }
+
+    fn finalize_paged_turn_with_env(
+        &mut self,
+        reuse_cache: bool,
+        cache_salt: u64,
+        host_has_metal: bool,
+        is_test_build: bool,
+    ) {
+        self.last_prefill_slice_synced = false;
+        let seq = self.active_paged_seq;
+        self.end_seq_used_state(seq);
+        let mode = if self.should_defer_disk_for_seq(seq, host_has_metal, is_test_build)
+            && !self.deferred_disk_flush_is_stale()
+        {
+            DiskFlushMode::Defer
+        } else {
+            DiskFlushMode::StepNow
+        };
+        self.flush_turn_boundary_state_with_mode(seq, mode);
+        if let Some(adapter) = self.paged_adapter.as_mut() {
+            if reuse_cache {
+                if adapter.activate_request(seq).is_ok() {
+                    let _ = adapter.finalize_turn_keep_live(&[], cache_salt);
+                } else {
+                    let _ = adapter.register_full_blocks_for_reuse_for(seq, &[], cache_salt, false);
+                }
+            } else {
+                let _ = adapter.register_full_blocks_for_reuse_for(seq, &[], cache_salt, false);
+                let _ = adapter.release_request_for(seq);
+            }
+        }
+        if !reuse_cache {
+            self.release_seq_state(seq);
+        }
+    }
+
+    fn preempt_scheduled_cache_impl(
+        &mut self,
+        seq_id: SeqId,
+        cache_salt: u64,
+        _mode: PreemptionMode,
+    ) -> Result<()> {
+        self.last_prefill_slice_synced = false;
+        // CRITICAL: roll back any paused mid-layer prefill sub-chunk FIRST so
+        // half-written DSA KV blocks are NEVER registered into the shared prefix cache.
+        self.rollback_paused_prefill(seq_id);
+        // Preemption only runs under pool pressure right before
+        // `release_request_for(seq_id)` exposes the victim's blocks to
+        // immediate eviction by the surviving peer. Never defer SSD capture
+        // here, and eagerly materialize victim blocks into host memory with
+        // zero GPU pins so the checkpoint is safely staged AND 100% of the
+        // victim's pool blocks become immediately reclaimable.
+        self.flush_turn_boundary_state_with_mode(seq_id, DiskFlushMode::StepNowEager);
+        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+            Error::from_reason("nemochonk: paged adapter unavailable during preemption")
+        })?;
+        adapter
+            .register_full_blocks_for_reuse_for(seq_id, &[], cache_salt, false)
+            .and_then(|_| adapter.release_request_for(seq_id).map(|_| ()))
+            .map_err(Error::from_reason)?;
+        self.release_seq_state(seq_id);
+        Ok(())
+    }
+
+    /// Install normalized block-aligned static prefix breakpoints for `seq_id`.
+    fn set_seq_prefix_breakpoints_inner(
+        &mut self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        breakpoints: &[u32],
+    ) {
+        let total = prompt_tokens as usize;
+        self.seq_prompt_lens.insert(seq_id, total);
+        self.seq_dynamic_breaks.remove(&seq_id);
+        let mut aligned: Vec<usize> = breakpoints
+            .iter()
+            .filter_map(|&raw| {
+                let b = ((raw as usize) / BLOCK_ROWS) * BLOCK_ROWS;
+                (b >= BLOCK_ROWS && b < total).then_some(b)
+            })
+            .collect();
+        aligned.sort_unstable();
+        aligned.dedup();
+        if aligned.is_empty() {
+            self.seq_static_breaks.remove(&seq_id);
+        } else {
+            self.seq_static_breaks.insert(seq_id, aligned);
+        }
+    }
+
+    /// Prune per-sequence static and dynamic prefix breakpoints to keep only
+    /// block-aligned offsets strictly inside `(cached, total_tokens)`, or drop
+    /// them entirely when cache reuse is disabled.
+    fn prune_seq_breaks(
+        &mut self,
+        seq_id: SeqId,
+        cached: usize,
+        total_tokens: usize,
+        reuse_cache: bool,
+    ) {
+        if !reuse_cache {
+            self.seq_static_breaks.remove(&seq_id);
+            self.seq_dynamic_breaks.remove(&seq_id);
+            return;
+        }
+        if let Some(bps) = self.seq_static_breaks.get_mut(&seq_id) {
+            bps.retain(|&b| b > cached && b < total_tokens && b.is_multiple_of(BLOCK_ROWS));
+            if bps.is_empty() {
+                self.seq_static_breaks.remove(&seq_id);
+            }
+        }
+        if let Some(bps) = self.seq_dynamic_breaks.get_mut(&seq_id) {
+            bps.retain(|&b| b > cached && b < total_tokens && b.is_multiple_of(BLOCK_ROWS));
+            if bps.is_empty() {
+                self.seq_dynamic_breaks.remove(&seq_id);
+            }
+        }
+    }
+
+    /// Prepare `paged_adapter` for `seq_id` inside a Governor `allocate()` loop
+    /// protecting `protected_store`, `seq_id`, and `kept` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_adapter_for_turn_governed(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        cache_salt: u64,
+        warm_eligible: bool,
+        allow_ssd_restore: bool,
+        protected_store: Option<EntryId>,
+        skip_lookup: bool,
+        max_hit: u32,
+        expect_full_restore: bool,
+    ) -> Result<PagedTurnPlan> {
+        let empty_per_block: Vec<Vec<u64>> = if skip_lookup {
+            Vec::new()
+        } else {
+            vec![Vec::new(); tokens.len() / BLOCK_ROWS]
+        };
+
+        let run_prepare =
+            |adapter: &mut PagedKVCacheAdapter| -> std::result::Result<PagedTurnPlan, String> {
+                if seq_id != 0 && !warm_eligible {
+                    let _ = adapter.release_request_for(seq_id);
+                }
+                ensure_adapter_seq(adapter, seq_id).map_err(|e| e.reason)?;
+                if allow_ssd_restore && protected_store.is_some() && max_hit > 0 && !warm_eligible {
+                    adapter.arm_state_restore(max_hit);
+                }
+                if seq_id != 0 {
+                    adapter.prepare_turn_per_block_booking_hit_only(
+                        seq_id,
+                        tokens,
+                        tokens.len() as u32,
+                        &empty_per_block,
+                        cache_salt,
+                        skip_lookup,
+                        max_hit,
+                    )
+                } else {
+                    adapter.prepare_turn_per_block_with_max_cache_hit_tokens(
+                        seq_id,
+                        tokens,
+                        tokens.len() as u32,
+                        warm_eligible,
+                        &empty_per_block,
+                        cache_salt,
+                        skip_lookup,
+                        max_hit,
+                    )
+                }
+            };
+
+        let Some(guard) = self.memory_registration.as_ref() else {
+            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk: paged adapter unavailable in prime_prefix_state")
+            })?;
+            return run_prepare(adapter).map_err(Error::from_reason);
+        };
+
+        let gov = guard.governor();
+        let model_id = guard.model_id();
+        let (claim, spec, _transient_handle) =
+            if let Some((_, claim, spec)) = self.active_governor_claim() {
+                (claim, spec, None)
+            } else {
+                let spec = whole_turn_spec(0);
+                let handle = gov.open(spec, model_id);
+                let claim = handle.claim();
+                (claim, spec, Some(handle))
+            };
+        let refusal_policy = if spec.cls == ClaimClass::InService {
+            Refusal::Waits
+        } else {
+            Refusal::Settled
+        };
+
+        let mut units = NemoChonkAllocateUnits {
+            inner: self,
+            claimant: seq_id,
+            kept: tokens,
+            protected_store,
+        };
+        let allocation =
+            governor_allocate(claim, spec, refusal_policy, false, &mut units, |units| {
+                let Some(adapter) = units.inner.paged_adapter.as_mut() else {
+                    return KvAdmission {
+                        result: Err(Error::from_reason(
+                            "nemochonk: paged adapter unavailable in prime_prefix_state",
+                        )),
+                        refusal: None,
+                        failure: None,
+                    };
+                };
+                adapter.clear_refusals();
+                let prepared = run_prepare(adapter);
+                let refusal = adapter.take_block_refusal();
+                match prepared {
+                    Ok(plan)
+                        if expect_full_restore
+                            && !warm_eligible
+                            && plan.cached_prefix_len < max_hit
+                            && refusal.is_some() =>
+                    {
+                        let _ = adapter.release_request_for(seq_id);
+                        KvAdmission {
+                            result: Err(Error::from_reason(
+                                "paged cache could not reserve blocks for state restore",
+                            )),
+                            refusal,
+                            failure: gov.failure(claim.id),
+                        }
+                    }
+                    Ok(plan) => KvAdmission {
+                        result: Ok(plan),
+                        refusal: None,
+                        failure: None,
+                    },
+                    Err(err) => {
+                        let blocked = is_paged_allocation_blocked(&err) || refusal.is_some();
+                        KvAdmission {
+                            result: Err(Error::from_reason(err)),
+                            refusal: blocked.then_some(refusal).flatten(),
+                            failure: blocked.then(|| gov.failure(claim.id)).flatten(),
+                        }
+                    }
+                }
+            });
+        if allocation.admission.result.is_err()
+            && allocation.admission.memory_denied()
+            && crate::engine::governor::governor::scheduler_judges()
+        {
+            crate::engine::governor::governor::note_lane_denial(allocation.denial);
+        }
+        allocation.admission.result
+    }
+
+    /// Shared prefix-priming logic for both single-session `PagedBackend` and
+    /// multi-lane `HybridSchedulerBackend`.
+    fn prime_prefix_state_for(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        owner_history: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        allow_ssd_restore: bool,
+    ) -> Result<NemoChonkPrefixInfo> {
+        if tokens.is_empty() {
+            return Err(Error::from_reason("nemochonk: empty prompt tokens"));
+        }
+        // Release any prior restored-state `in_use` mark and roll back any stale
+        // paused layer-pass run before inspecting live adapter/GDP lengths.
+        self.end_seq_used_state(seq_id);
+        self.rollback_paused_prefill(seq_id);
+        self.active_paged_seq = seq_id;
+        self.seq_cache_salts.insert(seq_id, cache_salt);
+        self.seq_reuse_cache.insert(seq_id, reuse_cache);
+        self.seq_prompt_lens.insert(seq_id, tokens.len());
+        self.seq_boundary_candidate.remove(&seq_id);
+        self.pending_prefill_publishes
+            .retain(|p| p.seq_id != seq_id);
+
+        // Check if `seq_id` holds a warm live request whose GDP state matches
+        // its recorded KV length AND `tokens` strictly extends `owner_history`.
+        let live_adapter_len = self
+            .paged_adapter
+            .as_ref()
+            .and_then(|a| a.current_token_count_for(seq_id))
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        let live_gdp_len = self
+            .seq_recurrent
+            .get(&seq_id)
+            .map(|s| s.seq_len)
+            .unwrap_or(0);
+        let warm_eligible = reuse_cache
+            && !owner_history.is_empty()
+            && tokens.len() > owner_history.len()
+            && tokens.starts_with(owner_history)
+            && live_adapter_len == owner_history.len()
+            && live_gdp_len == owner_history.len();
+
+        // If not warm-continuing on the live sequence, look up the deepest
+        // content-addressed prefix state in RAM (or SSD when `allow_ssd_restore`).
+        let mut stored_hit: Option<(EntryId, usize, bool)> = None;
+        if reuse_cache && !warm_eligible {
+            stored_hit =
+                self.lookup_or_restore_prefix_state(seq_id, tokens, cache_salt, allow_ssd_restore);
+        }
+
+        // Prepare the paged adapter for this turn under the MemoryGovernor.
+        let (skip_lookup, raw_max_hit) = if warm_eligible {
+            (false, (tokens.len() - 1) as u32)
+        } else if let Some((_, depth, _)) = stored_hit {
+            (false, u32::try_from(depth).unwrap_or(u32::MAX))
+        } else {
+            // No warm state and no stored GDP state: force cold KV prepare so
+            // KV never advances past an uninitialized GDP state.
+            (true, 0u32)
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let (max_hit, expect_full_restore) = match self.force_partial_kv_cap.take() {
+            Some(cap) => (raw_max_hit.min(cap), false),
+            None => (raw_max_hit, stored_hit.is_some()),
+        };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let (max_hit, expect_full_restore) = (raw_max_hit, stored_hit.is_some());
+
+        let plan: PagedTurnPlan = self.prepare_adapter_for_turn_governed(
+            seq_id,
+            tokens,
+            cache_salt,
+            warm_eligible,
+            allow_ssd_restore,
+            stored_hit.map(|(id, _, _)| id),
+            skip_lookup,
+            max_hit,
+            expect_full_restore,
+        )?;
+
+        let cached = plan.cached_prefix_len as usize;
+
+        if warm_eligible && cached == owner_history.len() {
+            self.seq_prefill_anchor.insert(seq_id, cached);
+            self.seq_published_rows
+                .insert(seq_id, (cached / BLOCK_ROWS) * BLOCK_ROWS);
+            self.prune_seq_breaks(seq_id, cached, tokens.len(), reuse_cache);
+            return Ok(NemoChonkPrefixInfo {
+                effective_cached_prefix_len: cached,
+                suffix_len: tokens.len().saturating_sub(cached),
+                full_tokens: tokens.to_vec(),
+                cache_salt,
+                state_aligned: true,
+                match_source: "warm_live",
+            });
+        }
+
+        if let Some((entry_id, expected_depth, from_disk)) = stored_hit
+            && cached == expected_depth
+            && let Some((mark, restored)) = self
+                .states
+                .get(entry_id)
+                .and_then(|e| e.ram().map(|s| (e.mark(), s.recurrent.clone())))
+        {
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                adapter
+                    .confirm_aux_prefix_primed(cached as u32)
+                    .map_err(Error::from_reason)?;
+            }
+            self.states.touch(entry_id);
+            self.set_seq_used_state(seq_id, mark);
+            self.install_seq_recurrent(seq_id, restored);
+            self.seq_prefill_anchor.insert(seq_id, cached);
+            self.seq_published_rows.insert(seq_id, cached);
+            // Cold/SSD restored sequence starts a fresh suffix-seeded NoPE MTP lane.
+            self.seq_mtp.remove(&seq_id);
+            self.prune_seq_breaks(seq_id, cached, tokens.len(), reuse_cache);
+            return Ok(NemoChonkPrefixInfo {
+                effective_cached_prefix_len: cached,
+                suffix_len: tokens.len().saturating_sub(cached),
+                full_tokens: tokens.to_vec(),
+                cache_salt,
+                state_aligned: true,
+                match_source: if from_disk { "ssd_state" } else { "ram_state" },
+            });
+        }
+
+        // Partial KV tail eviction fallback: before dropping all the way to 0,
+        // step down to the deepest intact shallower RAM state (`depth <= cached`).
+        if reuse_cache && cached > 0 {
+            let prompt = Lineage::text(tokens, cache_salt);
+            let shallower_hit = {
+                let states = &self.states;
+                self.paged_adapter.as_ref().and_then(|adapter| {
+                    states.deepest_accepted_within(prompt, cached, |entry_id| {
+                        let Some(entry) = states.get(entry_id) else {
+                            return false;
+                        };
+                        if entry.ram().is_none() {
+                            return false;
+                        }
+                        let row = entry.depth();
+                        if row == 0 || !row.is_multiple_of(BLOCK_ROWS) {
+                            return false;
+                        }
+                        entry.chain().iter().all(|&h| adapter.prefix_cached(h))
+                    })
+                })
+            };
+            if let Some(hit) = shallower_hit
+                && let Some((mark, restored)) = self
+                    .states
+                    .get(hit.id)
+                    .and_then(|e| e.ram().map(|s| (e.mark(), s.recurrent.clone())))
+            {
+                let step_depth = hit.depth;
+                let aligned_cached = if step_depth == cached {
+                    cached
+                } else {
+                    let step_plan = self.prepare_adapter_for_turn_governed(
+                        seq_id,
+                        tokens,
+                        cache_salt,
+                        false,
+                        false,
+                        Some(hit.id),
+                        false,
+                        step_depth as u32,
+                        false,
+                    )?;
+                    step_plan.cached_prefix_len as usize
+                };
+                if aligned_cached == step_depth {
+                    if let Some(adapter) = self.paged_adapter.as_mut() {
+                        adapter
+                            .confirm_aux_prefix_primed(step_depth as u32)
+                            .map_err(Error::from_reason)?;
+                    }
+                    self.states.touch(hit.id);
+                    self.set_seq_used_state(seq_id, mark);
+                    self.install_seq_recurrent(seq_id, restored);
+                    self.seq_prefill_anchor.insert(seq_id, step_depth);
+                    self.seq_published_rows.insert(seq_id, step_depth);
+                    self.seq_mtp.remove(&seq_id);
+                    self.prune_seq_breaks(seq_id, step_depth, tokens.len(), reuse_cache);
+                    return Ok(NemoChonkPrefixInfo {
+                        effective_cached_prefix_len: step_depth,
+                        suffix_len: tokens.len().saturating_sub(step_depth),
+                        full_tokens: tokens.to_vec(),
+                        cache_salt,
+                        state_aligned: true,
+                        match_source: "ram_state",
+                    });
+                }
+            }
+        }
+
+        // Cold fallback: if KV restored a shorter prefix with no intact shallower
+        // GDP state, reset cleanly to 0 so KV & GDP stay aligned.
+        if cached > 0 {
+            let _ = self.prepare_adapter_for_turn_governed(
+                seq_id, tokens, cache_salt, false, false, None, true, 0u32, false,
+            )?;
+        }
+
+        self.reset_seq_recurrent(seq_id)?;
+        self.seq_prefill_anchor.insert(seq_id, 0);
+        self.seq_published_rows.insert(seq_id, 0);
+        self.seq_mtp.remove(&seq_id);
+        self.prune_seq_breaks(seq_id, 0, tokens.len(), reuse_cache);
+
+        Ok(NemoChonkPrefixInfo {
+            effective_cached_prefix_len: 0,
+            suffix_len: tokens.len(),
+            full_tokens: tokens.to_vec(),
+            cache_salt,
+            state_aligned: true,
+            match_source: "none",
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Paged prefill (shared between whole-turn PagedBackend & scheduled slices)
+    // -----------------------------------------------------------------------
+
+    /// Collect ascending, unique, block-aligned (`% BLOCK_ROWS == 0`) publish
+    /// boundaries strictly inside `(start, full_tokens.len())`, merging rolling
+    /// checkpoints, structural/replay boundaries, static breakpoints installed
+    /// via `set_seq_prefix_breakpoints`, and dynamic cold-prefix coalescing
+    /// breaks installed via `register_shared_prefill_break`.
+    fn collect_publish_boundaries_for(
+        &self,
+        seq_id: SeqId,
+        full_tokens: &[u32],
+        start: usize,
+    ) -> Vec<usize> {
+        let total = full_tokens.len();
+        let include_replay = self.disk.is_some() && total > MIN_DISK_PERSIST_ROWS;
+        let anchor = self
+            .seq_prefill_anchor
+            .get(&seq_id)
+            .copied()
+            .unwrap_or(start)
+            .min(start);
+        let mut points =
+            compute_prefill_publish_boundaries_for(full_tokens, anchor, include_replay);
+        points.retain(|&p| p > start);
+        if let Some(static_bps) = self.seq_static_breaks.get(&seq_id) {
+            for &bp in static_bps {
+                if bp > start && bp < total && bp.is_multiple_of(BLOCK_ROWS) {
+                    points.push(bp);
+                }
+            }
+        }
+        if let Some(dyn_bps) = self.seq_dynamic_breaks.get(&seq_id) {
+            for &bp in dyn_bps {
+                if bp > start && bp < total && bp.is_multiple_of(BLOCK_ROWS) {
+                    points.push(bp);
+                }
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+        points
+    }
+
+    /// Enqueue a block-aligned prefill publish boundary for `seq_id` with exact
+    /// durability classification: dynamic coalescing breaks and prompt replay
+    /// boundaries are `Ordinary + is_head + expedite`; static structural
+    /// breakpoints are `Ordinary`; rolling checkpoints are disposable `Checkpoint`.
+    fn queue_prefill_publish_boundary(
+        &mut self,
+        seq_id: SeqId,
+        full_tokens: &[u32],
+        cache_salt: u64,
+        row: usize,
+        replay_boundary: usize,
+        state: NemoChonkRecurrentState,
+    ) {
+        let is_dynamic = self
+            .seq_dynamic_breaks
+            .get(&seq_id)
+            .is_some_and(|v| v.binary_search(&row).is_ok());
+        let is_static = self
+            .seq_static_breaks
+            .get(&seq_id)
+            .is_some_and(|v| v.binary_search(&row).is_ok());
+        let is_replay = row == replay_boundary;
+        let class = if is_dynamic || is_replay || is_static {
+            StateClass::Ordinary
+        } else {
+            StateClass::Checkpoint
+        };
+        // Mark static structural / `cache_control` breakpoints as heads too so
+        // `PrefixDisk` bypasses `is_superseded` pruning and persists static
+        // system+tools prefixes across date rollovers and new sessions.
+        let is_head = is_dynamic || is_replay || is_static;
+        let expedite = is_head;
+        self.pending_prefill_publishes.push(PendingPrefillPublish {
+            seq_id,
+            tokens: full_tokens[..row].to_vec(),
+            salt: cache_salt,
+            row,
+            state,
+            class,
+            is_head,
+            expedite,
+        });
+    }
+
+    fn collect_prefill_frontier(&self, seq_id: SeqId) -> Vec<MxArray> {
+        let mut eval_refs: Vec<MxArray> = Vec::new();
+        if let Some(gdp) = self.seq_recurrent.get(&seq_id) {
+            for l in &gdp.layers {
+                eval_refs.push(l.rec_state.clone());
+                eval_refs.push(l.conv_state.clone());
+            }
+        }
+        if let Some(adapter) = self.paged_adapter.as_ref() {
+            for arr in adapter.pending_pool_write_arrays_for_eval() {
+                eval_refs.push(arr);
+            }
+        }
+        if let Some(mtp_lane) = self.seq_mtp.get(&seq_id) {
+            if let Some(h) = mtp_lane.seed_hidden.as_ref() {
+                eval_refs.push(h.clone());
+            }
+            let mut mtp_arrs: Vec<&MxArray> = Vec::new();
+            for c in &mtp_lane.mtp_state.dsa_caches {
+                c.collect_arrays_for_eval(&mut mtp_arrs);
+            }
+            for a in mtp_arrs {
+                eval_refs.push(a.clone());
+            }
+        }
+        eval_refs
+    }
+
+    fn async_eval_prefill_frontier(&self, seq_id: SeqId) {
+        let eval_refs = self.collect_prefill_frontier(seq_id);
+        if !eval_refs.is_empty() {
+            let ref_slice: Vec<&MxArray> = eval_refs.iter().collect();
+            MxArray::async_eval_arrays(&ref_slice);
+        }
+    }
+
+    /// Evaluate the slice's final outputs + pending pool writes + queued boundary
+    /// GDP states + active MTP lane in ONE fused blocking GPU submission, clear
+    /// dirty pool marks, and immediately publish queued boundaries into RAM
+    /// (`HybridStateStore` + `register_committed_blocks`) so peers and
+    /// `scheduled_prefix_probe` see them on the very next scheduler tick without
+    /// waiting for turn completion.
+    ///
+    /// Returns `Ok(true)` iff a blocking GPU eval actually ran with zero
+    /// remaining unsubmitted pool writes or post-eval async GPU work, allowing
+    /// [`HybridSchedulerBackend::prefill_slice_already_synchronized`] to skip
+    /// the scheduler's duplicate GPU synchronize.
+    fn materialize_and_publish_pending_for_seq(
+        &mut self,
+        seq_id: SeqId,
+        last_logits: Option<&MxArray>,
+        extra_eval: &[MxArray],
+        stream: Stream,
+        defer_top_up: bool,
+    ) -> Result<bool> {
+        let did_eval = {
+            let _stream_ctx = StreamContext::new(stream);
+            let mut eval_refs: Vec<MxArray> = Vec::new();
+            if let Some(logits) = last_logits {
+                eval_refs.push(logits.clone());
+            }
+            for arr in extra_eval {
+                eval_refs.push(arr.clone());
+            }
+            if let Some(gdp) = self.seq_recurrent.get(&seq_id) {
+                for l in &gdp.layers {
+                    eval_refs.push(l.rec_state.clone());
+                    eval_refs.push(l.conv_state.clone());
+                }
+            }
+            for item in &self.pending_prefill_publishes {
+                if item.seq_id == seq_id {
+                    for l in &item.state.layers {
+                        eval_refs.push(l.rec_state.clone());
+                        eval_refs.push(l.conv_state.clone());
+                    }
+                }
+            }
+            if let Some(adapter) = self.paged_adapter.as_ref() {
+                for arr in adapter.pending_pool_write_arrays_for_eval() {
+                    eval_refs.push(arr);
+                }
+            }
+            if let Some(mtp_lane) = self.seq_mtp.get(&seq_id) {
+                if let Some(h) = mtp_lane.seed_hidden.as_ref() {
+                    eval_refs.push(h.clone());
+                }
+                let mut mtp_arrs: Vec<&MxArray> = Vec::new();
+                for c in &mtp_lane.mtp_state.dsa_caches {
+                    c.collect_arrays_for_eval(&mut mtp_arrs);
+                }
+                for a in mtp_arrs {
+                    eval_refs.push(a.clone());
+                }
+            }
+            let ran = !eval_refs.is_empty();
+            if ran {
+                let ref_slice: Vec<&MxArray> = eval_refs.iter().collect();
+                MxArray::eval_arrays_with_context(&ref_slice, "nemochonk_prefill_slice_publish")?;
+            }
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+            ran
+        };
+        self.drain_pending_prefill_publishes_mode(Some(seq_id), defer_top_up);
+        let synced = did_eval
+            && self
+                .paged_adapter
+                .as_ref()
+                .is_none_or(|a| a.pending_pool_write_arrays_for_eval().is_empty());
+        if synced {
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+        }
+        Ok(synced)
+    }
+
+    /// Evaluate a completed sub-chunk's full frontier (GDP, KV pool writes, MTP,
+    /// and any reached publish boundaries) and publish queued boundaries to RAM
+    /// before yielding cleanly between sub-chunks.
+    fn materialize_between_subchunks(&mut self, seq_id: SeqId, stream: Stream) -> Result<()> {
+        {
+            let _stream_ctx = StreamContext::new(stream);
+            let mut eval_refs: Vec<MxArray> = Vec::new();
+            if let Some(gdp) = self.seq_recurrent.get(&seq_id) {
+                for l in &gdp.layers {
+                    eval_refs.push(l.rec_state.clone());
+                    eval_refs.push(l.conv_state.clone());
+                }
+            }
+            for item in &self.pending_prefill_publishes {
+                if item.seq_id == seq_id {
+                    for l in &item.state.layers {
+                        eval_refs.push(l.rec_state.clone());
+                        eval_refs.push(l.conv_state.clone());
+                    }
+                }
+            }
+            if let Some(adapter) = self.paged_adapter.as_ref() {
+                for arr in adapter.pending_pool_write_arrays_for_eval() {
+                    eval_refs.push(arr);
+                }
+            }
+            if let Some(mtp_lane) = self.seq_mtp.get(&seq_id) {
+                if let Some(h) = mtp_lane.seed_hidden.as_ref() {
+                    eval_refs.push(h.clone());
+                }
+                let mut mtp_arrs: Vec<&MxArray> = Vec::new();
+                for c in &mtp_lane.mtp_state.dsa_caches {
+                    c.collect_arrays_for_eval(&mut mtp_arrs);
+                }
+                for a in mtp_arrs {
+                    eval_refs.push(a.clone());
+                }
+            }
+            if !eval_refs.is_empty() {
+                let ref_slice: Vec<&MxArray> = eval_refs.iter().collect();
+                MxArray::eval_arrays_with_context(
+                    &ref_slice,
+                    "nemochonk_prefill_between_subchunks",
+                )?;
+            }
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+        }
+        self.drain_pending_prefill_publishes_mode(Some(seq_id), true);
+        Ok(())
+    }
+
+    /// Execute chunked paged prefill on `seq_id` over `full_tokens[start..end]`,
+    /// cutting cleanly at all publish boundaries and `PREFILL_CHUNK_TOKENS`,
+    /// publishing block-aligned GDP states into RAM immediately at slice end
+    /// (with deferred SSD `top_up`), and seeding `seq_mtp` when active.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_prefill_range(
+        &mut self,
+        seq_id: SeqId,
+        full_tokens: &[u32],
+        start: usize,
+        end: usize,
+        cache_salt: u64,
+        stream: Stream,
+        need_logits_at_end: bool,
+    ) -> Result<Option<MxArray>> {
+        self.last_prefill_slice_synced = false;
+        if start >= end || end > full_tokens.len() {
+            return Err(Error::from_reason(format!(
+                "nemochonk paged_prefill_range: invalid range [{start}..{end}) for len {}",
+                full_tokens.len()
+            )));
+        }
+
+        // Reserve all blocks covering `[start..end)` upfront so no later sub-chunk
+        // can fail with `allocation_blocked` after an earlier sub-chunk committed.
+        {
+            let _gov_scope = self.ensure_governor_scope();
+            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk: paged adapter unavailable during prefill")
+            })?;
+            let slice_rows = u32::try_from(end - start)
+                .map_err(|_| Error::from_reason("nemochonk prefill slice overflows u32"))?;
+            adapter
+                .reserve_rows_for(seq_id, slice_rows)
+                .map_err(Error::from_reason)?;
+        }
+
+        let publish_points = self.collect_publish_boundaries_for(seq_id, full_tokens, start);
+        let replay_boundary = ((full_tokens.len().saturating_sub(1)) / BLOCK_ROWS) * BLOCK_ROWS;
+
+        // Build exact sub-chunk cuts within `(start..=end]`.
+        let mut cuts: Vec<usize> = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            let next = next_prefill_subchunk_end(cursor, end, &publish_points);
+            cuts.push(next);
+            cursor = next;
+        }
+
+        // Strict depth-1 double-buffered async window pipeline: queue window `w`
+        // asynchronously on `stream` before waiting on window `w - 1`
+        // (`prev_in_flight`), overlapping window `w + 1` CPU graph construction
+        // with window `w` GPU execution while bounding in-flight memory to 1
+        // window and keeping cancellation responsive between windows.
+        let mut last_logits: Option<MxArray> = None;
+        let mut prev_in_flight: Option<Vec<MxArray>> = None;
+        let mut any_async_launched = false;
+        let mut saved_pool_writes = self
+            .paged_adapter
+            .as_ref()
+            .map(|a| a.snapshot_pending_pool_writes());
+        let mut chunk_start = start;
+        let prefill_res: Result<Option<MxArray>> = (|| {
+            for chunk_end in cuts {
+                if self
+                    .turn_cancel
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    return Err(Error::from_reason(PREFILL_CANCELLED));
+                }
+
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.recorded_prefill_chunk_ranges
+                    .push((chunk_start, chunk_end));
+
+                let chunk_ids = &full_tokens[chunk_start..chunk_end];
+                let chunk_out = {
+                    let _stream_ctx = StreamContext::new(stream);
+                    {
+                        let _gov_scope = self.ensure_governor_scope();
+                        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                            Error::from_reason(
+                                "nemochonk: paged adapter unavailable during prefill",
+                            )
+                        })?;
+                        adapter
+                            .record_tokens_for(seq_id, chunk_ids)
+                            .map_err(Error::from_reason)?;
+                    }
+
+                    // Split borrows cleanly across `weights`, `paged_adapter`, `seq_recurrent`.
+                    if !self.seq_recurrent.contains_key(&seq_id) {
+                        let zero = NemoChonkRecurrentState::zeros(&self.weights.config)?;
+                        self.seq_recurrent.insert(seq_id, zero);
+                    }
+                    let Self {
+                        weights,
+                        paged_adapter,
+                        seq_recurrent,
+                        ..
+                    } = self;
+                    let adapter = paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk: paged adapter missing during prefill")
+                    })?;
+                    let gdp_state = seq_recurrent.get_mut(&seq_id).ok_or_else(|| {
+                        Error::from_reason(format!("nemochonk: missing GDP state for seq {seq_id}"))
+                    })?;
+
+                    let compute_logits = need_logits_at_end && chunk_end == end;
+                    forward_prefill_paged_opt(
+                        weights,
+                        chunk_ids,
+                        None,
+                        seq_id,
+                        chunk_start,
+                        adapter,
+                        gdp_state,
+                        compute_logits,
+                    )?
+                };
+                let (chunk_hidden, chunk_logits) = chunk_out;
+
+                // Advance scheduled MTP lane with this chunk's hidden states if active.
+                if self.seq_mtp.contains_key(&seq_id) {
+                    let _stream_ctx = StreamContext::new(stream);
+                    self.advance_scheduled_mtp_prefill(
+                        seq_id,
+                        chunk_end as u32,
+                        &chunk_hidden,
+                        chunk_ids,
+                    )?;
+                }
+
+                // Queue state publication whenever `chunk_end` hits a planned boundary.
+                if publish_points.binary_search(&chunk_end).is_ok()
+                    && let Some(gdp_clone) = self.seq_recurrent.get(&seq_id).cloned()
+                {
+                    self.queue_prefill_publish_boundary(
+                        seq_id,
+                        full_tokens,
+                        cache_salt,
+                        chunk_end,
+                        replay_boundary,
+                        gdp_clone,
+                    );
+                }
+                if chunk_end < end {
+                    if self
+                        .turn_cancel
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        return Err(Error::from_reason(PREFILL_CANCELLED));
+                    }
+                    let cur_frontier = self.collect_prefill_frontier(seq_id);
+                    {
+                        let _stream_ctx = StreamContext::new(stream);
+                        if !cur_frontier.is_empty() {
+                            any_async_launched = true;
+                            let ref_slice: Vec<&MxArray> = cur_frontier.iter().collect();
+                            MxArray::flush_graph_barrier_with_context(
+                                &ref_slice,
+                                "nemochonk_prefill_window_async_submit",
+                            )?;
+                            if let Some(adapter) = self.paged_adapter.as_mut() {
+                                adapter.mark_pending_pool_writes_submitted();
+                                saved_pool_writes = Some(adapter.snapshot_pending_pool_writes());
+                            }
+                        }
+                        if let Some(prev) = prev_in_flight.take()
+                            && !prev.is_empty()
+                        {
+                            let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                            MxArray::eval_arrays_with_context(
+                                &prev_refs,
+                                "nemochonk_prefill_window_double_buffer",
+                            )?;
+                            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                        }
+                    }
+                    prev_in_flight = Some(cur_frontier);
+                }
+
+                if chunk_logits.is_some() {
+                    last_logits = chunk_logits;
+                }
+                chunk_start = chunk_end;
+            }
+
+            // At slice completion, publish any crossed boundaries into RAM immediately
+            // (deferring SSD `top_up`) in ONE fused eval so concurrent peers and
+            // `scheduled_prefix_probe` wake on the very next scheduler tick.
+            if self
+                .pending_prefill_publishes
+                .iter()
+                .any(|p| p.seq_id == seq_id)
+            {
+                let prev = prev_in_flight.take().unwrap_or_default();
+                let synced = self.materialize_and_publish_pending_for_seq(
+                    seq_id,
+                    last_logits.as_ref(),
+                    &prev,
+                    stream,
+                    true,
+                )?;
+                self.last_prefill_slice_synced = synced;
+            } else if end < full_tokens.len() || prev_in_flight.is_some() {
+                let mut cur_frontier = self.collect_prefill_frontier(seq_id);
+                if let Some(logits) = last_logits.as_ref() {
+                    cur_frontier.push(logits.clone());
+                }
+                let _stream_ctx = StreamContext::new(stream);
+                if !cur_frontier.is_empty() {
+                    any_async_launched = true;
+                    let ref_slice: Vec<&MxArray> = cur_frontier.iter().collect();
+                    MxArray::flush_graph_barrier_with_context(
+                        &ref_slice,
+                        "nemochonk_prefill_window_async_submit",
+                    )?;
+                    if let Some(adapter) = self.paged_adapter.as_mut() {
+                        adapter.mark_pending_pool_writes_submitted();
+                        saved_pool_writes = Some(adapter.snapshot_pending_pool_writes());
+                    }
+                }
+                if let Some(prev) = prev_in_flight.take()
+                    && !prev.is_empty()
+                {
+                    let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                    MxArray::eval_arrays_with_context(
+                        &prev_refs,
+                        "nemochonk_prefill_window_double_buffer",
+                    )?;
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                }
+            }
+
+            Ok(last_logits)
+        })();
+
+        if let Err(err) = prefill_res {
+            if any_async_launched {
+                // Drain in-flight GPU windows before caller rewinds/releases KV pool slots.
+                stream.synchronize();
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.prefill_error_stream_drains += 1;
+                }
+            }
+            if let (Some(saved), Some(adapter)) = (saved_pool_writes, self.paged_adapter.as_mut()) {
+                adapter.restore_pending_pool_writes(saved);
+            }
+            self.pending_prefill_publishes
+                .retain(|p| p.seq_id != seq_id);
+            return Err(err);
+        }
+
+        prefill_res
+    }
+
+    /// Resumable layer-pass scheduled prefill runner.
+    ///
+    /// - Uncontended slices (`budget_ms.is_none() && !has_paused`) and tiny tail
+    ///   slices (`slice_len <= 128 && !has_paused`) bypass pass overhead and run
+    ///   directly via [`Self::paged_prefill_range`].
+    /// - Contended slices (`budget_ms = Some(ms)`) advance adaptive multi-block
+    ///   windows targeting `ms` (`~100 ms` per pass), yielding
+    ///   [`ScheduledPrefillPass::Paused`] so decoding peers interleave cleanly
+    ///   instead of stalling for `1.2–1.7 s` behind a full 48-block prefill.
+    #[allow(clippy::too_many_arguments)]
+    fn run_scheduled_prefill_pass_impl(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        base: &NemoChonkPrefixInfo,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        budget_ms: Option<f64>,
+    ) -> Result<ScheduledPrefillPass> {
+        self.last_prefill_slice_synced = false;
+        if self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            self.rollback_paused_prefill(seq_id);
+            return Err(Error::from_reason(PREFILL_CANCELLED));
+        }
+        if start >= end || end > source.len() {
+            self.rollback_paused_prefill(seq_id);
+            return Err(Error::from_reason(format!(
+                "nemochonk run_scheduled_prefill_pass: invalid range [{start}..{end}) for len {}",
+                source.len()
+            )));
+        }
+
+        self.active_paged_seq = seq_id;
+        let has_paused = self.prefill_runs.contains_key(&seq_id);
+        let slice_len = end - start;
+        let need_logits_at_end = end == source.len();
+
+        // Uncontended single-shot slices and tiny tail slices run directly with 0% pass overhead.
+        if !has_paused && (budget_ms.is_none() || slice_len <= 128) {
+            return self
+                .paged_prefill_range(
+                    seq_id,
+                    source,
+                    start,
+                    end,
+                    base.cache_salt,
+                    generation_stream,
+                    need_logits_at_end,
+                )
+                .map(ScheduledPrefillPass::Done);
+        }
+
+        let mut run = if let Some(paused) = self.prefill_runs.remove(&seq_id) {
+            let bad_slice = paused.slice_start != start || paused.slice_end != end;
+            let bad_seq = paused
+                .active_chunk
+                .as_ref()
+                .is_some_and(|active| active.seq_id != seq_id);
+            if bad_slice || bad_seq {
+                let (ps, pe) = (paused.slice_start, paused.slice_end);
+                self.prefill_runs.insert(seq_id, paused);
+                self.rollback_paused_prefill(seq_id);
+                return Err(Error::from_reason(format!(
+                    "nemochonk resumable prefill mismatch for seq {seq_id}: paused [{ps}..{pe}), got [{start}..{end})"
+                )));
+            }
+            paused
+        } else {
+            // Reserve ALL blocks for `[start..end)` upfront before sub-chunk 1 runs
+            // so no subsequent sub-chunk can fail with `allocation_blocked`.
+            {
+                let _gov_scope = self.ensure_governor_scope();
+                let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk: paged adapter unavailable during prefill")
+                })?;
+                let slice_rows = u32::try_from(slice_len).map_err(|_| {
+                    Error::from_reason("nemochonk resumable prefill slice overflows u32")
+                })?;
+                adapter
+                    .reserve_rows_for(seq_id, slice_rows)
+                    .map_err(Error::from_reason)?;
+            }
+            NemoChonkPrefillRun {
+                slice_start: start,
+                slice_end: end,
+                next_subchunk_start: start,
+                total_blocks: self.weights.blocks.len(),
+                active_chunk: None,
+                recorded_in_chunk: 0,
+            }
+        };
+
+        let pass_started = Instant::now();
+        let effective_budget = budget_ms.filter(|b| b.is_finite() && *b > 0.0);
+        let replay_boundary = ((source.len().saturating_sub(1)) / BLOCK_ROWS) * BLOCK_ROWS;
+        let mut last_logits: Option<MxArray> = None;
+
+        let loop_res: Result<ScheduledPrefillPass> = (|| {
+            loop {
+                if self
+                    .turn_cancel
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    return Err(Error::from_reason(PREFILL_CANCELLED));
+                }
+
+                // Start the next sub-chunk if paused between sub-chunks or fresh.
+                if run.active_chunk.is_none() {
+                    let sub_start = run.next_subchunk_start;
+                    if sub_start >= end {
+                        return Ok(ScheduledPrefillPass::Done(last_logits.take()));
+                    }
+                    // Recompute publish boundaries dynamically so any dynamic shared
+                    // coalescing break registered while paused is honored immediately.
+                    let publish_points =
+                        self.collect_publish_boundaries_for(seq_id, source, sub_start);
+                    let sub_end = next_prefill_subchunk_end(sub_start, end, &publish_points);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    self.recorded_prefill_chunk_ranges
+                        .push((sub_start, sub_end));
+                    let chunk_ids = &source[sub_start..sub_end];
+                    let compute_logits = need_logits_at_end && sub_end == end;
+                    let _ = self.ensure_seq_recurrent(seq_id)?;
+
+                    let pass_state = {
+                        let _stream_ctx = StreamContext::new(generation_stream);
+                        {
+                            let _gov_scope = self.ensure_governor_scope();
+                            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                                Error::from_reason(
+                                    "nemochonk: paged adapter unavailable during prefill",
+                                )
+                            })?;
+                            adapter
+                                .record_tokens_for(seq_id, chunk_ids)
+                                .map_err(Error::from_reason)?;
+                        }
+                        run.recorded_in_chunk = chunk_ids.len() as u32;
+
+                        let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
+                            Error::from_reason("nemochonk: paged adapter missing during prefill")
+                        })?;
+                        let gdp_state = self.seq_recurrent.get(&seq_id).ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "nemochonk: missing GDP state for seq {seq_id}"
+                            ))
+                        })?;
+                        begin_prefill_paged_pass(
+                            &self.weights,
+                            chunk_ids,
+                            None,
+                            seq_id,
+                            sub_start,
+                            adapter,
+                            gdp_state,
+                            compute_logits,
+                        )?
+                    };
+                    run.active_chunk = Some(pass_state);
+                }
+
+                let (start_bi, ctx_tokens, t_len) = {
+                    let pass = run.active_chunk.as_ref().ok_or_else(|| {
+                        Error::from_reason("nemochonk resumable prefill missing active_chunk")
+                    })?;
+                    (pass.next_block_idx, pass.start_pos + pass.t_len, pass.t_len)
+                };
+
+                let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                let remaining_specs = self.weights.config.blocks.get(start_bi..).unwrap_or(&[]);
+                let max_blocks = compute_prefill_pass_max_blocks_weighted(
+                    effective_budget,
+                    elapsed_ms,
+                    self.prefill_ms_per_block_tok,
+                    remaining_specs,
+                    ctx_tokens,
+                    t_len,
+                );
+
+                let window_started = Instant::now();
+                let step_out = {
+                    let _stream_ctx = StreamContext::new(generation_stream);
+                    let pass = run.active_chunk.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk resumable prefill missing active_chunk")
+                    })?;
+                    let Self {
+                        weights,
+                        paged_adapter,
+                        seq_recurrent,
+                        ..
+                    } = &mut *self;
+                    let adapter = paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk: paged adapter missing during prefill pass")
+                    })?;
+                    let gdp_state = seq_recurrent.get_mut(&seq_id).ok_or_else(|| {
+                        Error::from_reason(format!("nemochonk: missing GDP state for seq {seq_id}"))
+                    })?;
+                    step_prefill_paged_pass(pass, weights, adapter, gdp_state, max_blocks)?
+                };
+
+                match step_out {
+                    (ran_blocks, None) => {
+                        let window_ms = window_started.elapsed().as_secs_f64() * 1000.0;
+                        let end_bi = start_bi
+                            .saturating_add(ran_blocks)
+                            .min(self.weights.config.blocks.len());
+                        let ran_weight: f64 = self.weights.config.blocks[start_bi..end_bi]
+                            .iter()
+                            .map(|spec| prefill_block_weight(spec, ctx_tokens))
+                            .sum();
+                        self.prefill_ms_per_block_tok = update_prefill_rate_ema_weighted(
+                            self.prefill_ms_per_block_tok,
+                            ran_blocks,
+                            ran_weight,
+                            t_len,
+                            window_ms,
+                        );
+                        if let Some(budget) = effective_budget {
+                            let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                            let ms_per_unit = if ran_weight > 0.0 {
+                                window_ms / ran_weight
+                            } else {
+                                0.0
+                            };
+                            let next_weight = self
+                                .weights
+                                .config
+                                .blocks
+                                .get(end_bi)
+                                .map_or(1.0, |spec| prefill_block_weight(spec, ctx_tokens));
+                            let est_next_ms = ms_per_unit * next_weight;
+                            let rem_ms = budget - elapsed_ms;
+                            // Keep each pass to 1 clean GPU submission unless window 1
+                            // used < 55% of budget (e.g. cold 2-block calibration).
+                            if elapsed_ms >= budget * 0.55 || rem_ms < est_next_ms * 0.8 {
+                                return Ok(ScheduledPrefillPass::Paused);
+                            }
+                        }
+                    }
+                    (ran_blocks, Some((chunk_hidden, chunk_logits))) => {
+                        let end_bi = start_bi
+                            .saturating_add(ran_blocks)
+                            .min(self.weights.config.blocks.len());
+                        let ran_weight: f64 = self.weights.config.blocks[start_bi..end_bi]
+                            .iter()
+                            .map(|spec| prefill_block_weight(spec, ctx_tokens))
+                            .sum();
+                        let finished = run.active_chunk.take().ok_or_else(|| {
+                            Error::from_reason("nemochonk resumable prefill lost finished chunk")
+                        })?;
+                        let sub_start = finished.start_pos;
+                        let sub_end = finished.sub_end();
+                        let chunk_ids = &source[sub_start..sub_end];
+
+                        // Advance scheduled MTP BEFORE clearing `recorded_in_chunk` so an
+                        // MTP error cleanly restores `pre_unit_gdp` and rewinds KV tokens.
+                        if self.seq_mtp.contains_key(&seq_id) {
+                            let mtp_res = {
+                                let _stream_ctx = StreamContext::new(generation_stream);
+                                self.advance_scheduled_mtp_prefill(
+                                    seq_id,
+                                    sub_end as u32,
+                                    &chunk_hidden,
+                                    chunk_ids,
+                                )
+                            };
+                            if let Err(err) = mtp_res {
+                                run.active_chunk = Some(finished);
+                                return Err(err);
+                            }
+                        }
+
+                        run.recorded_in_chunk = 0;
+                        run.next_subchunk_start = sub_end;
+
+                        let is_dynamic_break = self
+                            .seq_dynamic_breaks
+                            .get(&seq_id)
+                            .is_some_and(|v| v.binary_search(&sub_end).is_ok());
+                        // Recompute publish boundaries at sub-chunk completion so any
+                        // dynamic coalescing break targeting `sub_end` registered while
+                        // this sub-chunk was paused is immediately captured and published.
+                        let publish_points =
+                            self.collect_publish_boundaries_for(seq_id, source, sub_start);
+                        if publish_points.binary_search(&sub_end).is_ok()
+                            && let Some(gdp_clone) = self.seq_recurrent.get(&seq_id).cloned()
+                        {
+                            self.queue_prefill_publish_boundary(
+                                seq_id,
+                                source,
+                                base.cache_salt,
+                                sub_end,
+                                replay_boundary,
+                                gdp_clone,
+                            );
+                        }
+
+                        if chunk_logits.is_some() {
+                            last_logits = chunk_logits;
+                        }
+
+                        if sub_end >= end {
+                            let has_pending_publishes = self
+                                .pending_prefill_publishes
+                                .iter()
+                                .any(|p| p.seq_id == seq_id);
+                            let should_eval_final = has_pending_publishes
+                                || (effective_budget.is_some() && t_len >= 1024 && ran_blocks >= 2);
+                            if should_eval_final {
+                                let synced = self.materialize_and_publish_pending_for_seq(
+                                    seq_id,
+                                    last_logits.as_ref(),
+                                    &[],
+                                    generation_stream,
+                                    true,
+                                )?;
+                                self.last_prefill_slice_synced = synced;
+                                if synced {
+                                    let window_ms = window_started.elapsed().as_secs_f64() * 1000.0;
+                                    self.prefill_ms_per_block_tok =
+                                        update_prefill_rate_ema_weighted(
+                                            self.prefill_ms_per_block_tok,
+                                            ran_blocks,
+                                            ran_weight,
+                                            t_len,
+                                            window_ms,
+                                        );
+                                }
+                            } else if sub_end < source.len() {
+                                self.async_eval_prefill_frontier(seq_id);
+                            }
+                            return Ok(ScheduledPrefillPass::Done(last_logits.take()));
+                        }
+
+                        if let Some(budget) = effective_budget {
+                            let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
+                            if elapsed_ms >= budget * 0.55
+                                && (end.saturating_sub(sub_end) > 128 || is_dynamic_break)
+                            {
+                                self.materialize_between_subchunks(seq_id, generation_stream)?;
+                                let window_ms = window_started.elapsed().as_secs_f64() * 1000.0;
+                                self.prefill_ms_per_block_tok = update_prefill_rate_ema_weighted(
+                                    self.prefill_ms_per_block_tok,
+                                    ran_blocks,
+                                    ran_weight,
+                                    t_len,
+                                    window_ms,
+                                );
+                                return Ok(ScheduledPrefillPass::Paused);
+                            }
+                        }
+                        self.async_eval_prefill_frontier(seq_id);
+                    }
+                }
+            }
+        })();
+
+        match loop_res {
+            Ok(ScheduledPrefillPass::Paused) => {
+                self.prefill_runs.insert(seq_id, run);
+                Ok(ScheduledPrefillPass::Paused)
+            }
+            Ok(ScheduledPrefillPass::Done(logits)) => Ok(ScheduledPrefillPass::Done(logits)),
+            Err(err) => {
+                // Drain in-flight GPU work before rewinding KV slots and restoring pre-chunk GDP.
+                generation_stream.synchronize();
+                self.prefill_runs.insert(seq_id, run);
+                self.rollback_paused_prefill(seq_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Feed a prefill chunk's `(hidden_h_final [T, D], chunk_ids [T])` into
+    /// `seq_id`'s live [`NemoChonkMtpLane`].
+    fn advance_scheduled_mtp_prefill(
+        &mut self,
+        seq_id: SeqId,
+        new_frontier: u32,
+        hidden_h_final: &MxArray,
+        chunk_ids: &[u32],
+    ) -> Result<()> {
+        let mut lane = self.seq_mtp.remove(&seq_id).ok_or_else(|| {
+            Error::from_reason(format!(
+                "nemochonk MTP prefill missing lane for seq {seq_id}"
+            ))
+        })?;
+        let res = (|| -> Result<()> {
+            let t = chunk_ids.len();
+            if t == 0 {
+                return Ok(());
+            }
+            let d = self.weights.config.dim as i64;
+            let expected_frontier = lane
+                .frontier
+                .checked_add(t as u32)
+                .ok_or_else(|| Error::from_reason("nemochonk MTP frontier overflow"))?;
+            if expected_frontier != new_frontier {
+                return Err(Error::from_reason(format!(
+                    "nemochonk MTP prefill frontier mismatch: expected {expected_frontier}, got {new_frontier}"
+                )));
+            }
+
+            if let Some(prev_h) = lane.seed_hidden.as_ref() {
+                // Pair [prev_h, h[0..t-1]] with chunk_ids[0..t] (KV-only: skips wq/attn/MoE/lm_head!).
+                let hist_h = if t == 1 {
+                    prev_h.clone()
+                } else {
+                    let before_last = hidden_h_final.slice(&[0, 0], &[(t - 1) as i64, d])?;
+                    MxArray::concatenate(prev_h, &before_last, 0)?
+                };
+                forward_mtp_kv_only(&self.weights, chunk_ids, &hist_h, &mut lane.mtp_state)?;
+            } else if t >= 2 {
+                // First chunk from position 0: pair h[0..t-1] with chunk_ids[1..t] (KV-only!).
+                let before_last = hidden_h_final.slice(&[0, 0], &[(t - 1) as i64, d])?;
+                forward_mtp_kv_only(
+                    &self.weights,
+                    &chunk_ids[1..],
+                    &before_last,
+                    &mut lane.mtp_state,
+                )?;
+            }
+
+            let h_last = hidden_h_final.slice(&[(t - 1) as i64, 0], &[t as i64, d])?;
+            lane.seed_hidden = Some(h_last);
+            lane.frontier = new_frontier;
+            Ok(())
+        })();
+        self.seq_mtp.insert(seq_id, lane);
+        res
+    }
+
+    // -----------------------------------------------------------------------
+    // Batched decode & scheduled MTP verify/commit
+    // -----------------------------------------------------------------------
+
+    /// Execute one batched paged decode step (`K = 1`) across ALL `rows` in ONE
+    /// fused Metal forward pass.
+    /// - `LmHeadMode::LogitsF32` -> `[B, 1, vocab]` Float32 logits.
+    /// - `LmHeadMode::GreedyArgmax` -> `[B]` Int32 argmax token IDs (zero logits DRAM write!).
+    fn run_batched_decode_step_with_mode(
+        &mut self,
+        rows: &[(SeqId, u32)],
+        mode: LmHeadMode,
+    ) -> Result<MxArray> {
+        self.last_prefill_slice_synced = false;
+        if rows.is_empty() {
+            return Err(Error::from_reason(
+                "nemochonk run_batched_decode_step: empty batch",
+            ));
+        }
+        let b = rows.len();
+        // Verify every lane has a live GDP state BEFORE mutating paged adapter
+        // reservations so a missing state never advances earlier lanes.
+        for &(seq_id, _) in rows {
+            if !self.seq_recurrent.contains_key(&seq_id) {
+                return Err(Error::from_reason(format!(
+                    "nemochonk batched decode: missing GDP recurrent state for seq {seq_id}"
+                )));
+            }
+        }
+
+        // Atomically validate uniqueness, check pool capacity for the entire wave,
+        // and record every lane's token (rolling back recorded lanes on failure).
+        let planned_rows = {
+            let _gov_scope = self.ensure_governor_scope();
+            self.paged_adapter
+                .as_mut()
+                .ok_or_else(|| {
+                    Error::from_reason("nemochonk: paged adapter unavailable in batched decode")
+                })?
+                .record_tokens_batched(rows)
+                .map_err(Error::from_reason)?
+        };
+
+        let mut seq_ids: Vec<SeqId> = Vec::with_capacity(b);
+        let mut start_positions: Vec<usize> = Vec::with_capacity(b);
+        let mut tok_storage: Vec<[u32; 1]> = Vec::with_capacity(b);
+        // Clone lightweight handle-backed pre-step GDP states so `self.seq_recurrent`
+        // stays untouched unless the batched forward pass succeeds.
+        let mut scratch_states: Vec<NemoChonkRecurrentState> = Vec::with_capacity(b);
+        for (&(seq_id, start_pos), &(_, tok)) in planned_rows.iter().zip(rows.iter()) {
+            let st = self.seq_recurrent.get(&seq_id).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "nemochonk batched decode: missing GDP recurrent state for seq {seq_id}"
+                ))
+            })?;
+            seq_ids.push(seq_id);
+            start_positions.push(start_pos as usize);
+            tok_storage.push([tok]);
+            scratch_states.push(st.clone());
+        }
+
+        let saved_pool_writes = self
+            .paged_adapter
+            .as_ref()
+            .map(PagedKVCacheAdapter::snapshot_pending_pool_writes);
+        let tok_slices: Vec<&[u32]> = tok_storage.iter().map(|t| t.as_slice()).collect();
+        let forward_res: Result<MxArray> = {
+            let mut state_refs: Vec<&mut NemoChonkRecurrentState> =
+                scratch_states.iter_mut().collect();
+            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk: paged adapter unavailable in batched decode")
+            })?;
+            match mode {
+                LmHeadMode::LogitsF32 => forward_decode_paged_batched(
+                    &self.weights,
+                    &tok_slices,
+                    &seq_ids,
+                    &start_positions,
+                    adapter,
+                    &mut state_refs,
+                    false,
+                )
+                .map(|o| o.logits_f32),
+                LmHeadMode::GreedyArgmax => forward_decode_paged_batched_greedy(
+                    &self.weights,
+                    &tok_slices,
+                    &seq_ids,
+                    &start_positions,
+                    adapter,
+                    &mut state_refs,
+                    false,
+                )
+                .and_then(|o| o.token_ids_i32.reshape(&[b as i64])),
+            }
+        };
+
+        if let Err(err) = forward_res {
+            // Drain any in-flight GPU work, restore pre-step pool write handles so
+            // failed/abandoned lazy writes never outlive rolled-back slots, and
+            // unwind every recorded lane in reverse order.
+            crate::array::synchronize();
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                if let Some(saved) = saved_pool_writes {
+                    adapter.restore_pending_pool_writes(saved);
+                }
+                for &seq_id in seq_ids.iter().rev() {
+                    let _ = adapter.rollback_last_tokens_for(seq_id, 1);
+                }
+            }
+            return Err(err);
+        }
+
+        // Check if any lane in the batch crosses a rolling decode checkpoint boundary.
+        // Evaluate ALL eligible rolling checkpoint states + pending pool writes BEFORE
+        // mutating `seq_recurrent`, `seq_boundary_candidate`, or `states` so a GPU
+        // command failure rolls back the entire decode wave cleanly instead of being
+        // swallowed or leaving partial state installed.
+        let mut rolling_due: Vec<(usize, SeqId, usize, Vec<u32>)> = Vec::new();
+        for (idx, (&seq_id, st)) in seq_ids.iter().zip(scratch_states.iter()).enumerate() {
+            let new_len = start_positions[idx] + 1;
+            if new_len.is_multiple_of(BLOCK_ROWS)
+                && self
+                    .seq_published_rows
+                    .get(&seq_id)
+                    .is_none_or(|&prev| new_len > prev)
+                && let Some(tokens) = self.rolling_decode_checkpoint_tokens(seq_id, new_len, st)
+            {
+                rolling_due.push((idx, seq_id, new_len, tokens));
+            }
+        }
+
+        if !rolling_due.is_empty() {
+            let mut eval_refs: Vec<MxArray> = Vec::new();
+            for &(idx, _, _, _) in &rolling_due {
+                for l in &scratch_states[idx].layers {
+                    eval_refs.push(l.rec_state.clone());
+                    eval_refs.push(l.conv_state.clone());
+                }
+            }
+            if let Some(adapter) = self.paged_adapter.as_ref() {
+                eval_refs.extend(adapter.pending_pool_write_arrays_for_eval());
+            }
+            if let Err(err) = self.eval_rolling_checkpoint_arrays(&eval_refs) {
+                crate::array::synchronize();
+                if let Some(adapter) = self.paged_adapter.as_mut() {
+                    if let Some(saved) = saved_pool_writes {
+                        adapter.restore_pending_pool_writes(saved);
+                    }
+                    for &seq_id in seq_ids.iter().rev() {
+                        let _ = adapter.rollback_last_tokens_for(seq_id, 1);
+                    }
+                }
+                return Err(err);
+            }
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+            for (idx, seq_id, new_len, tokens) in rolling_due {
+                let salt = self.seq_cache_salts.get(&seq_id).copied().unwrap_or(0);
+                self.publish_prefix_state_at(
+                    seq_id,
+                    &tokens,
+                    salt,
+                    new_len,
+                    &scratch_states[idx],
+                    StateClass::Checkpoint,
+                    false,
+                    false,
+                    true,
+                );
+            }
+        }
+
+        // Commit updated states into `seq_recurrent` and record lazy 32-token
+        // boundary candidates (zero eval / zero GPU sync).
+        for (idx, (&seq_id, st)) in seq_ids.iter().zip(scratch_states).enumerate() {
+            let new_len = start_positions[idx] + 1;
+            if new_len.is_multiple_of(BLOCK_ROWS)
+                && self
+                    .seq_published_rows
+                    .get(&seq_id)
+                    .is_none_or(|&prev| new_len > prev)
+            {
+                self.seq_boundary_candidate
+                    .insert(seq_id, (new_len, st.clone()));
+            }
+            self.seq_recurrent.insert(seq_id, st);
+        }
+
+        forward_res
+    }
+
+    #[inline]
+    fn effective_rolling_checkpoint_stride(&self) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(stride) = self.force_rolling_checkpoint_stride {
+            return stride;
+        }
+        ROLLING_CHECKPOINT_STRIDE
+    }
+
+    fn rolling_decode_checkpoint_tokens(
+        &self,
+        seq_id: SeqId,
+        row: usize,
+        state: &NemoChonkRecurrentState,
+    ) -> Option<Vec<u32>> {
+        if row < BLOCK_ROWS
+            || !row.is_multiple_of(BLOCK_ROWS)
+            || state.seq_len != row
+            || !self.seq_reuse_cache.get(&seq_id).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        let stride = self.effective_rolling_checkpoint_stride();
+        let prompt_len = self.seq_prompt_lens.get(&seq_id).copied().unwrap_or(0);
+        let last_pub = self.seq_published_rows.get(&seq_id).copied().unwrap_or(0);
+        if row.saturating_sub(prompt_len) < stride || row.saturating_sub(last_pub) < stride {
+            return None;
+        }
+        let tokens = self
+            .paged_adapter
+            .as_ref()
+            .and_then(|a| a.request_tokens_for(seq_id))?;
+        if tokens.len() < row {
+            return None;
+        }
+        Some(tokens[..row].to_vec())
+    }
+
+    fn eval_rolling_checkpoint_arrays(&mut self, eval_refs: &[MxArray]) -> Result<()> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(reason) = self.fail_next_rolling_checkpoint_eval.take() {
+            return Err(Error::from_reason(reason));
+        }
+        let ref_slice: Vec<&MxArray> = eval_refs.iter().collect();
+        MxArray::eval_arrays_with_context(&ref_slice, "nemochonk_rolling_decode_checkpoint")?;
+        synchronize_stream_checked(
+            Stream::default(crate::accelerator::default_stream_device()),
+            "nemochonk_rolling_decode_checkpoint",
+        )
+    }
+
+    /// Execute one batched paged decode step (`K = 1`) returning `[B, 1, vocab]` Float32 logits.
+    fn run_batched_decode_step(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        self.run_batched_decode_step_with_mode(rows, LmHeadMode::LogitsF32)
+    }
+
+    /// Execute one pure-greedy batched paged decode step (`K = 1`) returning `[B]` Int32
+    /// argmax token IDs directly via 2-stage GPU `lm_head_argmax`.
+    fn run_batched_decode_step_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        self.run_batched_decode_step_with_mode(rows, LmHeadMode::GreedyArgmax)
+    }
+
+    /// Build a zero-sync device-resident MTP proposal (`device_draft_ids: Some([L] Int32)`
+    /// plus `device_draft_sparse: Some(DeviceSparseRows)` on sampled lanes) for `seq_id`
+    /// starting from `anchor`, delegating to [`propose_mtp_batch_lazy`] so solo and
+    /// multi-lane waves share the exact same MXFP8 + top-16 sparse GPU code path.
+    ///
+    /// Does NOT synchronize or read back to CPU before verify: `HybridSchedulerState`
+    /// feeds `device_draft_ids` straight into `run_scheduled_verify_device` so draft +
+    /// verify run in ONE GPU command stream with ONE CPU sync per cycle (and when
+    /// penalties / thinking cuts disable device verify, the scheduler batches all lanes'
+    /// `device_draft_ids` into a single eval automatically).
+    fn propose_scheduled_mtp_lane(
+        &mut self,
+        seq_id: SeqId,
+        anchor: u32,
+        max_drafts: usize,
+        params: &ChatParams,
+        rng: &mut dyn Rng,
+    ) -> Result<DsparkProposal> {
+        let depth = max_drafts.min(MAX_MTP_DEPTH);
+        if depth == 0 {
+            return Ok(DsparkProposal {
+                draft_ids: Vec::new(),
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            });
+        }
+        let lane = self.seq_mtp.get(&seq_id).ok_or_else(|| {
+            Error::from_reason(format!(
+                "nemochonk propose_scheduled: no MTP lane for seq {seq_id}"
+            ))
+        })?;
+        let seed_hidden = lane.seed_hidden.as_ref().ok_or_else(|| {
+            Error::from_reason(format!(
+                "nemochonk propose_scheduled: seq {seq_id} has no seed hidden"
+            ))
+        })?;
+        let mut batch = [MtpBatchProposalLane {
+            anchor,
+            seed_hidden,
+            state: &lane.mtp_state,
+            max_drafts: depth,
+            sampling_config: params.sampling_config.unwrap_or_default(),
+            rng,
+        }];
+        propose_mtp_batch_lazy(&self.weights, &mut batch)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::from_reason("nemochonk propose_scheduled: empty proposal batch"))
+    }
+
+    /// Zero-sync batched multi-lane scheduled MTP proposal via [`propose_mtp_batch_lazy`]:
+    /// validates each lane independently BEFORE batching so an invalid lane (missing
+    /// `seq_mtp` or `seed_hidden`) fails only its own slot and never poisons healthy
+    /// sibling lanes, then runs ONE batched MXFP8 + top-16 sparse GPU graph across all
+    /// valid lanes with ZERO mid-cycle CPU sync.
+    fn propose_scheduled_mtp_batch(
+        &mut self,
+        requests: &mut [ScheduledProposalRequest<'_>],
+    ) -> Vec<Result<DsparkProposal>> {
+        let n = requests.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut results: Vec<Option<Result<DsparkProposal>>> = (0..n).map(|_| None).collect();
+        let mut valid_indices: Vec<usize> = Vec::with_capacity(n);
+        let mut valid_lanes: Vec<MtpBatchProposalLane<'_>> = Vec::with_capacity(n);
+        let weights = &self.weights;
+        let seq_mtp = &self.seq_mtp;
+
+        for (idx, req) in requests.iter_mut().enumerate() {
+            let depth = req.max_drafts.min(MAX_MTP_DEPTH);
+            if depth == 0 {
+                results[idx] = Some(Ok(DsparkProposal {
+                    draft_ids: Vec::new(),
+                    device_draft_ids: None,
+                    device_draft_sparse: None,
+                    draft_dists: Vec::new(),
+                    draft_sparse_dists: Vec::new(),
+                    keep_probabilities: None,
+                }));
+                continue;
+            }
+            let Some(lane) = seq_mtp.get(&req.seq_id) else {
+                results[idx] = Some(Err(Error::from_reason(format!(
+                    "nemochonk propose_scheduled: no MTP lane for seq {}",
+                    req.seq_id
+                ))));
+                continue;
+            };
+            let Some(seed_hidden) = lane.seed_hidden.as_ref() else {
+                results[idx] = Some(Err(Error::from_reason(format!(
+                    "nemochonk propose_scheduled: seq {} has no seed hidden",
+                    req.seq_id
+                ))));
+                continue;
+            };
+            valid_indices.push(idx);
+            valid_lanes.push(MtpBatchProposalLane {
+                anchor: req.anchor,
+                seed_hidden,
+                state: &lane.mtp_state,
+                max_drafts: depth,
+                sampling_config: req.params.sampling_config.unwrap_or_default(),
+                rng: req.rng,
+            });
+        }
+
+        if !valid_lanes.is_empty() {
+            match propose_mtp_batch_lazy(weights, &mut valid_lanes) {
+                Ok(proposals) => {
+                    let mut prop_iter = proposals.into_iter();
+                    for idx in valid_indices {
+                        results[idx] = Some(prop_iter.next().ok_or_else(|| {
+                            Error::from_reason(
+                                "nemochonk propose_scheduled_batch: proposal count mismatch",
+                            )
+                        }));
+                    }
+                }
+                Err(err) => {
+                    for idx in valid_indices {
+                        results[idx] = Some(Err(Error::from_reason(err.reason.clone())));
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(Error::from_reason(
+                        "nemochonk propose_scheduled_batch: missing proposal result",
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// Execute one scheduled verify wave over mixed AR (`K=1`) and MTP (`K>1`)
+    /// rows, optionally consuming device-resident draft IDs (`device_draft_ids[i]`:
+    /// `Some(&[K-1] Int32)`) and optionally emitting `[total_rows]` Int32 argmax IDs
+    /// directly (`greedy_argmax = true`) instead of `[total_rows, 1, vocab]` Float32 logits.
+    ///
+    /// - Buckets by uniform width `K` (`save_tape = (K > 1)` -> deferred-fold GDP tape
+    ///   for `K > 1`, zero tape allocation + `v_splits = 4` decode for `K == 1`).
+    /// - Device lanes book `u32::MAX` placeholder KV records that
+    ///   [`Self::patch_scheduled_verify_tokens_impl`] overwrites after the single verify sync.
+    fn run_scheduled_verify_wave_device(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        self.last_prefill_slice_synced = false;
+        if rows.is_empty() {
+            return Err(Error::from_reason(
+                "nemochonk run_scheduled_verify: empty rows",
+            ));
+        }
+        if device_draft_ids.len() != rows.len() {
+            return Err(Error::from_reason(format!(
+                "nemochonk run_scheduled_verify: device_draft_ids len {} != rows len {}",
+                device_draft_ids.len(),
+                rows.len()
+            )));
+        }
+        if !self.pending_verify.is_empty() {
+            return Err(Error::from_reason(
+                "nemochonk run_scheduled_verify: previous verify wave still open",
+            ));
+        }
+
+        // Validate every row before mutating adapter state.
+        let mut seen = HashSet::with_capacity(rows.len());
+        {
+            let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
+                Error::from_reason("nemochonk: paged adapter unavailable in verify wave")
+            })?;
+            for (r, dev_ids) in rows.iter().zip(device_draft_ids) {
+                if !seen.insert(r.seq_id) {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk verify wave: duplicate seq_id {}",
+                        r.seq_id
+                    )));
+                }
+                if r.tokens.is_empty() || r.tokens.len() > MAX_MTP_DEPTH + 1 {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk verify wave: invalid token count {} for seq {}",
+                        r.tokens.len(),
+                        r.seq_id
+                    )));
+                }
+                if let Some(dev_ids) = dev_ids
+                    && (dev_ids.ndim()? != 1 || dev_ids.shape_at(0)? + 1 != r.tokens.len() as i64)
+                {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk verify wave: device_draft_ids shape {:?} incompatible with row width {} for seq {}",
+                        dev_ids.shape()?.as_ref(),
+                        r.tokens.len(),
+                        r.seq_id
+                    )));
+                }
+                let live_len = adapter.current_token_count_for(r.seq_id).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "nemochonk verify wave: seq {} not active on adapter",
+                        r.seq_id
+                    ))
+                })?;
+                if live_len != r.first_position {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk verify wave: seq {} frontier {live_len} != row first_position {}",
+                        r.seq_id, r.first_position
+                    )));
+                }
+                if !self.seq_recurrent.contains_key(&r.seq_id) {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk verify wave: missing GDP state for seq {}",
+                        r.seq_id
+                    )));
+                }
+            }
+            // Check pool capacity for the entire verify wave upfront before
+            // mutating any lane or launching earlier buckets on GPU.
+            let wave: Vec<(SeqId, u32)> = rows
+                .iter()
+                .map(|r| (r.seq_id, r.tokens.len() as u32))
+                .collect();
+            adapter
+                .check_wave_fits(&wave)
+                .map_err(|e| Error::from_reason(format!("nemochonk verify wave: {e}")))?;
+        }
+
+        // Bucket row indices by verify width `K`.
+        let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, r) in rows.iter().enumerate() {
+            buckets.entry(r.tokens.len()).or_default().push(idx);
+        }
+
+        let mut outputs: Vec<Option<MxArray>> = (0..rows.len()).map(|_| None).collect();
+        let mut recorded_in_wave: Vec<(SeqId, u32)> = Vec::with_capacity(rows.len());
+        let mut gpu_work_launched = false;
+        let saved_pool_writes = self
+            .paged_adapter
+            .as_ref()
+            .map(PagedKVCacheAdapter::snapshot_pending_pool_writes);
+        let lm_head_mode = if greedy_argmax {
+            LmHeadMode::GreedyArgmax
+        } else {
+            LmHeadMode::LogitsF32
+        };
+
+        let wave_res = (|| -> Result<MxArray> {
+            for (&k_steps, indices) in &buckets {
+                let b = indices.len();
+                let k_i64 = k_steps as i64;
+                let save_tape = k_steps > 1;
+                let mut seq_ids: Vec<SeqId> = Vec::with_capacity(b);
+                let mut start_positions: Vec<usize> = Vec::with_capacity(b);
+                let mut lane_tok_arrays: Vec<MxArray> = Vec::with_capacity(b);
+                let mut lane_needs_patch: Vec<bool> = Vec::with_capacity(b);
+                // Clone lightweight handle-backed pre-verify GDP states so
+                // `self.seq_recurrent` stays untouched until `commit_scheduled_verify`.
+                let mut scratch_states: Vec<NemoChonkRecurrentState> = Vec::with_capacity(b);
+
+                {
+                    let _gov_scope = self.ensure_governor_scope();
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk: paged adapter unavailable in verify bucket")
+                    })?;
+                    for &orig_idx in indices {
+                        let r = &rows[orig_idx];
+                        let dev_ids = device_draft_ids[orig_idx];
+                        let needs_patch = dev_ids.is_some();
+                        if needs_patch {
+                            let placeholders = vec![u32::MAX; k_steps];
+                            adapter
+                                .record_tokens_for(r.seq_id, &placeholders)
+                                .map_err(Error::from_reason)?;
+                        } else {
+                            adapter
+                                .record_tokens_for(r.seq_id, &r.tokens)
+                                .map_err(Error::from_reason)?;
+                        }
+                        recorded_in_wave.push((r.seq_id, k_steps as u32));
+                        seq_ids.push(r.seq_id);
+                        start_positions.push(r.first_position as usize);
+                        lane_needs_patch.push(needs_patch);
+
+                        let lane_toks = if let Some(dev_ids) = dev_ids {
+                            let anchor_arr = MxArray::from_int32(&[r.tokens[0] as i32], &[1])?;
+                            if dev_ids.shape_at(0)? == 0 {
+                                anchor_arr
+                            } else {
+                                MxArray::concatenate(&anchor_arr, dev_ids, 0)?
+                            }
+                        } else {
+                            let ids_i32: Vec<i32> = r.tokens.iter().map(|&t| t as i32).collect();
+                            MxArray::from_int32(&ids_i32, &[k_i64])?
+                        };
+                        lane_tok_arrays.push(lane_toks);
+                    }
+                }
+                for &seq_id in &seq_ids {
+                    let st = self.seq_recurrent.get(&seq_id).ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "nemochonk verify bucket: missing GDP state for seq {seq_id}"
+                        ))
+                    })?;
+                    scratch_states.push(st.clone());
+                }
+
+                let bucket_toks_flat = if lane_tok_arrays.len() == 1 {
+                    lane_tok_arrays.into_iter().next().ok_or_else(|| {
+                        Error::from_reason("nemochonk verify bucket: empty token batch")
+                    })?
+                } else {
+                    let refs: Vec<&MxArray> = lane_tok_arrays.iter().collect();
+                    MxArray::concatenate_many(refs, Some(0))?
+                };
+
+                let out = {
+                    let mut state_refs: Vec<&mut NemoChonkRecurrentState> =
+                        scratch_states.iter_mut().collect();
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk: paged adapter unavailable in verify bucket")
+                    })?;
+                    gpu_work_launched = true;
+                    forward_decode_paged_batched_device(
+                        &self.weights,
+                        &bucket_toks_flat,
+                        b,
+                        k_steps,
+                        &seq_ids,
+                        &start_positions,
+                        adapter,
+                        &mut state_refs,
+                        save_tape,
+                        lm_head_mode,
+                    )?
+                };
+
+                let tape_opt = if save_tape {
+                    Some(Arc::new(out.gdp_tape.ok_or_else(|| {
+                        Error::from_reason("nemochonk verify wave: forward returned no GDP tape")
+                    })?))
+                } else {
+                    None
+                };
+                let mut post_states_iter = scratch_states.into_iter();
+                let d_i64 = self.weights.config.dim as i64;
+
+                for (lane_idx, &orig_idx) in indices.iter().enumerate() {
+                    let r = &rows[orig_idx];
+                    let li = lane_idx as i64;
+                    let lane_out = if greedy_argmax {
+                        if b == 1 {
+                            out.head_output.reshape(&[k_i64])?
+                        } else {
+                            out.head_output
+                                .slice_axis(0, li, li + 1)?
+                                .reshape(&[k_i64])?
+                        }
+                    } else {
+                        // [1, K, V] -> transpose [1, 0, 2] -> [K, 1, V]
+                        out.head_output
+                            .slice_axis(0, li, li + 1)?
+                            .transpose(Some(&[1, 0, 2]))?
+                    };
+                    outputs[orig_idx] = Some(lane_out);
+
+                    // [1, K, D] -> [K, D]
+                    let lane_hidden = if b == 1 {
+                        out.hidden_h_final.reshape(&[k_i64, d_i64])?
+                    } else {
+                        out.hidden_h_final
+                            .slice(&[li, 0, 0], &[li + 1, k_i64, d_i64])?
+                            .squeeze(Some(&[0]))?
+                    };
+
+                    let gdp = match tape_opt.as_ref() {
+                        Some(tape) => PendingVerifyGdp::Deferred {
+                            tape: Arc::clone(tape),
+                            lane: lane_idx,
+                        },
+                        None => {
+                            let post_st = post_states_iter.next().ok_or_else(|| {
+                                Error::from_reason(
+                                    "nemochonk verify wave: missing K=1 post-step GDP state",
+                                )
+                            })?;
+                            PendingVerifyGdp::SingleStep(post_st)
+                        }
+                    };
+
+                    self.pending_verify.insert(
+                        r.seq_id,
+                        PendingVerifyLane {
+                            first_position: r.first_position,
+                            tokens: r.tokens.clone(),
+                            needs_patch: lane_needs_patch[lane_idx],
+                            speculative: r.speculative,
+                            gdp,
+                            verify_hiddens: lane_hidden,
+                        },
+                    );
+                }
+            }
+
+            let collected: Vec<MxArray> = outputs
+                .into_iter()
+                .map(|o| {
+                    o.ok_or_else(|| Error::from_reason("nemochonk verify wave lost a lane output"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if collected.len() == 1 {
+                collected
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::from_reason("nemochonk verify wave missing lone output"))
+            } else {
+                let refs: Vec<&MxArray> = collected.iter().collect();
+                MxArray::concatenate_many(refs, Some(0))
+            }
+        })();
+
+        if wave_res.is_err() {
+            // Only drain GPU when at least one bucket actually launched GPU work;
+            // restore pre-wave pending pool write handles before rolling back slots
+            // so abandoned lazy writes cannot outlive recycled KV pages.
+            if gpu_work_launched {
+                crate::array::synchronize();
+            }
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                if let Some(saved) = saved_pool_writes {
+                    adapter.restore_pending_pool_writes(saved);
+                }
+                for (seq_id, count) in recorded_in_wave.into_iter().rev() {
+                    let _ = adapter.rollback_last_tokens_for(seq_id, count);
+                }
+            }
+            self.pending_verify.clear();
+            self.pending_verify_pool_snapshot = None;
+        } else {
+            self.pending_verify_pool_snapshot = saved_pool_writes;
+        }
+        wave_res
+    }
+
+    /// Execute one scheduled verify wave over host-token rows returning `[total_rows, 1, vocab]` F32.
+    fn run_scheduled_verify_wave(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        let no_dev = vec![None; rows.len()];
+        self.run_scheduled_verify_wave_device(rows, &no_dev, false)
+    }
+
+    /// Patch placeholder verify token records for `seq_id` (both in `PagedKVCacheAdapter`
+    /// and in `self.pending_verify[seq_id].tokens`) with real host token IDs after the
+    /// single verify sync and before [`Self::commit_scheduled_verify_wave`].
+    fn patch_scheduled_verify_tokens_impl(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<()> {
+        let pending = self.pending_verify.get_mut(&seq_id).ok_or_else(|| {
+            Error::from_reason(format!(
+                "nemochonk patch_scheduled_verify_tokens: no open verify for seq {seq_id}"
+            ))
+        })?;
+        if !pending.needs_patch {
+            return Ok(());
+        }
+        if tokens.len() != pending.tokens.len() {
+            return Err(Error::from_reason(format!(
+                "nemochonk patch_scheduled_verify_tokens: seq {seq_id} len {} != expected {}",
+                tokens.len(),
+                pending.tokens.len()
+            )));
+        }
+        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+            Error::from_reason("nemochonk patch_scheduled_verify_tokens: paged adapter unavailable")
+        })?;
+        let prev_active = adapter.active_seq_id();
+        let patch_res = adapter
+            .activate_request(seq_id)
+            .and_then(|()| adapter.patch_last_recorded_tokens(tokens));
+        if let Some(prev) = prev_active
+            && prev != seq_id
+        {
+            let _ = adapter.activate_request(prev);
+        }
+        patch_res.map_err(Error::from_reason)?;
+        pending.tokens = tokens.to_vec();
+        pending.needs_patch = false;
+        Ok(())
+    }
+
+    /// Commit accepted verify rows in O(1) via batched
+    /// [`NemoChonkGdpDeferredTape::commit_lanes_batch`] (1 Metal dispatch per GDP layer across
+    /// all lanes sharing a verify tape, or direct `SingleStep` move for `K == 1`), roll back
+    /// rejected KV slots on the paged adapter, and advance speculative lanes'
+    /// `NemoChonkMtpState` via a single batched [`forward_mtp_kv_only_batched`] pass when
+    /// `>= 2` speculative lanes commit together.
+    ///
+    /// All fallible validation, GDP state derivation, boundary snapshot derivation, and MTP
+    /// KV-only state updates run on scratch copies BEFORE mutating `paged_adapter`,
+    /// `seq_recurrent`, `seq_boundary_candidate`, or `seq_mtp`. On any failure before KV
+    /// reconciliation, all `verify_len` speculative KV slots are rolled back so KV and
+    /// recurrent state never diverge (both stay at `pending.first_position` on error, or
+    /// both advance atomically to `pending.first_position + c.keep` on success).
+    fn commit_scheduled_verify_wave(
+        &mut self,
+        commits: &[ScheduledVerifyCommit],
+    ) -> Result<Vec<Result<()>>> {
+        struct ReadyCommit {
+            next_rec: NemoChonkRecurrentState,
+            next_boundary: Option<(usize, NemoChonkRecurrentState, bool)>,
+            next_mtp: Option<NemoChonkMtpLane>,
+        }
+
+        struct StagedCommitLane {
+            seq_id: SeqId,
+            verify_len: usize,
+            keep: usize,
+            expected_pre_commit_len: Option<u32>,
+            kv_reconciled: bool,
+            outcome: Result<Option<ReadyCommit>>,
+        }
+
+        struct PendingGdpMainCommit {
+            commit_idx: usize,
+            lane: usize,
+            keep: usize,
+            new_frontier: usize,
+            boundary_row_if_eq: Option<usize>,
+        }
+
+        struct PendingGdpBoundaryCommit {
+            commit_idx: usize,
+            lane: usize,
+            keep_at_block: usize,
+            highest_block: usize,
+        }
+
+        struct PendingMtpUpdate {
+            commit_idx: usize,
+            seq_id: SeqId,
+            tokens: Vec<u32>,
+            commit_h: MxArray,
+            new_seed_hidden: MxArray,
+            new_frontier: u32,
+            scratch_mtp_state: NemoChonkMtpState,
+        }
+
+        type DeferredMainGroup = (
+            usize,
+            Arc<NemoChonkGdpDeferredTape>,
+            Vec<PendingGdpMainCommit>,
+        );
+        type DeferredBoundaryGroup = (
+            usize,
+            Arc<NemoChonkGdpDeferredTape>,
+            Vec<PendingGdpBoundaryCommit>,
+        );
+
+        let d_i64 = self.weights.config.dim as i64;
+        let mut staged: Vec<StagedCommitLane> = Vec::with_capacity(commits.len());
+        let mut pending_mtp: Vec<PendingMtpUpdate> = Vec::new();
+        let mut deferred_main_groups: Vec<DeferredMainGroup> = Vec::new();
+        let mut deferred_boundary_groups: Vec<DeferredBoundaryGroup> = Vec::new();
+
+        // Phase 1A: validate ALL lanes and collect batched deferred GDP commits, boundary
+        // snapshot commits, and MTP scratch inputs BEFORE mutating `paged_adapter`,
+        // `seq_recurrent`, or `seq_mtp`.
+        for (commit_idx, c) in commits.iter().enumerate() {
+            let Some(pending) = self.pending_verify.remove(&c.seq_id) else {
+                staged.push(StagedCommitLane {
+                    seq_id: c.seq_id,
+                    verify_len: 0,
+                    keep: c.keep,
+                    expected_pre_commit_len: None,
+                    kv_reconciled: true,
+                    outcome: Err(Error::from_reason(format!(
+                        "nemochonk commit_scheduled_verify: no open verify for seq {}",
+                        c.seq_id
+                    ))),
+                });
+                continue;
+            };
+            let verify_len = pending.tokens.len();
+            let expected_pre_commit_len = u32::try_from(verify_len)
+                .ok()
+                .and_then(|v| pending.first_position.checked_add(v));
+
+            type StageResult = (
+                Option<ReadyCommit>,
+                Option<(Arc<NemoChonkGdpDeferredTape>, PendingGdpMainCommit)>,
+                Option<(Arc<NemoChonkGdpDeferredTape>, PendingGdpBoundaryCommit)>,
+                Option<PendingMtpUpdate>,
+            );
+
+            let stage_res = (|| -> Result<StageResult> {
+                let expected_pre_commit_len = expected_pre_commit_len.ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "nemochonk commit_scheduled_verify: frontier overflow for seq {}",
+                        c.seq_id
+                    ))
+                })?;
+                if c.keep > verify_len {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk commit_scheduled_verify: keep {} > verify_len {verify_len}",
+                        c.keep
+                    )));
+                }
+                if c.keep > 0 && pending.needs_patch {
+                    return Err(Error::from_reason(format!(
+                        "nemochonk commit_scheduled_verify: seq {} has unpatched device verify placeholders",
+                        c.seq_id
+                    )));
+                }
+                {
+                    let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
+                        Error::from_reason("nemochonk commit: paged adapter unavailable")
+                    })?;
+                    let live_len = adapter.current_token_count_for(c.seq_id);
+                    if live_len != Some(expected_pre_commit_len) {
+                        return Err(Error::from_reason(format!(
+                            "nemochonk commit: seq {} KV len {:?} != expected {expected_pre_commit_len}",
+                            c.seq_id, live_len
+                        )));
+                    }
+                }
+
+                if c.keep == 0 {
+                    return Ok((None, None, None, None));
+                }
+
+                let new_frontier = pending.first_position as usize + c.keep;
+                let base_rec = self.seq_recurrent.get(&c.seq_id).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "nemochonk commit: missing GDP state for seq {}",
+                        c.seq_id
+                    ))
+                })?;
+
+                // Derive any 32-token block boundary snapshot crossed inside this commit
+                // directly from the tape in O(1) (zero recomputation, zero CPU sync).
+                let first_pos = pending.first_position as usize;
+                let highest_block = (new_frontier / BLOCK_ROWS) * BLOCK_ROWS;
+                let needs_boundary = highest_block > first_pos
+                    && highest_block <= new_frontier
+                    && self
+                        .seq_published_rows
+                        .get(&c.seq_id)
+                        .is_none_or(|&prev| highest_block > prev);
+
+                let (ready_immediate, deferred_main, deferred_boundary) = match &pending.gdp {
+                    PendingVerifyGdp::SingleStep(post_state) => {
+                        let next_rec = post_state.clone();
+                        let next_boundary = if needs_boundary && highest_block - first_pos == c.keep
+                        {
+                            Some((highest_block, next_rec.clone(), false))
+                        } else {
+                            None
+                        };
+                        (
+                            Some(ReadyCommit {
+                                next_rec,
+                                next_boundary,
+                                next_mtp: None,
+                            }),
+                            None,
+                            None,
+                        )
+                    }
+                    PendingVerifyGdp::Deferred { tape, lane } => {
+                        if tape.layers.len() != base_rec.layers.len() {
+                            return Err(Error::from_reason(format!(
+                                "NemoChonkGdpDeferredTape::commit_lanes_batch: tape layer count {} != state {}",
+                                tape.layers.len(),
+                                base_rec.layers.len()
+                            )));
+                        }
+                        let (boundary_row_if_eq, boundary_commit) = if needs_boundary {
+                            let keep_at_block = highest_block - first_pos;
+                            if keep_at_block == c.keep {
+                                (Some(highest_block), None)
+                            } else {
+                                (
+                                    None,
+                                    Some((
+                                        Arc::clone(tape),
+                                        PendingGdpBoundaryCommit {
+                                            commit_idx,
+                                            lane: *lane,
+                                            keep_at_block,
+                                            highest_block,
+                                        },
+                                    )),
+                                )
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        (
+                            None,
+                            Some((
+                                Arc::clone(tape),
+                                PendingGdpMainCommit {
+                                    commit_idx,
+                                    lane: *lane,
+                                    keep: c.keep,
+                                    new_frontier,
+                                    boundary_row_if_eq,
+                                },
+                            )),
+                            boundary_commit,
+                        )
+                    }
+                };
+
+                // Prepare scratch MTP KV-only update inputs without mutating `self.seq_mtp`.
+                let mtp_update = if pending.speculative
+                    && let Some(lane) = self.seq_mtp.get(&c.seq_id)
+                {
+                    let prev_h = lane.seed_hidden.as_ref().ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "nemochonk commit: seq {} MTP lane missing seed_hidden",
+                            c.seq_id
+                        ))
+                    })?;
+                    let commit_h = if c.keep == 1 {
+                        prev_h.clone()
+                    } else {
+                        let prefix_h = pending
+                            .verify_hiddens
+                            .slice(&[0, 0], &[(c.keep - 1) as i64, d_i64])?;
+                        MxArray::concatenate(prev_h, &prefix_h, 0)?
+                    };
+                    let new_seed_hidden = pending
+                        .verify_hiddens
+                        .slice(&[(c.keep - 1) as i64, 0], &[c.keep as i64, d_i64])?
+                        .deep_copy()?;
+                    let new_frontier_u32 = u32::try_from(new_frontier).map_err(|_| {
+                        Error::from_reason(format!(
+                            "nemochonk commit: seq {} frontier overflow",
+                            c.seq_id
+                        ))
+                    })?;
+                    Some(PendingMtpUpdate {
+                        commit_idx,
+                        seq_id: c.seq_id,
+                        tokens: pending.tokens[..c.keep].to_vec(),
+                        commit_h,
+                        new_seed_hidden,
+                        new_frontier: new_frontier_u32,
+                        scratch_mtp_state: lane.mtp_state.clone(),
+                    })
+                } else {
+                    None
+                };
+
+                Ok((
+                    ready_immediate,
+                    deferred_main,
+                    deferred_boundary,
+                    mtp_update,
+                ))
+            })();
+
+            match stage_res {
+                Ok((ready, deferred_main, deferred_boundary, mtp_upd)) => {
+                    if let Some((tape, main_req)) = deferred_main {
+                        let key = Arc::as_ptr(&tape) as usize;
+                        if let Some((_, _, items)) =
+                            deferred_main_groups.iter_mut().find(|(k, _, _)| *k == key)
+                        {
+                            items.push(main_req);
+                        } else {
+                            deferred_main_groups.push((key, tape, vec![main_req]));
+                        }
+                    }
+                    if let Some((tape, bound_req)) = deferred_boundary {
+                        let key = Arc::as_ptr(&tape) as usize;
+                        if let Some((_, _, items)) = deferred_boundary_groups
+                            .iter_mut()
+                            .find(|(k, _, _)| *k == key)
+                        {
+                            items.push(bound_req);
+                        } else {
+                            deferred_boundary_groups.push((key, tape, vec![bound_req]));
+                        }
+                    }
+                    if let Some(upd) = mtp_upd {
+                        pending_mtp.push(upd);
+                    }
+                    staged.push(StagedCommitLane {
+                        seq_id: c.seq_id,
+                        verify_len,
+                        keep: c.keep,
+                        expected_pre_commit_len,
+                        kv_reconciled: false,
+                        outcome: Ok(ready),
+                    });
+                }
+                Err(err) => {
+                    staged.push(StagedCommitLane {
+                        seq_id: c.seq_id,
+                        verify_len,
+                        keep: c.keep,
+                        expected_pre_commit_len,
+                        kv_reconciled: false,
+                        outcome: Err(err),
+                    });
+                }
+            }
+        }
+
+        // Phase 1A-2: execute batched deferred GDP replay commits grouped by shared verify tape
+        // (ONE `gdp_replay_commit_lanes` Metal dispatch per GDP layer across all lanes sharing a
+        // tape!). On a rare batched failure, retry per lane so one bad lane never poisons peers.
+        for (_, tape, items) in deferred_main_groups {
+            let reqs: Vec<(usize, usize, usize)> = items
+                .iter()
+                .map(|it| (it.lane, it.keep, it.new_frontier))
+                .collect();
+            match tape.commit_lanes_batch(&reqs) {
+                Ok(states) => {
+                    for (it, next_rec) in items.into_iter().zip(states) {
+                        let next_boundary = it
+                            .boundary_row_if_eq
+                            .map(|row| (row, next_rec.clone(), false));
+                        staged[it.commit_idx].outcome = Ok(Some(ReadyCommit {
+                            next_rec,
+                            next_boundary,
+                            next_mtp: None,
+                        }));
+                    }
+                }
+                Err(_) => {
+                    for it in items {
+                        match tape.commit_lanes_batch(&[(it.lane, it.keep, it.new_frontier)]) {
+                            Ok(mut states) => {
+                                if let Some(next_rec) = states.pop() {
+                                    let next_boundary = it
+                                        .boundary_row_if_eq
+                                        .map(|row| (row, next_rec.clone(), false));
+                                    staged[it.commit_idx].outcome = Ok(Some(ReadyCommit {
+                                        next_rec,
+                                        next_boundary,
+                                        next_mtp: None,
+                                    }));
+                                } else {
+                                    staged[it.commit_idx].outcome = Err(Error::from_reason(
+                                        "nemochonk commit: empty GDP lane replay result",
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                staged[it.commit_idx].outcome = Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (_, tape, items) in deferred_boundary_groups {
+            let live_items: Vec<PendingGdpBoundaryCommit> = items
+                .into_iter()
+                .filter(|it| matches!(staged[it.commit_idx].outcome, Ok(Some(_))))
+                .collect();
+            if live_items.is_empty() {
+                continue;
+            }
+            let reqs: Vec<(usize, usize, usize)> = live_items
+                .iter()
+                .map(|it| (it.lane, it.keep_at_block, it.highest_block))
+                .collect();
+            match tape.commit_lanes_batch(&reqs) {
+                Ok(snaps) => {
+                    for (it, snap) in live_items.into_iter().zip(snaps) {
+                        if let Ok(Some(ready)) = &mut staged[it.commit_idx].outcome {
+                            ready.next_boundary = Some((it.highest_block, snap, true));
+                        }
+                    }
+                }
+                Err(_) => {
+                    for it in live_items {
+                        match tape.commit_lanes_batch(&[(
+                            it.lane,
+                            it.keep_at_block,
+                            it.highest_block,
+                        )]) {
+                            Ok(mut snaps) => {
+                                if let Some(snap) = snaps.pop() {
+                                    if let Ok(Some(ready)) = &mut staged[it.commit_idx].outcome {
+                                        ready.next_boundary = Some((it.highest_block, snap, true));
+                                    }
+                                } else {
+                                    staged[it.commit_idx].outcome = Err(Error::from_reason(
+                                        "nemochonk commit: empty GDP boundary snapshot result",
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                staged[it.commit_idx].outcome = Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pending_mtp.retain(|upd| matches!(staged[upd.commit_idx].outcome, Ok(Some(_))));
+
+        // Phase 1B: advance all speculative lanes' 1-layer MTP caches in ONE batched
+        // `forward_mtp_kv_only_batched` pass when >= 2 lanes commit together (direct
+        // `forward_mtp_kv_only` when 1 lane). On a rare batched failure, fall back per
+        // lane from the untouched `self.seq_mtp` so a single bad lane never poisons peers.
+        if pending_mtp.len() == 1 {
+            if let Some(mut upd) = pending_mtp.into_iter().next() {
+                match forward_mtp_kv_only(
+                    &self.weights,
+                    &upd.tokens,
+                    &upd.commit_h,
+                    &mut upd.scratch_mtp_state,
+                ) {
+                    Ok(()) => {
+                        if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
+                            ready.next_mtp = Some(NemoChonkMtpLane {
+                                frontier: upd.new_frontier,
+                                seed_hidden: Some(upd.new_seed_hidden),
+                                mtp_state: upd.scratch_mtp_state,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        staged[upd.commit_idx].outcome = Err(err);
+                    }
+                }
+            }
+        } else if pending_mtp.len() >= 2 {
+            let batched_res = {
+                let mut tok_slices: Vec<&[u32]> = Vec::with_capacity(pending_mtp.len());
+                let mut h_refs: Vec<&MxArray> = Vec::with_capacity(pending_mtp.len());
+                let mut state_refs: Vec<&mut NemoChonkMtpState> =
+                    Vec::with_capacity(pending_mtp.len());
+                for upd in &mut pending_mtp {
+                    tok_slices.push(upd.tokens.as_slice());
+                    h_refs.push(&upd.commit_h);
+                    state_refs.push(&mut upd.scratch_mtp_state);
+                }
+                forward_mtp_kv_only_batched(&self.weights, &tok_slices, &h_refs, &mut state_refs)
+            };
+            match batched_res {
+                Ok(()) => {
+                    for upd in pending_mtp {
+                        if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
+                            ready.next_mtp = Some(NemoChonkMtpLane {
+                                frontier: upd.new_frontier,
+                                seed_hidden: Some(upd.new_seed_hidden),
+                                mtp_state: upd.scratch_mtp_state,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    for upd in pending_mtp {
+                        let retry_res = (|| -> Result<NemoChonkMtpLane> {
+                            let orig = self.seq_mtp.get(&upd.seq_id).ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "nemochonk commit: seq {} missing MTP lane during fallback",
+                                    upd.seq_id
+                                ))
+                            })?;
+                            let mut scratch = orig.mtp_state.clone();
+                            forward_mtp_kv_only(
+                                &self.weights,
+                                &upd.tokens,
+                                &upd.commit_h,
+                                &mut scratch,
+                            )?;
+                            Ok(NemoChonkMtpLane {
+                                frontier: upd.new_frontier,
+                                seed_hidden: Some(upd.new_seed_hidden),
+                                mtp_state: scratch,
+                            })
+                        })();
+                        match retry_res {
+                            Ok(lane) => {
+                                if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
+                                    ready.next_mtp = Some(lane);
+                                }
+                            }
+                            Err(err) => {
+                                staged[upd.commit_idx].outcome = Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 1C: wave-level rolling decode checkpoint pre-check.
+        // If ANY lane in this verify wave is due for a rolling checkpoint, evaluate
+        // ALL due boundary snapshots, ALL staged lanes' accepted recurrent/MTP states
+        // (including shared Phase-1B projections), and pending pool writes in a single
+        // GPU eval BEFORE mutating any lane. On GPU eval failure, fail every staged
+        // commit lane together so no peer commits potentially invalid shared state.
+        let mut due_rolling_checkpoints: Vec<Option<Vec<u32>>> = vec![None; staged.len()];
+        let mut any_rolling_due = false;
+        for (idx, stage) in staged.iter().enumerate() {
+            if let Ok(Some(ready)) = &stage.outcome
+                && let Some((row, ref snap, _)) = ready.next_boundary
+                && let Some(tokens) = self.rolling_decode_checkpoint_tokens(stage.seq_id, row, snap)
+            {
+                due_rolling_checkpoints[idx] = Some(tokens);
+                any_rolling_due = true;
+            }
+        }
+
+        let mut any_eval_failed = false;
+        if any_rolling_due {
+            let mut eval_refs: Vec<MxArray> = Vec::new();
+            for (idx, stage) in staged.iter().enumerate() {
+                if let Ok(Some(ready)) = &stage.outcome {
+                    if due_rolling_checkpoints[idx].is_some()
+                        && let Some((_, ref snap, _)) = ready.next_boundary
+                    {
+                        for l in &snap.layers {
+                            eval_refs.push(l.rec_state.clone());
+                            eval_refs.push(l.conv_state.clone());
+                        }
+                    }
+                    for l in &ready.next_rec.layers {
+                        eval_refs.push(l.rec_state.clone());
+                        eval_refs.push(l.conv_state.clone());
+                    }
+                    if let Some(mtp) = &ready.next_mtp {
+                        if let Some(h) = &mtp.seed_hidden {
+                            eval_refs.push(h.clone());
+                        }
+                        let mut mtp_refs: Vec<&MxArray> =
+                            Vec::with_capacity(mtp.mtp_state.dsa_caches.len() * 6);
+                        for c in &mtp.mtp_state.dsa_caches {
+                            c.collect_arrays_for_eval(&mut mtp_refs);
+                        }
+                        eval_refs.extend(mtp_refs.into_iter().cloned());
+                    }
+                }
+            }
+            if let Some(adapter) = self.paged_adapter.as_ref() {
+                eval_refs.extend(adapter.pending_pool_write_arrays_for_eval());
+            }
+            if let Err(err) = self.eval_rolling_checkpoint_arrays(&eval_refs) {
+                any_eval_failed = true;
+                for (idx, stage) in staged.iter_mut().enumerate() {
+                    due_rolling_checkpoints[idx] = None;
+                    if matches!(stage.outcome, Ok(Some(_))) {
+                        stage.outcome = Err(Error::from_reason(err.reason.clone()));
+                    }
+                }
+            } else if let Some(adapter) = self.paged_adapter.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+        }
+
+        // Phase 2 & 3: reconcile rejected KV slots and atomically commit GDP, boundary
+        // candidates, and updated MTP lanes; roll back all `verify_len` KV slots on error.
+        let mut results = Vec::with_capacity(staged.len());
+        let mut any_committed_keep = false;
+        for (stage, rolling_checkpoint) in staged.into_iter().zip(due_rolling_checkpoints) {
+            let mut kv_reconciled = stage.kv_reconciled;
+            let res = match stage.outcome {
+                Ok(None) => (|| -> Result<()> {
+                    if stage.verify_len > 0 {
+                        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                            Error::from_reason("nemochonk commit: paged adapter unavailable")
+                        })?;
+                        adapter
+                            .rollback_last_tokens_for(stage.seq_id, stage.verify_len as u32)
+                            .map_err(Error::from_reason)?;
+                    }
+                    kv_reconciled = true;
+                    // Live `seq_recurrent`, `seq_boundary_candidate`, and `seq_mtp` remain
+                    // at the exact pre-verify frontier (`pending.first_position`).
+                    Ok(())
+                })(),
+                Ok(Some(ready)) => (|| -> Result<()> {
+                    let discard = stage.verify_len - stage.keep;
+                    if discard > 0 {
+                        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                            Error::from_reason("nemochonk commit: paged adapter unavailable")
+                        })?;
+                        adapter
+                            .rollback_last_tokens_for(stage.seq_id, discard as u32)
+                            .map_err(Error::from_reason)?;
+                    }
+                    kv_reconciled = true;
+                    any_committed_keep = true;
+
+                    self.seq_recurrent.insert(stage.seq_id, ready.next_rec);
+                    if let Some((row, snap, need_async_eval)) = ready.next_boundary {
+                        if let Some(tokens) = rolling_checkpoint {
+                            let salt = self
+                                .seq_cache_salts
+                                .get(&stage.seq_id)
+                                .copied()
+                                .unwrap_or(0);
+                            self.publish_prefix_state_at(
+                                stage.seq_id,
+                                &tokens,
+                                salt,
+                                row,
+                                &snap,
+                                StateClass::Checkpoint,
+                                false,
+                                false,
+                                true,
+                            );
+                        } else if need_async_eval {
+                            // Schedule async GPU evaluation of the parked snapshot so MLX
+                            // releases its input reference to the deferred tape without CPU stall.
+                            let mut snap_arrs: Vec<&MxArray> =
+                                Vec::with_capacity(snap.layers.len() * 2);
+                            for layer in &snap.layers {
+                                snap_arrs.push(&layer.rec_state);
+                                snap_arrs.push(&layer.conv_state);
+                            }
+                            MxArray::async_eval_arrays(&snap_arrs);
+                        }
+                        if self
+                            .seq_published_rows
+                            .get(&stage.seq_id)
+                            .is_none_or(|&prev| row > prev)
+                        {
+                            self.seq_boundary_candidate
+                                .insert(stage.seq_id, (row, snap));
+                        }
+                    }
+                    if let Some(lane) = ready.next_mtp {
+                        self.seq_mtp.insert(stage.seq_id, lane);
+                    }
+                    Ok(())
+                })(),
+                Err(err) => Err(err),
+            };
+
+            if res.is_err()
+                && !kv_reconciled
+                && stage.verify_len > 0
+                && let Some(expected) = stage.expected_pre_commit_len
+                && let Some(adapter) = self.paged_adapter.as_mut()
+                && adapter.current_token_count_for(stage.seq_id) == Some(expected)
+            {
+                let _ = adapter.rollback_last_tokens_for(stage.seq_id, stage.verify_len as u32);
+            }
+            results.push(res);
+        }
+
+        // If a rolling checkpoint eval failed and no lane committed verified tokens,
+        // restore the pre-wave pool write snapshot so failed lazy pool writes do
+        // not outlive rolled-back slots; otherwise consume the snapshot.
+        let saved_verify_pool = self.pending_verify_pool_snapshot.take();
+        if any_eval_failed && !any_committed_keep {
+            crate::array::synchronize();
+            if let (Some(saved), Some(adapter)) = (saved_verify_pool, self.paged_adapter.as_mut()) {
+                adapter.restore_pending_pool_writes(saved);
+            }
+        }
+        // Defensively retract any stray unmentioned entries.
+        if !self.pending_verify.is_empty() {
+            let leftover: Vec<(SeqId, PendingVerifyLane)> = self.pending_verify.drain().collect();
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                for (seq_id, pending) in leftover {
+                    let _ = adapter.rollback_last_tokens_for(seq_id, pending.tokens.len() as u32);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    // -----------------------------------------------------------------------
+    // Flat / multimodal helpers
+    // -----------------------------------------------------------------------
+
+    fn flat_prefill_internal(
+        &mut self,
+        tokens: &[u32],
+        inputs_embeds: Option<&MxArray>,
+        stream: Stream,
+    ) -> Result<(MxArray, MxArray)> {
+        let total = match inputs_embeds {
+            Some(e) => e.shape_at(0)? as usize,
+            None => tokens.len(),
+        };
+        if total == 0 {
+            return Err(Error::from_reason("nemochonk flat_prefill: empty input"));
+        }
+        let d_i64 = self.weights.config.dim as i64;
+        let mut start = 0usize;
+        let mut last_logits: Option<MxArray> = None;
+        let mut h_chunks: Vec<MxArray> = Vec::new();
+        while start < total {
+            if self
+                .turn_cancel
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                return Err(Error::from_reason(PREFILL_CANCELLED));
+            }
+            let end = (start + PREFILL_CHUNK_TOKENS).min(total);
+            let _stream_ctx = StreamContext::new(stream);
+            let chunk_embeds = match inputs_embeds {
+                Some(emb) => Some(emb.slice(&[start as i64, 0], &[end as i64, d_i64])?),
+                None => None,
+            };
+            let out = forward_flat(
+                &self.weights,
+                &tokens[start..end],
+                chunk_embeds.as_ref(),
+                &mut self.flat_cache,
+            )?;
+            if end < total {
+                let mut eval_arrs: Vec<MxArray> = Vec::new();
+                for l in &self.flat_cache.gdp.layers {
+                    eval_arrs.push(l.rec_state.clone());
+                    eval_arrs.push(l.conv_state.clone());
+                }
+                let refs: Vec<&MxArray> = eval_arrs.iter().collect();
+                MxArray::async_eval_arrays(&refs);
+            }
+            h_chunks.push(out.hidden_h_final);
+            last_logits = Some(out.last_logits_f32);
+            start = end;
+        }
+        let all_h = if h_chunks.len() == 1 {
+            h_chunks
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::from_reason("nemochonk flat_prefill missing hidden"))?
+        } else {
+            let refs: Vec<&MxArray> = h_chunks.iter().collect();
+            MxArray::concatenate_many(refs, Some(0))?
+        };
+        let logits = last_logits
+            .ok_or_else(|| Error::from_reason("nemochonk flat_prefill produced no logits"))?;
+        Ok((logits, all_h))
+    }
+
+    fn flat_decode_one(&mut self, token_id: u32) -> Result<(MxArray, MxArray)> {
+        let out = forward_flat(&self.weights, &[token_id], None, &mut self.flat_cache)?;
+        Ok((out.last_logits_f32, out.hidden_h_final))
+    }
+
+    fn async_eval_flat_caches(&self) {
+        let mut arrs: Vec<&MxArray> = Vec::with_capacity(self.flat_cache.gdp.layers.len() * 2);
+        for l in &self.flat_cache.gdp.layers {
+            arrs.push(&l.rec_state);
+            arrs.push(&l.conv_state);
+        }
+        for c in &self.flat_cache.dsa {
+            c.collect_arrays_for_eval(&mut arrs);
+        }
+        if !arrs.is_empty() {
+            MxArray::async_eval_arrays(&arrs);
+        }
+    }
+
+    fn seed_mtp_state_over_prompt(
+        &self,
+        tokens: &[u32],
+        prompt_hiddens: &MxArray,
+        first_sampled_token: u32,
+    ) -> Result<NemoChonkMtpState> {
+        let mtp = self
+            .weights
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("nemochonk: MTP weights not loaded"))?;
+        let mut mtp_state = NemoChonkMtpState::new(mtp.layers.len());
+        let t = tokens.len();
+        if t == 0 {
+            return Ok(mtp_state);
+        }
+        // Pair prompt_hiddens[0..t] with [tokens[1..t], first_sampled_token] (length `t`).
+        let mut shifted_ids = Vec::with_capacity(t);
+        if t > 1 {
+            shifted_ids.extend_from_slice(&tokens[1..]);
+        }
+        shifted_ids.push(first_sampled_token);
+        forward_mtp_kv_only(&self.weights, &shifted_ids, prompt_hiddens, &mut mtp_state)?;
+        Ok(mtp_state)
+    }
+}
+
+// ===========================================================================
+// Single-token flat decode stepper
+// ===========================================================================
+
+pub struct NemoChonkFlatDecode<'a> {
+    inner: &'a mut NemoChonkInner,
+}
+
+impl DecodeStep for NemoChonkFlatDecode<'_> {
+    fn forward(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
+        input_ids.eval();
+        let tid = input_ids.item_at_int32(0)? as u32;
+        let (logits, _h) = self.inner.flat_decode_one(tid)?;
+        Ok((logits, false))
+    }
+
+    fn eval_step(&mut self, next_y: &MxArray, next_logits: &MxArray, budget_forced: bool) {
+        self.inner.async_eval_flat_caches();
+        if budget_forced {
+            MxArray::async_eval_arrays(&[next_y, next_logits]);
+        } else {
+            MxArray::async_eval_arrays(&[next_y]);
+        }
+    }
+}
+
+// ===========================================================================
+// Single-sequence paged decode stepper (whole-turn `run_paged_turn`)
+// ===========================================================================
+
+pub struct NemoChonkPagedStep<'a> {
+    inner: &'a mut NemoChonkInner,
+}
+
+impl PagedStepModel for NemoChonkPagedStep<'_> {
+    const EVAL: EvalPolicy = EvalPolicy::AsyncTokenAndForcedLogits;
+    const FINAL_TOKEN_POLICY: FinalTokenPolicy = FinalTokenPolicy::AlwaysDrop;
+
+    fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
+        let seq = self.inner.active_paged_seq;
+        // Returns [1, 1, vocab] Float32 logits.
+        self.inner.run_batched_decode_step(&[(seq, token_id)])
+    }
+}
+
+// ===========================================================================
+// Exclusive MTP stepper (supports BOTH Flat and Paged modes with exact rollback)
+// ===========================================================================
+
+pub struct NemoChonkMtpStepper<'a> {
+    inner: &'a mut NemoChonkInner,
+    embedding: Embedding,
+    is_paged: bool,
+    seq_id: SeqId,
+    /// Persistent committed MTP state (1-layer flat DSA cache).
+    committed_mtp: NemoChonkMtpState,
+    /// Working draft state reset at `begin_cycle`.
+    draft_mtp: NemoChonkMtpState,
+    /// Number of committed slots in `committed_mtp`.
+    committed_len: usize,
+    /// Pre-verify flat GDP state + offset (flat mode; DSA slabs rewind in O(1) via `truncate`).
+    pre_verify_flat_gdp: Option<NemoChonkRecurrentState>,
+    pre_verify_flat_offset: usize,
+    /// Pre-verify GDP state snapshot (paged mode).
+    pre_verify_gdp: Option<NemoChonkRecurrentState>,
+    /// Last verify wave's deferred-fold GDP tape (paged mode, enables O(1) rollback & unemitted rewind).
+    last_verify_tape: Option<NemoChonkGdpDeferredTape>,
+    /// Last verify wave's token IDs `[last_committed_id, d_0, ...]`.
+    last_verify_ids: Vec<u32>,
+    /// Last verify wave's starting logical position.
+    last_verify_start: usize,
+    /// Number of tokens kept by the last cycle (`accepted_drafts + 1`).
+    last_cycle_keep: usize,
+    /// Whether paged rollback already committed the GDP tape (so `restore_and_replay_main` is O(1)).
+    tape_committed: bool,
+    replay_err: Option<Error>,
+}
+
+impl NemoChonkMtpStepper<'_> {
+    fn async_eval_draft(&self) {
+        let mut arrs: Vec<&MxArray> = Vec::new();
+        for c in &self.committed_mtp.dsa_caches {
+            c.collect_arrays_for_eval(&mut arrs);
+        }
+        if !arrs.is_empty() {
+            MxArray::async_eval_arrays(&arrs);
+        }
+    }
+}
+
+impl MtpStepper for NemoChonkMtpStepper<'_> {
+    fn embedding(&self) -> &Embedding {
+        &self.embedding
+    }
+
+    fn committed_history_active(&self) -> bool {
+        true
+    }
+
+    fn chained_cycles_supported(&self) -> bool {
+        true
+    }
+
+    fn forward_with_hidden(
+        &mut self,
+        ids: &MxArray,
+        _embedding: &Embedding,
+    ) -> Result<(MxArray, MxArray, bool)> {
+        ids.eval();
+        let tid = ids.item_at_int32(0)? as u32;
+        if self.is_paged {
+            let seq = self.seq_id;
+            let start_pos = {
+                let _gov_scope = self.inner.ensure_governor_scope();
+                let adapter =
+                    self.inner.paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk paged MTP: adapter missing")
+                    })?;
+                let pos = adapter
+                    .current_token_count_for(seq)
+                    .ok_or_else(|| Error::from_reason("nemochonk paged MTP: seq not active"))?
+                    as usize;
+                adapter
+                    .record_tokens_for(seq, &[tid])
+                    .map_err(Error::from_reason)?;
+                pos
+            };
+            let mut gdp = self
+                .inner
+                .seq_recurrent
+                .remove(&seq)
+                .ok_or_else(|| Error::from_reason("nemochonk paged MTP: missing GDP state"))?;
+            let res = {
+                let adapter =
+                    self.inner.paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk paged MTP: adapter missing")
+                    })?;
+                forward_decode_paged_batched(
+                    &self.inner.weights,
+                    &[&[tid]],
+                    &[seq],
+                    &[start_pos],
+                    adapter,
+                    &mut [&mut gdp],
+                    false,
+                )
+            };
+            self.inner.seq_recurrent.insert(seq, gdp);
+            let out = res?;
+            // logits: [1, 1, V] -> [1, V]; hidden: [1, 1, D] -> [1, D]
+            let logits = out.logits_f32.squeeze(Some(&[1]))?;
+            let hidden = out.hidden_h_final.squeeze(Some(&[1]))?;
+            Ok((logits, hidden, false))
+        } else {
+            let (logits, hidden) = self.inner.flat_decode_one(tid)?;
+            Ok((logits, hidden, false))
+        }
+    }
+
+    fn draft_step(&mut self, prev_h: &MxArray, prev_emb: &MxArray) -> Result<(MxArray, MxArray)> {
+        let d = self.inner.weights.config.dim as i64;
+        let h_2d = prev_h.reshape(&[1, d])?;
+        let emb_2d = prev_emb.reshape(&[1, d])?;
+        let (h_next, logits) = forward_mtp_step_with_embeds(
+            &self.inner.weights,
+            &[],
+            Some(&emb_2d),
+            &h_2d,
+            &mut self.draft_mtp,
+            false,
+        )?;
+        Ok((h_next.reshape(&[1, 1, d])?, logits))
+    }
+
+    fn verify_step(
+        &mut self,
+        ids: &[u32],
+        _embedding: &Embedding,
+        depth: usize,
+    ) -> Result<MtpVerifyOutput> {
+        if ids.len() != depth + 1 {
+            return Err(Error::from_reason(format!(
+                "nemochonk MTP verify_step: ids len {} != depth + 1 ({})",
+                ids.len(),
+                depth + 1
+            )));
+        }
+        self.last_verify_ids = ids.to_vec();
+        self.tape_committed = false;
+
+        if self.is_paged {
+            let seq = self.seq_id;
+            let start_pos = {
+                let _gov_scope = self.inner.ensure_governor_scope();
+                let adapter = self.inner.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk paged MTP verify: adapter missing")
+                })?;
+                let pos = adapter.current_token_count_for(seq).ok_or_else(|| {
+                    Error::from_reason("nemochonk paged MTP verify: seq not active")
+                })? as usize;
+                adapter
+                    .record_tokens_for(seq, ids)
+                    .map_err(Error::from_reason)?;
+                pos
+            };
+            self.last_verify_start = start_pos;
+            let mut gdp = self.inner.seq_recurrent.remove(&seq).ok_or_else(|| {
+                Error::from_reason("nemochonk paged MTP verify: missing GDP state")
+            })?;
+            let res = {
+                let adapter = self.inner.paged_adapter.as_mut().ok_or_else(|| {
+                    Error::from_reason("nemochonk paged MTP verify: adapter missing")
+                })?;
+                forward_decode_paged_batched(
+                    &self.inner.weights,
+                    &[ids],
+                    &[seq],
+                    &[start_pos],
+                    adapter,
+                    &mut [&mut gdp],
+                    true,
+                )
+            };
+            self.inner.seq_recurrent.insert(seq, gdp);
+            let out = res?;
+            self.last_verify_tape = out.gdp_tape;
+            Ok(MtpVerifyOutput::logits_only(
+                out.logits_f32,
+                out.hidden_h_final,
+            ))
+        } else {
+            self.last_verify_start = self.inner.flat_cache.offset();
+            let out = forward_flat(&self.inner.weights, ids, None, &mut self.inner.flat_cache)?;
+            let k_i64 = ids.len() as i64;
+            let d_i64 = self.inner.weights.config.dim as i64;
+            let all_logits = compute_lm_logits(&self.inner.weights, &out.hidden_h_final)?;
+            let vocab = all_logits.shape_at(1)?;
+            let logits_3d = all_logits.reshape(&[1, k_i64, vocab])?;
+            let hiddens_3d = out.hidden_h_final.reshape(&[1, k_i64, d_i64])?;
+            Ok(MtpVerifyOutput::logits_only(logits_3d, hiddens_3d))
+        }
+    }
+
+    fn snapshot_main_linear(&mut self) {
+        if self.is_paged {
+            self.pre_verify_gdp = self.inner.seq_recurrent.get(&self.seq_id).cloned();
+        } else {
+            self.pre_verify_flat_gdp = Some(self.inner.flat_cache.gdp.clone());
+            self.pre_verify_flat_offset = self.inner.flat_cache.offset();
+        }
+    }
+
+    fn rollback(&mut self, accepted_drafts: usize, depth: usize) {
+        if self.replay_err.is_some() {
+            return;
+        }
+        let keep = accepted_drafts + 1;
+        self.last_cycle_keep = keep;
+        let discard = depth.saturating_sub(accepted_drafts);
+
+        if self.is_paged {
+            let verify_len = self.last_verify_ids.len();
+            let res: Result<()> = (|| {
+                let next_rec = if let Some(ref tape) = self.last_verify_tape {
+                    let base_rec = self.inner.seq_recurrent.get(&self.seq_id).ok_or_else(|| {
+                        Error::from_reason("nemochonk paged MTP rollback: missing GDP state")
+                    })?;
+                    let mut candidate = base_rec.clone();
+                    let new_len = self.last_verify_start + keep;
+                    tape.commit_lane_step(0, keep, &mut candidate, new_len)?;
+                    Some(candidate)
+                } else {
+                    None
+                };
+                if discard > 0 {
+                    let adapter = self.inner.paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("nemochonk paged MTP rollback: adapter missing")
+                    })?;
+                    adapter
+                        .rollback_last_tokens_for(self.seq_id, discard as u32)
+                        .map_err(Error::from_reason)?;
+                }
+                if let Some(rec) = next_rec {
+                    self.inner.seq_recurrent.insert(self.seq_id, rec);
+                    self.tape_committed = true;
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                // Retract the full speculative verify window from the paged adapter so
+                // KV and GDP stay aligned at `last_verify_start` (or invalidate the
+                // sequence if retraction fails) BEFORE latching `replay_err`.
+                let expected_pre_commit = self
+                    .last_verify_start
+                    .checked_add(verify_len)
+                    .and_then(|v| u32::try_from(v).ok());
+                let retracted = if verify_len > 0
+                    && let Some(expected) = expected_pre_commit
+                    && let Some(adapter) = self.inner.paged_adapter.as_mut()
+                    && adapter.current_token_count_for(self.seq_id) == Some(expected)
+                {
+                    u32::try_from(verify_len)
+                        .ok()
+                        .and_then(|n| adapter.rollback_last_tokens_for(self.seq_id, n).ok())
+                        .is_some()
+                } else {
+                    self.inner
+                        .paged_adapter
+                        .as_ref()
+                        .and_then(|a| a.current_token_count_for(self.seq_id))
+                        .is_some_and(|n| n as usize == self.last_verify_start)
+                };
+                if !retracted {
+                    if let Some(adapter) = self.inner.paged_adapter.as_mut()
+                        && adapter.block_table_for(self.seq_id).is_some()
+                    {
+                        let _ = adapter.release_request_for(self.seq_id);
+                    }
+                    self.inner.release_seq_state(self.seq_id);
+                }
+                self.last_verify_tape = None;
+                self.last_verify_ids.clear();
+                self.replay_err = Some(e);
+            }
+        } else if accepted_drafts < depth {
+            // Flat rejection: rewind DSA slabs in O(1) via cursor `truncate` and restore
+            // pre-verify GDP state; `restore_and_replay_main` replays `&replay_ids`.
+            let res: Result<()> = (|| {
+                let pre_gdp = self.pre_verify_flat_gdp.as_ref().ok_or_else(|| {
+                    Error::from_reason(
+                        "nemochonk flat MTP rollback: missing pre-verify GDP snapshot",
+                    )
+                })?;
+                let target = self.pre_verify_flat_offset;
+                self.inner.flat_cache.gdp = pre_gdp.clone();
+                self.inner.flat_cache.offset = target;
+                for c in &mut self.inner.flat_cache.dsa {
+                    c.truncate(target)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                self.replay_err = Some(e);
+            }
+        }
+    }
+
+    fn restore_and_replay_main(
+        &mut self,
+        replay_ids: &[u32],
+        _embedding: &Embedding,
+    ) -> Result<()> {
+        if let Some(e) = self.replay_err.take() {
+            return Err(e);
+        }
+        if self.is_paged && self.tape_committed {
+            // O(1) GDP tape commit already restored exact post-accept state.
+            return Ok(());
+        }
+        if replay_ids.is_empty() {
+            return Err(Error::from_reason(
+                "nemochonk MTP restore_and_replay_main: empty replay prefix",
+            ));
+        }
+        let _ = forward_flat(
+            &self.inner.weights,
+            replay_ids,
+            None,
+            &mut self.inner.flat_cache,
+        )?;
+        Ok(())
+    }
+
+    fn commit_mtp(
+        &mut self,
+        anchor: MtpCommitAnchor,
+        seed_h: &MxArray,
+        verify_hiddens: &MxArray,
+        committed_ids: &[u32],
+        _k_accepted: usize,
+        _embedding: &Embedding,
+    ) -> Result<()> {
+        let m = committed_ids.len();
+        if m == 0 {
+            return Ok(());
+        }
+        let d_i64 = verify_hiddens.shape_at(2)?;
+        let hidden_2d = match anchor {
+            MtpCommitAnchor::IncludeAnchor => {
+                let seed_2d = seed_h.reshape(&[1, d_i64])?;
+                if m == 1 {
+                    seed_2d
+                } else {
+                    let vh_prefix = verify_hiddens
+                        .slice(&[0, 0, 0], &[1, (m - 1) as i64, d_i64])?
+                        .reshape(&[(m - 1) as i64, d_i64])?;
+                    MxArray::concatenate(&seed_2d, &vh_prefix, 0)?
+                }
+            }
+            MtpCommitAnchor::SkipAlreadyCommittedAnchor => verify_hiddens
+                .slice(&[0, 0, 0], &[1, m as i64, d_i64])?
+                .reshape(&[m as i64, d_i64])?,
+        };
+        // Release the finished cycle's draft overlay before updating `committed_mtp`
+        // so `committed_mtp`'s base slab refcount drops to 1 for in-place donation.
+        self.draft_mtp.reset();
+        self.committed_mtp.truncate(self.committed_len)?;
+        forward_mtp_kv_only(
+            &self.inner.weights,
+            committed_ids,
+            &hidden_2d,
+            &mut self.committed_mtp,
+        )?;
+        self.committed_len += m;
+        Ok(())
+    }
+
+    fn begin_cycle(&mut self, chained_anchor: bool) {
+        let target = if chained_anchor {
+            self.committed_len.saturating_sub(1)
+        } else {
+            self.committed_len
+        };
+        self.draft_mtp = self.committed_mtp.clone_snapshot();
+        let _ = self.draft_mtp.truncate(target);
+    }
+
+    fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
+        if !self.is_paged || rows == 0 {
+            return Ok(true);
+        }
+        let _gov_scope = self.inner.ensure_governor_scope();
+        let adapter =
+            self.inner.paged_adapter.as_mut().ok_or_else(|| {
+                Error::from_reason("nemochonk paged MTP reserve: adapter missing")
+            })?;
+        match adapter.reserve_rows_for(self.seq_id, rows as u32) {
+            Ok(_) => Ok(true),
+            Err(err) if err.starts_with("context_length_exceeded:") => Ok(false),
+            Err(err) => Err(Error::from_reason(err)),
+        }
+    }
+
+    fn eval_step(&self, token: &MxArray, logits: &MxArray, budget_forced: bool) {
+        if !self.is_paged {
+            self.inner.async_eval_flat_caches();
+        }
+        self.async_eval_draft();
+        token.eval();
+        if budget_forced {
+            logits.eval();
+        }
+    }
+
+    fn eval_step_with_chained_hidden(&self, token: &MxArray, chained_h: &MxArray) {
+        if !self.is_paged {
+            self.inner.async_eval_flat_caches();
+        }
+        self.async_eval_draft();
+        MxArray::async_eval_arrays(&[token, chained_h]);
+    }
+
+    fn rollback_unemitted(&mut self, unemitted: usize) {
+        if unemitted == 0 {
+            return;
+        }
+        let target_keep = self.last_cycle_keep.saturating_sub(unemitted);
+        let new_len = self.last_verify_start + target_keep;
+        if self.is_paged {
+            let res: Result<()> = (|| {
+                let next_rec = if target_keep > 0 {
+                    if let Some(ref tape) = self.last_verify_tape {
+                        let base_rec =
+                            self.inner.seq_recurrent.get(&self.seq_id).ok_or_else(|| {
+                                Error::from_reason(
+                                    "nemochonk paged MTP unemitted rollback: missing GDP",
+                                )
+                            })?;
+                        let mut candidate = base_rec.clone();
+                        tape.commit_lane_step(0, target_keep, &mut candidate, new_len)?;
+                        Some(candidate)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.pre_verify_gdp.clone()
+                };
+                if let Some(adapter) = self.inner.paged_adapter.as_mut() {
+                    adapter
+                        .rollback_last_tokens_for(self.seq_id, unemitted as u32)
+                        .map_err(Error::from_reason)?;
+                }
+                if let Some(rec) = next_rec {
+                    self.inner.seq_recurrent.insert(self.seq_id, rec);
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                self.replay_err = Some(e);
+            }
+        } else {
+            let res: Result<()> = (|| {
+                let pre_gdp = self.pre_verify_flat_gdp.as_ref().ok_or_else(|| {
+                    Error::from_reason(
+                        "nemochonk flat MTP unemitted rollback: missing GDP snapshot",
+                    )
+                })?;
+                let target = self.pre_verify_flat_offset;
+                self.inner.flat_cache.gdp = pre_gdp.clone();
+                self.inner.flat_cache.offset = target;
+                for c in &mut self.inner.flat_cache.dsa {
+                    c.truncate(target)?;
+                }
+                if target_keep > 0 {
+                    let replay =
+                        &self.last_verify_ids[..target_keep.min(self.last_verify_ids.len())];
+                    let _ = forward_flat(
+                        &self.inner.weights,
+                        replay,
+                        None,
+                        &mut self.inner.flat_cache,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                self.replay_err = Some(e);
+            }
+        }
+    }
+
+    fn frontier(&self) -> Option<SpecFrontier> {
+        if self.is_paged {
+            let attn = self
+                .inner
+                .paged_adapter
+                .as_ref()?
+                .current_token_count_for(self.seq_id)? as u64;
+            let rec = self
+                .inner
+                .seq_recurrent
+                .get(&self.seq_id)
+                .map(|s| s.seq_len as u64);
+            Some(SpecFrontier {
+                attn_tokens: attn,
+                recurrent_tokens: rec,
+            })
+        } else {
+            Some(SpecFrontier {
+                attn_tokens: self.inner.flat_cache.offset() as u64,
+                recurrent_tokens: Some(self.inner.flat_cache.gdp.seq_len as u64),
+            })
+        }
+    }
+
+    fn take_rollback_error(&mut self) -> Option<Error> {
+        self.replay_err.take()
+    }
+
+    fn take_replay_error(&mut self) -> Option<Error> {
+        self.replay_err.take()
+    }
+
+    fn into_desynced(self) -> bool {
+        // Both paged (O(1) tape) and flat (exact snapshot + short replay) rewind
+        // both attention KV and GDP state to the exact emitted frontier.
+        false
+    }
+}
+
+// ===========================================================================
+// ChatBackend implementation
+// ===========================================================================
+
+impl ChatBackend for NemoChonkInner {
+    type Decode<'a>
+        = NemoChonkFlatDecode<'a>
+    where
+        Self: 'a;
+
+    const REASONING_CLOSE_TAG: &'static str = "[/THINK]";
+
+    fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+        Ok(Arc::clone(&self.tokenizer))
+    }
+
+    fn family_name(&self) -> &'static str {
+        "nemochonk"
+    }
+
+    fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+        Ok(self.eos_id())
+    }
+
+    fn uses_jinja_continuation(&self) -> bool {
+        false
+    }
+
+    fn policy(&self) -> ThinkingPolicy {
+        ThinkingPolicy::OpenTokenHonoring
+    }
+
+    fn generation_defaults(&self) -> Option<&ModelGenerationDefaults> {
+        Some(&self.generation_defaults)
+    }
+
+    fn resolve_params(&self, config: &ChatConfig) -> ChatParams {
+        let mut merged = config.clone();
+        apply_generation_defaults(&mut merged, &self.generation_defaults);
+        let mut p = extract_chat_params(&merged);
+        if self.weights.mtp.is_some() {
+            p.mtp_depth = match config.mtp_depth {
+                Some(d) => (d.max(1) as usize).min(MAX_MTP_DEPTH),
+                None => DEFAULT_MTP_DEPTH,
+            };
+        }
+        p
+    }
+
+    fn prompt_prerenderer(&self) -> Option<PromptPrerenderer> {
+        Some(PromptPrerenderer::new(
+            Arc::clone(&self.tokenizer),
+            PromptDialect::NemoChonk,
+            false,
+            Self::REASONING_CLOSE_TAG,
+        ))
+    }
+
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(Vec<u32>, Vec<u32>, Option<PendingPromptParts>)> {
+        if let Some(rendered) =
+            tok.encode_tekken_chat_counted_with_breakpoints(messages, config, preserve_thinking)?
+        {
+            *self.pending_image_order.borrow_mut() =
+                (!rendered.image_order.is_empty()).then_some(rendered.image_order);
+            return Ok((
+                rendered.tokens,
+                rendered.prefix_breakpoints,
+                rendered.prompt_parts,
+            ));
+        }
+        *self.pending_image_order.borrow_mut() = None;
+        let (tokens, parts) =
+            tok.apply_chat_template_counted(messages, config, preserve_thinking)?;
+        Ok((tokens, Vec::new(), parts))
+    }
+
+    fn render_prompt_with_breakpoints(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let (tokens, breakpoints, _) =
+            self.render_prompt_counted(tok, messages, config, preserve_thinking)?;
+        Ok((tokens, breakpoints))
+    }
+
+    fn render_prompt(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<Vec<u32>> {
+        let (tokens, _, _) =
+            self.render_prompt_counted(tok, messages, config, preserve_thinking)?;
+        Ok(tokens)
+    }
+
+    fn set_pending_prefix_breakpoints(&mut self, prompt_tokens: u32, breakpoints: &[u32]) {
+        let seq_id = self.active_paged_seq;
+        self.set_seq_prefix_breakpoints_inner(seq_id, prompt_tokens, breakpoints);
+    }
+
+    fn validate_image_messages_budget(&self, messages: &[ChatMessage]) -> Result<()> {
+        if self.pending_image_order.borrow().is_none() {
+            let order = chat_image_order_v15(messages);
+            *self.pending_image_order.borrow_mut() = (!order.is_empty()).then_some(order);
+        }
+        Ok(())
+    }
+
+    fn context_window(&self) -> Option<u32> {
+        Some(self.effective_window_tokens)
+    }
+
+    fn context_token_limit(&self) -> Option<usize> {
+        Some(self.effective_window_tokens as usize)
+    }
+
+    fn eos_before_emit(&self) -> bool {
+        true
+    }
+
+    fn stream_skip_special_tokens(&self) -> bool {
+        false
+    }
+
+    fn stream_emitter(&self) -> Box<dyn StreamEmitter> {
+        match self.tokenizer.tekken() {
+            Some(tekken) => Box::new(MistralStreamEmitter::with_tekken(tekken)),
+            None => Box::new(MistralStreamEmitter::new()),
+        }
+    }
+
+    fn finalize_turn(&self, args: FinalizeArgs<'_>) -> Result<ChatResult> {
+        let raw_text = args.tokenizer.decode_sync(args.generated_tokens, false)?;
+        let parsed = match args.tokenizer.tekken() {
+            Some(tekken) => parse_mistral_tokens(tekken, args.generated_tokens),
+            None => parse_mistral_output(&raw_text),
+        };
+        let reasoning_tokens = count_mistral_reasoning_tokens(args.generated_tokens) as u32;
+        let finish_reason = if args.finish_reason == "stop"
+            && parsed.tool_calls.iter().any(|tc| tc.status == "ok")
+        {
+            "tool_calls".to_string()
+        } else {
+            args.finish_reason
+        };
+
+        Ok(ChatResult {
+            text: parsed.text,
+            tool_calls: parsed.tool_calls,
+            thinking: if args.include_reasoning {
+                parsed.thinking
+            } else {
+                None
+            },
+            thinking_enabled: args.thinking_enabled,
+            num_tokens: args.generated_tokens.len() as u32,
+            prompt_tokens: args.prompt_tokens,
+            reasoning_tokens,
+            reasoning_close: args.reasoning.close_name(),
+            reasoning_cut_at: args.reasoning.cut_at,
+            reasoning_cycle_period: args.reasoning.cycle_period,
+            reasoning_stray_closes: args.reasoning.reported_stray_closes(),
+            finish_reason,
+            raw_text,
+            public_raw_text: None,
+            cached_tokens: 0,
+            performance: args.performance,
+            prompt_parts: None,
+        })
+    }
+
+    fn execution_plan(&self) -> ExecutionPlan {
+        let media = if self.weights.vision.is_some() {
+            MediaPlan::with_backend_validation(MediaCapabilities::IMAGES, MediaCapabilities::IMAGES)
+        } else {
+            MediaPlan::NONE
+        };
+        let paged_active = self.paged_adapter.is_some() && !self.force_serial;
+        let paged_attention = paged_active.then_some(PagedAttentionPlan {
+            supports_delta: true,
+        });
+        let speculative = self.weights.mtp.as_ref().map(|_| SpeculativePlan {
+            kind: SpeculativeKind::NativeMtp,
+            supported_input_media: MediaCapabilities::NONE,
+            supported_context_media: MediaCapabilities::NONE,
+            supports_paged_attention: paged_active,
+            supports_streaming: true,
+        });
+        ExecutionPlan {
+            media,
+            paged_attention,
+            speculative,
+        }
+    }
+
+    fn cached_token_history(&self) -> &[u32] {
+        &self.cached_token_history
+    }
+
+    fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
+        self.flat_cache.reset(&self.weights.config)?;
+        self.flat_caches_desynced = false;
+        self.cached_token_history.clear();
+        *self.pending_image_order.borrow_mut() = None;
+        if matches!(scope, ResetScope::Command) {
+            self.prefill_runs.clear();
+            self.seq_recurrent.clear();
+            self.seq_mtp.clear();
+            self.pending_verify.clear();
+            self.seq_published_rows.clear();
+            self.seq_cache_salts.clear();
+            self.seq_reuse_cache.clear();
+            self.seq_prompt_lens.clear();
+            self.seq_static_breaks.clear();
+            self.seq_dynamic_breaks.clear();
+            self.seq_prefill_anchor.clear();
+            self.seq_boundary_candidate.clear();
+            self.pending_prefill_publishes.clear();
+            self.open_turns.clear();
+            self.active_scheduled_seqs.clear();
+            self.clear_all_seq_used_states();
+            self.clear_disk_flush_deferred();
+            self.last_prefill_slice_synced = false;
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.recorded_prefill_chunk_ranges.clear();
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                let _ = adapter.release_request_and_purge_prefix_cache();
+            }
+            if let Some(disk) = self.disk.as_mut() {
+                disk.reset();
+            }
+            self.states.clear();
+            self.sync_state_marks_impl();
+            self.publish_disk_progress_to_governor(false);
+        }
+        Ok(())
+    }
+
+    fn verify_cache_prefix(&self, tokens: &[u32], reuse_cache: bool) -> usize {
+        if !reuse_cache
+            || self.cached_token_history.is_empty()
+            || self.flat_cache.offset() != self.cached_token_history.len()
+        {
+            return 0;
+        }
+        let h_len = self.cached_token_history.len();
+        if tokens.len() > h_len && tokens[..h_len] == self.cached_token_history[..] {
+            h_len
+        } else {
+            0
+        }
+    }
+
+    fn flat_caches_desynced(&self) -> bool {
+        self.flat_caches_desynced
+    }
+
+    fn clear_flat_caches_desynced(&mut self) {
+        self.flat_caches_desynced = false;
+    }
+
+    fn save_cache_state(&mut self, args: SaveStateArgs<'_>) {
+        if !args.reuse_cache {
+            self.cached_token_history.clear();
+            return;
+        }
+        save_history_tokens(
+            &mut self.cached_token_history,
+            args.is_delta,
+            args.save_tokens,
+            args.generated_tokens,
+            /* drop_last */ true,
+        );
+    }
+
+    fn eval_caches(&self) -> Result<()> {
+        self.async_eval_flat_caches();
+        Ok(())
+    }
+
+    fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.turn_cancel = flag;
+    }
+
+    fn wired_limit_bytes(&self) -> Option<usize> {
+        self.wired_limit_bytes_val
+            .and_then(|b| usize::try_from(b).ok())
+    }
+
+    fn prefill(&mut self, prompt_tokens: &[u32], stream: Stream) -> Result<MxArray> {
+        let (logits, _h) = self.flat_prefill_internal(prompt_tokens, None, stream)?;
+        Ok(logits)
+    }
+
+    fn begin_decode(&mut self, _turn: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+        Ok(NemoChonkFlatDecode { inner: self })
+    }
+
+    fn run_paged_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        crate::engine::paged_turn::run_paged_turn(self, args)
+    }
+
+    fn run_speculative_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        run_flat_mtp_turn(self, args)
+    }
+
+    fn run_multimodal_turn_owned(
+        &mut self,
+        args: WholeTurnArgs<'_>,
+        images: Vec<Vec<u8>>,
+    ) -> Result<TurnOutput> {
+        let image_order = self.pending_image_order.borrow_mut().take();
+        let is_cancelled = |turn_cancel: &Option<Arc<AtomicBool>>| -> bool {
+            args.cancelled.is_some_and(|f| f.load(Ordering::Relaxed))
+                || turn_cancel
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed))
+        };
+        // Check cancellation upfront before running ViT or touching any session/cache state.
+        if is_cancelled(&self.turn_cancel) {
+            return Err(Error::from_reason(PREFILL_CANCELLED));
+        }
+
+        // Enforce `effective_window_tokens` upfront before running ViT or touching caches.
+        let max_output = context_output_budget(args.tokens.len(), self.effective_window_tokens)?;
+        let clamped_max_new_tokens = args
+            .params
+            .max_new_tokens
+            .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+
+        let vision_w = self.weights.vision.as_ref().ok_or_else(|| {
+            Error::from_reason("NemoChonk: image inputs require a loaded vision encoder")
+        })?;
+        let vcfg = self
+            .weights
+            .config
+            .vision_encoder
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("NemoChonk: vision_encoder config missing"))?;
+
+        let images = match image_order {
+            Some(order) => apply_image_order(images, &order)?,
+            None => images,
+        };
+
+        let generation_start = args.params.report_performance.then(Instant::now);
+        let mut first_token_instant: Option<Instant> = None;
+
+        // Preprocess & encode all attached images through Pixtral ViT + spatial merger.
+        let mut pixel_tensors = Vec::with_capacity(images.len());
+        for img_bytes in &images {
+            if is_cancelled(&self.turn_cancel) {
+                return Err(Error::from_reason(PREFILL_CANCELLED));
+            }
+            let (pixels, _w_tok, _h_tok) = preprocess_mistral_image(img_bytes, vcfg)?;
+            pixel_tensors.push(pixels);
+        }
+        let vision_embeds =
+            encode_images(vision_w, vcfg, self.weights.config.norm_eps, &pixel_tensors)?;
+
+        // Embed prompt token IDs and scatter vision embeddings onto `[IMG]` positions.
+        let ids_i32: Vec<i32> = args.tokens.iter().map(|&t| t as i32).collect();
+        let ids_arr = MxArray::from_int32(&ids_i32, &[ids_i32.len() as i64])?;
+        let text_embeds = self.weights.tok_embeddings.take(&ids_arr, 0)?;
+        let merged_embeds = merge_image_embeddings(
+            args.tokens,
+            &text_embeds,
+            &vision_embeds,
+            vcfg.image_token_id,
+        )?;
+
+        // Re-check cancellation before touching `flat_cache`. Preserve prior
+        // `cached_token_history` and any warm paged owner state until commit so a
+        // cancelled or pre-commit-failed image follow-up never erases the session
+        // (in either serial/flat mode or paged owner barrier mode).
+        if is_cancelled(&self.turn_cancel) {
+            return Err(Error::from_reason(PREFILL_CANCELLED));
+        }
+
+        // Reset transient flat cache for a clean multimodal prefill.
+        self.flat_cache.reset(&self.weights.config)?;
+
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let p = args.params;
+        let max_new_tokens = clamped_max_new_tokens;
+        let eos_id = args.eos_id;
+        let extra_eos_ids = self.extra_eos_ids();
+        let eos_before_emit = self.eos_before_emit();
+        let close = self.think_end_for_turn(args.config, &tokenizer);
+        let mut reasoning_tracker = ReasoningTracker::from_setup(&args.thinking, &close);
+        let stream_skip_special = self.stream_skip_special_tokens();
+        let mut turn_streaming = args.sink.map(|_| {
+            TurnStreaming::new(
+                self,
+                tokenizer.as_ref(),
+                args.thinking.enabled,
+                stream_skip_special,
+            )
+        });
+        let turn_token_observer = self.turn_token_observer();
+
+        let generation_stream = Stream::generation();
+        let _wired_ctx = self
+            .wired_limit_bytes()
+            .map(|bytes| WiredLimitContext::new(bytes, vec![generation_stream]));
+
+        let mut profiler = DecodeProfiler::new_for_turn(
+            "nemochonk_multimodal",
+            self.family_name(),
+            p.perf_metrics,
+            p.report_performance,
+        );
+        profiler.set_prompt_tokens(args.tokens.len() as u32);
+        profiler.snapshot_memory_before();
+
+        let mut token_history = args.tokens.to_vec();
+        let mut generated_tokens = Vec::with_capacity(generated_capacity_hint(max_new_tokens));
+        let mut finish_reason = String::from("length");
+
+        let run_res: Result<()> = (|| {
+            if is_cancelled(&self.turn_cancel) {
+                return Err(Error::from_reason(PREFILL_CANCELLED));
+            }
+            profiler.begin_prefill();
+            let (last_logits, _h) =
+                self.flat_prefill_internal(args.tokens, Some(&merged_embeds), generation_stream)?;
+            profiler.end_prefill();
+
+            let y = {
+                let _stream_ctx = StreamContext::new(generation_stream);
+                let last_logits = apply_all_penalties(last_logits, &token_history, p)?;
+                let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
+                let y = sampling::sample(&last_logits, p.sampling_config)?;
+                MxArray::eval_arrays_with_context(
+                    &[&y],
+                    "nemochonk multimodal: first-token sample",
+                )?;
+                synchronize_stream_checked(
+                    generation_stream,
+                    "nemochonk multimodal: first-token sync",
+                )?;
+                y
+            };
+            self.async_eval_flat_caches();
+            if p.report_performance {
+                first_token_instant = Some(Instant::now());
+            }
+
+            {
+                let turn_setup = TurnSetup {
+                    params: p,
+                    is_delta: false,
+                    total_seq_len: args.tokens.len(),
+                };
+                let mut step = ChatBackend::begin_decode(self, &turn_setup)?;
+                let streaming_ctx = turn_streaming
+                    .as_mut()
+                    .and_then(|ts| ts.ctx(args.sink, args.cancelled));
+                run_decode_loop(
+                    &mut step,
+                    crate::engine::decode::DecodeLoopArgs {
+                        y,
+                        params: p,
+                        reasoning_tracker: &mut reasoning_tracker,
+                        profiler: &mut profiler,
+                        max_new_tokens,
+                        eos_id,
+                        extra_eos_ids: &extra_eos_ids,
+                        eos_before_emit,
+                        generated_tokens: &mut generated_tokens,
+                        token_history: &mut token_history,
+                        finish_reason: &mut finish_reason,
+                        first_token_instant: &mut first_token_instant,
+                        report_perf: p.report_performance,
+                        generation_stream,
+                        cancel_flag: args.cancelled,
+                        turn_token_observer,
+                    },
+                    streaming_ctx,
+                )?;
+                step.end_decode()?;
+            }
+            Ok(())
+        })();
+        // Release transient flat multimodal KV/GDP buffers immediately: subsequent
+        // multimodal continuations replay the full transcript with image embeddings,
+        // and resetting `flat_cache` guarantees `verify_cache_prefix` never reuses
+        // image-conditioned KV for a plain-text flat turn.
+        let flat_reset_ok = self.flat_cache.reset(&self.weights.config).is_ok();
+        if !flat_reset_ok {
+            self.flat_caches_desynced = true;
+        }
+        run_res?;
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(flag) = self.multimodal_cancel_before_commit.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+
+        // For a cancelled sync turn, `sync_turn_reply` rejects with
+        // `CHAT_SESSION_CANCELLED` and discards `TurnOutput`; recheck live
+        // cancellation flags before commit so a cancellation arriving after
+        // the final decode poll leaves the prior committed session history and
+        // warm paged owner state untouched.
+        let should_commit = args.sink.is_some()
+            || (finish_reason != "cancelled" && !is_cancelled(&self.turn_cancel));
+        if !should_commit {
+            return Err(Error::from_reason(
+                crate::engine::session::CHAT_SESSION_CANCELLED,
+            ));
+        }
+
+        // Commit point: release any stale pre-image paged request belonging to this
+        // owner so a later text turn cannot match pre-image paged KV (other sequences'
+        // paged KV stays untouched), then persist committed session history when
+        // `reuse_cache` is enabled so both `has_live_session()` and
+        // `execute_exclusive_owner_barrier` retain the owner session for follow-ups.
+        let active_seq = self.active_paged_seq;
+        if let Some(adapter) = self.paged_adapter.as_mut()
+            && adapter.block_table_for(active_seq).is_some()
+        {
+            let _ = adapter.release_request_for(active_seq);
+        }
+        self.release_seq_state(active_seq);
+        if flat_reset_ok {
+            self.flat_caches_desynced = false;
+        }
+
+        self.save_cache_state(SaveStateArgs {
+            reuse_cache: p.reuse_cache,
+            is_delta: false,
+            has_images: true,
+            generated_tokens: &generated_tokens,
+            finish_reason: &finish_reason,
+            save_tokens: args.tokens,
+            save_expanded_tokens: None,
+            image_cache_key: 0,
+        });
+
+        if let (Some(sink), Some(ts)) = (args.sink, turn_streaming.as_mut()) {
+            let full_text = tokenizer
+                .decode_sync(&generated_tokens, stream_skip_special)
+                .unwrap_or_default();
+            ts.flush_residual(&full_text, p.include_reasoning, sink);
+        }
+
+        let performance = p
+            .report_performance
+            .then(|| {
+                compute_performance_metrics(
+                    generation_start,
+                    first_token_instant,
+                    args.tokens.len(),
+                    generated_tokens.len(),
+                )
+                .map(|mut m| {
+                    profiler.fill_request_perf_metrics(&mut m);
+                    m
+                })
+            })
+            .flatten();
+
+        let think_end_str = close.think_end_str.clone();
+        let mut result = self.finalize_turn(FinalizeArgs {
+            tokenizer: &tokenizer,
+            generated_tokens: &generated_tokens,
+            finish_reason,
+            think_end_id: close.think_end_id,
+            think_end_str: think_end_str.as_deref(),
+            think_end_extra_ids: &close.think_end_extra_ids,
+            performance,
+            include_reasoning: p.include_reasoning,
+            thinking_enabled: args.thinking.enabled,
+            prompt_tokens: args.tokens.len() as u32,
+            reasoning: reasoning_tracker.outcome(),
+        })?;
+        result.cached_tokens = 0;
+
+        if let (Some(sink), Some(ts)) = (args.sink, turn_streaming.as_mut()) {
+            ts.emitter.finish(&result, sink);
+            Ok(TurnOutput::Streamed)
+        } else {
+            Ok(TurnOutput::Complete(Box::new(result)))
+        }
+    }
+}
+
+// ===========================================================================
+// PagedBackend implementation
+// ===========================================================================
+
+impl PagedBackend for NemoChonkInner {
+    type PagedDecode<'a>
+        = PagedStepper<NemoChonkPagedStep<'a>>
+    where
+        Self: 'a;
+    type PrefixState = NemoChonkPrefixInfo;
+
+    fn prime_prefix_state(
+        &mut self,
+        plan: &[u32],
+        reuse_cache: bool,
+        _block_size: usize,
+        _extra_keys: &[u64],
+        cache_salt: u64,
+    ) -> Result<Self::PrefixState> {
+        let seq = self.active_paged_seq;
+        let owner_history = self.cached_token_history.clone();
+        self.prime_prefix_state_for(seq, plan, &owner_history, reuse_cache, cache_salt, true)
+    }
+
+    fn paged_prefill(
+        &mut self,
+        suffix_tokens: &[u32],
+        prefix: &Self::PrefixState,
+        stream: Stream,
+    ) -> Result<MxArray> {
+        if suffix_tokens.is_empty() {
+            return Err(Error::from_reason(
+                "nemochonk paged_prefill called with empty suffix",
+            ));
+        }
+        let seq = self.active_paged_seq;
+        let start = prefix.effective_cached_prefix_len;
+        let end = start + suffix_tokens.len();
+        self.paged_prefill_range(
+            seq,
+            &prefix.full_tokens,
+            start,
+            end,
+            prefix.cache_salt,
+            stream,
+            true,
+        )?
+        .ok_or_else(|| Error::from_reason("nemochonk paged_prefill produced no logits"))
+    }
+
+    fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+        let seq = self.active_paged_seq;
+        self.drain_pending_prefill_publishes(Some(seq));
+        Ok(PagedStepper(NemoChonkPagedStep { inner: self }))
+    }
+
+    fn admit_paged_speculative_decode(&mut self, params: &ChatParams) -> Result<bool> {
+        let seq = self.active_paged_seq;
+        self.drain_pending_prefill_publishes(Some(seq));
+        if self.weights.mtp.is_none() || self.paged_adapter.is_none() {
+            return Ok(false);
+        }
+        let lookahead = (params.mtp_depth.clamp(1, MAX_MTP_DEPTH) + 1) as u32;
+        let _gov_scope = self.ensure_governor_scope();
+        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+            Error::from_reason("nemochonk: paged adapter missing in admit_paged_speculative_decode")
+        })?;
+        match adapter.reserve_rows_for(seq, lookahead) {
+            Ok(_) => Ok(true),
+            Err(err) if err.starts_with("context_length_exceeded:") => Ok(false),
+            Err(err) => Err(Error::from_reason(err)),
+        }
+    }
+
+    fn run_paged_speculative_decode(
+        &mut self,
+        args: PagedSpeculativeArgs<'_, '_, '_>,
+    ) -> Result<()> {
+        let seq = self.active_paged_seq;
+        let mtp_layers = self
+            .weights
+            .mtp
+            .as_ref()
+            .map_or(1, |m| m.layers.len().max(1));
+        let mtp_state = self
+            .seq_mtp
+            .remove(&seq)
+            .map(|l| l.mtp_state)
+            .unwrap_or_else(|| NemoChonkMtpState::new(mtp_layers));
+        let committed_len = mtp_state.committed_len();
+
+        self.pending_mtp_seed = Some(ExclusiveMtpSeed {
+            mtp_state,
+            committed_len,
+            is_paged: true,
+            seq_id: seq,
+        });
+
+        let depth = args.params.mtp_depth.clamp(1, MAX_MTP_DEPTH);
+        let mut rng = rand::rng();
+        let _outcome = run_mtp_turn(
+            self,
+            &mut rng,
+            MtpTurnArgs {
+                y: args.y,
+                depth,
+                params: args.params,
+                reasoning_tracker: args.reasoning_tracker,
+                profiler: args.profiler,
+                max_new_tokens: args.max_new_tokens,
+                eos_id: args.eos_id,
+                generated_tokens: args.generated_tokens,
+                token_history: args.token_history,
+                finish_reason: args.finish_reason,
+                first_token_instant: args.first_token_instant,
+                report_perf: args.report_perf,
+                generation_stream: args.generation_stream,
+                prompt_hidden: None,
+                prompt_hidden_ids: None,
+                cancel_flag: args.cancel_flag,
+            },
+            args.streaming,
+        )?;
+        Ok(())
+    }
+
+    fn reconcile_paged_request_tokens(
+        &mut self,
+        prompt_len: usize,
+        generated: &[u32],
+        _keep_all: bool,
+    ) -> bool {
+        let seq = self.active_paged_seq;
+        // AlwaysDrop policy: final sampled token is never forwarded into cache.
+        let target_len = prompt_len + generated.len().saturating_sub(1);
+        let Some(adapter) = self.paged_adapter.as_mut() else {
+            return true;
+        };
+        let Some(current) = adapter.current_token_count_for(seq).map(|n| n as usize) else {
+            return true;
+        };
+        if current > target_len {
+            let surplus = (current - target_len) as u32;
+            adapter.rollback_last_tokens_for(seq, surplus).is_ok()
+        } else {
+            true
+        }
+    }
+
+    fn finalize_paged_turn(&mut self, reuse_cache: bool, cache_salt: u64) {
+        let host_has_metal = self.effective_host_has_metal();
+        let is_test_build = self.effective_is_test_build();
+        self.finalize_paged_turn_with_env(reuse_cache, cache_salt, host_has_metal, is_test_build);
+    }
+
+    fn save_paged_history(
+        &mut self,
+        save_tokens: &[u32],
+        generated: &[u32],
+        _keep_all: bool,
+        reuse_cache: bool,
+    ) -> Result<()> {
+        if !reuse_cache {
+            self.cached_token_history.clear();
+            return Ok(());
+        }
+        save_history_tokens(
+            &mut self.cached_token_history,
+            false,
+            save_tokens,
+            generated,
+            /* drop_last */ true,
+        );
+        Ok(())
+    }
+
+    fn abort_paged_turn(&mut self) {
+        let seq = self.active_paged_seq;
+        self.open_turns.remove(&seq);
+        self.last_prefill_slice_synced = false;
+        self.rollback_paused_prefill(seq);
+        if let Some(adapter) = self.paged_adapter.as_mut() {
+            let _ = adapter.release_request_for(seq);
+        }
+        self.release_seq_state(seq);
+        self.cached_token_history.clear();
+        self.flush_deferred_disk_if_idle();
+    }
+}
+
+// ===========================================================================
+// HybridSchedulerBackend implementation (Multi-lane Batching + Scheduled MTP)
+// ===========================================================================
+
+impl HybridSchedulerBackend for NemoChonkInner {
+    type FamilyCommand = std::convert::Infallible;
+    type RestoreTicket = NoRestoreTicket;
+    type OwnerState = Vec<u32>;
+    type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+
+    const SCHEDULER_NAME: &'static str = "NemoChonk";
+
+    fn wired_residency(&self) -> Option<Arc<WiredResidency>> {
+        self.wired_residency.clone()
+    }
+
+    fn reclaims_in_order(&self) -> bool {
+        self.memory_registration.is_some()
+    }
+
+    fn memory_model(&self) -> u64 {
+        self.memory_registration
+            .as_ref()
+            .map_or(0, ModelGuard::model_id)
+    }
+
+    fn memory_governor(&self) -> Option<&'static Governor> {
+        self.memory_registration.as_ref().map(ModelGuard::governor)
+    }
+
+    fn sync_state_marks(&mut self) {
+        self.sync_state_marks_impl();
+    }
+
+    fn set_active_scheduled_seqs(&mut self, active: &[SeqId]) {
+        self.active_scheduled_seqs.clear();
+        self.active_scheduled_seqs.extend(active.iter().copied());
+    }
+
+    fn victim_units(&self, query: &VictimQuery, kept: &[u32]) -> UnitRuns {
+        self.nemochonk_victim_units(query, kept)
+    }
+
+    fn take_victim(&mut self, query: &VictimQuery, victim: &Victim, kept: &[u32]) -> LedgerTaken {
+        self.nemochonk_take_victim(query, victim, kept)
+    }
+
+    fn memory_accounts(&self) -> Option<MemoryAccounts> {
+        self.nemochonk_memory_accounts()
+    }
+
+    fn dflash2_state_status(&self) -> Option<DFlash2StateStatus> {
+        self.nemochonk_state_status()
+    }
+
+    fn claim_step_rows(state: &mut HybridSchedulerState<Self>, plan: &StepPlan) -> StepClaims {
+        for row in &plan.rows {
+            state.inner.active_scheduled_seqs.insert(row.seq_id);
+        }
+        if state.inner.reclaims_in_order() {
+            state.claim_rows_in_order(plan)
+        } else {
+            StepClaims::granted(plan)
+        }
+    }
+
+    fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+        self.paged_adapter.as_ref()
+    }
+
+    fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+        self.paged_adapter.as_mut()
+    }
+
+    fn scheduler_capacity(&self) -> usize {
+        self.max_lanes.max(1) as usize
+    }
+
+    fn scheduler_books_on_demand(&self) -> bool {
+        true
+    }
+
+    fn scheduler_prefill_slice_tokens(&self) -> u32 {
+        PREFILL_CHUNK_TOKENS as u32
+    }
+
+    fn scheduler_whole_prompt_prefill(&self, prompt_tokens: u32, cached_prefix: u32) -> bool {
+        self.paged_adapter.is_some() && self.open_turns.len() <= 1 && prompt_tokens > cached_prefix
+    }
+
+    fn scheduler_prefill_ends(
+        &self,
+        _seq_id: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> Option<Vec<u32>> {
+        if self.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix) {
+            return Some(vec![prompt_tokens]);
+        }
+        compute_scheduler_prefill_ends(prompt_tokens, cached_prefix)
+    }
+
+    fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
+        let native_window = self
+            .weights
+            .config
+            .max_position_embeddings
+            .min(u32::MAX as usize) as u32;
+        Some(MeasuredConfig {
+            native_window: native_window.max(self.effective_window_tokens),
+            decode_share: 0.45,
+        })
+    }
+
+    fn measured_prefill_pass_ms(&self) -> u32 {
+        90
+    }
+
+    fn measured_decode_share_per_extra_lane(&self) -> f64 {
+        0.20
+    }
+
+    fn planned_turn_window(&self, _speculative: bool) -> Option<u32> {
+        Some(self.effective_window_tokens)
+    }
+
+    /// Conservative admission estimate for a speculative lane's flat 1-layer
+    /// MTP DSA KV+index cache (~1.28 KiB/tok).
+    ///
+    /// `HybridSchedulerState` invokes this at turn preparation *before* prefix
+    /// priming (without `seq_id` or `cached_prefix`): while warm continuations
+    /// reset `mtp_state` to 0 in `begin_scheduled_speculation` and only hold
+    /// `suffix_tokens + generated_tokens`, cold prefills genuinely allocate
+    /// `total_tokens` rows. Keeping `per_tok * total_tokens` avoids
+    /// under-booking cold long-context prompts at admission.
+    fn scheduled_draft_state_bytes(&self, total_tokens: u32) -> u64 {
+        if self.weights.mtp.is_none() {
+            return 0;
+        }
+        let head_dim = self.weights.config.head_dim as u64;
+        let index_dim = self.weights.config.dsa_index_dim() as u64;
+        let per_tok = (head_dim * 2 * 2).saturating_add(index_dim * 2);
+        per_tok.saturating_mul(u64::from(total_tokens))
+    }
+
+    fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
+        if tokens.len() <= BLOCK_ROWS || self.states.entries().next().is_none() {
+            return 0;
+        }
+        let Some(adapter) = self.paged_adapter.as_ref() else {
+            return 0;
+        };
+        let max_depth = tokens.len() - 1;
+        let prompt = Lineage::text(tokens, cache_salt);
+        self.states
+            .deepest_accepted_within(prompt, max_depth, |entry_id| {
+                let Some(entry) = self.states.get(entry_id) else {
+                    return false;
+                };
+                if entry.ram().is_none() {
+                    return false;
+                }
+                let row = entry.depth();
+                if row == 0 || !row.is_multiple_of(BLOCK_ROWS) {
+                    return false;
+                }
+                entry.chain().iter().all(|&h| adapter.prefix_cached(h))
+            })
+            .and_then(|hit| u32::try_from(hit.depth).ok())
+            .unwrap_or(0)
+    }
+
+    fn scheduled_prefix_probe_generation(&self) -> u64 {
+        let store_gen = self.states.generation();
+        let removal_epoch = self
+            .paged_adapter
+            .as_ref()
+            .map_or(0, PagedKVCacheAdapter::prefix_cache_removal_epoch);
+        (removal_epoch << 32) | (store_gen & 0xFFFF_FFFF)
+    }
+
+    fn max_position_embeddings(&self) -> i32 {
+        self.weights
+            .config
+            .max_position_embeddings
+            .min(i32::MAX as usize) as i32
+    }
+
+    fn recurrent_state_bytes(&self) -> u64 {
+        NemoChonkRecurrentState::byte_size(&self.weights.config) as u64
+    }
+
+    fn scheduled_recurrent_bytes(&self) -> u64 {
+        self.recurrent_state_bytes()
+            .saturating_mul(self.seq_recurrent.len() as u64)
+    }
+
+    fn has_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+        self.seq_recurrent.contains_key(&seq_id)
+    }
+
+    fn can_activate_scheduled_recurrent(&self, seq_id: SeqId) -> bool {
+        self.has_scheduled_recurrent(seq_id)
+            || self.seq_recurrent.len() < self.scheduler_capacity().saturating_mul(2).max(8)
+    }
+
+    fn activate_scheduled_recurrent(&mut self, seq_id: SeqId) -> Result<()> {
+        let _ = self.ensure_seq_recurrent(seq_id)?;
+        Ok(())
+    }
+
+    fn activate_paged_seq(&mut self, seq_id: SeqId) -> Result<()> {
+        self.active_paged_seq = seq_id;
+        if let Some(adapter) = self.paged_adapter.as_mut() {
+            ensure_adapter_seq(adapter, seq_id)?;
+        }
+        let _ = self.ensure_seq_recurrent(seq_id)?;
+        Ok(())
+    }
+
+    fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
+        self.release_seq_state(seq_id);
+        self.flush_deferred_disk_if_idle();
+    }
+
+    fn scheduled_turn_opened(&mut self, seq_id: SeqId) {
+        self.open_turns.insert(seq_id);
+    }
+
+    fn scheduled_turn_closed(&mut self, seq_id: SeqId) {
+        self.open_turns.remove(&seq_id);
+        self.last_prefill_slice_synced = false;
+        // Roll back any in-flight paused layer-pass prefill run before
+        // `finalize_paged_turn` / `abort_paged_turn` / `release_scheduled_cache`.
+        // Boundary publication remains exclusively in `finalize_paged_turn` (and
+        // `preempt_scheduled_cache`): `HybridSchedulerState::finish_completed_impl`
+        // invokes `scheduled_turn_closed` before inspecting `turn.payload.failure`,
+        // so flushing here would publish un-evaluated decode/prefill boundary
+        // candidates from failed turns into the shared prefix cache before
+        // `abort_paged_turn` discards them.
+        self.rollback_paused_prefill(seq_id);
+    }
+
+    fn tick_state_disk(&mut self, tick: Tick) -> bool {
+        let active_metal_turn = self.should_defer_disk_tick(
+            self.effective_host_has_metal(),
+            self.effective_is_test_build(),
+        );
+        self.tick_state_disk_with_defer(tick, active_metal_turn)
+    }
+
+    fn release_scheduled_cache(&mut self, seq_id: SeqId) -> Result<()> {
+        self.open_turns.remove(&seq_id);
+        self.last_prefill_slice_synced = false;
+        self.rollback_paused_prefill(seq_id);
+        let release_res = if let Some(adapter) = self.paged_adapter.as_mut()
+            && adapter.block_table_for(seq_id).is_some()
+        {
+            adapter
+                .release_request_for(seq_id)
+                .map(|_| ())
+                .map_err(Error::from_reason)
+        } else {
+            Ok(())
+        };
+        self.release_seq_state(seq_id);
+        self.flush_deferred_disk_if_idle();
+        release_res
+    }
+
+    fn preempt_scheduled_cache(
+        &mut self,
+        seq_id: SeqId,
+        cache_salt: u64,
+        mode: PreemptionMode,
+    ) -> Result<()> {
+        self.preempt_scheduled_cache_impl(seq_id, cache_salt, mode)
+    }
+
+    fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        self.run_batched_decode_step(rows)
+    }
+
+    fn supports_greedy_scheduled_decode(&self) -> bool {
+        self.paged_adapter.is_some()
+    }
+
+    fn run_scheduled_decode_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        self.run_batched_decode_step_greedy(rows)
+    }
+
+    // --- Scheduled MTP hooks ---
+
+    fn supports_scheduled_speculation(&self) -> bool {
+        self.weights.mtp.is_some() && self.paged_adapter.is_some()
+    }
+
+    fn scheduled_draft_allowance(&self, params: &ChatParams) -> u32 {
+        params.mtp_depth.clamp(1, MAX_MTP_DEPTH) as u32
+    }
+
+    fn scheduled_speculation_owners(&self) -> usize {
+        self.seq_mtp.len()
+    }
+
+    fn begin_scheduled_speculation(&mut self, seq_id: SeqId, position: u32) -> Result<bool> {
+        if self.weights.mtp.is_none() || !self.pending_verify.is_empty() {
+            return Ok(false);
+        }
+        // NemoChonk MTP is 100% NoPE (`rope_head_dim == 0`), so even after a warm
+        // continuation or RAM/SSD prefix restore (`position > 0`) a fresh suffix-seeded
+        // MTP lane has zero RoPE position drift and stays 100% lossless under verify!
+        let n_layers = self
+            .weights
+            .mtp
+            .as_ref()
+            .map_or(1, |m| m.layers.len().max(1));
+        self.seq_mtp.insert(
+            seq_id,
+            NemoChonkMtpLane {
+                frontier: position,
+                seed_hidden: None,
+                mtp_state: NemoChonkMtpState::new(n_layers),
+            },
+        );
+        Ok(true)
+    }
+
+    fn reserve_scheduled_speculation(&mut self, seq_id: SeqId, queries: usize) -> Result<bool> {
+        let _gov_scope = self.ensure_governor_scope();
+        let Some(adapter) = self.paged_adapter.as_mut() else {
+            return Ok(false);
+        };
+        let rows = u32::try_from(queries)
+            .map_err(|_| Error::from_reason("nemochonk MTP reservation overflow"))?;
+        match adapter.reserve_rows_for(seq_id, rows) {
+            Ok(_) => Ok(true),
+            Err(err) if err.starts_with("context_length_exceeded:") => Ok(false),
+            Err(err) => Err(Error::from_reason(err)),
+        }
+    }
+
+    fn propose_scheduled(
+        &mut self,
+        seq_id: SeqId,
+        anchor: u32,
+        max_drafts: usize,
+        params: &ChatParams,
+        rng: &mut dyn Rng,
+        _confidence: bool,
+    ) -> Result<DsparkProposal> {
+        self.propose_scheduled_mtp_lane(seq_id, anchor, max_drafts, params, rng)
+    }
+
+    fn propose_scheduled_batch(
+        &mut self,
+        requests: &mut [ScheduledProposalRequest<'_>],
+    ) -> Vec<Result<DsparkProposal>> {
+        self.propose_scheduled_mtp_batch(requests)
+    }
+
+    fn validate_scheduled_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
+        let live_pos = self
+            .paged_adapter
+            .as_ref()
+            .and_then(|a| a.current_token_count_for(row.seq_id))
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "nemochonk validate_scheduled_verify_row: seq {} not active",
+                    row.seq_id
+                ))
+            })?;
+        if live_pos != row.first_position {
+            return Err(Error::from_reason(format!(
+                "nemochonk verify row frontier mismatch for seq {}: {live_pos} != {}",
+                row.seq_id, row.first_position
+            )));
+        }
+        if row.tokens.is_empty() || row.tokens.len() > MAX_MTP_DEPTH + 1 {
+            return Err(Error::from_reason(format!(
+                "nemochonk verify row width {} out of bounds for seq {}",
+                row.tokens.len(),
+                row.seq_id
+            )));
+        }
+        if row.speculative {
+            let lane = self.seq_mtp.get(&row.seq_id).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "nemochonk verify row: speculative seq {} has no MTP lane",
+                    row.seq_id
+                ))
+            })?;
+            if lane.frontier != row.first_position || lane.seed_hidden.is_none() {
+                return Err(Error::from_reason(format!(
+                    "nemochonk verify row: MTP lane frontier {} != {}",
+                    lane.frontier, row.first_position
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_device_scheduled_verify(&self) -> bool {
+        self.paged_adapter.is_some() && self.weights.mtp.is_some()
+    }
+
+    fn scheduled_sampled_rows(&self) -> bool {
+        self.paged_adapter.is_some() && self.weights.mtp.is_some()
+    }
+
+    fn supports_greedy_scheduled_verify(&self) -> bool {
+        self.paged_adapter.is_some()
+    }
+
+    fn run_scheduled_verify(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        self.run_scheduled_verify_wave(rows)
+    }
+
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        self.run_scheduled_verify_wave_device(rows, device_draft_ids, greedy_argmax)
+    }
+
+    fn patch_scheduled_verify_tokens(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<()> {
+        self.patch_scheduled_verify_tokens_impl(seq_id, tokens)
+    }
+
+    fn commit_scheduled_verify(
+        &mut self,
+        rows: &[ScheduledVerifyCommit],
+    ) -> Result<Vec<Result<()>>> {
+        self.commit_scheduled_verify_wave(rows)
+    }
+
+    fn note_scheduled_verify_failed(&mut self, seq_ids: &[SeqId], _reason: &str) {
+        if let Some(saved) = self.pending_verify_pool_snapshot.take()
+            && let Some(adapter) = self.paged_adapter.as_mut()
+        {
+            adapter.restore_pending_pool_writes(saved);
+        }
+        for &seq_id in seq_ids {
+            if let Some(pending) = self.pending_verify.remove(&seq_id)
+                && let Some(adapter) = self.paged_adapter.as_mut()
+            {
+                let _ = adapter.rollback_last_tokens_for(seq_id, pending.tokens.len() as u32);
+            }
+        }
+    }
+
+    fn release_scheduled_speculation(&mut self, seq_id: SeqId) {
+        self.seq_mtp.remove(&seq_id);
+        if let Some(pending) = self.pending_verify.remove(&seq_id)
+            && let Some(adapter) = self.paged_adapter.as_mut()
+        {
+            let _ = adapter.rollback_last_tokens_for(seq_id, pending.tokens.len() as u32);
+        }
+        if self.pending_verify.is_empty() {
+            self.pending_verify_pool_snapshot = None;
+        }
+    }
+
+    // --- Owner state & prefill slicing ---
+
+    fn replace_cached_token_history(&mut self, history: Vec<u32>) {
+        self.cached_token_history = history;
+    }
+
+    fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+        state
+    }
+
+    fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+        self.cached_token_history.clone()
+    }
+
+    fn build_scheduled_prefix(
+        &self,
+        base: &Self::PrefixState,
+        effective_cached_prefix_len: usize,
+        suffix_len: usize,
+        full_tokens: Vec<u32>,
+        _first_chunk: bool,
+    ) -> Self::PrefixState {
+        NemoChonkPrefixInfo {
+            effective_cached_prefix_len,
+            suffix_len,
+            full_tokens,
+            cache_salt: base.cache_salt,
+            state_aligned: true,
+            match_source: base.match_source,
+        }
+    }
+
+    fn prepare_scheduled_prefix(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        owner_history: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        _block_size: u32,
+    ) -> Result<ScheduledPrefixAdmission<Self::PrefixState, Self::RestoreTicket>> {
+        self.prime_prefix_state_for(seq_id, tokens, owner_history, reuse_cache, cache_salt, true)
+            .map(ScheduledPrefixAdmission::Ready)
+    }
+
+    fn prepare_contended_prefix(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        owner_history: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        _block_size: u32,
+    ) -> Result<ScheduledPrefixAdmission<Self::PrefixState, Self::RestoreTicket>> {
+        // Under contention (peer lanes actively decoding on the model thread),
+        // restrict prefix reuse to RAM-resident states with 100%-hot KV chains so
+        // blocking SSD state/KV reads never stall unrelated active lanes.
+        self.prime_prefix_state_for(
+            seq_id,
+            tokens,
+            owner_history,
+            reuse_cache,
+            cache_salt,
+            false,
+        )
+        .map(ScheduledPrefixAdmission::Ready)
+    }
+
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        self.last_prefill_slice_synced
+    }
+
+    fn prefill_runs_in_passes(&self, _seq_id: SeqId) -> bool {
+        self.paged_adapter.is_some()
+    }
+
+    fn prefill_rows_done(&self, seq_id: SeqId) -> Option<u32> {
+        self.prefill_runs
+            .get(&seq_id)
+            .map(NemoChonkPrefillRun::progress_rows)
+    }
+
+    fn run_scheduled_prefill_pass(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        base: &Self::PrefixState,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        _first_chunk: bool,
+        budget_ms: Option<f64>,
+    ) -> Result<ScheduledPrefillPass> {
+        self.run_scheduled_prefill_pass_impl(
+            seq_id,
+            source,
+            base,
+            start,
+            end,
+            generation_stream,
+            budget_ms,
+        )
+    }
+
+    fn run_scheduled_prefill_slice(
+        &mut self,
+        seq_id: SeqId,
+        source: &[u32],
+        base: &Self::PrefixState,
+        start: usize,
+        end: usize,
+        generation_stream: Stream,
+        _first_chunk: bool,
+    ) -> Result<Option<MxArray>> {
+        self.active_paged_seq = seq_id;
+        let need_logits = end == source.len();
+        self.paged_prefill_range(
+            seq_id,
+            source,
+            start,
+            end,
+            base.cache_salt,
+            generation_stream,
+            need_logits,
+        )
+    }
+
+    fn prefix_coalesce_min_tokens(&self) -> Option<u32> {
+        self.paged_adapter
+            .is_some()
+            .then_some(PREFILL_CHUNK_TOKENS as u32)
+    }
+
+    fn can_lead_prefix_coalesce(&self, seq_id: SeqId) -> bool {
+        self.paged_adapter.is_some() && self.seq_reuse_cache.get(&seq_id).copied().unwrap_or(false)
+    }
+
+    fn set_seq_prefix_breakpoints(
+        &mut self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        breakpoints: &[u32],
+    ) {
+        self.set_seq_prefix_breakpoints_inner(seq_id, prompt_tokens, breakpoints);
+    }
+
+    fn register_shared_prefill_break(&mut self, leader_seq: SeqId, boundary: u32) -> bool {
+        if self.paged_adapter.is_none() {
+            return false;
+        }
+        let row = boundary as usize;
+        if row == 0 || !row.is_multiple_of(BLOCK_ROWS) {
+            return false;
+        }
+        // Reject when cache reuse was explicitly disabled for this sequence.
+        // During preemption resume, `register_shared_prefill_break` runs before
+        // `prepare_preemption_prefix` (when `seq_reuse_cache` is absent);
+        // `prime_prefix_state_for` prunes dynamic breaks if `!reuse_cache`.
+        if self.seq_reuse_cache.get(&leader_seq) == Some(&false) {
+            return false;
+        }
+        if self
+            .seq_prompt_lens
+            .get(&leader_seq)
+            .is_some_and(|&len| row >= len)
+        {
+            return false;
+        }
+        let already_published = self
+            .seq_published_rows
+            .get(&leader_seq)
+            .copied()
+            .unwrap_or(0);
+        if row <= already_published {
+            return false;
+        }
+        // If `leader_seq` is paused mid-way through an active sub-chunk `[sub_start..sub_end)`,
+        // we can capture `row` iff `row >= sub_end` (either right when the active sub-chunk
+        // finishes at `sub_end`, or in a later sub-chunk/slice). We cannot split an already
+        // in-flight sub-chunk strictly inside `(sub_start, sub_end)`.
+        if let Some(run) = self.prefill_runs.get(&leader_seq) {
+            if let Some(active) = run.active_chunk.as_ref() {
+                if row < active.sub_end() {
+                    return false;
+                }
+            } else if row <= run.next_subchunk_start {
+                return false;
+            }
+        } else if let Some(recorded) = self
+            .paged_adapter
+            .as_ref()
+            .and_then(|a| a.current_token_count_for(leader_seq))
+            && row <= recorded as usize
+        {
+            return false;
+        }
+        let entry = self.seq_dynamic_breaks.entry(leader_seq).or_default();
+        if let Err(idx) = entry.binary_search(&row) {
+            entry.insert(idx, row);
+        }
+        true
+    }
+
+    fn unregister_shared_prefill_break(&mut self, leader_seq: SeqId, boundary: u32) {
+        let row = boundary as usize;
+        if let Some(breaks) = self.seq_dynamic_breaks.get_mut(&leader_seq) {
+            if let Ok(idx) = breaks.binary_search(&row) {
+                breaks.remove(idx);
+            }
+            if breaks.is_empty() {
+                self.seq_dynamic_breaks.remove(&leader_seq);
+            }
+        }
+    }
+
+    fn extra_prefill_breaks_for(
+        &self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        computed: u32,
+    ) -> Vec<u32> {
+        let total = prompt_tokens as usize;
+        let start = computed as usize;
+        let anchor = self
+            .seq_prefill_anchor
+            .get(&seq_id)
+            .copied()
+            .unwrap_or(start)
+            .min(start);
+        let rolling_base = (anchor / BLOCK_ROWS) * BLOCK_ROWS;
+        let mut breaks = Vec::new();
+        // 1. Rolling checkpoints every 4,096 tokens aligned to the turn's prefill
+        //    anchor strictly in `(computed, prompt_tokens)` so 2048-token delta
+        //    slices land cleanly on checkpoints without mid-slice splits.
+        let mut rolling = rolling_base.saturating_add(super::persist::ROLLING_CHECKPOINT_STRIDE);
+        while rolling < total {
+            if rolling > start {
+                breaks.push(rolling as u32);
+            }
+            rolling = rolling.saturating_add(super::persist::ROLLING_CHECKPOINT_STRIDE);
+        }
+        // 2. Static structural breakpoints installed via `set_seq_prefix_breakpoints`.
+        if let Some(static_bps) = self.seq_static_breaks.get(&seq_id) {
+            for &bp in static_bps {
+                if bp > start && bp < total && bp.is_multiple_of(BLOCK_ROWS) {
+                    breaks.push(bp as u32);
+                }
+            }
+        }
+        // 3. Dynamic shared coalescing breaks installed via `register_shared_prefill_break`.
+        if let Some(dyn_bps) = self.seq_dynamic_breaks.get(&seq_id) {
+            for &bp in dyn_bps {
+                if bp > start && bp < total && bp.is_multiple_of(BLOCK_ROWS) {
+                    breaks.push(bp as u32);
+                }
+            }
+        }
+        breaks.sort_unstable();
+        breaks.dedup();
+        breaks
+    }
+
+    fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+        HybridStepExecutor::new(self)
+    }
+
+    fn execute_chat_barrier(
+        &mut self,
+        command: ChatCmd,
+        owners: SchedulerOwnerContext<'_, Self::OwnerState>,
+    ) {
+        let prior_history = crate::engine::hybrid_scheduler::chat_cmd_config(&command)
+            .and_then(|cfg| {
+                let owner = cfg.cache_owner_id.as_deref().unwrap_or("");
+                owners.owner_states.get(owner)
+            })
+            .cloned()
+            .unwrap_or_default();
+        execute_exclusive_owner_barrier(
+            self,
+            command,
+            owners,
+            |inner, seq| {
+                inner.activate_paged_seq(seq)?;
+                inner.cached_token_history = prior_history;
+                Ok(())
+            },
+            |inner| inner.cached_token_history.clone(),
+            |inner| {
+                let seq = inner.active_paged_seq;
+                inner.flush_turn_boundary_state(seq);
+            },
+        );
+    }
+}
+
+// ===========================================================================
+// Exclusive Flat + Paged MTP traits (`MtpBackend` & `FlatMtpBackend`)
+// ===========================================================================
+
+impl MtpBackend for NemoChonkInner {
+    type MtpDecode<'a>
+        = NemoChonkMtpStepper<'a>
+    where
+        Self: 'a;
+
+    fn begin_mtp_decode(&mut self, _setup: &MtpTurnSetup<'_>) -> Result<Self::MtpDecode<'_>> {
+        let seed = self.pending_mtp_seed.take().ok_or_else(|| {
+            Error::from_reason("nemochonk MTP decode started without seeded MTP state")
+        })?;
+        let embedding = self.embedding.clone();
+        let draft_mtp = seed.mtp_state.clone_snapshot();
+        Ok(NemoChonkMtpStepper {
+            inner: self,
+            embedding,
+            is_paged: seed.is_paged,
+            seq_id: seed.seq_id,
+            committed_mtp: seed.mtp_state,
+            draft_mtp,
+            committed_len: seed.committed_len,
+            pre_verify_flat_gdp: None,
+            pre_verify_flat_offset: 0,
+            pre_verify_gdp: None,
+            last_verify_tape: None,
+            last_verify_ids: Vec::new(),
+            last_verify_start: 0,
+            last_cycle_keep: 0,
+            tape_committed: false,
+            replay_err: None,
+        })
+    }
+}
+
+impl FlatMtpBackend for NemoChonkInner {
+    fn prepare_flat_mtp_params(&self, params: &mut ChatParams) -> usize {
+        params.mtp_depth.clamp(1, MAX_MTP_DEPTH)
+    }
+
+    fn prefill_flat_mtp(
+        &mut self,
+        args: &mut WholeTurnArgs<'_>,
+        params: &ChatParams,
+        history: &[u32],
+        stream: Stream,
+        profiler: &mut DecodeProfiler,
+        _wired: &mut Option<WiredLimitContext>,
+    ) -> Result<FlatMtpPrefill> {
+        let tokens = args.tokens;
+        self.flat_cache.reset(&self.weights.config)?;
+        self.flat_caches_desynced = false;
+
+        profiler.set_prompt_tokens(tokens.len() as u32);
+        profiler.begin_prefill();
+        let (last_logits, prompt_hiddens) = self.flat_prefill_internal(tokens, None, stream)?;
+        profiler.end_prefill();
+
+        let close = self.think_end_for_turn(args.config, args.tokenizer);
+        let reasoning_tracker = ReasoningTracker::from_setup(&args.thinking, &close);
+        let y = {
+            let _stream_ctx = StreamContext::new(stream);
+            let last_logits = apply_all_penalties(last_logits, history, params)?;
+            let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
+            let y = sampling::sample(&last_logits, params.sampling_config)?;
+            MxArray::eval_arrays_with_context(&[&y], "nemochonk flat MTP: first-token sample")?;
+            synchronize_stream_checked(stream, "nemochonk flat MTP: first-token sync")?;
+            y
+        };
+        let first_id = y.item_at_int32(0)? as u32;
+        let mtp_state = self.seed_mtp_state_over_prompt(tokens, &prompt_hiddens, first_id)?;
+        let committed_len = mtp_state.committed_len();
+        self.pending_mtp_seed = Some(ExclusiveMtpSeed {
+            mtp_state,
+            committed_len,
+            is_paged: false,
+            seq_id: 0,
+        });
+
+        Ok(FlatMtpPrefill::Ready {
+            y,
+            cached_prefix_len: 0,
+            prefill_len: tokens.len(),
+            first_token_instant: None,
+        })
+    }
+
+    fn fail_closed_flat_mtp(&mut self, error: Error) -> Error {
+        self.pending_mtp_seed = None;
+        let _ = self.flat_cache.reset(&self.weights.config);
+        self.cached_token_history.clear();
+        error
+    }
+
+    fn flat_mtp_cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.turn_cancel.clone()
+    }
+
+    fn save_flat_mtp_state(
+        &mut self,
+        args: &WholeTurnArgs<'_>,
+        params: &ChatParams,
+        generated_tokens: &[u32],
+        finish_reason: &str,
+        outcome: &MtpTurnOutcome,
+    ) {
+        if outcome.desynced {
+            self.flat_caches_desynced = true;
+        }
+        let drop_last =
+            !outcome.last_in_cache || finish_reason != "length" || outcome.rollback_unemitted > 0;
+        if !params.reuse_cache {
+            self.cached_token_history.clear();
+            return;
+        }
+        save_history_tokens(
+            &mut self.cached_token_history,
+            false,
+            args.tokens,
+            generated_tokens,
+            drop_last,
+        );
+    }
+}
+
+// ===========================================================================
+// Helpers
+// ===========================================================================
+
+/// Compute canonical 32-token-aligned scheduler prefill slice ends strictly
+/// inside `(cached_prefix, prompt_tokens]` ending at `prompt_tokens`.
+///
+/// - When the remaining suffix fits within one `PREFILL_CHUNK_TOKENS` (`2048`)
+///   chunk, returns `Some(vec![prompt_tokens])` with zero spurious tail split.
+/// - Otherwise aligns the first slice end to
+///   `((cached_prefix / BLOCK_ROWS) * BLOCK_ROWS) + PREFILL_CHUNK_TOKENS`
+///   and steps by `PREFILL_CHUNK_TOKENS`, so even a non-32-aligned warm
+///   continuation (e.g. `cached_prefix = 12,689 = 396 * 32 + 17`) realigns on
+///   slice 1 (`14,720`, length `2,031`) and lands squarely on every `4,096`-token
+///   rolling checkpoint (`16,768`, `20,864`, ...) with zero tiny mid-prompt splits.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn compute_scheduler_prefill_ends(
+    prompt_tokens: u32,
+    cached_prefix: u32,
+) -> Option<Vec<u32>> {
+    compute_scheduler_prefill_ends_impl(prompt_tokens, cached_prefix)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_scheduler_prefill_ends(prompt_tokens: u32, cached_prefix: u32) -> Option<Vec<u32>> {
+    compute_scheduler_prefill_ends_impl(prompt_tokens, cached_prefix)
+}
+
+fn compute_scheduler_prefill_ends_impl(prompt_tokens: u32, cached_prefix: u32) -> Option<Vec<u32>> {
+    if prompt_tokens == 0 || cached_prefix >= prompt_tokens {
+        return None;
+    }
+    let block = BLOCK_ROWS as u32;
+    let chunk = PREFILL_CHUNK_TOKENS as u32;
+    if prompt_tokens.saturating_sub(cached_prefix) <= chunk {
+        return Some(vec![prompt_tokens]);
+    }
+    let rolling_base = (cached_prefix / block) * block;
+    let mut boundary = rolling_base.saturating_add(chunk).min(prompt_tokens);
+    if boundary <= cached_prefix {
+        boundary = cached_prefix.saturating_add(chunk).min(prompt_tokens);
+    }
+    let mut ends = Vec::new();
+    ends.push(boundary);
+    while boundary < prompt_tokens {
+        let next = boundary.saturating_add(chunk).min(prompt_tokens);
+        if next <= boundary {
+            break;
+        }
+        ends.push(next);
+        boundary = next;
+    }
+    Some(ends)
+}
+
+/// Choose the next sub-chunk end strictly inside `(cursor, end]`:
+/// - Caps at `PREFILL_CHUNK_TOKENS` (`2048`).
+/// - When `cursor` is not block-aligned (`cursor % BLOCK_ROWS != 0`) and more
+///   tokens remain past one chunk (`cursor + PREFILL_CHUNK_TOKENS < end`),
+///   rounds the first chunk end down to a multiple of `BLOCK_ROWS` (`32`) so
+///   every subsequent 2,048-token chunk aligns onto the 32-token rolling
+///   checkpoint grid with zero tiny mid-prompt splits.
+/// - Stops earlier at the first planned publish boundary strictly inside
+///   `(cursor, next)`.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn next_prefill_subchunk_end(
+    cursor: usize,
+    end: usize,
+    publish_points: &[usize],
+) -> usize {
+    next_prefill_subchunk_end_impl(cursor, end, publish_points)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn next_prefill_subchunk_end(cursor: usize, end: usize, publish_points: &[usize]) -> usize {
+    next_prefill_subchunk_end_impl(cursor, end, publish_points)
+}
+
+fn next_prefill_subchunk_end_impl(cursor: usize, end: usize, publish_points: &[usize]) -> usize {
+    let max_end = cursor.saturating_add(PREFILL_CHUNK_TOKENS);
+    let mut next = if max_end < end && !cursor.is_multiple_of(BLOCK_ROWS) {
+        let aligned = (max_end / BLOCK_ROWS) * BLOCK_ROWS;
+        if aligned > cursor { aligned } else { max_end }
+    } else {
+        max_end.min(end)
+    };
+    if let Some(&bp) = publish_points.iter().find(|&&p| p > cursor && p < next) {
+        next = bp;
+    }
+    next
+}
+
+/// Geometric KV pool growth step cap scaled to the planned pool budget
+/// (mirrors `qwen4_exp/paged.rs::geometric_max_step_blocks`).
+///
+/// Tight pools (`< 16 GiB`) use `8 * extent` (~1 GiB) max step; larger pools
+/// (`>= 16 GiB`, `>= 32 GiB`) scale to `16 * extent` (~2 GiB) and `32 * extent`
+/// (~4 GiB) while `try_grow_pool` clamps by `max_num_blocks` and steps down
+/// under tight memory probes.
+#[inline]
+fn geometric_max_step_blocks(extent: u32, max_blocks: u32, bytes_per_block: u64) -> u32 {
+    const GIB: u64 = 1u64 << 30;
+    let max_pool_bytes = u64::from(max_blocks).saturating_mul(bytes_per_block);
+    let mult = if max_pool_bytes >= 32 * GIB {
+        32
+    } else if max_pool_bytes >= 16 * GIB {
+        16
+    } else {
+        8
+    };
+    extent.saturating_mul(mult)
+}
+
+/// Relative prefill compute cost weight for one NemoChonk decoder block at
+/// context length `ctx_tokens`:
+/// - `M` (GDP, no FFN): `0.4`
+/// - `M-` (GDP + Dense FFN): `0.7`
+/// - `ME` (GDP + MoE): `1.0`
+/// - `*E` (DSA + MoE): `1.3 + 0.02 * (ctx_tokens / 1000.0)`
+/// - `*` / `*-` (hypothetical DSA without MoE): `0.7` / `1.0 + 0.02 * ctx_k`
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn prefill_block_weight(spec: &BlockSpec, ctx_tokens: usize) -> f64 {
+    prefill_block_weight_impl(spec, ctx_tokens)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn prefill_block_weight(spec: &BlockSpec, ctx_tokens: usize) -> f64 {
+    prefill_block_weight_impl(spec, ctx_tokens)
+}
+
+fn prefill_block_weight_impl(spec: &BlockSpec, ctx_tokens: usize) -> f64 {
+    let ctx_k = (ctx_tokens as f64) / 1000.0;
+    match (spec.mixer, spec.ffn) {
+        (MixerKind::Gdp, FfnKind::None) => 0.4,
+        (MixerKind::Gdp, FfnKind::Dense) => 0.7,
+        (MixerKind::Gdp, FfnKind::Moe) => 1.0,
+        (MixerKind::Dsa, FfnKind::None) => 0.7 + 0.02 * ctx_k,
+        (MixerKind::Dsa, FfnKind::Dense) => 1.0 + 0.02 * ctx_k,
+        (MixerKind::Dsa, FfnKind::Moe) => 1.3 + 0.02 * ctx_k,
+    }
+}
+
+/// Update the per-weighted-block-unit per-token prefill latency EMA
+/// (`ms / (weighted_block_unit * tok)`).
+///
+/// Gated strictly on `t_len >= 1024 && ran_blocks >= 2` so bandwidth-bound
+/// short sub-chunks (`t_len = 64..480`) never poison the 2048-token chunk
+/// estimator by 5–20x.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn update_prefill_rate_ema_weighted(
+    prev: Option<f64>,
+    ran_blocks: usize,
+    ran_weight: f64,
+    t_len: usize,
+    window_ms: f64,
+) -> Option<f64> {
+    update_prefill_rate_ema_weighted_impl(prev, ran_blocks, ran_weight, t_len, window_ms)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn update_prefill_rate_ema_weighted(
+    prev: Option<f64>,
+    ran_blocks: usize,
+    ran_weight: f64,
+    t_len: usize,
+    window_ms: f64,
+) -> Option<f64> {
+    update_prefill_rate_ema_weighted_impl(prev, ran_blocks, ran_weight, t_len, window_ms)
+}
+
+fn update_prefill_rate_ema_weighted_impl(
+    prev: Option<f64>,
+    ran_blocks: usize,
+    ran_weight: f64,
+    t_len: usize,
+    window_ms: f64,
+) -> Option<f64> {
+    if t_len < 1024
+        || ran_blocks < 2
+        || !ran_weight.is_finite()
+        || ran_weight <= 0.0
+        || !window_ms.is_finite()
+        || window_ms <= 0.0
+    {
+        return prev;
+    }
+    let obs_rate = window_ms / (ran_weight * (t_len as f64));
+    Some(match prev {
+        Some(old) => old * 0.7 + obs_rate * 0.3,
+        None => obs_rate,
+    })
+}
+
+/// Unit-weight convenience wrapper around [`update_prefill_rate_ema_weighted`].
+#[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
+pub(crate) fn update_prefill_rate_ema(
+    prev: Option<f64>,
+    ran_blocks: usize,
+    t_len: usize,
+    window_ms: f64,
+) -> Option<f64> {
+    update_prefill_rate_ema_weighted_impl(prev, ran_blocks, ran_blocks as f64, t_len, window_ms)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn update_prefill_rate_ema(
+    prev: Option<f64>,
+    ran_blocks: usize,
+    t_len: usize,
+    window_ms: f64,
+) -> Option<f64> {
+    update_prefill_rate_ema_weighted_impl(prev, ran_blocks, ran_blocks as f64, t_len, window_ms)
+}
+
+/// Choose how many upcoming transformer blocks to run in one contended layer-pass
+/// prefill window by accumulating per-block relative cost weights
+/// ([`prefill_block_weight`]) against the remaining pass time budget.
+///
+/// - Tiny tail sub-chunks (`t_len <= 128`) run all remaining blocks in ONE window.
+/// - Medium sub-chunks (`128 < t_len < 1024`) apply a `512`-token weight-read
+///   bandwidth floor when estimating per-unit time.
+/// - Full chunks (`t_len >= 1024`) clamp to `1..=16` blocks per pass so `~90 ms`
+///   interleaved decode slices stay smooth while light `M` runs pack more blocks
+///   and heavy `*E` runs pack fewer blocks.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn compute_prefill_pass_max_blocks_weighted(
+    effective_budget: Option<f64>,
+    elapsed_ms: f64,
+    rate_ms_per_unit_tok: Option<f64>,
+    remaining_specs: &[BlockSpec],
+    ctx_tokens: usize,
+    t_len: usize,
+) -> usize {
+    compute_prefill_pass_max_blocks_weighted_impl(
+        effective_budget,
+        elapsed_ms,
+        rate_ms_per_unit_tok,
+        remaining_specs,
+        ctx_tokens,
+        t_len,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_prefill_pass_max_blocks_weighted(
+    effective_budget: Option<f64>,
+    elapsed_ms: f64,
+    rate_ms_per_unit_tok: Option<f64>,
+    remaining_specs: &[BlockSpec],
+    ctx_tokens: usize,
+    t_len: usize,
+) -> usize {
+    compute_prefill_pass_max_blocks_weighted_impl(
+        effective_budget,
+        elapsed_ms,
+        rate_ms_per_unit_tok,
+        remaining_specs,
+        ctx_tokens,
+        t_len,
+    )
+}
+
+fn compute_prefill_pass_max_blocks_weighted_impl(
+    effective_budget: Option<f64>,
+    elapsed_ms: f64,
+    rate_ms_per_unit_tok: Option<f64>,
+    remaining_specs: &[BlockSpec],
+    ctx_tokens: usize,
+    t_len: usize,
+) -> usize {
+    let rem_blocks = remaining_specs.len();
+    if rem_blocks == 0 {
+        return 1;
+    }
+    let Some(budget) = effective_budget else {
+        return rem_blocks;
+    };
+    if t_len <= 128 {
+        return rem_blocks;
+    }
+    let rem_ms = (budget - elapsed_ms).max(0.0);
+    if let Some(rate) = rate_ms_per_unit_tok {
+        let eff_toks = if t_len < 1024 {
+            t_len.max(512) as f64
+        } else {
+            t_len as f64
+        };
+        let ms_per_unit = (rate * eff_toks).max(0.05);
+        let target_units = rem_ms / ms_per_unit;
+        let cap = if t_len >= 1024 {
+            rem_blocks.min(16)
+        } else {
+            rem_blocks
+        };
+        let mut acc_units = 0.0f64;
+        let mut chosen = 0usize;
+        for spec in remaining_specs.iter().take(cap) {
+            let w = prefill_block_weight_impl(spec, ctx_tokens);
+            if chosen > 0 && acc_units + w > target_units {
+                let under = target_units - acc_units;
+                let over = (acc_units + w) - target_units;
+                if over < under {
+                    chosen += 1;
+                }
+                break;
+            }
+            acc_units += w;
+            chosen += 1;
+        }
+        chosen.clamp(1, cap)
+    } else if t_len >= 1024 {
+        2.min(rem_blocks)
+    } else if t_len >= 256 {
+        4.min(rem_blocks)
+    } else {
+        8.min(rem_blocks)
+    }
+}
+
+/// Unit-weight convenience wrapper for `ME` (`weight = 1.0`) pass sizing.
+#[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
+pub(crate) fn compute_prefill_pass_max_blocks(
+    effective_budget: Option<f64>,
+    elapsed_ms: f64,
+    rate_ms_per_block_tok: Option<f64>,
+    remaining_blocks: usize,
+    t_len: usize,
+) -> usize {
+    compute_prefill_pass_max_blocks_impl(
+        effective_budget,
+        elapsed_ms,
+        rate_ms_per_block_tok,
+        remaining_blocks,
+        t_len,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_prefill_pass_max_blocks(
+    effective_budget: Option<f64>,
+    elapsed_ms: f64,
+    rate_ms_per_block_tok: Option<f64>,
+    remaining_blocks: usize,
+    t_len: usize,
+) -> usize {
+    compute_prefill_pass_max_blocks_impl(
+        effective_budget,
+        elapsed_ms,
+        rate_ms_per_block_tok,
+        remaining_blocks,
+        t_len,
+    )
+}
+
+fn compute_prefill_pass_max_blocks_impl(
+    effective_budget: Option<f64>,
+    elapsed_ms: f64,
+    rate_ms_per_block_tok: Option<f64>,
+    remaining_blocks: usize,
+    t_len: usize,
+) -> usize {
+    let rem_blocks = remaining_blocks.max(1);
+    let Some(budget) = effective_budget else {
+        return rem_blocks;
+    };
+    if t_len <= 128 {
+        return rem_blocks;
+    }
+    let rem_ms = (budget - elapsed_ms).max(0.0);
+    if let Some(rate) = rate_ms_per_block_tok {
+        let eff_toks = if t_len < 1024 {
+            t_len.max(512) as f64
+        } else {
+            t_len as f64
+        };
+        let est_ms_per_block = (rate * eff_toks).max(0.05);
+        let cap = if t_len >= 1024 {
+            rem_blocks.min(16)
+        } else {
+            rem_blocks
+        };
+        ((rem_ms / est_ms_per_block).round() as usize).clamp(1, cap)
+    } else if t_len >= 1024 {
+        2.min(rem_blocks)
+    } else if t_len >= 256 {
+        4.min(rem_blocks)
+    } else {
+        8.min(rem_blocks)
+    }
+}
+
+fn parse_max_context_tokens(value: Option<i64>) -> Result<Option<u32>> {
+    match value {
+        None => Ok(None),
+        Some(v) if v <= 0 => Err(Error::from_reason(format!(
+            "nemochonk load: maxContextTokens must be positive, got {v}"
+        ))),
+        Some(v) => Ok(Some(u32::try_from(v).unwrap_or(u32::MAX))),
+    }
+}
+
+fn ensure_adapter_seq(adapter: &mut PagedKVCacheAdapter, seq_id: SeqId) -> Result<()> {
+    if adapter.active_seq_id() == Some(seq_id) {
+        return Ok(());
+    }
+    if adapter.activate_request(seq_id).is_ok() {
+        return Ok(());
+    }
+    adapter.begin_request(seq_id).map_err(Error::from_reason)
+}
+
+fn save_history_tokens(
+    history: &mut Vec<u32>,
+    is_delta: bool,
+    save_tokens: &[u32],
+    generated_tokens: &[u32],
+    drop_last: bool,
+) {
+    let keep_gen = if drop_last {
+        generated_tokens.len().saturating_sub(1)
+    } else {
+        generated_tokens.len()
+    };
+    if is_delta {
+        history.extend_from_slice(save_tokens);
+        history.extend_from_slice(&generated_tokens[..keep_gen]);
+    } else {
+        history.clear();
+        history.reserve(save_tokens.len() + keep_gen);
+        history.extend_from_slice(save_tokens);
+        history.extend_from_slice(&generated_tokens[..keep_gen]);
+    }
+}
+
+fn load_nemochonk_tokenizer(model_dir: &Path) -> Result<Arc<Qwen3Tokenizer>> {
+    let tekken_path = model_dir.join("tekken.json");
+    if tekken_path.is_file() {
+        let tok = Qwen3Tokenizer::from_tekken_file(&tekken_path)?;
+        return Ok(Arc::new(tok));
+    }
+    let tok_json = model_dir.join("tokenizer.json");
+    let tok = Qwen3Tokenizer::from_file(&tok_json).map_err(Error::from_reason)?;
+    Ok(Arc::new(tok))
+}
+
+/// Count tokens strictly inside `[THINK] ... [/THINK]` blocks (excluding delimiter tokens).
+fn count_mistral_reasoning_tokens(tokens: &[u32]) -> usize {
+    let mut in_think = false;
+    let mut count = 0usize;
+    for &t in tokens {
+        if t == TEKKEN_BEGIN_THINK_ID {
+            in_think = true;
+        } else if t == TEKKEN_END_THINK_ID {
+            in_think = false;
+        } else if in_think {
+            count += 1;
+        }
+    }
+    count
+}

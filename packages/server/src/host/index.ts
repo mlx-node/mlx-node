@@ -1126,9 +1126,9 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
  * it. Every qwen4_exp turn (AR or MTP) takes its one window, which is the
  * estimate. qwen4_exp takes `draftModelPath`, `kvFormat`, `maxMemoryBytes`,
  * `maxContextTokens` and `cacheDisk`: the load sets its state staging aside only while its SSD
- * cache is on, so the estimate must decide that as the load does. hy_v4_flash
- * has no load-free estimate: its entry keeps the `--max-context` count or the
- * trained window until the load reports its own.
+ * cache is on, so the estimate must decide that as the load does. `hy_v4_flash`,
+ * `inkling2`, and `nemochonk` have no load-free estimate: their entries keep the
+ * `--max-context` count or the trained window until the load reports its own.
  */
 export function nativeContextEstimate(
   qwen35: typeof estimateQwen35ContextWindow = estimateQwen35ContextWindow,
@@ -1136,6 +1136,7 @@ export function nativeContextEstimate(
 ): NonNullable<InferenceHostOptions['estimateContextWindow']> {
   return async (path, modelType, options) => {
     if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe') return qwen35(path, modelType, options);
+    if (modelType === 'nemochonk') return null;
     if (modelType !== 'qwen4_exp') return null;
     const qwen4Options: Qwen4ExpLoadOptions = {
       ...filterFamilyLoadOptions('qwen4_exp', options),

@@ -456,7 +456,8 @@ mod run_decode_loop_tests {
         let mut step = MockStep::new(vec![1, THINK_END, 3, 4, EOS], 7);
 
         let tokenizer = tiny_tokenizer();
-        let mut decode_stream = tokenizer.decode_stream(true);
+        let mut decode_stream =
+            mlx_core::tokenizer::Qwen3DecodeStream::Hf(tokenizer.decode_stream(true));
         let sink = RecSink {
             chunks: Mutex::new(Vec::new()),
         };
@@ -497,7 +498,7 @@ mod run_decode_loop_tests {
                 callback: &sink,
                 cancelled: &cancelled,
                 decode_stream: &mut decode_stream,
-                tokenizer: &tokenizer,
+                tokenizer: (&tokenizer).into(),
                 streamed_text_len: &mut streamed_text_len,
                 last_is_reasoning: &mut last_is_reasoning,
                 emitter: &mut emitter,
@@ -545,7 +546,8 @@ mod run_decode_loop_tests {
         let mut step = MockStep::new(vec![1, THINK_END, 3, EOS], 7);
 
         let tokenizer = tiny_tokenizer();
-        let mut decode_stream = tokenizer.decode_stream(true);
+        let mut decode_stream =
+            mlx_core::tokenizer::Qwen3DecodeStream::Hf(tokenizer.decode_stream(true));
         let sink = RecSink {
             chunks: Mutex::new(Vec::new()),
         };
@@ -586,7 +588,7 @@ mod run_decode_loop_tests {
                 callback: &sink,
                 cancelled: &cancelled,
                 decode_stream: &mut decode_stream,
-                tokenizer: &tokenizer,
+                tokenizer: (&tokenizer).into(),
                 streamed_text_len: &mut streamed_text_len,
                 last_is_reasoning: &mut last_is_reasoning,
                 emitter: &mut emitter,
@@ -705,7 +707,8 @@ mod run_decode_loop_tests {
         };
 
         let tokenizer = tiny_tokenizer();
-        let mut decode_stream = tokenizer.decode_stream(true);
+        let mut decode_stream =
+            mlx_core::tokenizer::Qwen3DecodeStream::Hf(tokenizer.decode_stream(true));
         let sink = RecSink {
             chunks: Mutex::new(Vec::new()),
         };
@@ -746,7 +749,7 @@ mod run_decode_loop_tests {
                 callback: &sink,
                 cancelled: &cancelled,
                 decode_stream: &mut decode_stream,
-                tokenizer: &tokenizer,
+                tokenizer: (&tokenizer).into(),
                 streamed_text_len: &mut streamed_text_len,
                 last_is_reasoning: &mut last_is_reasoning,
                 emitter: &mut emitter,
@@ -879,7 +882,8 @@ mod run_decode_loop_tests {
         cancelled_pre_set: bool,
     ) -> (Vec<u32>, String, Vec<ChatStreamChunk>) {
         let tokenizer = tiny_tokenizer();
-        let mut decode_stream = tokenizer.decode_stream(true);
+        let mut decode_stream =
+            mlx_core::tokenizer::Qwen3DecodeStream::Hf(tokenizer.decode_stream(true));
         let sink = RecSink {
             chunks: Mutex::new(Vec::new()),
         };
@@ -920,7 +924,7 @@ mod run_decode_loop_tests {
                 callback: &sink,
                 cancelled: &cancelled,
                 decode_stream: &mut decode_stream,
-                tokenizer: &tokenizer,
+                tokenizer: (&tokenizer).into(),
                 streamed_text_len: &mut streamed_text_len,
                 last_is_reasoning: &mut last_is_reasoning,
                 emitter,
@@ -1719,7 +1723,8 @@ mod run_decode_loop_tests {
         let mut tracker = ReasoningTracker::new(false, None, &[]);
         let mut step = CyclingStep { forward_calls: 0 };
         let tokenizer = tiny_tokenizer();
-        let mut decode_stream = tokenizer.decode_stream(true);
+        let mut decode_stream =
+            mlx_core::tokenizer::Qwen3DecodeStream::Hf(tokenizer.decode_stream(true));
         let sink = StopAtSink {
             handle: &plumbing.handle,
             deltas: Mutex::new(0),
@@ -1758,7 +1763,7 @@ mod run_decode_loop_tests {
                 callback: &sink,
                 cancelled,
                 decode_stream: &mut decode_stream,
-                tokenizer: &tokenizer,
+                tokenizer: (&tokenizer).into(),
                 streamed_text_len: &mut streamed_text_len,
                 last_is_reasoning: &mut last_is_reasoning,
                 emitter: &mut emitter,

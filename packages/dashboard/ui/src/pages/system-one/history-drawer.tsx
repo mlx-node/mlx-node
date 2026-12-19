@@ -8,6 +8,7 @@ import { Button } from '../../components/arc/button/button';
 import { Drawer, DrawerContent } from '../../components/arc/drawer/drawer';
 import { EmptyState } from '../../components/arc/empty-state/empty-state';
 import { formatCount, formatDuration, formatPercent, formatRelativeTime } from '../../lib/format';
+import { parseModelDisplay } from '../../lib/model-display';
 import { formatAnswerSummary, isPlainObject } from '../../lib/system-one';
 import type { SystemOneHistoryEntry } from '../../lib/types';
 import styles from './system-one.module.css';
@@ -143,13 +144,13 @@ export function HistoryDrawer({
                   <Badge size="sm" color="sky">
                     Run A
                   </Badge>
-                  <span className="truncate font-mono text-caption">{compared[0].model}</span>
+                  <span className="truncate font-mono text-caption">{parseModelDisplay(compared[0].model).name}</span>
                 </div>
                 <div className={styles.compareRunTag}>
                   <Badge size="sm" color="violet">
                     Run B
                   </Badge>
-                  <span className="truncate font-mono text-caption">{compared[1].model}</span>
+                  <span className="truncate font-mono text-caption">{parseModelDisplay(compared[1].model).name}</span>
                 </div>
               </div>
               {diffRows.length === 0 ? (
@@ -224,6 +225,7 @@ export function HistoryDrawer({
               {history.map((entry) => {
                 const checked = selectedIds.includes(entry.id);
                 const slot = selectedIds.indexOf(entry.id);
+                const displayModel = parseModelDisplay(entry.model).name;
                 return (
                   <div key={entry.id} className={styles.historyRow} data-selected={checked ? 'true' : undefined}>
                     <label className={styles.historyCheck}>
@@ -236,8 +238,8 @@ export function HistoryDrawer({
                     </label>
                     <div className={styles.historyInfo}>
                       <div className={styles.historyHead}>
-                        <span className="truncate font-mono text-body font-medium text-foreground" title={entry.model}>
-                          {entry.model}
+                        <span className="truncate font-mono text-body font-medium text-foreground" title={displayModel}>
+                          {displayModel}
                         </span>
                         <Badge size="sm" outline>
                           {entry.mode}

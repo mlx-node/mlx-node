@@ -279,6 +279,8 @@ export interface CreateConversationInput {
   plan?: boolean;
   /** The thinking level the conversation starts with; absent: the model's default. */
   thinking?: ThinkingLevel;
+  /** Start this conversation with opt-in `/perf-metrics` profiling already on. */
+  perfMetrics?: boolean;
 }
 
 export const PLAN_WORK_ONLY = 'Field "plan" is only accepted in Work mode.';
@@ -298,6 +300,7 @@ export function createConversationInput(body: unknown): CreateConversationInput 
       attachments: 'array',
       plan: 'boolean',
       thinking: 'string',
+      perfMetrics: 'boolean',
     },
     ['mode', 'text'],
   );
@@ -314,6 +317,7 @@ export function createConversationInput(body: unknown): CreateConversationInput 
   const input: CreateConversationInput = { mode, text: checkText(record.text as string) };
   if (record.plan !== undefined) input.plan = record.plan as boolean;
   if (record.thinking !== undefined) input.thinking = checkThinking(record.thinking);
+  if (record.perfMetrics !== undefined) input.perfMetrics = record.perfMetrics as boolean;
   if (record.modelId !== undefined) input.modelId = checkModelId(record.modelId as string);
   if (record.cwd !== undefined) {
     const cwd = record.cwd as string;

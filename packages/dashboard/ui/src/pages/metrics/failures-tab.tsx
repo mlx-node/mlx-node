@@ -11,6 +11,7 @@ import { StatGroup, StatTile } from '../../components/arc-x/stat-tile/stat-tile'
 import SegmentedControl, { type Segment } from '../../components/arc/segmented-control/segmented-control';
 import { formatClock, formatCount, formatDay, formatDuration, formatNumber, formatRate } from '../../lib/format';
 import { bucketWord, errorKindText, failPhaseText, failureLabel, versusText } from '../../lib/metrics-view';
+import { parseModelDisplay } from '../../lib/model-display';
 import { OUTCOME_SERIES } from '../../lib/series';
 import { pivotMeasures } from '../../lib/timeseries';
 import type { MetricsSummary, MetricsTimeseries, MetricsTotals, MetricsTurns, TurnRow } from '../../lib/types';
@@ -108,7 +109,13 @@ export function FailuresTab(): ReactElement {
       id: 'model',
       header: 'Model',
       width: '36%',
-      cell: (row) => <ModelBadge name={row.model} size="sm" />,
+      cell: (row) => (
+        <ModelBadge
+          name={row.model}
+          size="sm"
+          to={parseModelDisplay(row.model).preview ? scope.urlWith({ turn: row.traceId }) : undefined}
+        />
+      ),
       truncate: true,
     },
     {

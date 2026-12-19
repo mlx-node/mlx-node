@@ -4,6 +4,7 @@ import type { ChartSeries } from '../components/arc-x/chart/types';
 
 export const SERIES_A = 'var(--model-1)';
 export const SERIES_B = 'var(--model-2)';
+export const SERIES_C = 'var(--model-3)';
 export const SERIES_REF: Pick<ChartSeries, 'color' | 'pattern'> = { color: 'var(--model-other)', pattern: 'alt' };
 
 /** Stack order, bottom first: cached, input, output, reasoning. */

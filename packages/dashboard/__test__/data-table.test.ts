@@ -4,8 +4,8 @@
 
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import {
   DataTable,
@@ -603,6 +603,204 @@ describe('DataTable', () => {
       expect(link.getAttribute('title')).toBe('a note');
     } finally {
       Reflect.deleteProperty(document, 'elementsFromPoint');
+    }
+  });
+
+  it('lifts only rowLink preview triggers and native interactive controls above the row link overlay', () => {
+    const rules = cssRules('components/arc-x/data-table/data-table.module.css');
+    expect(cssValue(rules, '.rowLink [data-preview-trigger]', 'position')).toBe('relative');
+    expect(cssValue(rules, '.rowLink [data-preview-trigger]', 'z-index')).toBe('1');
+    expect(cssValue(rules, ".cell :is(button, a:not(.rowLink), input, [role='button'])", 'position')).toBe('relative');
+    expect(cssValue(rules, ".cell :is(button, a:not(.rowLink), input, [role='button'])", 'z-index')).toBe('1');
+    expect(cssValue(rules, '.cell [data-preview-trigger]', 'z-index')).toBeUndefined();
+  });
+
+  it('renders a native <a> for a column 1+ preview ModelBadge with to={rowTo(row)}: hovers for preview card, navigates with 1 bubbling click, and preserves native link gestures', () => {
+    vi.useFakeTimers();
+    try {
+      interface TurnItem {
+        id: string;
+        when: string;
+        model: string;
+      }
+      function TurnPage(): ReactElement {
+        const { id } = useParams();
+        return createElement('h1', null, `Turn ${id ?? ''}`);
+      }
+      const turnHref = (row: TurnItem): string => `/turns/${row.id}`;
+      const columns: readonly DataColumn<TurnItem>[] = [
+        { id: 'when', header: 'When', cell: (row) => row.when },
+        {
+          id: 'model',
+          header: 'Model',
+          cell: (row) => createElement(ModelBadge, { name: row.model, to: turnHref(row) }),
+        },
+      ];
+      const rows: readonly TurnItem[] = [
+        { id: 't1', when: '1m ago', model: 'mistralai-nemochonk-nano-95b-a7b-preview' },
+        { id: 't2', when: '2m ago', model: 'mistralai-nemochonk-nano-95b-a7b-preview' },
+      ];
+      const container = mount(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ['/'] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, {
+              path: '/',
+              element: createElement(DataTable<TurnItem>, {
+                caption: 'Latest turns',
+                columns,
+                rows,
+                rowKey: (row) => row.id,
+                rowTo: turnHref,
+              }),
+            }),
+            createElement(Route, { path: '/turns/:id', element: createElement(TurnPage) }),
+          ),
+        ),
+      );
+
+      const [firstRow, secondRow] = bodyRows(container);
+      const rowLink = firstRow!.querySelector<HTMLAnchorElement>('a[data-row-link]')!;
+      const trigger = firstRow!.cells[1]!.querySelector<HTMLElement>('[data-preview-trigger]')!;
+      expect(trigger).not.toBeNull();
+      expect(trigger.tagName).toBe('A');
+      expect(trigger.getAttribute('href')).toBe('/turns/t1');
+      expect(trigger.closest('[data-row-link]')).toBeNull();
+      expect(trigger.textContent).toBe('Nemochonk-nano');
+
+      const icon = trigger.querySelector('[data-preview-icon]')!;
+      expect(icon).not.toBeNull();
+      // Both label and flask icon sit inside the native <a> so middle-click and right-click context menu resolve to the link.
+      expect(icon.closest('a[href]')).toBe(trigger);
+
+      // Modified / non-primary gestures on the badge link stay native (no in-app router hijack on meta+click).
+      const secondTrigger = secondRow!.cells[1]!.querySelector<HTMLAnchorElement>('[data-preview-trigger]')!;
+      const secondIcon = secondTrigger.querySelector('[data-preview-icon]')!;
+      expect(secondTrigger.tagName).toBe('A');
+      expect(secondTrigger.getAttribute('href')).toBe('/turns/t2');
+      let modifiedDefaultPrevented = false;
+      secondTrigger.addEventListener('click', (event) => {
+        modifiedDefaultPrevented = event.defaultPrevented;
+        event.preventDefault();
+      });
+      act(() => {
+        secondIcon.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, metaKey: true }),
+        );
+      });
+      expect(modifiedDefaultPrevented).toBe(false);
+      expect(container.textContent).not.toContain('Turn t2');
+
+      let bubblingClicks = 0;
+      let rowLinkClicks = 0;
+      firstRow!.addEventListener('click', () => {
+        bubblingClicks += 1;
+      });
+      rowLink.addEventListener('click', () => {
+        rowLinkClicks += 1;
+      });
+
+      // Hovering the column-1 preview badge opens its preview HoverCard.
+      act(() => {
+        trigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+        vi.advanceTimersByTime(300);
+      });
+      const tooltip = document.body.querySelector<HTMLElement>('[role="tooltip"]');
+      expect(tooltip).not.toBeNull();
+      expect(tooltip!.textContent).toContain('Preview');
+      expect(tooltip!.textContent).toContain('mistralai-nemochonk-nano-95b-a7b-preview');
+
+      // Primary click closes the hover card and navigates directly via the native <a> with exactly 1 bubbling click.
+      act(() => {
+        icon.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(bubblingClicks).toBe(1);
+      expect(rowLinkClicks).toBe(0);
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+      expect(container.textContent).toBe('Turn t1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hovers and clicks a column 0 preview ModelBadge inside rowLink cleanly with 1 bubbling click', () => {
+    vi.useFakeTimers();
+    try {
+      interface ModelItem {
+        id: string;
+        model: string;
+      }
+      function ModelPage(): ReactElement {
+        const { id } = useParams();
+        return createElement('h1', null, `Model ${id ?? ''}`);
+      }
+      const columns: readonly DataColumn<ModelItem>[] = [
+        { id: 'model', header: 'Model', cell: (row) => createElement(ModelBadge, { name: row.model }) },
+        { id: 'size', header: 'Size', cell: () => '59 GB' },
+      ];
+      const rows: readonly ModelItem[] = [{ id: 'm1', model: 'mistralai-nemochonk-nano-95b-a7b-preview' }];
+      const container = mount(
+        createElement(
+          MemoryRouter,
+          { initialEntries: ['/'] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, {
+              path: '/',
+              element: createElement(DataTable<ModelItem>, {
+                caption: 'Local models',
+                columns,
+                rows,
+                rowKey: (row) => row.id,
+                rowTo: (row) => `/models/${row.id}`,
+              }),
+            }),
+            createElement(Route, { path: '/models/:id', element: createElement(ModelPage) }),
+          ),
+        ),
+      );
+
+      const row = bodyRows(container)[0]!;
+      const link = row.querySelector<HTMLAnchorElement>('a[data-row-link]')!;
+      const trigger = row.cells[0]!.querySelector<HTMLElement>('[data-preview-trigger]')!;
+      expect(trigger.tagName).toBe('SPAN');
+      expect(trigger.closest('a[href]')).toBe(link);
+      expect(trigger.closest('[data-row-link]')).toBe(link);
+
+      let bubblingClicks = 0;
+      let linkClicks = 0;
+      row.addEventListener('click', () => {
+        bubblingClicks += 1;
+      });
+      link.addEventListener('click', () => {
+        linkClicks += 1;
+      });
+
+      // Hovering opens the preview HoverCard.
+      act(() => {
+        trigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+        vi.advanceTimersByTime(300);
+      });
+      const tooltip = document.body.querySelector<HTMLElement>('[role="tooltip"]');
+      expect(tooltip).not.toBeNull();
+      expect(tooltip!.textContent).toContain('Preview');
+      expect(tooltip!.textContent).toContain('mistralai-nemochonk-nano-95b-a7b-preview');
+
+      const icon = trigger.querySelector('[data-preview-icon]')!;
+      expect(icon.closest('a[href]')).toBe(link);
+      act(() => {
+        icon.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(bubblingClicks).toBe(1);
+      expect(linkClicks).toBe(1);
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+      expect(container.textContent).toBe('Model m1');
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

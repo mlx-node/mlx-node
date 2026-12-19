@@ -618,6 +618,12 @@ pub(crate) const DEFAULT_DECODE_SHARE: f64 = 0.5;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub const DEFAULT_DECODE_SHARE: f64 = 0.5;
+/// Cap on effective decode share when scaled by active decoding lane count.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const MAX_SCALED_DECODE_SHARE: f64 = 1.25;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub const MAX_SCALED_DECODE_SHARE: f64 = 1.25;
 /// The wall a contended prefill pass aims at: about one decode step, so a
 /// stream's gap is at most a decode step and a pass.
 #[cfg(not(feature = "test-hooks"))]
@@ -663,6 +669,11 @@ enum PrefillUnit {
         pair_bound: u64,
         measured: Option<MeasuredUnit>,
         decode_share: f64,
+        /// Additional decode share accrued per extra active decoding lane
+        /// beyond the first (default `0.0`: flat `decode_share`).
+        decode_share_per_extra_lane: f64,
+        /// Target wall (ms) for each contended prefill pass (`StepPlan::prefill_pass_ms`).
+        prefill_pass_ms: u32,
         /// Splash `decodeDebtMilliseconds_`.
         decode_debt_ms: f64,
         /// The wall of the last step's decode rows.
@@ -1245,6 +1256,8 @@ pub enum SchedulerAction<P, Exclusive, Barrier> {
         planned: Vec<SeqId>,
         /// The step's prefill-phase wall (`StepResult`).
         prefill_wall_micros: u64,
+        /// The step's decode-phase wall (`StepResult`).
+        decode_wall_micros: u64,
     },
 }
 
@@ -1329,9 +1342,42 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             ),
             measured: None,
             decode_share: config.decode_share,
+            decode_share_per_extra_lane: 0.0,
+            prefill_pass_ms: PREFILL_PASS_MS,
             decode_debt_ms: 0.0,
             last_decode_ms: 0.0,
         };
+        self
+    }
+
+    /// Scales effective `decode_share` by `per_extra_lane` for each additional
+    /// active decoding lane beyond the first, capped at
+    /// [`MAX_SCALED_DECODE_SHARE`] (or `decode_share` if already higher).
+    /// Non-finite or non-positive values clamp to `0.0` (flat `decode_share`).
+    pub fn with_decode_share_per_extra_lane(mut self, per_extra_lane: f64) -> Self {
+        if let PrefillUnit::Measured {
+            decode_share_per_extra_lane,
+            ..
+        } = &mut self.prefill
+        {
+            *decode_share_per_extra_lane = if per_extra_lane.is_finite() && per_extra_lane > 0.0 {
+                per_extra_lane
+            } else {
+                0.0
+            };
+        }
+        self
+    }
+
+    /// Sets the target wall (in milliseconds) for contended prefill passes
+    /// (at least 1 ms; defaults to [`PREFILL_PASS_MS`]).
+    pub fn with_prefill_pass_ms(mut self, pass_ms: u32) -> Self {
+        if let PrefillUnit::Measured {
+            prefill_pass_ms, ..
+        } = &mut self.prefill
+        {
+            *prefill_pass_ms = pass_ms.max(1);
+        }
         self
     }
 
@@ -2278,7 +2324,13 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             && rows.iter().any(|row| !row.cancel_snapshot);
         if !owed && let Some(unit) = unit {
             if unit.passes {
-                prefill_pass_ms = Some(PREFILL_PASS_MS);
+                let target_ms = match self.prefill {
+                    PrefillUnit::Measured {
+                        prefill_pass_ms, ..
+                    } => prefill_pass_ms,
+                    PrefillUnit::Fixed { .. } => PREFILL_PASS_MS,
+                };
+                prefill_pass_ms = Some(target_ms);
             }
             if unit.leader_cut {
                 leader_cut = unit.lanes.first().map(|(lane, _)| lane.seq_id);
@@ -2951,6 +3003,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         Ok(SchedulerAction::Stepped {
             planned: plan.rows.iter().map(|row| row.seq_id).collect(),
             prefill_wall_micros,
+            decode_wall_micros,
             #[cfg(any(test, feature = "test-hooks"))]
             plan,
             completed,
@@ -2970,13 +3023,14 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             .map(|turn| turn.seq_id)
     }
 
-    /// Splash `Scheduler::commit`'s overtakes and `complete`'s measure,
-    /// counters and decode-debt work-off, over the unit's rows that ran: a
-    /// blocked, denied or cancelled row is one the unit ran without, and a
-    /// row that ran untimed sizes nothing. A lane refused its row is passed
-    /// over as Splash's replan leaves it (`Engine::tick` commits with the
-    /// excluded lanes less the refused). Whether a prefill row ran.
-    fn observe_prefill_unit(&mut self, plan: &StepPlan, result: &StepResult) -> bool {
+    /// Splash `Scheduler::commit`'s overtakes and `complete`'s measure and
+    /// counters over the unit's rows that ran: a blocked, denied or cancelled
+    /// row is one the unit ran without, and a row that ran untimed sizes
+    /// nothing. A lane refused its row is passed over as Splash's replan
+    /// leaves it (`Engine::tick` commits with the excluded lanes less the
+    /// refused). Returns `(prefill_ran, decode_ran)` so `settle_prefill_unit`
+    /// can apply the step's net decode-debt update before clamping.
+    fn observe_prefill_unit(&mut self, plan: &StepPlan, result: &StepResult) -> (bool, bool) {
         // A unit that earlier passes started ends here with only part of
         // its wall: it sizes nothing.
         let resumed = plan.rows.iter().any(|planned| {
@@ -2988,12 +3042,11 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         });
         let PrefillUnit::Measured {
             measured,
-            decode_debt_ms,
             last_decode_ms,
             ..
         } = &mut self.prefill
         else {
-            return false;
+            return (false, false);
         };
         let mut served: Vec<SeqId> = Vec::new();
         let mut cancelled: Vec<SeqId> = Vec::new();
@@ -3030,9 +3083,8 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 u64::from(planned.num_tokens),
             );
         }
-        if decoded > 0 && result.decode_wall_micros > 0 {
-            *decode_debt_ms =
-                (*decode_debt_ms - result.decode_wall_micros as f64 / 1000.0).max(0.0);
+        let decode_ran = decoded > 0 && result.decode_wall_micros > 0;
+        if decode_ran {
             *last_decode_ms = result.decode_wall_micros as f64 / 1000.0;
         }
         if rows > 0
@@ -3081,7 +3133,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             .map(|turn| turn.arrival_order)
             .max()
         else {
-            return passed;
+            return (passed, decode_ran);
         };
         self.youngest_served = Some(youngest);
         let excluded = &self.plan_excluded;
@@ -3102,16 +3154,23 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 turn.overtaken += 1;
             }
         }
-        true
+        (true, decode_ran)
     }
 
     /// Splash `Scheduler::complete` after progress: a prefill unit owes the
     /// lanes that decode beside it now (those it finished included, none it
-    /// was planned without) its decode share of its wall; then the stale
-    /// debt drops.
-    fn settle_prefill_unit(&mut self, prefill_ran: bool, prefill_wall_micros: u64) {
+    /// was planned without) its decode share of its wall, offset by any
+    /// decode phase that ran in the same step before clamping to zero; then
+    /// the stale debt drops.
+    fn settle_prefill_unit(
+        &mut self,
+        prefill_ran: bool,
+        prefill_wall_micros: u64,
+        decode_wall_micros: u64,
+    ) {
         let PrefillUnit::Measured {
             decode_share,
+            decode_share_per_extra_lane,
             decode_debt_ms,
             ..
         } = &mut self.prefill
@@ -3119,15 +3178,38 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             return;
         };
         let excluded = &self.plan_excluded;
-        let owes = self.running.iter().any(|turn| {
-            turn.status == TurnStatus::Running
-                && turn.num_computed_tokens >= turn.prompt_tokens
-                && !turn.cancel_snapshot
-                && !turn.stream_paused
-                && !excluded.contains(&turn.seq_id)
-        });
-        if prefill_ran && prefill_wall_micros > 0 && owes && *decode_share > 0.0 {
-            *decode_debt_ms += *decode_share * prefill_wall_micros as f64 / 1000.0;
+        let active_decoders = self
+            .running
+            .iter()
+            .filter(|turn| {
+                turn.status == TurnStatus::Running
+                    && turn.num_computed_tokens >= turn.prompt_tokens
+                    && !turn.cancel_snapshot
+                    && !turn.stream_paused
+                    && !excluded.contains(&turn.seq_id)
+            })
+            .count();
+        let eff_share =
+            if active_decoders > 1 && *decode_share > 0.0 && *decode_share_per_extra_lane > 0.0 {
+                let cap = MAX_SCALED_DECODE_SHARE.max(*decode_share);
+                (*decode_share + *decode_share_per_extra_lane * ((active_decoders - 1) as f64))
+                    .min(cap)
+            } else {
+                *decode_share
+            };
+        let accrued_ms =
+            if prefill_ran && prefill_wall_micros > 0 && active_decoders > 0 && eff_share > 0.0 {
+                eff_share * prefill_wall_micros as f64 / 1000.0
+            } else {
+                0.0
+            };
+        let paid_ms = if decode_wall_micros > 0 {
+            decode_wall_micros as f64 / 1000.0
+        } else {
+            0.0
+        };
+        if accrued_ms > 0.0 || paid_ms > 0.0 {
+            *decode_debt_ms = (*decode_debt_ms + accrued_ms - paid_ms).max(0.0);
         }
         self.drop_stale_decode_debt();
     }
@@ -3278,10 +3360,15 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 ));
             }
         }
-        let prefill_ran = self.observe_prefill_unit(plan, &result);
+        let (prefill_ran, decode_ran) = self.observe_prefill_unit(plan, &result);
         let prefill_debt_micros = result
             .prefill_wall_micros
             .saturating_sub(result.prefill_io_wait_micros);
+        let decode_wall_micros = if decode_ran {
+            result.decode_wall_micros
+        } else {
+            0
+        };
         for (planned, output) in plan.rows.iter().zip(result.rows) {
             let turn = self
                 .running
@@ -3337,7 +3424,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     .saturating_add(output.prefill_micros);
             }
         }
-        self.settle_prefill_unit(prefill_ran, prefill_debt_micros);
+        self.settle_prefill_unit(prefill_ran, prefill_debt_micros, decode_wall_micros);
         Ok(())
     }
 }

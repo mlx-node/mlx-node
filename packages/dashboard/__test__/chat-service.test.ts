@@ -66,7 +66,7 @@ import {
   type FakeService,
   type Json,
 } from './helpers/chat-fake.js';
-import { UNLOAD_PATH } from './helpers/fake-engine.js';
+import { PERF_METRICS_PATH, UNLOAD_PATH } from './helpers/fake-engine.js';
 import { live, liveModel, liveTurn, process as liveProcess } from './helpers/observability-fixtures.js';
 import { runView } from './helpers/run-views.js';
 
@@ -3914,4 +3914,33 @@ describe('Chat service — Work without a folder', () => {
       });
     }, 30_000);
   });
+});
+
+describe('Chat service — perf metrics before the first turn', () => {
+  it('create with perfMetrics arms the session, engine and composer file before the first turn', async () => {
+    const fake = fakeService('chat-basic');
+    try {
+      const svc = fake.service;
+      const created = await svc.create({ mode: 'chat', text: 'hi', perfMetrics: true });
+      const id = created.conversation.id;
+      expect(created.conversation.perfMetrics).toBe(true);
+      const page = new Page(svc, id);
+      await until(() => page.ends().length === 1, 5_000);
+
+      const engine = await fake.engine();
+      const armed = engine.requests
+        .filter((request) => request.method === 'POST' && request.path === PERF_METRICS_PATH)
+        .filter((request) => {
+          const body = JSON.parse(request.body) as { enabled?: boolean; sessionIds?: string[] };
+          return body.enabled === true && body.sessionIds?.includes(id) === true;
+        });
+      expect(armed).not.toHaveLength(0);
+
+      const composer = JSON.parse(readFileSync(join(fake.paths.composer, `${id}.json`), 'utf8')) as Json;
+      expect(composer).toEqual({ queue: [], perfMetrics: true });
+      page.detach();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
 });

@@ -569,6 +569,60 @@ describe('deleteLocalModel', () => {
     expect(() => deleteLocalModel(modelsDir, 'README.md')).toThrow('not a model checkpoint');
     expect(existsSync(join(modelsDir, 'README.md'))).toBe(true);
   });
+
+  it('refuses to delete unrelated dirs with bogus params.json + tekken.json while allowing genuine native NemoChonk checkpoints', () => {
+    const emptyFiles = join(modelsDir, 'decoy-empty');
+    mkdirSync(emptyFiles, { recursive: true });
+    writeFileSync(join(emptyFiles, 'params.json'), '');
+    writeFileSync(join(emptyFiles, 'tekken.json'), '');
+    writeFileSync(join(emptyFiles, 'important.txt'), 'keep me');
+
+    const nonNemoChonk = join(modelsDir, 'decoy-non-nemochonk');
+    mkdirSync(nonNemoChonk, { recursive: true });
+    writeFileSync(join(nonNemoChonk, 'params.json'), JSON.stringify({ dim: 4096, n_layers: 32 }));
+    writeFileSync(join(nonNemoChonk, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+    writeFileSync(join(nonNemoChonk, 'consolidated.safetensors'), Buffer.alloc(64));
+    writeFileSync(join(nonNemoChonk, 'important.txt'), 'keep me');
+
+    const subdirs = join(modelsDir, 'decoy-subdirs');
+    mkdirSync(join(subdirs, 'params.json'), { recursive: true });
+    mkdirSync(join(subdirs, 'tekken.json'), { recursive: true });
+    writeFileSync(join(subdirs, 'important.txt'), 'keep me');
+
+    const nemoParams = JSON.stringify({
+      dim: 3072,
+      n_layers: 72,
+      max_seq_len: 524_288,
+      hybrid_layer_pattern: 'M-M*E',
+      gdp: { n_qk_heads: 24 },
+    });
+
+    const weightless = join(modelsDir, 'decoy-weightless');
+    mkdirSync(weightless, { recursive: true });
+    writeFileSync(join(weightless, 'params.json'), nemoParams);
+    writeFileSync(join(weightless, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+    writeFileSync(join(weightless, 'important.txt'), 'keep me');
+
+    for (const [name, dir] of [
+      ['decoy-empty', emptyFiles],
+      ['decoy-non-nemochonk', nonNemoChonk],
+      ['decoy-subdirs', subdirs],
+      ['decoy-weightless', weightless],
+    ] as const) {
+      expect(() => deleteLocalModel(modelsDir, name), name).toThrow('not a model checkpoint');
+      expect(existsSync(dir), name).toBe(true);
+      expect(readFileSync(join(dir, 'important.txt'), 'utf-8'), name).toBe('keep me');
+    }
+
+    const genuine = join(modelsDir, 'genuine-nemochonk');
+    mkdirSync(genuine, { recursive: true });
+    writeFileSync(join(genuine, 'params.json'), nemoParams);
+    writeFileSync(join(genuine, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+    writeFileSync(join(genuine, 'consolidated.safetensors'), Buffer.alloc(64));
+
+    deleteLocalModel(modelsDir, 'genuine-nemochonk');
+    expect(existsSync(genuine)).toBe(false);
+  });
 });
 
 describe('isModelInstalled', () => {
@@ -2559,4 +2613,282 @@ describe('catalog blocker: what is in the way, measured without following or ope
       contextWindow: 262144,
     });
   });
+
+  it('discovers complete native Mistral/NemoChonk installs without config.json and rejects incomplete ones (3B-TS-2)', async () => {
+    const NEMO_PARAMS = JSON.stringify({
+      dim: 3072,
+      n_layers: 72,
+      max_position_embeddings: 1_048_576,
+      hybrid_layer_pattern: 'M-M*E',
+      gdp: { n_qk_heads: 24, n_v_heads: 24, qk_head_dim: 128, v_head_dim: 64 },
+      moe: { experts_fake_quant: 'mxfp4', num_experts: 512 },
+      vision_encoder: { hidden_size: 2048, patch_size: 14, spatial_merge_size: 2, max_image_size: 1540 },
+      quantization: { qformat_weight: 'fp8_e4m3', use_ue8m0_for_qscales: true, block_size_in: 32 },
+      converted: { PackMxfp4RoutedExperts: true },
+    });
+    const INDEX = JSON.stringify({
+      weight_map: {
+        'tok_embeddings.weight': 'consolidated-00001-of-00002.safetensors',
+        'output.weight': 'consolidated-00002-of-00002.safetensors',
+      },
+    });
+    const plant = (name: string, files: Record<string, string | Buffer>): string => {
+      const dir = join(modelsDir, name);
+      for (const [rel, body] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), body);
+      }
+      return dir;
+    };
+
+    const indexedDir = plant('nemochonk-indexed', {
+      'params.json': NEMO_PARAMS,
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'consolidated.safetensors.index.json': INDEX,
+      'consolidated-00001-of-00002.safetensors': Buffer.alloc(64),
+      'consolidated-00002-of-00002.safetensors': Buffer.alloc(64),
+      [DOWNLOAD_COMPLETE_MARKER]: JSON.stringify({
+        repo: 'mistralai/NemoChonk-Nano',
+        revision: 'a'.repeat(40),
+        files: [
+          'consolidated-00001-of-00002.safetensors',
+          'consolidated-00002-of-00002.safetensors',
+          'consolidated.safetensors.index.json',
+          'params.json',
+          'tekken.json',
+        ],
+        scope: 'full',
+        completedAt: '2026-12-18T00:00:00.000Z',
+      }),
+    });
+
+    const singleDir = plant('nemochonk-single', {
+      'params.json': JSON.stringify({
+        dim: 3072,
+        n_layers: 72,
+        max_seq_len: 524_288,
+        hybrid_layer_pattern: 'M-M*E',
+        gdp: { n_qk_heads: 24 },
+      }),
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'consolidated.safetensors': Buffer.alloc(64),
+    });
+
+    // Incomplete installs: missing shard 2, missing tekken.json, empty tekken.json, weightless, non-NemoChonk params.
+    const missingShardDir = plant('nemochonk-missing-shard', {
+      'params.json': NEMO_PARAMS,
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'consolidated.safetensors.index.json': INDEX,
+      'consolidated-00001-of-00002.safetensors': Buffer.alloc(64),
+    });
+    const missingTekkenDir = plant('nemochonk-missing-tekken', {
+      'params.json': NEMO_PARAMS,
+      'consolidated.safetensors': Buffer.alloc(64),
+    });
+    const emptyTekkenDir = plant('nemochonk-empty-tekken', {
+      'params.json': NEMO_PARAMS,
+      'tekken.json': '',
+      'consolidated.safetensors': Buffer.alloc(64),
+    });
+    const weightlessDir = plant('nemochonk-weightless', {
+      'params.json': NEMO_PARAMS,
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+    });
+    const hfMissingTekkenDir = plant('nemochonk-hf-no-tekken', {
+      'config.json': JSON.stringify({ model_type: 'nemochonk' }),
+      'model.safetensors': Buffer.alloc(64),
+    });
+    const unrelatedParamsDir = plant('unrelated-params', {
+      'params.json': JSON.stringify({ dim: 4096, n_layers: 32 }),
+      'tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'consolidated.safetensors': Buffer.alloc(64),
+    });
+
+    expect(isModelPresent(indexedDir)).toBe(true);
+    expect(isModelInstalled(indexedDir)).toBe(true);
+    expect(catalogFolderModel(indexedDir, 'nemochonk-indexed', undefined, false)).toEqual({
+      configless: false,
+      builds: [],
+    });
+
+    expect(isModelPresent(singleDir)).toBe(true);
+    expect(isModelInstalled(singleDir)).toBe(false); // no marker
+
+    for (const broken of [
+      missingShardDir,
+      missingTekkenDir,
+      emptyTekkenDir,
+      weightlessDir,
+      hfMissingTekkenDir,
+      unrelatedParamsDir,
+    ]) {
+      expect(isModelPresent(broken), broken).toBe(false);
+    }
+
+    const body = await handleModels({
+      modelsDir,
+      tracesDir: '',
+      runtimeDir: '',
+      cacheRoot: undefined,
+      prefixCacheRoot: undefined,
+    });
+    const byName = Object.fromEntries(body.models.map((m) => [m.name, m]));
+
+    expect(byName['nemochonk-indexed']).toMatchObject({
+      modelType: 'nemochonk',
+      quant: 'mxfp4-mxfp8',
+      contextWindow: 1_048_576,
+      servedIds: ['nemochonk-indexed'],
+    });
+    expect(byName['nemochonk-single']).toMatchObject({
+      modelType: 'nemochonk',
+      quant: null,
+      contextWindow: 524_288,
+      servedIds: ['nemochonk-single'],
+    });
+
+    // No warnings for complete native NemoChonk installs.
+    expect(body.warnings.some((w) => w.includes('nemochonk-indexed'))).toBe(false);
+    expect(body.warnings.some((w) => w.includes('nemochonk-single'))).toBe(false);
+
+    // Incomplete native NemoChonk folders must NOT be listed in models.
+    for (const omitted of [
+      'nemochonk-missing-shard',
+      'nemochonk-missing-tekken',
+      'nemochonk-empty-tekken',
+      'nemochonk-weightless',
+      'unrelated-params',
+    ]) {
+      expect(byName[omitted], omitted).toBeUndefined();
+    }
+
+    // Native NemoChonk directories are deletable through deleteLocalModel.
+    deleteLocalModel(modelsDir, 'nemochonk-single');
+    expect(existsSync(singleDir)).toBe(false);
+
+    // Non-blocking FIFO guard for native params.json / tekken.json / consolidated index.
+    const fifoDir = join(modelsDir, 'nemochonk-fifo');
+    mkdirSync(fifoDir, { recursive: true });
+    writeFileSync(join(fifoDir, 'params.json'), NEMO_PARAMS);
+    execFileSync('mkfifo', [join(fifoDir, 'tekken.json')]);
+    expect(isModelPresent(fifoDir)).toBe(false);
+    expect(
+      discoverLocalModels(modelsDir, { includeStats: false }).models.find((m) => m.name === 'nemochonk-fifo'),
+    ).toBeUndefined();
+  });
+
+  it('rejects unindexed split NemoChonk checkpoints missing a numbered shard until all 1..=total shards exist (4B-TS-4)', async () => {
+    const NEMO_PARAMS = JSON.stringify({
+      dim: 3072,
+      n_layers: 72,
+      max_position_embeddings: 1_048_576,
+      hybrid_layer_pattern: 'M-M*E',
+      gdp: { n_qk_heads: 24, n_v_heads: 24, qk_head_dim: 128, v_head_dim: 64 },
+      vision_encoder: { hidden_size: 2048, patch_size: 14, spatial_merge_size: 2, max_image_size: 1540 },
+    });
+    const splitDir = join(modelsDir, 'nemochonk-unindexed-split');
+    mkdirSync(splitDir, { recursive: true });
+    writeFileSync(join(splitDir, 'params.json'), NEMO_PARAMS);
+    writeFileSync(join(splitDir, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+    writeFileSync(join(splitDir, 'consolidated-00001-of-00002.safetensors'), Buffer.alloc(64));
+
+    const badWidthDir = join(modelsDir, 'nemochonk-bad-width');
+    mkdirSync(badWidthDir, { recursive: true });
+    writeFileSync(join(badWidthDir, 'params.json'), NEMO_PARAMS);
+    writeFileSync(join(badWidthDir, 'tekken.json'), JSON.stringify({ config: { version: 'v15' } }));
+    writeFileSync(join(badWidthDir, 'consolidated-01-of-00002.safetensors'), Buffer.alloc(64));
+    writeFileSync(join(badWidthDir, 'consolidated-02-of-00002.safetensors'), Buffer.alloc(64));
+
+    const apiPaths = {
+      modelsDir,
+      tracesDir: '',
+      runtimeDir: '',
+      cacheRoot: undefined,
+      prefixCacheRoot: undefined,
+    };
+
+    // Missing shard 00002 -> rejected by presence, catalog, inventory, and /api/models.
+    expect(isModelPresent(splitDir)).toBe(false);
+    expect(catalogFolderModel(splitDir, 'nemochonk-unindexed-split', undefined, false)).toBeUndefined();
+    expect(
+      discoverLocalModels(modelsDir, { includeStats: false }).models.find(
+        (m) => m.name === 'nemochonk-unindexed-split',
+      ),
+    ).toBeUndefined();
+    expect(isModelPresent(badWidthDir)).toBe(false);
+    expect((await handleModels(apiPaths)).models.find((m) => m.name === 'nemochonk-unindexed-split')).toBeUndefined();
+
+    // Empty 0-byte shard 00002 -> still rejected.
+    writeFileSync(join(splitDir, 'consolidated-00002-of-00002.safetensors'), Buffer.alloc(0));
+    expect(isModelPresent(splitDir)).toBe(false);
+    expect(
+      discoverLocalModels(modelsDir, { includeStats: false }).models.find(
+        (m) => m.name === 'nemochonk-unindexed-split',
+      ),
+    ).toBeUndefined();
+
+    // Non-empty shard 00002 -> passes presence, catalog, inventory, and /api/models.
+    writeFileSync(join(splitDir, 'consolidated-00002-of-00002.safetensors'), Buffer.alloc(64));
+    expect(isModelPresent(splitDir)).toBe(true);
+    expect(catalogFolderModel(splitDir, 'nemochonk-unindexed-split', undefined, false)).toEqual({
+      configless: false,
+      builds: [],
+    });
+    expect(
+      discoverLocalModels(modelsDir, { includeStats: false }).models.find(
+        (m) => m.name === 'nemochonk-unindexed-split',
+      ),
+    ).toMatchObject({
+      name: 'nemochonk-unindexed-split',
+      modelType: 'nemochonk',
+      contextWindow: 1_048_576,
+    });
+    const afterBody = await handleModels(apiPaths);
+    expect(afterBody.models.find((m) => m.name === 'nemochonk-unindexed-split')).toMatchObject({
+      name: 'nemochonk-unindexed-split',
+      modelType: 'nemochonk',
+      servedIds: ['nemochonk-unindexed-split'],
+    });
+    expect(afterBody.models.find((m) => m.name === 'nemochonk-bad-width')).toBeUndefined();
+  });
+
+  const REAL_NEMOCHONK_DIR = '/Volumes/P4510/.cache/models/mistralai-nemochonk-nano-95b-a7b-preview';
+  it.skipIf(!existsSync(REAL_NEMOCHONK_DIR))(
+    'detects the real local 4-shard NemoChonk checkpoint read-only with vision support and no config.json warning',
+    async () => {
+      const linkDir = mkdtempSync(join(tmpdir(), 'dash-real-nemochonk-'));
+      onTestFinished(() => rmSync(linkDir, { recursive: true, force: true }));
+      const name = basename(REAL_NEMOCHONK_DIR);
+      symlinkSync(REAL_NEMOCHONK_DIR, join(linkDir, name));
+
+      expect(isModelPresent(REAL_NEMOCHONK_DIR)).toBe(true);
+      const body = await handleModels({
+        modelsDir: linkDir,
+        tracesDir: '',
+        runtimeDir: '',
+        cacheRoot: undefined,
+        prefixCacheRoot: undefined,
+      });
+      expect(body.warnings).toEqual([]);
+      expect(body.models).toHaveLength(1);
+      expect(body.models[0]).toMatchObject({
+        name,
+        modelType: 'nemochonk',
+        quant: 'mxfp4-mxfp8',
+        contextWindow: 1_048_576,
+        servedIds: [name],
+        link: true,
+      });
+
+      const discovered = await discoverLocalChatModels(linkDir);
+      expect(discovered).toHaveLength(1);
+      expect(discovered[0]).toMatchObject({
+        name,
+        modelType: 'nemochonk',
+        contextWindow: 1_048_576,
+        supportsImages: true,
+        format: 'mlx',
+      });
+    },
+  );
 });

@@ -8,7 +8,9 @@ import {
   governorAlertKind,
   historyTotals,
   memoryPoints,
+  memUsed,
   nativeErrorText,
+  nowItems,
   occupancyPoints,
   pickProcess,
   poolSegments,
@@ -20,9 +22,14 @@ import {
 } from '../ui/src/lib/engine-view.js';
 import type { LiveSample } from '../ui/src/lib/live-history.js';
 import type * as Page from '../ui/src/lib/types.js';
-import { GIB, governor, live, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
+import { GIB, governor, live, MIB, process, runtimeSeries, sched } from './helpers/observability-fixtures.js';
 
-function sample(t: number, outputTps: number | null, pid: number | null = 812): LiveSample {
+function sample(
+  t: number,
+  outputTps: number | null,
+  pid: number | null = 812,
+  extra: Partial<Pick<LiveSample, 'memActive' | 'memCache' | 'memKvPool'>> = {},
+): LiveSample {
   return {
     t,
     at: t,
@@ -32,8 +39,10 @@ function sample(t: number, outputTps: number | null, pid: number | null = 812): 
     work: null,
     memActive: 10 * GIB,
     memCache: GIB,
+    memKvPool: null,
     inFlight: 1,
     queued: 0,
+    ...extra,
   };
 }
 
@@ -116,9 +125,92 @@ describe('memoryPoints', () => {
     const starts = [series.points[0].t - 60_000, series.points[0].t];
     const view = memoryPoints(series, starts, 30 * GIB);
     expect(view.unit).toBe('GB');
-    expect(view.data[0].values).toEqual({ active: null, cache: null, limit: null });
-    expect(view.data[1].values).toEqual({ active: 18, cache: 2, limit: 30 });
+    expect(view.data[0].values).toEqual({ active: null, kvPool: null, cache: null, limit: null });
+    expect(view.data[1].values).toEqual({ active: 18, kvPool: null, cache: 2, limit: 30 });
     expect(view.data[1].samples).toBeUndefined();
+  });
+
+  it('scales memKvPoolAvg into kvPool and includes it in byteAxis max selection', () => {
+    const base = runtimeSeries();
+    const t = base.points[0].t;
+    const series = {
+      ...base,
+      points: [
+        {
+          ...base.points[0],
+          memActiveAvg: 512 * MIB,
+          memCacheAvg: 128 * MIB,
+          memKvPoolAvg: 4 * GIB,
+        },
+      ],
+    };
+    const view = memoryPoints(series, [t - 60_000, t], null);
+    // Without kvPool in max, 512 MiB would pick MB; with 4 GiB kvPool it picks GB.
+    expect(view.unit).toBe('GB');
+    expect(view.data[0].values).toEqual({ active: null, kvPool: null, cache: null, limit: null });
+    expect(view.data[1].values).toEqual({ active: 0.5, kvPool: 4, cache: 0.125, limit: null });
+  });
+});
+
+describe('memUsed and nowItems', () => {
+  const NOW = 1_000_000_000;
+
+  it('includes kvPool in memUsed, ticker value, delta, sparkline, percent of limit, facts, and summary when kvPool > 0', () => {
+    const proc = process({
+      mem: {
+        active: 10 * GIB,
+        peak: 12 * GIB,
+        cache: 2 * GIB,
+        kvPool: 8 * GIB,
+        wiredLimit: 36 * GIB,
+        rss: 4 * GIB,
+      },
+    });
+    expect(memUsed(proc)).toBe(18 * GIB);
+    const history: LiveSample[] = [
+      sample(NOW - 60_000, 30, proc.pid, { memActive: 10 * GIB, memKvPool: 6 * GIB }),
+      sample(NOW, 30, proc.pid, { memActive: 10 * GIB, memKvPool: 8 * GIB }),
+    ];
+    const memItem = nowItems(proc, history, NOW).find((item) => item.key === 'mem')!;
+    expect(memItem.value).toBe('18.0');
+    expect(memItem.unit).toBe('GB');
+    expect(memItem.delta).toEqual({ text: '+2.0', direction: 'up', goodWhen: 'neutral' });
+    expect(memItem.spark?.data.filter((v) => v !== null)).toEqual([16 * GIB, 18 * GIB]);
+    expect(memItem.facts).toEqual([
+      { label: 'Of the wired limit', value: '50%' },
+      { label: 'KV cache pool', value: '8.0 GB' },
+      { label: 'Wired limit', value: '36.0 GB' },
+    ]);
+    expect(engineSummary(live({ processes: [proc] }), proc)).toContain('Memory 50% of the limit.');
+  });
+
+  it('keeps ticker and summary identical to active-only when kvPool is 0 or absent', () => {
+    for (const kvPool of [undefined, 0] as const) {
+      const proc = process({
+        mem: {
+          active: 18 * GIB,
+          peak: 21 * GIB,
+          cache: 2 * GIB,
+          ...(kvPool !== undefined ? { kvPool } : {}),
+          wiredLimit: 36 * GIB,
+          rss: 4 * GIB,
+        },
+      });
+      expect(memUsed(proc)).toBe(18 * GIB);
+      const history: LiveSample[] = [
+        sample(NOW - 60_000, 30, proc.pid, { memActive: 16 * GIB, memKvPool: kvPool ?? null }),
+        sample(NOW, 30, proc.pid, { memActive: 18 * GIB, memKvPool: kvPool ?? null }),
+      ];
+      const memItem = nowItems(proc, history, NOW).find((item) => item.key === 'mem')!;
+      expect(memItem.value).toBe('18.0');
+      expect(memItem.unit).toBe('GB');
+      expect(memItem.delta).toEqual({ text: '+2.0', direction: 'up', goodWhen: 'neutral' });
+      expect(memItem.facts).toEqual([
+        { label: 'Of the wired limit', value: '50%' },
+        { label: 'Wired limit', value: '36.0 GB' },
+      ]);
+      expect(engineSummary(live({ processes: [proc] }), proc)).toContain('Memory 50% of the limit.');
+    }
   });
 });
 

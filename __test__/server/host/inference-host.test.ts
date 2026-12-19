@@ -1289,6 +1289,7 @@ describe('createInferenceHost — out-of-band loadModel', () => {
       },
     );
     expect(await estimate('/hy4', 'hy_v4_flash', { maxMemoryBytes: 1_024, maxContextTokens: 131_072 })).toBeNull();
+    expect(await estimate('/nemochonk', 'nemochonk', { maxMemoryBytes: 1_024, maxContextTokens: 262_144 })).toBeNull();
     expect(asked).toEqual([]);
   });
 

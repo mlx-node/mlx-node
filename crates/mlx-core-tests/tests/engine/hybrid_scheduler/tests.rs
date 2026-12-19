@@ -8490,6 +8490,238 @@ fn a_step_prefill_wall_reaches_the_lanes_beside_it() {
     assert_eq!(gap(2), Some(0.0));
 }
 
+/// Regression for mixed-pass TTFT/ITL accounting: when a pass runs decode
+/// (emitting decode tokens) followed by peer prefill, the post-emission
+/// `OtherPrefill` must NOT be charged to the already-emitted token's TTFT or
+/// closing ITL gap, and must instead carry into the subsequent ITL gap.
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_pass_excludes_post_emission_prefill_from_ttft_and_charges_next_gap() {
+    use mlx_core::engine::governor::governor::harness::G;
+    use mlx_core::engine::governor::metrics::{GapCause, TtftPart};
+
+    struct MixedEmitExecutor {
+        decode_micros: u64,
+        prefill_micros: u64,
+        emit_decode_token: bool,
+    }
+
+    impl<P> StepExecutor<ScheduledTurn<P>> for MixedEmitExecutor {
+        type Error = Error;
+
+        fn execute(
+            &mut self,
+            plan: &StepPlan,
+            running: &mut [TurnState<ScheduledTurn<P>>],
+        ) -> std::result::Result<StepResult, Self::Error> {
+            let mut result = RunEveryRow.execute(plan, running)?;
+            let mut ran_decode = false;
+            for (row, output) in plan.rows.iter().zip(&mut result.rows) {
+                match row.kind {
+                    StepKind::Decode => {
+                        ran_decode = true;
+                        if self.emit_decode_token
+                            && let Some(turn) = running.iter_mut().find(|t| t.seq_id == row.seq_id)
+                        {
+                            turn.payload.token_event_for_test();
+                        }
+                    }
+                    StepKind::Prefill => {
+                        output.prefill_micros = self.prefill_micros;
+                        result.prefill_wall_micros = self.prefill_micros;
+                    }
+                }
+            }
+            if ran_decode {
+                result.decode_wall_micros = self.decode_micros;
+            }
+            Ok(result)
+        }
+    }
+
+    let (mut state, governor, io) = ledger_state(16 * G, 0).expect("a ledger state");
+    let mut decoder = decoding_turn(&mut state, 1);
+    decoder.payload.enable_perf_clock_for_test();
+    state.scheduler.reinstate_running(decoder);
+    let prefill = super::speculative::tests::request(
+        &mut state.inner,
+        2,
+        tokens_of(2, 1),
+        false,
+        Arc::new(AtomicBool::new(false)),
+    );
+    state.scheduler.reinstate_running(prefill);
+
+    // Pass 1 (mixed: 40 ms decode emits lane 1's first token, then 600 ms peer prefill on lane 2).
+    state.pass_start = 0.0;
+    io.with(|fake| fake.now = 0.640);
+    let mut step1 = state
+        .step_with(&mut MixedEmitExecutor {
+            decode_micros: 40_000,
+            prefill_micros: 600_000,
+            emit_decode_token: true,
+        })
+        .expect("mixed pass 1");
+    let SchedulerAction::Stepped { plan, .. } = &step1 else {
+        panic!("expected a stepped action");
+    };
+    let kinds: Vec<_> = plan.rows.iter().map(|r| (r.seq_id, r.kind)).collect();
+    assert_eq!(kinds, vec![(1, StepKind::Decode), (2, StepKind::Prefill)]);
+    state.close_step_pass(&mut step1);
+
+    let lane1 = state
+        .scheduler
+        .running()
+        .iter()
+        .find(|t| t.seq_id == 1)
+        .expect("lane 1");
+    let (ttft1, gaps1) = lane1.payload.perf_snapshot_for_test();
+    let ttft1 = ttft1.expect("lane 1 ttft snapshot");
+    let gaps1 = gaps1.expect("lane 1 gap snapshot");
+    assert!(
+        (ttft1.decode - 40.0).abs() < 1e-6,
+        "first-token TTFT decode should be 40 ms: {ttft1:?}"
+    );
+    assert!(
+        ttft1.other_prefill.abs() < 1e-6,
+        "post-emission peer prefill must not be charged to first-token TTFT: {ttft1:?}"
+    );
+    assert_eq!(gaps1.prefill_unit, 0, "first token has no closing gap");
+    assert!(
+        (lane1.payload.gap_prefill_seconds_for_test() - 0.6).abs() < 1e-9,
+        "post-emission 600 ms peer prefill must carry into lane 1's next ITL gap: {}",
+        lane1.payload.gap_prefill_seconds_for_test()
+    );
+    let gov_m1 = governor.metrics();
+    assert!(
+        (gov_m1.ttft_parts[TtftPart::Decode as usize] - 0.040).abs() < 1e-9,
+        "governor TTFT decode: {:?}",
+        gov_m1.ttft_parts
+    );
+    assert!(
+        gov_m1.ttft_parts[TtftPart::OtherPrefill as usize].abs() < 1e-9,
+        "governor TTFT other_prefill must exclude post-emission prefill: {:?}",
+        gov_m1.ttft_parts
+    );
+
+    // Pass 2 (decode-only, 340 ms): lane 1 emits token 2 at t=0.980 (and pays off
+    // Pass 1's prefill decode debt so Pass 3 can run a second mixed step).
+    // Gap(tok1 at 0.040 -> tok2 at 0.980) = 940 ms (> 500 ms target) with 600 ms PrefillUnit!
+    // Remove lane 2 so pass 2 is decode-only.
+    let _ = state.scheduler.take_running(2);
+    state.pass_start = 0.640;
+    io.with(|fake| fake.now = 0.980);
+    let mut step2 = state
+        .step_with(&mut MixedEmitExecutor {
+            decode_micros: 340_000,
+            prefill_micros: 0,
+            emit_decode_token: true,
+        })
+        .expect("decode pass 2");
+    state.close_step_pass(&mut step2);
+
+    let lane1 = state
+        .scheduler
+        .running()
+        .iter()
+        .find(|t| t.seq_id == 1)
+        .expect("lane 1 after pass 2");
+    let (_, gaps2) = lane1.payload.perf_snapshot_for_test();
+    let gaps2 = gaps2.expect("lane 1 gaps after pass 2");
+    assert_eq!(
+        gaps2.prefill_unit, 1,
+        "subsequent ITL gap must see PrefillUnit: {gaps2:?}"
+    );
+    assert!(
+        (gaps2.prefill_ms - 600.0).abs() < 1e-6,
+        "subsequent ITL gap must record 600 ms prefill: {gaps2:?}"
+    );
+    let gov_m2 = governor.metrics();
+    assert_eq!(
+        gov_m2.gaps[GapCause::PrefillUnit as usize],
+        1,
+        "governor gap counts: {:?}",
+        gov_m2.gaps
+    );
+    assert!(
+        (gov_m2.gap_prefill_seconds - 0.6).abs() < 1e-9,
+        "governor gap_prefill_seconds: {}",
+        gov_m2.gap_prefill_seconds
+    );
+
+    // Pass 3 (mixed again: 40 ms decode emits token 3 at t=1.020, then 600 ms peer prefill on lane 3).
+    // Closing gap(tok2 at 0.980 -> tok3 at 1.020) = 40 ms (within target, NO prefill cause!).
+    let prefill3 = super::speculative::tests::request(
+        &mut state.inner,
+        3,
+        tokens_of(3, 1),
+        false,
+        Arc::new(AtomicBool::new(false)),
+    );
+    state.scheduler.reinstate_running(prefill3);
+    state.pass_start = 0.980;
+    io.with(|fake| fake.now = 1.620);
+    let mut step3 = state
+        .step_with(&mut MixedEmitExecutor {
+            decode_micros: 40_000,
+            prefill_micros: 600_000,
+            emit_decode_token: true,
+        })
+        .expect("mixed pass 3");
+    let SchedulerAction::Stepped { plan: plan3, .. } = &step3 else {
+        panic!("expected a stepped action on pass 3");
+    };
+    let kinds3: Vec<_> = plan3.rows.iter().map(|r| (r.seq_id, r.kind)).collect();
+    assert_eq!(kinds3, vec![(1, StepKind::Decode), (3, StepKind::Prefill)]);
+    state.close_step_pass(&mut step3);
+
+    let lane1 = state
+        .scheduler
+        .running()
+        .iter()
+        .find(|t| t.seq_id == 1)
+        .expect("lane 1 after pass 3");
+    let (_, gaps3) = lane1.payload.perf_snapshot_for_test();
+    let gaps3 = gaps3.expect("lane 1 gaps after pass 3");
+    assert_eq!(
+        gaps3.prefill_unit, 1,
+        "40 ms closing gap before peer prefill must not count as PrefillUnit: {gaps3:?}"
+    );
+    assert_eq!(
+        gaps3.other, 0,
+        "40 ms closing gap before peer prefill must not count as Other: {gaps3:?}"
+    );
+    assert!(
+        (lane1.payload.gap_prefill_seconds_for_test() - 0.6).abs() < 1e-9,
+        "pass 3 post-emission prefill must carry into next gap: {}",
+        lane1.payload.gap_prefill_seconds_for_test()
+    );
+
+    // Pass 4 (decode-only, 40 ms): lane 1 emits token 4 at t=1.660 -> 640 ms gap with PrefillUnit.
+    let _ = state.scheduler.take_running(3);
+    state.pass_start = 1.620;
+    io.with(|fake| fake.now = 1.660);
+    let mut step4 = state
+        .step_with(&mut MixedEmitExecutor {
+            decode_micros: 40_000,
+            prefill_micros: 0,
+            emit_decode_token: true,
+        })
+        .expect("decode pass 4");
+    state.close_step_pass(&mut step4);
+
+    let lane1 = state
+        .scheduler
+        .running()
+        .iter()
+        .find(|t| t.seq_id == 1)
+        .expect("lane 1 after pass 4");
+    let (_, gaps4) = lane1.payload.perf_snapshot_for_test();
+    let gaps4 = gaps4.expect("lane 1 gaps after pass 4");
+    assert_eq!(gaps4.prefill_unit, 2, "{gaps4:?}");
+    assert!((gaps4.prefill_ms - 1200.0).abs() < 1e-6, "{gaps4:?}");
+}
+
 /// Splash `Scheduler::prefillAdmissionOrder` gates admission: a 50,000
 /// token start beside a 40,000 token prefill would join a unit it does
 /// not end and then wait out the other's prompt, so it stays prepared

@@ -27,6 +27,7 @@ import {
   toBins,
 } from '../../lib/metrics-view';
 import { modelColor, modelSeries } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import {
   PREFILL_MIN_TOKENS,
   PREFILL_NONE_HINT,
@@ -141,20 +142,26 @@ export function SpeedTab(): ReactElement {
     const drawn = new Set(top);
     const points: ScatterPoint[] = usable
       .filter((row) => drawn.has(row.model))
-      .map((row) => ({
-        key: row.traceId,
-        x: row.prefillTokens ?? 0,
-        y: (row.prefillMs ?? 0) / axis.div,
-        series: row.model,
-        hollow: (row.concurrencyPeak ?? 1) > 1,
-        detail: [
-          { label: 'Setup', value: formatDuration(row.setupMs) },
-          {
-            label: METRIC.prefillSpeed.label,
-            value: row.prefillTps === null ? PREFILL_UNDER_TEXT : `${formatCount(row.prefillTps)} tok/s`,
-          },
-        ],
-      }));
+      .map((row) => {
+        const ownMs =
+          row.ownPrefillMs !== undefined && row.ownPrefillMs !== null && row.ownPrefillMs > 0 ? row.ownPrefillMs : null;
+        const showGpu = ownMs !== null && formatDuration(ownMs) !== formatDuration(row.prefillMs);
+        return {
+          key: row.traceId,
+          x: row.prefillTokens ?? 0,
+          y: (row.prefillMs ?? 0) / axis.div,
+          series: row.model,
+          hollow: (row.concurrencyPeak ?? 1) > 1,
+          detail: [
+            { label: 'Setup', value: formatDuration(row.setupMs) },
+            ...(showGpu ? [{ label: 'GPU prefill', value: formatDuration(ownMs) }] : []),
+            {
+              label: METRIC.prefillSpeed.label,
+              value: row.prefillTps === null ? PREFILL_UNDER_TEXT : `${formatCount(row.prefillTps)} tok/s`,
+            },
+          ],
+        };
+      });
     return {
       points,
       axis,
@@ -181,7 +188,7 @@ export function SpeedTab(): ReactElement {
       const counts = pivotMeasures(points, byModelRange, { n: (p) => p.prefillTps.n }, 0);
       return {
         data: data.map((point, index) => ({ ...point, samples: { [model]: counts[index]?.values.n ?? 0 } })),
-        series: [{ key: model, label: model, color: modelColor(model).color }],
+        series: [{ key: model, label: parseModelDisplay(model).name, color: modelColor(model).color }],
         dropped: [],
       };
     }

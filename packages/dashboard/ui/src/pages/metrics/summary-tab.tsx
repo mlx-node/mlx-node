@@ -41,6 +41,7 @@ import {
   type KpiKey,
 } from '../../lib/metrics-view';
 import { modelColor, modelSeries } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import { findLocalModel } from '../../lib/model-usage';
 import { OUTCOME_SERIES } from '../../lib/series';
 import { moreInTableLabel, OTHER_KEY, otherLabel, pivotByModel, pivotMeasures, topModels } from '../../lib/timeseries';
@@ -148,7 +149,7 @@ export function SummaryTab(): ReactElement {
       let dropped: string[] = [];
       if (model !== null) {
         raw = bandPoints(points, byModelRange, model, pick, value);
-        series = [{ key: model, label: model, color: modelColor(model).color }];
+        series = [{ key: model, label: parseModelDisplay(model).name, color: modelColor(model).color }];
       } else {
         const pivot = pivotByModel(points, byModelRange, value, {
           empty: null,

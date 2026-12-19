@@ -751,6 +751,62 @@ describe('dashboard api — metrics', () => {
     });
   });
 
+  it('rates prefill on own_prefill_ms from prefillOwnMs while keeping wall prefill and setup phases intact', async () => {
+    const at = Date.UTC(2026, 6, 11, 12);
+    writeTurns('2026-07-11-1.jsonl', [
+      {
+        traceId: 'gpu-interleaved',
+        ts: at,
+        durationMs: 3200,
+        ttftMs: 2200,
+        prefillMs: 2000,
+        prefillOwnMs: 400,
+        prefillTokens: 4000,
+        outputTokens: 101,
+        decodeTps: 100,
+        ttftPartsMs: { ownPrefill: 950, claimWait: 0, decode: 1050, otherPrefill: 0 },
+      },
+      {
+        traceId: 'wall-fallback',
+        ts: at + 1,
+        durationMs: 3200,
+        ttftMs: 2200,
+        prefillMs: 2000,
+        prefillTokens: 4000,
+        outputTokens: 101,
+        decodeTps: 100,
+        // Legacy trace with ttftPartsMs.ownPrefill but no prefillOwnMs must fall back to wall prefillMs.
+        ttftPartsMs: { ownPrefill: 500, claimWait: 0, decode: 1500, otherPrefill: 0 },
+      },
+    ]);
+    await ingest();
+
+    const summary = await get<{ totals: MetricsTotals }>('/api/metrics/summary');
+    expect(summary.totals).toMatchObject({
+      // Wall phases must never shift interleaved peer decode into Setup.
+      prefillWallMs: 4000,
+      setupWallMs: 400,
+      // Rated prefill speed uses 400 ms GPU + 2000 ms wall fallback.
+      prefillRatedTokens: 8000,
+      prefillRatedMs: 2400,
+    });
+
+    const turns = await get<{ rows: TurnRow[] }>('/api/metrics/turns');
+    const byId = new Map(turns.rows.map((row) => [row.traceId, row]));
+    expect(byId.get('gpu-interleaved')).toMatchObject({
+      prefillMs: 2000,
+      ownPrefillMs: 400,
+      setupMs: 200,
+      prefillTps: 10_000,
+    });
+    expect(byId.get('wall-fallback')).toMatchObject({
+      prefillMs: 2000,
+      ownPrefillMs: null,
+      setupMs: 200,
+      prefillTps: 2_000,
+    });
+  });
+
   it('timeseries: hour and day buckets follow local time', async () => {
     const savedTz = process.env.TZ;
     process.env.TZ = 'Asia/Kolkata';
@@ -1205,6 +1261,7 @@ describe('dashboard api — runtime series', () => {
       samples: number;
       memActiveAvg: number | null;
       memActiveMax: number | null;
+      memKvPoolAvg?: number | null;
       busyMs: number;
       okTurns: number;
       outTokens: number;
@@ -1232,14 +1289,26 @@ describe('dashboard api — runtime series', () => {
 
   it('runtime series: sums processes after averaging within each', async () => {
     writeSeries('2026-11-10-7.jsonl', [
-      sample(7, T + 1000, { memActive: 100 }),
-      sample(7, T + 2000, { memActive: 300 }),
+      sample(7, T + 1000, { memActive: 100, memKvPool: 200 }),
+      sample(7, T + 2000, { memActive: 300, memKvPool: 600 }),
     ]);
-    writeSeries('2026-11-10-8.jsonl', [sample(8, T + 1500, { memActive: 1000 })]);
+    writeSeries('2026-11-10-8.jsonl', [sample(8, T + 1500, { memActive: 1000, memKvPool: 500 })]);
     await ingest();
     const body = await get<Series>(`/api/runtime/series?from=${T}&to=${T + 4999}&bucketMs=5000`);
-    expect(body.points[0]).toMatchObject({ samples: 3, memActiveAvg: 1200, memActiveMax: 1300 });
+    expect(body.points[0]).toMatchObject({ samples: 3, memActiveAvg: 1200, memActiveMax: 1300, memKvPoolAvg: 900 });
     expect(body.procs).toHaveLength(2);
+  });
+
+  it('runtime series: returns null memKvPoolAvg when no bucket samples report mem_kv_pool and 0 when zero', async () => {
+    writeSeries('2026-11-10-7.jsonl', [
+      sample(7, T + 1000, { memActive: 100 }),
+      sample(7, T + 6000, { memActive: 200, memKvPool: 0 }),
+    ]);
+    await ingest();
+    const body = await get<Series>(`/api/runtime/series?from=${T}&to=${T + 9999}&bucketMs=5000`);
+    expect(body.points).toHaveLength(2);
+    expect(body.points[0].memKvPoolAvg).toBeNull();
+    expect(body.points[1].memKvPoolAvg).toBe(0);
   });
 
   /** Ten distinct work deltas from `base`, so a field read from the wrong column shows. */

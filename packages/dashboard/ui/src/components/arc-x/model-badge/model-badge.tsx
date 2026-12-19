@@ -1,14 +1,17 @@
+import { FlaskConical } from 'lucide-react';
 import type { CSSProperties, ReactElement, ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
+import { CHAT } from '../../../lib/chat-strings';
 import { cn } from '../../../lib/cn';
 import { hoverTitle } from '../../../lib/hover-title';
 import { truncateMiddle } from '../../../lib/labels';
 import { modelColor } from '../../../lib/model-colors';
 import { Badge } from '../../arc/badge/badge';
+import { HoverCard } from '../../arc/hover-card/hover-card';
 import { MiddleText } from '../middle-text/middle-text';
 import styles from './model-badge.module.css';
-import { ModelLogo } from './model-logos';
+import { ModelLogo, parseModelDisplay } from './model-logos';
 
 export interface ModelBadgeProps {
   name: string;
@@ -50,31 +53,79 @@ export function ModelBadge({
   className,
 }: ModelBadgeProps): ReactElement {
   const color = modelColor(colorKey ?? name);
-  const shown = truncateMiddle(name, maxChars);
+  const display = parseModelDisplay(name);
+  const isPreview = display.preview;
+  const visibleName = display.name;
+  const shown = truncateMiddle(visibleName, maxChars);
   const dotStyle = { '--model-color': color.color } as CSSProperties;
   const cut = shown !== name;
   const label =
     fit === 'width' ? (
-      <MiddleText text={name} />
+      <MiddleText text={visibleName} title={isPreview ? null : name} />
     ) : (
       <span
         className={styles.name}
-        title={cut ? name : undefined}
-        data-clip-title={cut ? undefined : name}
-        onPointerEnter={cut ? undefined : (event) => titleWhenClipped(event.currentTarget)}
+        title={isPreview ? undefined : cut ? name : undefined}
+        data-clip-title={isPreview || cut ? undefined : name}
+        onPointerEnter={isPreview || cut ? undefined : (event) => titleWhenClipped(event.currentTarget)}
       >
         {shown}
       </span>
     );
+  const previewCardContent = isPreview ? (
+    <div className={styles.previewCard}>
+      <div className={styles.previewCardHead}>
+        <ModelLogo model={name} className={styles.previewCardMark} />
+        <span className={styles.previewCardName}>{display.name}</span>
+        <Badge color="amber" size="sm" outline pill>
+          {CHAT.modelPreview.badge}
+        </Badge>
+      </div>
+      <p className={styles.previewCardNote}>{CHAT.modelPreview.note}</p>
+      <span className={styles.previewCardId}>{name}</span>
+    </div>
+  ) : null;
+  const previewIcon = (
+    <FlaskConical
+      size={size === 'sm' ? 11 : 12}
+      strokeWidth={1.75}
+      className={styles.previewIcon}
+      data-preview-icon=""
+      aria-hidden="true"
+    />
+  );
+  const primaryLabel =
+    previewCardContent !== null ? (
+      <HoverCard
+        content={previewCardContent}
+        side="top"
+        align="start"
+        openDelay={220}
+        clickOpens={false}
+        className={styles.previewHoverCard}
+      >
+        {to !== undefined ? (
+          <Link className={cn(styles.previewGroup, styles.link)} to={to} data-preview-trigger="">
+            {label}
+            {previewIcon}
+          </Link>
+        ) : (
+          <span className={styles.previewGroup} data-preview-trigger="">
+            {label}
+            {previewIcon}
+          </span>
+        )}
+      </HoverCard>
+    ) : to !== undefined ? (
+      <Link className={styles.link} to={to}>
+        {label}
+      </Link>
+    ) : (
+      label
+    );
   const line = (
     <>
-      {to !== undefined ? (
-        <Link className={styles.link} to={to}>
-          {label}
-        </Link>
-      ) : (
-        label
-      )}
+      {primaryLabel}
       {quant !== undefined && quant !== null && quant.length > 0 ? (
         <Badge tone="neutral" size="sm" outline className={styles.quant}>
           {quant}
@@ -88,6 +139,7 @@ export function ModelBadge({
       className={cn(styles.root, className)}
       data-size={size}
       data-model={name}
+      data-preview={isPreview ? '' : undefined}
       data-detail={hasDetail ? '' : undefined}
       data-logo={hasDetail && showLogo ? '' : undefined}
     >

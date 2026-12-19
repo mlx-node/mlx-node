@@ -502,6 +502,10 @@ pub struct ChatStreamProgress {
     /// Milliseconds from prefill start to the first token (or to now, or
     /// to the end of the turn).
     pub prefill_elapsed_ms: Option<f64>,
+    /// Milliseconds spent in this turn's own scheduled GPU prefill slices
+    /// before the first token, excluding interleaved decode or peer work.
+    /// Absent when prefill ran outside the chunked scheduler.
+    pub prefill_own_ms: Option<f64>,
     /// Milliseconds from the first token to now, or to the end of the turn.
     pub decode_elapsed_ms: Option<f64>,
     /// Milliseconds from native request creation to the first sampled token,

@@ -244,7 +244,7 @@ export interface RuntimeSamplerDeps {
   /** Environment source for allowlisted `MLX_*` perf flags on the `proc` record; defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
   now?: () => number;
-  memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
+  memory?: () => { activeBytes: number; peakBytes: number; cacheBytes: number; kvPoolBytes?: number };
   /** Process-level OS footprint (`ri_phys_footprint`) and host swap usage; defaults to the native addon. */
   processMemory?: () => ProcessMemorySample | null;
   /** Host VM memory and macOS thermal / low-power snapshot (periodic sample only); defaults to the native addon. */
@@ -336,10 +336,16 @@ export function getActiveRuntimeProcKey(): string | undefined {
   return startedAt !== undefined ? `${startedAt}-${process.pid}` : undefined;
 }
 
-function safeMemory(): { activeBytes: number; peakBytes: number; cacheBytes: number } {
+function safeMemory(): { activeBytes: number; peakBytes: number; cacheBytes: number; kvPoolBytes?: number } {
   try {
-    const m = memoryStats();
-    return { activeBytes: m.active, peakBytes: m.peak, cacheBytes: m.cache };
+    const m = memoryStats() as { active: number; peak: number; cache: number; kvPool?: unknown };
+    const kvPoolBytes = nonNegOrNull(m.kvPool);
+    return {
+      activeBytes: m.active,
+      peakBytes: m.peak,
+      cacheBytes: m.cache,
+      ...(kvPoolBytes !== null ? { kvPoolBytes } : {}),
+    };
   } catch {
     return { activeBytes: 0, peakBytes: 0, cacheBytes: 0 };
   }
@@ -1055,7 +1061,7 @@ interface TickSnapshot {
   counters: TurnCounters;
   inFlight: number;
   queued: number;
-  mem?: { activeBytes: number; peakBytes: number; cacheBytes: number };
+  mem?: { activeBytes: number; peakBytes: number; cacheBytes: number; kvPoolBytes?: number };
   procMem?: ProcessMemorySample | null;
   freeVramBytes?: number | null;
   rss?: number;
@@ -1077,7 +1083,7 @@ class Sampler implements RuntimeSampler {
   private readonly trace: RuntimeTrace;
   private readonly dir: string;
   readonly startedAt: number;
-  private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number };
+  private readonly memory: () => { activeBytes: number; peakBytes: number; cacheBytes: number; kvPoolBytes?: number };
   private readonly processMemory: () => ProcessMemorySample | null;
   private readonly hostRuntimeStats: () => HostRuntimeStats | null | undefined;
   private readonly freeDeviceMemory: () => number | null;
@@ -1324,7 +1330,12 @@ class Sampler implements RuntimeSampler {
     return this.work.advance(now, loads);
   }
 
-  private memOf(snap: TickSnapshot): { activeBytes: number; peakBytes: number; cacheBytes: number } {
+  private memOf(snap: TickSnapshot): {
+    activeBytes: number;
+    peakBytes: number;
+    cacheBytes: number;
+    kvPoolBytes?: number;
+  } {
     snap.mem ??= this.memory();
     return snap.mem;
   }
@@ -1430,6 +1441,7 @@ class Sampler implements RuntimeSampler {
 
   private writeSample(now: number, views: BindingView[], busy: boolean, snap: TickSnapshot, work: WorkTotals): void {
     const mem = this.memOf(snap);
+    const memKvPool = nonNegOrNull(mem.kvPoolBytes);
     const counters = snap.counters;
     const rejected = this.rejectedOf(snap);
     const busyMs = this.busyAccumMs + (this.busySince !== null ? now - this.busySince : 0);
@@ -1448,6 +1460,7 @@ class Sampler implements RuntimeSampler {
       memActive: finiteOr0(mem.activeBytes),
       memPeak: finiteOr0(mem.peakBytes),
       memCache: finiteOr0(mem.cacheBytes),
+      ...(memKvPool !== null ? { memKvPool } : {}),
       rss: this.rssOf(snap),
       inFlight: snap.inFlight,
       queued: snap.queued,
@@ -1732,6 +1745,7 @@ class Sampler implements RuntimeSampler {
         ...(slotDetail !== null ? { slotDetail } : {}),
         prepareMs: roundedOrNull(p?.prepareMs),
         prefillElapsedMs: roundedOrNull(p?.prefillElapsedMs),
+        prefillOwnMs: roundedOrNull(p?.prefillOwnMs),
         decodeElapsedMs: roundedOrNull(p?.decodeElapsedMs),
         promptTokens: cached !== null && prefillTotal !== null ? cached + prefillTotal : null,
         cachedTokens: cached,
@@ -1752,6 +1766,7 @@ class Sampler implements RuntimeSampler {
     rates: WorkRates,
   ): RuntimeLiveFile {
     const mem = this.memOf(snap);
+    const kvPool = nonNegOrNull(mem.kvPoolBytes);
     const procMem = this.procMemOf(snap);
     const freeVramBytes = this.freeVramOf(snap);
     const counters = snap.counters;
@@ -1814,6 +1829,7 @@ class Sampler implements RuntimeSampler {
         active: finiteOr0(mem.activeBytes),
         peak: finiteOr0(mem.peakBytes),
         cache: finiteOr0(mem.cacheBytes),
+        ...(kvPool !== null ? { kvPool } : {}),
         wiredLimit: this.wiredLimit,
         rss: this.rssOf(snap),
         ...(procMem === null

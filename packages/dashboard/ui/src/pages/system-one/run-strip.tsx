@@ -11,6 +11,7 @@ import { Button } from '../../components/arc/button/button';
 import { motionTokens } from '../../components/arc/motion-tokens';
 import { WaitClock } from '../../components/wait-clock';
 import { formatClock, formatCount, formatDurationParts, formatPercent, NO_VALUE } from '../../lib/format';
+import { parseModelDisplay } from '../../lib/model-display';
 import type { SystemOneMode } from '../../lib/system-one';
 import styles from './system-one.module.css';
 
@@ -102,6 +103,7 @@ export function RunStrip(props: RunStripProps): ReactElement {
           .join(' · ');
   const sortedConfidence = [...props.fieldConfidence].sort((a, b) => a.confidence - b.confidence);
   const open = detailsOpen && hasRun;
+  const displayModelName = parseModelDisplay(props.modelName).name;
 
   return (
     <section className={styles.runStrip} aria-label="Run" data-held={props.running ? '' : undefined}>
@@ -109,8 +111,8 @@ export function RunStrip(props: RunStripProps): ReactElement {
         <div ref={props.headRef} className={styles.runHead}>
           <span className={styles.runWho}>
             {props.modelId !== null ? <ModelLogo model={props.modelId} className={styles.runLogo} /> : null}
-            <span className={styles.runModel} title={props.modelName}>
-              {props.modelName}
+            <span className={styles.runModel} title={displayModelName}>
+              {displayModelName}
             </span>
           </span>
           {/* Three faces in one cell: rest, failed and running. The face of the last run stays under a short run. */}

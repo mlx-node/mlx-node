@@ -1876,6 +1876,156 @@ export declare class NativeRewardRegistry {
 }
 
 /**
+ * Mistral 5 / NemoChonk model instance owning a dedicated GPU model thread
+ * running continuous batching (`HybridSchedulerState<NemoChonkInner>`),
+ * scheduled & exclusive native MTP, Pixtral vision encoding, and SSD prefix caching.
+ */
+export declare class NemoChonkModel {
+  /**
+   * Load a NemoChonk model from a checkpoint directory (`params.json` or
+   * `config.json`, `tekken.json`, and `*.safetensors`).
+   */
+  static load(modelPath: string, options?: NemoChonkLoadOptions | undefined | null): Promise<NemoChonkModel>;
+  /**
+   * Free all GPU weights, KV pools, and SSD cache handles cleanly by shutting
+   * down the dedicated model thread.
+   */
+  dispose(): Promise<void>;
+  /**
+   * Flush waiting persistent prefix states + KV blocks to SSD and close the
+   * SSD tier cleanly before `deadlineMs` (`Date.now()` clock).
+   */
+  closeCache(deadlineMs: number): Promise<boolean>;
+  /** Current SSD prefix cache mode: `'persistent'`, `'temp'`, or `'off'`. */
+  stateTierMode(): 'persistent' | 'temp' | 'off';
+  /** Open persistent SSD cache namespace directory name, or `null` when off/temp/closed. */
+  stateTierNamespace(): string | null;
+  /** Snapshot of per-model SSD cold-cache hits, misses, corruptions, and bytes. */
+  coldCacheStats(): ColdCacheStats;
+  /** Physical & trained context window limits captured at load time. */
+  contextLimits(): NemoChonkContextLimits;
+  /** Maximum concurrent scheduled sequences supported by this loaded instance. */
+  maxConcurrentSequences(): number;
+  /** Whether the block-paged DSA KV+indexer pool is active. */
+  hasBlockPagedCache(): boolean;
+  /**
+   * Lock-free point-in-time snapshot of the paged KV pool's block counts.
+   * Never queues a scheduler barrier or blocks on the model thread.
+   */
+  livePoolStats(): LivePoolStats | null;
+  /** Whether the checkpoint's built-in MTP drafter weights are loaded. */
+  hasMtpWeights(): boolean;
+  /**
+   * Whether MTP speculative decoding should be enabled by default when callers
+   * leave `enableMtp` unspecified. Enabled automatically whenever MTP weights
+   * are loaded on the paged scheduled engine (compatible with batching & streaming).
+   */
+  mtpAutoEnabled(): boolean;
+  /** Whether the checkpoint's Pixtral vision encoder is loaded. */
+  hasVision(): boolean;
+  /** Alias of [`Self::has_vision`] matching sibling multimodal model classes. */
+  supportsImages(): boolean;
+  /** Return a JS-friendly summary of the loaded NemoChonk configuration. */
+  getConfig(): NemoChonkConfigJs;
+  /** Render chat messages to native Tekken v15 token IDs off the GPU model thread. */
+  applyChatTemplate(
+    messages: Array<ChatMessage>,
+    addGenerationPrompt?: boolean | undefined | null,
+    tools?: Array<ToolDefinition> | undefined | null,
+    enableThinking?: boolean | undefined | null,
+    reasoningEffort?: string | undefined | null,
+  ): Promise<Uint32Array>;
+  /**
+   * Lock-free model-thread health probe for `/readyz` and `/health`.
+   * Never touches the MLX allocator, locks, or model-thread channel.
+   */
+  isModelThreadHealthy(): boolean;
+  /**
+   * Diagnostic reason if the model thread panicked or exited
+   * unexpectedly, else `null`.
+   */
+  modelThreadPanicReason(): string | null;
+  /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
+  schedulerStats(): Promise<SchedulerStats>;
+  /**
+   * Reset all caches and clear cached token history. Async so a reset
+   * queued behind an in-flight turn parks a tokio future, never the
+   * Node event loop (H1: a dead prefill used to freeze all HTTP traffic).
+   */
+  resetCaches(): Promise<void>;
+  /**
+   * Release scheduler-owned KV/history state for one logical
+   * session owner without purging content-addressed prefix blocks.
+   */
+  releaseCacheOwner(ownerId: string): Promise<void>;
+  /**
+   * Start a new chat session.
+   *
+   * Renders the complete conversation through the loaded chat
+   * template, decodes until the family's session stop token, and
+   * preserves the resulting KV state for exact-prefix reuse.
+   */
+  chatSessionStart(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionStart` (H2). Resolves
+   * IMMEDIATELY with a `ChatSessionCall` whose `cancel()`
+   * can cancel the queued/running turn; the reply arrives via
+   * `call.result()`. A cancelled turn rejects `result()` with
+   * the exact string `"chat session cancelled"`. The LM wrapper
+   * keeps this two-phase operation private and exposes cancellation
+   * through the ordinary method's `AbortSignal` argument.
+   */
+  beginChatSessionStart(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatSessionCall>;
+  /**
+   * Continue an existing chat session from the complete
+   * structured conversation. The loaded model template is the
+   * sole authority for the rendered suffix; native cache reuse
+   * occurs only after the completed structured history is verified
+   * against the saved token history.
+   */
+  chatSessionContinue(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionContinue` (H2). Same
+   * contract as `beginChatSessionStart`.
+   */
+  beginChatSessionContinue(
+    messages: Array<ChatMessage>,
+    config?: ChatConfig | undefined | null,
+  ): Promise<ChatSessionCall>;
+  /**
+   * Continue an existing chat session from a complete
+   * structured conversation ending in a tool-role message.
+   */
+  chatSessionContinueTool(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionContinueTool` (H2). Same
+   * contract as `beginChatSessionStart`.
+   */
+  beginChatSessionContinueTool(
+    messages: Array<ChatMessage>,
+    config?: ChatConfig | undefined | null,
+  ): Promise<ChatSessionCall>;
+  /** Streaming variant of `chatSessionStart`. */
+  chatStreamSessionStart(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+  /** Streaming variant of `chatSessionContinue`. */
+  chatStreamSessionContinue(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+  /** Streaming variant of `chatSessionContinueTool`. */
+  chatStreamSessionContinueTool(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+}
+
+/**
  * NVIDIA Nemotron 3.5 Lightning language model: hybrid Mamba-2 SSM + GQA + MoE-FFN
  * with an optional in-checkpoint MTP head. All model state lives on a dedicated OS
  * thread; NAPI methods dispatch commands via channels.
@@ -3121,10 +3271,10 @@ export declare class Qwen3MoeModel {
 /** Qwen3 Tokenizer class with NAPI bindings */
 export declare class Qwen3Tokenizer {
   /**
-   * Load tokenizer from tokenizer.json file
+   * Load tokenizer from tokenizer.json or tekken.json file
    *
    * # Arguments
-   * * `path` - Path to tokenizer.json file (default: "../.cache/assets/tokenizers/qwen3_tokenizer.json")
+   * * `path` - Path to tokenizer.json or tekken.json file
    *
    * # Example
    * ```typescript
@@ -4304,6 +4454,12 @@ export interface ChatStreamProgress {
    * to the end of the turn).
    */
   prefillElapsedMs?: number;
+  /**
+   * Milliseconds spent in this turn's own scheduled GPU prefill slices
+   * before the first token, excluding interleaved decode or peer work.
+   * Absent when prefill ran outside the chunked scheduler.
+   */
+  prefillOwnMs?: number;
   /** Milliseconds from the first token to now, or to the end of the turn. */
   decodeElapsedMs?: number;
   /**
@@ -6528,6 +6684,8 @@ export interface MemoryStats {
   cache: number;
   /** Metal `max_recommended_working_set_size` snapshot (0 on non-Metal). */
   wiredLimit: number;
+  /** Resident paged KV cache pool bytes allocated outside MLX's allocator. */
+  kvPool: number;
 }
 
 /** Full model configuration */
@@ -6568,6 +6726,68 @@ export interface MuseGlimmerContextLimits {
   effectiveWindowTokens: number;
   pagedBlockCapacity: number;
   pagedBlockSize: number;
+}
+
+/** JS-facing summary of a loaded NemoChonk checkpoint configuration. */
+export interface NemoChonkConfigJs {
+  vocabSize: number;
+  dim: number;
+  numBlocks: number;
+  numGdpLayers: number;
+  numDsaLayers: number;
+  numMoeLayers: number;
+  numDenseFfnLayers: number;
+  nHeads: number;
+  nKvHeads: number;
+  headDim: number;
+  numResidualStreams: number;
+  maxPositionEmbeddings: number;
+  hybridLayerPattern: string;
+  hasMtp: boolean;
+  hasVision: boolean;
+  dsaTopk: number;
+  dsaIndexDim: number;
+}
+
+/** Resolved runtime context limits for a loaded NemoChonk model. */
+export interface NemoChonkContextLimits {
+  effectiveWindowTokens: number;
+  pagedBlockCapacity: number;
+  pagedBlockSize: number;
+  trainedWindowTokens: number;
+  restOfWindowOutputBudget: boolean;
+  omittedBudgetIsRestOfWindow: boolean;
+  kvFormat: 'int8' | 'bf16';
+  hasMtp: boolean;
+  hasVision: boolean;
+  /**
+   * The model's `modelId` in `memoryGovernorStatus().scheduler`; unset
+   * when the load registered no pool with the memory governor.
+   */
+  governorModelId?: number;
+}
+
+/** Load-time options for NemoChonk models (exposed via NAPI). */
+export interface NemoChonkLoadOptions {
+  /**
+   * Element format of DSA attention K/V pages: `'int8'` or `'bf16'`
+   * (default: `'int8'` on Metal, `'bf16'` elsewhere).
+   */
+  kvFormat?: 'int8' | 'bf16' | undefined;
+  /** Optional Metal memory budget (`--max-memory`) in bytes. */
+  maxMemoryBytes?: number;
+  /** Context token limit (`--max-context`). */
+  maxContextTokens?: number;
+  /** Keep prefix states persisted on SSD across restarts (`--no-persist-cache`). */
+  persistPagedCache?: boolean;
+  /** SSD prefix cache budget (`--max-cache-disk`: `'auto'`, byte count, or `'0'`). */
+  cacheDisk?: string;
+  /** Persistent SSD prefix cache root directory (`--cache-dir`). */
+  cacheDir?: string;
+  /** Enable loading and using the built-in MTP drafter (`mtp_layers.0`). Default `true`. */
+  enableMtp?: boolean;
+  /** Load the Pixtral vision encoder weights eagerly (`false` skips loading vision). Default `true`. */
+  loadVision?: boolean;
 }
 
 /**

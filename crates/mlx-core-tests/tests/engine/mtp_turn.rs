@@ -74,6 +74,7 @@ mod tests {
         committed_history: bool,
         relabel: Option<&'static str>,
         desynced: bool,
+        rollback_error: RefCell<Option<Error>>,
         replay_error: RefCell<Option<Error>>,
         // ---- canned-array driving (the `run_mtp_cycle` integration path) ----
         // When `Some`, `draft_step` / `verify_step` return REAL shaped MLX
@@ -246,6 +247,7 @@ mod tests {
                 committed_history: true,
                 relabel: None,
                 desynced: false,
+                rollback_error: RefCell::new(None),
                 replay_error: RefCell::new(None),
                 cycle: None,
                 turn: None,
@@ -668,6 +670,10 @@ mod tests {
                 attn_tokens: self.state_pos.get().max(0) as u64,
                 recurrent_tokens: Some(self.recurrent_pos.get().max(0) as u64),
             })
+        }
+
+        fn take_rollback_error(&mut self) -> Option<Error> {
+            self.rollback_error.borrow_mut().take()
         }
 
         fn take_replay_error(&mut self) -> Option<Error> {
@@ -1820,6 +1826,9 @@ mod tests {
         /// Canned [`MtpStepper::into_desynced`] terminal (paged MUST be false;
         /// flat/MoE may set true on a mid-cycle stop).
         desynced: bool,
+        /// Optional rollback failure surfaced immediately via `take_rollback_error`
+        /// before token emission.
+        rollback_error: Option<&'static str>,
         /// Optional full-accept rollback replay failure surfaced only at the
         /// post-loop `take_replay_error` check.
         replay_error: Option<&'static str>,
@@ -1868,6 +1877,7 @@ mod tests {
                 step_a_tokens,
                 cycles,
                 desynced,
+                rollback_error: None,
                 replay_error: None,
                 ledger: Rc::new(RefCell::new(Vec::new())),
                 begin_calls: std::cell::Cell::new(0),
@@ -1914,6 +1924,11 @@ mod tests {
         /// attention side, leaving `recurrent_tokens` stale.
         fn with_forgotten_recurrent_on_rollback_unemitted(mut self) -> Self {
             self.forget_recurrent_on_rollback_unemitted = true;
+            self
+        }
+
+        fn with_rollback_error(mut self, reason: &'static str) -> Self {
+            self.rollback_error = Some(reason);
             self
         }
 
@@ -2030,6 +2045,9 @@ mod tests {
                 self.cycles.clone(),
             );
             step.desynced = self.desynced;
+            if let Some(reason) = self.rollback_error {
+                *step.rollback_error.borrow_mut() = Some(Error::from_reason(reason));
+            }
             if let Some(reason) = self.replay_error {
                 *step.replay_error.borrow_mut() = Some(Error::from_reason(reason));
             }
@@ -3343,6 +3361,81 @@ mod tests {
             count(&ledger, |c| matches!(c, Call::IntoDesynced)),
             0,
             "the error returns before consuming the successful outcome"
+        );
+    }
+
+    #[test]
+    fn run_mtp_turn_full_accept_rollback_error_aborts_immediately() {
+        let cycle = CycleArgmax {
+            draft_argmax: vec![4, 5],
+            verify_argmax: vec![4, 5, 6],
+        };
+        let mut backend = MockMtpBackend::new(
+            16,
+            4,
+            vec![7, 8, 9],
+            vec![cycle; 4],
+            /* desynced */ false,
+        )
+        .with_rollback_error("full-accept rollback failure");
+        let mut params = greedy_params();
+        params.max_new_tokens = 12;
+        params.mtp_depth = 2;
+
+        let mut tracker = ReasoningTracker::new(false, None, &[]);
+        let mut profiler =
+            mlx_core::decode_profiler::DecodeProfiler::new("mtp_turn_full_accept_err", "test");
+        profiler.enable_for_test();
+        let mut generated = Vec::new();
+        let mut token_history = Vec::new();
+        let mut finish_reason = String::from("length");
+        let mut first_token_instant = None;
+        let mut rng = rand::rng();
+        let y = MxArray::from_int32(&[3], &[1]).expect("seed construction");
+        let generation_stream = Stream::generation();
+
+        let result = run_mtp_turn(
+            &mut backend,
+            &mut rng,
+            MtpTurnArgs {
+                y,
+                depth: params.mtp_depth,
+                params: &params,
+                reasoning_tracker: &mut tracker,
+                profiler: &mut profiler,
+                max_new_tokens: params.max_new_tokens,
+                eos_id: 15,
+                generated_tokens: &mut generated,
+                token_history: &mut token_history,
+                finish_reason: &mut finish_reason,
+                first_token_instant: &mut first_token_instant,
+                report_perf: false,
+                generation_stream,
+                prompt_hidden: None,
+                prompt_hidden_ids: None,
+                cancel_flag: None,
+            },
+            None,
+        );
+
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("full-accept rollback failure must abort the cycle immediately"),
+        };
+        assert_eq!(err.reason, "full-accept rollback failure");
+        // Seed (3) + Step A (7) were emitted before cycle 1; none of cycle 1's
+        // tokens ([4, 5, 6]) may be emitted after rollback fails.
+        assert_eq!(generated, vec![3, 7]);
+        let ledger = backend.ledger_snapshot();
+        assert_eq!(
+            count(&ledger, |c| matches!(c, Call::VerifyStep { .. })),
+            1,
+            "must abort after the failing cycle without running another cycle"
+        );
+        assert_eq!(
+            count(&ledger, |c| matches!(c, Call::TakeReplayError)),
+            0,
+            "must NOT invoke take_replay_error mid-cycle (preserves sibling CUDA/GDN backends)"
         );
     }
 

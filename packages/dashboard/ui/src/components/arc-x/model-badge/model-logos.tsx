@@ -14,7 +14,16 @@ import styles from './model-logos.module.css';
  * the glyph only, an accent against the otherwise-monochrome chrome.
  */
 
-export type ModelFamily = 'qwen' | 'gemma' | 'liquid' | 'ornith' | 'internscience' | 'cloudflare' | 'hy' | 'generic';
+export type ModelFamily =
+  | 'qwen'
+  | 'gemma'
+  | 'liquid'
+  | 'ornith'
+  | 'internscience'
+  | 'cloudflare'
+  | 'hy'
+  | 'mistral'
+  | 'generic';
 
 /**
  * Classify a model id into a logo family by substring. Order matters: more
@@ -47,6 +56,17 @@ export function classifyModel(model: string): ModelFamily {
     return 'hy';
   }
   if (m.includes('gemma')) return 'gemma';
+  if (
+    m.includes('mistral') ||
+    m.includes('nemochonk') ||
+    m.includes('ministral') ||
+    m.includes('devstral') ||
+    m.includes('codestral') ||
+    m.includes('pixtral') ||
+    m.includes('mixtral')
+  ) {
+    return 'mistral';
+  }
   if (m.includes('lfm') || m.includes('liquid')) return 'liquid';
   if (m.includes('ornith')) return 'ornith';
   if (m.includes('agents-a1') || m.includes('internscience')) return 'internscience';
@@ -113,6 +133,8 @@ function isAsciiAlnum(ch: string): boolean {
   const lower = ch.toLowerCase();
   return isAsciiDigit(ch) || (lower >= 'a' && lower <= 'z' && lower.length === 1);
 }
+
+export { parseModelDisplay, type ModelDisplayName } from '../../../lib/model-display';
 
 interface LogoProps {
   className?: string;
@@ -237,6 +259,23 @@ function CloudflareLogo({ className }: LogoProps) {
   );
 }
 
+/**
+ * Mistral AI (NemoChonk / Mistral 5 / Ministral / Devstral / Codestral / Pixtral / Mixtral):
+ * the official five-band rainbow pixel "M" mark on its 7×5 grid, integer-aligned
+ * at 2×2 cells inside 16×16.
+ */
+function MistralLogo({ className }: LogoProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden>
+      <path fill="#FFD800" d="M3 3h2v2H3ZM11 3h2v2h-2Z" />
+      <path fill="#FFAF00" d="M3 5h4v2H3ZM9 5h4v2H9Z" />
+      <path fill="#FF8205" d="M3 7h10v2H3Z" />
+      <path fill="#FA500F" d="M3 9h2v2H3ZM7 9h2v2H7ZM11 9h2v2h-2Z" />
+      <path fill="#E10500" d="M1 11h6v2H1ZM9 11h6v2H9Z" />
+    </svg>
+  );
+}
+
 /** The brand logo for a model id, sized by `className`. */
 export function ModelLogo({ model, className }: { model: string; className?: string }) {
   switch (classifyModel(model)) {
@@ -246,6 +285,8 @@ export function ModelLogo({ model, className }: { model: string; className?: str
       return <QwenLogo className={className} />;
     case 'gemma':
       return <GemmaLogo className={className} />;
+    case 'mistral':
+      return <MistralLogo className={className} />;
     case 'liquid':
       return <LiquidLogo className={className} />;
     case 'ornith':

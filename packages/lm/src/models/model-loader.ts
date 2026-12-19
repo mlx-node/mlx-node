@@ -17,6 +17,7 @@ import {
   K2HorizonModel as NativeK2HorizonModel,
   Lfm2Model as NativeLfm2Model,
   MuseGlimmerModel as NativeMuseGlimmerModel,
+  NemoChonkModel as NativeNemoChonkModel,
   NemotronHModel as NativeNemotronHModel,
   QianfanOCRModel,
   Qwen3Model as NativeQwen3Model,
@@ -52,6 +53,7 @@ import {
   K2HorizonModel,
   Lfm2Model,
   MuseGlimmerModel,
+  NemoChonkModel,
   NemotronHModel,
   Qwen3Model,
   Qwen3MoeModel,
@@ -170,6 +172,11 @@ const LOADER_BINDINGS = {
       return Inkling2Model.load(modelPath, Object.keys(filtered).length === 0 ? null : filtered);
     },
     nativeModelClass: NativeInkling2Model,
+  },
+  nemochonk: {
+    load: (modelPath: string, options?: LoadModelOptions) =>
+      NemoChonkModel.load(modelPath, nativeLoadOptions('nemochonk', options)),
+    nativeModelClass: NativeNemoChonkModel,
   },
   lfm2: {
     load: (modelPath: string) => Lfm2Model.load(modelPath),

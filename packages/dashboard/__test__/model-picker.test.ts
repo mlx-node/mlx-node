@@ -814,4 +814,45 @@ describe('ModelPicker: footer, memory, and CSS structure', () => {
     expect(cssValue(rules, '.compact', 'min-height')).toBe('38px');
     expect(rules.some((rule) => rule.reduce && rule.selectors.includes(".menu[data-state='closed']"))).toBe(true);
   });
+
+  it('shows shortened preview name with special trigger chrome and opens Arc HoverCard on hover', async () => {
+    const previewId = 'mistralai-nemochonk-nano-95b-a7b-preview';
+    const previewBase: ModelBaseOption = {
+      base: previewId,
+      state: 'loaded',
+      facts: ['reads 780K words', 'MLX', '63.3 GB'],
+      variants: [{ id: previewId, label: 'MLX', state: 'loaded', facts: ['MLX', '63.3 GB'] }],
+      preselect: previewId,
+    };
+    const container = mount(
+      picker({
+        bases: [previewBase],
+        value: previewId,
+      }),
+    );
+
+    const triggerBtn = container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+    expect(triggerBtn.hasAttribute('data-preview')).toBe(true);
+    expect(triggerBtn.textContent).toContain('Nemochonk-nano');
+    expect(triggerBtn.textContent).not.toContain('preview');
+    expect(triggerBtn.getAttribute('title')).toBeNull();
+    expect(triggerBtn.getAttribute('aria-label')).toContain('Nemochonk-nano (Preview)');
+
+    // Hovering the trigger target opens the Arc HoverCard with the Preview badge and full checkpoint id.
+    const hoverTarget = container.querySelector<HTMLElement>('[data-hover-card]')!;
+    act(() => {
+      hoverTarget.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    });
+    await waitFor(() => document.body.querySelector<HTMLElement>('[role="tooltip"]') !== null);
+    const card = document.body.querySelector<HTMLElement>('[role="tooltip"]')!;
+    expect(card.textContent).toContain('Nemochonk-nano');
+    expect(card.textContent).toContain('Preview');
+    expect(card.textContent).toContain(previewId);
+
+    // Clicking still opens the dropdown menu cleanly with the Preview badge on the row.
+    const menu = await openMenu(container);
+    const row = findItem(menu, 'Nemochonk-nano');
+    expect(row.textContent).toContain('Nemochonk-nano');
+    expect(row.textContent).toContain('Preview');
+  });
 });

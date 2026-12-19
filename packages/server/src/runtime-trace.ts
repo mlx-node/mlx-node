@@ -294,6 +294,8 @@ export interface RuntimeSampleRecord extends RuntimeBase {
   memActive: number;
   memPeak: number;
   memCache: number;
+  /** Exact live resident paged KV cache pool bytes (disjoint from `memActive` and `memCache`); absent when unavailable. */
+  memKvPool?: number;
   /** `process.memoryUsage.rss()`. */
   rss: number;
   /** Darwin `ri_phys_footprint` in bytes; absent off macOS or when unavailable. */
@@ -593,6 +595,8 @@ export interface RuntimeLiveTurn {
   prepareMs: number | null;
   /** Prefill start to the first token (or to now), rounded to ms; null before the prefill. */
   prefillElapsedMs: number | null;
+  /** Active GPU time in this turn's own scheduled prefill slices, rounded to ms; null/absent when unavailable. */
+  prefillOwnMs?: number | null;
   /** Time since the first token, rounded to ms; null before it. */
   decodeElapsedMs: number | null;
   promptTokens: number | null;
@@ -653,6 +657,7 @@ export interface RuntimeLiveFile extends RuntimeHardwareFingerprint {
     active: number;
     peak: number;
     cache: number;
+    kvPool?: number;
     wiredLimit: number;
     rss: number;
     physFootprint?: number;

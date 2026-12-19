@@ -3429,14 +3429,9 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
     let stream_skip_special = backend.stream_skip_special_tokens();
     // One streaming bundle — detokenizer + cursors + emitter — built only
     // when a sink exists so the sync path never runs the emitter hook.
-    let mut turn_streaming = args.sink.map(|_| {
-        TurnStreaming::new(
-            backend,
-            tokenizer.inner(),
-            thinking.enabled,
-            stream_skip_special,
-        )
-    });
+    let mut turn_streaming = args
+        .sink
+        .map(|_| TurnStreaming::new(backend, &*tokenizer, thinking.enabled, stream_skip_special));
     let turn_token_observer = backend.turn_token_observer();
 
     profiler.begin_prefill();
@@ -3851,14 +3846,9 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
     let mut reasoning_tracker = ReasoningTracker::from_setup(&thinking, &close);
 
     let stream_skip_special = backend.stream_skip_special_tokens();
-    let mut turn_streaming = args.sink.map(|_| {
-        TurnStreaming::new(
-            backend,
-            tokenizer.inner(),
-            thinking.enabled,
-            stream_skip_special,
-        )
-    });
+    let mut turn_streaming = args
+        .sink
+        .map(|_| TurnStreaming::new(backend, &*tokenizer, thinking.enabled, stream_skip_special));
     let turn_token_observer = backend.turn_token_observer();
 
     let progress = args.sink.and_then(|sink| sink.progress());

@@ -12,8 +12,10 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import { CellGrid } from '../ui/src/components/arc-x/cell-grid/cell-grid.js';
 import { LiveStream, type LiveStreamPoint } from '../ui/src/components/arc-x/live-stream/live-stream.js';
 import {
+  laneSpeed,
   LiveTurnList,
   LiveTurnRow,
+  progressText,
   type LiveTurnRowProps,
 } from '../ui/src/components/arc-x/live-turn-row/live-turn-row.js';
 import { ModelBadge } from '../ui/src/components/arc-x/model-badge/model-badge.js';
@@ -119,6 +121,37 @@ describe('LiveStream', () => {
     expect(rows).toHaveLength(4);
     expect(rows[0]).toEqual(['0 seconds ago', '40.0']);
     expect(rows[1][0]).toBe('10 seconds ago');
+  });
+
+  it('keeps state + live pill on the header row and groups readouts together on their own row', () => {
+    const { container } = mount(
+      createElement(LiveStream, {
+        label: 'Output rate',
+        unit: 'tok/s',
+        points: stream(30),
+        nowMs: NOW,
+        live: true,
+        state: createElement('span', { 'data-testid': 'engine-state' }, '4 lanes · 2 decode · 1 prefill · 1 waiting'),
+        readouts: [
+          { key: 'out', label: 'Output rate', value: '54.9', unit: 'tok/s' },
+          { key: 'prefill', label: 'Prefill speed', value: '708', unit: 'tok/s' },
+        ],
+      }),
+    );
+    const group = byRole(container, 'group', 'Output rate') as HTMLElement;
+    const stateEl = group.querySelector('[data-testid="engine-state"]') as HTMLElement;
+    const pill = byRole(group, 'button', 'Live') as HTMLButtonElement;
+    // State and Live pill share the same top header row.
+    const headRow = stateEl.parentElement?.parentElement;
+    expect(headRow).not.toBeNull();
+    expect(headRow?.contains(pill)).toBe(true);
+    // Readouts live in their own sibling row below the header so Prefill speed never orphans under Output rate.
+    const readoutsRow = headRow?.nextElementSibling as HTMLElement | null;
+    expect(readoutsRow).not.toBeNull();
+    expect(headRow?.contains(readoutsRow)).toBe(false);
+    expect(readoutsRow?.textContent).toContain('Output rate');
+    expect(readoutsRow?.textContent).toContain('Prefill speed');
+    expect(readoutsRow?.children).toHaveLength(2);
   });
 });
 
@@ -276,6 +309,32 @@ describe('LiveTurnRow', () => {
     expect(short?.getAttribute('title')).toBe('1,792 of 7,168 tokens');
   });
 
+  it('formats preview model ids in accessible labels and lets the model badge shrink cleanly', () => {
+    const raw = 'mistralai-nemochonk-nano-95b-a7b-preview';
+    const rules = cssRules('components/arc-x/live-turn-row/live-turn-row.module.css');
+    expect(cssValue(rules, '.modelName', 'flex')).toBe('0 1 auto');
+    expect(cssValue(rules, '.modelName', 'min-width')).toBe('0');
+
+    const { container } = mount(
+      createElement(LiveTurnList, {
+        label: 'In flight',
+        children: createElement(LiveTurnRow, {
+          ...BASE,
+          model: raw,
+          phase: 'prefill',
+          prefillDone: 512,
+          prefillTotal: 1024,
+        }),
+      }),
+    );
+    const row = rowOf(container);
+    expect(row.getAttribute('aria-label')).toContain('Nemochonk-nano, prefill');
+    expect(row.getAttribute('aria-label')).not.toContain(raw);
+    const meters = allByRole(row, 'meter').map((node) => node.getAttribute('aria-label'));
+    expect(meters).toEqual(['Nemochonk-nano prefill', 'Nemochonk-nano context']);
+    expect(row.querySelector(`[data-model="${raw}"]`)).not.toBeNull();
+  });
+
   it('rows 9 and later show the same words and numbers', () => {
     const rows = Array.from({ length: 10 }, (_, index) =>
       createElement(LiveTurnRow, { ...BASE, key: `t${String(index)}` }),
@@ -283,6 +342,48 @@ describe('LiveTurnRow', () => {
     const { container } = mount(createElement(LiveTurnList, { label: 'In flight', children: rows }));
     expect(rowOf(container, 9).textContent).toBe(rowOf(container, 0).textContent);
     expect(rowOf(container, 9).getAttribute('aria-label')).toBe(rowOf(container, 0).getAttribute('aria-label'));
+  });
+
+  it('rates in-flight prefill on prefillOwnMs with wall fallback while keeping one-shot elapsed wall-clock', () => {
+    const shared = {
+      phase: 'prefill' as const,
+      prefillDone: 2048,
+      prefillTotal: 4096,
+      generatedTokens: null,
+      prefillElapsedMs: 2000,
+      decodeElapsedMs: null,
+    };
+    expect(laneSpeed({ ...shared, prefillOwnMs: 400 })).toEqual({ kind: 'prefill', tps: 5120 });
+    expect(laneSpeed({ ...shared, prefillOwnMs: null })).toEqual({ kind: 'prefill', tps: 1024 });
+    expect(laneSpeed({ ...shared, prefillOwnMs: 0 })).toEqual({ kind: 'prefill', tps: 1024 });
+    expect(laneSpeed(shared)).toEqual({ kind: 'prefill', tps: 1024 });
+
+    // One-shot progress text stays wall-clock (prefillElapsedMs).
+    expect(
+      progressText({
+        phase: 'prefill',
+        prefillDone: 0,
+        prefillTotal: 4096,
+        generatedTokens: null,
+        cachedTokens: null,
+        prefillElapsedMs: 12_000,
+      }),
+    ).toBe('4,096 tokens · 0:12');
+
+    const { container } = mount(
+      createElement(LiveTurnList, {
+        label: 'In flight',
+        children: createElement(LiveTurnRow, {
+          ...BASE,
+          phase: 'prefill',
+          prefillDone: 2048,
+          prefillTotal: 4096,
+          prefillElapsedMs: 2000,
+          prefillOwnMs: 400,
+        }),
+      }),
+    );
+    expect(rowOf(container).textContent).toContain('5,120 tok/s');
   });
 });
 

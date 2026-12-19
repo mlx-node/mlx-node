@@ -35,7 +35,7 @@ export interface WorkTotals {
   /** Kept tokens after each streamed lane's first, and the ms with at least one lane decoding that produced them. */
   outTokens: number;
   outMs: number;
-  /** Computed prompt tokens of rated prefills (`prefillTotal >= RATED_PREFILL_MIN_TOKENS`) and their lane prefill ms. */
+  /** Computed prompt tokens of rated prefills (`prefillTotal >= RATED_PREFILL_MIN_TOKENS`) and their active prefill ms. */
   prefillTokens: number;
   prefillMs: number;
 }
@@ -58,8 +58,10 @@ export interface LaneMark {
   newTokens: number;
   /** `prefillDone` already credited (rated lanes). */
   prefillTokens: number;
-  /** Prefill ms already paired with those tokens. */
+  /** Prefill wall ms already paired with those tokens (anchors the credit's wall interval). */
   prefillRatedMs: number;
+  /** Own GPU prefill ms already paired with those tokens (when native reports `prefillOwnMs`). */
+  prefillOwnRatedMs: number;
   /** Where the native prefill window started. */
   prefillStartAt: number | null;
   /** Where native decode started, and where it ended once the turn is done. */
@@ -100,6 +102,11 @@ interface Credit {
   start: number;
   end: number;
   tokens: number;
+}
+
+/** Prefill credit anchored on a wall `[start, end]` window interval with active GPU `workMs` (or wall fallback). */
+interface PrefillCredit extends Credit {
+  workMs: number;
 }
 
 type Span = [number, number];
@@ -159,9 +166,22 @@ function tokensIn(credit: Credit, from: number, to: number): number {
   return (credit.tokens * lengthIn([[credit.start, credit.end]], from, to)) / length;
 }
 
-function pushCredit(credits: Credit[], credit: Credit): void {
+/** The share of a prefill credit's active `workMs` whose wall interval falls inside `[from, to]`. */
+function workMsIn(credit: PrefillCredit, from: number, to: number): number {
+  const length = credit.end - credit.start;
+  if (length <= 0) return credit.end > from && credit.end <= to ? credit.workMs : 0;
+  return (credit.workMs * lengthIn([[credit.start, credit.end]], from, to)) / length;
+}
+
+function pushCredit<T extends Credit>(credits: T[], credit: T): void {
   if (credits.length >= CREDITS_MAX) credits.shift();
   credits.push(credit);
+}
+
+function pruneCredits<T extends Credit>(credits: T[], cutoff: number): void {
+  const kept = credits.filter((credit) => credit.end > cutoff);
+  credits.length = 0;
+  credits.push(...kept);
 }
 
 function rateOf(tokens: number, ms: number): number | null {
@@ -186,7 +206,7 @@ export class WorkLedger {
   /** Union of the decode time paired with tokens; kept as far back as a live lane can still pair, and one window. */
   private paired: Span[] = [];
   private readonly outCredits: Credit[] = [];
-  private readonly prefillCredits: Credit[] = [];
+  private readonly prefillCredits: PrefillCredit[] = [];
 
   /** A new lane, credited from `now`. `plain`: it has no native progress, and every advance credits it to running. */
   open(now: number, plain = false): LaneMark {
@@ -203,6 +223,7 @@ export class WorkLedger {
       newTokens: 0,
       prefillTokens: 0,
       prefillRatedMs: 0,
+      prefillOwnRatedMs: 0,
       prefillStartAt: null,
       decodeStartAt: null,
       decodeEndAt: null,
@@ -306,7 +327,7 @@ export class WorkLedger {
     let prefillMs = 0;
     for (const credit of this.prefillCredits) {
       prefillTokens += tokensIn(credit, from, now);
-      prefillMs += lengthIn([[credit.start, credit.end]], from, now);
+      prefillMs += workMsIn(credit, from, now);
     }
     return {
       windowMs: RATE_WINDOW_MS,
@@ -348,11 +369,8 @@ export class WorkLedger {
     }
     this.paired = this.paired.filter((span) => span[1] > keep);
     const cutoff = now - RATE_WINDOW_MS;
-    for (const credits of [this.outCredits, this.prefillCredits]) {
-      const kept = credits.filter((credit) => credit.end > cutoff);
-      credits.length = 0;
-      credits.push(...kept);
-    }
+    pruneCredits(this.outCredits, cutoff);
+    pruneCredits(this.prefillCredits, cutoff);
   }
 
   /** The advance of one native clock since the mark, never negative. */
@@ -380,13 +398,17 @@ export class WorkLedger {
     if (typeof done !== 'number' || !Number.isFinite(done) || done <= mark.prefillTokens) return;
     mark.prefillStartAt ??= (isMs(decode) ? at - decode : at) - elapsed;
     const tokens = done - mark.prefillTokens;
-    const ms = Math.max(0, elapsed - mark.prefillRatedMs);
+    const wallMs = Math.max(0, elapsed - mark.prefillRatedMs);
+    const own = snap.prefillOwnMs;
+    const hasOwn = isMs(own) && own > 0;
+    const workMs = hasOwn ? Math.max(0, own - mark.prefillOwnRatedMs) : wallMs;
     this.sum.prefillTokens += tokens;
-    this.sum.prefillMs += ms;
+    this.sum.prefillMs += workMs;
     const start = mark.prefillStartAt + mark.prefillRatedMs;
-    pushCredit(this.prefillCredits, { start, end: start + ms, tokens });
+    pushCredit(this.prefillCredits, { start, end: start + wallMs, tokens, workMs });
     mark.prefillTokens = done;
-    mark.prefillRatedMs += ms;
+    mark.prefillRatedMs += wallMs;
+    if (hasOwn) mark.prefillOwnRatedMs += workMs;
   }
 }
 

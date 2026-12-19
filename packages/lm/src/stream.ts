@@ -10,6 +10,7 @@ import {
   K2HorizonModel as K2HorizonModelNative,
   Lfm2Model as Lfm2ModelNative,
   MuseGlimmerModel as MuseGlimmerModelNative,
+  NemoChonkModel as NemoChonkModelNative,
   NemotronHModel as NemotronHModelNative,
   Qwen3Tokenizer,
   Qwen3Model as Qwen3ModelNative,
@@ -912,6 +913,9 @@ export class HyV4FlashModel extends makeStreamingModel(HyV4FlashModelNative, FAM
 
 /** Inkling-2-Mini hybrid SWA/Global + ShortConv + Looped MoE model with vision support. */
 export class Inkling2Model extends makeStreamingModel(Inkling2ModelNative, FAMILY_ROWS.inkling2.streamOpts) {}
+
+/** Mistral 5 / NemoChonk hybrid GDP + DSA + Latent Shortcut MXFP4 MoE model with Pixtral vision support. */
+export class NemoChonkModel extends makeStreamingModel(NemoChonkModelNative, FAMILY_ROWS.nemochonk.streamOpts) {}
 /** LFM2 model (text-only) — see {@link Qwen35Model} for the wrapper shape. */
 export class Lfm2Model extends makeStreamingModel(Lfm2ModelNative, FAMILY_ROWS.lfm2.streamOpts) {}
 
@@ -1209,6 +1213,7 @@ const FAMILY_WRAPPERS = {
   deepseek_v41: { wrapper: DeepseekV41Model, native: DeepseekV41ModelNative },
   hy_v4_flash: { wrapper: HyV4FlashModel, native: HyV4FlashModelNative, vision: true },
   inkling2: { wrapper: Inkling2Model, native: Inkling2ModelNative, vision: true },
+  nemochonk: { wrapper: NemoChonkModel, native: NemoChonkModelNative },
   lfm2: { wrapper: Lfm2Model, native: Lfm2ModelNative },
   // `lfm2_moe` loads through `lfm2`'s wrapper — there is no `Lfm2MoeModel`
   // class — and `lfm2`'s registry row owns its `streamOpts`.

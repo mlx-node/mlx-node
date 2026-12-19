@@ -25,6 +25,7 @@ import { errMessage } from '../lib/errors';
 import { EXPORT, fill, fillCount, ISSUE_URL, KIND_LABELS } from '../lib/export-strings';
 import { formatBytes } from '../lib/format';
 import { storeText } from '../lib/gmail-view';
+import { parseModelDisplay } from '../lib/model-display';
 import { toast } from '../lib/toast';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { PathText } from './arc-x/path-text/path-text';
@@ -418,8 +419,12 @@ export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps)
     const checkState =
       check.at === 'checking'
         ? check.parts > 1
-          ? fill(EXPORT.layers.checkingPart, { n: check.done + 1, count: check.parts, model: check.model })
-          : fill(EXPORT.layers.checking, { model: check.model })
+          ? fill(EXPORT.layers.checkingPart, {
+              n: check.done + 1,
+              count: check.parts,
+              model: parseModelDisplay(check.model).name,
+            })
+          : fill(EXPORT.layers.checking, { model: parseModelDisplay(check.model).name })
         : check.at === 'done'
           ? `${check.found === 0 ? EXPORT.layers.checkNone : fillCount(EXPORT.layers.checkFound, check.found)} ${fillCount(
               EXPORT.layers.checkShare,
@@ -428,7 +433,9 @@ export function ExportSheet({ sessionId, open, onOpenChange }: ExportSheetProps)
           : check.at === 'failed'
             ? check.why
             : (checkOff ??
-              `${storeText(EXPORT.layers.checkNote)} ${fill(EXPORT.layers.checkModel, { model: scan.check.model ?? '' })}`);
+              `${storeText(EXPORT.layers.checkNote)} ${fill(EXPORT.layers.checkModel, {
+                model: scan.check.model !== null ? parseModelDisplay(scan.check.model).name : '',
+              })}`);
     const personalNote =
       scan.personal.status === 'not-installed' ? EXPORT.layers.personalOffNote : EXPORT.layers.personalNaNote;
     body = (

@@ -20,6 +20,7 @@ export interface NormalizedModelConfig {
   readonly rawModelTypeLabel: string;
   readonly architectures: ReadonlySet<string>;
   readonly hasAudioDecoder?: boolean;
+  readonly isMistral5Params?: boolean;
 }
 
 export interface ModelConfigMatchContext extends NormalizedModelConfig {
@@ -168,6 +169,13 @@ const K2_THINKING_EFFORTS: readonly ReasoningEffortOption[] = Object.freeze([
   EFFORT_LOW,
   EFFORT_MEDIUM,
   EFFORT_HIGH_DEFAULT,
+]);
+
+/** Mistral 5 / NemoChonk native three-level reasoning effort (`low` / `high` default / `max`). */
+const NEMOCHONK_THINKING_EFFORTS: readonly ReasoningEffortOption[] = Object.freeze([
+  EFFORT_LOW,
+  EFFORT_HIGH_DEFAULT,
+  EFFORT_MAX,
 ]);
 
 /** Four-level families with native `none` / `low` / `high` (default) / `max` (Hy4-Flash, DeepSeek-V4.1). */
@@ -428,6 +436,18 @@ export const INKLING2_SAMPLING_DEFAULTS: ChatConfig = {
   topP: 1.0,
   topK: 0,
   minP: 0.0,
+  presencePenalty: 0.0,
+  repetitionPenalty: 1.0,
+};
+
+/**
+ * Sampling defaults from Mistral 5 / NemoChonk model card
+ * (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`).
+ */
+export const NEMOCHONK_SAMPLING_DEFAULTS: ChatConfig = {
+  temperature: 1.0,
+  topP: 1.0,
+  minP: 0.005,
   presencePenalty: 0.0,
   repetitionPenalty: 1.0,
 };
@@ -980,6 +1000,50 @@ export const MODEL_FAMILY_DATA = [
     },
   },
   {
+    id: 'nemochonk',
+    visionConfigKeys: ['vision_encoder', 'vision_config'],
+    kind: 'loadable',
+    match: {
+      rawModelTypes: ['nemochonk', 'mistral5', 'mistral_large5'],
+      architectureProbe: ({ architectures, isMistral5Params }) =>
+        architectures.has('MistralLarge5ForCausalLM') ||
+        architectures.has('MistralLarge5ForConditionalGeneration') ||
+        isMistral5Params === true,
+    },
+    acceptsKvFormat: true,
+    acceptsMaxMemory: true,
+    acceptsMaxContext: true,
+    acceptsCacheDisk: true,
+    publishesGovernorStateDisk: true,
+    /**
+     * Retains the native Tekken v15 `NemoChonkModel#applyChatTemplate`
+     * instead of installing the factory's path-backed Jinja tokenizer.
+     */
+    streamOpts: { recordModelPath: false, applyTemplate: false },
+    traits: {
+      reasoning: true,
+      thinkingLevelMap: {
+        minimal: 'low',
+        low: 'low',
+        medium: null,
+        high: 'high',
+        xhigh: null,
+        max: 'max',
+      },
+      reasoningEfforts: NEMOCHONK_THINKING_EFFORTS,
+      thinkingLevels: {
+        low: { reasoningEffort: 'low' },
+        high: 'default',
+        max: { reasoningEffort: 'max' },
+      },
+      fallbackContextWindow: 1048576,
+    },
+    launchPreset: {
+      sampling: NEMOCHONK_SAMPLING_DEFAULTS,
+      maxOutputTokens: 32768,
+    },
+  },
+  {
     id: 'lfm2',
     kind: 'loadable',
     match: { rawModelTypes: ['lfm2'] },
@@ -1356,6 +1420,20 @@ function normalizeConfig(modelPath: string, config: unknown): NormalizedModelCon
     object.audio_decoder_config !== null &&
     object.audio_decoder_config !== undefined;
 
+  const hasMistral5ParamsShape = (candidate: Record<string, unknown>): boolean =>
+    typeof candidate.hybrid_layer_pattern === 'string' &&
+    candidate.hybrid_layer_pattern.length > 0 &&
+    typeof candidate.gdp === 'object' &&
+    candidate.gdp !== null &&
+    !Array.isArray(candidate.gdp);
+
+  const isMistral5Params =
+    hasMistral5ParamsShape(object) ||
+    (typeof rawTextConfig === 'object' &&
+      rawTextConfig !== null &&
+      !Array.isArray(rawTextConfig) &&
+      hasMistral5ParamsShape(rawTextConfig as Record<string, unknown>));
+
   return {
     usesDefaultModelType,
     rawModelType,
@@ -1363,23 +1441,32 @@ function normalizeConfig(modelPath: string, config: unknown): NormalizedModelCon
     rawModelTypeLabel,
     architectures: new Set(architectures),
     hasAudioDecoder,
+    isMistral5Params,
   };
 }
 
 /**
- * Pure family detection over a parsed `config.json`: alias (or the qwen3
- * nullish default) picks a base family, then architecture probes refine it in
- * registry declaration order. Throws {@link MalformedModelConfigError} /
+ * Pure family detection over a parsed `config.json` (or Mistral-native
+ * `params.json`): alias (or the qwen3 nullish default when allowed) picks a
+ * base family, then architecture probes refine it in registry declaration
+ * order. Throws {@link MalformedModelConfigError} /
  * {@link UnsupportedModelTypeError} with `modelPath` naming the checkpoint.
  * The filesystem/GGUF half lives in `detectModelType`
  * (`models/model-loader.ts`); native-free consumers (dashboard labels via
  * `@mlx-node/agent/catalog`) call this directly.
  */
-export function matchFamily(modelPath: string, parsedConfig: unknown): ModelType {
+export function matchFamily(
+  modelPath: string,
+  parsedConfig: unknown,
+  options?: { readonly allowNullishDefault?: boolean },
+): ModelType {
   const config = normalizeConfig(modelPath, parsedConfig);
   const rows: readonly ModelFamilyData[] = MODEL_FAMILY_DATA;
+  const allowNullishDefault = options?.allowNullishDefault ?? true;
   const baseFamily = config.usesDefaultModelType
-    ? FAMILY_DATA_INDEX.defaultForNullishModelType
+    ? allowNullishDefault
+      ? FAMILY_DATA_INDEX.defaultForNullishModelType
+      : undefined
     : config.rawModelType === undefined
       ? undefined
       : FAMILY_DATA_INDEX.byRawModelType.get(config.rawModelType);

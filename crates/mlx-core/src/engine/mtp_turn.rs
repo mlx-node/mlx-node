@@ -23,7 +23,10 @@ use crate::engine::mtp_decode::{
     trace_acceptance_greedy, trace_acceptance_sparse,
 };
 use crate::engine::params::{ChatParams, generated_capacity_hint, resolve_enable_thinking};
-use crate::engine::penalties::{ReasoningTracker, ThinkingCut, apply_all_penalties};
+use crate::engine::penalties::{
+    ReasoningTracker, ThinkingCut, apply_all_penalties, apply_suppressed_open_token,
+    mask_suppressed_token,
+};
 use crate::nn::Embedding;
 use crate::sampling;
 use crate::stream::{Stream, WiredLimitContext};
@@ -77,8 +80,43 @@ fn debug_assert_one_frontier<S: MtpStepper>(step: &S, site: &str) {
 ///
 /// `cut` decides the rows at and after a thinking cut: they select the end
 /// tokens, and at row 0 the end tokens are also the first proposals.
+#[cfg(any(test, feature = "test-hooks"))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_mtp_cycle<S: MtpStepper>(
+    step: &mut S,
+    prev_hidden_in: MxArray,
+    prev_emb_in: MxArray,
+    last_committed_id: u32,
+    embedding: &Embedding,
+    token_history: &[u32],
+    params: &ChatParams,
+    rng: &mut impl rand::Rng,
+    profiler: &mut crate::decode_profiler::DecodeProfiler,
+    depth: usize,
+    ev_depth_policy: Option<&mut crate::engine::adaptive_depth::ExpectedValueDepthPolicy>,
+    commit_anchor: MtpCommitAnchor,
+    cut: Option<&ThinkingCut>,
+) -> Result<(MtpCycleOutcome, MxArray)> {
+    run_mtp_cycle_inner(
+        step,
+        prev_hidden_in,
+        prev_emb_in,
+        last_committed_id,
+        embedding,
+        token_history,
+        params,
+        rng,
+        profiler,
+        depth,
+        ev_depth_policy,
+        commit_anchor,
+        cut,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mtp_cycle_inner<S: MtpStepper>(
     step: &mut S,
     prev_hidden_in: MxArray,
     prev_emb_in: MxArray,
@@ -92,6 +130,7 @@ pub fn run_mtp_cycle<S: MtpStepper>(
     mut ev_depth_policy: Option<&mut crate::engine::adaptive_depth::ExpectedValueDepthPolicy>,
     commit_anchor: MtpCommitAnchor,
     cut: Option<&ThinkingCut>,
+    suppressed_open_token: Option<u32>,
 ) -> Result<(MtpCycleOutcome, MxArray)> {
     use crate::array::{DType, MxArray as A};
 
@@ -352,6 +391,10 @@ pub fn run_mtp_cycle<S: MtpStepper>(
         logits: verify_logits,
         hiddens: verify_hiddens,
     } = verify_step_res?;
+    let verify_logits = match suppressed_open_token {
+        Some(open_id) => mask_suppressed_token(&verify_logits, open_id)?,
+        None => verify_logits,
+    };
     tracing::debug!(
         target: "mlx_core::mtp",
         depth = effective_depth,
@@ -868,6 +911,9 @@ pub fn run_mtp_cycle<S: MtpStepper>(
         offset_delta = accepted_drafts as i64 - effective_depth as i64,
         "MTP rollback applied"
     );
+    if let Some(err) = step.take_rollback_error() {
+        return Err(err);
+    }
 
     // On rejection, restore the main path's GDN linear caches (back to
     // "after Step A": Step A processed `y_N` and the snapshot was taken
@@ -1466,6 +1512,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
             } else {
                 profiler.begin("rep_penalty");
                 logits = apply_all_penalties(logits, hist, p)?;
+                logits = apply_suppressed_open_token(logits, tracker)?;
                 profiler.end();
 
                 profiler.begin("sample");
@@ -1737,7 +1784,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
                 crate::engine::adaptive_depth::AdaptiveDepthMode::Throughput
             );
         let cycle_started_at = measure_throughput_cycle.then(std::time::Instant::now);
-        let cycle_res = run_mtp_cycle(
+        let cycle_res = run_mtp_cycle_inner(
             &mut step,
             prev_h,
             prev_e,
@@ -1751,6 +1798,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
             ev_depth_policy,
             commit_anchor,
             cut.as_ref(),
+            tracker.suppressed_open_token(),
         );
         profiler.end();
         // `run_mtp_cycle` returns the verify-final hidden so
@@ -2057,7 +2105,10 @@ pub(crate) trait FlatMtpBackend: MtpBackend {
         profiler.begin_prefill();
         let logits = self.prefill(prefill, stream)?;
         profiler.end_prefill();
+        let close = self.think_end_for_turn(args.config, args.tokenizer);
+        let reasoning_tracker = ReasoningTracker::from_setup(&args.thinking, &close);
         let logits = apply_all_penalties(logits, history, params)?;
+        let logits = apply_suppressed_open_token(logits, &reasoning_tracker)?;
         let y = sampling::sample(&logits, params.sampling_config)?;
         y.eval();
         if let Some(pr) = progress {
@@ -2162,7 +2213,7 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
     let mut ts = args.sink.map(|_| {
         TurnStreaming::new(
             &*backend,
-            tokenizer.inner(),
+            tokenizer.as_ref(),
             args.thinking.enabled,
             skip_special,
         )

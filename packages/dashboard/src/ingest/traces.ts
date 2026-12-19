@@ -453,7 +453,9 @@ function pickItlStats(value: unknown): Record<string, unknown> | undefined {
   return out;
 }
 
-function pickTtftParts(value: unknown): Record<string, number> | undefined {
+function pickTtftParts(
+  value: unknown,
+): { ownPrefill: number; claimWait: number; decode: number; otherPrefill: number } | undefined {
   if (!isPlainObject(value)) return undefined;
   const ownPrefill = nonNegOrUndefined(value.ownPrefill);
   const claimWait = nonNegOrUndefined(value.claimWait);
@@ -682,6 +684,10 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
   if (typeof trace.traceId !== 'string') return null;
   const model = strOrNull(trace.model);
   const measured = measuredPrefill(trace);
+  const ownPrefillMs =
+    typeof trace.prefillOwnMs === 'number' && Number.isFinite(trace.prefillOwnMs) && trace.prefillOwnMs > 0
+      ? trace.prefillOwnMs
+      : null;
   const modelId = nonEmptyOrNull(trace.modelId);
   const deltas = pickResidencyDeltas(trace);
   const prefixPromptDiverged = enumOrNull(trace.prefixPromptDiverged, PREFIX_PROMPT_DIVERGED);
@@ -712,6 +718,7 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     nativeFirstTokenMs: nonNegOrNull(trace.nativeFirstTokenMs),
     startToFirstTokenMs: nonNegOrNull(trace.startToFirstTokenMs),
     prefillMs: measured?.ms ?? null,
+    ownPrefillMs,
     prefillTokens: measured?.tokens ?? null,
     decodeTps: numOrNull(trace.decodeTps),
     mtpCycles: numOrNull(trace.mtpCycles),

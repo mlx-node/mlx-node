@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { downloadFile, listFiles, downloadFileToCacheDir, modelInfo, type ListFileEntry } from '@huggingface/hub';
 // Leaf subpath on purpose: `@mlx-node/server/host` would dlopen the native
 // addon, and downloading a model must work before any of that is needed.
-import { isGgufCompanionName } from '@mlx-node/lm/model-discovery';
+import { collectNemoChonkSplitShardGroups, isGgufCompanionName } from '@mlx-node/lm/model-discovery';
 import { resolveModelsDir } from '@mlx-node/server/host/paths';
 import { ttsComponents } from '@mlx-node/tts/catalog';
 
@@ -17,11 +17,13 @@ import { markCompletionPartial, readCompletion, writeCompletion, type DownloadCo
 import {
   ASSET_SIDECAR_CANDIDATES,
   CORE_FILES,
+  findMissingUnindexedSplitShards,
   ggufLoadEntries,
   ggufNextSteps,
   globSetLacksProjector,
   globToRegex,
   hasCertifiedLocalAlignmentTokenizer,
+  hasModelConfig,
   isAlignmentTokenizerPath,
   isCompatTokenizerPath,
   isDefaultModelDownloadPath,
@@ -31,11 +33,18 @@ import {
   isLoadableWeightFile,
   isLocalCopyComplete,
   isModelAlreadyDownloaded,
+  isNemoChonkConfig,
+  isNonEmptyRegularFile,
   isRetriableFetchError,
   isValidAlignmentTokenizerJson,
+  isValidTekkenJson,
   matchesAnyGlob,
+  parseSafetensorsIndexShards,
   pickAssetSidecars,
   planGgufProjectors,
+  readJsonConfigObjectSync,
+  readSafetensorsIndexShards,
+  requiresTekkenTokenizer,
   shouldIncludeTiktokenModel,
   withRetries,
   type GgufLoadEntry,
@@ -56,8 +65,10 @@ import { resolveHuggingFaceToken, setToken } from './hf-token.js';
 
 export {
   checkGgufTargets,
+  findIncompleteOnDiskReason,
   ggufLoadEntries,
   ggufNextSteps,
+  hasModelConfig,
   isDefaultModelDownloadPath,
   isGgufRepoComplete,
   isGlobMatchedSetComplete,
@@ -226,6 +237,7 @@ async function listModelFilesOnce(
 
   // Composite models declare mandatory components in their family metadata.
   // Read config and all component assets at the SAME revision as root weights.
+  let remoteConfig: unknown;
   if (allFiles.some((file) => file.path === 'config.json')) {
     const blob = await downloadFile({
       repo: { type: 'model', name: modelName },
@@ -234,7 +246,8 @@ async function listModelFilesOnce(
       revision,
     });
     if (!blob) throw new Error('Repository config disappeared while listing model assets');
-    components = ttsComponents(JSON.parse(await blob.text()) as { model_type?: unknown });
+    remoteConfig = JSON.parse(await blob.text());
+    components = ttsComponents(remoteConfig as { model_type?: unknown });
     if (components.length && !revision)
       throw new Error(
         'Composite models require an immutable revision; retry when the repository revision can be resolved',
@@ -257,7 +270,7 @@ async function listModelFilesOnce(
         }
     }
   }
-  return { totalSize, filesToDownload, allFiles, components };
+  return { totalSize, filesToDownload, allFiles, components, remoteConfig };
 }
 
 /**
@@ -278,21 +291,331 @@ async function resolveRemoteRevision(modelName: string, accessToken?: string): P
   }
 }
 
+const SAFETENSORS_INDEX_FILES = ['consolidated.safetensors.index.json', 'model.safetensors.index.json'] as const;
+
+/** Best-effort remote fetch of a safetensors shard index; returns `null` when unavailable or unparseable. */
+async function fetchRemoteIndexShards(
+  modelName: string,
+  indexFileName: string,
+  accessToken: string | undefined,
+  revision: string | undefined,
+): Promise<string[] | null> {
+  try {
+    const blob = await downloadFile({
+      repo: { type: 'model', name: modelName },
+      path: indexFileName,
+      accessToken,
+      revision,
+    });
+    if (!blob) return null;
+    return parseSafetensorsIndexShards(await blob.text());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check unindexed numbered safetensors split shard groups (e.g.
+ * `consolidated-00001-of-00002.safetensors`, `model-00001-of-00002.safetensors`)
+ * when no active shard index, single primary safetensors weight, or
+ * non-safetensors primary weight survives.
+ *
+ * Requires every shard `1..=total` in every surviving group, and when no
+ * numbered shard group survives at all, also inspects pre-sync/upstream
+ * manifests (`manifestCandidates`) so pruning or filtering out every shard of a
+ * primary numbered group cannot be bypassed by an auxiliary `.safetensors` file
+ * (such as `adapter_model.safetensors`) without a complete replacement primary
+ * layout.
+ */
+function findMissingUnindexedPrimaryReason(opts: {
+  activeSurviving: readonly string[];
+  manifestCandidates: readonly string[];
+  isShardAvailable: (shard: string) => boolean;
+  needsTekken: boolean;
+}): string | null {
+  const { activeSurviving, manifestCandidates, isShardAvailable, needsTekken } = opts;
+  const missingUnindexedShards = findMissingUnindexedSplitShards(activeSurviving, isShardAvailable);
+  if (missingUnindexedShards.length > 0) {
+    return `required shard(s) of unindexed shard set: ${missingUnindexedShards.join(', ')}`;
+  }
+  const survivingGroups = collectNemoChonkSplitShardGroups(activeSurviving);
+  if (survivingGroups.length === 0) {
+    const missingManifestShards = findMissingUnindexedSplitShards(manifestCandidates, isShardAvailable);
+    if (missingManifestShards.length > 0) {
+      return `required shard(s) of unindexed shard set: ${missingManifestShards.join(', ')}`;
+    }
+    if (needsTekken) {
+      return 'primary safetensors weights';
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspect whether a planned surviving manifest (`surviving`) omits a required
+ * config, NemoChonk `tekken.json`, weight, or indexed shard BEFORE any file is
+ * downloaded or pruned. Returns a human-readable missing-component reason, or
+ * `null` when the manifest looks loadable.
+ */
+async function findIncompletePreflightReason(opts: {
+  outputDir: string;
+  modelName: string;
+  accessToken: string | undefined;
+  revision: string | undefined;
+  surviving: readonly string[];
+  pruneList: readonly string[];
+  allRemotePaths: readonly string[];
+  remoteConfig: unknown;
+  isGlobRun: boolean;
+  isComplete: boolean;
+}): Promise<string | null> {
+  const { surviving, pruneList, allRemotePaths, outputDir, remoteConfig, isGlobRun, isComplete } = opts;
+  if (!hasModelConfig(surviving)) return 'config.json (or params.json + tekken.json)';
+  if (!surviving.some(isLoadableWeightFile)) return 'model weights';
+
+  const survivingSet = new Set(surviving);
+  const pruneSet = new Set(pruneList);
+  const allRemoteSet = new Set(allRemotePaths);
+
+  // Family-aware NemoChonk check: a NemoChonk `config.json` (or `params.json`)
+  // requires `tekken.json` in the surviving set even when `config.json` exists.
+  let needsTekken = !survivingSet.has('config.json') && survivingSet.has('params.json');
+  if (survivingSet.has('config.json')) {
+    const hfConfig = remoteConfig !== undefined ? remoteConfig : readJsonConfigObjectSync(outputDir, 'config.json');
+    needsTekken =
+      isNemoChonkConfig(hfConfig) ||
+      (survivingSet.has('params.json') && isNemoChonkConfig(readJsonConfigObjectSync(outputDir, 'params.json')));
+    if (needsTekken && !survivingSet.has('tekken.json')) {
+      return 'tekken.json';
+    }
+  }
+
+  const hasSingleHf =
+    (survivingSet.has('model.safetensors') && !pruneSet.has('model.safetensors')) ||
+    (survivingSet.has('weights.safetensors') && !pruneSet.has('weights.safetensors'));
+  const hasSingleConsolidated =
+    survivingSet.has('consolidated.safetensors') && !pruneSet.has('consolidated.safetensors');
+  const hasAnySafetensors = surviving.some((file) => !pruneSet.has(file) && file.endsWith('.safetensors'));
+  const hasNonSafetensorsWeight = surviving.some(
+    (file) =>
+      !pruneSet.has(file) &&
+      (file.endsWith('.pdiparams') || (file.endsWith('.gguf') && !isGgufCompanionName(basename(file)))),
+  );
+
+  let hasActiveSafetensorsIndex = false;
+  for (const indexFileName of SAFETENSORS_INDEX_FILES) {
+    const inSurviving = survivingSet.has(indexFileName) && !pruneSet.has(indexFileName);
+    const singleFileOverrides =
+      indexFileName === 'model.safetensors.index.json' ? hasSingleHf : !inSurviving && hasSingleConsolidated;
+    if (singleFileOverrides) continue;
+
+    const remoteHasIndex = allRemoteSet.has(indexFileName);
+    const filteredOutIndex =
+      !inSurviving &&
+      remoteHasIndex &&
+      hasAnySafetensors &&
+      !hasNonSafetensorsWeight &&
+      (pruneSet.has(indexFileName) || (isGlobRun && isComplete));
+
+    if (!inSurviving && !filteredOutIndex) continue;
+    if (inSurviving) hasActiveSafetensorsIndex = true;
+
+    const remoteShards = remoteHasIndex
+      ? await fetchRemoteIndexShards(opts.modelName, indexFileName, opts.accessToken, opts.revision)
+      : null;
+    if (remoteShards !== null) {
+      const missing = remoteShards.filter((shard) => !survivingSet.has(shard));
+      if (missing.length > 0) {
+        return `required shard(s) referenced by ${indexFileName}: ${missing.join(', ')}`;
+      }
+      if (!inSurviving) {
+        return `required shard index ${indexFileName}`;
+      }
+      continue;
+    }
+
+    const localShards = readSafetensorsIndexShards(outputDir, indexFileName);
+    if (localShards !== null) {
+      // Only flag shards still present in the remote repo so a legitimate
+      // upstream layout switch (where old shards disappeared remotely) is not
+      // blocked when the remote index could not be fetched during preflight.
+      const missing = localShards.filter((shard) => !survivingSet.has(shard) && allRemoteSet.has(shard));
+      if (missing.length > 0) {
+        return `required shard(s) referenced by ${indexFileName}: ${missing.join(', ')}`;
+      }
+    }
+
+    if (filteredOutIndex) {
+      return `required shard index ${indexFileName}`;
+    }
+  }
+
+  // Unindexed numbered safetensors split shard sets (e.g.
+  // `consolidated-00001-of-00002.safetensors`, `model-00001-of-00002.safetensors`):
+  // match `model-discovery.ts` by requiring every shard `1..=total` in every
+  // surviving group, and refusing to prune/omit an entire primary shard group
+  // unless a complete replacement primary layout survives.
+  if (!hasActiveSafetensorsIndex && !hasSingleHf && !hasSingleConsolidated && !hasNonSafetensorsWeight) {
+    const unindexedReason = findMissingUnindexedPrimaryReason({
+      activeSurviving: surviving.filter((file) => !pruneSet.has(file)),
+      manifestCandidates: [...pruneList, ...allRemotePaths],
+      isShardAvailable: (shard) => survivingSet.has(shard) && !pruneSet.has(shard),
+      needsTekken,
+    });
+    if (unindexedReason !== null) {
+      return unindexedReason;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Post-download, pre-prune check against files on disk: validates NemoChonk
+ * `tekken.json` and every shard referenced by surviving safetensors index files
+ * (or unindexed numbered shard groups) BEFORE deleting `pruneList` or
+ * publishing `.mlx-download-complete.json`.
+ */
+function findIncompleteOnDiskReason(opts: {
+  outputDir: string;
+  surviving: readonly string[];
+  pruneList: readonly string[];
+  allRemotePaths: readonly string[];
+  enforceCertifiedShardMembership: boolean;
+}): string | null {
+  const { outputDir, surviving, pruneList, allRemotePaths, enforceCertifiedShardMembership } = opts;
+  const survivingSet = new Set(surviving);
+  const pruneSet = new Set(pruneList);
+  const allRemoteSet = new Set(allRemotePaths);
+
+  const needsTekken = requiresTekkenTokenizer(outputDir, survivingSet);
+  if (needsTekken) {
+    if (!survivingSet.has('tekken.json') || !isValidTekkenJson(outputDir)) {
+      return 'tekken.json';
+    }
+  }
+
+  const hasSingleHf =
+    (survivingSet.has('model.safetensors') &&
+      !pruneSet.has('model.safetensors') &&
+      isNonEmptyRegularFile(join(outputDir, 'model.safetensors'))) ||
+    (survivingSet.has('weights.safetensors') &&
+      !pruneSet.has('weights.safetensors') &&
+      isNonEmptyRegularFile(join(outputDir, 'weights.safetensors')));
+  const hasSingleConsolidated =
+    survivingSet.has('consolidated.safetensors') &&
+    !pruneSet.has('consolidated.safetensors') &&
+    isNonEmptyRegularFile(join(outputDir, 'consolidated.safetensors'));
+  const hasAnySafetensors = surviving.some((file) => !pruneSet.has(file) && file.endsWith('.safetensors'));
+  const hasNonSafetensorsWeight = surviving.some(
+    (file) =>
+      !pruneSet.has(file) &&
+      (file.endsWith('.pdiparams') || (file.endsWith('.gguf') && !isGgufCompanionName(basename(file)))),
+  );
+
+  let hasActiveSafetensorsIndex = false;
+  for (const indexFileName of SAFETENSORS_INDEX_FILES) {
+    const indexOnDisk = existsSync(join(outputDir, indexFileName));
+    const indexPruned = pruneSet.has(indexFileName);
+    const singleFileOverrides =
+      indexFileName === 'model.safetensors.index.json' ? hasSingleHf : indexPruned && hasSingleConsolidated;
+    if (singleFileOverrides) continue;
+
+    if (indexOnDisk && !indexPruned) {
+      hasActiveSafetensorsIndex = true;
+      const shards = readSafetensorsIndexShards(outputDir, indexFileName);
+      if (shards === null) {
+        return `valid shard index ${indexFileName}`;
+      }
+      const missing = shards.filter(
+        (shard) =>
+          pruneSet.has(shard) ||
+          (enforceCertifiedShardMembership && !survivingSet.has(shard)) ||
+          !isNonEmptyRegularFile(join(outputDir, shard)),
+      );
+      if (missing.length > 0) {
+        return `required shard(s) referenced by ${indexFileName}: ${missing.join(', ')}`;
+      }
+    } else if (indexPruned && allRemoteSet.has(indexFileName) && hasAnySafetensors && !hasNonSafetensorsWeight) {
+      return `required shard index ${indexFileName}`;
+    }
+  }
+
+  if (!hasActiveSafetensorsIndex && !hasSingleHf && !hasSingleConsolidated && !hasNonSafetensorsWeight) {
+    const unindexedReason = findMissingUnindexedPrimaryReason({
+      activeSurviving: surviving.filter((file) => !pruneSet.has(file)),
+      manifestCandidates: enforceCertifiedShardMembership ? [...pruneList, ...allRemotePaths] : pruneList,
+      isShardAvailable: (shard) =>
+        !pruneSet.has(shard) &&
+        (!enforceCertifiedShardMembership || survivingSet.has(shard)) &&
+        isNonEmptyRegularFile(join(outputDir, shard)),
+      needsTekken,
+    });
+    if (unindexedReason !== null) {
+      return unindexedReason;
+    }
+  }
+
+  return null;
+}
+
 async function verifyDownload(
   outputDir: string,
   weightFiles: string[],
   requiredFiles: readonly ListFileEntry[] = [],
+  opts?: {
+    pruneSet?: ReadonlySet<string>;
+    certifiedSet?: ReadonlySet<string>;
+  },
 ): Promise<boolean> {
   console.log('\nVerifying download...');
 
   let allPresent = true;
+  const pruneSet = opts?.pruneSet ?? new Set<string>();
+  const certifiedSet = opts?.certifiedSet;
 
-  const configPath = join(outputDir, 'config.json');
-  if (!existsSync(configPath)) {
-    console.error('  ✗ Missing required file: config.json');
-    allPresent = false;
-  } else {
+  const hasHfConfig = existsSync(join(outputDir, 'config.json')) && !pruneSet.has('config.json');
+  const hasParams = existsSync(join(outputDir, 'params.json')) && !pruneSet.has('params.json');
+  const hasTekkenFile = existsSync(join(outputDir, 'tekken.json')) && !pruneSet.has('tekken.json');
+  const tekkenValid =
+    hasTekkenFile && (certifiedSet === undefined || certifiedSet.has('tekken.json')) && isValidTekkenJson(outputDir);
+
+  if (hasHfConfig) {
     console.log('  ✓ config.json');
+    const hfConfig = readJsonConfigObjectSync(outputDir, 'config.json');
+    const paramsConfig = hasParams ? readJsonConfigObjectSync(outputDir, 'params.json') : undefined;
+    if (
+      (hfConfig !== undefined && isNemoChonkConfig(hfConfig)) ||
+      (paramsConfig !== undefined && isNemoChonkConfig(paramsConfig))
+    ) {
+      if (tekkenValid) {
+        console.log('  ✓ tekken.json');
+      } else {
+        console.error('  ✗ Missing or invalid required file: tekken.json');
+        allPresent = false;
+      }
+    }
+  } else if (hasParams) {
+    const paramsConfig = readJsonConfigObjectSync(outputDir, 'params.json');
+    if (paramsConfig === undefined) {
+      console.error('  ✗ Invalid required file: params.json');
+      allPresent = false;
+    } else {
+      console.log('  ✓ params.json');
+    }
+    if (tekkenValid) {
+      console.log('  ✓ tekken.json');
+    } else {
+      console.error('  ✗ Missing or invalid required file: tekken.json');
+      allPresent = false;
+    }
+  } else {
+    if (hasTekkenFile) {
+      console.error('  ✗ Missing required file: params.json');
+    } else {
+      console.error('  ✗ Missing required file: config.json (or params.json + tekken.json)');
+    }
+    allPresent = false;
   }
 
   if (weightFiles.length === 0) {
@@ -302,8 +625,8 @@ async function verifyDownload(
 
   for (const file of weightFiles) {
     const path = join(outputDir, file);
-    if (!existsSync(path)) {
-      console.error(`  ✗ Missing weight file: ${file}`);
+    if (!isNonEmptyRegularFile(path)) {
+      console.error(`  ✗ Missing or empty weight file: ${file}`);
       allPresent = false;
     } else {
       console.log(`  ✓ ${file}`);
@@ -324,6 +647,46 @@ async function verifyDownload(
       allPresent = false;
     } else {
       console.log(`  ✓ ${file.path}`);
+    }
+  }
+
+  // Verify every shard referenced by any surviving safetensors shard index.
+  const hasSingleHfWeight =
+    (isNonEmptyRegularFile(join(outputDir, 'model.safetensors')) && !pruneSet.has('model.safetensors')) ||
+    (isNonEmptyRegularFile(join(outputDir, 'weights.safetensors')) && !pruneSet.has('weights.safetensors'));
+  const hasSingleConsolidatedWeight =
+    isNonEmptyRegularFile(join(outputDir, 'consolidated.safetensors')) && !pruneSet.has('consolidated.safetensors');
+  let hasActiveIndex = false;
+  for (const indexFileName of SAFETENSORS_INDEX_FILES) {
+    if (indexFileName === 'model.safetensors.index.json' && hasSingleHfWeight) continue;
+    if (!existsSync(join(outputDir, indexFileName)) || pruneSet.has(indexFileName)) continue;
+    hasActiveIndex = true;
+    const shards = readSafetensorsIndexShards(outputDir, indexFileName);
+    if (shards === null) {
+      console.error(`  ✗ Invalid or empty shard index: ${indexFileName}`);
+      allPresent = false;
+      continue;
+    }
+    for (const shard of shards) {
+      const excluded = pruneSet.has(shard) || (certifiedSet !== undefined && !certifiedSet.has(shard));
+      if (excluded || !isNonEmptyRegularFile(join(outputDir, shard))) {
+        console.error(`  ✗ Missing or incomplete indexed shard (${indexFileName}): ${shard}`);
+        allPresent = false;
+      }
+    }
+  }
+
+  if (!hasActiveIndex && !hasSingleHfWeight && !hasSingleConsolidatedWeight) {
+    const missingUnindexedShards = findMissingUnindexedSplitShards(
+      weightFiles,
+      (shard) =>
+        !pruneSet.has(shard) &&
+        (certifiedSet === undefined || certifiedSet.has(shard)) &&
+        isNonEmptyRegularFile(join(outputDir, shard)),
+    );
+    for (const shard of missingUnindexedShards) {
+      console.error(`  ✗ Missing or incomplete unindexed shard: ${shard}`);
+      allPresent = false;
     }
   }
 
@@ -618,7 +981,9 @@ export async function run(argv: string[]) {
       for (const path of planned) listed.add(path);
       for (const file of stale) listed.delete(file);
       surviving = [...listed].sort();
-      if (stale.length > 0 && (!surviving.includes('config.json') || !surviving.some(isLoadableWeightFile))) {
+      const missingTekken =
+        requiresTekkenTokenizer(outputDir, new Set(surviving)) && !surviving.includes('tekken.json');
+      if (stale.length > 0 && (!hasModelConfig(surviving) || !surviving.some(isLoadableWeightFile) || missingTekken)) {
         throw new Error(
           `Refusing to apply "${assetsRepo}" sidecar removals: they would leave no loadable checkpoint. ` +
             `The installed directory is unchanged.`,
@@ -756,11 +1121,13 @@ export async function run(argv: string[]) {
             return false;
           }
         };
-        const hasCertifiedTokenizer =
-          isValidNonEmptyFile('tokenizer.json') ||
-          (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
-            compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
-            compatFiles.every(isValidNonEmptyFile));
+        const needsTekken = requiresTekkenTokenizer(outputDir, new Set(existingTopLevelFiles));
+        const hasCertifiedTokenizer = needsTekken
+          ? completion!.files.includes('tekken.json') && isValidTekkenJson(outputDir)
+          : isValidNonEmptyFile('tokenizer.json') ||
+            (compatFiles.includes('tokenizer-compat/tokenizer.json') &&
+              compatFiles.includes('tokenizer-compat/chat_template.jinja') &&
+              compatFiles.every(isValidNonEmptyFile));
         const hasCertifiedAlignmentTokenizer = hasCertifiedLocalAlignmentTokenizer(outputDir, completion!.files);
         if (hasCertifiedTokenizer && hasCertifiedAlignmentTokenizer) {
           await repairSidecarsBeforeReturn();
@@ -770,12 +1137,13 @@ export async function run(argv: string[]) {
         }
         // No root `tokenizer.json` and no certified full `tokenizer-compat/*` set:
         // inspect the pinned remote manifest once so repos shipping `tiktoken.model`
-        // (e.g. Cloudflare/clef-2), `tokenizer-compat/*` (e.g. Qwen4 NVFP4), or
-        // `alignment_tokenizer/*` (Cohere-ASR v2) verify exact byte size and repair
-        // missing, uncertified, or truncated tokenizer assets while reusing
-        // already-present shards, and tokenizer-less repos (e.g. DFlash2 drafts)
-        // still short-circuit cleanly — failing open to the already-validated
-        // local marker if the tree endpoint is temporarily unreachable.
+        // (e.g. Cloudflare/clef-2), `tokenizer-compat/*` (e.g. Qwen4 NVFP4),
+        // `tekken.json` (NemoChonk), or `alignment_tokenizer/*` (Cohere-ASR v2)
+        // verify exact byte size and repair missing, uncertified, or truncated
+        // tokenizer assets while reusing already-present shards, and tokenizer-less
+        // repos (e.g. DFlash2 drafts) still short-circuit cleanly — failing open to
+        // the already-validated local marker if the tree endpoint is temporarily
+        // unreachable.
         let missingTokenizer = false;
         try {
           console.log('Fetching file list from HuggingFace...\n');
@@ -787,10 +1155,19 @@ export async function run(argv: string[]) {
             completion!.files,
           );
           missingTokenizer = cachedManifest.filesToDownload.some((f) => {
-            if (f.path !== 'tiktoken.model' && !isCompatTokenizerPath(f.path) && !isAlignmentTokenizerPath(f.path)) {
+            const isTekkenTarget = needsTekken && f.path === 'tekken.json';
+            if (
+              !isTekkenTarget &&
+              f.path !== 'tiktoken.model' &&
+              !isCompatTokenizerPath(f.path) &&
+              !isAlignmentTokenizerPath(f.path)
+            ) {
               return false;
             }
             if (!completion!.files.includes(f.path)) return true;
+            if (isTekkenTarget && !isValidTekkenJson(outputDir)) {
+              return true;
+            }
             if (isAlignmentTokenizerPath(f.path) && !isValidAlignmentTokenizerJson(outputDir, f.path)) {
               return true;
             }
@@ -883,7 +1260,7 @@ export async function run(argv: string[]) {
     await restoreCompletionMarker();
     throw error;
   }
-  const { filesToDownload, allFiles, components } = manifest;
+  const { filesToDownload, allFiles, components, remoteConfig } = manifest;
   let totalSize = manifest.totalSize;
 
   if (filesToDownload.length === 0) {
@@ -1050,41 +1427,30 @@ export async function run(argv: string[]) {
       !fullSemantics,
       exemptFromPrune,
     );
-    // A FRESH install that claims a loadable model — a catalog prescription, or
-    // one that pulled sidecars — must certify a config: isModelInstalled
-    // requires one for every build but a catalog GGUF that installs with none
-    // (CLEF), so a marker without it can never read as installed while the
-    // wizard calls the run a success. Updates are covered by the prune
-    // guard below, whose message names the removals that would break the
-    // install; this gate exists for the case with nothing to prune.
-    if (previousCompletion === null && (args.complete === true || assetsRepo !== undefined)) {
-      if (!certified.includes('config.json') || !certified.some(isLoadableWeightFile)) {
-        // The refusal cannot leave what it downloaded: a markerless directory
-        // of loadable weights reads as a PRESENT but foreign install — the
-        // dashboard renders a disabled card it is not allowed to repair. When
-        // nothing predates this run (the directory is new, or was empty), the
-        // honest "nothing was published" is removing it; a pre-existing
-        // markerless directory keeps its files, which are the user's to mix.
-        await restoreCompletionMarker();
-        if (existingTopLevelFiles.length === 0) {
-          await rm(outputDir, { recursive: true, force: true });
-        }
-        throw new Error(
-          `Refusing to certify "${modelName}": the selection has no ` +
-            `${certified.includes('config.json') ? 'model weights' : 'config.json'}` +
-            `${assetsRepo !== undefined ? ` (the repository provides none and "${assetsRepo}" provides none)` : ''}. ` +
-            `Nothing was published.`,
-        );
-      }
-    }
+    // A FRESH install or `--complete` certification that claims a loadable model
+    // must certify a valid config, required family tokenizer (`tekken.json` for
+    // NemoChonk), model weights, and every shard referenced by a shard index.
+    // Updates that would prune required files are caught below with a message
+    // naming the removals that would break the install.
     if (pruneList.length > 0) {
       // Pruning must never destroy the install: the surviving manifest has to
-      // keep a config and a weight. Upstream dropping the LAST config.json (a
-      // weight-only GGUF repo relies on the assets repo for it) is exactly
-      // that case — fail with everything unchanged, which running here makes
-      // literally true.
+      // keep a config, any required family tokenizer, weights, and every shard
+      // referenced by a safetensors shard index. Fail with everything unchanged,
+      // which running here before the first write makes literally true.
       const remaining = certified.filter((file) => !pruneList.includes(file));
-      if (!remaining.includes('config.json') || !remaining.some(isLoadableWeightFile)) {
+      const incompleteReason = await findIncompletePreflightReason({
+        outputDir,
+        modelName,
+        accessToken: HUGGINGFACE_TOKEN,
+        revision: remoteSha ?? undefined,
+        surviving: remaining,
+        pruneList,
+        allRemotePaths: remotePaths,
+        remoteConfig,
+        isGlobRun,
+        isComplete: args.complete === true,
+      });
+      if (incompleteReason !== null) {
         // "Unchanged" is only honest if the marker goes back too: this run
         // already downgraded it to `partial` before downloading, so refusing
         // here would strand the install as present-but-uncertified with no
@@ -1092,8 +1458,38 @@ export async function run(argv: string[]) {
         await restoreCompletionMarker();
         throw new Error(
           `Refusing to sync "${modelName}": removing ${pruneList.join(', ')} would leave no loadable checkpoint ` +
-            `(missing ${remaining.includes('config.json') ? 'model weights' : 'config.json'}). ` +
+            `(missing ${incompleteReason}). ` +
             `The installed directory is unchanged.`,
+        );
+      }
+    } else if (args.complete === true || (previousCompletion === null && assetsRepo !== undefined)) {
+      const incompleteReason = await findIncompletePreflightReason({
+        outputDir,
+        modelName,
+        accessToken: HUGGINGFACE_TOKEN,
+        revision: remoteSha ?? undefined,
+        surviving: certified,
+        pruneList,
+        allRemotePaths: remotePaths,
+        remoteConfig,
+        isGlobRun,
+        isComplete: args.complete === true,
+      });
+      if (incompleteReason !== null) {
+        // The refusal cannot leave what it downloaded: a markerless directory
+        // of loadable weights reads as a PRESENT but foreign install — the
+        // dashboard renders a disabled card it is not allowed to repair. When
+        // nothing predates this run (the directory is new, or was empty), the
+        // honest "nothing was published" is removing it; a pre-existing
+        // markerless directory keeps its files, which are the user's to mix.
+        await restoreCompletionMarker();
+        if (previousCompletion === null && existingTopLevelFiles.length === 0) {
+          await rm(outputDir, { recursive: true, force: true });
+        }
+        throw new Error(
+          `Refusing to certify "${modelName}": the selection has no ${incompleteReason}` +
+            `${assetsRepo !== undefined ? ` (the repository provides none and "${assetsRepo}" provides none)` : ''}. ` +
+            `Nothing was published.`,
         );
       }
     }
@@ -1127,6 +1523,7 @@ export async function run(argv: string[]) {
     const alreadyPresent = verifyContent
       ? await fileUpToDate(destPath, file)
       : isLocalCopyComplete(destPath, file.size) &&
+        (file.path !== 'tekken.json' || isValidTekkenJson(outputDir)) &&
         (!isAlignmentTokenizerPath(file.path) || isValidAlignmentTokenizerJson(outputDir, file.path));
     if (alreadyPresent) {
       console.log(
@@ -1181,35 +1578,65 @@ export async function run(argv: string[]) {
   // removed.
   const finalizeSync = async (): Promise<void> => {
     if (remoteSha === null) return; // nothing trustworthy to pin — legacy run
+    const remotePaths = allFiles.map((f) => f.path);
+    const remaining = pruneList.length > 0 ? certified.filter((file) => !pruneList.includes(file)) : certified;
     // `pruneList`/`certified` were computed in the preflight, BEFORE the
-    // download loop and the sidecar fetch wrote anything — so the two
-    // refusals below are FAIL-CLOSED backstops over the same values. The
-    // preflight already refused every case that could fire; these are kept
-    // so a future change that reorders a write still cannot certify a
-    // broken directory.
-    if (previousCompletion === null && (args.complete === true || assetsRepo !== undefined)) {
-      if (!certified.includes('config.json') || !certified.some(isLoadableWeightFile)) {
+    // download loop and the sidecar fetch wrote anything — and the on-disk
+    // check below additionally validates freshly downloaded index/config files
+    // BEFORE any file in `pruneList` is deleted or a completion marker written.
+    if (pruneList.length > 0) {
+      const reason = !hasModelConfig(remaining)
+        ? 'config.json (or params.json + tekken.json)'
+        : !remaining.some(isLoadableWeightFile)
+          ? 'model weights'
+          : findIncompleteOnDiskReason({
+              outputDir,
+              surviving: remaining,
+              pruneList,
+              allRemotePaths: remotePaths,
+              enforceCertifiedShardMembership: fullSemantics,
+            });
+      if (reason !== null) {
         await restoreCompletionMarker();
-        if (existingTopLevelFiles.length === 0) {
+        throw new Error(
+          `Refusing to sync "${modelName}": removing ${pruneList.join(', ')} would leave no loadable checkpoint ` +
+            `(missing ${reason}). ` +
+            `The installed directory is unchanged.`,
+        );
+      }
+    } else if (args.complete === true || (previousCompletion === null && assetsRepo !== undefined)) {
+      const reason = !hasModelConfig(certified)
+        ? 'config.json (or params.json + tekken.json)'
+        : !certified.some(isLoadableWeightFile)
+          ? 'model weights'
+          : findIncompleteOnDiskReason({
+              outputDir,
+              surviving: certified,
+              pruneList,
+              allRemotePaths: remotePaths,
+              enforceCertifiedShardMembership: fullSemantics,
+            });
+      if (reason !== null) {
+        await restoreCompletionMarker();
+        if (previousCompletion === null && existingTopLevelFiles.length === 0) {
           await rm(outputDir, { recursive: true, force: true });
         }
         throw new Error(
-          `Refusing to certify "${modelName}": the selection has no ` +
-            `${certified.includes('config.json') ? 'model weights' : 'config.json'}` +
+          `Refusing to certify "${modelName}": the selection has no ${reason}` +
             `${assetsRepo !== undefined ? ` (the repository provides none and "${assetsRepo}" provides none)` : ''}. ` +
             `Nothing was published.`,
         );
       }
-    }
-    if (pruneList.length > 0) {
-      const remaining = certified.filter((file) => !pruneList.includes(file));
-      if (!remaining.includes('config.json') || !remaining.some(isLoadableWeightFile)) {
-        await restoreCompletionMarker();
-        throw new Error(
-          `Refusing to sync "${modelName}": removing ${pruneList.join(', ')} would leave no loadable checkpoint ` +
-            `(missing ${remaining.includes('config.json') ? 'model weights' : 'config.json'}). ` +
-            `The installed directory is unchanged.`,
-        );
+    } else {
+      const reason = findIncompleteOnDiskReason({
+        outputDir,
+        surviving: remaining,
+        pruneList,
+        allRemotePaths: remotePaths,
+        enforceCertifiedShardMembership: fullSemantics,
+      });
+      if (reason !== null) {
+        throw new Error(`Refusing to certify "${modelName}": checkpoint is incomplete (missing ${reason}).`);
       }
     }
     const installedConfig = existsSync(join(outputDir, 'config.json'))
@@ -1283,10 +1710,18 @@ export async function run(argv: string[]) {
     console.log('Note: After download, convert to MLX format:');
     console.log(`    mlx convert --input ${outputDir} --output ${outputDir}-mlx-bf16\n`);
 
+    const hasHfConfigInDownload = filesToDownload.some((file) => file.path === 'config.json');
     const requiredFiles = filesToDownload.filter(
-      (file) => file.path === 'tiktoken.model' || isCompatTokenizerPath(file.path),
+      (file) =>
+        file.path === 'tiktoken.model' ||
+        isCompatTokenizerPath(file.path) ||
+        file.path === 'tekken.json' ||
+        (!hasHfConfigInDownload && file.path === 'params.json'),
     );
-    const success = await verifyDownload(outputDir, weightFiles, requiredFiles);
+    const pruneSet = new Set(pruneList);
+    const certifiedSet =
+      remoteSha !== null && fullSemantics ? new Set(certified.filter((file) => !pruneSet.has(file))) : undefined;
+    const success = await verifyDownload(outputDir, weightFiles, requiredFiles, { pruneSet, certifiedSet });
     if (success) {
       await finalizeSync();
       console.log('\nModel downloaded successfully!\n');

@@ -69,6 +69,7 @@ export interface RuntimeSeries {
     memActiveMax: number | null;
     memPeakMax: number | null;
     memCacheAvg: number | null;
+    memKvPoolAvg?: number | null;
     rssMax: number | null;
     inFlightAvg: number | null;
     inFlightMax: number | null;
@@ -214,18 +215,18 @@ export function handleRuntimeSeries(ctx: WorkerApiContext, req: ApiRequest): Run
     sqlite
       .prepare(
         `SELECT t, SUM(n) AS samples, SUM(a) AS memActiveAvg, SUM(m) AS memActiveMax, SUM(pk) AS memPeakMax,
-                SUM(c) AS memCacheAvg, SUM(r) AS rssMax, SUM(ifa) AS inFlightAvg, SUM(ifm) AS inFlightMax,
-                SUM(q) AS queuedMax, SUM(b) AS busyMs, SUM(ok) AS okTurns, SUM(er) AS errorTurns,
-                SUM(ca) AS cancelledTurns, SUM(tok) AS outTokens, SUM(rej) AS rejected,
+                SUM(c) AS memCacheAvg, SUM(kv) AS memKvPoolAvg, SUM(r) AS rssMax, SUM(ifa) AS inFlightAvg,
+                SUM(ifm) AS inFlightMax, SUM(q) AS queuedMax, SUM(b) AS busyMs, SUM(ok) AS okTurns,
+                SUM(er) AS errorTurns, SUM(ca) AS cancelledTurns, SUM(tok) AS outTokens, SUM(rej) AS rejected,
                 SUM(lo) AS loadingMs, SUM(wa) AS waitingMs, SUM(pr) AS prepareMs, SUM(pf) AS prefillMs,
                 SUM(de) AS decodeMs, SUM(ru) AS runningMs, SUM(rot) AS rateOutTokens, SUM(rom) AS rateOutMs,
                 SUM(rpt) AS ratePrefillTokens, SUM(rpm) AS ratePrefillMs
          FROM (SELECT ${t} AS t, proc_key, COUNT(*) AS n,
                       AVG(mem_active) AS a, MAX(mem_active) AS m, MAX(mem_peak) AS pk, AVG(mem_cache) AS c,
-                      MAX(rss) AS r, AVG(in_flight) AS ifa, MAX(in_flight) AS ifm, MAX(queued) AS q,
-                      SUM(COALESCE(busy_ms, 0)) AS b, SUM(COALESCE(d_ok, 0)) AS ok, SUM(COALESCE(d_error, 0)) AS er,
-                      SUM(COALESCE(d_cancelled, 0)) AS ca, SUM(COALESCE(d_out_tokens, 0)) AS tok,
-                      SUM(COALESCE(d_rejected, 0)) AS rej,
+                      AVG(mem_kv_pool) AS kv, MAX(rss) AS r, AVG(in_flight) AS ifa, MAX(in_flight) AS ifm,
+                      MAX(queued) AS q, SUM(COALESCE(busy_ms, 0)) AS b, SUM(COALESCE(d_ok, 0)) AS ok,
+                      SUM(COALESCE(d_error, 0)) AS er, SUM(COALESCE(d_cancelled, 0)) AS ca,
+                      SUM(COALESCE(d_out_tokens, 0)) AS tok, SUM(COALESCE(d_rejected, 0)) AS rej,
                       SUM(COALESCE(loading_ms, 0)) AS lo, SUM(COALESCE(waiting_ms, 0)) AS wa,
                       SUM(COALESCE(prepare_ms, 0)) AS pr, SUM(COALESCE(prefill_ms, 0)) AS pf,
                       SUM(COALESCE(decode_ms, 0)) AS de, SUM(COALESCE(running_ms, 0)) AS ru,
@@ -242,6 +243,7 @@ export function handleRuntimeSeries(ctx: WorkerApiContext, req: ApiRequest): Run
     memActiveMax: toNum(row.memActiveMax),
     memPeakMax: toNum(row.memPeakMax),
     memCacheAvg: toNum(row.memCacheAvg),
+    memKvPoolAvg: toNum(row.memKvPoolAvg),
     rssMax: toNum(row.rssMax),
     inFlightAvg: toNum(row.inFlightAvg),
     inFlightMax: toNum(row.inFlightMax),

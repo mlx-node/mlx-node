@@ -60,6 +60,13 @@ const TABLE: Record<string, { levels: string[]; settings: Record<string, LevelSe
       medium: { reasoningEffort: 'medium' },
     },
   },
+  nemochonk: {
+    levels: ['low', 'high', 'max'],
+    settings: {
+      low: { reasoningEffort: 'low' },
+      max: { reasoningEffort: 'max' },
+    },
+  },
   k2_horizon: {
     levels: ['low', 'medium', 'high'],
     settings: { low: { reasoningEffort: 'low', thinkingTokenBudget: 256 }, medium: { reasoningEffort: 'medium' } },

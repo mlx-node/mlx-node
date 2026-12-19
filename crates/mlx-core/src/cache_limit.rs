@@ -1510,6 +1510,8 @@ pub struct MemoryStats {
     pub cache: f64,
     /// Metal `max_recommended_working_set_size` snapshot (0 on non-Metal).
     pub wired_limit: f64,
+    /// Resident paged KV cache pool bytes allocated outside MLX's allocator.
+    pub kv_pool: f64,
 }
 
 /// Drain the MLX allocator's free-pool.
@@ -1552,5 +1554,6 @@ pub fn memory_stats() -> MemoryStats {
         peak: get_peak_memory(),
         cache: get_cache_memory(),
         wired_limit: WiredLimitContext::get_max_working_set_size() as f64,
+        kv_pool: mlx_paged_attn::live_kv_pool_bytes() as f64,
     }
 }

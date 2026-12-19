@@ -2566,4 +2566,214 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       ['qwen4-mlx-affine-no-config-block', 'qwen4_exp', 'mlx', 'qwen4-mlx-affine-no-config-block'],
     ]);
   });
+
+  it('discovers Mistral-native params.json + tekken.json + consolidated*.safetensors NemoChonk checkpoints', async () => {
+    const dir = modelsDir('nemochonk-native', {
+      'mistralai-nemochonk-nano/params.json': JSON.stringify({
+        dim: 3072,
+        n_layers: 72,
+        head_dim: 256,
+        hidden_dim: 12288,
+        n_heads: 16,
+        n_kv_heads: 1,
+        vocab_size: 262144,
+        max_position_embeddings: 1_048_576,
+        hybrid_layer_pattern: 'M-M*E',
+        gdp: { n_qk_heads: 24, n_v_heads: 24, qk_head_dim: 128, v_head_dim: 64 },
+        vision_encoder: {
+          hidden_size: 2048,
+          patch_size: 14,
+          spatial_merge_size: 2,
+          max_image_size: 1540,
+        },
+      }),
+      'mistralai-nemochonk-nano/tekken.json': '{}',
+      'mistralai-nemochonk-nano/consolidated.safetensors.index.json': JSON.stringify({
+        weight_map: { 'tok_embeddings.weight': 'consolidated-00001-of-00002.safetensors' },
+      }),
+      'mistralai-nemochonk-nano/consolidated-00001-of-00002.safetensors': 'shard1',
+      'mistralai-nemochonk-nano/consolidated-00002-of-00002.safetensors': 'shard2',
+      // A non-NemoChonk params.json without config.json must not fall back to qwen3.
+      'unrelated-params/params.json': JSON.stringify({ dim: 4096, n_layers: 32 }),
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({
+      name: 'mistralai-nemochonk-nano',
+      path: join(dir, 'mistralai-nemochonk-nano'),
+      modelType: 'nemochonk',
+      contextWindow: 1_048_576,
+      supportsImages: true,
+      format: 'mlx',
+    });
+    expect(found[0]!.preset.sampling).toMatchObject({ temperature: 1.0, topP: 1.0, minP: 0.005 });
+    expect(found[0]!.traits.reasoningEfforts).toEqual([
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+      { value: 'max', label: 'Max' },
+    ]);
+  });
+
+  it('rejects incomplete NemoChonk checkpoints (missing/invalid tekken.json, missing/empty indexed shard, weightless) while discovering complete ones (3B-TS-3)', async () => {
+    const nemoParams = JSON.stringify({
+      dim: 3072,
+      n_layers: 72,
+      max_position_embeddings: 1_048_576,
+      hybrid_layer_pattern: 'M-M*E',
+      gdp: { n_qk_heads: 24, n_v_heads: 24, qk_head_dim: 128, v_head_dim: 64 },
+      vision_encoder: { hidden_size: 2048, patch_size: 14, spatial_merge_size: 2, max_image_size: 1540 },
+    });
+    const twoShardIndex = JSON.stringify({
+      weight_map: {
+        'tok_embeddings.weight': 'consolidated-00001-of-00002.safetensors',
+        'output.weight': 'consolidated-00002-of-00002.safetensors',
+      },
+    });
+
+    const dir = modelsDir('nemochonk-completeness', {
+      // 1. Complete indexed native NemoChonk -> discovered.
+      'complete-indexed/params.json': nemoParams,
+      'complete-indexed/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'complete-indexed/consolidated.safetensors.index.json': twoShardIndex,
+      'complete-indexed/consolidated-00001-of-00002.safetensors': 'shard1',
+      'complete-indexed/consolidated-00002-of-00002.safetensors': 'shard2',
+
+      // 2. Complete unindexed single-file native NemoChonk -> discovered.
+      'complete-single/params.json': nemoParams,
+      'complete-single/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'complete-single/consolidated.safetensors': 'weights',
+
+      // 3. Complete HF-style config.json NemoChonk with tekken.json -> discovered.
+      'complete-hf-style/config.json': JSON.stringify({ model_type: 'nemochonk', max_position_embeddings: 262_144 }),
+      'complete-hf-style/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'complete-hf-style/model.safetensors': 'weights',
+
+      // 4. Standard HF Qwen3 without tekken.json -> still discovered normally.
+      'standard-qwen3/config.json': JSON.stringify({ model_type: 'qwen3', max_position_embeddings: 40_960 }),
+      'standard-qwen3/model.safetensors': 'weights',
+
+      // 5. Missing tekken.json (native params.json) -> excluded.
+      'missing-tekken-native/params.json': nemoParams,
+      'missing-tekken-native/consolidated.safetensors': 'weights',
+
+      // 6. Missing tekken.json (HF config.json) -> excluded.
+      'missing-tekken-hf/config.json': JSON.stringify({ model_type: 'nemochonk' }),
+      'missing-tekken-hf/tokenizer.json': '{}',
+      'missing-tekken-hf/model.safetensors': 'weights',
+
+      // 7. Empty 0-byte tekken.json -> excluded.
+      'empty-tekken/params.json': nemoParams,
+      'empty-tekken/tekken.json': '',
+      'empty-tekken/consolidated.safetensors': 'weights',
+
+      // 8. Truncated/malformed tekken.json -> excluded.
+      'corrupt-tekken/params.json': nemoParams,
+      'corrupt-tekken/tekken.json': '{"config":',
+      'corrupt-tekken/consolidated.safetensors': 'weights',
+
+      // 9. Missing shard 2 referenced by consolidated.safetensors.index.json (even with shard 1 visible!) -> excluded.
+      'missing-shard-2/params.json': nemoParams,
+      'missing-shard-2/tekken.json': '{}',
+      'missing-shard-2/consolidated.safetensors.index.json': twoShardIndex,
+      'missing-shard-2/consolidated-00001-of-00002.safetensors': 'shard1',
+
+      // 10. Missing shard 2 referenced by index even alongside an unindexed consolidated.safetensors -> excluded.
+      'index-overrides-single/params.json': nemoParams,
+      'index-overrides-single/tekken.json': '{}',
+      'index-overrides-single/consolidated.safetensors': 'single',
+      'index-overrides-single/consolidated.safetensors.index.json': twoShardIndex,
+      'index-overrides-single/consolidated-00001-of-00002.safetensors': 'shard1',
+
+      // 11. Empty 0-byte shard referenced by index -> excluded.
+      'empty-shard/params.json': nemoParams,
+      'empty-shard/tekken.json': '{}',
+      'empty-shard/consolidated.safetensors.index.json': twoShardIndex,
+      'empty-shard/consolidated-00001-of-00002.safetensors': 'shard1',
+      'empty-shard/consolidated-00002-of-00002.safetensors': '',
+
+      // 12. Index path traversal escaping modelDir -> excluded.
+      'outside.safetensors': 'outside',
+      'traversal-index/params.json': nemoParams,
+      'traversal-index/tekken.json': '{}',
+      'traversal-index/consolidated.safetensors.index.json': JSON.stringify({
+        weight_map: { 'tok_embeddings.weight': '../outside.safetensors' },
+      }),
+
+      // 13. Weightless NemoChonk (params.json + tekken.json, no weights) -> excluded.
+      'weightless-native/params.json': nemoParams,
+      'weightless-native/tekken.json': '{}',
+
+      // 14. Weightless HF NemoChonk (config.json + tekken.json, no weights) -> excluded.
+      'weightless-hf/config.json': JSON.stringify({ model_type: 'nemochonk' }),
+      'weightless-hf/tekken.json': '{}',
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => [m.name, m.modelType, m.supportsImages])).toEqual([
+      ['complete-hf-style', 'nemochonk', false],
+      ['complete-indexed', 'nemochonk', true],
+      ['complete-single', 'nemochonk', true],
+      ['standard-qwen3', 'qwen3', false],
+    ]);
+  });
+
+  it('requires every numbered shard 1..=total for unindexed split NemoChonk checkpoints (4B-TS-4)', async () => {
+    const nemoParams = JSON.stringify({
+      dim: 3072,
+      n_layers: 72,
+      max_position_embeddings: 1_048_576,
+      hybrid_layer_pattern: 'M-M*E',
+      gdp: { n_qk_heads: 24, n_v_heads: 24, qk_head_dim: 128, v_head_dim: 64 },
+      vision_encoder: { hidden_size: 2048, patch_size: 14, spatial_merge_size: 2, max_image_size: 1540 },
+    });
+
+    const dir = modelsDir('nemochonk-unindexed-split', {
+      // Missing shard 2 of 2 (no index JSON).
+      'consolidated-split/params.json': nemoParams,
+      'consolidated-split/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'consolidated-split/consolidated-00001-of-00002.safetensors': 'shard1',
+
+      // HF-style model-00001-of-00002 missing shard 2.
+      'model-split/params.json': nemoParams,
+      'model-split/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'model-split/model-00001-of-00002.safetensors': 'shard1',
+
+      // Unequal zero-padded digit width -> rejected.
+      'bad-width/params.json': nemoParams,
+      'bad-width/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'bad-width/consolidated-01-of-00002.safetensors': 'shard1',
+      'bad-width/consolidated-02-of-00002.safetensors': 'shard2',
+
+      // Out-of-range shard index / zero total -> rejected.
+      'bad-range/params.json': nemoParams,
+      'bad-range/tekken.json': JSON.stringify({ config: { version: 'v15' } }),
+      'bad-range/consolidated-00000-of-00002.safetensors': 'shard0',
+      'bad-range/consolidated-00003-of-00002.safetensors': 'shard3',
+      'bad-range/consolidated-00001-of-00000.safetensors': 'zero-total',
+    });
+
+    const failures: string[] = [];
+    expect(await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) })).toEqual([]);
+    expect(failures).toEqual([]);
+
+    // Empty 0-byte shard 2 still fails completeness.
+    writeFileSync(join(dir, 'consolidated-split', 'consolidated-00002-of-00002.safetensors'), '');
+    expect(await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) })).toEqual([]);
+    expect(failures).toEqual([]);
+
+    // Adding non-empty shard 2 makes both split checkpoints complete and discoverable.
+    writeFileSync(join(dir, 'consolidated-split', 'consolidated-00002-of-00002.safetensors'), 'shard2');
+    writeFileSync(join(dir, 'model-split', 'model-00002-of-00002.safetensors'), 'shard2');
+    const discovered = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(discovered.map((m) => [m.name, m.modelType, m.supportsImages])).toEqual([
+      ['consolidated-split', 'nemochonk', true],
+      ['model-split', 'nemochonk', true],
+    ]);
+  });
 });

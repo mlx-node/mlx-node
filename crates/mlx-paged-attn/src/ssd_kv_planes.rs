@@ -102,6 +102,9 @@ mod imp {
         layers: Vec<SsdLayerBuffers>,
         hot_slots: u32,
         num_idx_pages: u32,
+        // Declared after `layers` so Metal buffers release before their bytes
+        // are subtracted from `LIVE_KV_POOL_BYTES` on Drop.
+        _live_bytes: crate::live_pool_bytes::KvPoolBytesGuard,
     }
 
     // SAFETY: `metal::Buffer` and `PoolResidency` are thread-safe (`Send + Sync`);
@@ -286,6 +289,7 @@ mod imp {
                 format!("SsdKvPlanes::new: failed to reserve layer table for {num_layers} layers")
             })?;
 
+            let mut allocated_bytes = 0u64;
             for layer in 0..num_layers {
                 let key = alloc_zeroed_shared(&device, layer, "key", kv_bytes_u64, kv_bytes)?;
                 let value = alloc_zeroed_shared(&device, layer, "value", kv_bytes_u64, kv_bytes)?;
@@ -295,13 +299,17 @@ mod imp {
                     alloc_zeroed_shared(&device, layer, "v_scales", scale_bytes_u64, scale_bytes)?;
                 let index =
                     alloc_zeroed_shared(&device, layer, "index", index_bytes_u64, index_bytes)?;
-                layers.push(SsdLayerBuffers {
+                let layer_bufs = SsdLayerBuffers {
                     key,
                     value,
                     k_scales,
                     v_scales,
                     index,
-                });
+                };
+                for buf in layer_bufs.buffers() {
+                    allocated_bytes = allocated_bytes.saturating_add(buf.length());
+                }
+                layers.push(layer_bufs);
             }
 
             let clock = Arc::clone(crate::residency::clock());
@@ -321,11 +329,14 @@ mod imp {
                 }
             };
 
+            let _live_bytes = crate::live_pool_bytes::KvPoolBytesGuard::new(allocated_bytes);
+
             Ok(Self {
                 _residency: residency,
                 layers,
                 hot_slots,
                 num_idx_pages,
+                _live_bytes,
             })
         }
 

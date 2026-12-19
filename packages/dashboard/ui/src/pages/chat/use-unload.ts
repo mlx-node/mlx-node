@@ -10,6 +10,7 @@ import type { UnloadControl } from '../../components/unload-button';
 import { DashboardApiError, mutate } from '../../lib/api';
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatHostState } from '../../lib/chat-types';
+import { parseModelDisplay } from '../../lib/model-display';
 import { toast } from '../../lib/toast';
 
 export const UNLOAD_PATH = '/chat/engine/unload';
@@ -43,7 +44,7 @@ export function useUnload(host: ChatHostState | null): Unload {
     try {
       const answer = await mutate<{ unloaded: string[] }>('POST', UNLOAD_PATH);
       setHidden(new Set([...answer.unloaded, modelId]));
-      toast.success(fill(CHAT.engine.unloaded, { model: modelId }));
+      toast.success(fill(CHAT.engine.unloaded, { model: parseModelDisplay(modelId).name }));
     } catch (err) {
       const reason = err instanceof DashboardApiError ? err.reason : undefined;
       toast.error(reason === 'engine-busy' ? CHAT.engine.unloadBusy : CHAT.engine.unloadFailed);

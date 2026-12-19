@@ -24,6 +24,7 @@ interface Proc {
   outputTps: number | null;
   inFlight?: number;
   queued?: number;
+  kvPool?: number;
 }
 
 const WORK = { loading: 0, waiting: 0, prepare: 10, prefill: 20, decode: 30, running: 0 };
@@ -39,7 +40,7 @@ function snapshot(now: number, processes: Proc[]): RuntimeLive {
       ts: now - 100,
       rates: { windowMs: 10_000, outputTps: p.outputTps, prefillTps: null },
       work: { ms: WORK },
-      mem: { active: 100, cache: 10 },
+      mem: { active: 100, cache: 10, ...(p.kvPool !== undefined ? { kvPool: p.kvPool } : {}) },
       models: [{ inFlight: p.inFlight ?? 0, queued: p.queued ?? 0 }],
     })),
   } as unknown as RuntimeLive;
@@ -83,10 +84,31 @@ describe('live history', () => {
       recordLiveSnapshot(snapshot(2_000, [{ pid: 7, status: 'running', outputTps: 31 }]));
     });
     expect(latest).toHaveLength(3);
-    const own = { t: 1_000, at: 900, prefillTps: null, work: WORK, memActive: 100, memCache: 10 };
+    const own = { t: 1_000, at: 900, prefillTps: null, work: WORK, memActive: 100, memCache: 10, memKvPool: null };
     expect(latest[0]).toEqual({ ...own, pid: 7, outputTps: 30, inFlight: 2, queued: 1 });
     expect(latest[1]).toEqual({ ...own, pid: 8, outputTps: 12, inFlight: 1, queued: 0 });
     expect(latest[2].pid).toBe(7);
+    unmount();
+  });
+
+  it('records memKvPool from process.mem.kvPool (0, positive, or null when absent)', () => {
+    const unmount = mountProbe();
+    act(() => {
+      recordLiveSnapshot(
+        snapshot(1_000, [
+          { pid: 7, status: 'running', outputTps: 10, kvPool: 250 },
+          { pid: 8, status: 'running', outputTps: 10, kvPool: 0 },
+          { pid: 9, status: 'running', outputTps: 10 },
+        ]),
+      );
+      recordLiveSnapshot(snapshot(2_000, []));
+    });
+    expect(latest.map((s) => [s.pid, s.memKvPool])).toEqual([
+      [7, 250],
+      [8, 0],
+      [9, null],
+      [null, null],
+    ]);
     unmount();
   });
 

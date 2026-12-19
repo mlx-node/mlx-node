@@ -61,6 +61,7 @@ import {
   type KpiKey,
 } from '../lib/metrics-view';
 import { modelSeries } from '../lib/model-colors';
+import { parseModelDisplay } from '../lib/model-display';
 import { findLocalModel } from '../lib/model-usage';
 import { alignedRange } from '../lib/range';
 import { activeHostName, deviceKindNoun, useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
@@ -337,7 +338,7 @@ function EnginePanel({
       <div className="grid gap-3">
         {statusRow}
         {live.status === 'loading' && process != null && process.loading.length > 0 ? (
-          <p className="text-body text-secondary">{`Loading ${process.loading.map((load) => load.model).join(', ')}…`}</p>
+          <p className="text-body text-secondary">{`Loading ${process.loading.map((load) => parseModelDisplay(load.model).name).join(', ')}…`}</p>
         ) : null}
         {body}
       </div>
@@ -549,7 +550,7 @@ export default function Overview(): ReactElement {
     .map((row) => ({
       key: row.model,
       label: <ModelBadge name={row.model} size="sm" />,
-      text: row.model,
+      text: parseModelDisplay(row.model).name,
       value: row.totals.turns,
       hint: formatRate(row.totals.turns, data?.totals.turns ?? 0),
       to: `/metrics?range=24h&model=${encodeURIComponent(row.model)}`,
@@ -570,6 +571,12 @@ export default function Overview(): ReactElement {
   const running = jobs.filter((job) => job.state === 'running').length;
   const done = jobs.filter((job) => job.state === 'done').length;
 
+  const turnUrl = (traceId: string): string => {
+    const next = new URLSearchParams(params);
+    next.set('turn', traceId);
+    return `/?${next.toString()}`;
+  };
+
   const turnColumns: DataColumn<TurnRow>[] = [
     {
       id: 'when',
@@ -587,7 +594,14 @@ export default function Overview(): ReactElement {
       flex: true,
       minWidth: 140,
       truncate: true,
-      cell: (row) => <ModelBadge name={row.model} size="sm" fit="width" />,
+      cell: (row) => (
+        <ModelBadge
+          name={row.model}
+          size="sm"
+          fit="width"
+          to={parseModelDisplay(row.model).preview ? turnUrl(row.traceId) : undefined}
+        />
+      ),
     },
     {
       id: 'result',
@@ -641,12 +655,6 @@ export default function Overview(): ReactElement {
       },
     },
   ];
-
-  const turnUrl = (traceId: string): string => {
-    const next = new URLSearchParams(params);
-    next.set('turn', traceId);
-    return `/?${next.toString()}`;
-  };
 
   const summaryTile =
     data === undefined && summaryState.error !== undefined

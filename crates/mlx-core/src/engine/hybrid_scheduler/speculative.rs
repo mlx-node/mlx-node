@@ -1157,6 +1157,9 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             self.inner.complete_scheduled_draft_state(&seq_ids)?;
         }
         let wave_started = profiling.then(Instant::now);
+        let wave_prof_enabled = work
+            .iter()
+            .any(|item| running[item.turn_index].payload.profiler.is_enabled());
         let zero_probe = probe
             .as_ref()
             .is_some_and(|shape| shape.iter().all(|&n| n == 0));
@@ -1179,6 +1182,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             }
         }
+        let draft_started =
+            (wave_prof_enabled && !eligible_work_indices.is_empty()).then(Instant::now);
         if !eligible_work_indices.is_empty() {
             let mut by_turn: HashMap<usize, &mut TurnState<ScheduledTurn<B::PrefixState>>> =
                 running.iter_mut().enumerate().collect();
@@ -1251,25 +1256,27 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         .and_then(|c| c.temperature)
                         .unwrap_or(1.0),
                 );
-                item.cut.is_none()
-                    && p.as_ref().is_ok_and(|pr| {
-                        let Ok(len) = pr.draft_len() else {
-                            return false;
-                        };
-                        if len > item.cap {
-                            return false;
-                        }
-                        if pr.device_draft_ids.is_some() {
-                            penalties_no_op
-                                && (greedy
-                                    || len == 0
-                                    || pr.device_draft_sparse.is_some()
-                                    || (pr.draft_dists.len() == len
-                                        && pr.draft_sparse_dists.is_empty()))
-                        } else {
-                            pr.draft_ids.len() == len && pr.draft_ids.iter().all(|&tok| tok >= 0)
-                        }
-                    })
+                p.as_ref().is_ok_and(|pr| {
+                    let Ok(len) = pr.draft_len() else {
+                        return false;
+                    };
+                    if len > item.cap {
+                        return false;
+                    }
+                    if item.cut.as_ref().is_some_and(|c| c.touches(len)) {
+                        return false;
+                    }
+                    if pr.device_draft_ids.is_some() {
+                        penalties_no_op
+                            && (greedy
+                                || len == 0
+                                || pr.device_draft_sparse.is_some()
+                                || (pr.draft_dists.len() == len
+                                    && pr.draft_sparse_dists.is_empty()))
+                    } else {
+                        pr.draft_ids.len() == len && pr.draft_ids.iter().all(|&tok| tok >= 0)
+                    }
+                })
             });
         if use_device_verify {
             for (mut item, proposal) in work.into_iter().zip(proposals) {
@@ -1414,6 +1421,15 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             }
         }
         let mut work = proposed;
+        if let Some(t0) = draft_started {
+            let elapsed = t0.elapsed();
+            for item in &work {
+                running[item.turn_index]
+                    .payload
+                    .profiler
+                    .record_duration("mtp_draft", elapsed);
+            }
+        }
         if profiling
             && (work.len() != profile_rows.len()
                 || (!zero_probe
@@ -1547,6 +1563,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .iter()
             .any(|item| item.proposal.device_draft_ids.is_some());
         crate::array::maybe_clear_cache_for_paged_step(plan.global_step as i32);
+        let verify_started = wave_prof_enabled.then(Instant::now);
         let logits = {
             let _stream_context = StreamContext::new(Stream::default(DeviceType::Gpu));
             if any_device_row || use_greedy_argmax {
@@ -1563,6 +1580,15 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 self.inner.run_scheduled_verify(&verify_rows)
             }
         };
+        if let Some(t0) = verify_started {
+            let elapsed = t0.elapsed();
+            for item in &active_work {
+                running[item.turn_index]
+                    .payload
+                    .profiler
+                    .record_duration("mtp_verify_dispatch", elapsed);
+            }
+        }
         let logits = match logits {
             Ok(logits) => logits,
             Err(error) => {
@@ -1585,7 +1611,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         };
         // A failed eval or read fails every row: MLX throws a failed GPU
         // command's error once, so a per-row fallback would read what it wrote.
+        let mut verify_eval_elapsed = std::time::Duration::ZERO;
+        let mut accept_build_elapsed = std::time::Duration::ZERO;
         let greedy_tokens: Option<Result<Vec<i32>>> = if all_unpenalized_greedy {
+            let build_t0 = wave_prof_enabled.then(Instant::now);
             let tokens_res = if use_greedy_argmax {
                 if logits.dtype().ok() == Some(crate::array::DType::Int32) {
                     Ok(logits.clone())
@@ -1608,7 +1637,16 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             eval_refs.push(ids);
                         }
                     }
-                    match eval_scheduled_verify_arrays(&eval_refs, "scheduled_verify_greedy") {
+                    if let Some(t0) = build_t0 {
+                        accept_build_elapsed = t0.elapsed();
+                    }
+                    let eval_t0 = wave_prof_enabled.then(Instant::now);
+                    let eval_res =
+                        eval_scheduled_verify_arrays(&eval_refs, "scheduled_verify_greedy");
+                    if let Some(t0) = eval_t0 {
+                        verify_eval_elapsed = t0.elapsed();
+                    }
+                    match eval_res {
                         Ok(()) => {
                             for row in &verify_rows {
                                 timeline::lane_mark(row.seq_id, Mark::VerifyWait);
@@ -1668,6 +1706,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         // and execute ONE GPU eval across the entire wave.
         let mut prepared: Vec<Result<PreparedAccept>> = Vec::with_capacity(active_work.len());
         if greedy_tokens.is_none() {
+            let build_t0 = wave_prof_enabled.then(Instant::now);
             let rows_route = self.inner.scheduled_sampled_rows();
             let mut batched_done = false;
             if rows_route && active_work.len() >= 2 && total_rows <= 64 {
@@ -1839,6 +1878,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             // If every lane errored during graph build before submitting any
             // eval root (or if eval failed), drain any in-flight async verify
             // GPU work before commit rolls back KV blocks.
+            if let Some(t0) = build_t0 {
+                accept_build_elapsed = t0.elapsed();
+            }
+            let eval_t0 = wave_prof_enabled.then(Instant::now);
             if eval_refs.is_empty() {
                 crate::array::synchronize();
                 let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
@@ -1855,10 +1898,22 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     *slot = Err(Error::from_reason(error.reason.clone()));
                 }
             }
+            if let Some(t0) = eval_t0 {
+                verify_eval_elapsed = t0.elapsed();
+            }
             for verify in &verify_rows {
                 timeline::lane_mark(verify.seq_id, Mark::VerifyWait);
             }
         }
+        if wave_prof_enabled {
+            for item in &active_work {
+                running[item.turn_index]
+                    .payload
+                    .profiler
+                    .record_duration("mtp_wave_eval", verify_eval_elapsed);
+            }
+        }
+        let accept_started = wave_prof_enabled.then(Instant::now);
         let mut decisions = Vec::with_capacity(active_work.len());
         let mut commits = Vec::with_capacity(active_work.len());
         let mut offset = 0i64;
@@ -1986,6 +2041,15 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             });
             decisions.push(decision);
         }
+        if let Some(t0) = accept_started {
+            let elapsed = accept_build_elapsed.saturating_add(t0.elapsed());
+            for item in &active_work {
+                running[item.turn_index]
+                    .payload
+                    .profiler
+                    .record_duration("mtp_accept", elapsed);
+            }
+        }
         // This closes every ticket, including failed acceptance owners with
         // keep=0. Publication and owner reuse happen only after all commits.
         // The zero probe must retain its draft context for later calibration.
@@ -2001,7 +2065,17 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         } else {
             0
         };
+        let commit_started = wave_prof_enabled.then(Instant::now);
         let committed = self.inner.commit_scheduled_verify(&commits);
+        if let Some(t0) = commit_started {
+            let elapsed = t0.elapsed();
+            for item in &active_work {
+                running[item.turn_index]
+                    .payload
+                    .profiler
+                    .record_duration("mtp_commit", elapsed);
+            }
+        }
         let mut committed = match committed {
             Ok(results) if results.len() == active_work.len() => results,
             outcome => {

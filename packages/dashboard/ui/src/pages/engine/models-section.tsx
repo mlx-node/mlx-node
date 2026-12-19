@@ -20,6 +20,7 @@ import {
   formatPercent,
   formatRelativeTime,
 } from '../../lib/format';
+import { parseModelDisplay } from '../../lib/model-display';
 import { findLocalModel } from '../../lib/model-usage';
 import type { LocalModel, RuntimeProcessLive } from '../../lib/types';
 
@@ -190,7 +191,7 @@ export function ModelsSection({
           <span className="grid gap-1">
             <Meter
               size="dense"
-              label={`Block pool of ${row.model.name}`}
+              label={`Block pool of ${parseModelDisplay(row.model.name).name}`}
               value={pool.allocatedBlocks}
               max={pool.blockCapacity > 0 ? pool.blockCapacity : null}
               unit="blocks"
@@ -210,7 +211,7 @@ export function ModelsSection({
       actions={
         unload !== undefined && live && process.models.length > 0 ? (
           <UnloadButton
-            control={unload(process.models.map((model) => model.name).join(', '))}
+            control={unload(process.models.map((model) => parseModelDisplay(model.name).name).join(', '))}
             label={process.models.length > 1 ? CHAT.engine.unloadAll : CHAT.engine.unload}
           />
         ) : null

@@ -26,5 +26,6 @@ pub(crate) mod kv;
 #[doc(hidden)]
 pub mod kv;
 pub mod linear;
+pub mod nemochonk;
 pub mod qwen4;
 pub mod sym8;

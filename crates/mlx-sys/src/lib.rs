@@ -8306,6 +8306,16 @@ unsafe extern "C-unwind" {
     /// chunks retained by surviving old views). Returns 0 if null or on
     /// non-CUDA builds.
     pub fn mlx_cuda_kv_vmm_plane_mapped_bytes(plane: *const mlx_cuda_vmm_plane) -> usize;
+    /// Exact process-wide sum of physically mapped CUDA VMM KV-pool bytes
+    /// (incremented on `cuMemMap`, decremented on `cuMemUnmap` including
+    /// deferred view deleters and plane teardown). Returns 0 on non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_live_bytes() -> u64;
+    /// Exact process-wide sum of live external legacy (non-VMM) CUDA KV-pool
+    /// plane bytes allocated by `mlx_array_alloc_cuda_kv_plane[_zero_from]`
+    /// and not yet freed by its final `free_external_kv_plane` deleter
+    /// (including buffers retained by surviving cloned views after pool resize
+    /// or drop). Returns 0 on non-CUDA builds.
+    pub fn mlx_cuda_kv_legacy_live_bytes() -> u64;
     /// Byte offset of the start of the highest unpinned tail chunk on a CUDA
     /// VMM plane (i.e. shrinking logical bytes to `<= cutoff` will unmap at
     /// least one physical chunk once the pool's current view drops). Returns 0
@@ -9224,6 +9234,467 @@ unsafe extern "C" {
         bias_opt: *const mlx_array,
         clamp_unit: bool,
     ) -> *mut mlx_array;
+
+    // =========================================================================
+    // Mistral 5 / NemoChonk AOT Metal Kernels (`mlx_nemochonk_ops.cpp`)
+    // =========================================================================
+
+    /// True when the NemoChonk AOT Metal kernels are available on the active GPU.
+    pub fn mlx_nemochonk_metal_available() -> bool;
+
+    /// Fused wide-residual read + RMSNorm: `R [T, S, D]` -> `out [T, D]` BF16.
+    pub fn mlx_nemochonk_wide_read_norm(
+        r: *mut mlx_array,
+        read_logit: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        eps: f32,
+    ) -> *mut mlx_array;
+
+    /// Fused dual wide-residual read + RMSNorm (single pass over `R [T, S, D]`) -> `(out_a, out_b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_wide_dual_read_norm(
+        r: *mut mlx_array,
+        read_logit_a: *mut mlx_array,
+        norm_w_a: *mut mlx_array,
+        read_logit_b: *mut mlx_array,
+        norm_w_b: *mut mlx_array,
+        eps: f32,
+        out_a: *mut *mut mlx_array,
+        out_b: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused wide-residual write: `R_out = rho * R + beta * (u_a + opt u_b)`.
+    pub fn mlx_nemochonk_wide_write(
+        r: *mut mlx_array,
+        u_a: *mut mlx_array,
+        u_b: *mut mlx_array,
+        write_logit: *mut mlx_array,
+        retention_logit: *mut mlx_array,
+        max_forget: f32,
+    ) -> *mut mlx_array;
+
+    /// Single-dispatch fused Gated DeltaProduct decode/verify batch (`B >= 1, K >= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_gdp_decode_batch(
+        qkv_gate: *mut mlx_array,
+        decay_beta: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        a_log: *mut mlx_array,
+        dt_bias: *mut mlx_array,
+        o_norm_w: *mut mlx_array,
+        conv_state_in: *mut mlx_array,
+        rec_state_in: *mut mlx_array,
+        num_householder: u32,
+        decay_lower_bound: f32,
+        norm_eps: f32,
+        save_tape: bool,
+        out_y: *mut *mut mlx_array,
+        out_conv_state: *mut *mut mlx_array,
+        out_rec_state: *mut *mut mlx_array,
+        out_rec_tape: *mut *mut mlx_array,
+        out_conv_tape: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Zero-copy multi-lane Gated DeltaProduct decode (`K == 1`, standalone per-lane states).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_gdp_decode_lanes(
+        qkv_gate: *mut mlx_array,
+        decay_beta: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        a_log: *mut mlx_array,
+        dt_bias: *mut mlx_array,
+        o_norm_w: *mut mlx_array,
+        conv_states_in: *const *mut mlx_array,
+        rec_states_in: *const *mut mlx_array,
+        b: usize,
+        num_householder: u32,
+        decay_lower_bound: f32,
+        norm_eps: f32,
+        out_y: *mut *mut mlx_array,
+        out_conv_states: *mut *mut mlx_array,
+        out_rec_states: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Multi-dispatch fused Gated DeltaProduct prefill (zero CPU sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_gdp_prefill(
+        qkv_gate: *mut mlx_array,
+        decay_beta: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        a_log: *mut mlx_array,
+        dt_bias: *mut mlx_array,
+        o_norm_w: *mut mlx_array,
+        conv_state_in: *mut mlx_array,
+        rec_state_in: *mut mlx_array,
+        num_householder: u32,
+        decay_lower_bound: f32,
+        norm_eps: f32,
+        out_y: *mut *mut mlx_array,
+        out_conv_state: *mut *mut mlx_array,
+        out_rec_state: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Single-dispatch fused DSA paged KV (BF16/INT8) + indexer key store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_kv_index_store(
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        k_idx: *mut mlx_array,
+        slot_mapping: *mut mlx_array,
+        key_cache: *mut mlx_array,
+        value_cache: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        index_cache: *mut mlx_array,
+        is_int8: bool,
+        fp8_round_idx: bool,
+        out_key_cache: *mut *mut mlx_array,
+        out_value_cache: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+        out_index_cache: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused DSA paged Lightning Indexer score + GPU 11-bit radix top-k -> `[Q, topk]` Int32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_indexer_topk(
+        q_idx: *mut mlx_array,
+        weights: *mut mlx_array,
+        index_cache: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        q_seq_ids: *mut mlx_array,
+        q_positions: *mut mlx_array,
+        topk: u32,
+        scale: f32,
+        fp8_round_q: bool,
+        max_seq_len_hint: u32,
+    ) -> *mut mlx_array;
+
+    /// Fused DSA Lightning Indexer score + GPU 11-bit radix top-k with optional flat overlay
+    /// index keys (`[ov_len, 128]` BF16, nullable) -> `[Q, topk]` Int32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_indexer_topk_overlay(
+        q_idx: *mut mlx_array,
+        weights: *mut mlx_array,
+        index_cache: *mut mlx_array,
+        overlay_index_keys: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        q_seq_ids: *mut mlx_array,
+        q_positions: *mut mlx_array,
+        topk: u32,
+        scale: f32,
+        fp8_round_q: bool,
+        max_seq_len_hint: u32,
+    ) -> *mut mlx_array;
+
+    /// Fused DSA paged sparse/dense MQA (`H_kv = 1, D = 256`, BF16/INT8) -> `[Q, H_q, 256]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_paged_mqa(
+        q: *mut mlx_array,
+        key_cache: *mut mlx_array,
+        value_cache: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        q_seq_ids: *mut mlx_array,
+        q_positions: *mut mlx_array,
+        topk_indices: *mut mlx_array,
+        sm_scale: f32,
+        is_int8: bool,
+        use_sparse: bool,
+        max_seq_len_hint: u32,
+    ) -> *mut mlx_array;
+
+    /// Vectorized `bf16(max(0, round(scale * tanh(x / scale)))^2)`.
+    pub fn mlx_nemochonk_clamped_relu2(
+        x: *mut mlx_array,
+        scale: f32,
+        round_tanh_bf16: bool,
+    ) -> *mut mlx_array;
+
+    /// Fused MoE router: sigmoid + score/logit bias + deterministic top-k + unbiased renorm -> `(U32, F32)`.
+    pub fn mlx_nemochonk_moe_router(
+        logits: *mut mlx_array,
+        bias: *mut mlx_array,
+        top_k: u32,
+        routed_scale: f32,
+        bias_in_logit_space: bool,
+        out_indices: *mut *mut mlx_array,
+        out_weights: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused MXFP4 latent MoE decode (`w1 + ClampedReLU2 + w2 + combine + RMSNorm`) -> `[T, D_lat]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_mxfp4_moe_decode(
+        z_in: *mut mlx_array,
+        w1_q: *mut mlx_array,
+        w1_s: *mut mlx_array,
+        w2_q: *mut mlx_array,
+        w2_s: *mut mlx_array,
+        indices: *mut mlx_array,
+        weights: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        clamp_scale: f32,
+        norm_eps: f32,
+        round_tanh_bf16: bool,
+    ) -> *mut mlx_array;
+
+    /// GPU MXFP8 pack with exact power-of-2 `qscale_weight` -> `(w_packed U32, e8m0_scales U8)`.
+    pub fn mlx_nemochonk_mxfp8_pack_with_scale(
+        w: *mut mlx_array,
+        qscale_weight: *mut mlx_array,
+        out_packed: *mut *mut mlx_array,
+        out_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// BF16 x BF16 -> FP32 LM head (M==1 2x unrolled, M==2..3 SIMD, M>=4 Metal 4 NAX).
+    pub fn mlx_nemochonk_lm_head_f32(x: *mut mlx_array, w: *mut mlx_array) -> *mut mlx_array;
+
+    /// Fused wide-residual write + next read + RMSNorm -> `(R_out, x_next)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_wide_write_read_norm(
+        r: *mut mlx_array,
+        u_a: *mut mlx_array,
+        u_b: *mut mlx_array,
+        write_logit: *mut mlx_array,
+        retention_logit: *mut mlx_array,
+        max_forget: f32,
+        next_read_logit: *mut mlx_array,
+        next_norm_w: *mut mlx_array,
+        eps: f32,
+        out_r: *mut *mut mlx_array,
+        out_x: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused wide-residual write + dual read + RMSNorm -> `(R_out, x_a, x_b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_wide_write_dual_read_norm(
+        r: *mut mlx_array,
+        u_a: *mut mlx_array,
+        u_b: *mut mlx_array,
+        write_logit: *mut mlx_array,
+        retention_logit: *mut mlx_array,
+        max_forget: f32,
+        read_logit_a: *mut mlx_array,
+        norm_w_a: *mut mlx_array,
+        read_logit_b: *mut mlx_array,
+        norm_w_b: *mut mlx_array,
+        eps: f32,
+        out_r: *mut *mut mlx_array,
+        out_a: *mut *mut mlx_array,
+        out_b: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Deferred-fold GDP verify (`v_splits=4`, zero FP32 state tape).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_gdp_verify_deferred(
+        qkv_gate: *mut mlx_array,
+        decay_beta: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        a_log: *mut mlx_array,
+        dt_bias: *mut mlx_array,
+        o_norm_w: *mut mlx_array,
+        conv_state_in: *mut mlx_array,
+        rec_state_in: *mut mlx_array,
+        num_householder: u32,
+        decay_lower_bound: f32,
+        norm_eps: f32,
+        out_y: *mut *mut mlx_array,
+        out_k_hat_tape: *mut *mut mlx_array,
+        out_v_tape: *mut *mut mlx_array,
+        out_g_beta_tape: *mut *mut mlx_array,
+        out_conv_tape: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Batched deferred GDP replay commit (`keep_steps [B]` Int32 -> `rec_state_out [B, H, 64, 128]`).
+    pub fn mlx_nemochonk_gdp_replay_commit(
+        rec_state_in: *mut mlx_array,
+        k_hat_tape: *mut mlx_array,
+        v_tape: *mut mlx_array,
+        g_beta_tape: *mut mlx_array,
+        keep_steps: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// Single-lane deferred GDP replay commit -> `[H, 64, 128]` F32.
+    pub fn mlx_nemochonk_gdp_replay_commit_lane(
+        rec_state_in: *mut mlx_array,
+        k_hat_tape: *mut mlx_array,
+        v_tape: *mut mlx_array,
+        g_beta_tape: *mut mlx_array,
+        lane_idx: u32,
+        keep_steps: u32,
+    ) -> *mut mlx_array;
+
+    /// Flat base + overlay split-K MQA for MTP draft steps (`dense` or `sparse`) -> `[Q, H_q, 256]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_dsa_flat_overlay_mqa(
+        q: *mut mlx_array,
+        k_base: *mut mlx_array,
+        v_base: *mut mlx_array,
+        k_ov: *mut mlx_array,
+        v_ov: *mut mlx_array,
+        topk_indices: *mut mlx_array,
+        start_pos: u32,
+        sm_scale: f32,
+        use_sparse: bool,
+    ) -> *mut mlx_array;
+
+    /// GPU-grouped MXFP4 latent MoE (`T >= 2` MAX_TILE=4 grouped dedup, `T == 1` 2-dispatch decode) -> `[T, D_lat]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_mxfp4_moe_grouped(
+        z_in: *mut mlx_array,
+        w1_q: *mut mlx_array,
+        w1_s: *mut mlx_array,
+        w2_q: *mut mlx_array,
+        w2_s: *mut mlx_array,
+        indices: *mut mlx_array,
+        weights: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        clamp_scale: f32,
+        norm_eps: f32,
+        round_tanh_bf16: bool,
+    ) -> *mut mlx_array;
+
+    /// Apple10 Metal 4 NAX grouped MXFP4 latent MoE prefill (5 dispatches, 0 CB budget, BM=32/64) -> `[T, D_lat]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_mxfp4_moe_prefill(
+        z_in: *mut mlx_array,
+        w1_q: *mut mlx_array,
+        w1_s: *mut mlx_array,
+        w2_q: *mut mlx_array,
+        w2_s: *mut mlx_array,
+        indices: *mut mlx_array,
+        weights: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        clamp_scale: f32,
+        norm_eps: f32,
+        round_tanh_bf16: bool,
+    ) -> *mut mlx_array;
+
+    /// Single-dispatch GPU MXFP8 quantize (per-32 upward-pow2 UE8M0 + E4M3FN) -> `(w_u32, s_u8)`.
+    pub fn mlx_nemochonk_mxfp8_quantize(
+        w: *mut mlx_array,
+        out_packed: *mut *mut mlx_array,
+        out_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT resident-budget BF16 linear (`w [N, K]` budget=0) with optional ClampedReLU2 epilogue -> `[..., N]` BF16.
+    pub fn mlx_nemochonk_bf16_linear(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        clamp_relu2_scale: f32,
+    ) -> *mut mlx_array;
+
+    /// 2-stage GPU LM-head argmax (100% bit-exact with `argmax(lm_head_f32(x, w))`) -> `[...]` Int32.
+    pub fn mlx_nemochonk_lm_head_argmax(x: *mut mlx_array, w: *mut mlx_array) -> *mut mlx_array;
+
+    /// 2-stage GPU MXFP8 LM-head argmax for MTP draft steps -> `[...]` Int32.
+    pub fn mlx_nemochonk_mxfp8_lm_head_argmax(
+        x: *mut mlx_array,
+        w_u32: *mut mlx_array,
+        s_u8: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// AOT resident-budget MXFP8 linear (`w_u32 [N, K/4]`, `s_u8 [N, K/32]` budget=0) with optional ClampedReLU2 epilogue -> `[..., N]` BF16.
+    pub fn mlx_nemochonk_mxfp8_linear(
+        x: *mut mlx_array,
+        w_u32: *mut mlx_array,
+        s_u8: *mut mlx_array,
+        clamp_relu2_scale: f32,
+    ) -> *mut mlx_array;
+
+    /// Single-dispatch AOT per-128 E4M3FN + upward-pow2 UE8M0 round-trip (`[..., 128]` BF16 -> `[..., 128]` BF16).
+    pub fn mlx_nemochonk_fp8_roundtrip_128(x: *mut mlx_array) -> *mut mlx_array;
+
+    /// Single-dispatch GPU OCP MXFP4 quantize (`[..., K]` BF16/F32 -> `(w_q [..., K/2] U8, w_s [..., K/32] U8)`).
+    pub fn mlx_nemochonk_mxfp4_quantize(
+        w: *mut mlx_array,
+        out_packed: *mut *mut mlx_array,
+        out_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// 2-stage GPU MXFP4 LM-head argmax (`x [..., K]` BF16, `w_q [V, K/2]` U8, `w_s [V, K/32]` U8 -> `[...]` Int32).
+    pub fn mlx_nemochonk_mxfp4_lm_head_argmax(
+        x: *mut mlx_array,
+        w_q: *mut mlx_array,
+        w_s: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// 2-stage fused GPU MXFP4 LM-head top-16 + NaN check -> `(top16_ids [..., 16] I32, top16_vals [..., 16] F32, no_nan [...] Bool)` ascending.
+    pub fn mlx_nemochonk_mxfp4_lm_head_topk16(
+        x: *mut mlx_array,
+        w_q: *mut mlx_array,
+        w_s: *mut mlx_array,
+        out_ids: *mut *mut mlx_array,
+        out_vals: *mut *mut mlx_array,
+        out_no_nan: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Single-SG GPU sparse top-16 sampler (`[M, 16]` -> `(sampled_ids [M] I32, sparse_ids [M, eff_k] I32, sparse_probs [M, eff_k] F32)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_sparse_topk16_sample(
+        top16_ids: *mut mlx_array,
+        top16_vals: *mut mlx_array,
+        no_nan: *mut mlx_array,
+        uniforms: *mut mlx_array,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        vocab_size: i32,
+        temperature_first: bool,
+        out_sampled: *mut *mut mlx_array,
+        out_sparse_ids: *mut *mut mlx_array,
+        out_sparse_probs: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Zero-copy multi-lane deferred-fold GDP verify (`B >= 1, K >= 1`, chunked by 8 lanes).
+    /// `conv_states_in` / `rec_states_in` may be null for zero-initialized state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_gdp_verify_deferred_lanes(
+        qkv_gate: *mut mlx_array,
+        decay_beta: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        a_log: *mut mlx_array,
+        dt_bias: *mut mlx_array,
+        o_norm_w: *mut mlx_array,
+        conv_states_in: *const *mut mlx_array,
+        rec_states_in: *const *mut mlx_array,
+        b: usize,
+        num_householder: u32,
+        decay_lower_bound: f32,
+        norm_eps: f32,
+        out_y: *mut *mut mlx_array,
+        out_k_hat_tape: *mut *mut mlx_array,
+        out_v_tape: *mut *mut mlx_array,
+        out_g_beta_tape: *mut *mut mlx_array,
+        out_conv_tape: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Zero-copy multi-lane deferred GDP replay commit (`B >= 1`, chunked by 4 lanes):
+    /// writes `B` standalone `[3, C_conv]` BF16 conv states and `B` standalone `[H, 64, 128]` F32 rec states.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_nemochonk_gdp_replay_commit_lanes(
+        rec_states_in: *const *mut mlx_array,
+        conv_states_in: *const *mut mlx_array,
+        k_hat_tape: *mut mlx_array,
+        v_tape: *mut mlx_array,
+        g_beta_tape: *mut mlx_array,
+        conv_state_tape: *mut mlx_array,
+        keep_steps: *const u32,
+        b: usize,
+        out_conv_states: *mut *mut mlx_array,
+        out_rec_states: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Single-dispatch fused split-output BF16 linear (`w [N, K]` -> `(out0 [..., split_n], out1 [..., N - split_n])`).
+    pub fn mlx_nemochonk_bf16_linear_split2(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        split_n: u32,
+        out0: *mut *mut mlx_array,
+        out1: *mut *mut mlx_array,
+    ) -> bool;
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

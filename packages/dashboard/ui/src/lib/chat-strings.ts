@@ -54,6 +54,11 @@ export const CHAT = {
   modelMore: 'More models',
   modelMoreList: 'More models',
   modelOtherProvider: 'Other',
+  /** Preview-release label and hover card copy for `-preview` checkpoints. */
+  modelPreview: {
+    badge: 'Preview',
+    note: 'Early preview release. Behavior and defaults may change.',
+  },
   /** `words` is `wordsText` of the context window. */
   modelContext: 'reads {words}',
   modelContextUpTo: 'reads up to {words}',
@@ -1109,7 +1114,6 @@ export const CHAT = {
     on: 'Perf metrics on for this session (slight overhead). Run /export-for-debug when done.',
     off: 'Perf metrics off for this session.',
     usage: 'Use /perf-metrics on or /perf-metrics off.',
-    empty: 'Send a message first to toggle perf metrics.',
     failed: 'Could not update perf metrics.',
   },
   /** The Thinking row of the model menu and the chip's suffix. `none` is the level Off. */

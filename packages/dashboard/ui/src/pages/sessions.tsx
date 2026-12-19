@@ -23,6 +23,7 @@ import { storeText } from '../lib/gmail-view';
 import { useHeld } from '../lib/held';
 import { useHomeDir } from '../lib/home-dir';
 import { truncateMiddle } from '../lib/labels';
+import { parseModelDisplay } from '../lib/model-display';
 import { tildePath } from '../lib/paths';
 import { AGENT_MESSAGES_TIP, isoMs, LIVE_HINT, sessionTitle, sessionTitleTip } from '../lib/sessions';
 import type { SessionListResponse, SessionRow, SessionTokens } from '../lib/types';
@@ -292,7 +293,12 @@ export default function Sessions(): ReactElement {
       header: 'Model',
       cell: (row) =>
         row.model !== null ? (
-          <ModelBadge name={row.model} size="sm" maxChars={20} />
+          <ModelBadge
+            name={row.model}
+            size="sm"
+            maxChars={20}
+            to={parseModelDisplay(row.model).preview ? sessionUrl(row.id) : undefined}
+          />
         ) : (
           <span className="text-secondary">—</span>
         ),

@@ -3,8 +3,9 @@
 //!
 //! One [`TurnProgress`] lives behind an `Arc` shared by the handle and the
 //! request's [`crate::model_thread::StreamTx`]. The model thread is the only
-//! writer; every access but the prefill start's is `Relaxed`, so a reader
-//! may see fields from slightly different moments.
+//! writer; coupled state transitions (including `(phase, prefill_done,
+//! own_prefill_us)`) are published under a lock-free single-writer seqlock
+//! (`prefill_pair_seq`) so `snapshot()` never observes a torn pair.
 //!
 //! Code that holds the sink reaches the progress through
 //! [`crate::engine::backend::ChunkSink::progress`]. Whole-turn prefill loops
@@ -20,7 +21,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::Instant;
 
 use crate::engine::prompt_parts::PendingPromptParts;
@@ -169,11 +170,19 @@ pub struct TurnProgress {
     turn_start_us: AtomicU64,
     /// Microseconds since `created`, at least 1 once set.
     prefill_start_us: AtomicU64,
+    /// Microseconds spent in this turn's own scheduled prefill slices before
+    /// the first token; 0 when no scheduled slices have been recorded.
+    own_prefill_us: AtomicU64,
     /// Microseconds since `created`, at least 1 once set.
     first_token_us: AtomicU64,
     /// Microseconds since `created`, at least 1 once set. The elapsed
     /// clocks stop here.
     end_us: AtomicU64,
+    /// Single-writer seqlock sequence number guarding coherent snapshots of
+    /// `(phase, slot_reason, last_slot_reason, prefill_total, prefill_done,
+    /// cached_tokens, own_prefill_us, prefill_start_us, turn_start_us,
+    /// first_token_us, end_us)`. Even = quiescent, odd = writer updating.
+    prefill_pair_seq: AtomicU64,
     /// The admitted prompt's count, taken by the terminal chunk.
     prompt_parts: std::sync::Mutex<Option<PendingPromptParts>>,
 }
@@ -200,8 +209,10 @@ impl TurnProgress {
             prepare: WaitTime::default(),
             turn_start_us: AtomicU64::new(UNSET),
             prefill_start_us: AtomicU64::new(UNSET),
+            own_prefill_us: AtomicU64::new(0),
             first_token_us: AtomicU64::new(UNSET),
             end_us: AtomicU64::new(UNSET),
+            prefill_pair_seq: AtomicU64::new(0),
             prompt_parts: std::sync::Mutex::new(None),
         }
     }
@@ -223,6 +234,19 @@ impl TurnProgress {
 
     fn phase(&self) -> u8 {
         self.phase.load(Ordering::Relaxed)
+    }
+
+    /// Publish a group of atomic state updates coherently under the single-writer
+    /// seqlock so concurrent `snapshot()` readers never observe torn pairs.
+    #[inline]
+    fn write_prefill_seq(&self, f: impl FnOnce()) {
+        let seq = self.prefill_pair_seq.load(Ordering::Relaxed);
+        self.prefill_pair_seq
+            .store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        f();
+        self.prefill_pair_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
     }
 
     /// The model thread took the request off its channel. Only the first
@@ -289,12 +313,14 @@ impl TurnProgress {
                 time.open(now);
             }
         }
-        if next_slot_reason != SLOT_REASON_NONE {
-            self.last_slot_reason
-                .store(next_slot_reason, Ordering::Release);
-        }
-        self.slot_reason.store(next_slot_reason, Ordering::Release);
-        self.phase.store(next_phase, Ordering::Release);
+        self.write_prefill_seq(|| {
+            if next_slot_reason != SLOT_REASON_NONE {
+                self.last_slot_reason
+                    .store(next_slot_reason, Ordering::Relaxed);
+            }
+            self.slot_reason.store(next_slot_reason, Ordering::Relaxed);
+            self.phase.store(next_phase, Ordering::Relaxed);
+        });
     }
 
     /// `cached` prefix tokens are being restored. Kept only while preparing.
@@ -311,7 +337,9 @@ impl TurnProgress {
 
     fn restoring_inner(&self, cached: u32) {
         if self.phase() == PHASE_PREPARE {
-            self.cached_tokens.store(cached, Ordering::Relaxed);
+            self.write_prefill_seq(|| {
+                self.cached_tokens.store(cached, Ordering::Relaxed);
+            });
         }
     }
 
@@ -335,9 +363,11 @@ impl TurnProgress {
         }
         let now = self.now_us();
         self.close_span(now);
-        self.turn_start_us.store(now, Ordering::Relaxed);
-        self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
-        self.phase.store(PHASE_PREFILL, Ordering::Release);
+        self.write_prefill_seq(|| {
+            self.turn_start_us.store(now, Ordering::Relaxed);
+            self.slot_reason.store(SLOT_REASON_NONE, Ordering::Relaxed);
+            self.phase.store(PHASE_PREFILL, Ordering::Relaxed);
+        });
     }
 
     /// Prefill of `total` tokens starts on top of `cached` reused prefix
@@ -365,31 +395,47 @@ impl TurnProgress {
             self.close_span(now);
         }
         let first = self.prefill_total.load(Ordering::Relaxed) == UNKNOWN;
-        self.prefill_total.store(total, Ordering::Relaxed);
-        self.prefill_done.store(0, Ordering::Relaxed);
-        self.cached_tokens.store(cached, Ordering::Relaxed);
-        if first {
-            // Release: a reader that sees this start also sees the turn start.
-            self.prefill_start_us.store(now, Ordering::Release);
-        }
-        self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
-        self.phase.store(PHASE_PREFILL, Ordering::Release);
+        self.write_prefill_seq(|| {
+            self.prefill_total.store(total, Ordering::Relaxed);
+            self.prefill_done.store(0, Ordering::Relaxed);
+            self.cached_tokens.store(cached, Ordering::Relaxed);
+            if first {
+                self.prefill_start_us.store(now, Ordering::Relaxed);
+            }
+            self.slot_reason.store(SLOT_REASON_NONE, Ordering::Relaxed);
+            self.phase.store(PHASE_PREFILL, Ordering::Relaxed);
+        });
     }
 
     /// `done` of the `total` prefill tokens are materialized. Clamped to the
     /// total; a smaller value than before (preemption replay) is kept.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn prefill_advanced(&self, done: u32) {
-        self.prefill_advanced_inner(done);
+        self.advance_prefill_with_own_us_inner(done, 0);
     }
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn prefill_advanced(&self, done: u32) {
-        self.prefill_advanced_inner(done);
+        self.advance_prefill_with_own_us_inner(done, 0);
     }
 
-    fn prefill_advanced_inner(&self, done: u32) {
+    /// Atomically publishes both `done` materialized prefill tokens and
+    /// `own_delta_us` microseconds of this turn's own GPU prefill work under
+    /// one seqlock generation so concurrent `snapshot()` readers never see a
+    /// torn `(prefill_done, prefill_own_ms)` pair.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn advance_prefill_with_own_us(&self, done: u32, own_delta_us: u64) {
+        self.advance_prefill_with_own_us_inner(done, own_delta_us);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn advance_prefill_with_own_us(&self, done: u32, own_delta_us: u64) {
+        self.advance_prefill_with_own_us_inner(done, own_delta_us);
+    }
+
+    fn advance_prefill_with_own_us_inner(&self, done: u32, own_delta_us: u64) {
         if self.phase() != PHASE_PREFILL {
             return;
         }
@@ -397,49 +443,101 @@ impl TurnProgress {
         if total == UNKNOWN {
             return;
         }
-        self.prefill_done.store(done.min(total), Ordering::Relaxed);
+        self.write_prefill_seq(|| {
+            if own_delta_us > 0 {
+                self.own_prefill_us
+                    .fetch_add(own_delta_us, Ordering::Relaxed);
+            }
+            self.prefill_done.store(done.min(total), Ordering::Relaxed);
+        });
+    }
+
+    /// Adds `us` microseconds of this turn's own scheduled prefill work.
+    /// Ignored once decode has started.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn add_own_prefill_us(&self, us: u64) {
+        self.add_own_prefill_us_inner(us);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn add_own_prefill_us(&self, us: u64) {
+        self.add_own_prefill_us_inner(us);
+    }
+
+    fn add_own_prefill_us_inner(&self, us: u64) {
+        if us == 0 || self.phase() >= PHASE_DECODE {
+            return;
+        }
+        self.write_prefill_seq(|| {
+            self.own_prefill_us.fetch_add(us, Ordering::Relaxed);
+        });
     }
 
     /// Prefill finished and the first token is sampled. Idempotent.
     #[inline]
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn first_token(&self) {
-        self.first_token_inner();
+        self.first_token_with_own_us_inner(0);
     }
 
     #[inline]
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn first_token(&self) {
-        self.first_token_inner();
+        self.first_token_with_own_us_inner(0);
+    }
+
+    /// Atomically credits the final slice's `own_delta_us` microseconds and
+    /// transitions to `PHASE_DECODE` (`prefill_done = prefill_total`) under
+    /// one seqlock generation. Idempotent once in `PHASE_DECODE`.
+    #[inline]
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn first_token_with_own_us(&self, own_delta_us: u64) {
+        self.first_token_with_own_us_inner(own_delta_us);
     }
 
     #[inline]
-    fn first_token_inner(&self) {
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn first_token_with_own_us(&self, own_delta_us: u64) {
+        self.first_token_with_own_us_inner(own_delta_us);
+    }
+
+    #[inline]
+    fn first_token_with_own_us_inner(&self, own_delta_us: u64) {
         if self.phase() == PHASE_DECODE {
             return;
         }
-        self.first_token_slow();
+        self.first_token_slow(own_delta_us);
     }
 
     #[cold]
     #[inline(never)]
-    fn first_token_slow(&self) {
+    fn first_token_slow(&self, own_delta_us: u64) {
         self.picked_up();
-        if self.first_token_us.load(Ordering::Relaxed) == UNSET {
-            self.first_token_us.store(self.now_us(), Ordering::Relaxed);
+        let cur_phase = self.phase();
+        let now = self.now_us();
+        if cur_phase < PHASE_PREFILL {
+            self.close_span(now);
         }
-        let total = self.prefill_total.load(Ordering::Relaxed);
-        if total != UNKNOWN {
-            self.prefill_done.store(total, Ordering::Relaxed);
-        }
-        if self.phase() < PHASE_DECODE {
-            if self.phase() < PHASE_PREFILL {
-                self.close_span(self.now_us());
+        self.write_prefill_seq(|| {
+            if own_delta_us > 0 && cur_phase < PHASE_DECODE {
+                self.own_prefill_us
+                    .fetch_add(own_delta_us, Ordering::Relaxed);
             }
-            self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
-            self.phase.store(PHASE_DECODE, Ordering::Release);
-        }
+            if self.first_token_us.load(Ordering::Relaxed) == UNSET {
+                self.first_token_us.store(now, Ordering::Relaxed);
+            }
+            let total = self.prefill_total.load(Ordering::Relaxed);
+            if total != UNKNOWN {
+                self.prefill_done.store(total, Ordering::Relaxed);
+            }
+            if cur_phase < PHASE_DECODE {
+                self.slot_reason.store(SLOT_REASON_NONE, Ordering::Relaxed);
+                self.phase.store(PHASE_DECODE, Ordering::Relaxed);
+            }
+        });
     }
 
     /// `n` more tokens were kept and streamed.
@@ -459,7 +557,7 @@ impl TurnProgress {
     #[inline]
     fn add_generated_inner(&self, n: u32) {
         if self.phase() != PHASE_DECODE {
-            self.first_token_slow();
+            self.first_token_slow(0);
         }
         self.generated.fetch_add(n, Ordering::Relaxed);
     }
@@ -483,11 +581,13 @@ impl TurnProgress {
         if self.phase() < PHASE_PREFILL {
             self.close_span(now);
         }
-        if self.end_us.load(Ordering::Relaxed) == UNSET {
-            self.end_us.store(now, Ordering::Relaxed);
-        }
-        self.slot_reason.store(SLOT_REASON_NONE, Ordering::Release);
-        self.phase.store(PHASE_DONE, Ordering::Release);
+        self.write_prefill_seq(|| {
+            if self.end_us.load(Ordering::Relaxed) == UNSET {
+                self.end_us.store(now, Ordering::Relaxed);
+            }
+            self.slot_reason.store(SLOT_REASON_NONE, Ordering::Relaxed);
+            self.phase.store(PHASE_DONE, Ordering::Relaxed);
+        });
     }
 
     #[cfg(feature = "test-hooks")]
@@ -503,21 +603,62 @@ impl TurnProgress {
     }
 
     pub fn snapshot(&self) -> ChatStreamProgress {
-        let phase = self.phase.load(Ordering::Acquire);
+        let (
+            phase,
+            slot_reason_raw,
+            last_slot_reason_raw,
+            prefill_total_raw,
+            prefill_done_raw,
+            cached_tokens_raw,
+            own_prefill_us,
+            prefill_start,
+            turn_start,
+            first_token,
+            end,
+        ) = loop {
+            let s1 = self.prefill_pair_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let phase = self.phase.load(Ordering::Relaxed);
+            let slot_reason_raw = self.slot_reason.load(Ordering::Relaxed);
+            let last_slot_reason_raw = self.last_slot_reason.load(Ordering::Relaxed);
+            let prefill_total_raw = self.prefill_total.load(Ordering::Relaxed);
+            let prefill_done_raw = self.prefill_done.load(Ordering::Relaxed);
+            let cached_tokens_raw = self.cached_tokens.load(Ordering::Relaxed);
+            let own_prefill_us = self.own_prefill_us.load(Ordering::Relaxed);
+            let prefill_start = self.prefill_start_us.load(Ordering::Relaxed);
+            let turn_start = self.turn_start_us.load(Ordering::Relaxed);
+            let first_token = self.first_token_us.load(Ordering::Relaxed);
+            let end = self.end_us.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let s2 = self.prefill_pair_seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                break (
+                    phase,
+                    slot_reason_raw,
+                    last_slot_reason_raw,
+                    prefill_total_raw,
+                    prefill_done_raw,
+                    cached_tokens_raw,
+                    own_prefill_us,
+                    prefill_start,
+                    turn_start,
+                    first_token,
+                    end,
+                );
+            }
+            std::hint::spin_loop();
+        };
         let slot_reason = if phase == PHASE_SLOT {
-            slot_reason_name(self.slot_reason.load(Ordering::Acquire)).map(str::to_owned)
+            slot_reason_name(slot_reason_raw).map(str::to_owned)
         } else {
             None
         };
-        let last_slot_reason =
-            slot_reason_name(self.last_slot_reason.load(Ordering::Acquire)).map(str::to_owned);
+        let last_slot_reason = slot_reason_name(last_slot_reason_raw).map(str::to_owned);
         let now_us = self.now_us();
         let known = |v: u32| (v != UNKNOWN).then_some(v);
-        // Acquire before the turn start: a set prefill start comes with it.
-        let prefill_start = self.prefill_start_us.load(Ordering::Acquire);
-        let turn_start = self.turn_start_us.load(Ordering::Relaxed);
-        let first_token = self.first_token_us.load(Ordering::Relaxed);
-        let end = self.end_us.load(Ordering::Relaxed);
         let clock_us = if end != UNSET { end } else { now_us };
         let ms = |us: u64| us as f64 / 1000.0;
         let picked_up = self.picked_up_us.load(Ordering::Relaxed);
@@ -546,10 +687,10 @@ impl TurnProgress {
             (first_token != UNSET).then(|| ms(clock_us.saturating_sub(first_token)));
         let first_token_ms = (first_token != UNSET).then(|| ms(first_token));
         let since_done_ms = (end != UNSET).then(|| ms(now_us.saturating_sub(end)));
-        let prefill_total = known(self.prefill_total.load(Ordering::Relaxed));
-        // Relaxed loads can pair a new (smaller) total with an older done.
-        let prefill_done = known(self.prefill_done.load(Ordering::Relaxed))
-            .map(|done| prefill_total.map_or(done, |total| done.min(total)));
+        let prefill_total = known(prefill_total_raw);
+        let prefill_done =
+            known(prefill_done_raw).map(|done| prefill_total.map_or(done, |total| done.min(total)));
+        let prefill_own_ms = (own_prefill_us > 0).then(|| ms(own_prefill_us));
         ChatStreamProgress {
             phase: match phase {
                 PHASE_QUEUED => "queued",
@@ -567,10 +708,11 @@ impl TurnProgress {
             prepare_ms: waited(&self.prepare),
             prefill_total,
             prefill_done,
-            cached_tokens: known(self.cached_tokens.load(Ordering::Relaxed)),
+            cached_tokens: known(cached_tokens_raw),
             generated_tokens: (phase >= PHASE_DECODE)
                 .then(|| self.generated.load(Ordering::Relaxed)),
             prefill_elapsed_ms,
+            prefill_own_ms,
             decode_elapsed_ms,
             first_token_ms,
             setup_ms,

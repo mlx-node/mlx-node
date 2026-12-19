@@ -4,6 +4,7 @@ import { useRef, type ReactElement } from 'react';
 import { ConfirmPopover } from '../../components/arc-x/confirm-popover/confirm-popover';
 import { DataTable, type DataColumn } from '../../components/arc-x/data-table/data-table';
 import { MiddleText } from '../../components/arc-x/middle-text/middle-text';
+import { ModelBadge } from '../../components/arc-x/model-badge/model-badge';
 import { NumberValue } from '../../components/arc-x/number-value/number-value';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { PathText } from '../../components/arc-x/path-text/path-text';
@@ -70,6 +71,8 @@ export function CacheNameCell({ entry, selected }: { entry: CacheLabel; selected
     <span className="flex min-w-0 items-center gap-1.5">
       {entry.kind === 'state' && entry.model === null ? (
         <MiddleText text={entry.namespace} className="font-mono" />
+      ) : entry.kind === 'state' && entry.model !== null ? (
+        <ModelBadge name={entry.model} size="sm" fit="width" />
       ) : (
         <MiddleText text={entry.label} />
       )}

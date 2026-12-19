@@ -24,6 +24,7 @@ import {
   formatTokenSize,
   formatTps,
 } from './format';
+import { parseModelDisplay } from './model-display';
 import type { PictureSize, TranscriptEntry, TurnMetric } from './types';
 import { oneLine, parseWebCall } from './web-tools';
 import { visibleText } from './work-tools';
@@ -245,10 +246,10 @@ export function liveOutcome(
 export function modelHeadline(model: ModelSwitch): string {
   const m = CHAT.modelAuto;
   if (model.previous === null) return m.none;
-  const previous = visibleText(model.previous);
+  const previous = parseModelDisplay(visibleText(model.previous)).name;
   return model.next === null
     ? fill(m.refused, { previous })
-    : fill(m.wanted, { previous, next: visibleText(model.next) });
+    : fill(m.wanted, { previous, next: parseModelDisplay(visibleText(model.next)).name });
 }
 
 /** The muted line under an answer's end: our sentence, then the agent's words as it wrote them. */
@@ -373,7 +374,7 @@ export function turnStatsTitle(metric: TurnMetric | null, model: string | null):
   }
   if (metric.outputTokens > 0) parts.push(fill(words.output, { output: formatNumber(metric.outputTokens) }));
   const name = metric.model ?? model;
-  if (name !== null && name !== '') parts.push(name);
+  if (name !== null && name !== '') parts.push(parseModelDisplay(name).name);
   return parts.length === 0 ? undefined : parts.join(' · ');
 }
 
@@ -579,12 +580,13 @@ export function engineWait(input: {
 /** What the pending row shows, first match wins. */
 export function pendingRow(input: PendingInput): PendingRow {
   const label = (text: string, orb: 'hold' | 'think' = 'hold'): PendingRow => ({ kind: 'label', text, orb });
+  const modelName = input.model === null ? null : parseModelDisplay(input.model).name;
   const queued = (): PendingRow | null =>
-    input.full !== null && input.model !== null
+    input.full !== null && modelName !== null
       ? label(
           input.full === 1
-            ? fill(CHAT.pendingQueuedOne, { model: input.model })
-            : fill(CHAT.pendingQueuedMany, { model: input.model, n: String(input.full) }),
+            ? fill(CHAT.pendingQueuedOne, { model: modelName })
+            : fill(CHAT.pendingQueuedMany, { model: modelName, n: String(input.full) }),
         )
       : null;
   const reading = (text: string, counts: ReadCounts, orb: 'hold' | 'think'): PendingRow => ({
@@ -1022,15 +1024,19 @@ export interface EngineNoteInput {
 /** Line 2 of the last end line: the engine still loads, or the conversation's model is in memory. First match wins. */
 export function engineNote(input: EngineNoteInput): EngineNote | null {
   if (input.loading !== null)
-    return { text: fill(CHAT.engine.stillLoading, { model: input.loading.modelId }), action: 'open-engine' };
+    return {
+      text: fill(CHAT.engine.stillLoading, { model: parseModelDisplay(input.loading.modelId).name }),
+      action: 'open-engine',
+    };
   if (!input.unsent || input.model === null) return null;
   const resident = input.resident.find((entry) => entry.modelId === input.model);
   if (resident === undefined) return null;
+  const modelName = parseModelDisplay(input.model).name;
   return {
     text:
       resident.sizeBytes === null
-        ? fill(CHAT.engine.residentNoSize, { model: input.model })
-        : fill(CHAT.engine.resident, { model: input.model, size: input.formatSize(resident.sizeBytes) }),
+        ? fill(CHAT.engine.residentNoSize, { model: modelName })
+        : fill(CHAT.engine.resident, { model: modelName, size: input.formatSize(resident.sizeBytes) }),
     action: 'unload',
   };
 }

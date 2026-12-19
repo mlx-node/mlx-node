@@ -1887,7 +1887,7 @@ impl Qwen3Tokenizer {
         if salt_state.last_mut_gen == snapshot.salt_gen {
             return true;
         }
-        if is_inkling2 {
+        if is_inkling2 || self.is_tekken() {
             return !guard
                 .inkling2_entries
                 .iter()
@@ -2066,7 +2066,7 @@ impl Qwen3Tokenizer {
         if tokens.is_empty() {
             return;
         }
-        if is_inkling2 {
+        if is_inkling2 || self.is_tekken() {
             let approx_bytes = std::mem::size_of_val(tokens);
             self.turn_history
                 .lock()
@@ -2084,7 +2084,10 @@ impl Qwen3Tokenizer {
         if approx_bytes > MAX_SEEDED_JINJA_BYTES {
             return;
         }
-        let header_hash = compute_seeded_header_hash(&self.tokenizer, tokens);
+        let Some(hf) = self.tokenizer.as_hf() else {
+            return;
+        };
+        let header_hash = compute_seeded_header_hash(hf, tokens);
         self.turn_history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2169,8 +2172,14 @@ impl Qwen3Tokenizer {
         cache_salt: Option<u64>,
     ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
         Self::clear_stashed_prompt_hash();
+        let hf = match &self.tokenizer {
+            super::TokenizerBackend::Hf(hf) => hf,
+            super::TokenizerBackend::Tekken(tekken) => {
+                return tekken.encode_with_offsets(full_text, false);
+            }
+        };
         let Some(salt) = cache_salt else {
-            let encoding = Self::encode_internal(&self.tokenizer, full_text, Some(false))?;
+            let encoding = Self::encode_internal(hf, full_text, Some(false))?;
             return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
         };
 
@@ -2192,7 +2201,7 @@ impl Qwen3Tokenizer {
 
         let candidate = if !matched_seeds.is_empty() {
             let initial_existing_lcp = initial_existing.as_ref().map_or(0, |&(_, lcp)| lcp);
-            let byte_level_fast = is_context_free_byte_level_decoder(&self.tokenizer);
+            let byte_level_fast = is_context_free_byte_level_decoder(hf);
             let mut verified_ref_cache: HashMap<usize, bool> = HashMap::new();
             let mut verified_prefixes: Vec<(&[u32], usize, usize)> = Vec::new();
             let mut winning_candidates: Vec<(usize, usize, usize)> = Vec::new();
@@ -2218,8 +2227,7 @@ impl Qwen3Tokenizer {
                             let verified = *verified_ref_cache.entry(i).or_insert_with(|| {
                                 cand_start <= full_text.len()
                                     && full_text.is_char_boundary(cand_start)
-                                    && self
-                                        .tokenizer
+                                    && hf
                                         .decode(&existing_entry.tokens[..i], false)
                                         .ok()
                                         .is_some_and(|decoded| {
@@ -2246,13 +2254,8 @@ impl Qwen3Tokenizer {
                     }
                 }
 
-                let score = score_seed_prefix_bytes(
-                    &self.tokenizer,
-                    &seeded.tokens,
-                    full_text,
-                    skip_toks,
-                    start_byte,
-                );
+                let score =
+                    score_seed_prefix_bytes(hf, &seeded.tokens, full_text, skip_toks, start_byte);
                 if byte_level_fast
                     && score.verified_clean_toks > skip_toks
                     && verified_prefixes.len() < 8
@@ -2284,7 +2287,7 @@ impl Qwen3Tokenizer {
                     #[cfg(any(test, feature = "test-hooks"))]
                     SEED_FULL_MATERIALIZATIONS.with(|c| c.set(c.get() + 1));
                     let Some((decoded_text, offsets, clean_split)) =
-                        decode_generated_with_offsets(&self.tokenizer, 0, &seeded.tokens)
+                        decode_generated_with_offsets(hf, 0, &seeded.tokens)
                     else {
                         continue;
                     };
@@ -2337,8 +2340,7 @@ impl Qwen3Tokenizer {
         };
 
         if let Some((entry, lcp_bytes)) = candidate
-            && let Some(spliced) =
-                try_splice_jinja_entry(&self.tokenizer, full_text, &entry, lcp_bytes)?
+            && let Some(spliced) = try_splice_jinja_entry(hf, full_text, &entry, lcp_bytes)?
         {
             if !spliced.offsets_u32.is_empty() && spliced.offsets_u32.len() == spliced.tokens.len()
             {
@@ -2374,7 +2376,7 @@ impl Qwen3Tokenizer {
         }
 
         // Cold path or seam-guard fail-open: full BPE encode, then stash.
-        let encoding = Self::encode_internal(&self.tokenizer, full_text, Some(false))?;
+        let encoding = Self::encode_internal(hf, full_text, Some(false))?;
         let tokens = encoding.get_ids().to_vec();
         let offsets_usize = encoding.get_offsets().to_vec();
 
@@ -2490,11 +2492,9 @@ impl Qwen3Tokenizer {
             };
 
         if matched_len < prompt_tokens.len() {
-            let (tail_text, tail_offsets, tail_clean) = decode_generated_with_offsets(
-                &self.tokenizer,
-                text.len(),
-                &prompt_tokens[matched_len..],
-            )?;
+            let hf = self.tokenizer.as_hf()?;
+            let (tail_text, tail_offsets, tail_clean) =
+                decode_generated_with_offsets(hf, text.len(), &prompt_tokens[matched_len..])?;
             text.push_str(&tail_text);
             offsets.extend_from_slice(&tail_offsets);
             clean_split.extend_from_slice(&tail_clean);
@@ -2636,8 +2636,8 @@ impl Qwen3Tokenizer {
             };
 
         if !suffix_text.is_empty() || !suffix_tokens.is_empty() {
-            let decoded_suffix_enc =
-                Self::encode_internal(&self.tokenizer, suffix_text, Some(false)).ok()?;
+            let hf = self.tokenizer.as_hf()?;
+            let decoded_suffix_enc = Self::encode_internal(hf, suffix_text, Some(false)).ok()?;
             if decoded_suffix_enc.get_ids() != suffix_tokens {
                 return None;
             }
@@ -2778,9 +2778,8 @@ impl Qwen3Tokenizer {
                 combined
             };
 
-            let Ok(cand_enc) =
-                Self::encode_internal(&self.tokenizer, cand_text.as_str(), Some(false))
-            else {
+            let hf = self.tokenizer.as_hf()?;
+            let Ok(cand_enc) = Self::encode_internal(hf, cand_text.as_str(), Some(false)) else {
                 continue;
             };
             if cand_enc.get_ids() == suffix_tokens {
@@ -2928,7 +2927,7 @@ impl Qwen3Tokenizer {
             return;
         }
 
-        if is_inkling2 {
+        if is_inkling2 || self.is_tekken() {
             let mut tokens = Vec::with_capacity(logical_prompt_tokens.len() + generated_body.len());
             tokens.extend_from_slice(logical_prompt_tokens);
             tokens.extend_from_slice(generated_body);
@@ -3005,8 +3004,11 @@ impl Qwen3Tokenizer {
             }
         };
 
+        let Some(hf) = self.tokenizer.as_hf() else {
+            return;
+        };
         let Some((gen_text, gen_offsets, gen_clean)) =
-            decode_generated_with_offsets(&self.tokenizer, pending.text.len(), generated_body)
+            decode_generated_with_offsets(hf, pending.text.len(), generated_body)
         else {
             return;
         };
@@ -3023,7 +3025,7 @@ impl Qwen3Tokenizer {
         // once followed by `gen_text` (e.g. right `Strip` stripping a trailing
         // newline at the end of Turn 1's generation prompt that becomes interior
         // on Turn 2), skip recording so Turn 2 falls back to cold encoding.
-        if normalizer_alters_prefix_join(&self.tokenizer, &full_text, pending.text.len()) {
+        if normalizer_alters_prefix_join(hf, &full_text, pending.text.len()) {
             return;
         }
 
@@ -3098,10 +3100,10 @@ impl Qwen3Tokenizer {
         payload: &str,
         need_offsets: bool,
     ) -> Result<Option<(Vec<u32>, Option<Vec<(usize, usize)>>)>> {
-        if payload.is_empty()
-            || self.tokenizer.get_truncation().is_some()
-            || self.tokenizer.get_padding().is_some()
-        {
+        let Some(hf) = self.tokenizer.as_hf() else {
+            return Ok(None);
+        };
+        if payload.is_empty() || hf.get_truncation().is_some() || hf.get_padding().is_some() {
             return Ok(None);
         }
 
@@ -3114,10 +3116,7 @@ impl Qwen3Tokenizer {
             return Ok(None);
         }
 
-        let added = self
-            .tokenizer
-            .get_added_vocabulary()
-            .get_added_tokens_decoder();
+        let added = hf.get_added_vocabulary().get_added_tokens_decoder();
 
         let mut best: Option<(
             usize,
@@ -3138,15 +3137,14 @@ impl Qwen3Tokenizer {
             // so adding breakpoint hints can never alter replayed token IDs (e.g.
             // when a recorded block ends in an incomplete UTF-8 byte token that batch
             // `decode` maps to U+FFFD while `DecodeStream` buffers it).
-            if self
-                .tokenizer
+            if hf
                 .decode(cand, false)
                 .is_ok_and(|decoded| decoded == payload)
             {
                 let matched_len = cand.len();
                 let offs = if need_offsets {
                     let (clean_splits, cand_offsets) =
-                        match_inkling2_cand_prefix(&self.tokenizer, cand, payload, true);
+                        match_inkling2_cand_prefix(hf, cand, payload, true);
                     // Preserve all verified prefix offsets up to the last clean
                     // `DecodeStream` boundary so earlier valid hints still land
                     // accurately even if the final token is a buffered orphan
@@ -3171,7 +3169,7 @@ impl Qwen3Tokenizer {
 
             // Full-match-with-offsets or partial-prefix rescue path.
             let (clean_splits, cand_offsets) =
-                match_inkling2_cand_prefix(&self.tokenizer, cand, payload, need_offsets);
+                match_inkling2_cand_prefix(hf, cand, payload, need_offsets);
             if clean_splits.is_empty() {
                 continue;
             }
@@ -3207,12 +3205,12 @@ impl Qwen3Tokenizer {
                 if starts_with_combining_or_zwj(&payload[byte_len..]) {
                     continue;
                 }
-                if self.tokenizer.get_normalizer().is_some() {
+                if hf.get_normalizer().is_some() {
                     if norm_checks >= 8 {
                         break;
                     }
                     norm_checks += 1;
-                    if normalizer_splits_segment(&self.tokenizer, payload, byte_len) {
+                    if normalizer_splits_segment(hf, payload, byte_len) {
                         continue;
                     }
                 }
@@ -3224,19 +3222,17 @@ impl Qwen3Tokenizer {
             };
 
             let suffix_text = &payload[split_byte..];
-            let suffix_enc = encode_literal_text_encoding(&self.tokenizer, suffix_text)?;
+            let suffix_enc = encode_literal_text_encoding(hf, suffix_text)?;
             let suffix_ids = suffix_enc.get_ids();
 
             // Guard against spurious Metaspace/SentencePiece leading space on the suffix.
             if let Some(&first_id) = suffix_ids.first()
                 && !suffix_text.starts_with(' ')
                 && !suffix_text.starts_with('\u{2581}')
-                && (self
-                    .tokenizer
+                && (hf
                     .decode(&[first_id], false)
                     .is_ok_and(|s| s.starts_with(' '))
-                    || self
-                        .tokenizer
+                    || hf
                         .id_to_token(first_id)
                         .is_some_and(|t| t.starts_with('\u{2581}')))
             {
@@ -3277,4 +3273,409 @@ impl Qwen3Tokenizer {
             .touch_inkling2_entry(&winner);
         Ok(Some((tokens, offsets)))
     }
+
+    /// Match an entire historical Mistral Tekken v15 assistant turn (`G_body`,
+    /// excluding `</s>`) against recorded turns for `cache_salt` whose prefix
+    /// equals `emitted_prefix`.
+    ///
+    /// Security & structural invariants:
+    /// - Only returns verified tokens from recorded turns for `cache_salt`.
+    /// - Strictly restricts every returned token to regular BPE tokens
+    ///   (`>= num_special_tokens`) or the 4 assistant-body special tokens
+    ///   (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`), never permitting
+    ///   `[INST]`, `[/INST]`, `[SYSTEM_PROMPT]`, `[TOOL_RESULTS]`, `</s>`, etc.
+    /// - Rejects unclosed `[THINK]` blocks at EOF so length-truncated turns
+    ///   fall back cleanly to per-field span splicing inside `[THINK]...[/THINK]`.
+    /// - Verifies structural equality via token-ID-exact `parse_mistral_tokens`
+    ///   so whitespace trimming around `[THINK]`/visible text and JSON separator
+    ///   differences in tool-call arguments still hit the exact recorded tokens.
+    pub(crate) fn match_tekken_assistant_turn(
+        &self,
+        cache_salt: u64,
+        emitted_prefix: &[u32],
+        reasoning: Option<&str>,
+        content: &str,
+        tool_calls: &[super::ToolCall],
+    ) -> Option<Vec<u32>> {
+        let tekken = self.tokenizer.as_tekken()?;
+        let candidates = self
+            .turn_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .matching_inkling2_candidates(cache_salt, emitted_prefix);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let ids = tekken.special_ids();
+        let expected_reasoning = reasoning.filter(|s| !s.is_empty());
+        let mut best: Option<(usize, Arc<Inkling2TurnEntry>, Vec<u32>)> = None;
+
+        for entry in candidates {
+            let tail = &entry.tokens[emitted_prefix.len()..];
+            let body_len = tail
+                .iter()
+                .take_while(|&&id| is_allowed_tekken_assistant_token(tekken, ids, id))
+                .count();
+            if body_len == 0 {
+                continue;
+            }
+            if body_len < tail.len() && tail[body_len] != ids.eos {
+                continue;
+            }
+            let cand = &tail[..body_len];
+            if has_unclosed_think_at_eof(ids, cand) {
+                continue;
+            }
+
+            let parsed = crate::tools::mistral::parse_mistral_tokens(tekken, cand);
+            if parsed.thinking.as_deref() != expected_reasoning
+                || parsed.text != content
+                || parsed.tool_calls.len() != tool_calls.len()
+            {
+                continue;
+            }
+            let calls_match =
+                parsed
+                    .tool_calls
+                    .iter()
+                    .zip(tool_calls.iter())
+                    .all(|(p_tc, m_tc)| {
+                        p_tc.status == "ok"
+                            && p_tc.name == m_tc.name
+                            && tekken_tool_args_match(&p_tc.arguments, &m_tc.arguments)
+                    });
+            if !calls_match {
+                continue;
+            }
+
+            if best.as_ref().is_none_or(|(b, _, _)| body_len >= *b) {
+                best = Some((body_len, Arc::clone(&entry), cand.to_vec()));
+            }
+        }
+
+        let (_, winner, tokens) = best?;
+        self.turn_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch_inkling2_entry(&winner);
+        Some(tokens)
+    }
+
+    /// Match a single non-special Tekken assistant payload span (`thinking`,
+    /// visible `content`, tool `name`, or tool `args_json`) against recorded
+    /// turns for `cache_salt` whose prefix equals `emitted_prefix`.
+    ///
+    /// Only regular non-special tokens (`!tekken.is_special_token_id(id)`) are
+    /// ever taken from history, and any unmatched tail is encoded via
+    /// `tekken.encode_ordinary` / `tekken.encode_with_offsets`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn match_tekken_assistant_span(
+        &self,
+        cache_salt: u64,
+        emitted_prefix: &[u32],
+        payload: &str,
+        need_offsets: bool,
+    ) -> Result<Option<(Vec<u32>, Option<Vec<(usize, usize)>>)>> {
+        let Some(tekken) = self.tokenizer.as_tekken() else {
+            return Ok(None);
+        };
+        if payload.is_empty() {
+            return Ok(None);
+        }
+
+        let candidates = self
+            .turn_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .matching_inkling2_candidates(cache_salt, emitted_prefix);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let vocab_size = tekken.vocab_size();
+        let mut best: Option<(
+            usize,
+            Arc<Inkling2TurnEntry>,
+            Vec<u32>,
+            Option<Vec<(usize, usize)>>,
+        )> = None;
+
+        for entry in candidates {
+            let tail = &entry.tokens[emitted_prefix.len()..];
+            let non_special_len = tail
+                .iter()
+                .take_while(|&&id| (id as usize) < vocab_size && !tekken.is_special_token_id(id))
+                .count();
+            if non_special_len == 0 {
+                continue;
+            }
+            let cand = &tail[..non_special_len];
+
+            // Exact match (selection independent of `need_offsets`).
+            if tekken
+                .decode(cand, false)
+                .is_ok_and(|decoded| decoded == payload)
+            {
+                let matched_len = cand.len();
+                let offs = if need_offsets {
+                    let (clean_splits, cand_offsets) =
+                        match_tekken_cand_prefix(tekken, cand, payload, true);
+                    clean_splits
+                        .last()
+                        .and_then(|&(verified_toks, verified_bytes)| {
+                            (verified_toks > 0
+                                && verified_toks <= cand_offsets.len()
+                                && verified_bytes > 0)
+                                .then(|| cand_offsets[..verified_toks].to_vec())
+                        })
+                } else {
+                    None
+                };
+                if best.as_ref().is_none_or(|(b, _, _, _)| matched_len >= *b) {
+                    best = Some((matched_len, Arc::clone(&entry), cand.to_vec(), offs));
+                }
+                continue;
+            }
+
+            // Prefix match / partial-prefix rescue path.
+            let (clean_splits, cand_offsets) =
+                match_tekken_cand_prefix(tekken, cand, payload, need_offsets);
+            let Some(&(last_tok_len, last_byte_len)) = clean_splits.last() else {
+                continue;
+            };
+
+            if last_byte_len == payload.len() {
+                let offs = need_offsets.then(|| cand_offsets[..last_tok_len].to_vec());
+                if best.as_ref().is_none_or(|(b, _, _, _)| last_tok_len >= *b) {
+                    best = Some((
+                        last_tok_len,
+                        Arc::clone(&entry),
+                        cand[..last_tok_len].to_vec(),
+                        offs,
+                    ));
+                }
+                continue;
+            }
+
+            // Partial prefix splice: back off past any combining mark or ZWJ.
+            let Some((matched_toks, split_byte)) =
+                clean_splits.iter().rev().copied().find(|&(_, byte_len)| {
+                    byte_len > 0
+                        && byte_len < payload.len()
+                        && payload.is_char_boundary(byte_len)
+                        && !starts_with_combining_or_zwj(&payload[byte_len..])
+                })
+            else {
+                continue;
+            };
+
+            let suffix_text = &payload[split_byte..];
+            let (suffix_ids, suffix_offsets) = if need_offsets {
+                let (ids, offs) = tekken.encode_with_offsets(suffix_text, false)?;
+                (ids, Some(offs))
+            } else {
+                (tekken.encode_ordinary(suffix_text)?, None)
+            };
+
+            let mut spliced = Vec::with_capacity(matched_toks + suffix_ids.len());
+            spliced.extend_from_slice(&cand[..matched_toks]);
+            spliced.extend_from_slice(&suffix_ids);
+
+            let offs = suffix_offsets.map(|s_offs| {
+                let mut all_offsets = Vec::with_capacity(spliced.len());
+                all_offsets.extend_from_slice(&cand_offsets[..matched_toks]);
+                all_offsets.extend(s_offs.into_iter().map(|(s, e)| {
+                    if s == 0 && e == 0 {
+                        (0, 0)
+                    } else {
+                        (split_byte + s, split_byte + e)
+                    }
+                }));
+                all_offsets
+            });
+
+            if best.as_ref().is_none_or(|(b, _, _, _)| matched_toks >= *b) {
+                best = Some((matched_toks, Arc::clone(&entry), spliced, offs));
+            }
+        }
+
+        let Some((_, winner, tokens, offsets)) = best else {
+            return Ok(None);
+        };
+        self.turn_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch_inkling2_entry(&winner);
+        Ok(Some((tokens, offsets)))
+    }
+}
+
+/// Adapter binding a [`Qwen3Tokenizer`] and `cache_salt` to
+/// [`super::tekken::TekkenTurnHistory`].
+pub(crate) struct TekkenHistoryLookup<'a> {
+    pub(crate) tokenizer: &'a Qwen3Tokenizer,
+    pub(crate) cache_salt: u64,
+}
+
+impl super::tekken::TekkenTurnHistory for TekkenHistoryLookup<'_> {
+    fn match_assistant_turn(
+        &self,
+        emitted_prefix: &[u32],
+        reasoning: Option<&str>,
+        content: &str,
+        tool_calls: &[super::ToolCall],
+    ) -> Option<Vec<u32>> {
+        self.tokenizer.match_tekken_assistant_turn(
+            self.cache_salt,
+            emitted_prefix,
+            reasoning,
+            content,
+            tool_calls,
+        )
+    }
+
+    fn match_assistant_span(
+        &self,
+        emitted_prefix: &[u32],
+        payload: &str,
+        need_offsets: bool,
+    ) -> Result<Option<(Vec<u32>, Option<Vec<(usize, usize)>>)>> {
+        self.tokenizer.match_tekken_assistant_span(
+            self.cache_salt,
+            emitted_prefix,
+            payload,
+            need_offsets,
+        )
+    }
+}
+
+fn is_allowed_tekken_assistant_token(
+    tekken: &super::tekken::TekkenTokenizer,
+    ids: super::tekken::TekkenSpecialIds,
+    id: u32,
+) -> bool {
+    if (id as usize) >= tekken.vocab_size() {
+        return false;
+    }
+    if !tekken.is_special_token_id(id) {
+        return true;
+    }
+    Some(id) == ids.begin_think
+        || Some(id) == ids.end_think
+        || Some(id) == ids.tool_calls
+        || Some(id) == ids.args
+}
+
+fn has_unclosed_think_at_eof(ids: super::tekken::TekkenSpecialIds, cand: &[u32]) -> bool {
+    let mut i = 0usize;
+    while i < cand.len() {
+        let tok = cand[i];
+        if Some(tok) == ids.tool_calls {
+            return false;
+        }
+        if Some(tok) == ids.begin_think {
+            i += 1;
+            while i < cand.len() && Some(cand[i]) == ids.begin_think {
+                i += 1;
+            }
+            let mut depth = 1usize;
+            let mut first_close: Option<usize> = None;
+            let mut matched_close: Option<usize> = None;
+            let mut terminated_by_tool: Option<usize> = None;
+            let mut scan = i;
+            while scan < cand.len() {
+                let t = cand[scan];
+                if Some(t) == ids.tool_calls {
+                    terminated_by_tool = Some(scan);
+                    break;
+                }
+                if Some(t) == ids.begin_think {
+                    depth += 1;
+                } else if Some(t) == ids.end_think {
+                    if first_close.is_none() {
+                        first_close = Some(scan);
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        matched_close = Some(scan);
+                        break;
+                    }
+                }
+                scan += 1;
+            }
+            if let Some(close_idx) = matched_close.or(first_close) {
+                i = close_idx + 1;
+            } else if let Some(tool_idx) = terminated_by_tool {
+                i = tool_idx;
+            } else {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tekken_tool_args_match(parsed_val: &serde_json::Value, raw_replay_args: &str) -> bool {
+    if raw_replay_args.is_empty() {
+        return matches!(parsed_val, serde_json::Value::Object(m) if m.is_empty());
+    }
+    serde_json::from_str::<serde_json::Value>(raw_replay_args)
+        .is_ok_and(|replay_val| replay_val == *parsed_val)
+}
+
+fn match_tekken_cand_prefix(
+    tekken: &super::tekken::TekkenTokenizer,
+    cand: &[u32],
+    payload: &str,
+    need_offsets: bool,
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut ds = tekken.decode_stream(false);
+    let mut matched_bytes = 0usize;
+    let mut clean_splits: Vec<(usize, usize)> = Vec::new();
+    let mut offsets: Vec<(usize, usize)> = if need_offsets {
+        Vec::with_capacity(cand.len())
+    } else {
+        Vec::new()
+    };
+    let mut pending_start: Option<usize> = None;
+
+    for (idx, &tid) in cand.iter().enumerate() {
+        let piece = ds.step(tid);
+        if piece.is_empty() {
+            if need_offsets {
+                offsets.push((matched_bytes, matched_bytes));
+            }
+            if pending_start.is_none() {
+                pending_start = Some(idx);
+            }
+            continue;
+        }
+        if !payload.as_bytes()[matched_bytes..].starts_with(piece.as_bytes()) {
+            break;
+        }
+        let start = matched_bytes;
+        matched_bytes += piece.len();
+        let end = matched_bytes;
+        if need_offsets {
+            if let Some(ps) = pending_start.take() {
+                for slot in &mut offsets[ps..idx] {
+                    *slot = (start, end);
+                }
+            }
+            offsets.push((start, end));
+        } else {
+            pending_start = None;
+        }
+        if !ds.has_pending_bytes() && !piece.ends_with('\u{FFFD}') {
+            clean_splits.push((idx + 1, end));
+        }
+        if matched_bytes == payload.len() && !ds.has_pending_bytes() {
+            break;
+        }
+    }
+
+    (clean_splits, offsets)
 }

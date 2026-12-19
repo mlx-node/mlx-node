@@ -287,6 +287,8 @@ describe('pageTokens', () => {
     expect(tokens('qwen3_5')).toEqual([1_026, 1_008, 920, 1_036]);
     expect(tokens('qwen3_5_moe')).toEqual([1_026, 1_008, 920, 1_036]);
     expect(tokens('inkling2')).toEqual([682, 690, 576, 690]);
+    expect(tokens('nemochonk')).toEqual([1_364, 1_386, 1_196, 1_376]);
+    expect(pageTokens('nemochonk', 3_080, 1_540)).toBe(1_540);
     expect(tokens('gemma4')).toEqual([266, 266, 264, 266]);
     expect(tokens('qwen4_exp')).toEqual([247, 252, 252, 234]);
   });

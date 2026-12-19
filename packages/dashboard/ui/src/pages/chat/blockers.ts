@@ -28,6 +28,7 @@ import { type DraftAttachment, draftInput, draftTokens, noteName } from '../../l
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatFailure, ChatFailureCode, ChatHostState, ChatMode } from '../../lib/chat-types';
 import { storeText } from '../../lib/gmail-view';
+import { parseModelDisplay } from '../../lib/model-display';
 import { scratchShown } from '../../lib/paths';
 import type { TranscriptEntry } from '../../lib/types';
 
@@ -263,7 +264,12 @@ export function sendFailure(
       return strip(e['model-unavailable'], 'pick-model');
     case 'model-load-failed':
       return strip(
-        [fill(e['model-load-failed'][0], { model: model ?? CHAT.model }), e['model-load-failed'][1]],
+        [
+          fill(e['model-load-failed'][0], {
+            model: model !== undefined ? parseModelDisplay(model).name : CHAT.model,
+          }),
+          e['model-load-failed'][1],
+        ],
         'retry',
       );
     case 'cwd-invalid':

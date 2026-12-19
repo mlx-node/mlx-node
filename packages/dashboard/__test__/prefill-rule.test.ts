@@ -26,10 +26,10 @@ describe('prefill rule', () => {
 
   it('agrees with the SQL fragment at the floor', () => {
     const db = new DatabaseSync(':memory:');
-    db.exec('CREATE TABLE traces (prefill_ms REAL, prefill_tokens INTEGER)');
-    const insert = db.prepare('INSERT INTO traces (prefill_ms, prefill_tokens) VALUES (?, ?)');
-    insert.run(100, 255);
-    insert.run(100, 256);
+    db.exec('CREATE TABLE traces (prefill_ms REAL, own_prefill_ms REAL, prefill_tokens INTEGER)');
+    const insert = db.prepare('INSERT INTO traces (prefill_ms, own_prefill_ms, prefill_tokens) VALUES (?, ?, ?)');
+    insert.run(100, null, 255);
+    insert.run(100, null, 256);
     const rates = (
       db.prepare(`SELECT ${PREFILL_TPS_SQL} AS r FROM traces ORDER BY prefill_tokens`).all() as Array<{
         r: number | null;
@@ -37,6 +37,23 @@ describe('prefill rule', () => {
     ).map((row) => row.r);
     expect(rates).toEqual([prefillRate(255, 100), prefillRate(256, 100)]);
     expect(rates).toEqual([null, 2560]);
+    db.close();
+  });
+
+  it('prefers positive own_prefill_ms over wall prefill_ms in PREFILL_TPS_SQL and falls back when null or zero', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE traces (id INTEGER, prefill_ms REAL, own_prefill_ms REAL, prefill_tokens INTEGER)');
+    const insert = db.prepare(
+      'INSERT INTO traces (id, prefill_ms, own_prefill_ms, prefill_tokens) VALUES (?, ?, ?, ?)',
+    );
+    insert.run(1, 2000, 400, 4000); // active GPU 400 ms -> 10,000 tok/s
+    insert.run(2, 2000, null, 4000); // fallback wall 2000 ms -> 2,000 tok/s
+    insert.run(3, 2000, 0, 4000); // zero own_prefill_ms -> fallback wall 2,000 tok/s
+    insert.run(4, 2000, 400, 200); // under floor -> null
+    const rates = (
+      db.prepare(`SELECT ${PREFILL_TPS_SQL} AS r FROM traces ORDER BY id`).all() as Array<{ r: number | null }>
+    ).map((row) => row.r);
+    expect(rates).toEqual([10_000, 2_000, 2_000, null]);
     db.close();
   });
 });

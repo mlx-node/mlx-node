@@ -19,6 +19,7 @@ import { DashboardApiError, mutate } from '../../lib/api';
 import { formatBytes, formatCount, formatNumber, formatRelativeTime, formatTps } from '../../lib/format';
 import { truncateMiddle } from '../../lib/labels';
 import { modelColor } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import { dailyTurns, matchesModel, usageKeys, type ModelUsage } from '../../lib/model-usage';
 import { formatModelFamily, isSystemOneModelType } from '../../lib/system-one';
 import { otherLabel } from '../../lib/timeseries';
@@ -278,7 +279,7 @@ function storageSegments(models: readonly LocalModel[], view: UsageView, compani
     const color = modelColor(usageKeyOf(model, view.usage.get(model.name)));
     return {
       key: model.name,
-      label: model.name,
+      label: parseModelDisplay(model.name).name,
       value: model.sizeBytes,
       color: color.color,
       pattern: color.pattern === 'alt' ? 'hatch' : 'solid',
@@ -324,8 +325,12 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
       sortValue: (model) => model.name,
       cell: (model) => {
         const state = liveStateOf(model, live);
+        const display = parseModelDisplay(model.name);
         return (
-          <span className="flex min-w-0 items-center gap-2" title={model.path === '' ? model.name : model.path}>
+          <span
+            className="flex min-w-0 items-center gap-2"
+            title={display.preview ? undefined : model.path === '' ? display.name : model.path}
+          >
             <ModelBadge
               name={model.name}
               colorKey={usageKeyOf(model, view.usage.get(model.name))}
@@ -410,7 +415,7 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
               <span className="inline-flex items-center justify-end gap-2">
                 <MiniSpark
                   data={dailyTurns(view.points, usageKeys(model), view.starts)}
-                  label={`${model.name}, turns per day, last 30 days`}
+                  label={`${parseModelDisplay(model.name).name}, turns per day, last 30 days`}
                   color={modelColor(usage.key).color}
                   width={56}
                   height={20}
@@ -555,31 +560,34 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
             <div className="grid gap-2 px-4 pb-3">
               <p className="m-0 text-caption text-secondary">Optional weights used with a model.</p>
               <ul className="m-0 grid list-none gap-1 p-0">
-                {companions.map((companion) => (
-                  <li key={companion.name} className="flex min-w-0 items-center gap-3 text-body">
-                    <span
-                      className="min-w-0 flex-1 truncate"
-                      title={companion.path === '' ? companion.name : companion.path}
-                    >
-                      {companion.name}
-                    </span>
-                    <span className="shrink-0 text-caption text-secondary tabular-nums">
-                      {formatBytes(companion.sizeBytes)}
-                    </span>
-                    {on === undefined ? (
-                      <ConfirmPopover
-                        trigger={{
-                          kind: 'icon',
-                          label: `Delete companion ${companion.name}`,
-                          icon: <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />,
-                          size: 'sm',
-                        }}
-                        align="end"
-                        {...deleteContent({ ...companion, companion: true }, { onDeleted: props.onDeleted })}
-                      />
-                    ) : null}
-                  </li>
-                ))}
+                {companions.map((companion) => {
+                  const companionName = parseModelDisplay(companion.name).name;
+                  return (
+                    <li key={companion.name} className="flex min-w-0 items-center gap-3 text-body">
+                      <span
+                        className="min-w-0 flex-1 truncate"
+                        title={companion.path === '' ? companion.name : companion.path}
+                      >
+                        {companionName}
+                      </span>
+                      <span className="shrink-0 text-caption text-secondary tabular-nums">
+                        {formatBytes(companion.sizeBytes)}
+                      </span>
+                      {on === undefined ? (
+                        <ConfirmPopover
+                          trigger={{
+                            kind: 'icon',
+                            label: `Delete companion ${companion.name}`,
+                            icon: <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />,
+                            size: 'sm',
+                          }}
+                          align="end"
+                          {...deleteContent({ ...companion, companion: true }, { onDeleted: props.onDeleted })}
+                        />
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           </Disclosure>

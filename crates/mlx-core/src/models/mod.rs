@@ -39,6 +39,7 @@ pub(crate) mod moe_common;
 pub mod moe_common;
 pub mod mtp_drafter;
 pub mod muse_glimmer;
+pub mod nemochonk;
 pub mod nemotron_h;
 pub mod paddleocr_vl;
 pub mod paged_config;

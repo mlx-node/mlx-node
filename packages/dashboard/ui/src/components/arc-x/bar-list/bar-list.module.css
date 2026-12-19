@@ -81,6 +81,11 @@
   white-space: nowrap;
 }
 
+.label [data-preview-trigger] {
+  position: relative;
+  z-index: 1;
+}
+
 .labelText {
   min-width: 0;
   overflow: hidden;

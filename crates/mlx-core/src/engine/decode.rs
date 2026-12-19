@@ -27,7 +27,7 @@ use crate::engine::penalties::{
     ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
 };
 use crate::stream::{Stream, StreamContext};
-use crate::tokenizer::Qwen3Tokenizer;
+use crate::tokenizer::{Qwen3DecodeStream, Qwen3Tokenizer, TokenizerRef};
 
 // Diagnostic — per-committed-token top-2 logit trace.
 //
@@ -98,16 +98,10 @@ pub(crate) fn trace_top2(logits_1d: &MxArray, vocab: i64) -> Result<Top2> {
 
 /// The incremental-detokenization stream type from the `tokenizers`
 /// crate, instantiated with the wrapper types `tokenizers::Tokenizer`
-/// uses (same concrete type `Qwen3Tokenizer::step_decode_stream`
-/// accepts). `'t` is the borrow of the underlying tokenizer.
-pub type TokDecodeStream<'t> = tokenizers::DecodeStream<
-    't,
-    tokenizers::ModelWrapper,
-    tokenizers::NormalizerWrapper,
-    tokenizers::PreTokenizerWrapper,
-    tokenizers::PostProcessorWrapper,
-    tokenizers::DecoderWrapper,
->;
+/// uses. Kept as an alias to [`crate::tokenizer::HfDecodeStream`] for
+/// HF-only callers; backend-neutral callers use [`Qwen3DecodeStream`].
+#[allow(dead_code)]
+pub type TokDecodeStream<'t> = crate::tokenizer::HfDecodeStream<'t>;
 
 /// Required arguments of [`run_decode_loop`]. The turn-constant
 /// `embedding_weight` is captured by the [`DecodeStep`] impl at
@@ -162,15 +156,15 @@ pub struct DecodeLoopArgs<'a> {
 }
 
 /// Streaming sub-block arguments of [`run_decode_loop`]. `'t` is the
-/// tokenizer borrow backing the [`TokDecodeStream`].
+/// tokenizer borrow backing the [`Qwen3DecodeStream`].
 ///
-/// `tokenizer` is the raw `tokenizers::Tokenizer`; call sites pass
-/// `qwen3_tokenizer.inner()`.
+/// `tokenizer` is a [`TokenizerRef`] supporting both HuggingFace and Mistral
+/// Tekken tokenizers (`(&*qwen3_tokenizer).into()` or `qwen3_tokenizer.inner().into()`).
 pub struct StreamingCtx<'s, 't> {
     pub callback: &'s dyn ChunkSink,
     pub cancelled: &'s AtomicBool,
-    pub decode_stream: &'s mut TokDecodeStream<'t>,
-    pub tokenizer: &'t tokenizers::Tokenizer,
+    pub decode_stream: &'s mut Qwen3DecodeStream<'t>,
+    pub tokenizer: TokenizerRef<'t>,
     pub streamed_text_len: &'s mut usize,
     pub last_is_reasoning: &'s mut bool,
     /// Per-family chunk emitter. EVERY committed token's incremental text
@@ -182,7 +176,7 @@ pub struct StreamingCtx<'s, 't> {
     pub emitter: &'s mut dyn StreamEmitter,
 }
 
-/// Owned per-turn streaming state: the raw tokenizer, the incremental
+/// Owned per-turn streaming state: the borrowed tokenizer ref, the incremental
 /// decode stream it backs, the streamed-text / reasoning cursors a
 /// [`StreamingCtx`] borrows and mutates, and the per-family emitter.
 ///
@@ -194,16 +188,16 @@ pub struct StreamingCtx<'s, 't> {
 /// are built only when a sink exists (the emitter hook must not run on
 /// sync turns), so the sync path pays nothing.
 pub(crate) struct TurnStreaming<'t> {
-    /// Raw tokenizer backing `decode_stream` — the same `inner()` the
-    /// ctx hands [`Qwen3Tokenizer::step_decode_stream`] for its
-    /// error-recovery re-stream. Exposed for the hand-rolled legacy
-    /// loops that call `step_decode_stream` outside a `StreamingCtx`.
-    pub tokenizer: &'t tokenizers::Tokenizer,
+    /// Borrowed tokenizer backing `decode_stream` — passed to
+    /// [`Qwen3Tokenizer::step_decode_stream`] for its error-recovery re-stream.
+    /// Exposed for the hand-rolled legacy loops that call `step_decode_stream`
+    /// outside a `StreamingCtx`.
+    pub tokenizer: TokenizerRef<'t>,
     /// Incremental detokenizer the loop steps per committed token. Its
     /// skip-special flag came from
     /// [`ChatBackend::stream_skip_special_tokens`] (or the legacy cores'
     /// hardcoded `true`) at construction.
-    pub decode_stream: TokDecodeStream<'t>,
+    pub decode_stream: Qwen3DecodeStream<'t>,
     /// Bytes of generated text already emitted — the residual flush
     /// re-decodes and emits `full_text[streamed_text_len..]`.
     pub streamed_text_len: usize,
@@ -215,8 +209,9 @@ pub(crate) struct TurnStreaming<'t> {
 }
 
 impl<'t> TurnStreaming<'t> {
-    /// Build the turn's streaming state. `tokenizer` is the raw
-    /// `tokenizers::Tokenizer` (`qwen3_tokenizer.inner()`);
+    /// Build the turn's streaming state. `tokenizer` accepts either
+    /// `&'t Qwen3Tokenizer` (recommended — supports both HF and Tekken) or
+    /// `&'t tokenizers::Tokenizer` (legacy HF-only callers);
     /// `skip_special` is the family's
     /// [`ChatBackend::stream_skip_special_tokens`] (or the legacy cores'
     /// `true`); `last_is_reasoning` seeds at `thinking_enabled`,
@@ -225,10 +220,11 @@ impl<'t> TurnStreaming<'t> {
     /// and `stream_emitter` still never runs on sync turns.
     pub fn new<B: ChatBackend>(
         backend: &B,
-        tokenizer: &'t tokenizers::Tokenizer,
+        tokenizer: impl Into<TokenizerRef<'t>>,
         thinking_enabled: bool,
         skip_special: bool,
     ) -> Self {
+        let tokenizer = tokenizer.into();
         Self {
             tokenizer,
             decode_stream: tokenizer.decode_stream(skip_special),

@@ -82,6 +82,7 @@ const MODEL_CLASS_TO_FAMILY: Readonly<Record<string, ChatFamilyId>> = {
   DeepseekV41Model: 'deepseek_v41',
   HyV4FlashModel: 'hy_v4_flash',
   Inkling2Model: 'inkling2',
+  NemoChonkModel: 'nemochonk',
   Lfm2Model: 'lfm2',
   NemotronHModel: 'nemotron_h',
   K2HorizonModel: 'k2_horizon',

@@ -941,6 +941,26 @@ describe('buildProgressPing', () => {
     expect(buildProgressPing(second, first, 20_000)?.mlx_progress.prefill_tokens_per_second).toBe(204.8);
   });
 
+  it('prefers prefillOwnMs over wall prefillElapsedMs when computing prefill ping rate', () => {
+    const first: TurnProgressSnapshot = {
+      phase: 'prefill',
+      prefillTotal: 4_096,
+      prefillDone: 2_048,
+      cachedTokens: 0,
+      prefillElapsedMs: 4_000,
+      prefillOwnMs: 500,
+    };
+    expect(buildProgressPing(first, { phase: 'queued' }, 4_000)?.mlx_progress.prefill_tokens_per_second).toBe(4096);
+    // 2048 more tokens over 500 ms own GPU prefill despite 10,000 ms wall elapsed from interleaved decode.
+    const second: TurnProgressSnapshot = {
+      ...first,
+      prefillDone: 4_096,
+      prefillElapsedMs: 14_000,
+      prefillOwnMs: 1_000,
+    };
+    expect(buildProgressPing(second, first, 14_000)?.mlx_progress.prefill_tokens_per_second).toBe(4096);
+  });
+
   it('omits the prefill rate when the window made no progress or went backwards', () => {
     const prev: TurnProgressSnapshot = { phase: 'prefill', prefillTotal: 10, prefillDone: 6, prefillElapsedMs: 1_000 };
     const stalled = buildProgressPing({ ...prev, prefillElapsedMs: 11_000 }, prev, 1);

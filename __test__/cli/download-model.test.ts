@@ -229,6 +229,35 @@ describe('isModelAlreadyDownloaded', () => {
     write('model.safetensors.index.json', JSON.stringify({ weight_map: { x: 'never-existed.safetensors' } }));
     expect(isModelAlreadyDownloaded(dir, readdirSync(dir))).toBe(true);
   });
+
+  it('recognizes Mistral-native params.json + tekken.json + consolidated sharded safetensors', () => {
+    write('params.json', JSON.stringify({ hybrid_layer_pattern: 'M-M*E', gdp: { n_qk_heads: 24 } }));
+    write('tekken.json', '{}');
+    write(
+      'consolidated.safetensors.index.json',
+      JSON.stringify({
+        weight_map: {
+          'tok_embeddings.weight': 'consolidated-00001-of-00002.safetensors',
+          'output.weight': 'consolidated-00002-of-00002.safetensors',
+        },
+      }),
+    );
+    write('consolidated-00001-of-00002.safetensors', 'shard1');
+    expect(isModelAlreadyDownloaded(dir, readdirSync(dir))).toBe(false);
+    write('consolidated-00002-of-00002.safetensors', 'shard2');
+    expect(isModelAlreadyDownloaded(dir, readdirSync(dir))).toBe(true);
+    // Empty tekken.json invalidates native NemoChonk download completeness.
+    write('tekken.json', '');
+    expect(isModelAlreadyDownloaded(dir, readdirSync(dir))).toBe(false);
+  });
+
+  it('requires valid non-empty tekken.json when config.json identifies NemoChonk', () => {
+    write('config.json', JSON.stringify({ model_type: 'nemochonk' }));
+    write('model.safetensors', 'weights');
+    expect(isModelAlreadyDownloaded(dir, readdirSync(dir))).toBe(false);
+    write('tekken.json', '{}');
+    expect(isModelAlreadyDownloaded(dir, readdirSync(dir))).toBe(true);
+  });
 });
 
 describe('isGlobVariantPresent', () => {

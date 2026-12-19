@@ -1,8 +1,8 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
-import { familyDataFor, type ModelFamilyData } from '@mlx-node/lm/family-data';
+import { familyDataFor, matchFamily, type ModelFamilyData } from '@mlx-node/lm/family-data';
 import {
   ggufHeaderModelType,
   readGgufArchitecture,
@@ -10,6 +10,7 @@ import {
   type GgufDiscoveryMetadata,
 } from '@mlx-node/lm/model-detection';
 import {
+  collectNemoChonkSplitShardGroups,
   ggufProjectorChecksParent,
   ggufSplitPart,
   isGgufCompanionName,
@@ -18,6 +19,7 @@ import {
   parseGgufFileName,
   pickGgufEngramName,
   pickGgufProjector,
+  type NemoChonkSplitShardGroup,
 } from '@mlx-node/lm/model-discovery';
 import { ttsComponents } from '@mlx-node/tts/catalog';
 
@@ -105,6 +107,8 @@ export const CORE_FILES = [
   'LICENSE.md',
   'README.md',
   'config.json',
+  'params.json',
+  'tekken.json',
   'tokenizer.json',
   'tokenizer_config.json',
   'special_tokens_map.json',
@@ -114,6 +118,8 @@ export const CORE_FILES = [
 
 export const ASSET_SIDECAR_CANDIDATES = [
   'config.json',
+  'params.json',
+  'tekken.json',
   'tokenizer.json',
   'tokenizer_config.json',
   'chat_template.jinja',
@@ -374,6 +380,190 @@ export function isDefaultModelDownloadPath(path: string, previouslyTracked: Read
   );
 }
 
+const MAX_TEKKEN_JSON_BYTES = 128 * 1024 * 1024;
+const MAX_SHARD_INDEX_BYTES = 64 * 1024 * 1024;
+const MAX_CONFIG_JSON_BYTES = 16 * 1024 * 1024;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readBoundedRegularTextSync(filePath: string, maxBytes: number): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return undefined;
+    return readFileSync(fd, 'utf8');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Whether `filePath` resolves to a regular file with at least one byte. */
+export function isNonEmptyRegularFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeShardRelPath(relPath: string): boolean {
+  if (relPath.length === 0 || relPath.includes('\\') || relPath.includes('\0') || relPath.startsWith('/')) {
+    return false;
+  }
+  if (
+    relPath.length >= 2 &&
+    relPath[1] === ':' &&
+    ((relPath[0]! >= 'a' && relPath[0]! <= 'z') || (relPath[0]! >= 'A' && relPath[0]! <= 'Z'))
+  ) {
+    return false;
+  }
+  for (const segment of relPath.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false;
+  }
+  return true;
+}
+
+/**
+ * Parse a `*.safetensors.index.json` payload and return the sorted unique shard
+ * paths declared in `weight_map`, or `null` when malformed, empty, or unsafe.
+ */
+export function parseSafetensorsIndexShards(raw: string): string[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.weight_map)) return null;
+  const shards = new Set<string>();
+  for (const value of Object.values(parsed.weight_map)) {
+    if (typeof value !== 'string' || !isSafeShardRelPath(value)) return null;
+    shards.add(value);
+  }
+  if (shards.size === 0) return null;
+  return [...shards].sort();
+}
+
+/** Read and parse `indexFileName` under `outputDir`, returning its sorted unique shard paths or `null`. */
+export function readSafetensorsIndexShards(outputDir: string, indexFileName: string): string[] | null {
+  const raw = readBoundedRegularTextSync(join(outputDir, indexFileName), MAX_SHARD_INDEX_BYTES);
+  if (raw === undefined) return null;
+  return parseSafetensorsIndexShards(raw);
+}
+
+const MAX_REPORTED_MISSING_SPLIT_SHARDS = 8;
+
+function formatSplitShardFileName(
+  group: Pick<NemoChonkSplitShardGroup, 'prefix' | 'total' | 'width'>,
+  index: number,
+): string {
+  const idx = String(index).padStart(group.width, '0');
+  const total = String(group.total).padStart(group.width, '0');
+  return `${group.prefix}-${idx}-of-${total}.safetensors`;
+}
+
+/**
+ * Validate numbered unindexed safetensors split shard groups
+ * (`<prefix>-<idx>-of-<total>.safetensors`) using `model-discovery.ts`'s
+ * `collectNemoChonkSplitShardGroups`.
+ *
+ * Returns missing/unavailable shard filenames (bounded to keep diagnostics
+ * concise even for large declared shard counts), or an empty array when there
+ * are no numbered shard groups or every shard `1..=total` in every group
+ * satisfies `isShardAvailable`.
+ */
+export function findMissingUnindexedSplitShards(
+  candidateFiles: readonly string[],
+  isShardAvailable: (shardName: string) => boolean,
+): string[] {
+  const groups = collectNemoChonkSplitShardGroups(candidateFiles);
+  if (groups.length === 0) return [];
+  const missing: string[] = [];
+  for (const group of groups) {
+    if (group.complete) {
+      for (const shard of group.files) {
+        if (!isShardAvailable(shard)) {
+          missing.push(shard);
+          if (missing.length >= MAX_REPORTED_MISSING_SPLIT_SHARDS) return missing;
+        }
+      }
+      continue;
+    }
+    for (let idx = 1; idx <= group.total; idx++) {
+      const shard = formatSplitShardFileName(group, idx);
+      if (!isShardAvailable(shard)) {
+        missing.push(shard);
+        if (missing.length >= MAX_REPORTED_MISSING_SPLIT_SHARDS) return missing;
+      }
+    }
+  }
+  return missing;
+}
+
+/** Whether a parsed `config.json` or `params.json` identifies the Mistral 5 / NemoChonk family. */
+export function isNemoChonkConfig(config: unknown): boolean {
+  try {
+    return matchFamily('<config>', config, { allowNullishDefault: false }) === 'nemochonk';
+  } catch {
+    return false;
+  }
+}
+
+/** Read and parse a JSON object config file under `outputDir`, or `undefined` when missing/invalid. */
+export function readJsonConfigObjectSync(outputDir: string, fileName: string): Record<string, unknown> | undefined {
+  const raw = readBoundedRegularTextSync(join(outputDir, fileName), MAX_CONFIG_JSON_BYTES);
+  if (raw === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Verify that `<outputDir>/tekken.json` is a non-empty regular file holding a valid JSON object. */
+export function isValidTekkenJson(outputDir: string): boolean {
+  const raw = readBoundedRegularTextSync(join(outputDir, 'tekken.json'), MAX_TEKKEN_JSON_BYTES);
+  if (raw === undefined) return false;
+  try {
+    return isPlainObject(JSON.parse(raw));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `outputDir` requires a valid `tekken.json` tokenizer: true for any
+ * `params.json`-only Mistral-native checkpoint and for any `config.json` (or
+ * `params.json`) identifying NemoChonk, while leaving all non-NemoChonk HF
+ * families under their existing tokenizer rules.
+ */
+export function requiresTekkenTokenizer(outputDir: string, fileSet?: ReadonlySet<string>): boolean {
+  const hasHfConfig = fileSet ? fileSet.has('config.json') : existsSync(join(outputDir, 'config.json'));
+  const hasParams = fileSet ? fileSet.has('params.json') : existsSync(join(outputDir, 'params.json'));
+  if (hasHfConfig) {
+    const hfConfig = readJsonConfigObjectSync(outputDir, 'config.json');
+    if (hfConfig !== undefined && isNemoChonkConfig(hfConfig)) return true;
+    if (hasParams) {
+      const paramsConfig = readJsonConfigObjectSync(outputDir, 'params.json');
+      if (paramsConfig !== undefined && isNemoChonkConfig(paramsConfig)) return true;
+    }
+    return false;
+  }
+  return hasParams;
+}
+
+/** Whether a checkpoint file list carries a recognized model config (`config.json`, or Mistral-native `params.json` + `tekken.json`). */
+export function hasModelConfig(files: readonly string[]): boolean {
+  return files.includes('config.json') || (files.includes('params.json') && files.includes('tekken.json'));
+}
+
 /** Pre-flight check: does `outputDir` already hold a complete model download? */
 export function isModelAlreadyDownloaded(
   outputDir: string,
@@ -381,14 +571,32 @@ export function isModelAlreadyDownloaded(
   excludedPaths: ReadonlySet<string> = new Set(),
 ): boolean {
   const fileSet = new Set(files.filter((file) => !excludedPaths.has(file)));
-  const hasConfig = fileSet.has('config.json');
-  if (!hasConfig) return false;
+  const configFile = fileSet.has('config.json')
+    ? 'config.json'
+    : fileSet.has('params.json') && fileSet.has('tekken.json')
+      ? 'params.json'
+      : undefined;
+  if (configFile === undefined) return false;
+  let parsedConfig: Record<string, unknown>;
   try {
-    const config = JSON.parse(readFileSync(join(outputDir, 'config.json'), 'utf8')) as { model_type?: unknown };
-    if (config.model_type === 'fish_qwen3_omni' && !fileSet.has('codec.safetensors') && !fileSet.has('codec.pth')) {
+    const parsed: unknown = JSON.parse(readFileSync(join(outputDir, configFile), 'utf8'));
+    if (!isPlainObject(parsed)) return false;
+    parsedConfig = parsed;
+    if (
+      configFile === 'params.json' ||
+      isNemoChonkConfig(parsedConfig) ||
+      (fileSet.has('params.json') && isNemoChonkConfig(readJsonConfigObjectSync(outputDir, 'params.json')))
+    ) {
+      if (!fileSet.has('tekken.json') || !isValidTekkenJson(outputDir)) return false;
+    }
+    if (
+      parsedConfig.model_type === 'fish_qwen3_omni' &&
+      !fileSet.has('codec.safetensors') &&
+      !fileSet.has('codec.pth')
+    ) {
       return false;
     }
-    for (const component of ttsComponents(config)) {
+    for (const component of ttsComponents(parsedConfig)) {
       const path = join(outputDir, component);
       const prefix = `${component}/`;
       const excluded = new Set(
@@ -400,34 +608,29 @@ export function isModelAlreadyDownloaded(
     return false;
   }
 
-  const hasSingleModel = fileSet.has('model.safetensors') || fileSet.has('weights.safetensors');
+  // Native Mistral / NemoChonk loaders check `consolidated.safetensors.index.json`
+  // before any single file; verify every referenced shard whenever it is present.
+  if (fileSet.has('consolidated.safetensors.index.json')) {
+    const shards = readSafetensorsIndexShards(outputDir, 'consolidated.safetensors.index.json');
+    if (shards === null) return false;
+    for (const shard of shards) {
+      if (excludedPaths.has(shard) || !isNonEmptyRegularFile(join(outputDir, shard))) return false;
+    }
+    return true;
+  }
+
+  const hasSingleModel =
+    fileSet.has('model.safetensors') ||
+    fileSet.has('weights.safetensors') ||
+    (fileSet.has('consolidated.safetensors') && isNonEmptyRegularFile(join(outputDir, 'consolidated.safetensors')));
   const hasPaddleModel = fileSet.has('inference.pdiparams');
   if (hasSingleModel || hasPaddleModel) return true;
 
-  const hasShardedModel = fileSet.has('model.safetensors.index.json');
-  if (!hasShardedModel) return false;
-
-  let parsed: unknown;
-  try {
-    const raw = readFileSync(join(outputDir, 'model.safetensors.index.json'), 'utf8');
-    parsed = JSON.parse(raw);
-  } catch {
-    return false;
-  }
-  const weightMap =
-    parsed && typeof parsed === 'object' && 'weight_map' in parsed
-      ? (parsed as { weight_map?: unknown }).weight_map
-      : undefined;
-  if (!weightMap || typeof weightMap !== 'object') return false;
-
-  const shardFilenames = new Set<string>();
-  for (const value of Object.values(weightMap as Record<string, unknown>)) {
-    if (typeof value === 'string') shardFilenames.add(value);
-  }
-  if (shardFilenames.size === 0) return false;
-
-  for (const shard of shardFilenames) {
-    if (excludedPaths.has(shard) || !existsSync(join(outputDir, shard))) return false;
+  if (!fileSet.has('model.safetensors.index.json')) return false;
+  const shards = readSafetensorsIndexShards(outputDir, 'model.safetensors.index.json');
+  if (shards === null) return false;
+  for (const shard of shards) {
+    if (excludedPaths.has(shard) || !isNonEmptyRegularFile(join(outputDir, shard))) return false;
   }
   return true;
 }

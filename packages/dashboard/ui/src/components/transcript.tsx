@@ -10,6 +10,7 @@ import { gmailCallOf } from '../lib/gmail-tools';
 import { rowWords } from '../lib/helper-words';
 import type { LinkRule } from '../lib/link-rule';
 import { type LoginLine, type LoginThread, loginThread } from '../lib/login-tools';
+import { parseModelDisplay } from '../lib/model-display';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
 import { neverNoteWords } from '../lib/permission-text';
 import { type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
@@ -637,7 +638,7 @@ function GroupBody(props: BodyProps): ReactElement {
         items.push(
           <RuleLabel key={at}>
             <Cpu size={12} strokeWidth={1.75} aria-hidden="true" />
-            {`Model switched to ${entry.modelId}`}
+            {`Model switched to ${parseModelDisplay(entry.modelId).name}`}
           </RuleLabel>,
         );
         break;

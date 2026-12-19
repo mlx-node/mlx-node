@@ -50,10 +50,10 @@ use crate::engine::governor::wait::{
 use crate::engine::model_command::{FamilyCommand, ModelCommand, handle_model_command};
 use crate::engine::progress::{TurnProgress, Waiting};
 use crate::engine::scheduler::{
-    BlockTelemetry, JudgePolicy, MeasuredConfig, PREFILL_CHUNK_ROWS, PreemptedTurn, PreemptionMode,
-    PreemptionReplay, Prepared, RetryClock, RowGrant, RowStepResult, Scheduler, SchedulerAction,
-    SchedulerError, StepExecutor, StepKind, StepPlan, StepResult, TurnState, TurnStatus,
-    install_preemption_replay, is_paged_allocation_blocked,
+    BlockTelemetry, JudgePolicy, MeasuredConfig, PREFILL_CHUNK_ROWS, PREFILL_PASS_MS,
+    PreemptedTurn, PreemptionMode, PreemptionReplay, Prepared, RetryClock, RowGrant, RowStepResult,
+    Scheduler, SchedulerAction, SchedulerError, StepExecutor, StepKind, StepPlan, StepResult,
+    TurnState, TurnStatus, install_preemption_replay, is_paged_allocation_blocked,
 };
 use crate::engine::types::{ChatConfig, ChatResult, ChatStreamChunk};
 use crate::model_thread::{LoopControl, ResponseTx, StreamTx};
@@ -517,6 +517,17 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     /// `Scheduler::planPrefill`); `None` plans the fixed step budget.
     fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
         None
+    }
+    /// Target wall (in milliseconds) for each contended prefill pass when
+    /// [`Self::measured_prefill_cut`] is enabled. Defaults to [`PREFILL_PASS_MS`].
+    fn measured_prefill_pass_ms(&self) -> u32 {
+        PREFILL_PASS_MS
+    }
+    /// Additional decode share accrued per extra active decoding lane beyond
+    /// the first when [`Self::measured_prefill_cut`] is enabled. Defaults to
+    /// `0.0` (flat `decode_share`).
+    fn measured_decode_share_per_extra_lane(&self) -> f64 {
+        0.0
     }
     /// The model's id with the memory governor; 0 when not registered.
     fn memory_model(&self) -> u64 {
@@ -2759,6 +2770,29 @@ impl<P> ScheduledTurn<P> {
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
+    pub fn enable_perf_clock_for_test(&mut self) {
+        self.clock = TurnClock::with_ttft(self.clock.ttft, true);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn token_event_for_test(&mut self) {
+        self.clock.token_event();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn perf_snapshot_for_test(
+        &self,
+    ) -> (
+        Option<crate::profiling::TurnTtftPartsMs>,
+        Option<crate::profiling::TurnDecodeGapCauses>,
+    ) {
+        self.clock.perf_snapshot()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_for_test(
         owner_id: String,
@@ -2919,13 +2953,64 @@ impl TurnClock {
     }
 
     /// One drive pass for this turn: what held it before its first tokens
-    /// (`part`, and `claim_waits` when the turn has a ledger claim) and what
-    /// its gap clock learned this pass (prefill time beside it, and the
-    /// ledger's release/replan counters). A token event since the last pass
-    /// closes the gap. Returns the TTFT parts going out for the first time
-    /// and the completed gap, when any, for the caller to publish. This
-    /// accounting runs for both ledger and legacy turns; only publication to
-    /// the governor is ledger-only.
+    /// (`holds`, up to two sub-intervals for a mixed decode+prefill pass, and
+    /// `claim_waits` when the turn has a ledger claim) and what its gap clock
+    /// learned this pass (prefill time beside it, and the ledger's
+    /// release/replan counters). A token event since the last pass closes the
+    /// gap. When `emitted_before_prefill` is true (a decoding lane in a mixed
+    /// decode+prefill pass whose token was emitted during the decode phase
+    /// before prefill ran), only the decode sub-interval is charged to TTFT /
+    /// the closing gap, the token is stamped at the end of the decode phase,
+    /// and the post-emission prefill hold carries into the next ITL gap.
+    /// Returns the TTFT parts going out for the first time and the completed
+    /// gap, when any, for the caller to publish. This accounting runs for both
+    /// ledger and legacy turns; only publication to the governor is
+    /// ledger-only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn account_pass_holds(
+        &mut self,
+        now: f64,
+        holds: [(f64, Option<TtftPart>); 2],
+        prefill_beside: f64,
+        claim_waits: bool,
+        emitted_before_prefill: bool,
+        releases: u64,
+        replans: u64,
+    ) -> (Option<TtftParts>, Option<Gap>) {
+        if self.token_events <= self.seen_events {
+            for (hold_seconds, part) in holds {
+                self.ttft.hold(hold_seconds, part);
+            }
+            self.gap.worked(prefill_beside, claim_waits);
+            return (None, None);
+        }
+        self.seen_events = self.token_events;
+        if emitted_before_prefill {
+            self.ttft.hold(holds[0].0, holds[0].1);
+            self.gap.worked(0.0, claim_waits);
+            let token_at = (now - holds[1].0.max(0.0)).max(0.0);
+            let parts = self.ttft.first_tokens();
+            let gap = self.gap.token(token_at, releases, replans);
+            if let Some(gap) = gap {
+                self.record_gap(&gap);
+            }
+            self.ttft.hold(holds[1].0, holds[1].1);
+            self.gap.worked(prefill_beside, claim_waits);
+            return (parts, gap);
+        }
+        for (hold_seconds, part) in holds {
+            self.ttft.hold(hold_seconds, part);
+        }
+        self.gap.worked(prefill_beside, claim_waits);
+        let parts = self.ttft.first_tokens();
+        let gap = self.gap.token(now, releases, replans);
+        if let Some(gap) = gap {
+            self.record_gap(&gap);
+        }
+        (parts, gap)
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn account_pass(
         &mut self,
@@ -2937,18 +3022,15 @@ impl TurnClock {
         releases: u64,
         replans: u64,
     ) -> (Option<TtftParts>, Option<Gap>) {
-        self.ttft.hold(seconds, part);
-        self.gap.worked(prefill_beside, claim_waits);
-        if self.token_events <= self.seen_events {
-            return (None, None);
-        }
-        self.seen_events = self.token_events;
-        let parts = self.ttft.first_tokens();
-        let gap = self.gap.token(now, releases, replans);
-        if let Some(gap) = gap {
-            self.record_gap(&gap);
-        }
-        (parts, gap)
+        self.account_pass_holds(
+            now,
+            [(seconds, part), (0.0, None)],
+            prefill_beside,
+            claim_waits,
+            false,
+            releases,
+            replans,
+        )
     }
 
     /// Snapshot per-turn TTFT breakdown (ms) and decode-gap cause counters.
@@ -3514,39 +3596,15 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         is_reasoning: bool,
     ) {
         let payload = &mut turn.payload;
-        let text = match tokenizers::tokenizer::step_decode_stream(
-            payload.tokenizer.inner(),
-            vec![token_id],
+        let text = payload.tokenizer.step_decode_stream_owned(
+            token_id,
             payload.stream_skip_special,
             &mut payload.decode_ids,
             &mut payload.decode_prefix,
             &mut payload.decode_prefix_index,
-        ) {
-            Ok(Some(text)) => text,
-            Ok(None) => String::new(),
-            Err(_) => {
-                payload.decode_ids.clear();
-                payload.decode_prefix.clear();
-                payload.decode_prefix_index = 0;
-                let mut replayed = String::new();
-                for &token in &payload.generated_tokens {
-                    if let Ok(Some(text)) = tokenizers::tokenizer::step_decode_stream(
-                        payload.tokenizer.inner(),
-                        vec![token],
-                        payload.stream_skip_special,
-                        &mut payload.decode_ids,
-                        &mut payload.decode_prefix,
-                        &mut payload.decode_prefix_index,
-                    ) {
-                        replayed.push_str(&text);
-                    }
-                }
-                replayed
-                    .get(payload.streamed_text_len..)
-                    .unwrap_or_default()
-                    .to_string()
-            }
-        };
+            &payload.generated_tokens,
+            payload.streamed_text_len,
+        );
         payload.streamed_text_len = payload.streamed_text_len.saturating_add(text.len());
         if let (Some(sink), Some(emitter)) = (payload.response.sink(), payload.emitter.as_mut()) {
             emitter.on_token_id(
@@ -3564,15 +3622,18 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         row: &engine::scheduler::StepRow,
         turn: &mut TurnState<ScheduledTurn<B::PrefixState>>,
         pass_ms: Option<u32>,
-    ) -> Result<RowStepResult> {
+    ) -> Result<(RowStepResult, u64)> {
         if row.cancel_snapshot {
             if stop_vacates(turn) {
-                return Ok(Self::end_row(turn, row));
+                return Ok((Self::end_row(turn, row), 0));
             }
-            return Ok(Self::fail(
-                turn,
-                row,
-                Error::from_reason(engine::session::CHAT_SESSION_CANCELLED),
+            return Ok((
+                Self::fail(
+                    turn,
+                    row,
+                    Error::from_reason(engine::session::CHAT_SESSION_CANCELLED),
+                ),
+                0,
             ));
         }
         let start = row.token_start as usize;
@@ -3585,17 +3646,20 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 replay.tokens.len()
             });
         if end > source_len {
-            return Ok(Self::fail(
-                turn,
-                row,
-                Error::from_reason(format!(
-                    "{} scheduler prefill slice exceeds prompt",
-                    B::SCHEDULER_NAME
-                )),
+            return Ok((
+                Self::fail(
+                    turn,
+                    row,
+                    Error::from_reason(format!(
+                        "{} scheduler prefill slice exceeds prompt",
+                        B::SCHEDULER_NAME
+                    )),
+                ),
+                0,
             ));
         }
         if let Err(error) = self.inner.activate_paged_seq(row.seq_id) {
-            return Ok(Self::fail(turn, row, error));
+            return Ok((Self::fail(turn, row, error), 0));
         }
         self.inner
             .set_turn_cancel_flag(turn.cancelled.as_ref().map(Arc::clone));
@@ -3636,7 +3700,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     turn.recurrent_state_bytes = self.inner.recurrent_state_bytes();
                     turn.scheduled_state_bytes = 0;
                 }
-                Err(error) => return Ok(Self::fail(turn, row, error)),
+                Err(error) => return Ok((Self::fail(turn, row, error), 0)),
             }
         }
         let source = turn
@@ -3646,7 +3710,12 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
                 replay.tokens.as_slice()
             });
-        let logits = match self.inner.run_scheduled_prefill_pass(
+        let suppress_sample = turn
+            .payload
+            .preemption_replay
+            .as_ref()
+            .is_some_and(|replay| replay.suppress_sample);
+        let pass_result = self.inner.run_scheduled_prefill_pass(
             row.seq_id,
             source,
             &turn.payload.prefix,
@@ -3655,35 +3724,50 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             turn.payload.generation_stream,
             first_chunk,
             budget_ms,
-        ) {
+        );
+        // Drain measured host I/O wait (e.g. offloaded PLE pread+decode) once right
+        // after the pass so we can exclude it from GPU `own_prefill_us` while
+        // still forwarding the exact same `row_io_wait` to `StepResult`.
+        let row_io_wait = self.inner.take_last_prefill_host_io_wait_micros();
+        let logits = match pass_result {
             Ok(ScheduledPrefillPass::Done(logits)) => logits,
             Ok(ScheduledPrefillPass::Paused) => {
                 turn.payload.profiler.end_prefill();
+                let prefill_micros = Self::elapsed_micros(started);
+                let own_gpu_micros = prefill_micros.saturating_sub(row_io_wait);
                 if let Some(progress) = turn
                     .payload
                     .response
                     .sink()
                     .and_then(|sink| sink.progress())
-                    && let Some(done) = self.inner.prefill_rows_done(row.seq_id)
                 {
-                    progress.prefill_advanced(
-                        (start + done as usize).saturating_sub(cached_prefix) as u32,
-                    );
+                    let own_delta = if suppress_sample { 0 } else { own_gpu_micros };
+                    if let Some(done) = self.inner.prefill_rows_done(row.seq_id) {
+                        progress.advance_prefill_with_own_us(
+                            (start + done as usize).saturating_sub(cached_prefix) as u32,
+                            own_delta,
+                        );
+                    } else {
+                        progress.add_own_prefill_us(own_delta);
+                    }
                 }
-                return Ok(RowStepResult {
-                    seq_id: row.seq_id,
-                    num_computed_tokens: 0,
-                    generated_token: None,
-                    speculative: None,
-                    finished: false,
-                    allocation_blocked: false,
-                    prefill_micros: Self::elapsed_micros(started),
-                    prefill_in_flight: true,
-                });
+                return Ok((
+                    RowStepResult {
+                        seq_id: row.seq_id,
+                        num_computed_tokens: 0,
+                        generated_token: None,
+                        speculative: None,
+                        finished: false,
+                        allocation_blocked: false,
+                        prefill_micros,
+                        prefill_in_flight: true,
+                    },
+                    row_io_wait,
+                ));
             }
             Err(error) if is_paged_allocation_blocked(&error.reason) => {
                 turn.payload.profiler.end_prefill();
-                return Ok(Self::blocked(row));
+                return Ok((Self::blocked(row), row_io_wait));
             }
             Err(error) => {
                 turn.payload.profiler.end_prefill();
@@ -3691,9 +3775,9 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 // from the live flag; the turn still ends `Stop` on what it
                 // generated (Splash `Engine::stop` → `settle`).
                 if failed_slice_vacates(turn, &error) {
-                    return Ok(Self::end_row(turn, row));
+                    return Ok((Self::end_row(turn, row), row_io_wait));
                 }
-                return Ok(Self::fail(turn, row, error));
+                return Ok((Self::fail(turn, row, error), row_io_wait));
             }
         };
         turn.payload.profiler.end_prefill();
@@ -3704,62 +3788,71 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     "scheduled_prefill_slice",
                 )
             {
-                return Ok(Self::fail(turn, row, error));
+                return Ok((Self::fail(turn, row, error), row_io_wait));
             }
+            let prefill_micros = Self::elapsed_micros(started);
+            let own_gpu_micros = prefill_micros.saturating_sub(row_io_wait);
             if let Some(progress) = turn
                 .payload
                 .response
                 .sink()
                 .and_then(|sink| sink.progress())
             {
-                progress.prefill_advanced(end.saturating_sub(cached_prefix) as u32);
+                progress.advance_prefill_with_own_us(
+                    end.saturating_sub(cached_prefix) as u32,
+                    if suppress_sample { 0 } else { own_gpu_micros },
+                );
             }
-            return Ok(RowStepResult {
-                seq_id: row.seq_id,
-                num_computed_tokens: row.num_tokens,
-                generated_token: None,
-                speculative: None,
-                finished: false,
-                allocation_blocked: false,
-                prefill_micros: Self::elapsed_micros(started),
-                prefill_in_flight: false,
-            });
+            return Ok((
+                RowStepResult {
+                    seq_id: row.seq_id,
+                    num_computed_tokens: row.num_tokens,
+                    generated_token: None,
+                    speculative: None,
+                    finished: false,
+                    allocation_blocked: false,
+                    prefill_micros,
+                    prefill_in_flight: false,
+                },
+                row_io_wait,
+            ));
         }
-        if turn
-            .payload
-            .preemption_replay
-            .as_ref()
-            .is_some_and(|replay| replay.suppress_sample)
-        {
+        if suppress_sample {
             if !self.inner.prefill_slice_already_synchronized()
                 && let Err(error) = synchronize_and_maybe_clear_cache_checked(
                     turn.payload.generation_stream,
                     "scheduled_replay_slice",
                 )
             {
-                return Ok(Self::fail(turn, row, error));
+                return Ok((Self::fail(turn, row, error), row_io_wait));
             }
             turn.payload.preemption_replay = None;
-            return Ok(RowStepResult {
-                seq_id: row.seq_id,
-                num_computed_tokens: row.num_tokens,
-                generated_token: None,
-                speculative: None,
-                finished: false,
-                allocation_blocked: false,
-                prefill_micros: Self::elapsed_micros(started),
-                prefill_in_flight: false,
-            });
+            return Ok((
+                RowStepResult {
+                    seq_id: row.seq_id,
+                    num_computed_tokens: row.num_tokens,
+                    generated_token: None,
+                    speculative: None,
+                    finished: false,
+                    allocation_blocked: false,
+                    prefill_micros: Self::elapsed_micros(started),
+                    prefill_in_flight: false,
+                },
+                row_io_wait,
+            ));
         }
         turn.payload.preemption_replay = None;
         let Some(logits) = logits else {
-            return Ok(Self::fail(
-                turn,
-                row,
-                Error::from_reason(format!(
-                    "{} final prefill slice produced no logits",
-                    B::SCHEDULER_NAME
-                )),
+            return Ok((
+                Self::fail(
+                    turn,
+                    row,
+                    Error::from_reason(format!(
+                        "{} final prefill slice produced no logits",
+                        B::SCHEDULER_NAME
+                    )),
+                ),
+                row_io_wait,
             ));
         };
         let logits = match engine::penalties::apply_all_penalties(
@@ -3771,7 +3864,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             engine::penalties::apply_suppressed_open_token(logits, &turn.payload.reasoning_tracker)
         }) {
             Ok(logits) => logits,
-            Err(error) => return Ok(Self::fail(turn, row, error)),
+            Err(error) => return Ok((Self::fail(turn, row, error), row_io_wait)),
         };
         let config = turn.payload.params.sampling_config;
         let sampled = if let Some(rng) = turn.payload.scheduled_speculation.as_mut()
@@ -3793,14 +3886,14 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         };
         let mut sampled = match sampled {
             Ok(sampled) => sampled,
-            Err(error) => return Ok(Self::fail(turn, row, error)),
+            Err(error) => return Ok((Self::fail(turn, row, error), row_io_wait)),
         };
         if let Err(error) = turn
             .payload
             .reasoning_tracker
             .enforce_next_token(&mut sampled)
         {
-            return Ok(Self::fail(turn, row, error));
+            return Ok((Self::fail(turn, row, error), row_io_wait));
         }
         if let Err(error) =
             MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample").and_then(
@@ -3812,15 +3905,17 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 },
             )
         {
-            return Ok(Self::fail(turn, row, error));
+            return Ok((Self::fail(turn, row, error), row_io_wait));
         }
+        let prefill_micros = Self::elapsed_micros(started);
+        let own_gpu_micros = prefill_micros.saturating_sub(row_io_wait);
         if let Some(progress) = turn
             .payload
             .response
             .sink()
             .and_then(|sink| sink.progress())
         {
-            progress.first_token();
+            progress.first_token_with_own_us(own_gpu_micros);
             turn.payload.profiler.note_progress_first_token();
         }
         if turn.payload.params.max_new_tokens == 0 {
@@ -3830,38 +3925,47 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             }
             turn.payload.profiler.snapshot_memory_after();
             turn.payload.profiler.report();
-            return Ok(RowStepResult {
-                seq_id: row.seq_id,
-                num_computed_tokens: row.num_tokens,
-                generated_token: None,
-                speculative: None,
-                finished: true,
-                allocation_blocked: false,
-                prefill_micros: Self::elapsed_micros(started),
-                prefill_in_flight: false,
-            });
+            return Ok((
+                RowStepResult {
+                    seq_id: row.seq_id,
+                    num_computed_tokens: row.num_tokens,
+                    generated_token: None,
+                    speculative: None,
+                    finished: true,
+                    allocation_blocked: false,
+                    prefill_micros,
+                    prefill_in_flight: false,
+                },
+                row_io_wait,
+            ));
         }
         let token = match sampled.item_at_int32(0) {
             Ok(token) if token >= 0 => token as u32,
             Ok(_) => {
-                return Ok(Self::fail(
-                    turn,
-                    row,
-                    Error::from_reason("prefill sampling has no valid probability mass"),
+                return Ok((
+                    Self::fail(
+                        turn,
+                        row,
+                        Error::from_reason("prefill sampling has no valid probability mass"),
+                    ),
+                    row_io_wait,
                 ));
             }
-            Err(error) => return Ok(Self::fail(turn, row, error)),
+            Err(error) => return Ok((Self::fail(turn, row, error), row_io_wait)),
         };
-        Ok(RowStepResult {
-            seq_id: row.seq_id,
-            num_computed_tokens: row.num_tokens,
-            generated_token: Some(token),
-            speculative: None,
-            finished: false,
-            allocation_blocked: false,
-            prefill_micros: Self::elapsed_micros(started),
-            prefill_in_flight: false,
-        })
+        Ok((
+            RowStepResult {
+                seq_id: row.seq_id,
+                num_computed_tokens: row.num_tokens,
+                generated_token: Some(token),
+                speculative: None,
+                finished: false,
+                allocation_blocked: false,
+                prefill_micros,
+                prefill_in_flight: false,
+            },
+            row_io_wait,
+        ))
     }
 
     fn finish_decode_row(
@@ -4461,10 +4565,12 @@ impl<B: HybridSchedulerBackend> StepExecutor<ScheduledTurn<B::PrefixState>>
                 })?;
             let _request = Self::request_scope(turn);
             prefill_started.get_or_insert_with(Instant::now);
-            let row_result = self
+            let (row_result, row_io_wait) = self
                 .execute_prefill(planned, turn, plan.prefill_pass_ms)
-                .unwrap_or_else(|error| Self::fail(turn, planned, error));
-            let row_io_wait = self.inner.take_last_prefill_host_io_wait_micros();
+                .unwrap_or_else(|error| {
+                    let io_wait = self.inner.take_last_prefill_host_io_wait_micros();
+                    (Self::fail(turn, planned, error), io_wait)
+                });
             if !row_result.allocation_blocked && row_result.prefill_micros > 0 {
                 prefill_io_wait_micros = prefill_io_wait_micros.saturating_add(row_io_wait);
             }
@@ -5438,7 +5544,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if let Some(config) = inner.measured_prefill_cut() {
                 scheduler = scheduler
                     .with_measured_prefill_cut(config)
-                    .with_measured_chunk_rows(inner.scheduler_prefill_slice_tokens());
+                    .with_measured_chunk_rows(inner.scheduler_prefill_slice_tokens())
+                    .with_prefill_pass_ms(inner.measured_prefill_pass_ms())
+                    .with_decode_share_per_extra_lane(inner.measured_decode_share_per_extra_lane());
             }
             if let Some(governor) = inner.memory_governor() {
                 governor.register_scheduler(inner.memory_model(), scheduler.counters());
@@ -8334,10 +8442,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     })
                 })
         };
-        self.timeline.hold(seconds, work.holder_of(None, false));
+        for (hold_seconds, part) in work.split_holds(seconds, None, false) {
+            self.timeline.hold(hold_seconds, part);
+        }
         for prepared in self.prepared_waiting.iter_mut().chain(&mut self.held) {
-            let part = work.holder_of(Some(prepared.seq_id), waits(prepared.claim.as_ref()));
-            prepared.ttft.hold(seconds, part);
+            let claim_waits = waits(prepared.claim.as_ref());
+            for (hold_seconds, part) in
+                work.split_holds(seconds, Some(prepared.seq_id), claim_waits)
+            {
+                prepared.ttft.hold(hold_seconds, part);
+            }
         }
         for turn in self
             .scheduler
@@ -8346,13 +8460,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .chain(preempted)
         {
             let claim_waits = waits(turn.payload.claim.as_ref());
-            let part = work.holder_of(Some(turn.seq_id), claim_waits);
-            let (parts, gap) = turn.payload.clock.account_pass(
+            let holds = work.split_holds(seconds, Some(turn.seq_id), claim_waits);
+            let emitted_before_prefill =
+                work.decode && !work.prefill.is_empty() && !work.prefill.contains(&turn.seq_id);
+            let (parts, gap) = turn.payload.clock.account_pass_holds(
                 now,
-                seconds,
-                part,
+                holds,
                 work.prefill_beside(turn.seq_id),
                 claim_waits,
+                emitted_before_prefill,
                 releases,
                 replans,
             );
@@ -13160,10 +13276,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             completed,
             preempted,
             prefill_wall_micros,
+            decode_wall_micros,
             ..
         } = step
         {
             self.pass_work.prefill_seconds = *prefill_wall_micros as f64 / 1e6;
+            self.pass_work.decode_seconds = *decode_wall_micros as f64 / 1e6;
             self.close_pass(completed, preempted.as_deref_mut().map(|p| &mut p.turn));
         }
     }
@@ -13875,6 +13993,8 @@ mod turn_clock_perf_tests {
         fail_activate_paged_seq: bool,
         cancel_cleared_count: usize,
         barrier_advance_secs: f64,
+        measured_cut: Option<MeasuredConfig>,
+        prefill_pass_ms: u32,
     }
 
     impl PerfMockBackend {
@@ -13896,6 +14016,8 @@ mod turn_clock_perf_tests {
                 fail_activate_paged_seq: false,
                 cancel_cleared_count: 0,
                 barrier_advance_secs: 0.0,
+                measured_cut: None,
+                prefill_pass_ms: PREFILL_PASS_MS,
             };
             (backend, io)
         }
@@ -13999,6 +14121,12 @@ mod turn_clock_perf_tests {
         }
         fn memory_governor(&self) -> Option<&'static Governor> {
             Some(self.governor)
+        }
+        fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
+            self.measured_cut
+        }
+        fn measured_prefill_pass_ms(&self) -> u32 {
+            self.prefill_pass_ms
         }
         fn scheduler_cache_available(&self) -> bool {
             true
@@ -14185,6 +14313,7 @@ mod turn_clock_perf_tests {
             progressed: true,
             planned: vec![1, 99],
             prefill_wall_micros: 200_000,
+            decode_wall_micros: 0,
         };
         state.close_step_pass_impl(&mut step);
         let mut turn = match step {
@@ -14222,6 +14351,7 @@ mod turn_clock_perf_tests {
             progressed: true,
             planned: vec![1, 99],
             prefill_wall_micros: 750_000,
+            decode_wall_micros: 0,
         };
         state.close_step_pass_impl(&mut step2);
         let turn = match step2 {
@@ -14377,5 +14507,157 @@ mod turn_clock_perf_tests {
             assert!(!turn.payload.profiler.is_enabled());
         }
         assert!(state.has_perf_capture(&[], Some(&turn)));
+    }
+
+    #[test]
+    fn close_step_pass_splits_mixed_decode_and_prefill_ttft_attribution() {
+        let (backend, io) = PerfMockBackend::new();
+        let mut state = HybridSchedulerState::scratch(backend).expect("scheduler");
+
+        let (mut leader, _rx_leader) = admit_turn(&mut state, 10, true);
+        let (other, _rx_other) = admit_turn(&mut state, 11, true);
+        let (mut decoder, _rx_decoder) = admit_turn(&mut state, 12, true);
+        let (waiting, _rx_waiting) = make_prepared_turn(&state, 13, true);
+        state.prepared_waiting = Some(waiting);
+        // Decoder already emitted an earlier token so we can verify its gap clock.
+        decoder.payload.clock.token_event();
+        let _ = decoder
+            .payload
+            .clock
+            .account_pass(0.0, 0.0, None, 0.0, false, 0, 0);
+        state.scheduler.reinstate_running(other);
+        state.scheduler.reinstate_running(decoder);
+
+        let mark = state.timeline;
+        state.pass_start = 0.0;
+        io.with(|s| s.now = 0.155); // 40 ms decode + 110 ms prefill + 5 ms overhead
+        state.pass_work.decode = true;
+        state.pass_work.prefill.push(10);
+        // Leader emits its first token at the end of this mixed pass.
+        leader.payload.clock.token_event();
+        let mut step = SchedulerAction::Stepped {
+            plan: StepPlan {
+                global_step: 1,
+                rows: Vec::new(),
+                contended: true,
+                leader_cut: None,
+                prefill_pass_ms: Some(PREFILL_PASS_MS),
+            },
+            completed: vec![leader],
+            preempted: None,
+            blocked_alone: None,
+            blocked: Vec::new(),
+            progressed: true,
+            planned: vec![12, 10],
+            prefill_wall_micros: 110_000,
+            decode_wall_micros: 40_000,
+        };
+        state.close_step_pass_impl(&mut step);
+        let leader = match step {
+            SchedulerAction::Stepped { mut completed, .. } => completed.pop().expect("leader"),
+            _ => unreachable!(),
+        };
+
+        // Leader waited 40 ms through the decode phase and spent 115 ms (110 ms + 5 ms
+        // primary-phase remainder) in its own prefill.
+        let (leader_parts, _) = leader.payload.clock.perf_snapshot();
+        let leader_parts = leader_parts.expect("leader ttft parts");
+        assert!(
+            (leader_parts.decode - 40.0).abs() < 1e-6,
+            "{leader_parts:?}"
+        );
+        assert!(
+            (leader_parts.own_prefill - 115.0).abs() < 1e-6,
+            "{leader_parts:?}"
+        );
+        assert!(
+            (leader_parts.other_prefill - 0.0).abs() < 1e-6,
+            "{leader_parts:?}"
+        );
+
+        // Held/overtaken peer prefiller sees 40 ms Decode + 115 ms OtherPrefill (peer prefill
+        // is no longer hidden inside Decode).
+        let other = state
+            .scheduler
+            .running()
+            .iter()
+            .find(|t| t.seq_id == 11)
+            .expect("other turn");
+        let (other_parts, _) = other.payload.clock.perf_snapshot();
+        let other_parts = other_parts.expect("other ttft parts");
+        assert!((other_parts.decode - 40.0).abs() < 1e-6, "{other_parts:?}");
+        assert!(
+            (other_parts.other_prefill - 115.0).abs() < 1e-6,
+            "{other_parts:?}"
+        );
+        assert!(
+            (other_parts.own_prefill - 0.0).abs() < 1e-6,
+            "{other_parts:?}"
+        );
+
+        // Prepared waiting turn and queued timeline both split Decode vs OtherPrefill.
+        let waiting_held = state
+            .prepared_waiting
+            .as_ref()
+            .expect("prepared_waiting")
+            .ttft
+            .held;
+        assert!(
+            (waiting_held[TtftPart::Decode as usize] - 0.040).abs() < 1e-9,
+            "{waiting_held:?}"
+        );
+        assert!(
+            (waiting_held[TtftPart::OtherPrefill as usize] - 0.115).abs() < 1e-9,
+            "{waiting_held:?}"
+        );
+        let timeline_delta = state.timeline.since(&mark);
+        assert!(
+            (timeline_delta[TtftPart::Decode as usize] - 0.040).abs() < 1e-9,
+            "{timeline_delta:?}"
+        );
+        assert!(
+            (timeline_delta[TtftPart::OtherPrefill as usize] - 0.115).abs() < 1e-9,
+            "{timeline_delta:?}"
+        );
+
+        // Decoding lane's gap clock still receives the full 110 ms prefill wall beside it.
+        let decoder = state
+            .scheduler
+            .running()
+            .iter()
+            .find(|t| t.seq_id == 12)
+            .expect("decoder turn");
+        assert!(
+            (decoder.payload.clock.gap.prefill_seconds() - 0.110).abs() < 1e-9,
+            "decoder prefill_beside: {}",
+            decoder.payload.clock.gap.prefill_seconds()
+        );
+    }
+
+    #[test]
+    fn hybrid_scheduler_state_wires_backend_measured_prefill_pass_ms() {
+        let (mut backend, _io) = PerfMockBackend::new();
+        backend.measured_cut = Some(MeasuredConfig {
+            native_window: 32_768,
+            decode_share: crate::engine::scheduler::DEFAULT_DECODE_SHARE,
+        });
+        backend.prefill_pass_ms = 150;
+        let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+
+        let (mut decoder, _rx_dec) = admit_turn(&mut state, 1, false);
+        decoder.num_computed_tokens = decoder.prompt_tokens;
+        decoder.token_history.push(9);
+        decoder.num_tokens += 1;
+        state.scheduler.reinstate_running(decoder);
+
+        let (mut prefiller, _rx_pre) = admit_turn(&mut state, 2, false);
+        prefiller.prefill_passes = true;
+        state.scheduler.reinstate_running(prefiller);
+
+        let Prepared::Plan(plan) = state.scheduler.prepare_step(None).expect("prepare") else {
+            panic!("expected a step plan");
+        };
+        assert!(plan.contended);
+        assert_eq!(plan.prefill_pass_ms, Some(150));
     }
 }

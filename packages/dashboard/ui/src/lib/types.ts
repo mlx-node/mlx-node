@@ -1463,8 +1463,10 @@ export interface TurnRow {
   /** Prompt preparation before the prefill. */
   prepareMs: number | null;
   ttftMs: number | null;
-  /** Measured prefill window; null when the turn has none. */
+  /** Measured prefill window (wall-clock); null when the turn has none. */
   prefillMs: number | null;
+  /** Active GPU prefill duration (native `TurnProgress.prefillOwnMs`, excluding interleaved decode and host I/O wait); null/absent when unavailable. */
+  ownPrefillMs?: number | null;
   prefillTokens: number | null;
   /** `ttftMs − prefillMs`, measured turns only. */
   setupMs: number | null;
@@ -1563,6 +1565,7 @@ export interface RuntimeProcessLive {
     active: number;
     peak: number;
     cache: number;
+    kvPool?: number;
     wiredLimit: number;
     rss: number;
     physFootprint?: number;
@@ -1631,6 +1634,8 @@ export interface RuntimeProcessLive {
     prepareMs: number | null;
     /** Prefill start to the first token (or to now); null before the prefill. */
     prefillElapsedMs: number | null;
+    /** Active GPU time in this turn's own scheduled prefill slices; null/absent when unavailable. */
+    prefillOwnMs?: number | null;
     /** Time since the first token; null before it. */
     decodeElapsedMs: number | null;
     promptTokens: number | null;
@@ -1708,6 +1713,7 @@ export interface RuntimeSeries {
     memActiveMax: number | null;
     memPeakMax: number | null;
     memCacheAvg: number | null;
+    memKvPoolAvg?: number | null;
     rssMax: number | null;
     inFlightAvg: number | null;
     inFlightMax: number | null;

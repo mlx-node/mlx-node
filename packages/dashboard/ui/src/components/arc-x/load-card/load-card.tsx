@@ -5,6 +5,7 @@ import { formatElapsed, type LoadVariant } from '../../../lib/chat-turns';
 import { formatBytes, formatNumber } from '../../../lib/format';
 import { LiveLabel } from '../live-label/live-label';
 import { ModelBadge } from '../model-badge/model-badge';
+import { parseModelDisplay } from '../model-badge/model-logos';
 import { Meter } from '../split-bar/split-bar';
 import { SwapText } from '../swap-text/swap-text';
 import { WaitOrb } from '../wait-orb/wait-orb';
@@ -64,7 +65,7 @@ export function LoadCard(props: LoadCardProps): ReactElement {
         ? CHAT.load.kernelNote
         : CHAT.load.wait
       : props.variant === 'other-first'
-        ? fill(CHAT.load.otherFirst, { other: props.other ?? '' })
+        ? fill(CHAT.load.otherFirst, { other: props.other ? parseModelDisplay(props.other).name : '' })
         : props.variant === 'in-memory'
           ? CHAT.load.inMemory
           : CHAT.load.busyFirst;

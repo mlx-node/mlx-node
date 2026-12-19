@@ -39,6 +39,8 @@ export const traces = sqliteTable('traces', {
   startToFirstTokenMs: real('start_to_first_token_ms'),
   /** Measured prefill window (`begin_prefill` → first token sampled); null when not measured. */
   prefillMs: real('prefill_ms'),
+  /** Active GPU prefill duration (native `TurnProgress.prefillOwnMs`, excluding interleaved decode and host I/O wait); null when unavailable. */
+  ownPrefillMs: real('own_prefill_ms'),
   /** Tokens that window processed; set with `prefillMs`, never alone. */
   prefillTokens: integer('prefill_tokens'),
   decodeTps: real('decode_tps'),
@@ -257,6 +259,7 @@ export const runtimeSamples = sqliteTable('runtime_samples', {
   memActive: integer('mem_active'),
   memPeak: integer('mem_peak'),
   memCache: integer('mem_cache'),
+  memKvPool: integer('mem_kv_pool'),
   rss: integer('rss'),
   physFootprint: integer('phys_footprint'),
   peakPhysFootprint: integer('peak_phys_footprint'),
