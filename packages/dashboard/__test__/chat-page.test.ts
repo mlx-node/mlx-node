@@ -2403,7 +2403,6 @@ describe('Chat page: the / command list', () => {
       body: {
         mode: 'chat',
         text: 'Hello there',
-        modelId: 'qwen3.5-4b',
         perfMetrics: true,
       },
     });
