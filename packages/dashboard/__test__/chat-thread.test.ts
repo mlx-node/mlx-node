@@ -2876,19 +2876,18 @@ describe('ChatThread: pictures in tool results', () => {
         { folder: FOLDER, conversationId: 'conv-1' },
       ),
     );
-    openToolGroups(container);
-    const [one, three] = rows(container);
-    expect(one!.getAttribute('aria-label')).toContain(`${P.one} · 412 KB`);
-    expect(one!.getAttribute('aria-label')).toContain('docs/shot.png');
-    expect(three!.getAttribute('aria-label')).toContain(`${fill(P.pages, { n: 3, total: 12 })} · 1.4 MB`);
-    expect(container.textContent).toContain(`${P.one} · 412 KB`);
-    expect(byRole(container, 'list', P.label)).toBeNull();
-    act(() => three!.click());
+    // In view with the group closed, and not drawn again inside an opened row.
     const list = byRole(container, 'list', P.label)!;
+    openToolGroups(container);
+    expect(container.textContent).toContain('docs/shot.png');
+    expect(container.textContent).toContain(`${P.one} · 412 KB`);
+    expect(container.textContent).toContain(`${fill(P.pages, { n: 3, total: 12 })} · 1.4 MB`);
+    expect(rows(container)).toHaveLength(0);
+    expect(container.querySelectorAll(`[aria-label="${P.label}"]`)).toHaveLength(1);
     expect([...list.querySelectorAll('li > [aria-hidden="true"]')].map((n) => n.textContent)).toEqual(
       [4, 5, 6].map((page) => fill(P.page, { page })),
     );
-    expect(list.querySelectorAll('[data-state="loading"]')).toHaveLength(3);
+    expect(list.querySelectorAll('[data-state="loading"]')).toHaveLength(4);
     expect(byRole(container, 'figure', CHAT.output)).toBeNull();
     // The reads end (no API: gone) inside an `act`, not after the test.
     await flush();

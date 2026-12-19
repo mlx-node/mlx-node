@@ -20,7 +20,8 @@ import {
   type UserAttachment,
 } from '../chat/attachment-rule.js';
 import { SERVER_NAME as BROWSER_SERVER } from '../chat/browser/mcp.js';
-import { parseBrowserResultText } from '../chat/browser/result-text.js';
+import { browserShotPixels, parseBrowserResultText } from '../chat/browser/result-text.js';
+import { readImageHeader } from '../chat/image-header.js';
 import { CONTINUE_PROMPT, type TranscriptOp } from '../chat/types.js';
 import { askOf } from './ask-result.js';
 import { diffEdits, type RawDetail, type RawEdit } from './line-diff.js';
@@ -611,6 +612,15 @@ const MEDIA_TYPE_CHARS = 100;
 
 type ToolPicture = NonNullable<Extract<TranscriptEntry, { kind: 'tool' }>['pictures']>[number];
 
+/** The base64 read for a picture's pixels: 64 KiB, past the metadata a JPEG can put before its size. */
+const HEADER_BASE64_CHARS = 4 * Math.ceil((64 * 1024) / 3);
+
+/** A picture's pixels from its first bytes, as entry fields; none when they do not say. */
+function picturePixels(base64: string): { width: number; height: number } | null {
+  const header = readImageHeader(Buffer.from(base64.slice(0, HEADER_BASE64_CHARS), 'base64'));
+  return header === null ? null : { width: header.width, height: header.height };
+}
+
 /** A PDF read's result (`ReadFile` `PdfPageImages`): each page's number by place, and the file's page count. */
 function pdfPagesOf(raw: unknown): { numbers: Array<number | null>; total: number | null } | null {
   if (!isRecord(raw) || raw.type !== 'ReadFile' || !isRecord(raw.PdfPageImages)) return null;
@@ -635,10 +645,12 @@ function readPictures(content: unknown[], raw: unknown): { pictures: ToolPicture
     if (block.type !== 'image') continue;
     const n = pictures.length;
     const page = pdf?.numbers[n] ?? null;
+    const data = str(block.data) ?? '';
     pictures.push({
       n,
       mediaType: truncateField(str(block.mimeType) ?? '', MEDIA_TYPE_CHARS).text,
-      bytes: base64Bytes(str(block.data) ?? ''),
+      bytes: base64Bytes(data),
+      ...picturePixels(data),
       ...(page === null ? {} : { page }),
     });
   }
@@ -661,13 +673,18 @@ function dataPicture(line: string): { mediaType: string; data: string } | null {
  * its picture's data URI with a newline, and `use_tool` swaps the URI for a stand-in. So the five-line `BROWSER_SHOT`
  * text is read whatever follows it, and the picture is there only after a direct call. Null for any other result.
  */
-function browserShot(raw: unknown): { text: string; picture: { mediaType: string; data: string } | null } | null {
+function browserShot(raw: unknown): {
+  text: string;
+  pixels: { width: number; height: number };
+  picture: { mediaType: string; data: string } | null;
+} | null {
   const mcp = mcpOutputText(raw);
   if (mcp === null || mcp.server !== BROWSER_SERVER || mcp.tool !== 'browser_screenshot') return null;
   const lines = mcp.text.split('\n');
   const text = lines.slice(0, SHOT_LINES).join('\n');
-  if (parseBrowserResultText(text)?.kind !== 'shot') return null;
-  return { text, picture: dataPicture(lines[SHOT_LINES] ?? '') };
+  const pixels = browserShotPixels(parseBrowserResultText(text));
+  if (pixels === null) return null;
+  return { text, pixels, picture: dataPicture(lines[SHOT_LINES] ?? '') };
 }
 
 /** A copy of `record` without the field `name`. */
@@ -2051,11 +2068,11 @@ export class TranscriptReducer {
     if (shot !== null) {
       if (shot.picture !== null) {
         const mediaType = truncateField(shot.picture.mediaType, MEDIA_TYPE_CHARS).text;
-        acc.entry.pictures = [{ n: 0, mediaType, bytes: base64Bytes(shot.picture.data) }];
+        acc.entry.pictures = [{ n: 0, mediaType, bytes: base64Bytes(shot.picture.data), ...shot.pixels }];
       } else if (acc.entry.pictures === undefined) {
         const bytes = this.shotBytes?.(id) ?? null;
         if (bytes !== null && bytes > 0) {
-          acc.entry.pictures = [{ n: 0, mediaType: 'image/jpeg', bytes }];
+          acc.entry.pictures = [{ n: 0, mediaType: 'image/jpeg', bytes, ...shot.pixels }];
         }
       }
     }

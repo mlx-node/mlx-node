@@ -66,7 +66,7 @@ struct ToolSheet: View {
     ForEach(call.pictures) { picture in
       VStack(alignment: .leading, spacing: 8) {
         if let page = picture.page { GroupLabel(title: "Page \(page)") }
-        LoadedPicture(isWide: true) { [store = context.store, agent = context.agent] in
+        LoadedPicture(box: .wide) { [store = context.store, agent = context.agent] in
           await store.picture(call: call.id, picture.id, session: agent)
         }
       }
@@ -84,7 +84,7 @@ struct ToolSheet: View {
     if let output = call.output, !output.isEmpty {
       ExactWell(title: "Output", text: PlainText.visible(output), wraps: false)
       if call.truncated { Text("The output is cut.").font(.ui(.footnote)).foregroundStyle(Theme.tertiary) }
-    } else if !call.isRunning {
+    } else if !call.isRunning, call.pictures.isEmpty {
       Text("No output.").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
     }
   }

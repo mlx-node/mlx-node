@@ -67,7 +67,7 @@ import { ButtonLink } from './arc-x/button-link/button-link';
 import { CodePanel } from './arc-x/code-panel/code-panel';
 import { diffStateOf, EditDiffs, editCounts } from './arc-x/diff-view/diff-view';
 import { KeyValue } from './arc-x/key-value/key-value';
-import { PictureStrip, picturesDetail } from './arc-x/picture-strip/picture-strip';
+import { PictureStrip, picturesDetail, type PictureRead } from './arc-x/picture-strip/picture-strip';
 import { RowLookContext } from './arc-x/row-look';
 import { PeekChip, ServerChips } from './arc-x/server-chip/server-chip';
 import { SourceList, type SourceItem } from './arc-x/source-list/source-list';
@@ -437,6 +437,18 @@ function AgentTabChip({ fallbackHost }: { fallbackHost: string | undefined }): R
   );
 }
 
+/** The thread draws each call's pictures under its row, so the opened row does not draw them again. */
+export const PicturesBelowContext = createContext(false);
+
+/** The pictures a call read and the name its row gives their source; null for a call with none. */
+export function pictureReadOf(entry: ToolEntry, folder: string | null): PictureRead | null {
+  if (entry.pictures === undefined || entry.pictures.length === 0) return null;
+  const browser = browserCallOf(entry);
+  const page = browser?.result?.kind === 'shot' ? browser.result.url : undefined;
+  const path = (browser === null ? workCallOf(entry, folder)?.title : browserTitle(browser)) ?? page ?? entry.title;
+  return { call: entry.id, pictures: entry.pictures, path };
+}
+
 /** A browser call: what the agent did on its tab, by verb. A call that did not act because of a decision is quiet. */
 export function BrowserRow(props: {
   entry: ToolEntry;
@@ -454,6 +466,7 @@ export function BrowserRow(props: {
   last: boolean;
 }): ReactElement {
   const { entry, browser } = props;
+  const picturesBelow = useContext(PicturesBelowContext);
   const verb = browserVerb(browser);
   const [running, done, failed] = BROWSER.row[verb];
   const mapped = toolStatus(entry.status);
@@ -506,7 +519,9 @@ export function BrowserRow(props: {
     name = failed;
     detail = result?.kind === 'error' ? browserErrorDetail(result) : undefined;
   } else if (result?.kind === 'shot' && entry.pictures !== undefined && entry.pictures.length > 0) {
-    body = <PictureStrip call={entry.id} pictures={entry.pictures} path={title ?? result.url} />;
+    body = picturesBelow ? undefined : (
+      <PictureStrip call={entry.id} pictures={entry.pictures} path={title ?? result.url} />
+    );
   }
   const settled = status !== 'running' && status !== 'pending';
   return (
@@ -642,6 +657,7 @@ export function WorkRow(props: {
   const { entry, call } = props;
   const { agentLive, live: taskLive } = useTaskLive(entry);
   const flush = useContext(RowLookContext) === 'flush';
+  const picturesBelow = useContext(PicturesBelowContext);
   const mapped = toolStatus(entry.status);
   const unfinished = !props.live && (mapped.status === 'running' || mapped.status === 'pending');
   const status: ToolStatus = unfinished ? 'other' : mapped.status;
@@ -681,7 +697,7 @@ export function WorkRow(props: {
     if (output !== null && call.kind !== 'edit')
       parts.push(field('output', CHAT.output, output, 12, call.kind === 'run' ? outputLanguage(output) : undefined));
   }
-  if (entry.pictures !== undefined && entry.pictures.length > 0) {
+  if (!picturesBelow && entry.pictures !== undefined && entry.pictures.length > 0) {
     parts.push(<PictureStrip key="pictures" call={entry.id} pictures={entry.pictures} path={call.title} />);
   }
   if (blocked !== undefined) parts.push(<BlockedText key="blocked" text={blocked} />);
@@ -752,6 +768,7 @@ export function GenericRow({
 }): ReactElement {
   const { agentLive, live: taskLive } = useTaskLive(entry);
   const flush = useContext(RowLookContext) === 'flush';
+  const picturesBelow = useContext(PicturesBelowContext);
   const mapped = toolStatus(entry.status);
   const unfinished = !live && (mapped.status === 'running' || mapped.status === 'pending');
   const status: ToolStatus = unfinished ? 'other' : mapped.status;
@@ -773,7 +790,9 @@ export function GenericRow({
         </ToolCallField>,
       );
     }
-    parts.push(<PictureStrip key="pictures" call={entry.id} pictures={pictures} path={entry.title} />);
+    if (!picturesBelow) {
+      parts.push(<PictureStrip key="pictures" call={entry.id} pictures={pictures} path={entry.title} />);
+    }
   }
   if (parts.length > 0 && output !== undefined && output !== '') {
     parts.push(

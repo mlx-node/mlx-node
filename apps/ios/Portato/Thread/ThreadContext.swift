@@ -111,7 +111,11 @@ struct TranscriptRowView: View, Equatable {
       AssistantRow(stored: text, isLive: row.isLive, index: row.id.index, context: context)
     case .thinking(let text, let seconds):
       ThinkingRow(stored: text, seconds: seconds, isLive: row.isLive, index: row.id.index, context: context)
-    case .tools(let tools): ToolCard(tools: tools, isOver: row.isOver, folder: folder) { context.openTool($0) }
+    case .tools(let tools):
+      VStack(alignment: .leading, spacing: 8) {
+        ToolCard(tools: tools, isOver: row.isOver, folder: folder) { context.openTool($0) }
+        ReadPictures(tools: tools, context: context)
+      }
     case .plan(let steps, let isNewest): PlanStepsCard(steps: steps, isNewest: isNewest, isOver: row.isOver)
     case .subagent(let agent): SubagentCard(agent: agent, isOver: row.isOver) { context.openAgent(agent.id) }
     case .workflow(let run): WorkflowCard(run: run, context: context, index: row.id.index)

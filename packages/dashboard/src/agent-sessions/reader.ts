@@ -12,7 +12,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 
 import { base64Bytes } from '../chat/attachment-rule.js';
 import { readBrowserShotChecked, statBrowserShot } from '../chat/browser-shots.js';
-import { parseBrowserResultText } from '../chat/browser/result-text.js';
+import { browserShotPixels, parseBrowserResultText } from '../chat/browser/result-text.js';
 import { resolveTitle } from '../chat/titles.js';
 import { type ParsedEvents, parseEvents } from './events.js';
 import {
@@ -547,13 +547,14 @@ export class AgentSessionsReader {
       this.browserShotsDir === undefined ||
       entry.pictures !== undefined ||
       entry.output === undefined ||
-      !entry.output.startsWith('BROWSER_SHOT\n') ||
-      parseBrowserResultText(entry.output)?.kind !== 'shot'
+      !entry.output.startsWith('BROWSER_SHOT\n')
     ) {
       return entry;
     }
+    const pixels = browserShotPixels(parseBrowserResultText(entry.output));
+    if (pixels === null) return entry;
     const bytes = statBrowserShot(this.browserShotsDir, sessionId, entry.id);
-    return bytes === null ? entry : { ...entry, pictures: [{ n: 0, mediaType: 'image/jpeg', bytes }] };
+    return bytes === null ? entry : { ...entry, pictures: [{ n: 0, mediaType: 'image/jpeg', bytes, ...pixels }] };
   }
 
   /** A run's entry merged with its `state.json`, read again whenever the file's stamp moved; the entry is not changed. */

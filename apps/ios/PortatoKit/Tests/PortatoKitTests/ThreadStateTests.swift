@@ -74,6 +74,17 @@ import Testing
     #expect(state.metrics.first?.decodeTps == 41.5)
   }
 
+  @Test func picturesOfACallHaveTheirSize() {
+    let call: JSON = [
+      "kind": "tool", "ts": 1300, "id": "t1", "name": "read_file", "title": "qr.png", "status": "completed",
+      "pictures": [["n": 0, "bytes": 6539, "width": 201, "height": 200], ["n": 1, "bytes": 3, "page": 4]],
+    ]
+    let state = state([["type": "ops", "ops": [["op": "push", "entry": call]]]])
+    guard case .tool(let tool)? = state.entries.last?.body else { return #expect(Bool(false), "not a tool") }
+    #expect(tool.pictures.map(\.size) == [CGSize(width: 201, height: 200), nil])
+    #expect(tool.pictures.map(\.page) == [nil, 4])
+  }
+
   @Test func turnEnds() {
     let state = state([
       ["type": "turn", "turn": ["turnId": "u1", "phase": "running", "startedAt": 1100]],

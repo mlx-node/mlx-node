@@ -179,6 +179,8 @@ public struct ToolCall: Sendable, Equatable {
     public var bytes: Int
     /// The PDF page it shows, from 1.
     public var page: Int?
+    /// In pixels. Nil when the host cannot tell.
+    public var size: CGSize?
   }
 
   public var id: String
@@ -221,7 +223,13 @@ public struct ToolCall: Sendable, Equatable {
     timedOut = json.timedOut.bool ?? false
     blocked = json.blocked.string
     pictures = json.pictures.array.compactMap { picture in
-      picture.n.int.map { Picture(id: $0, bytes: picture.bytes.int ?? 0, page: picture.page.int) }
+      picture.n.int.map { number in
+        var shown = Picture(id: number, bytes: picture.bytes.int ?? 0, page: picture.page.int)
+        if let width = picture.width.int, let height = picture.height.int, width > 0, height > 0 {
+          shown.size = CGSize(width: width, height: height)
+        }
+        return shown
+      }
     }
     pdfPages = json.pdfPages.int
     if let id = json.schedule.id.string {

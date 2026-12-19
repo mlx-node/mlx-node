@@ -11,6 +11,7 @@ import {
   type PictureStore,
   type PromptPictureLoad,
   type PromptPictureWant,
+  scrollRoot,
   usePictureStore,
 } from '../picture-strip/picture-strip';
 import { PictureViewer, type ViewerPicture } from '../picture-viewer/picture-viewer';
@@ -42,15 +43,6 @@ function openName(image: SentImage, n: number, total: number): string {
   const type = typeLabel(image.mediaType);
   const size = sizeText(image.bytes);
   return total > 1 ? fill(a.imageOpenOf, { n, total, type, size }) : fill(a.imageOpen, { type, size });
-}
-
-/** The nearest scrolling ancestor: the strip is near the view when it is near this box, not the window. */
-function scrollRoot(node: Element): Element | null {
-  for (let at = node.parentElement; at !== null; at = at.parentElement) {
-    const overflow = getComputedStyle(at).overflowY;
-    if (overflow === 'auto' || overflow === 'scroll') return at;
-  }
-  return null;
 }
 
 export interface ImageTilesProps {

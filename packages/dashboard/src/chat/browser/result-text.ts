@@ -1156,6 +1156,13 @@ function parseShot(lines: string[]): BrowserResult | null {
   return { kind: 'shot', url, title, image: size };
 }
 
+/** The pixels of a `shot` result's picture; null for any other result. */
+export function browserShotPixels(result: BrowserResult | null): { width: number; height: number } | null {
+  if (result?.kind !== 'shot') return null;
+  const x = result.image.indexOf('x');
+  return { width: Number(result.image.slice(0, x)), height: Number(result.image.slice(x + 1)) };
+}
+
 function parseError(code: string, lines: string[]): BrowserResult | null {
   if (!(BROWSER_ERROR_CODES as readonly string[]).includes(code)) return null;
   const c = code as BrowserErrorCode;

@@ -429,10 +429,18 @@ public final class ThreadStore: Identifiable {
     let key = "\(session ?? id)/\(call)/\(number)"
     if let data = pictures[key] { return data }
     let path = "/api/sessions/\(session ?? id)/pictures/\(call)/\(number)"
-    guard let data = try? await channel.call("GET", path, nil).data.string.flatMap({ Data(base64Encoded: $0) })
-    else { return nil }
-    pictures[key] = data
-    return data
+    for isLast in [false, true] {
+      do {
+        let data = try await channel.call("GET", path, nil).data.string.flatMap { Data(base64Encoded: $0) }
+        pictures[key] = data
+        return data
+      } catch {
+        // The thread asks as soon as the call ends. The agent can still have its line to write.
+        guard !isLast, case .refused(_, _, _, 404) = error, (try? await Task.sleep(for: .seconds(1))) != nil
+        else { return nil }
+      }
+    }
+    return nil
   }
 
   /// A picture of a message, by ``UserMessage/picturesRef`` and the picture's `block`.

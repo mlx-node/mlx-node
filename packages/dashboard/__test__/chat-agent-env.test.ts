@@ -30,6 +30,7 @@ import {
   loadSessionParams,
   NO_WEB,
   isWorkGuardHook,
+  PICTURE_RULES,
   PDF_RULES,
   PDF_TOOL_RULES,
   promptParams,
@@ -816,6 +817,20 @@ describe('session contract', () => {
     ]) {
       expect(isWorkGuardHook(other)).toBe(false);
     }
+  });
+
+  it('the rules say that the user sees a read picture, only for a model that takes images', () => {
+    const input = {
+      cwd: '/proj',
+      modelId: 'm',
+      guardDir: '/r/work-guard',
+      pluginDirs: [],
+      about: 'A',
+      helpSkill: null,
+    };
+    const rules = (images: boolean) => (workSessionParams({ ...input, images })._meta as { rules: string }).rules;
+    expect(rules(true)).toBe(`A\n\n${WORK_RULES}\n\n${PICTURE_RULES}`);
+    expect(rules(false)).toBe(`A\n\n${WORK_RULES}`);
   });
 
   it('a load resends everything of a new session plus noReplay', () => {
