@@ -97,9 +97,12 @@ Sidebar (drag right, or the menu button)     Page
   older one loads again, and a message with files there can only be sent again without them.
 - `App/Navigator.swift` has the state. Each mode keeps its own page, and each paired computer has its own navigator, so
   a change of mode or of computer loses no draft. A wide iPad shows the sidebar as a fixed column.
+- The line "Connecting to …" or "… does not answer" comes only after 5 s without a link (`HostSession.tellsLinkIsDown`).
+  The time in the background does not count, so a return to the app shows no line when the host answers in time. A
+  problem that does not pass, such as "Sharing is off", shows at once.
 - A tap on Chat or Work changes the list in the open sidebar. A second tap goes to the page.
-- The sidebar is a solid panel that pushes the page, with the spring of the desktop's sidebar (`Motion.glide` =
-  `motionX.spring.glide`). It follows the finger 1:1, keeps its speed, and a finger can take it in the middle of a move.
+- The sidebar is a solid panel that pushes the page, as on the desktop but with a faster spring (`Motion.glide`: 95% of
+  the way in about 0.27 s). It follows the finger 1:1, keeps its speed, and a finger can take it in the middle of a move.
 - The sidebar opens with a drag right from any point. Code and tables that are scrolled to the right keep the drag.
 - A tap outside the field folds the keyboard, on each page and each sheet: one tap gesture on the window
   (`Design/KeyboardFold.swift`). A tap on a button does its work too. The message box, another field, a menu and an

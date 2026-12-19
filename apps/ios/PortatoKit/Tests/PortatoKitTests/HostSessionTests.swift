@@ -17,11 +17,15 @@ private final class FakeChannel: HostChannel {
   /// A call waits while this is true.
   let isSlow = Mutex(false)
 
+  private let links: AsyncStream<LinkState>
+  let link: AsyncStream<LinkState>.Continuation
+
   /// `sync` is the first event of each conversation.
   init(_ answers: [String: JSON], sync: JSON? = nil) {
     self.answers = answers
     self.sync = sync
     (host, hostEvents) = AsyncStream<JSON>.makeStream()
+    (links, link) = AsyncStream<LinkState>.makeStream()
   }
 
   var calls: [(path: String, body: JSON?)] { sent.withLock { $0 } }
@@ -29,7 +33,7 @@ private final class FakeChannel: HostChannel {
   /// The next event of the open conversation.
   func say(_ event: JSON) { conversation.withLock { _ = $0?.yield(event) } }
 
-  func states() async -> AsyncStream<LinkState> { AsyncStream { $0.finish() } }
+  func states() async -> AsyncStream<LinkState> { links }
   func start() async {}
   func pause() async {}
   func stop() async {}
@@ -70,6 +74,49 @@ private final class FakeChannel: HostChannel {
     _ = try await session.create(new)
     await session.stop()
     return channel.calls
+  }
+
+  /// Gives the session a state of the link and waits until it has it.
+  private func go(_ state: LinkState, _ channel: FakeChannel, _ session: HostSession) async throws {
+    channel.link.yield(state)
+    try await eventually("\(state)") { await session.link == state }
+  }
+
+  @Test func aReturnToTheAppSaysNothingForFiveSeconds() async throws {
+    let clock = ManualClock(), channel = FakeChannel([:])
+    let session = HostSession(host: Self.host, channel: channel, clock: clock)
+    session.start()
+    try await go(.online(.direct), channel, session)
+    await session.pause()
+    try await go(.connecting, channel, session)
+    clock.advance(by: .seconds(600))
+    #expect(clock.waits.isEmpty)
+    await session.resume()
+    try await go(.offline(.unreachable, retryAt: nil), channel, session)
+    try await go(.connecting, channel, session)
+    #expect(!session.tellsLinkIsDown)
+    try await clock.pass(HostSession.lateAfter)
+    try await eventually("the line") { await session.tellsLinkIsDown }
+    #expect(session.linkProblem == .unreachable)
+    try await go(.online(.direct), channel, session)
+    #expect(!session.tellsLinkIsDown)
+    await session.stop()
+  }
+
+  @Test func aLinkThatComesBackInTimeSaysNothing() async throws {
+    let clock = ManualClock(), channel = FakeChannel([:])
+    let session = HostSession(host: Self.host, channel: channel, clock: clock)
+    session.start()
+    try await go(.offline(.unreachable, retryAt: nil), channel, session)
+    try await eventually("the wait") { clock.waits == [HostSession.lateAfter] }
+    clock.advance(by: .seconds(4))
+    try await go(.online(.direct), channel, session)
+    try await eventually("no wait") { clock.waits.isEmpty }
+    clock.advance(by: .seconds(4))
+    #expect(!session.tellsLinkIsDown)
+    try await go(.offline(.sharingOff, retryAt: nil), channel, session)
+    #expect(session.tellsLinkIsDown)
+    await session.stop()
   }
 
   @Test func aChatHasNoPermissionMode() async throws {

@@ -72,7 +72,7 @@
  * read." and Read it now, which starts the run as your own `/workflow` turn ("You started reading report.pdf"). A fork
  * shows neither. Its pages 5-8 fail once and are read at the end.
  * Pictures in tool results: the Work words "picture" and "readpdf" read a picture and three pages of a 12-page PDF; the
- * read row reads "1 picture · …" or "3 of 12 pages · …" and opens to tiles read from disk, and a tile opens the viewer
+ * read row reads "1 picture · …" or "3 of 12 pages · …" with the pictures under it, and a picture opens the viewer
  * (← →, − + 0, Esc). The live Work session's 2nd answer reads a screenshot and a PDF the same way.
  * A message typed during Compact now, a fork, a rewind or a recap goes when that op ends, even with older rows held:
  * Stop "slow" with a row queued, run Compact now, type and press Enter; it goes after 6 s and the held row stays.

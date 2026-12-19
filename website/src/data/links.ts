@@ -25,3 +25,5 @@ export const DEEPSEEK_NOTES = gh('docs/models.md#deepseek-v41-flash');
 export const DESKTOP_UPDATES = gh('packages/desktop/README.md#updates');
 /** Portato for iPhone has no store page yet: the public link of its external TestFlight group. */
 export const TESTFLIGHT = 'https://testflight.apple.com/join/1NSyRSWV';
+/** Portato in the Microsoft Store: Windows 11 on ARM64. */
+export const STORE = 'https://apps.microsoft.com/detail/9NR38V5FCX2N';

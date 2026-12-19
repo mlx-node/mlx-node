@@ -72,7 +72,14 @@ struct UserRow: View {
 
 /// A picture that stays on the host, read when it comes on screen.
 struct LoadedPicture: View {
-  var isWide = false
+  enum Box {
+    case tile(CGFloat)
+    /// As wide as the page.
+    case wide
+    /// Its own size, 320 points a side at most. The size is known before the bytes, so the page does not move.
+    case own(CGSize?)
+  }
+  var box = Box.tile(112)
   let load: () async -> Data?
   @State private var image: UIImage?
   @State private var isGone = false
@@ -85,18 +92,19 @@ struct LoadedPicture: View {
       ZStack {
         Theme.muted
         if let image {
-          Image(uiImage: image).resizable().aspectRatio(contentMode: isWide ? .fit : .fill).transition(.opacity)
+          Image(uiImage: image).resizable().aspectRatio(contentMode: isTile ? .fill : .fit).transition(.opacity)
         } else if isGone {
           VStack(spacing: 6) {
             Image(systemName: "photo")
-            if isWide { Text("This picture is not on the computer any more.").font(.ui(.footnote)) }
+            if !isTile { Text("This picture is not on the computer any more.").font(.ui(.footnote)) }
           }
+          .multilineTextAlignment(.center)
           .foregroundStyle(Theme.tertiary)
         } else {
           ProgressView()
         }
       }
-      .frame(width: isWide ? nil : 112, height: isWide ? (image == nil ? 180 : nil) : 112)
+      .frame(width: side.width, height: side.height)
       .frame(maxWidth: isWide ? .infinity : nil)
       .clipShape(.rect(cornerRadius: Theme.panelRadius, style: .continuous))
       .overlay { RoundedRectangle(cornerRadius: Theme.panelRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
@@ -112,6 +120,20 @@ struct LoadedPicture: View {
     }
     .sheet(isPresented: $isOpen) {
       if let image { PictureView(image: image) }
+    }
+  }
+
+  private var isTile: Bool { if case .tile = box { true } else { false } }
+  private var isWide: Bool { if case .wide = box { true } else { false } }
+
+  private var side: (width: CGFloat?, height: CGFloat?) {
+    switch box {
+    case .tile(let side): return (side, side)
+    case .wide: return (nil, image == nil ? 180 : nil)
+    case .own(let known):
+      guard !isGone, let size = known ?? image?.size else { return (isGone ? 240 : 160, isGone ? 112 : 160) }
+      let scale = min(1, 320 / size.width, 320 / size.height)
+      return (max(44, size.width * scale), max(44, size.height * scale))
     }
   }
 }

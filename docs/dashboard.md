@@ -3223,11 +3223,16 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   answers with one ACP `image` block per picture (a PDF: one `image/jpeg` per page) and the same bytes again in
   `rawOutput` (`ReadFile` `ImageContent`, or `PdfPageImages` with `page_number`, `total_pages`, `file_size`). The
   shared reducer turns the blocks into `pictures` on the tool entry (`readPictures`: `n` from 0, `mediaType`, decoded
-  `bytes`, a PDF's `page`; `pdfPages` the file's page count), drops every `data` from the `rawOutput` it keeps
+  `bytes`, `width` and `height` from the first 64 KiB (`chat/image-header.ts`; a browser screenshot's from its text),
+  a PDF's `page`; `pdfPages` the file's page count), drops every `data` from the `rawOutput` it keeps
   (`slimRawOutput`) and prints no `[image]`: the bytes never reach an entry, the host's memory or the page's store. The
-  Work read row reads "1 picture · 412 KB" or "3 of 12 pages · 1.4 MB" (the pictures' size) and opens to 96 px tiles
-  ("Pictures the model read"; a PDF tile names its page). Only an opened row asks for bytes:
-  `GET /api/sessions/:id/pictures/:call/:n` (worker; either agent home) has the session reader (`picture()`) read
+  Work read row reads "1 picture · 412 KB" or "3 of 12 pages · 1.4 MB" (the pictures' size). The thread shows the
+  pictures under the row with no press (`ThreadPictures`, "Pictures the model read"; browser screenshots too), also
+  under a closed group of rows, whose pictures then make one set. One picture has its own size, 320 px a side at most,
+  in a box that has its shape before the bytes come, so the thread does not move. More are 96 px tiles (a PDF tile
+  names its page): the first four and "+n", which draws the rest in place; five show all. The opened row does not draw
+  them again (`PicturesBelowContext`). The bytes are asked for when the pictures come within one view's height of the
+  scroll view: `GET /api/sessions/:id/pictures/:call/:n` (worker; either agent home) has the session reader (`picture()`) read
   `updates.jsonl` with rewinds applied, take the call's newest line with image blocks (the call id compared, never a
   path) and answer `{mediaType, data}`; 404 for an unknown session, call (also a rewound one), index or a file past
   64 MiB, 415 for a type other than png / jpeg / webp / gif, 413 past 4 MiB. The page makes blob URLs, reads the
@@ -3237,7 +3242,10 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   "2 of 3" (polite), ‹ › and ← →, zoom − + and "Actual fit" (keys `-` `+` `0`), a thumbnail row, focus on Close, Esc
   closes and focus goes back to the tile; the picture's `alt` names its source ("Page 5 of docs/spec.pdf"); with
   reduced motion it only fades. It is built on the Radix dialog until the Arc Pro `lightbox-gallery` is pulled. The
-  Sessions transcript draws the same tiles. With `MLX_AGENT_E2E_BIN`, `__test__/chat-tool-pictures-real-agent.test.ts`
+  Sessions transcript draws the same tiles inside the opened row. For a model that takes images the Work rules get
+  `PICTURE_RULES`: the user sees a picture that the model opens with `read_file`, so the model opens a QR code or a
+  chart itself and says that it is shown above, and does not only give a path. A picture that another MCP server
+  returns is not shown: the agent passes it on as text. With `MLX_AGENT_E2E_BIN`, `__test__/chat-tool-pictures-real-agent.test.ts`
   reads a PNG and pages 4 to 6 of a 12-page PDF on the real agent (past 10 pages the agent needs the model's `pages`,
   which both `rawInput`s carry): the fake agent's lines have its shape, live and stored give the same `pictures`, and
   the reader serves the wire's bytes from disk. A `pdf-reader` agent of the PDF tool reads its `page-NNN.jpg` files

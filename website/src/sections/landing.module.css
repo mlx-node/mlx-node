@@ -92,8 +92,9 @@
   }
 }
 
-/* The iPhone link: the hero's mesh colors, stronger, as its border, with a trace of them in the fill. The border layer is
-   twice the link's width and begins and ends on one color, so it can slide on hover. The class is
+/* The iPhone link: the hero's mesh colors, stronger, as its border, with a trace of them in the fill. The colors
+   travel around it: the border is two strips, the top half and the bottom half, each twice the link's width. They
+   mirror each other and move in opposite directions, so they always meet in one color at both ends. The class is
    doubled to win over the hover background of Arc's secondary action. */
 a.iphone.iphone {
   --green: oklch(72% 0.14 150);
@@ -110,11 +111,22 @@ a.iphone.iphone {
         color-mix(in oklab, var(--amber) var(--tint), var(--surface))
       )
       padding-box,
-    linear-gradient(100deg, var(--blue), var(--rose), var(--amber), var(--green), var(--blue)) 0 0 / 200% 100%
-      border-box;
-  transition:
-    transform var(--duration-fast) var(--ease-standard),
-    background-position 900ms var(--ease-standard);
+    linear-gradient(90deg, var(--blue), var(--rose), var(--amber), var(--green), var(--blue)) 0 0 / 200% 50% repeat-x
+      border-box,
+    linear-gradient(270deg, var(--blue), var(--rose), var(--amber), var(--green), var(--blue)) 0 100% / 200% 50%
+      repeat-x border-box;
+  transition: transform var(--duration-fast) var(--ease-standard);
+  animation: travel 8s linear infinite;
+}
+
+/* 200% is one whole strip, so the end looks the same as the start. */
+@keyframes travel {
+  to {
+    background-position:
+      0 0,
+      -200% 0,
+      200% 100%;
+  }
 }
 
 :global(:root[data-theme='dark']) a.iphone.iphone {
@@ -130,14 +142,12 @@ a.iphone.iphone {
 @media (hover: hover) and (pointer: fine) {
   a.iphone.iphone:hover {
     --tint: 16%;
-    background-position:
-      0 0,
-      100% 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   a.iphone.iphone {
     transition: none;
+    animation: none;
   }
 }

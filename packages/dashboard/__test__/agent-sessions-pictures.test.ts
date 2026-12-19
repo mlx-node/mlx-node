@@ -146,6 +146,22 @@ const pdfResult: Update = {
 };
 
 describe('readPictures', () => {
+  it('a picture whose first bytes say its pixels gets them; only the start of a large one is read', () => {
+    const png = Buffer.alloc(300_000);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+    png.write('IHDR', 12, 'ascii');
+    png.writeUInt32BE(201, 16);
+    png.writeUInt32BE(200, 20);
+    png[24] = 8;
+    png[25] = 2;
+    const data = png.toString('base64');
+    const { stored, live } = both(
+      readCall('call_png', 'qr.png', { status: 'completed', content: [image(data, 'image/png')] }),
+    );
+    expect(stored).toEqual(live);
+    expect(live[0]!.pictures).toEqual([{ n: 0, mediaType: 'image/png', bytes: 300_000, width: 201, height: 200 }]);
+  });
+
   it('one image block: pictures[0] with its decoded size, no output and no "[image]", live = stored', () => {
     const { stored, live } = both(readCall('call_png', 'docs/shot.png', pictureResult));
     expect(live).toEqual(stored);
@@ -326,7 +342,7 @@ describe('browser screenshots as the agent keeps them', () => {
     expect(used!.pictures).toBeUndefined();
     expect(direct).toMatchObject({ name: 'mlx_browser__browser_screenshot', output: HEADER });
     expect(direct!.truncated).toBeUndefined();
-    expect(direct!.pictures).toEqual([{ n: 0, mediaType: 'image/jpeg', bytes: 5_000 }]);
+    expect(direct!.pictures).toEqual([{ n: 0, mediaType: 'image/jpeg', bytes: 5_000, width: 1280, height: 800 }]);
     expect(parseBrowserResultText(used!.output!)?.kind).toBe('shot');
     const text = diskText(updates);
     expect(toolPictureBlocks(text, 'call_direct')).toEqual([{ mediaType: 'image/jpeg', data: JPEG }]);
@@ -346,7 +362,7 @@ describe('browser screenshots as the agent keeps them', () => {
     });
     for (const line of liveLines(updates)) reducer.apply(line);
     const live = reducer.snapshot().entries.filter((e): e is Tool => e.kind === 'tool');
-    expect(live[0]!.pictures).toEqual([{ n: 0, mediaType: 'image/jpeg', bytes: 4321 }]);
+    expect(live[0]!.pictures).toEqual([{ n: 0, mediaType: 'image/jpeg', bytes: 4321, width: 1280, height: 800 }]);
   });
 
   it('hasBrowserShotCall matches non-rewound BROWSER_SHOT calls and rejects rewound or non-shot calls', () => {
@@ -429,7 +445,9 @@ describe('browser screenshots as the agent keeps them', () => {
       const reader = new AgentSessionsReader({ agentHome, browserShotsDir: shotsDir });
       const first = reader.detail(SID)!;
       const oddEntry = first.transcript.find((e): e is Tool => e.kind === 'tool' && e.id === oddCall)!;
-      expect(oddEntry.pictures).toEqual([{ n: 0, mediaType: 'image/jpeg', bytes: jpeg.length }]);
+      expect(oddEntry.pictures).toEqual([
+        { n: 0, mediaType: 'image/jpeg', bytes: jpeg.length, width: 1280, height: 800 },
+      ]);
       expect(reader.picture(SID, oddCall, 0)).toEqual({
         ok: true,
         mediaType: 'image/jpeg',

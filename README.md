@@ -5,7 +5,7 @@
 <p align="center">
   Run local models on your own device. Portato is a desktop app for chat and coding work, with an iPhone app,<br>
   built on mlx-node, the open source engine and libraries in this repository.<br><br>
-  <a href="https://github.com/mlx-node/mlx-node/releases/latest"><b>Download for Mac</b></a> · macOS 26.2 or newer on Apple Silicon · preview builds for Windows ARM64 and Linux arm64 on the same page
+  <a href="https://github.com/mlx-node/mlx-node/releases/latest"><b>Download for Mac</b></a> · macOS 26.2 or newer on Apple Silicon · previews: <a href="https://apps.microsoft.com/detail/9NR38V5FCX2N">Windows ARM64 in the Microsoft Store</a>, Linux arm64 on the release page
 </p>
 
 <p align="center"><a href="images/portato-chat-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="images/portato-chat-dark.webp"><img src="images/portato-chat-light.webp" alt="A chat in Portato: the user attaches a one-page November card statement as a PDF and asks for spending by category. The model answers with a table of ten categories with amounts and shares, from Housing at $1,850.00 (50.05%) to Subscriptions at $37.97 (1.03%), for a total of $3,696.33." width="860"></picture></a><br><sub>A real chat with Qwen3.8-27B running on an M5 Max. It read a one-page card statement on the device and sorted it into categories. The statement is made up. The speed in the picture is from this one reply, not a benchmark.</sub></p>
@@ -47,7 +47,7 @@ Portato bundles the engine, the `mlx` command and a coding agent, so it needs no
 
 <p align="center"><a href="images/portato-work-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="images/portato-work-dark.webp"><img src="images/portato-work-light.webp" alt="Work mode in Portato: the agent edits a file, shows the diff, runs the tests and reports that they pass" width="860"></picture></a><br><sub>Work mode in Auto, fixing a failing test in a small sample project.</sub></p>
 
-[Download Portato](https://github.com/mlx-node/mlx-node/releases/latest) from GitHub Releases. The macOS build is the main one: it is signed, notarized and updates itself. The Windows ARM64 (NVIDIA RTX Spark) and Linux arm64 (NVIDIA DGX Spark) builds are previews for inference only. The engine listens on `127.0.0.1` and asks for a token; models download from Hugging Face. How each build updates is in [packages/desktop/README.md](packages/desktop/README.md#updates).
+[Download Portato](https://github.com/mlx-node/mlx-node/releases/latest) from GitHub Releases. The macOS build is the main one: it is signed, notarized and updates itself. The Windows ARM64 (NVIDIA RTX Spark) and Linux arm64 (NVIDIA DGX Spark) builds are previews for inference only, and the Windows build is also in the [Microsoft Store](https://apps.microsoft.com/detail/9NR38V5FCX2N). The engine listens on `127.0.0.1` and asks for a token; models download from Hugging Face. How each build updates is in [packages/desktop/README.md](packages/desktop/README.md#updates).
 
 ## Libraries
 

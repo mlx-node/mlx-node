@@ -1,6 +1,7 @@
 import { CtaSection } from '@/components/arc/blocks/cta-section/cta-section';
 import { DOWNLOAD } from '@/data/links';
 import { IslandIds } from '@/ui/IslandIds';
+import { storeAction } from '@/ui/StoreAction';
 import { useEffect, useState } from 'react';
 
 /**
@@ -29,7 +30,7 @@ export default function Closing() {
         variant="centered"
         title="Download Portato, or start from the terminal"
         description="The app needs no setup. The mlx command takes one npm install."
-        primaryAction={{ label: `Download for ${os}`, href: DOWNLOAD }}
+        primaryAction={os === 'Windows' ? storeAction : { label: `Download for ${os}`, href: DOWNLOAD }}
         secondaryAction={{ label: 'Read the quickstart', href: '/docs' }}
         note="Free and open source. Apple Silicon first, CUDA in preview."
         faces={[]}

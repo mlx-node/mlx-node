@@ -764,6 +764,9 @@ export const CHAT = {
     label: 'Pictures the model read',
     open: 'Open picture {n} of {total}',
     openPage: 'Open page {page}',
+    /** The tile after the first pictures of many: how many more there are. */
+    more: '+{n}',
+    moreName: 'Show {n} more pictures',
     alt: 'Picture read from {path}',
     altPage: 'Page {page} of {path}',
     loading: 'Loading the picture…',

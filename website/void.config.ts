@@ -6,7 +6,9 @@ const THEME_SCRIPT = `(function(){try{var t=localStorage.getItem('theme');if(t!=
 
 // The download route sends a Windows or Linux visitor that system's build, so a static "Download for Mac" link outside
 // an island says that system instead. Islands are left alone: hydration would put the server text back.
-const DOWNLOAD_LABEL_SCRIPT = `(function(){var d=navigator.userAgentData,p=d&&d.platform,u=navigator.userAgent,n='';if(p){n=p==='Windows'||p==='Linux'?p:''}else if(u.indexOf('Android')<0&&u.indexOf('CrOS')<0){n=u.indexOf('Windows')>=0?'Windows':u.indexOf('Linux')>=0?'Linux':''}if(!n)return;document.addEventListener('DOMContentLoaded',function(){var l=document.querySelectorAll('a[href="/download"]');for(var i=0;i<l.length;i++){var t=l[i].firstChild;if(!l[i].closest('[data-island]')&&t&&t.nodeType===3&&t.data==='Download for Mac')t.data='Download for '+n}})})()`;
+// On Windows the Store link comes first (src/ui/StoreAction): `data-os` before the first paint, then its place in the DOM
+// for the Tab key.
+const DOWNLOAD_LABEL_SCRIPT = `(function(){var d=navigator.userAgentData,p=d&&d.platform,u=navigator.userAgent,n='';if(p){n=p==='Windows'||p==='Linux'?p:''}else if(u.indexOf('Android')<0&&u.indexOf('CrOS')<0){n=u.indexOf('Windows')>=0?'Windows':u.indexOf('Linux')>=0?'Linux':''}if(!n)return;if(n==='Windows')document.documentElement.dataset.os='windows';document.addEventListener('DOMContentLoaded',function(){var l=document.querySelectorAll('a[href="/download"]');for(var i=0;i<l.length;i++){var t=l[i].firstChild;if(!l[i].closest('[data-island]')&&t&&t.nodeType===3&&t.data==='Download for Mac')t.data='Download for '+n}if(n==='Windows')document.querySelectorAll('a[class*="_store_"]').forEach(function(a){a.parentNode.prepend(a)})})})()`;
 
 export default defineConfig({
   output: 'static',

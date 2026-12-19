@@ -61,7 +61,9 @@
             ]
           ]),
         tool("t4", "mlx_browser__browser_open", ["url": "http://localhost:5173/settings"], 90, output: "did: opened"),
-        tool("t5", "mlx_browser__browser_screenshot", [:], 80, output: "ok", ["pictures": [["n": 0]]]),
+        tool(
+          "t5", "mlx_browser__browser_screenshot", [:], 80, output: "ok",
+          ["pictures": [["n": 0, "width": 900, "height": 900]]]),
         tool("t6", "run_terminal_command", ["command": "git diff --stat"], 70, output: " 3 files changed"),
       ]
       if id == "work-goal" { thread.entries.append(entry("turn-end", 60, ["stopReason": "end_turn"])) }

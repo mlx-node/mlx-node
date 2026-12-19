@@ -731,10 +731,21 @@ export function isWorkGuardHook(hookName: string): boolean {
   return true;
 }
 
+/** Added to the Work rules when the session's model takes images: the thread shows what `read_file` read. */
+export const PICTURE_RULES = [
+  '## Pictures',
+  '- The user sees every picture you open with read_file: it shows in the conversation, under the call.',
+  '- When the user must look at a picture file (a QR code, a chart, a screenshot), open it with read_file yourself and',
+  '  say that it is shown above. Do not only give its path.',
+  '- This is for the main conversation. If you are a subagent or a workflow helper, the user does not see it there.',
+].join('\n');
+
 export interface WorkSessionInput {
   /** realpath of the chosen folder. */
   cwd: string;
   modelId: string;
+  /** The session's model takes images as it starts. */
+  images?: boolean;
   /** The Work guard plugin folder; always the first plugin dir. */
   guardDir: string;
   /** Installed and verified skill folders only (the Portato help bundle); may be empty. */
@@ -767,6 +778,7 @@ export function workSessionParams(input: WorkSessionInput): Record<string, unkno
   const web = input.web ?? null;
   const browser = input.browser ?? null;
   const parts = [workRules(input.about, input.helpSkill)];
+  if (input.images === true) parts.push(PICTURE_RULES);
   if (web !== null) parts.push(webWorkRules(web.config, gmail !== null));
   if (browser !== null) parts.push(browserWorkRules(browser.images, input.browserSkill ?? null));
   if (gmail !== null) parts.push(gmailWorkRules(gmail.accounts));

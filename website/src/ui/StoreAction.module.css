@@ -1,0 +1,77 @@
+.mark {
+  flex: none;
+  overflow: visible;
+}
+
+.mark rect {
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+/* The hues of the iPhone link (landing.module.css), in the Store's order. */
+.mark rect:nth-child(1) {
+  --x: -1px;
+  --y: -1px;
+  fill: oklch(66% 0.19 25);
+}
+
+.mark rect:nth-child(2) {
+  --x: 1px;
+  --y: -1px;
+  fill: oklch(72% 0.16 145);
+  transition-delay: 45ms;
+}
+
+.mark rect:nth-child(3) {
+  --x: 1px;
+  --y: 1px;
+  fill: oklch(80% 0.15 80);
+  transition-delay: 90ms;
+}
+
+.mark rect:nth-child(4) {
+  --x: -1px;
+  --y: 1px;
+  fill: oklch(66% 0.15 250);
+  transition-delay: 135ms;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .store:hover .mark rect {
+    transform: translate(var(--x), var(--y));
+  }
+}
+
+/* The classes are doubled to win over Arc's action styles. */
+:global(:root[data-os='windows']) .store.store {
+  order: -1;
+  border-color: transparent;
+  background: var(--foreground);
+  color: var(--background);
+}
+
+:global(:root[data-os='windows']) .direct.direct {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--foreground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :global(:root[data-os='windows']) .store.store:hover {
+    opacity: 0.9;
+  }
+
+  :global(:root[data-os='windows']) .direct.direct:hover {
+    background: var(--surface-muted);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mark rect {
+    transition: none;
+  }
+
+  .store:hover .mark rect {
+    transform: none;
+  }
+}

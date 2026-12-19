@@ -3,19 +3,22 @@ import {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactElement,
   type ReactNode,
 } from 'react';
 
 import { PROMPT_PICTURES_MAX } from '../../../../../src/chat/attachment-rule.js';
+import { readImageHeader } from '../../../../../src/chat/image-header.js';
 import { DashboardApiError, getJson } from '../../../lib/api';
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { formatBytes } from '../../../lib/format';
-import { makeThumb, readImageHeader } from '../../../lib/image-thumb';
+import { makeThumb } from '../../../lib/image-thumb';
 import { OpenInImages } from '../../../lib/images/open-in-images';
 import type {
   PromptPictureAnswer,
@@ -24,6 +27,7 @@ import type {
   TranscriptEntry,
 } from '../../../lib/types';
 import { Button } from '../../arc/button/button';
+import { FadeImage } from '../image-tile/image-card';
 import { PictureViewer, type ViewerPicture } from '../picture-viewer/picture-viewer';
 import styles from './picture-strip.module.css';
 
@@ -377,83 +381,134 @@ export function PictureScope({ session, children }: { session: string | null; ch
   return <PictureContext.Provider value={store}>{children}</PictureContext.Provider>;
 }
 
-export interface PictureStripProps {
-  /** The tool call that read the pictures. */
+/** The pictures of one tool call and the file it read, as its row names it. */
+export interface PictureRead {
   call: string;
   pictures: readonly ToolPicture[];
-  /** The file the call read, as the row names it. */
   path: string;
 }
 
-function openName(picture: ToolPicture, total: number): string {
+/** Thread pictures drawn before "+n". One more than this is drawn too: "+1" would take the same room. */
+const FIRST_PICTURES = 4;
+/** How far outside its scroll view the thread starts to read pictures: one view's height each way. */
+const NEAR = '100% 0px';
+
+function openName(picture: ToolPicture, n: number, total: number): string {
   const p = CHAT.pictures;
-  return picture.page !== undefined
-    ? fill(p.openPage, { page: picture.page })
-    : fill(p.open, { n: picture.n + 1, total });
+  return picture.page !== undefined ? fill(p.openPage, { page: picture.page }) : fill(p.open, { n, total });
+}
+
+/** The nearest scrolling ancestor: pictures are near the view when they are near this box, not the window. */
+export function scrollRoot(node: Element): Element | null {
+  for (let at = node.parentElement; at !== null; at = at.parentElement) {
+    const overflow = getComputedStyle(at).overflowY;
+    if (overflow === 'auto' || overflow === 'scroll') return at;
+  }
+  return null;
 }
 
 /**
  * The pictures a tool call read, as 96 px tiles read from the session on disk when the strip mounts (its row opened);
  * a tile opens the viewer. Needs a {@link PictureScope}; without one it shows nothing.
  */
-export function PictureStrip({ call, pictures, path }: PictureStripProps): ReactElement | null {
+export function PictureStrip({ call, pictures, path }: PictureRead): ReactElement | null {
+  return <Pictures reads={[{ call, pictures, path }]} inThread={false} />;
+}
+
+/**
+ * The pictures of one or more tool calls, drawn in the thread under their rows with no press. One picture shows at
+ * its own size, up to 320 px; more are tiles, the first four and "+n". Each is read when it comes near the view.
+ */
+export function ThreadPictures({ reads }: { reads: readonly PictureRead[] }): ReactElement | null {
+  return <Pictures reads={reads} inThread />;
+}
+
+function Pictures({ reads, inThread }: { reads: readonly PictureRead[]; inThread: boolean }): ReactElement | null {
   const store = usePictureStore();
   const [viewer, setViewer] = useState({ open: false, index: 0 });
+  const [all, setAll] = useState(false);
+  const [near, setNear] = useState(!inThread || typeof IntersectionObserver === 'undefined');
+  const root = useRef<HTMLDivElement>(null);
   const tiles = useRef(new Map<number, HTMLButtonElement>());
   const openInImages = useContext(OpenInImages);
-  const order = pictures.map((picture) => picture.n).join(',');
+  const items = reads.flatMap(({ call, pictures, path }) => pictures.map((picture) => ({ call, path, picture })));
+  const total = items.length;
+  const drawn = !inThread || all || total <= FIRST_PICTURES + 1 ? total : FIRST_PICTURES;
+  const wanted = items.slice(0, viewer.open ? total : drawn);
+  const asked = wanted.map(({ call, picture }) => pictureKey(call, picture.n)).join(' ');
+  const latest = useRef(wanted);
+  useLayoutEffect(() => {
+    latest.current = wanted;
+  });
 
   useEffect(() => {
-    if (store === null || order === '') return;
+    const node = root.current;
+    if (near || node === null) return;
+    const observer = new IntersectionObserver(
+      (records) => {
+        if (records.some((record) => record.isIntersecting)) setNear(true);
+      },
+      { root: scrollRoot(node), rootMargin: NEAR },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [near, store]);
+
+  useEffect(() => {
+    if (store === null || !near || asked === '') return;
     let live = true;
     void (async () => {
-      for (const n of order.split(',')) {
+      for (const { call, picture } of latest.current) {
         if (!live) return;
-        await store.ensure(call, Number(n));
+        await store.ensure(call, picture.n);
       }
     })();
     return () => {
       live = false;
     };
-  }, [store, call, order]);
+  }, [store, near, asked]);
 
-  if (store === null || pictures.length === 0) return null;
+  if (store === null || total === 0) return null;
   const p = CHAT.pictures;
-  const total = pictures.length;
-  const loads = pictures.map((picture) => store.get(call, picture.n) ?? { state: 'loading' as const });
-  const viewed: ViewerPicture[] = pictures.map((picture, i) => {
+  const loads = items.map(({ call, picture }) => store.get(call, picture.n) ?? { state: 'loading' as const });
+  const viewed: ViewerPicture[] = items.map(({ picture, path }, i) => {
     const load = loads[i]!;
     return {
-      key: picture.n,
+      key: i,
       url: load.state === 'ready' ? load.url : null,
       state: load.state,
       alt: picture.page !== undefined ? fill(p.altPage, { page: picture.page, path }) : fill(p.alt, { path }),
       title: picture.page !== undefined ? `${path} · ${fill(p.page, { page: picture.page })}` : path,
-      open: openName(picture, total),
+      open: openName(picture, i + 1, total),
     };
   });
-  const gone = pictures.filter((_, i) => loads[i]!.state === 'gone');
+  const gone = items.filter((_, i) => loads[i]!.state === 'gone');
   const failures: Array<'too-big' | 'not-shown'> = (['too-big', 'not-shown'] as const).filter((state) =>
     loads.some((load) => load.state === state),
   );
+  const one = inThread && total === 1 ? items[0]!.picture : null;
+  // The box has the picture's shape before its bytes are here, so the thread does not move when they arrive.
+  const shape =
+    one?.width === undefined || one.height === undefined
+      ? undefined
+      : ({ '--w': one.width, '--h': one.height } as CSSProperties);
 
   return (
-    <div className={styles.root}>
-      <ul className={styles.list} aria-label={p.label}>
-        {pictures.map((picture, i) => {
+    <div ref={root} className={styles.root}>
+      <ul
+        className={styles.list}
+        data-one={one === null ? undefined : shape === undefined ? 'unsized' : 'sized'}
+        aria-label={p.label}
+      >
+        {items.slice(0, drawn).map(({ call, picture }, i) => {
           const load = loads[i]!;
-          const caption =
-            picture.page !== undefined ? (
-              <span className={styles.caption} aria-hidden="true">
-                {fill(p.page, { page: picture.page })}
-              </span>
-            ) : null;
-          if (load.state === 'ready') {
-            return (
-              <li key={picture.n} className={styles.item}>
+          return (
+            <li key={pictureKey(call, picture.n)} className={styles.item}>
+              {load.state === 'ready' ? (
                 <button
                   type="button"
                   className={styles.tile}
+                  style={shape}
                   aria-label={viewed[i]!.open}
                   ref={(node) => {
                     if (node === null) tiles.current.delete(i);
@@ -461,16 +516,10 @@ export function PictureStrip({ call, pictures, path }: PictureStripProps): React
                   }}
                   onClick={() => setViewer({ open: true, index: i })}
                 >
-                  <img className={styles.thumb} src={load.url} alt="" draggable={false} />
+                  <FadeImage url={load.url} />
                 </button>
-                {caption}
-              </li>
-            );
-          }
-          return (
-            <li key={picture.n} className={styles.item}>
-              {load.state === 'loading' ? (
-                <span className={styles.tile} data-state="loading">
+              ) : load.state === 'loading' ? (
+                <span className={styles.tile} style={shape} data-state="loading">
                   <span className={styles.srOnly}>{p.loading}</span>
                 </span>
               ) : (
@@ -478,10 +527,31 @@ export function PictureStrip({ call, pictures, path }: PictureStripProps): React
                   <ImageOff size={16} strokeWidth={1.75} />
                 </span>
               )}
-              {caption}
+              {picture.page !== undefined ? (
+                <span className={styles.caption} aria-hidden="true">
+                  {fill(p.page, { page: picture.page })}
+                </span>
+              ) : null}
             </li>
           );
         })}
+        {drawn < total ? (
+          <li className={styles.item}>
+            <button
+              type="button"
+              className={styles.tile}
+              data-more=""
+              aria-label={fill(p.moreName, { n: total - drawn })}
+              onClick={() => {
+                // This button goes away; Tab then goes on to the first new picture.
+                tiles.current.get(drawn - 1)?.focus();
+                setAll(true);
+              }}
+            >
+              {fill(p.more, { n: total - drawn })}
+            </button>
+          </li>
+        ) : null}
       </ul>
       {gone.length > 0 ? (
         <p className={styles.note}>
@@ -491,7 +561,7 @@ export function PictureStrip({ call, pictures, path }: PictureStripProps): React
             variant="ghost"
             size="sm"
             onClick={() => {
-              for (const picture of gone) void store.retry(call, picture.n);
+              for (const { call, picture } of gone) void store.retry(call, picture.n);
             }}
           >
             {p.again}
@@ -514,8 +584,9 @@ export function PictureStrip({ call, pictures, path }: PictureStripProps): React
           openInImages === null
             ? undefined
             : (index) => {
-                const blob = store.blobOf(call, pictures[index]?.n ?? -1);
-                if (blob !== undefined) openInImages(blob, lastPart(path));
+                const item = items[index];
+                const blob = item === undefined ? undefined : store.blobOf(item.call, item.picture.n);
+                if (item !== undefined && blob !== undefined) openInImages(blob, lastPart(item.path));
               }
         }
       />

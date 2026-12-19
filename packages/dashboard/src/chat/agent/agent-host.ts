@@ -769,7 +769,7 @@ export interface AgentHostOptions {
   browser?: BrowserSource;
   /** How the agent starts `mlx_browser` (the app's Node and the server script). */
   browserServer?: { command: string; script: string };
-  /** Whether a model takes images: `browser_screenshot` is listed for a session that starts on it. */
+  /** Whether a model takes images: a session that starts on it gets `browser_screenshot` and the Work picture rules. */
   modelImages?: (modelId: string) => Promise<boolean>;
   /** Sign-in: whether a session gets `mlx_logins`, its endpoint and key, and the switch read before a start. */
   logins?: LoginsSource;
@@ -2304,9 +2304,9 @@ export class AgentHost {
     if (!listsModel(running, input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
     const web = this.sessionWeb();
-    const browserImages = this.opts.browser === undefined ? false : await this.modelImages(input.modelId);
+    const images = await this.modelImages(input.modelId);
     const gmail = this.sessionGmail();
-    const browser = this.sessionBrowser(browserImages);
+    const browser = this.sessionBrowser(images);
     const logins = this.sessionLogins();
     const ledgerFile = this.newLedgerFile();
     const gateFile = this.gateFileFor(ledgerFile);
@@ -2315,7 +2315,18 @@ export class AgentHost {
     if (gateFile !== null) saveGateFile(gateFile, { mode: 'open' });
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gateFile, gmail, browser, logins);
+      const params = this.newParams(
+        running,
+        cwd,
+        input.modelId,
+        web,
+        ledgerFile,
+        gateFile,
+        gmail,
+        browser,
+        logins,
+        images,
+      );
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
@@ -2335,7 +2346,7 @@ export class AgentHost {
     session.gmail = gmail !== null;
     session.gmailKey = gmail?.key ?? null;
     session.browser = browser !== null;
-    session.browserImages = browser !== null && browserImages;
+    session.browserImages = browser !== null && images;
     session.browserImagesStale = false;
     session.browserKey = browser?.key ?? null;
     session.logins = logins !== null;
@@ -4596,7 +4607,7 @@ export class AgentHost {
 
   /** Whether the model takes images now; false when unknown. */
   private async modelImages(modelId: string): Promise<boolean> {
-    if (this.opts.browser === undefined || this.opts.modelImages === undefined) return false;
+    if (this.opts.modelImages === undefined) return false;
     try {
       return await this.opts.modelImages(modelId);
     } catch {
@@ -4674,6 +4685,7 @@ export class AgentHost {
     gmail: GmailServerInput | null,
     browser: BrowserServerInput | null,
     logins: LoginsServerInput | null,
+    images: boolean,
   ): Record<string, unknown> {
     this.machine ??= this.opts.machine ?? machineFacts();
     const about = aboutSession({
@@ -4694,6 +4706,7 @@ export class AgentHost {
       return workSessionParams({
         cwd,
         modelId,
+        images,
         guardDir: this.opts.paths.workGuard,
         pluginDirs,
         about,
@@ -4837,13 +4850,13 @@ export class AgentHost {
     session.web = web;
     this.seedLedger(session, load.entries);
     await this.seedSubagentHistory(session, load.entries);
-    const browserImages = this.opts.browser === undefined ? false : await this.modelImages(load.modelId);
+    const images = await this.modelImages(load.modelId);
     const gmail = this.sessionGmail();
     session.gmail = gmail !== null;
     this.setGmailKey(session, gmail?.key ?? null);
-    const browser = this.sessionBrowser(browserImages);
+    const browser = this.sessionBrowser(images);
     session.browser = browser !== null;
-    session.browserImages = browser !== null && browserImages;
+    session.browserImages = browser !== null && images;
     session.browserImagesStale = false;
     this.setBrowserKey(session, browser?.key ?? null);
     const logins = this.sessionLogins();
@@ -4854,7 +4867,18 @@ export class AgentHost {
     this.writeGate(session);
     this.syncWebGuardFlag();
     const params = loadSessionParams(
-      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, session.gateFile, gmail, browser, logins),
+      this.newParams(
+        running,
+        cwd,
+        load.modelId,
+        web,
+        session.ledgerFile,
+        session.gateFile,
+        gmail,
+        browser,
+        logins,
+        images,
+      ),
       session.id,
     );
     let answer: unknown;

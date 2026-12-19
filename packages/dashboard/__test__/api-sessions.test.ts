@@ -1635,7 +1635,7 @@ describe('GET /api/sessions/:id/pictures/:call/:n', () => {
     );
     expect(detail.status).toBe(200);
     expect(detail.body.transcript.find((e) => e.kind === 'tool' && e.id === ODD)?.pictures).toEqual([
-      { n: 0, mediaType: 'image/jpeg', bytes: JPEG.length },
+      { n: 0, mediaType: 'image/jpeg', bytes: JPEG.length, width: 1280, height: 800 },
     ]);
     expect(await picture(PIC, ODD, 0)).toEqual({
       status: 200,
@@ -1654,7 +1654,7 @@ describe('GET /api/sessions/:id/pictures/:call/:n', () => {
     );
     expect(chatDetail.status).toBe(200);
     expect(chatDetail.body.transcript.find((e) => e.kind === 'tool' && e.id === 'call_chat_shot')?.pictures).toEqual([
-      { n: 0, mediaType: 'image/jpeg', bytes: JPEG.length },
+      { n: 0, mediaType: 'image/jpeg', bytes: JPEG.length, width: 1280, height: 800 },
     ]);
     expect(await picture(CHAT_PIC, 'call_chat_shot', 0)).toEqual({
       status: 200,

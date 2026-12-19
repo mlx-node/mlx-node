@@ -20,6 +20,8 @@ export interface HeroAction {
   doneLabel?: string;
   /** Added to the link's or button's classes. */
   className?: string;
+  /** Before the label of a link. */
+  icon?: ReactNode;
 }
 
 export interface HeroInstallCommand {
@@ -39,7 +41,7 @@ export interface HeroContentProps {
   tertiaryAction?: HeroAction | null;
   install?: HeroInstallCommand[] | null;
   media?: ReactNode;
-  meta?: string[];
+  meta?: ReactNode[];
   animateIn?: boolean;
   className?: string;
 }
@@ -54,7 +56,7 @@ export function ActionLink({ action, kind, className }: { action: HeroAction; ki
   }, [done]);
   const cls = [styles.action, styles[kind], className, action.className].filter(Boolean).join(" ");
   const icon = action.external ? <ArrowUpRight size={16} strokeWidth={1.75} aria-hidden="true" /> : kind === "primary" ? <ArrowRight className={styles.arrow} size={16} strokeWidth={1.75} aria-hidden="true" /> : null;
-  if (action.href) return <a className={cls} href={action.href} onClick={action.onClick} {...(action.external ? { target: "_blank", rel: "noopener noreferrer" } : {})}>{action.label}{icon}</a>;
+  if (action.href) return <a className={cls} href={action.href} onClick={action.onClick} {...(action.external ? { target: "_blank", rel: "noopener noreferrer" } : {})}>{action.icon}{action.label}{icon}</a>;
   return <Button variant={kind} size="lg" className={[styles.button, className, action.className].filter(Boolean).join(" ")} onClick={() => { action.onClick?.(); if (action.doneLabel) setDone(true); }}>
     {done ? <><Check size={16} strokeWidth={1.75} aria-hidden="true" />{action.doneLabel}</> : <>{action.label}{icon}</>}
   </Button>;
@@ -88,7 +90,7 @@ export function HeroContent({ layout, announcement, title, description, primaryA
           <code className={styles.command}>{command.command}</code>
           <CopyButton value={command.command} label="Copy install command" iconOnly variant="plain" />
         </motion.div>}
-        {meta && meta.length > 0 && <motion.ul variants={item} className={styles.meta}>{meta.map(entry => <li key={entry}>{entry}</li>)}</motion.ul>}
+        {meta && meta.length > 0 && <motion.ul variants={item} className={styles.meta}>{meta.map((entry, index) => <li key={index}>{entry}</li>)}</motion.ul>}
       </motion.div>
       {media && <motion.div className={styles.media} variants={item} initial={animateIn ? "hidden" : false} animate="shown">{media}</motion.div>}
     </div>

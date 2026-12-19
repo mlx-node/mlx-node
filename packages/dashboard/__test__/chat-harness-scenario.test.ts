@@ -784,7 +784,15 @@ describe('chat-harness scenario', () => {
           list.filter((e) => e.kind === 'tool' && e.pictures !== undefined);
         expect(reads(parseUpdates(files[0]!).transcript)).toEqual(reads(entries));
         expect(reads(entries).map((e) => (e.kind === 'tool' ? [e.name, e.pictures, e.output ?? null] : null))).toEqual(
-          mode === 'work' ? [['read_file', [{ n: 0, mediaType: 'image/png', bytes: expect.any(Number) }], null]] : [],
+          mode === 'work'
+            ? [
+                [
+                  'read_file',
+                  [{ n: 0, mediaType: 'image/png', bytes: expect.any(Number), width: 64, height: 48 }],
+                  null,
+                ],
+              ]
+            : [],
         );
         expect(files[0]!.includes('"ImageContent"')).toBe(mode === 'work');
       } finally {

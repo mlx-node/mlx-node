@@ -44,6 +44,13 @@ public final class HostSession: Identifiable {
   /// The vault's entry: the host can change its name and its addresses while the link is open.
   public var host: SavedHost { vault?.hosts.first { $0.id == id } ?? paired }
   public private(set) var link: LinkState = .connecting
+  /// Why the link was down before this try.
+  public private(set) var linkProblem: LinkProblem?
+  private var isLinkLate = false
+  /// Whether the page says that the link is down: after ``lateAfter`` without a link, or at once for a problem that
+  /// does not pass. The time in the background does not count, so a return to the app shows nothing.
+  public var tellsLinkIsDown: Bool { !link.isOnline && (isLinkLate || linkProblem?.canPass == false) }
+  nonisolated static let lateAfter = Duration.seconds(5)
   /// Nil until the first state comes; kept while the link is down.
   public private(set) var state: HostState?
   /// When the host last told its state, also when it was the same one.
@@ -62,11 +69,14 @@ public final class HostSession: Identifiable {
   @ObservationIgnored private let paired: SavedHost
   @ObservationIgnored private let vault: HostVault?
   @ObservationIgnored private let channel: any HostChannel
+  @ObservationIgnored private let clock: any Clock<Duration>
   @ObservationIgnored private var tasks: [Task<Void, Never>] = []
+  @ObservationIgnored private var lateness: Task<Void, Never>?
+  @ObservationIgnored private var isPaused = false
 
   public init(
     host: SavedHost, channel: any HostChannel, vault: HostVault? = nil, images: ImagesStore = ImagesStore(),
-    uploads: Uploads = Uploads(), isDemo: Bool = false
+    uploads: Uploads = Uploads(), isDemo: Bool = false, clock: any Clock<Duration> = ContinuousClock()
   ) {
     id = host.id
     self.images = images
@@ -75,6 +85,7 @@ public final class HostSession: Identifiable {
     paired = host
     self.vault = vault
     self.channel = channel
+    self.clock = clock
     images.connect(channel)
     uploads.connect(channel, computer: host.name)
   }
@@ -93,7 +104,7 @@ public final class HostSession: Identifiable {
         for await state in await channel.states() {
           guard let self else { return }
           let wasOnline = self.link.isOnline
-          self.link = state
+          self.follow(state)
           guard state.isOnline, !wasOnline else { continue }
           for thread in self.threads { Task { await thread.releaseEdits() } }
           self.images.refresh()
@@ -107,8 +118,35 @@ public final class HostSession: Identifiable {
     Task { [channel] in await channel.start() }
   }
 
-  public func pause() async { await channel.pause() }
+  private func follow(_ state: LinkState) {
+    link = state
+    if state.isOnline { return forgetGap() }
+    guard !isPaused else { return }
+    if case .offline(let problem, _) = state { linkProblem = problem }
+    countGap()
+  }
+
+  private func countGap() {
+    guard lateness == nil else { return }
+    lateness = Task { [weak self, clock] in
+      try? await clock.sleep(for: Self.lateAfter)
+      if !Task.isCancelled { self?.isLinkLate = true }
+    }
+  }
+
+  private func forgetGap() {
+    lateness?.cancel()
+    (lateness, isLinkLate, linkProblem) = (nil, false, nil)
+  }
+
+  public func pause() async {
+    isPaused = true
+    forgetGap()
+    await channel.pause()
+  }
   public func resume() async {
+    isPaused = false
+    if !link.isOnline { countGap() }
     await channel.start()
     await channel.wake()
   }
@@ -117,6 +155,7 @@ public final class HostSession: Identifiable {
   public func stop() async {
     tasks.forEach { $0.cancel() }
     tasks = []
+    lateness?.cancel()
     await channel.stop()
   }
 

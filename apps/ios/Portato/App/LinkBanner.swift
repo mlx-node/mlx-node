@@ -22,18 +22,16 @@ extension EnvironmentValues {
   @Entry var isDemo = false
 }
 
-/// One slim line under the toolbar while the host is not connected, and always in the demo.
+/// One slim line under the toolbar when the link stays down (``HostSession/tellsLinkIsDown``), and always in the demo.
 private struct LinkBanner: View {
   let session: HostSession
   @Environment(Portato.self) private var portato
   @Environment(Navigator.self) private var navigator
-  @State private var isLate = false
-  /// Why the link was down before this try. The line stays during the try, so that the page does not jump.
-  @State private var last: LinkProblem?
 
   var body: some View {
     Group {
       switch session.link {
+      case _ where !session.link.isOnline && !session.tellsLinkIsDown: EmptyView()
       case .online:
         if session.isDemo {
           row("theatermasks", "This is a demo. Nothing here is real.", .neutral) {
@@ -41,10 +39,9 @@ private struct LinkBanner: View {
           }
         }
       case .connecting:
-        if let last {
-          row(text: last.sentence(session.host)) { Spinner(tone: .neutral) }
-        } else if isLate {
-          row(text: "Connecting to \(session.host.name)…") { Spinner(tone: .neutral) }
+        // The last problem stays during the next try, so that the page does not jump.
+        row(text: session.linkProblem?.sentence(session.host) ?? "Connecting to \(session.host.name)…") {
+          Spinner(tone: .neutral)
         }
       case .offline(let problem, let retryAt):
         row(text: problem.sentence(session.host)) {
@@ -64,19 +61,7 @@ private struct LinkBanner: View {
       }
     }
     .motion(Motion.smooth, value: session.link)
-    .onChange(of: session.link, initial: true) { _, link in
-      switch link {
-      case .online: last = nil
-      case .connecting: break
-      case .offline(let problem, _): last = problem
-      }
-    }
-    .task(id: session.link == .connecting) {
-      isLate = false
-      guard session.link == .connecting else { return }
-      try? await Task.sleep(for: .seconds(1))
-      if !Task.isCancelled { isLate = true }
-    }
+    .motion(Motion.smooth, value: session.tellsLinkIsDown)
   }
 
   private func row(text: String, @ViewBuilder end: () -> some View) -> some View {

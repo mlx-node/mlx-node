@@ -134,7 +134,7 @@ import { MessageActions } from './arc-x/message-actions/message-actions';
 import { Message } from './arc-x/message/message';
 import { useStaticMotion } from './arc-x/motion/use-static-motion';
 import { NoticeLine, NoticeMore } from './arc-x/notice-line/notice-line';
-import { PictureScope } from './arc-x/picture-strip/picture-strip';
+import { PictureScope, ThreadPictures } from './arc-x/picture-strip/picture-strip';
 import { Placeholder } from './arc-x/placeholder/placeholder';
 import { PlanList } from './arc-x/plan-list/plan-list';
 import { ReasoningBlock } from './arc-x/reasoning-block/reasoning-block';
@@ -167,6 +167,8 @@ import {
   GenericRow,
   groupTime,
   LoginRow,
+  pictureReadOf,
+  PicturesBelowContext,
   TaskLiveContext,
   type TaskLiveSource,
   ThreadConversationContext,
@@ -1121,6 +1123,28 @@ const ToolRunGroup = memo(
     a.rows.every((row, n) => sameToolRow(row, b.rows[n]!)),
 );
 
+/** The pictures the model read in a row or a group of rows, always in view under it. */
+const PicturesRow = memo(
+  function PicturesRow({ rows }: { rows: readonly ToolRowProps[] }): ReactElement {
+    const reads = useMemo(
+      () =>
+        rows.flatMap((row) => {
+          const read = pictureReadOf(row.entry, row.folder);
+          return read === null ? [] : [read];
+        }),
+      [rows],
+    );
+    return (
+      <div className="min-w-0 pt-0.5 pr-2.5 pb-2 pl-8">
+        <ThreadPictures reads={reads} />
+      </div>
+    );
+  },
+  (a, b) =>
+    a.rows.length === b.rows.length &&
+    a.rows.every((row, n) => row.entry === b.rows[n]!.entry && row.folder === b.rows[n]!.folder),
+);
+
 const QuestionEntryRow = memo(function QuestionEntryRow(props: {
   entry: Entry<'tool'>;
   ask: Ask;
@@ -1537,6 +1561,8 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
           <ToolRunGroup key={`tools-${at}`} rows={rows} live={running} active={running && i >= drawn.length} />,
           true,
         );
+      if (rows.some((row) => row.entry.pictures !== undefined && row.entry.pictures.length > 0))
+        push(<PicturesRow key={`pictures-${at}`} rows={rows} />, true);
       continue;
     }
     i += 1;
@@ -1775,7 +1801,9 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     }
     shown.push(
       <RowLookContext.Provider key={`run-${String(first.key)}`} value="flush">
-        <div className="-mx-2.5 grid min-w-0">{run}</div>
+        <PicturesBelowContext.Provider value={true}>
+          <div className="-mx-2.5 grid min-w-0">{run}</div>
+        </PicturesBelowContext.Provider>
       </RowLookContext.Provider>,
     );
   }

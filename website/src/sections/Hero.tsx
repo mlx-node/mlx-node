@@ -6,6 +6,7 @@ import { ChatWindow } from '@/portato/ChatWindow';
 import { ModesFigure } from '@/portato/ModesFigure';
 import { ChatPhone, WorkPhone } from '@/portato/phone/HeroPhones';
 import { WorkWindow } from '@/portato/WorkWindow';
+import { direct, storeAction } from '@/ui/StoreAction';
 import type { ReactNode } from 'react';
 
 import styles from './Hero.module.css';
@@ -33,12 +34,14 @@ export default function Hero({ modes }: { modes: ReactNode }) {
       title="Run local models on your own device"
       description="Portato is a desktop app for chat and coding work, with an iPhone app that uses it from your pocket. Models run in the memory of your own Mac, DGX Spark or RTX Spark. One download has it all, so you need no Node.js and no terminal."
       // Same tab and the same arrow as the closing card's Download for Mac (Arc cta-section opens no new tab).
-      primaryAction={{ label: 'Download for Mac', href: DOWNLOAD }}
-      secondaryAction={{ label: 'Get the iPhone beta', href: TESTFLIGHT, external: true, className: l.iphone }}
-      tertiaryAction={{ label: 'See all builds', href: '#download' }}
+      primaryAction={{ label: 'Download for Mac', href: DOWNLOAD, className: direct }}
+      secondaryAction={storeAction}
+      tertiaryAction={{ label: 'Get the iPhone beta', href: TESTFLIGHT, external: true, className: l.iphone }}
       meta={[
         'macOS 26.2 or newer on Apple Silicon',
-        'Previews for Windows ARM64, Linux arm64 and iPhone',
+        <a className={l.link} href="#download">
+          Previews for Windows ARM64, Linux arm64 and iPhone
+        </a>,
         'Free and open source',
       ]}
       media={

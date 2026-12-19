@@ -215,10 +215,18 @@ export type TranscriptEntry = (
       blocked?: string;
       /**
        * Pictures the call read (`read_file` of a picture, or of a PDF as one picture per page), sizes only: the page
-       * asks the session reader for one picture's bytes when the row opens. `n`: the picture's place among the call's
-       * image blocks, from 0; `bytes`: its decoded size; `page`: the PDF page it shows, from 1.
+       * asks the session reader for one picture's bytes when it shows it. `n`: the picture's place among the call's
+       * image blocks, from 0; `bytes`: its decoded size; `width` and `height`: its pixels, left out when its first bytes
+       * do not say them; `page`: the PDF page it shows, from 1.
        */
-      pictures?: Array<{ n: number; mediaType: string; bytes: number; page?: number }>;
+      pictures?: Array<{
+        n: number;
+        mediaType: string;
+        bytes: number;
+        width?: number;
+        height?: number;
+        page?: number;
+      }>;
       /** A PDF read: how many pages the file has. */
       pdfPages?: number;
       /**
