@@ -124,7 +124,8 @@ outside the six Pro folders.
 
 - `blocks/hero-section/hero-content.tsx`: `HeroContent` takes an optional `tertiaryAction`, a third link in the
   secondary style after `secondaryAction`, and an action takes an optional `className` (the hero's TestFlight link
-  needs both). Without them the hero renders as shipped.
+  needs both) and an optional `icon` before its label (the Microsoft Store link). `meta` takes nodes, not only strings,
+  for the link to all builds. Without them the hero renders as shipped.
 
 - `blocks/site-footer/site-footer.module.css`: one rule added at the end, so a wide footer holds its five link columns
   in one row beside the brand instead of three plus two. Nothing upstream is changed.

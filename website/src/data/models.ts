@@ -173,10 +173,10 @@ export const portatoBuilds: BuildRow[] = [
   },
   {
     system: 'Windows 11 on ARM64 with an NVIDIA RTX Spark GPU',
-    file: 'Setup program (.exe)',
+    file: 'Microsoft Store, or setup program (.exe)',
     status: 'preview',
     notes:
-      'Inference only. Installs for the current user and brings its own CUDA libraries. No in-app update: run the new setup program to update',
+      'Inference only. Brings its own CUDA libraries. The Microsoft Store keeps its copy up to date. The setup program has no update: run the new one',
   },
   {
     system: 'Linux arm64 on NVIDIA DGX Spark',

@@ -44,6 +44,12 @@
   }
 }
 
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
 .list {
   display: grid;
   gap: var(--space-3);

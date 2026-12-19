@@ -7,7 +7,7 @@ description: 'Install Portato, pick a model, and learn Chat, Work and the Contro
 
 **macOS.** You need Apple Silicon and macOS 26.2 or newer. Download the DMG from the [latest release](https://github.com/mlx-node/mlx-node/releases/latest), open it and drag Portato to Applications. The build is signed and notarized.
 
-**Windows.** A preview build for Windows 11 on ARM64 with an NVIDIA RTX Spark GPU is on the same release page. Run the setup program. It installs for the current user and brings its own CUDA libraries. You need an NVIDIA driver of version R615 or newer. The build is for inference only.
+**Windows.** A preview build for Windows 11 (24H2 or newer) on ARM64 with an NVIDIA RTX Spark GPU is in the [Microsoft Store](https://apps.microsoft.com/detail/9NR38V5FCX2N). The same release page also has a setup program, which installs for the current user. Both bring their own CUDA libraries. You need an NVIDIA driver of version R615 or newer. The build is for inference only.
 
 **Linux.** A preview build for NVIDIA DGX Spark (Linux arm64, DGX OS based on Ubuntu 24.04) is on the same release page as a `.deb` file. Install it with `apt`:
 
@@ -215,7 +215,7 @@ The Mac app checks for a new version at launch and every 6 hours and downloads i
 
 The Linux build checks on the same schedule but installs nothing. When a new version is out, the menu shows a **Download Portato** item with the version number, which opens the release page. Install the new `.deb` over the old one with the same `apt` command.
 
-The Windows build does not check for updates. Download and run the new setup program.
+On Windows, the Microsoft Store updates the copy that you installed from it. The setup program does not check for updates: download and run the new one.
 
 The agent has its own update items in the same menu.
 

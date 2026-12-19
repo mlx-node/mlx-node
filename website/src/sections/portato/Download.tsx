@@ -5,6 +5,7 @@ import { portatoBuilds, statusLabel, type SupportStatus } from '@/data/models';
 import { FactTable, type FactColumn } from '@/ui/FactTable';
 import { JoinedCells, type JoinedCell } from '@/ui/JoinedCells';
 import { SectionHeader } from '@/ui/SectionHeader';
+import { direct, storeAction } from '@/ui/StoreAction';
 import { TermList, type Term } from '@/ui/TermList';
 import type { ReactNode } from 'react';
 
@@ -13,7 +14,7 @@ import styles from './portato.module.css';
 
 const COLUMNS: FactColumn[] = [
   { key: 'system', label: 'System' },
-  { key: 'file', label: 'File on the release page', nowrap: true },
+  { key: 'file', label: 'Install from', nowrap: true },
   { key: 'status', label: 'Status' },
   { key: 'notes', label: 'Notes' },
 ];
@@ -80,9 +81,9 @@ const badge = (status: SupportStatus) => (
 
 /**
  * The builds, then what the one download holds and how other tools use its engine. Every download link is the latest
- * release page, never a file: file names carry a version (O14). The table names the kind of file only. `command` is the
- * island the page passes in: the Claude Code command with its Copy button. `in-the-box`, `menu-bar-title` and
- * `places-title` are ids that links from elsewhere use.
+ * release page or the Microsoft Store, never a file: file names carry a version (O14). The table names the kind of file
+ * only. `command` is the island the page passes in: the Claude Code command with its Copy button. `in-the-box`,
+ * `menu-bar-title` and `places-title` are ids that links from elsewhere use.
  */
 export default function Download({ command }: { command: ReactNode }) {
   return (
@@ -93,13 +94,16 @@ export default function Download({ command }: { command: ReactNode }) {
           title="Download Portato"
           inline
           mark={<img className={styles.icon} src="/portato-icon.png" width={64} height={64} alt="" decoding="async" />}
-          lead="Builds are on GitHub Releases. The Mac build is the main one. The Windows and Linux builds are previews for two NVIDIA machines. Pick the file for your system on the release page."
+          lead="Builds are on GitHub Releases, and the Windows build is also in the Microsoft Store. The Mac build is the main one. The Windows and Linux builds are previews for two NVIDIA machines."
         >
-          <ActionLink
-            className={styles.action}
-            kind="primary"
-            action={{ label: 'Open the latest release', href: RELEASE, external: true }}
-          />
+          <div className={styles.actions}>
+            <ActionLink
+              className={direct}
+              kind="primary"
+              action={{ label: 'Open the latest release', href: RELEASE, external: true }}
+            />
+            <ActionLink kind="secondary" action={storeAction} />
+          </div>
         </SectionHeader>
         <div className={styles.stack}>
           <div className={styles.block}>
