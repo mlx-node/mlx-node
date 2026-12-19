@@ -105,6 +105,18 @@ export function skillBody(markdown: string): string {
   return text.slice(at);
 }
 
+/**
+ * What the model does while a workflow it started runs. Workflow helpers read these rules too, so each line speaks
+ * only to the agent that started one.
+ */
+export const WORKFLOW_RULES = [
+  'A workflow you start runs in the background for a while, often many minutes. Its report arrives by itself.',
+  '- While it runs, you can do other work the request needs. Do not do work the workflow already covers: do not',
+  '  research the same question or read the same sources yourself, also not to cross-check its report early.',
+  '- If there is nothing else to do, wait for the report. To wait, say in one short line what is running and end your',
+  '  turn. The report starts your next turn, and you give the full answer then.',
+].join('\n');
+
 export const WORK_RULES = [
   'This session runs inside the Portato app on a local model.',
   '',
@@ -118,6 +130,9 @@ export const WORK_RULES = [
   '## PDF files',
   PDF_RULES,
   PDF_TOOL_RULES,
+  '',
+  '## Workflows',
+  WORKFLOW_RULES,
   '',
   '## Subagents',
   'The user sees each subagent in the app and can stop it or send it a message.',
