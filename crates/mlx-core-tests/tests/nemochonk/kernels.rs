@@ -5115,6 +5115,22 @@ fn mxfp4_moe_out_of_range_expert_ids_metal_and_fallback() {
             )
             .unwrap(),
         );
+        let pf_metal_clean = eval_f32(
+            &mxfp4_moe_prefill(
+                &z_bf16,
+                &w1_q,
+                &w1_s,
+                &w2_q,
+                &w2_s,
+                &idx_clean,
+                &wt_clean,
+                &norm_w,
+                clamp_scale,
+                norm_eps,
+                true,
+            )
+            .unwrap(),
+        );
         let dec_fb_clean = eval_f32(
             &mxfp4_moe_decode(
                 &z_f32,
@@ -5220,10 +5236,29 @@ fn mxfp4_moe_out_of_range_expert_ids_metal_and_fallback() {
                 "T=1 ({label}) Metal decode OOB vs clean routes must be bit-exact"
             );
             assert_eq!(
-                max_abs_err(&dec_metal, &pf_metal),
+                max_abs_err(&pf_metal, &pf_metal_clean),
                 0.0,
-                "T=1 ({label}) Metal decode vs prefill mismatch"
+                "T=1 ({label}) Metal prefill OOB vs clean routes must be bit-exact"
             );
+            // `mxfp4_moe_prefill` only takes the AOT Metal C3c cold-GEMV path on
+            // Apple10/NAX GPUs; off NAX (M1–M4, Paravirtual CI) it intentionally
+            // falls back to MLX `gather_qmm` + `rms_norm`, which can differ by 1
+            // BF16 ULP from the C3a T=1 Metal decode kernel.
+            if metal_kernels_available() && unsafe { sys::mlx_metal_is_nax_available() } {
+                assert_eq!(
+                    max_abs_err(&dec_metal, &pf_metal),
+                    0.0,
+                    "T=1 ({label}) Metal decode vs prefill mismatch"
+                );
+            } else {
+                assert_bf16_pair_within_ulps(
+                    &dec_metal,
+                    &pf_metal,
+                    1,
+                    1e-3,
+                    &format!("T=1 ({label}) Metal decode vs non-NAX prefill fallback"),
+                );
+            }
             assert_eq!(
                 max_abs_err(&dec_fb, &dec_fb_clean),
                 0.0,
@@ -5240,6 +5275,13 @@ fn mxfp4_moe_out_of_range_expert_ids_metal_and_fallback() {
                 1,
                 1e-3,
                 &format!("T=1 Metal vs FP64 ({label})"),
+            );
+            assert_bf16_pair_within_ulps(
+                &pf_metal,
+                &ref_fp64,
+                1,
+                1e-3,
+                &format!("T=1 prefill Metal vs FP64 ({label})"),
             );
             assert_bf16_pair_within_ulps(
                 &dec_fb,

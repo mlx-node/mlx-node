@@ -8816,8 +8816,23 @@ async fn test_41_ssd_backed_state_eviction_extent_shrink_and_ssd_restore_parity(
             ScheduledPrefixAdmission::Ready(p) => p,
             _ => panic!("expected Ready"),
         };
+        // Prefill across the same `[0..replay_row]` + `[replay_row..len]` chunk
+        // boundary that `inner` publishes and restores at so non-NAX GPUs (where
+        // MLX `steel_gemm_splitk_axpby` split-K partitions and the prefill MoE
+        // fallback depend on chunk length) compare identical reduction shapes.
+        let _ = reference
+            .run_scheduled_prefill_slice(1, &prompt_a, &pref, 0, replay_row, stream, true)
+            .unwrap();
         let logits = reference
-            .run_scheduled_prefill_slice(1, &prompt_a, &pref, 0, prompt_a.len(), stream, true)
+            .run_scheduled_prefill_slice(
+                1,
+                &prompt_a,
+                &pref,
+                replay_row,
+                prompt_a.len(),
+                stream,
+                false,
+            )
             .unwrap()
             .expect("ref logits");
         let mut out = vec![argmax_row_logits(&logits, 0, vocab)];
@@ -9607,8 +9622,15 @@ async fn test_44_ssd_restore_governor_admission_and_materialize_fault_preserves_
             ScheduledPrefixAdmission::Ready(p) => p,
             _ => panic!("expected Ready"),
         };
+        // Prefill across the same `[0..replay_row]` + `[replay_row..len]` chunk
+        // boundary that `inner` publishes and restores at so non-NAX GPUs (where
+        // MLX `steel_gemm_splitk_axpby` split-K partitions and the prefill MoE
+        // fallback depend on chunk length) compare identical reduction shapes.
+        let _ = reference
+            .run_scheduled_prefill_slice(1, &prompt, &pref, 0, replay_row, stream, true)
+            .unwrap();
         let logits = reference
-            .run_scheduled_prefill_slice(1, &prompt, &pref, 0, prompt.len(), stream, true)
+            .run_scheduled_prefill_slice(1, &prompt, &pref, replay_row, prompt.len(), stream, false)
             .unwrap()
             .expect("ref logits");
         let mut out = vec![argmax_row_logits(&logits, 0, vocab)];
