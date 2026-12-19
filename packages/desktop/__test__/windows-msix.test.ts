@@ -25,6 +25,7 @@ import {
 } from '../scripts/windows-msix.js';
 import {
   WINDOWS_ADDON,
+  WINDOWS_AGENT_FILES,
   WINDOWS_APP_RUNTIME_DIRS,
   WINDOWS_APP_RUNTIME_FILES,
   WINDOWS_NVRTC_RUNTIME_HEADERS,
@@ -207,6 +208,7 @@ describe('MSIX entry verification', () => {
     ...WINDOWS_NVRTC_RUNTIME_HEADERS.map((header) => `app/resources/native/include/${header}`),
     'app/resources/www/index.html',
     ...runtimeFiles.map((file) => `app/resources/native/${file}`),
+    ...WINDOWS_AGENT_FILES.map((file) => `app/resources/native/${file}`),
   ];
   const completeEntries = rawCompleteEntries.map(encodeMsixPartName);
 
@@ -252,12 +254,16 @@ describe('MSIX entry verification', () => {
   it('reports every missing manifest, PRI, asset, app, or native entry', () => {
     const pruned = completeEntries.filter(
       (entry) =>
-        entry !== 'resources.pri' && entry !== 'Assets/StoreLogo.png' && entry !== 'app/resources/native/openblas.dll',
+        entry !== 'resources.pri' &&
+        entry !== 'Assets/StoreLogo.png' &&
+        entry !== 'app/resources/native/openblas.dll' &&
+        entry !== 'app/resources/native/mlx-agent.exe',
     );
     expect(missingWindowsMsixEntries(pruned, runtimeFiles, [])).toEqual([
       'resources.pri',
       'Assets/StoreLogo.png',
       'app/resources/native/openblas.dll',
+      'app/resources/native/mlx-agent.exe',
     ]);
   });
 
@@ -489,7 +495,7 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
       writeFixture(`Portato-win32-arm64/resources/native/include/${header}`, '// header');
     }
     writeFixture('Portato-win32-arm64/resources/www/index.html', '<!doctype html>');
-    for (const file of runtimeFiles) {
+    for (const file of [...runtimeFiles, ...WINDOWS_AGENT_FILES]) {
       writeFixture(`Portato-win32-arm64/resources/native/${file}`, file);
     }
     for (const asset of REQUIRED_MSIX_ASSETS) {
@@ -547,7 +553,7 @@ describe.runIf(hasWindowsSdkTools())('MSIX end-to-end packaging with Windows SDK
       writeFixture(`Portato-win32-arm64/resources/native/include/${header}`, '// header');
     }
     writeFixture('Portato-win32-arm64/resources/www/index.html', '<!doctype html>');
-    for (const file of runtimeFiles) {
+    for (const file of [...runtimeFiles, ...WINDOWS_AGENT_FILES]) {
       writeFixture(`Portato-win32-arm64/resources/native/${file}`, file);
     }
 

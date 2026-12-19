@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { agentBinName, MLX_AGENT_MIN_RELEASE } from '@mlx-node/agent/binary';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { PayloadError } from '../scripts/payload.js';
 import {
@@ -12,6 +13,7 @@ import {
   readPackagedWindowsApp,
   selectWindowsRuntimeFiles,
   WINDOWS_ADDON,
+  WINDOWS_AGENT_FILES,
   WINDOWS_APP_RUNTIME_DIRS,
   WINDOWS_APP_RUNTIME_FILES,
   WINDOWS_NVRTC_RUNTIME_HEADERS,
@@ -57,6 +59,8 @@ describe('packaged Windows app', () => {
     write('resources/app/package.json', JSON.stringify({ version: '0.0.21' }));
     for (const relPath of pdfjsSampleFiles) write(`resources/app/${relPath}`, relPath);
     for (const name of runtimeNames) write(`resources/native/${name}`, name);
+    write('resources/native/mlx-agent.exe');
+    write('resources/native/mlx-agent.exe.tag', MLX_AGENT_MIN_RELEASE);
     // The real nvrtc64_130_0.dll names the builtins DLL it loads.
     write('resources/native/nvrtc64_130_0.dll', 'MZ nvrtc-builtins64_134.dll\0 nvrtcInstallBundledHeaders\0');
     for (const header of WINDOWS_NVRTC_RUNTIME_HEADERS) write(`resources/native/include/${header}`);
@@ -85,6 +89,28 @@ describe('packaged Windows app', () => {
     write('Portato.exe');
     rmSync(join(app, 'resources/native/cudnn_ops64_9.dll'));
     expect(() => readPackagedWindowsApp(app)).toThrow(/cudnn_ops64_9\.dll/);
+  });
+
+  it.each(WINDOWS_AGENT_FILES)('rejects a package whose bundled agent file %s is missing or empty', (file) => {
+    write(`resources/native/${file}`, '');
+    expect(() => readPackagedWindowsApp(app)).toThrow(file);
+    rmSync(join(app, 'resources/native', file));
+    expect(() => readPackagedWindowsApp(app)).toThrow(PayloadError);
+    expect(() => readPackagedWindowsApp(app)).toThrow(file);
+  });
+
+  it.each(['mlx-agent-v0.5.1', 'v99.0.0', ' \n'])('rejects a bundled agent with the tag %j', (tag) => {
+    write('resources/native/mlx-agent.exe.tag', tag);
+    expect(() => readPackagedWindowsApp(app)).toThrow(MLX_AGENT_MIN_RELEASE);
+  });
+
+  it('names the agent as the app looks for it on Windows', () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    try {
+      expect(WINDOWS_AGENT_FILES).toEqual([agentBinName(), `${agentBinName()}.tag`]);
+    } finally {
+      platform.mockRestore();
+    }
   });
 
   it('ships only MLX header trees and the two CUDA runtime headers, so no toolkit header shadows NVRTC', () => {

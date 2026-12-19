@@ -67,6 +67,16 @@ describe('desktop-release.yml', () => {
     expect(jobBlock('publish')).toContain('--linux-deb "$LINUX_DEB" --linux-manifest "$LINUX_MANIFEST"');
   });
 
+  it('fetches the agent before it packages each platform', () => {
+    for (const [job, step] of PACKAGE_STEPS) {
+      const block = jobBlock(job);
+      expect(stepBlock(block, 'Fetch prebuilt mlx-agent')).toContain(
+        'run: yarn oxnode packages/desktop/scripts/fetch-agent.ts',
+      );
+      expect(block.indexOf('- name: Fetch prebuilt mlx-agent')).toBeLessThan(block.indexOf(`- name: ${step}`));
+    }
+  });
+
   it.each(['linux', 'linux-smoke'])('keeps %s free of the release environment and its secrets', (name) => {
     const block = jobBlock(name);
     expect(needsOf(name)).not.toContain('windows');
