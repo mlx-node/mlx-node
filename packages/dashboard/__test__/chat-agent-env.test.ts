@@ -41,6 +41,7 @@ import {
   WORK_GUARD_WIN_COMMAND,
   WORK_GUARD_WIN_SCRIPT,
   WORK_RULES,
+  WORKFLOW_RULES,
   WORK_WEB_GUARD_FLAG,
   WORK_WEB_GUARD_MATCHER,
   WORK_WEB_GUARD_POSIX_COMMAND,
@@ -927,16 +928,26 @@ describe('session contract', () => {
       '- Answer from the report and name pages as (p. N). Say which pages were not read. To look closer, call the tool',
       '  again with a narrower "pages".',
     ]);
-    const headings = ['## Working rules', '## PDF files', '## Subagents'].map((h) => WORK_RULES.indexOf(`\n${h}\n`));
+    const headings = ['## Working rules', '## PDF files', '## Workflows', '## Subagents'].map((h) =>
+      WORK_RULES.indexOf(`\n${h}\n`),
+    );
     expect(headings.every((i) => i > 0)).toBe(true);
-    expect(headings[0]! < headings[1]! && headings[1]! < headings[2]!).toBe(true);
+    expect(headings).toEqual(headings.toSorted((a, b) => a - b));
     expect(WORK_RULES).not.toContain('## Web & secrets');
-    const lines = WORK_RULES.indexOf(`\n## PDF files\n${PDF_RULES}\n${PDF_TOOL_RULES}\n\n## Subagents\n`);
+    const lines = WORK_RULES.indexOf(`\n## PDF files\n${PDF_RULES}\n${PDF_TOOL_RULES}\n\n## Workflows\n`);
     expect(lines).toBeGreaterThan(0);
     expect(CHAT_PROMPT_HEAD.includes('read-pdf')).toBe(false);
     expect(CHAT_PROMPT_HEAD.split('\n')[2]).toBe(
       'You have no shell and no file access. Never say you ran a command or read a file.',
     );
+  });
+
+  // Mutations: the block left out of Work; the line on duplicate work or the line on how to wait dropped → red.
+  it('Work tells the model not to repeat a running workflow, and how to wait for its report', () => {
+    expect(WORK_RULES).toContain(`\n## Workflows\n${WORKFLOW_RULES}\n\n## Subagents\n`);
+    expect(WORKFLOW_RULES).toContain('Do not do work the workflow already covers');
+    expect(WORKFLOW_RULES).toContain('To wait, say in one short line what is running and end your');
+    expect(CHAT_PROMPT_HEAD.includes('workflow')).toBe(false);
   });
 
   it('builds a clean isolated Chat environment on Windows without SHELL or leaked parent vars', () => {

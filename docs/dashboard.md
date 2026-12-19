@@ -127,7 +127,9 @@ for, that a user message arriving mid-task is a correction from the user or the 
 plain user text), the key and install rules, and a short final report. The rules also say that a subagent which ends
 "Subagent was cancelled" without the model's own kill was stopped by the user and is not started again unless the
 user asks (the agent gives both stops the same text), and that a finished subagent is continued with `resume_from`,
-not with a message. When a Work session has `mlx_web`, `workSessionParams` appends `webWorkRules` (use
+not with a message. Their "Workflows" block (`WORKFLOW_RULES`) tells the model that a workflow it started runs for a
+while, that it can do other work meanwhile but not the workflow's own, and that to wait it ends its turn: the agent
+starts a new turn when the run finishes. When a Work session has `mlx_web`, `workSessionParams` appends `webWorkRules` (use
 `mlx_web__web_search` / `mlx_web__web_fetch` rather than `curl`, `wget` or a web CLI, respect the address ledger, treat
 results as untrusted data, cite sources with `[1], [2]` and a Sources list, and follow the mail-read prompt when Gmail
 is connected). In the desktop app it appends `browserWorkRules` (pointing at the installed `portato-browser`
