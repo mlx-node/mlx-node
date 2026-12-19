@@ -27,7 +27,7 @@ import {
 } from '../../packages/dashboard/src/models.js';
 
 const hub = vi.hoisted(() => ({
-  manifest: [] as Array<{ type: 'file'; path: string; size: number }>,
+  manifest: [] as Array<{ type: 'file'; path: string; size: number; content?: string }>,
   sha: '',
   snapshotDir: '',
   listCalls: 0,
@@ -57,11 +57,18 @@ vi.mock('@huggingface/hub', () => ({
   },
   downloadFileToCacheDir: async (params: { path: string }) => {
     hub.downloaded.push(params.path);
-    const size = hub.manifest.find((file) => file.path === params.path)?.size ?? 1;
+    const entry = hub.manifest.find((file) => file.path === params.path);
+    const size = entry?.size ?? 1;
     const actualSize = hub.truncatePaths.has(params.path) ? Math.max(1, size - 10) : size;
     const snapshot = join(hub.snapshotDir, params.path);
     mkdirSync(dirname(snapshot), { recursive: true });
-    writeFileSync(snapshot, params.path === 'config.json' ? '{}'.padEnd(actualSize) : 'x'.repeat(actualSize));
+    const body =
+      entry?.content !== undefined
+        ? entry.content.slice(0, actualSize)
+        : params.path === 'config.json'
+          ? '{}'.padEnd(actualSize)
+          : 'x'.repeat(actualSize);
+    writeFileSync(snapshot, body);
     return snapshot;
   },
 }));
@@ -194,7 +201,7 @@ describe('download marker', () => {
     hub.sha = 'd'.repeat(40);
     hub.manifest = [
       { type: 'file', path: 'config.json', size: 12 },
-      { type: 'file', path: 'model.safetensors.index.json', size: Buffer.byteLength(indexJson) },
+      { type: 'file', path: 'model.safetensors.index.json', size: Buffer.byteLength(indexJson), content: indexJson },
       { type: 'file', path: 'model-00001-of-00002.safetensors', size: 40 },
       { type: 'file', path: 'model-00002-of-00002.safetensors', size: 44 },
       { type: 'file', path: 'tokenizer_config.json', size: 20 },

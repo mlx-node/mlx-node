@@ -384,9 +384,269 @@ describe('Engine page', () => {
     expect(label?.getAttribute('tabindex')).toBe('0');
     act(() => (label as HTMLElement).focus());
     await waitFor(
-      () => document.body.textContent?.includes('Most MLX memory is in Metal and is not counted here.') === true,
+      () =>
+        document.body.textContent?.includes(
+          'Overlaps with MLX active and KV cache pool rather than adding to them.',
+        ) === true,
       2000,
     );
+  });
+
+  it('renders KV cache pool in SplitBar, distinct MLX peak and Peak footprint, Physical footprint, and ticker, plus legacy fallback', async () => {
+    const page = await mountEngine();
+
+    // 1. kvPool > 0 with physFootprint and peakPhysFootprint:
+    //    - SplitBar includes KV cache pool segment + Peak footprint threshold
+    //    - MLX peak and Peak footprint are shown as distinct monotonic rows
+    //    - Physical footprint row is shown; Block pool capacity is omitted
+    //    - Top ticker Meter uses active + kvPool
+    await push(
+      live({
+        processes: [
+          process({
+            mem: {
+              active: 12 * GIB,
+              peak: 14 * GIB,
+              cache: 2 * GIB,
+              kvPool: 16 * GIB,
+              wiredLimit: 64 * GIB,
+              rss: 8 * GIB,
+              physFootprint: 31 * GIB,
+              peakPhysFootprint: 34 * GIB,
+            },
+          }),
+        ],
+      }),
+      (text) => text.includes('KV cache pool'),
+    );
+    const memoryBar = (): HTMLElement | null => page.container.querySelector('[role="img"][aria-label^="MLX memory:"]');
+    const barLabel = memoryBar()?.getAttribute('aria-label') ?? '';
+    expect(barLabel).toContain('MLX active 12.0 GB');
+    expect(barLabel).toContain('KV cache pool 16.0 GB');
+    expect(barLabel).toContain('MLX cache (reusable) 2.0 GB');
+    const peakFootprintMarker = page.container.querySelector('[title="Peak footprint"]') as HTMLElement | null;
+    expect(peakFootprintMarker?.style.left).toBe(`${String((34 / 64) * 100)}%`);
+    expect(page.container.querySelector('[title="MLX peak"]')).toBeNull();
+    const rows = keyValueRows(page.container, 'Memory');
+    expect(rows.get('MLX peak')).toBe('14.0 GBhighest since start');
+    expect(rows.get('Peak footprint')).toBe('34.0 GBhighest since start');
+    expect(rows.get('Physical footprint')).toBe('31.0 GB');
+    expect(rows.has('Block pool capacity')).toBe(false);
+    expect(statValue(page.container, 'MLX memory')).toBe('28.0 GB');
+    const memDetailsBtn = byRole(page.container, 'button', 'MLX memory details');
+    expect(memDetailsBtn).not.toBeNull();
+    act(() => memDetailsBtn!.click());
+    await waitFor(() => byRole(page.container, 'meter', 'MLX memory against the wired limit') !== null, 2000);
+    expect(
+      byRole(page.container, 'meter', 'MLX memory against the wired limit')?.getAttribute('aria-valuetext'),
+    ).toContain('28.0 GB');
+    expect(keyValueRows(page.container, 'MLX memory facts').get('KV cache pool')).toBe('16.0 GB');
+    // MLX peak tooltip explains it excludes the paged KV cache pool.
+    const mlxPeakLabel = [...page.container.querySelectorAll('dl[aria-label="Memory"] dt span')].find(
+      (node) => node.textContent === 'MLX peak',
+    );
+    expect(mlxPeakLabel).toBeDefined();
+    act(() => (mlxPeakLabel as HTMLElement).focus());
+    await waitFor(() => document.body.textContent?.includes('Excludes the paged KV cache pool.') === true, 2000);
+
+    // 2. kvPool === 0 without peakPhysFootprint: no KV cache pool segment, threshold uses MLX peak, Block pool capacity stays omitted, ticker uses active.
+    await push(
+      live({
+        processes: [
+          process({
+            mem: {
+              active: 12 * GIB,
+              peak: 15 * GIB,
+              cache: 2 * GIB,
+              kvPool: 0,
+              wiredLimit: 64 * GIB,
+              rss: 8 * GIB,
+            },
+          }),
+        ],
+      }),
+      () => keyValueRows(page.container, 'Memory').get('MLX peak') === '15.0 GBhighest since start',
+    );
+    expect(memoryBar()?.getAttribute('aria-label')).not.toContain('KV cache pool');
+    expect((page.container.querySelector('[title="MLX peak"]') as HTMLElement | null)?.style.left).toBe(
+      `${String((15 / 64) * 100)}%`,
+    );
+    expect(page.container.querySelector('[title="Peak footprint"]')).toBeNull();
+    expect(keyValueRows(page.container, 'Memory').has('Peak footprint')).toBe(false);
+    expect(keyValueRows(page.container, 'Memory').has('Physical footprint')).toBe(false);
+    expect(keyValueRows(page.container, 'Memory').has('Block pool capacity')).toBe(false);
+    expect(statValue(page.container, 'MLX memory')).toBe('12.0 GB');
+    act(() => byRole(page.container, 'button', 'MLX memory details')?.click());
+    await waitFor(() =>
+      (
+        byRole(page.container, 'meter', 'MLX memory against the wired limit')?.getAttribute('aria-valuetext') ?? ''
+      ).includes('12.0 GB'),
+    );
+    expect(keyValueRows(page.container, 'MLX memory facts').has('KV cache pool')).toBe(false);
+
+    // 3. Legacy snapshot (kvPool === undefined, peakPhysFootprint === undefined): no KV cache pool segment, MLX peak used, Block pool capacity fallback shown.
+    await push(
+      live({
+        processes: [
+          process({
+            mem: {
+              active: 18 * GIB,
+              peak: 21 * GIB,
+              cache: 2 * GIB,
+              wiredLimit: 30 * GIB,
+              rss: 1.2 * GIB,
+            },
+          }),
+        ],
+      }),
+      () => keyValueRows(page.container, 'Memory').has('Block pool capacity'),
+    );
+    expect(memoryBar()?.getAttribute('aria-label')).not.toContain('KV cache pool');
+    expect((page.container.querySelector('[title="MLX peak"]') as HTMLElement | null)?.style.left).toBe(
+      `${String((21 / 30) * 100)}%`,
+    );
+    expect(page.container.querySelector('[title="Peak footprint"]')).toBeNull();
+    const legacyRows = keyValueRows(page.container, 'Memory');
+    expect(legacyRows.get('MLX peak')).toBe('21.0 GBhighest since start');
+    expect(legacyRows.has('Peak footprint')).toBe(false);
+    expect(legacyRows.has('Physical footprint')).toBe(false);
+    expect(statValue(page.container, 'MLX memory')).toBe('18.0 GB');
+  });
+
+  it('keeps MLX peak strictly monotonic when kvPool shrinks or unloads without peakPhysFootprint', async () => {
+    const page = await mountEngine();
+    const memoryBar = (): HTMLElement | null => page.container.querySelector('[role="img"][aria-label^="MLX memory:"]');
+
+    const states: Array<{ kvPool: number; expectedTicker: string; barPredicate: (label: string) => boolean }> = [
+      { kvPool: 16 * GIB, expectedTicker: '28.0 GB', barPredicate: (label) => label.includes('KV cache pool 16.0 GB') },
+      { kvPool: 4 * GIB, expectedTicker: '16.0 GB', barPredicate: (label) => label.includes('KV cache pool 4.0 GB') },
+      { kvPool: 0, expectedTicker: '12.0 GB', barPredicate: (label) => !label.includes('KV cache pool') },
+    ];
+
+    for (const state of states) {
+      await push(
+        live({
+          processes: [
+            process({
+              mem: {
+                active: 12 * GIB,
+                peak: 14 * GIB,
+                cache: 2 * GIB,
+                kvPool: state.kvPool,
+                wiredLimit: 64 * GIB,
+                rss: 8 * GIB,
+              },
+            }),
+          ],
+        }),
+        () => state.barPredicate(memoryBar()?.getAttribute('aria-label') ?? ''),
+      );
+      expect(statValue(page.container, 'MLX memory')).toBe(state.expectedTicker);
+      // Peak must never mix in current kvPool (which would fall 28 GB -> 16 GB -> 14 GB).
+      const rows = keyValueRows(page.container, 'Memory');
+      expect(rows.get('MLX peak')).toBe('14.0 GBhighest since start');
+      expect(rows.has('Peak footprint')).toBe(false);
+      expect((page.container.querySelector('[title="MLX peak"]') as HTMLElement | null)?.style.left).toBe(
+        `${String((14 / 64) * 100)}%`,
+      );
+      expect(page.container.querySelector('[title="Peak footprint"]')).toBeNull();
+    }
+  });
+
+  it('keeps Peak footprint threshold and distinct MLX peak when kvPool shrinks or unloads', async () => {
+    const page = await mountEngine();
+    const memoryBar = (): HTMLElement | null => page.container.querySelector('[role="img"][aria-label^="MLX memory:"]');
+
+    const states: Array<{
+      kvPool: number;
+      physFootprint: number;
+      expectedFootprint: string;
+      barPredicate: (label: string) => boolean;
+    }> = [
+      {
+        kvPool: 16 * GIB,
+        physFootprint: 31 * GIB,
+        expectedFootprint: '31.0 GB',
+        barPredicate: (label) => label.includes('KV cache pool 16.0 GB'),
+      },
+      {
+        kvPool: 4 * GIB,
+        physFootprint: 19 * GIB,
+        expectedFootprint: '19.0 GB',
+        barPredicate: (label) => label.includes('KV cache pool 4.0 GB'),
+      },
+      {
+        kvPool: 0,
+        physFootprint: 15 * GIB,
+        expectedFootprint: '15.0 GB',
+        barPredicate: (label) => !label.includes('KV cache pool'),
+      },
+    ];
+
+    for (const state of states) {
+      await push(
+        live({
+          processes: [
+            process({
+              mem: {
+                active: 12 * GIB,
+                peak: 14 * GIB,
+                cache: 2 * GIB,
+                kvPool: state.kvPool,
+                wiredLimit: 96 * GIB,
+                rss: 8 * GIB,
+                physFootprint: state.physFootprint,
+                peakPhysFootprint: 80 * GIB,
+              },
+            }),
+          ],
+        }),
+        () => state.barPredicate(memoryBar()?.getAttribute('aria-label') ?? ''),
+      );
+      // Threshold stays Peak footprint at 80 GiB across shrink and full unload (never flips to MLX peak).
+      expect((page.container.querySelector('[title="Peak footprint"]') as HTMLElement | null)?.style.left).toBe(
+        `${String((80 / 96) * 100)}%`,
+      );
+      expect(page.container.querySelector('[title="MLX peak"]')).toBeNull();
+      const rows = keyValueRows(page.container, 'Memory');
+      expect(rows.get('Peak footprint')).toBe('80.0 GBhighest since start');
+      expect(rows.get('MLX peak')).toBe('14.0 GBhighest since start');
+      expect(rows.get('Physical footprint')).toBe(state.expectedFootprint);
+    }
+  });
+
+  it('shows KV cache pool line in History Memory over time only when any bucket has memKvPoolAvg > 0', async () => {
+    const base = runtimeSeries();
+    const withKv: RuntimeSeries = {
+      ...base,
+      points: [{ ...base.points[0], memKvPoolAvg: 12 * GIB }],
+    };
+    const page = await mountEngine('/engine', { '/runtime/series': withKv });
+    await push(live(), (text) => text.includes('Memory over time'));
+    await waitFor(() => {
+      const figure = byRole(page.container, 'figure', 'Memory over time');
+      return (figure?.textContent ?? '').includes('KV cache pool');
+    });
+    const rows = chartTable(page.container, 'Memory over time');
+    const filled = rows.find((row) => row[1] !== 'no data');
+    expect(filled?.slice(1)).toEqual(['18', '12', '2', '30']);
+
+    mounted?.unmount();
+    mounted = undefined;
+    api?.();
+    api = undefined;
+
+    // When memKvPoolAvg is 0 across all buckets, omit the KV cache pool line.
+    const zeroKv: RuntimeSeries = {
+      ...base,
+      points: [{ ...base.points[0], memKvPoolAvg: 0 }],
+    };
+    const pageZero = await mountEngine('/engine', { '/runtime/series': zeroKv });
+    await push(live(), (text) => text.includes('Memory over time'));
+    const zeroRows = chartTable(pageZero.container, 'Memory over time');
+    const zeroFilled = zeroRows.find((row) => row[1] !== 'no data');
+    expect(zeroFilled?.slice(1)).toEqual(['18', '2', '30']);
+    expect(byRole(pageZero.container, 'figure', 'Memory over time')?.textContent).not.toContain('KV cache pool');
   });
 
   it('holds the pool region in its loading state, then its error state, never the empty one', async () => {

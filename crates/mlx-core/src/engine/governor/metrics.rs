@@ -34,6 +34,8 @@ pub struct PassWork {
     pub decode: bool,
     /// The step's prefill-phase wall.
     pub prefill_seconds: f64,
+    /// The step's decode-phase wall.
+    pub decode_seconds: f64,
 }
 
 impl PassWork {
@@ -50,6 +52,63 @@ impl PassWork {
             return Some(TtftPart::Decode);
         }
         (!self.prefill.is_empty()).then_some(TtftPart::OtherPrefill)
+    }
+
+    /// Split `seconds` into up to two `(duration, part)` attributions for
+    /// `request` (`claim_waits` when the request's ledger claim waited).
+    ///
+    /// When a single pass ran both a decode phase and a prefill phase with
+    /// positive measured walls, the pass is attributed in execution order:
+    /// first the decode sub-interval, then the prefill sub-interval,
+    /// conserving `seconds` (scaling proportionally if `decode_seconds +
+    /// prefill_seconds > seconds`, and folding any overhead remainder into
+    /// the longer phase). Otherwise all `seconds` go to [`Self::holder_of`].
+    pub fn split_holds(
+        &self,
+        seconds: f64,
+        request: Option<SeqId>,
+        claim_waits: bool,
+    ) -> [(f64, Option<TtftPart>); 2] {
+        let total = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let decode_s = if self.decode_seconds.is_finite() {
+            self.decode_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let prefill_s = if self.prefill_seconds.is_finite() {
+            self.prefill_seconds.max(0.0)
+        } else {
+            0.0
+        };
+        if self.decode && !self.prefill.is_empty() && prefill_s > 0.0 && total > 0.0 {
+            let measured = decode_s + prefill_s;
+            let (decode_part_s, prefill_part_s) = if measured > total {
+                let d = total * (decode_s / measured);
+                (d, (total - d).max(0.0))
+            } else if prefill_s >= decode_s {
+                (decode_s, (total - decode_s).max(0.0))
+            } else {
+                ((total - prefill_s).max(0.0), prefill_s)
+            };
+            let decode_part = if claim_waits {
+                Some(TtftPart::ClaimWait)
+            } else {
+                Some(TtftPart::Decode)
+            };
+            let prefill_part = if request.is_some_and(|id| self.prefill.contains(&id)) {
+                Some(TtftPart::OwnPrefill)
+            } else if claim_waits {
+                Some(TtftPart::ClaimWait)
+            } else {
+                Some(TtftPart::OtherPrefill)
+            };
+            return [(decode_part_s, decode_part), (prefill_part_s, prefill_part)];
+        }
+        [(total, self.holder_of(request, claim_waits)), (0.0, None)]
     }
 
     /// The prefill units' time `lane` waited through without a row in them

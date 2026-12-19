@@ -26,6 +26,7 @@ pub mod coerce;
 pub mod inkling;
 mod lfm2;
 mod markup;
+pub mod mistral;
 mod reasoning;
 
 use chatml::classify_and_parse_tool_call;

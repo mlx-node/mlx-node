@@ -1304,6 +1304,7 @@ export class ChatService {
       permissionMode: 'ask',
       ...(rules > 0 ? { neverRules: rules } : {}),
       ...(thinking === undefined ? {} : { thinking }),
+      ...(input.perfMetrics === true ? { perfMetrics: true } : {}),
     });
     conversation.marksLoaded = true;
     conversation.seed([], [], null);
@@ -1318,6 +1319,14 @@ export class ChatService {
         : null;
     if (input.draft !== undefined) this.scheduleState();
     if (grant !== null) await this.applyDraft(conversation, grant.mode, grant.by);
+    if (input.perfMetrics === true) {
+      // The first turn is dispatched by startTurn below: arm the host state and
+      // the engine's per-session registry now, instead of waiting for a
+      // follow-up PATCH after the conversation exists.
+      host.setSessionPerfMetrics(session.sessionId, true);
+      await host.syncPerfMetrics([session.sessionId], true).catch(() => {});
+      await this.composerStore.setPerfMetrics(session.sessionId, true).catch(() => {});
+    }
     let turnId: string;
     try {
       await this.placePdfs(conversation, input.attachments ?? []);

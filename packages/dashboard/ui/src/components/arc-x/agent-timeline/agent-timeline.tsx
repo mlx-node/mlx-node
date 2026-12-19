@@ -25,6 +25,7 @@ import { Link } from 'react-router-dom';
 import { cn } from '../../../lib/cn';
 import { boxInView, clipBoxes } from '../../../lib/float-box';
 import { formatCountNoun, formatDuration as defaultDuration, formatNumber } from '../../../lib/format';
+import { parseModelDisplay } from '../../../lib/model-display';
 import SegmentedControl from '../../arc/segmented-control/segmented-control';
 import { ChartTable } from '../chart/chart-table';
 import { IconButton } from '../icon-button/icon-button';
@@ -184,7 +185,11 @@ function figure(node: ReactNode): ReactElement {
 }
 
 function laneText(lane: AgentLane | undefined): string {
-  return lane === undefined ? '' : lane.model !== undefined ? `${lane.name} · ${lane.model}` : lane.name;
+  return lane === undefined
+    ? ''
+    : lane.model !== undefined
+      ? `${lane.name} · ${parseModelDisplay(lane.model).name}`
+      : lane.name;
 }
 
 interface StatusPart {
@@ -1053,7 +1058,8 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
   const laneLabels = useMemo(
     () =>
       lanes.map((lane, index) => {
-        const modelText = [lane.model, lane.extra].filter((part) => part !== undefined).join(' · ');
+        const displayModel = lane.model === undefined ? undefined : parseModelDisplay(lane.model).name;
+        const modelText = [displayModel, lane.extra].filter((part) => part !== undefined).join(' · ');
         return (
           <div key={lane.id} className={styles.label} style={{ '--i': index, '--c': lane.color } as CSSProperties}>
             <span className={styles.dot} aria-hidden="true" />
@@ -1075,10 +1081,10 @@ export function AgentTimeline(props: AgentTimelineProps): ReactElement {
             </span>
             {modelText !== '' ? (
               <span className={styles.model}>
-                {lane.model !== undefined ? (
+                {lane.model !== undefined && displayModel !== undefined ? (
                   <>
                     <ModelLogo model={lane.model} className={styles.mark} />
-                    <MiddleText className={styles.modelText} text={lane.model} title={modelText} />
+                    <MiddleText className={styles.modelText} text={displayModel} title={modelText} />
                   </>
                 ) : null}
                 {lane.extra !== undefined ? (

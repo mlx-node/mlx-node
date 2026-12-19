@@ -444,6 +444,18 @@ fn compile_paged_attn_metallib(
             min_os.clone(),
         ],
     });
+    jobs.push(AirJob {
+        src: bridge_dir.join("nemochonk/nemochonk_moe.metal"),
+        air: out_dir.join("nemochonk_nemochonk_moe.air"),
+        args: vec![
+            "-x".to_string(),
+            "metal".to_string(),
+            "-std=metal4.0".to_string(),
+            "-O3".to_string(),
+            "-fno-fast-math".to_string(),
+            min_os.clone(),
+        ],
+    });
     for file in [
         "qwen4/qwen4_dense_int8_nax.metal",
         "qwen4/qwen4_tiled64_linear.metal",
@@ -451,6 +463,7 @@ fn compile_paged_attn_metallib(
         "qwen_image/qwen_image_nax.metal",
         "qwen_image/qwen_image_sdpa_nax.metal",
         "qwen_image/qwen_image_vae_nax.metal",
+        "nemochonk/nemochonk_moe_prefill.metal",
     ] {
         jobs.push(AirJob {
             src: bridge_dir.join(file),
@@ -500,6 +513,10 @@ fn compile_paged_attn_metallib(
         "cohere_asr/cohere_asr_ops.metal",
         "cohere_asr/cohere_asr_decode.metal",
         "qwen_image/qwen_image_ops.metal",
+        "nemochonk/nemochonk_wide_residual.metal",
+        "nemochonk/nemochonk_gdp.metal",
+        "nemochonk/nemochonk_dsa.metal",
+        "nemochonk/nemochonk_quant_lm_head.metal",
     ] {
         let args = vec![
             "-x".to_string(),

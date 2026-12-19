@@ -2045,6 +2045,15 @@ describe('the task stop route (T1)', () => {
   }, 30_000);
 });
 
+describe('create body: perf metrics', () => {
+  it('carries an opt-in boolean before the first message', () => {
+    expect(createConversationInput({ mode: 'chat', text: 'hi', perfMetrics: true }).perfMetrics).toBe(true);
+    expect(createConversationInput({ mode: 'chat', text: 'hi', perfMetrics: false }).perfMetrics).toBe(false);
+    expect(createConversationInput({ mode: 'chat', text: 'hi' }).perfMetrics).toBeUndefined();
+    expect(() => createConversationInput({ mode: 'chat', text: 'hi', perfMetrics: 'on' })).toThrow();
+  });
+});
+
 describe('the subagent routes: Stop and Message', () => {
   const CHILD = 'helper-1';
 

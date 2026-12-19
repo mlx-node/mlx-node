@@ -41,6 +41,7 @@ import { Select } from '../../components/arc/select/select';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
 import { normalizeMime, readFileAsDataUrl } from '../../lib/file-read';
 import { formatBytes, formatDuration, formatPercent, NO_VALUE } from '../../lib/format';
+import { parseModelDisplay } from '../../lib/model-display';
 import {
   type AnswerRouteResult,
   type BatchRow,
@@ -695,7 +696,7 @@ export function BatchView({
               <span className={styles.specLabel}>{mode === 'decide' ? 'Decision rubric' : 'Extraction schema'}</span>
               {modelName !== null && modelName !== '' ? (
                 <Badge size="sm" outline className={styles.modelTag}>
-                  {modelName}
+                  {parseModelDisplay(modelName).name}
                 </Badge>
               ) : null}
             </div>

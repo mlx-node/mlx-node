@@ -337,6 +337,8 @@ CudaAllocStream& cuda_alloc_stream() {
 }
 
 std::atomic<uint64_t> g_kv_oom_retries{0};
+std::atomic<uint64_t> g_kv_vmm_live_bytes{0};
+std::atomic<uint64_t> g_kv_legacy_live_bytes{0};
 
 const mlx::core::cu::CudaBuffer* eligible_cuda_host_buffer(array* arr) {
   if (arr->status() != array::Status::available) {
@@ -423,6 +425,7 @@ void free_external_kv_plane(mlx::core::allocator::Buffer b) noexcept {
   if (cbuf == nullptr) {
     return;
   }
+  const uint64_t bytes = static_cast<uint64_t>(cbuf->size);
   if (cbuf->data != nullptr) {
     if (cbuf->device >= 0) {
       free_raw_device_ptr(cbuf->data, cbuf->device);
@@ -433,6 +436,9 @@ void free_external_kv_plane(mlx::core::allocator::Buffer b) noexcept {
     }
   }
   delete cbuf;
+  if (bytes > 0) {
+    g_kv_legacy_live_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+  }
 }
 
 // Resolve a byte slice inside an available, row-contiguous CUDA array WITHOUT
@@ -1359,6 +1365,8 @@ struct CudaVmmPlane {
         }
         chunks.pop_back();
         mapped_bytes = c.offset;
+        g_kv_vmm_live_bytes.fetch_sub(
+            static_cast<uint64_t>(c.size), std::memory_order_acq_rel);
         CUresult rel_rc = cuMemRelease(c.handle);
         if (rel_rc != CUDA_SUCCESS) {
           const char* err_str = nullptr;
@@ -1412,6 +1420,8 @@ struct CudaVmmPlane {
       }
       chunks.pop_back();
       mapped_bytes = c.offset;
+      g_kv_vmm_live_bytes.fetch_sub(
+          static_cast<uint64_t>(c.size), std::memory_order_acq_rel);
       CUresult rel_rc = cuMemRelease(c.handle);
       if (rel_rc != CUDA_SUCCESS) {
         const char* err_str = nullptr;
@@ -1480,6 +1490,8 @@ struct CudaVmmPlane {
       }
       chunks.pop_back();
       mapped_bytes = c.offset;
+      g_kv_vmm_live_bytes.fetch_sub(
+          static_cast<uint64_t>(c.size), std::memory_order_acq_rel);
       CUresult rel_rc = cuMemRelease(c.handle);
       if (rel_rc != CUDA_SUCCESS) {
         const char* err_str = nullptr;
@@ -1661,6 +1673,8 @@ struct CudaVmmPlane {
       }
       chunks.push_back(VmmChunk{handle, mapped_bytes, chunk_size, false});
       mapped_bytes += chunk_size;
+      g_kv_vmm_live_bytes.fetch_add(
+          static_cast<uint64_t>(chunk_size), std::memory_order_acq_rel);
       err = (g_vmm_test_fault & kVmmFaultSetAccess) != 0
           ? CUDA_ERROR_UNKNOWN
           : cuMemSetAccess(base + chunks.back().offset, chunk_size, &access, 1);
@@ -2326,8 +2340,14 @@ mlx_array* mlx_array_alloc_cuda_kv_plane_zero_from(const int64_t* shape,
         mlx::core::cu::CudaBuffer{ptr_guard.ptr, bytes, dev_idx});
     mlx::core::allocator::Data data_owner(
         mlx::core::allocator::Buffer(cbuf.get()), free_external_kv_plane);
+    // `data_owner` now owns `cbuf` and unconditionally runs
+    // `free_external_kv_plane` on destruction (including if `array(...)` or
+    // `wrap(...)` throws), so this `fetch_add` pairs 1:1 with the final
+    // deleter's `fetch_sub` across pool resize, pool drop, and retained views.
     cbuf.release();
     ptr_guard.release();
+    g_kv_legacy_live_bytes.fetch_add(
+        static_cast<uint64_t>(bytes), std::memory_order_acq_rel);
     array a(std::move(data_owner), std::move(target), dtype);
     return wrap(std::move(a));
   } catch (const std::exception& e) {
@@ -3111,6 +3131,22 @@ size_t mlx_cuda_kv_vmm_plane_mapped_bytes(
   }
 #else
   (void)plane_handle;
+  return 0;
+#endif
+}
+
+uint64_t mlx_cuda_kv_vmm_live_bytes() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return g_kv_vmm_live_bytes.load(std::memory_order_acquire);
+#else
+  return 0;
+#endif
+}
+
+uint64_t mlx_cuda_kv_legacy_live_bytes() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return g_kv_legacy_live_bytes.load(std::memory_order_acquire);
+#else
   return 0;
 #endif
 }

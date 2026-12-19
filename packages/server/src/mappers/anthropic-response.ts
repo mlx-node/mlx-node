@@ -604,6 +604,11 @@ export function buildMessageStop(): AnthropicMessageStopEvent {
   };
 }
 
+/** Positive finite millisecond value, or `undefined`. */
+function positiveMs(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 /** Tokens per second over a window; `undefined` unless both deltas are positive. */
 function windowRate(tokens: number, ms: number): number | undefined {
   if (!(tokens > 0) || !(ms > 0)) return undefined;
@@ -653,11 +658,12 @@ export function buildProgressPing(
   if (snapshot.cachedTokens !== undefined) progress.cached_tokens = snapshot.cachedTokens;
   if (snapshot.phase === 'prefill') {
     const samePhase = previous?.phase === 'prefill';
+    const ownMs = positiveMs(snapshot.prefillOwnMs);
     const rate = phaseRate(
       snapshot.prefillDone,
-      snapshot.prefillElapsedMs,
+      ownMs ?? snapshot.prefillElapsedMs,
       samePhase ? previous.prefillDone : undefined,
-      samePhase ? previous.prefillElapsedMs : undefined,
+      samePhase ? (ownMs !== undefined ? positiveMs(previous.prefillOwnMs) : previous.prefillElapsedMs) : undefined,
     );
     if (rate !== undefined) progress.prefill_tokens_per_second = rate;
   }

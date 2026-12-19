@@ -536,6 +536,30 @@ function gemmaTokens(width: number, height: number): number {
 }
 
 /**
+ * Pixtral (`nemochonk`) image grid (`nemochonk/config.rs::VisionEncoderConfig::image_grid_size`):
+ * scale down to fit within `max_image_size = 1540` with half-to-even rounding, then ceil-divide
+ * each side by `patch_size * spatial_merge_size = 14 * 2 = 28`.
+ */
+function nemochonkTokens(width: number, height: number): number {
+  const maxDim = 1_540;
+  let w = width;
+  let h = height;
+  const ratio = Math.max(h / maxDim, w / maxDim);
+  if (ratio > 1) {
+    const roundHalfToEven = (x: number): number => {
+      const f = Math.floor(x);
+      const diff = x - f;
+      if (diff > 0.5) return f + 1;
+      if (diff < 0.5) return f;
+      return f % 2 === 0 ? f : f + 1;
+    };
+    w = Math.max(1, roundHalfToEven(w / ratio));
+    h = Math.max(1, roundHalfToEven(h / ratio));
+  }
+  return Math.ceil(w / 28) * Math.ceil(h / 28);
+}
+
+/**
  * Prompt tokens of one page image `width` x `height` on a model of this family, by the engine's own formula; an
  * unknown family counts {@link IMAGE_TOKENS}. The chat template's wrapper tokens are not counted.
  */
@@ -550,6 +574,8 @@ export function pageTokens(family: string | null, width: number, height: number)
       return gemmaTokens(width, height);
     case 'inkling2':
       return Math.ceil(height / 40) * Math.ceil(width / 40);
+    case 'nemochonk':
+      return nemochonkTokens(width, height);
     default:
       return IMAGE_TOKENS;
   }

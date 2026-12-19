@@ -52,6 +52,9 @@ mod dialect_vis {
         K2Horizon,
         /// Inkling2 native Rust prompt renderer (`uses_jinja_continuation() == false`).
         Inkling2,
+        /// Mistral Tekken v15 / NemoChonk native Rust prompt renderer
+        /// (`uses_jinja_continuation() == false`).
+        NemoChonk,
     }
 }
 
@@ -147,7 +150,7 @@ pub(crate) struct PrerenderedContinuation {
 pub struct PrerenderedPrompt {
     pub(crate) tokenizer: Arc<Qwen3Tokenizer>,
     pub(crate) cache_salt: u64,
-    pub(crate) is_inkling2: bool,
+    pub(crate) uses_native_turn_history: bool,
     pub(crate) turn_history_snapshot: TurnHistorySnapshot,
     pub(crate) full_tokens: Vec<u32>,
     pub(crate) prefix_breakpoints: Vec<u32>,
@@ -164,6 +167,16 @@ impl PrerenderedPrompt {
     }
 
     #[doc(hidden)]
+    pub fn prefix_breakpoints_for_test(&self) -> &[u32] {
+        &self.prefix_breakpoints
+    }
+
+    #[doc(hidden)]
+    pub fn prompt_parts_for_test(&self) -> Option<&PendingPromptParts> {
+        self.prompt_parts.as_ref()
+    }
+
+    #[doc(hidden)]
     pub fn turn_history_gen_for_test(&self) -> u64 {
         self.turn_history_snapshot.history_gen
     }
@@ -174,7 +187,7 @@ impl PrerenderedPrompt {
             && self.cache_salt == cache_salt
             && tok.is_prerender_history_fresh(
                 self.cache_salt,
-                self.is_inkling2,
+                self.uses_native_turn_history,
                 self.turn_history_snapshot,
                 self.pending_pin.as_ref(),
             )
@@ -261,7 +274,10 @@ fn prerender_sync_inner(
     let _clear_stashed_hash = ClearStashedPromptHashGuard;
     let tok = &prerenderer.tokenizer;
     let cache_salt = crate::engine::params::cache_salt(config.cache_salt.as_deref());
-    let is_inkling2 = prerenderer.dialect == PromptDialect::Inkling2;
+    let uses_native_turn_history = matches!(
+        prerenderer.dialect,
+        PromptDialect::Inkling2 | PromptDialect::NemoChonk
+    );
     let turn_history_snapshot = tok.turn_history_snapshot(cache_salt);
     let preserve_thinking = SESSION_PRESERVE_THINKING;
 
@@ -325,6 +341,23 @@ fn prerender_sync_inner(
                 cache_salt,
             )?
         }
+        PromptDialect::NemoChonk => {
+            if let Some(rendered) = tok.encode_tekken_chat_counted_with_breakpoints(
+                messages,
+                config,
+                preserve_thinking,
+            )? {
+                (
+                    rendered.tokens,
+                    rendered.prefix_breakpoints,
+                    rendered.prompt_parts,
+                )
+            } else {
+                let (tokens, parts) =
+                    tok.apply_chat_template_counted(messages, config, preserve_thinking)?;
+                (tokens, Vec::new(), parts)
+            }
+        }
     };
 
     // Pin immediately so concurrent renders cannot evict this turn's pending
@@ -347,7 +380,7 @@ fn prerender_sync_inner(
     Ok(PrerenderedPrompt {
         tokenizer: Arc::clone(tok),
         cache_salt,
-        is_inkling2,
+        uses_native_turn_history,
         turn_history_snapshot,
         full_tokens,
         prefix_breakpoints,

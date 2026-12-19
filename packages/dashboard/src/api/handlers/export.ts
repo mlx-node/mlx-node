@@ -260,6 +260,7 @@ const ENGINE_PROCESS_ALLOWED_KEYS = [
 
 const ENGINE_MEM_REQUIRED_KEYS = ['active', 'peak', 'cache', 'wiredLimit', 'rss'] as const;
 const ENGINE_MEM_OPTIONAL_KEYS = [
+  'kvPool',
   'physFootprint',
   'peakPhysFootprint',
   'swapUsed',

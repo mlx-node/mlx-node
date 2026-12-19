@@ -134,6 +134,7 @@ import { formatBytes, formatNumber } from '../lib/format';
 import { goalOf, goalStatusLine, goalStatusOf, openGoalAt } from '../lib/goal';
 import { useHomeDir } from '../lib/home-dir';
 import { loginAnswerPath } from '../lib/login-tools';
+import { parseModelDisplay } from '../lib/model-display';
 import { scratchShown } from '../lib/paths';
 import { folderName, modeRank, settingsToast, tempFor } from '../lib/permission-text';
 import { pickFolder } from '../lib/pick-folder';
@@ -783,6 +784,7 @@ export default function Chat(): ReactElement {
     [hostInference, hostLoading, unloadResident, hostAnswers, hostRequests, hostAppEnds],
   );
   const [newLevel, setNewLevel] = useState<{ mode: ChatMode; level: ThinkingLevel } | null>(null);
+  const [newPerfMetrics, setNewPerfMetrics] = useState(false);
   const [modelWorking, setModelWorking] = useState(false);
   const [picked, setPicked] = useState(pickedVariants);
   const pickerRef = useRef<HTMLSpanElement>(null);
@@ -836,14 +838,15 @@ export default function Chat(): ReactElement {
         : null;
   const engineLostStrip = engineLostNotice(host, mode, isNew ? null : conversationId);
   const residentSize = residentId === null ? null : modelSize(residentId);
+  const residentName = residentId === null ? null : parseModelDisplay(residentId).name;
   const memory =
-    residentId === null
+    residentId === null || residentName === null
       ? undefined
       : {
           text:
             residentSize === null
-              ? fill(CHAT.engine.residentNoSize, { model: residentId })
-              : fill(CHAT.engine.resident, { model: residentId, size: formatBytes(residentSize) }),
+              ? fill(CHAT.engine.residentNoSize, { model: residentName })
+              : fill(CHAT.engine.resident, { model: residentName, size: formatBytes(residentSize) }),
           action: <UnloadButton control={unload.control(residentId)} />,
         };
   const threadModel = conv?.conversation.modelId ?? modelValue;
@@ -1011,9 +1014,7 @@ export default function Chat(): ReactElement {
             ? CHAT.history.exportEmpty
             : null
           : slash.op === 'perf-metrics'
-            ? isNew || conversationId === null
-              ? CHAT.perfMetrics.empty
-              : null
+            ? null
             : slash.op === 'rewind'
               ? isNew || conversationId === null || rewindLast === null
                 ? CHAT.history.rewindEmpty
@@ -1254,7 +1255,7 @@ export default function Chat(): ReactElement {
 
   const [exportOpen, setExportOpen] = useState(false);
 
-  const perfMetrics = !isNew && conv?.conversation.perfMetrics === true;
+  const perfMetrics = isNew ? newPerfMetrics : conv?.conversation.perfMetrics === true;
   const savePerfMetrics = async (targetId: string, next: boolean): Promise<void> => {
     try {
       await mutate<ConversationInfo>('PATCH', conversationPath(targetId), { perfMetrics: next });
@@ -1266,7 +1267,14 @@ export default function Chat(): ReactElement {
     }
   };
   const disablePerfMetrics = (): void => {
-    if (isNew || conversationId === null) return;
+    if (isNew) {
+      setNewPerfMetrics(false);
+      setStripError({ tone: 'neutral', text: CHAT.perfMetrics.off });
+      announce(CHAT.perfMetrics.off);
+      focusComposer();
+      return;
+    }
+    if (conversationId === null) return;
     void savePerfMetrics(conversationId, false);
   };
 
@@ -1281,7 +1289,6 @@ export default function Chat(): ReactElement {
       focusComposer();
       return;
     }
-    if (conversationId === null || isNew) return;
     if (op === 'perf-metrics') {
       if (readDraft(place) === text) setDraft('');
       const arg = args.trim().toLowerCase();
@@ -1292,10 +1299,20 @@ export default function Chat(): ReactElement {
         return;
       }
       const next = arg === '' ? !perfMetrics : arg === 'on';
-      void savePerfMetrics(conversationId, next);
+      if (isNew || conversationId === null) {
+        // No conversation exists to PATCH yet. Arm the first send with the
+        // same setting; createConversation carries it to the new session.
+        setNewPerfMetrics(next);
+        const line = next ? CHAT.perfMetrics.on : CHAT.perfMetrics.off;
+        setStripError({ tone: 'neutral', text: line });
+        announce(line);
+      } else {
+        void savePerfMetrics(conversationId, next);
+      }
       focusComposer();
       return;
     }
+    if (conversationId === null || isNew) return;
     if (op === 'context') {
       takeCommand();
       historyActions.showContext(conversationId);
@@ -1436,10 +1453,12 @@ export default function Chat(): ReactElement {
           attachments?: AttachmentInput[];
           plan?: boolean;
           thinking?: ThinkingLevel;
+          perfMetrics?: boolean;
         } = { mode, text };
         // Only a pick: without one the computer takes its own model at that moment, not the one this page last heard of.
         if (newModel !== null && chosenNew === newModel) body.modelId = newModel;
         if (levelShown !== undefined && levelPicked !== undefined) body.thinking = levelShown;
+        if (newPerfMetrics) body.perfMetrics = true;
         if (attachments !== undefined) body.attachments = attachments;
         if (planSent !== undefined) body.plan = planSent;
         if (next.permission !== null) {
@@ -1458,6 +1477,7 @@ export default function Chat(): ReactElement {
           throw err;
         }
         const activeDraftFolder = readNewDraftFolderInScope(startedScope);
+        setNewPerfMetrics(false);
         const hasNewerDraft =
           readDraftInScope(startedScope, NEW_PLACE) !== '' ||
           readAttachmentsInScope(startedScope, NEW_PLACE).length > 0 ||
@@ -3850,13 +3870,15 @@ export default function Chat(): ReactElement {
           working={modelWorking}
           crowded={mode === 'work'}
           footer={
-            residentId === null
+            residentName === null
               ? CHAT.modelFooterIdle
               : (host?.models.length ?? 0) >= 2
-                ? fill(CHAT.modelFooter, { resident: residentId })
+                ? fill(CHAT.modelFooter, { resident: residentName })
                 : undefined
           }
-          swapWarning={residentId !== null && otherRunning ? fill(CHAT.modelSwap, { resident: residentId }) : undefined}
+          swapWarning={
+            residentName !== null && otherRunning ? fill(CHAT.modelSwap, { resident: residentName }) : undefined
+          }
           memory={memory}
           emptyTo={noLocalModels || (host?.inference === 'ready' && host.models.length === 0) ? '/models' : undefined}
         />

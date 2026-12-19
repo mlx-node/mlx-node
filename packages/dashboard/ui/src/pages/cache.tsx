@@ -39,6 +39,7 @@ import {
 import { useHeld } from '../lib/held';
 import { useDataVersion } from '../lib/live';
 import { axisNumber, byteAxis } from '../lib/metrics-view';
+import { parseModelDisplay } from '../lib/model-display';
 import { STEP_GAP_MS } from '../lib/prefix-cache';
 import { alignedRange } from '../lib/range';
 import { LOOKUP_SERIES, SERIES_A, SERIES_B } from '../lib/series';
@@ -224,10 +225,11 @@ export default function Cache(): ReactElement {
     const list: Array<{ value: string; label: string }> = [{ value: 'all', label: 'All caches' }];
     for (const entry of inventory.entries) {
       if (entry.kind === 'state') {
+        const modelLabel = entry.model !== null ? parseModelDisplay(entry.model).name : entry.label;
         const label =
           entry.model !== null && (modelCounts.get(entry.model) ?? 0) > 1
-            ? `${entry.model} (${entry.namespace.slice(0, 8)})`
-            : entry.label;
+            ? `${modelLabel} (${entry.namespace.slice(0, 8)})`
+            : modelLabel;
         list.push({ value: entry.id, label });
       } else {
         list.push({ value: entry.id, label: entry.label });
@@ -440,9 +442,11 @@ export default function Cache(): ReactElement {
       },
     ];
     for (const entry of inventory.entries) {
+      const entryLabel =
+        entry.kind === 'state' && entry.model !== null ? parseModelDisplay(entry.model).name : entry.label;
       list.push({
         id: `cache-scope-${entry.id}`,
-        label: `Cache: show ${entry.label}`,
+        label: `Cache: show ${entryLabel}`,
         group: 'Cache',
         run: () => setScope(entry.id),
       });
@@ -635,7 +639,11 @@ export default function Cache(): ReactElement {
             view.quotaBytes > 0 ? (
               <Meter
                 size="thin"
-                label={`${view.label} using ${formatBytes(view.totalBytes)} of ${formatBytes(view.quotaBytes)} quota`}
+                label={`${
+                  view.selectedEntry?.kind === 'state' && view.selectedEntry.model !== null
+                    ? parseModelDisplay(view.selectedEntry.model).name
+                    : view.label
+                } using ${formatBytes(view.totalBytes)} of ${formatBytes(view.quotaBytes)} quota`}
                 value={view.totalBytes}
                 max={view.quotaBytes}
               />

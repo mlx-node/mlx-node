@@ -546,13 +546,13 @@ function prepare(dash: DashboardDb): Statements {
        WHERE proc_key = ?3`,
     ),
     sample: sqlite.prepare(
-      `INSERT INTO runtime_samples (proc_key, ts, dt_ms, busy, busy_ms, health, mem_active, mem_peak, mem_cache, rss,
-         phys_footprint, peak_phys_footprint, swap_used, swap_total, disk_read_bytes, memorystatus_level,
-         free_vram_bytes, host_available_bytes, host_wired_bytes, host_compressor_bytes, thermal_state,
-         low_power_mode, in_flight, queued, resident, d_ok, d_error, d_cancelled, d_out_tokens, d_rejected,
-         dropped, pipelines_created_while_serving, loading_ms, waiting_ms, prepare_ms, prefill_ms, decode_ms,
-         running_ms, rate_out_tokens, rate_out_ms, rate_prefill_tokens, rate_prefill_ms, source_file)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO runtime_samples (proc_key, ts, dt_ms, busy, busy_ms, health, mem_active, mem_peak, mem_cache,
+         mem_kv_pool, rss, phys_footprint, peak_phys_footprint, swap_used, swap_total, disk_read_bytes,
+         memorystatus_level, free_vram_bytes, host_available_bytes, host_wired_bytes, host_compressor_bytes,
+         thermal_state, low_power_mode, in_flight, queued, resident, d_ok, d_error, d_cancelled, d_out_tokens,
+         d_rejected, dropped, pipelines_created_while_serving, loading_ms, waiting_ms, prepare_ms, prefill_ms,
+         decode_ms, running_ms, rate_out_tokens, rate_out_ms, rate_prefill_tokens, rate_prefill_ms, source_file)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     sched: sqlite.prepare(
       `INSERT INTO runtime_sched (proc_key, ts, model, block_capacity, allocated_blocks, free_blocks,
@@ -642,6 +642,7 @@ function ingestRecord(st: Statements, rec: Rec, sourceFile: string): string | nu
         num(rec.memActive),
         num(rec.memPeak),
         num(rec.memCache),
+        nonNeg(rec.memKvPool),
         num(rec.rss),
         nonNeg(rec.physFootprint),
         nonNeg(rec.peakPhysFootprint),

@@ -210,6 +210,7 @@ fn emit_paged_turn_result_at<B: PagedBackend>(
             .session_eos_id(args.tokenizer)
             .unwrap_or_else(|_| args.tokenizer.get_eos_token_id());
         let extra_eos_ids = backend.extra_eos_ids();
+        let uses_native_history = matches!(backend.family_name(), "inkling2" | "nemochonk");
         args.tokenizer.record_turn_token_history_with_pin(
             args.params.cache_salt,
             &logical_prompt,
@@ -217,7 +218,7 @@ fn emit_paged_turn_result_at<B: PagedBackend>(
             &pre_finalize_finish_reason,
             eos_id,
             &extra_eos_ids,
-            backend.family_name() == "inkling2",
+            uses_native_history,
             args.turn_history_pin,
         );
     }
@@ -359,7 +360,7 @@ pub fn run_paged_turn<B: PagedBackend>(
     let mut turn_streaming = args.sink.map(|_| {
         TurnStreaming::new(
             backend,
-            tokenizer.inner(),
+            tokenizer.as_ref(),
             thinking.enabled,
             stream_skip_special,
         )

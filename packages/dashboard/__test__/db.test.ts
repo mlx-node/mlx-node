@@ -186,7 +186,7 @@ describe('dashboard db', () => {
   // version ahead) is as unusable as an older one — an exact-match check must
   // reject it and rebuild, not open it blind.
   it('stores the measured prefill window and rebuilds an index stamped 9', () => {
-    expect(SCHEMA_VERSION).toBe(20);
+    expect(SCHEMA_VERSION).toBe(22);
     const d = mkdtempSync(join(tmpdir(), 'dash-prefill-'));
     const file = join(d, 'index.db');
     const seed = openDashboardDb(file);
@@ -572,7 +572,7 @@ describe('dashboard db', () => {
     // live schema via `fixtureTable`, so a new column lands in all of them at
     // once and each keeps exactly the one gap `expectFixtureGaps` pins.
     const uv = first.sqlite.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(uv.user_version).toBe(20);
+    expect(uv.user_version).toBe(22);
     first.close();
 
     // Reopening the rebuilt file validates in place: no second quarantine.
@@ -1249,6 +1249,88 @@ describe('dashboard db', () => {
       lowPowerMode: 1,
     });
     dash.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rebuilds a version 20 database and persists own_prefill_ms on traces', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v20-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(fixtureSchema([], { traces: ['own_prefill_ms'] }));
+    raw.exec('PRAGMA user_version = 20;');
+    raw.close();
+
+    const dash = openDashboardDb(file);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+    const cols = (dash.sqlite.prepare('PRAGMA table_info(traces)').all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cols).toContain('own_prefill_ms');
+
+    dash.db
+      .insert(traces)
+      .values(traceRow('t-v21-gpu', { prefillMs: 2000, ownPrefillMs: 420.5, prefillTokens: 4096 }))
+      .run();
+    dash.db
+      .insert(traces)
+      .values(traceRow('t-v21-wall', { prefillMs: 1200, ownPrefillMs: null, prefillTokens: 2048 }))
+      .run();
+
+    const rows = dash.db.select().from(traces).all();
+    expect(rows.find((r) => r.traceId === 't-v21-gpu')).toMatchObject({
+      prefillMs: 2000,
+      ownPrefillMs: 420.5,
+      prefillTokens: 4096,
+    });
+    expect(rows.find((r) => r.traceId === 't-v21-wall')).toMatchObject({
+      prefillMs: 1200,
+      ownPrefillMs: null,
+      prefillTokens: 2048,
+    });
+    dash.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rebuilds a version 21 database and persists mem_kv_pool on runtime_samples', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v21-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(fixtureSchema([], { runtime_samples: ['mem_kv_pool'] }));
+    raw.exec('PRAGMA user_version = 21;');
+    raw.close();
+
+    const dash = openDashboardDb(file);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+    const cols = (dash.sqlite.prepare('PRAGMA table_info(runtime_samples)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    expect(cols).toContain('mem_kv_pool');
+
+    dash.db
+      .insert(runtimeSamples)
+      .values([
+        { procKey: '100-42', ts: 1, busy: 1, memActive: 10, memKvPool: 25_000_000_000, sourceFile: 'f.jsonl' },
+        { procKey: '100-42', ts: 2, busy: 0, memActive: 10, memKvPool: 0, sourceFile: 'f.jsonl' },
+        { procKey: '100-42', ts: 3, busy: 0, memActive: 10, sourceFile: 'f.jsonl' },
+      ])
+      .run();
+
+    expect(
+      dash.db
+        .select()
+        .from(runtimeSamples)
+        .all()
+        .map((row) => [row.ts, row.memKvPool]),
+    ).toEqual([
+      [1, 25_000_000_000],
+      [2, 0],
+      [3, null],
+    ]);
+    dash.close();
+
+    // Reopening validates in place without a second quarantine.
+    const reopened = openDashboardDb(file);
+    expect(reopened.db.select().from(runtimeSamples).all()).toHaveLength(3);
+    reopened.close();
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
     rmSync(d, { recursive: true, force: true });
   });
 });

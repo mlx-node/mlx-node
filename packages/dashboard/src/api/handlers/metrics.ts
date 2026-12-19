@@ -35,6 +35,7 @@ import {
   PHASE_SQL,
   PHASE_TOTAL_SQL,
   PREFILL_MEASURED_SQL,
+  PREFILL_RATE_MS_SQL,
   PREFILL_TPS_SQL,
   SETUP_MS_SQL,
   TOTAL_WALL_SQL,
@@ -216,8 +217,10 @@ export interface TurnRow {
   slotMs: number | null;
   prepareMs: number | null;
   ttftMs: number | null;
-  /** Measured prefill window; null when the turn has none. */
+  /** Measured prefill window (wall-clock); null when the turn has none. */
   prefillMs: number | null;
+  /** Active GPU prefill duration (native `TurnProgress.prefillOwnMs`, excluding interleaved decode and host I/O wait); null when unavailable. */
+  ownPrefillMs: number | null;
   prefillTokens: number | null;
   setupMs: number | null;
   decodeMs: number | null;
@@ -280,7 +283,7 @@ function strOrNull(value: unknown): string | null {
 /** Output tokens after the first of a row with a decode rate: the tokens behind {@link DECODE_WALL_SQL}. */
 const DECODE_TOKENS_SQL = 'CASE WHEN decode_tps > 0 AND output_tokens > 1 THEN output_tokens - 1 END';
 /** The rows {@link PREFILL_TPS_SQL} rates. */
-const PREFILL_RATED_SQL = `prefill_ms > 0 AND prefill_tokens >= ${String(PREFILL_MIN_TOKENS)}`;
+const PREFILL_RATED_SQL = `(${PREFILL_RATE_MS_SQL}) > 0 AND prefill_tokens >= ${String(PREFILL_MIN_TOKENS)}`;
 
 /** Σ decode tokens and Σ decode ms of ok rows, for a `filter` on top. */
 function decodeSumSql(filter: string, prefix: string): string {
@@ -293,7 +296,7 @@ function decodeSumSql(filter: string, prefix: string): string {
 const TOTALS_SELECT = `
   ${decodeSumSql('', 'decodeRated')},
   SUM(CASE WHEN outcome = 'ok' AND ${PREFILL_RATED_SQL} THEN prefill_tokens ELSE 0 END) AS prefillRatedTokens,
-  SUM(CASE WHEN outcome = 'ok' AND ${PREFILL_RATED_SQL} THEN prefill_ms ELSE 0 END) AS prefillRatedMs,
+  SUM(CASE WHEN outcome = 'ok' AND ${PREFILL_RATED_SQL} THEN ${PREFILL_RATE_MS_SQL} ELSE 0 END) AS prefillRatedMs,
   COUNT(*) AS turns,
   SUM(outcome = 'ok') AS ok, SUM(outcome = 'error') AS error, SUM(outcome = 'cancelled') AS cancelled,
   SUM(CASE WHEN outcome = 'ok' AND ${PREFILL_MEASURED_SQL} THEN 1 ELSE 0 END) AS prefillMeasured,
@@ -750,6 +753,7 @@ const TURN_COLUMNS = `trace_id AS traceId, ts, model_key AS modelKey, model, mod
   reasoning_tokens AS reasoningTokens, ctx_window AS ctxWindow, ${CTX_FILL_SQL} AS ctxFillPct,
   pre_dispatch_ms AS preDispatchMs, queue_ms AS queueMs, load_wait_ms AS loadWaitMs, resolve_ms AS resolveMs,
   wait_ms AS waitMs, slot_ms AS slotMs, prepare_ms AS prepareMs, ttft_ms AS ttftMs, CASE WHEN ${PREFILL_MEASURED_SQL} THEN prefill_ms END AS prefillMs,
+  CASE WHEN ${PREFILL_MEASURED_SQL} AND own_prefill_ms > 0 THEN own_prefill_ms END AS ownPrefillMs,
   CASE WHEN ${PREFILL_MEASURED_SQL} THEN prefill_tokens END AS prefillTokens, ${SETUP_MS_SQL} AS setupMs,
   ${DECODE_WALL_SQL} AS decodeMs, duration_ms AS durationMs, ${PREFILL_TPS_SQL} AS prefillTps,
   ${DECODE_TPS_SQL} AS decodeTps, mtp_cycles AS mtpCycles, mtp_mean_accepted AS mtpMeanAccepted, cold_hits AS coldHits,
@@ -789,6 +793,7 @@ function turnRow(row: Row): TurnRow {
     prepareMs: toNum(row.prepareMs),
     ttftMs: toNum(row.ttftMs),
     prefillMs: toNum(row.prefillMs),
+    ownPrefillMs: toNum(row.ownPrefillMs),
     prefillTokens: toNum(row.prefillTokens),
     setupMs: toNum(row.setupMs),
     decodeMs: toNum(row.decodeMs),

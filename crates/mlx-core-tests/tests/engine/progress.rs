@@ -18,6 +18,7 @@ mod tests {
         assert_eq!(s.cached_tokens, None);
         assert_eq!(s.generated_tokens, None);
         assert_eq!(s.prefill_elapsed_ms, None);
+        assert_eq!(s.prefill_own_ms, None);
         assert_eq!(s.decode_elapsed_ms, None);
     }
 
@@ -606,5 +607,149 @@ mod tests {
         p.finish();
         assert_eq!(p.snapshot().phase, "done");
         assert_eq!(p.snapshot().slot_reason, None);
+    }
+
+    #[test]
+    fn own_prefill_us_accumulates_before_decode_and_freezes_at_first_token() {
+        let p = TurnProgress::new();
+        assert_eq!(p.snapshot().prefill_own_ms, None);
+
+        p.begin_prefill(128, 0);
+        assert_eq!(p.snapshot().prefill_own_ms, None);
+        p.add_own_prefill_us(0);
+        assert_eq!(p.snapshot().prefill_own_ms, None);
+
+        p.add_own_prefill_us(12_500);
+        p.prefill_advanced(64);
+        let mid = p.snapshot();
+        assert_eq!(mid.prefill_done, Some(64));
+        assert_eq!(mid.prefill_own_ms, Some(12.5));
+
+        // Interleaved pause increases wall prefill_elapsed_ms, not prefill_own_ms.
+        sleep_ms(25);
+        let paused = p.snapshot();
+        assert_eq!(paused.prefill_own_ms, Some(12.5));
+        assert!(
+            paused.prefill_elapsed_ms.is_some_and(|ms| ms >= 25.0),
+            "{paused:?}"
+        );
+
+        p.add_own_prefill_us(7_500);
+        p.first_token();
+        let decode = p.snapshot();
+        assert_eq!(decode.phase, "decode");
+        assert_eq!(decode.prefill_own_ms, Some(20.0));
+
+        // Calls after first_token (e.g. decode-phase preemption replay) are ignored.
+        p.add_own_prefill_us(50_000);
+        assert_eq!(p.snapshot().prefill_own_ms, Some(20.0));
+
+        p.finish();
+        assert_eq!(p.snapshot().prefill_own_ms, Some(20.0));
+
+        // Non-scheduled / whole-turn path without own prefill reports None.
+        let whole = TurnProgress::new();
+        whole.begin_turn();
+        whole.begin_prefill(64, 0);
+        whole.first_token();
+        whole.finish();
+        assert_eq!(whole.snapshot().prefill_own_ms, None);
+    }
+
+    #[test]
+    fn advance_prefill_and_first_token_with_own_us_publish_coherently_under_concurrency() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Direct behavior of combined helpers (including clamping & post-decode freeze).
+        let p = TurnProgress::new();
+        p.begin_prefill(100, 16);
+        p.advance_prefill_with_own_us(40, 40_000);
+        let s1 = p.snapshot();
+        assert_eq!(s1.phase, "prefill");
+        assert_eq!(s1.prefill_done, Some(40));
+        assert_eq!(s1.prefill_own_ms, Some(40.0));
+
+        p.advance_prefill_with_own_us(80, 40_000);
+        let s2 = p.snapshot();
+        assert_eq!(s2.prefill_done, Some(80));
+        assert_eq!(s2.prefill_own_ms, Some(80.0));
+
+        p.first_token_with_own_us(20_000);
+        let dec = p.snapshot();
+        assert_eq!(dec.phase, "decode");
+        assert_eq!(dec.prefill_done, Some(100));
+        assert_eq!(dec.prefill_own_ms, Some(100.0));
+
+        // Subsequent calls after decode are ignored.
+        p.advance_prefill_with_own_us(50, 99_000);
+        p.first_token_with_own_us(99_000);
+        let after = p.snapshot();
+        assert_eq!(after.prefill_done, Some(100));
+        assert_eq!(after.prefill_own_ms, Some(100.0));
+
+        // 2. Concurrent seqlock stress: a reader thread polls `snapshot()` nonstop while
+        //    the writer advances `(prefill_done, own_prefill_us)` in exact 1 ms/token lockstep
+        //    and seals with `first_token_with_own_us`. Every observed snapshot MUST satisfy
+        //    `prefill_own_ms == prefill_done as f64` (never torn old done + new own_us or
+        //    new done + old own_us, including across the `prefill -> decode` transition).
+        const ROUNDS: usize = 64;
+        const STEPS: u32 = 128;
+        const STEP_TOKENS: u32 = 4;
+        const TOTAL_TOKENS: u32 = STEPS * STEP_TOKENS;
+        const US_PER_TOKEN: u64 = 1_000;
+
+        for round in 0..ROUNDS {
+            let progress = Arc::new(TurnProgress::new());
+            progress.begin_prefill(TOTAL_TOKENS, 0);
+            let done_flag = Arc::new(AtomicBool::new(false));
+            let reader_progress = Arc::clone(&progress);
+            let reader_done = Arc::clone(&done_flag);
+
+            let reader = std::thread::spawn(move || {
+                let mut observed = 0usize;
+                let mut saw_decode = false;
+                while !reader_done.load(Ordering::Acquire) || !saw_decode {
+                    let snap = reader_progress.snapshot();
+                    observed += 1;
+                    let done_tokens = snap.prefill_done.expect("begin_prefill sets prefill_done");
+                    let expected_ms = if done_tokens == 0 {
+                        None
+                    } else {
+                        Some(f64::from(done_tokens))
+                    };
+                    assert_eq!(
+                        snap.prefill_own_ms, expected_ms,
+                        "round {round}: torn (prefill_done={done_tokens}, prefill_own_ms={:?}, phase={})",
+                        snap.prefill_own_ms, snap.phase
+                    );
+                    if snap.phase == "decode" {
+                        assert_eq!(
+                            done_tokens, TOTAL_TOKENS,
+                            "round {round}: decode phase must expose full prefill_done"
+                        );
+                        saw_decode = true;
+                        if reader_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                }
+                observed
+            });
+
+            for step in 1..STEPS {
+                progress.advance_prefill_with_own_us(
+                    step * STEP_TOKENS,
+                    u64::from(STEP_TOKENS) * US_PER_TOKEN,
+                );
+                if step % 16 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            progress.first_token_with_own_us(u64::from(STEP_TOKENS) * US_PER_TOKEN);
+            done_flag.store(true, Ordering::Release);
+
+            let samples = reader.join().expect("reader thread must not see torn pair");
+            assert!(samples > 0);
+        }
     }
 }

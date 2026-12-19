@@ -209,6 +209,7 @@ export function engineFacts(live: RuntimeLive, scrub: Scrub, now: number): Engin
         active: proc.mem.active,
         peak: proc.mem.peak,
         cache: proc.mem.cache,
+        ...(proc.mem.kvPool !== undefined ? { kvPool: proc.mem.kvPool } : {}),
         wiredLimit: proc.mem.wiredLimit,
         rss: proc.mem.rss,
         ...(proc.mem.physFootprint !== undefined ? { physFootprint: proc.mem.physFootprint } : {}),

@@ -12,6 +12,7 @@ import { useTurnDrawer } from '../components/turn-drawer';
 import { mutate } from '../lib/api';
 import { useDataVersion } from '../lib/live';
 import { isMetricsTab, METRICS_TABS, type MetricsTab } from '../lib/metrics-view';
+import { parseModelDisplay } from '../lib/model-display';
 import { alignedRange, isRangeKey, RANGE_OPTIONS, RANGE_OPTIONS_SHORT, useRange } from '../lib/range';
 import type { MetricsModels, TurnRow } from '../lib/types';
 import { reloadMountedQueries, useJson } from '../lib/use-api';
@@ -121,9 +122,11 @@ export default function Metrics(): ReactElement {
   );
 
   const modelOptions = [{ value: ALL_MODELS, label: 'All models' }];
-  for (const row of models.data?.models ?? []) modelOptions.push({ value: row.model, label: row.model });
+  for (const row of models.data?.models ?? []) {
+    modelOptions.push({ value: row.model, label: parseModelDisplay(row.model).name });
+  }
   if (model !== null && !modelOptions.some((option) => option.value === model)) {
-    modelOptions.push({ value: model, label: model });
+    modelOptions.push({ value: model, label: parseModelDisplay(model).name });
   }
 
   const refresh = async (): Promise<void> => {

@@ -186,39 +186,41 @@ impl RawArray<'_> {
     /// dimensions, and exact byte length, any error returned here is an MLX runtime
     /// allocation/materialization failure rather than payload corruption.
     pub(crate) fn to_mx_array(&self) -> Result<MxArray> {
+        let host_oom = || napi::Error::from_reason("binary_codec: host decode allocation failed");
         match self.code {
             DTYPE_F32 => {
-                let values: Vec<f32> = self
-                    .bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
+                let chunks = self.bytes.as_chunks::<4>().0;
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(chunks.len())
+                    .map_err(|_| host_oom())?;
+                values.extend(chunks.iter().map(|b| f32::from_le_bytes(*b)));
                 MxArray::from_float32(&values, &self.shape)
             }
             DTYPE_I8 => {
-                let values: Vec<i8> = self.bytes.iter().map(|&b| b as i8).collect();
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(self.bytes.len())
+                    .map_err(|_| host_oom())?;
+                values.extend(self.bytes.iter().map(|&b| b as i8));
                 MxArray::from_int8(&values, &self.shape)
             }
             DTYPE_BF16 => {
-                let values: Vec<u16> = self
-                    .bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes(*b))
-                    .collect();
+                let chunks = self.bytes.as_chunks::<2>().0;
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(chunks.len())
+                    .map_err(|_| host_oom())?;
+                values.extend(chunks.iter().map(|b| u16::from_le_bytes(*b)));
                 MxArray::from_bfloat16(&values, &self.shape)
             }
             _ => {
-                let values: Vec<u16> = self
-                    .bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes(*b))
-                    .collect();
+                let chunks = self.bytes.as_chunks::<2>().0;
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(chunks.len())
+                    .map_err(|_| host_oom())?;
+                values.extend(chunks.iter().map(|b| u16::from_le_bytes(*b)));
                 MxArray::from_float16(&values, &self.shape)
             }
         }

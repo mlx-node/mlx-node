@@ -468,6 +468,10 @@ pub struct KvLayout {
     pub format: KvFormat,
     pub activation_bytes: u64,
     pub index_dimension: u64,
+    /// Number of index rows stored per KV page (defaults to
+    /// `KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS` = 8 for 4-token block indexers;
+    /// token-level DSA indexers such as Mistral 5 / NemoChonk set 32).
+    pub index_rows_per_page: u64,
 }
 
 impl KvLayout {
@@ -508,11 +512,13 @@ impl KvLayout {
             format,
             activation_bytes: dtype.byte_size() as u64,
             index_dimension: 0,
+            index_rows_per_page: KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS,
         }
     }
 
     /// The layout with a block index of `dimension` per page
-    /// (`Layout::indexDimension`).
+    /// (`Layout::indexDimension`), using the default `KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS`
+    /// index rows per page.
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) fn with_index(self, dimension: u64) -> Self {
         self.with_index_inner(dimension)
@@ -527,6 +533,30 @@ impl KvLayout {
     fn with_index_inner(self, dimension: u64) -> Self {
         Self {
             index_dimension: dimension,
+            index_rows_per_page: KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS,
+            ..self
+        }
+    }
+
+    /// The layout with a custom `index_rows_per_page` index plane of width
+    /// `dimension` per page (e.g., `with_index_rows(128, 32)` for NemoChonk's
+    /// 32 token-level index rows per 32-token page).
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code)]
+    pub(crate) fn with_index_rows(self, dimension: u64, index_rows_per_page: u64) -> Self {
+        self.with_index_rows_inner(dimension, index_rows_per_page)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn with_index_rows(self, dimension: u64, index_rows_per_page: u64) -> Self {
+        self.with_index_rows_inner(dimension, index_rows_per_page)
+    }
+
+    fn with_index_rows_inner(self, dimension: u64, index_rows_per_page: u64) -> Self {
+        Self {
+            index_dimension: dimension,
+            index_rows_per_page,
             ..self
         }
     }
@@ -537,7 +567,7 @@ impl KvLayout {
             KvFormat::Nvfp4 => 1,
             KvFormat::Int8 | KvFormat::Bf16 => 2,
         };
-        (KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS) * self.index_dimension * elem_bytes
+        self.index_rows_per_page * self.index_dimension * elem_bytes
     }
 
     fn data_bytes_per_layer_page(&self) -> u64 {
@@ -580,7 +610,7 @@ impl KvLayout {
                 pages_for_aligned_region(self.scale_bytes_per_layer_page()),
             ),
         };
-        if self.index_dimension == 0 {
+        if self.index_dimension == 0 || self.index_rows_per_page == 0 {
             pages
         } else {
             lcm(

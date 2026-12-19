@@ -50,6 +50,13 @@ const LABEL_CASES = [
   ['probe-nemotron-arch', { model_type: 'nemotron', architectures: ['NemotronHForCausalLM'] }, 'nemotron_h'],
   ['probe-k2-arch', { model_type: 'unknown', architectures: ['K2HorizonForCausalLM'] }, 'k2_horizon'],
   ['probe-qwen3-moe-arch', { model_type: 'unknown', architectures: ['Qwen3MoeForCausalLM'] }, 'qwen3_moe'],
+  ['probe-nemochonk-causal', { model_type: 'unknown', architectures: ['MistralLarge5ForCausalLM'] }, 'nemochonk'],
+  [
+    'probe-nemochonk-vlm',
+    { model_type: 'unknown', architectures: ['MistralLarge5ForConditionalGeneration'] },
+    'nemochonk',
+  ],
+  ['probe-nemochonk-params', { hybrid_layer_pattern: 'M-M*E', gdp: { n_qk_heads: 24 } }, 'nemochonk'],
 
   // Loader defaults and the dashboard's raw-string fallback for shapes the
   // loader fails closed on (a viewer must label, never throw).

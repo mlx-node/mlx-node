@@ -1655,4 +1655,87 @@ describe('buildPerfSummary', () => {
     // authoritative sample delta (10_000_000), never double-counting turn + sample (20_000_000).
     expect(summary.rollup.memory.diskReadBytesDelta).toBe(10_000_000);
   });
+
+  it('rates prefillTps on own_prefill_ms while ignoring perfDetail.ttftPartsMs.ownPrefill and keeping wall prefillMs intact', () => {
+    const summary = buildPerfSummary(
+      makeInput({
+        traceRecords: [
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            row: {
+              trace_id: 'tr-own-col',
+              ts: T0 + 2_000,
+              client_call: 'turn',
+              client_turn: 0,
+              model: 'Qwen4-35B-A3B',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              duration_ms: 3_000,
+              ttft_ms: 2_200,
+              prefill_ms: 2_000,
+              own_prefill_ms: 400,
+              prefill_tokens: 4_000,
+              prompt_tokens: 4_000,
+              cached_tokens: 0,
+              output_tokens: 20,
+              perfDetail: {
+                ttftPartsMs: { ownPrefill: 950, claimWait: 0, decode: 1050, otherPrefill: 0 },
+              },
+            },
+          },
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            row: {
+              trace_id: 'tr-legacy-detail-only',
+              ts: T0 + 5_000,
+              client_call: 'turn',
+              client_turn: 1,
+              model: 'Qwen4-35B-A3B',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              duration_ms: 3_000,
+              ttft_ms: 2_200,
+              prefill_ms: 2_000,
+              prefill_tokens: 4_000,
+              prompt_tokens: 4_000,
+              cached_tokens: 0,
+              output_tokens: 20,
+              perfDetail: {
+                ttftPartsMs: { ownPrefill: 500, claimWait: 0, decode: 1500, otherPrefill: 0 },
+              },
+            },
+          },
+          {
+            sessionId: SESSION_ID,
+            isSubagent: false,
+            row: {
+              trace_id: 'tr-wall-fallback',
+              ts: T0 + 8_000,
+              client_call: 'turn',
+              client_turn: 2,
+              model: 'Qwen4-35B-A3B',
+              outcome: 'ok',
+              finish_reason: 'stop',
+              duration_ms: 3_000,
+              ttft_ms: 2_200,
+              prefill_ms: 2_000,
+              prefill_tokens: 4_000,
+              prompt_tokens: 4_000,
+              cached_tokens: 0,
+              output_tokens: 20,
+            },
+          },
+        ],
+      }),
+    );
+
+    const byId = new Map(summary.turns.map((t) => [t.traceId, t]));
+    // Wall prefillMs and rollup prefillTotalMs stay wall-clock (2000 each = 6000 total).
+    expect(summary.rollup.wallTime.prefillTotalMs).toBe(6000);
+    expect(byId.get('tr-own-col')).toMatchObject({ prefillMs: 2000, prefillTps: 10_000 });
+    expect(byId.get('tr-legacy-detail-only')).toMatchObject({ prefillMs: 2000, prefillTps: 2_000 });
+    expect(byId.get('tr-wall-fallback')).toMatchObject({ prefillMs: 2000, prefillTps: 2_000 });
+  });
 });

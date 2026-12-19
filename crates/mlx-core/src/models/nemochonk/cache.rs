@@ -1,0 +1,1056 @@
+//! Recurrent GDP state, flat DSA KV/index cache, speculative GDP rollback tape,
+//! binary codec helpers for `PrefixDisk`, and paged KV adapter factory for NemoChonk.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use std::sync::{Arc, Mutex};
+
+use mlx_paged_attn::metal::MetalDtype;
+use mlx_paged_attn::{BlockAllocator, CacheRecency, LayerKVPool, PageLayout, PagedAttentionConfig};
+use napi::{Error, Result};
+
+use crate::array::{DType, MxArray};
+use crate::disk_tier::binary_codec::{DTYPE_BF16, DTYPE_F32, Reader, Writer};
+use crate::disk_tier::prefix_disk::DecodeOutcome;
+use crate::kernels::nemochonk as nc_kernels;
+use crate::transformer::KvFormat;
+use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+
+use super::config::NemoChonkConfig;
+
+const RECURRENT_MAGIC: u32 = 0x4E43_5253; // "NCRS"
+const RECURRENT_VERSION: u32 = 1;
+
+#[cfg(any(test, feature = "test-hooks"))]
+mod decode_fault {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DECODE_ALLOC_FAULT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current_fault() -> Option<String> {
+        DECODE_ALLOC_FAULT.with(|slot| slot.borrow().clone())
+    }
+
+    /// Thread-local RAII fault injector forcing Phase 2 (MLX array allocation)
+    /// of [`super::NemoChonkRecurrentState::try_decode_binary`] to return
+    /// [`crate::disk_tier::prefix_disk::DecodeOutcome::Materialize`] while
+    /// armed. Phase 1 host metadata validation still runs first so genuinely
+    /// corrupt payloads continue returning `DecodeOutcome::Corrupt`.
+    pub struct NemoChonkDecodeAllocFaultGuard {
+        prev: Option<String>,
+    }
+
+    impl NemoChonkDecodeAllocFaultGuard {
+        pub fn arm(reason: impl Into<String>) -> Self {
+            let prev = DECODE_ALLOC_FAULT.with(|slot| slot.borrow_mut().replace(reason.into()));
+            Self { prev }
+        }
+    }
+
+    impl Drop for NemoChonkDecodeAllocFaultGuard {
+        fn drop(&mut self) {
+            DECODE_ALLOC_FAULT.with(|slot| *slot.borrow_mut() = self.prev.take());
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use decode_fault::NemoChonkDecodeAllocFaultGuard;
+
+/// Per-layer recurrent state for one Gated DeltaProduct (GDP) mixer.
+#[derive(Clone)]
+pub struct NemoChonkGdpLayerState {
+    /// Householder linear-attention state: `[H, d_v, d_k]` Float32.
+    pub rec_state: MxArray,
+    /// Trailing 3-step depthwise conv1d window: `[3, C_conv]` BFloat16.
+    pub conv_state: MxArray,
+}
+
+impl NemoChonkGdpLayerState {
+    pub fn zeros(config: &NemoChonkConfig) -> Result<Self> {
+        let h = config.gdp.n_qk_heads as i64;
+        let dv = config.gdp.v_head_dim as i64;
+        let dk = config.gdp.qk_head_dim as i64;
+        let c_conv = config.gdp.conv_channels() as i64;
+        Ok(Self {
+            rec_state: MxArray::zeros(&[h, dv, dk], Some(DType::Float32))?,
+            conv_state: MxArray::zeros(&[3, c_conv], Some(DType::BFloat16))?,
+        })
+    }
+}
+
+/// Complete recurrent GDP state across all GDP layers of one sequence.
+#[derive(Clone)]
+pub struct NemoChonkRecurrentState {
+    /// Length `config.num_gdp_layers()` (32 for NemoChonk Nano).
+    pub layers: Vec<NemoChonkGdpLayerState>,
+    /// Number of tokens processed into this recurrent state.
+    pub seq_len: usize,
+}
+
+impl NemoChonkRecurrentState {
+    /// Allocate zero-initialized recurrent state for a fresh sequence.
+    pub fn zeros(config: &NemoChonkConfig) -> Result<Self> {
+        let n_gdp = config.num_gdp_layers();
+        let mut layers = Vec::with_capacity(n_gdp);
+        for _ in 0..n_gdp {
+            layers.push(NemoChonkGdpLayerState::zeros(config)?);
+        }
+        Ok(Self { layers, seq_len: 0 })
+    }
+
+    /// Exact device byte footprint of one sequence's recurrent GDP state.
+    pub fn byte_size(config: &NemoChonkConfig) -> usize {
+        let n_gdp = config.num_gdp_layers();
+        let rec_bytes = config.gdp.n_qk_heads * config.gdp.v_head_dim * config.gdp.qk_head_dim * 4;
+        let conv_bytes = 3 * config.gdp.conv_channels() * 2;
+        n_gdp * (rec_bytes + conv_bytes)
+    }
+
+    /// Clone all array handles (MLX arrays are immutable value handles).
+    pub fn clone_detached(&self) -> Self {
+        Self {
+            layers: self.layers.clone(),
+            seq_len: self.seq_len,
+        }
+    }
+
+    /// Collect all per-layer GDP recurrent and conv state arrays for evaluation.
+    pub fn collect_arrays_for_eval<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        for layer in &self.layers {
+            out.push(&layer.rec_state);
+            out.push(&layer.conv_state);
+        }
+    }
+
+    /// Stack `B` per-lane recurrent states into batched per-layer tensors:
+    /// - `conv_batched[l]`: `[B, 3, C_conv]` BFloat16
+    /// - `rec_batched[l]`: `[B, H, d_v, d_k]` Float32
+    ///
+    /// Pure lazy graph ops (zero `eval()` / CPU sync).
+    pub fn stack_batch(states: &[&Self]) -> Result<(Vec<MxArray>, Vec<MxArray>)> {
+        if states.is_empty() {
+            return Err(Error::from_reason(
+                "NemoChonkRecurrentState::stack_batch: empty batch",
+            ));
+        }
+        let n_layers = states[0].layers.len();
+        for (lane, st) in states.iter().enumerate() {
+            if st.layers.len() != n_layers {
+                return Err(Error::from_reason(format!(
+                    "NemoChonkRecurrentState::stack_batch: lane {lane} has {} layers, expected {n_layers}",
+                    st.layers.len()
+                )));
+            }
+        }
+
+        let mut conv_batched = Vec::with_capacity(n_layers);
+        let mut rec_batched = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            if states.len() == 1 {
+                conv_batched.push(states[0].layers[l].conv_state.expand_dims(0)?);
+                rec_batched.push(states[0].layers[l].rec_state.expand_dims(0)?);
+            } else {
+                let mut conv_slices = Vec::with_capacity(states.len());
+                let mut rec_slices = Vec::with_capacity(states.len());
+                for st in states {
+                    conv_slices.push(st.layers[l].conv_state.expand_dims(0)?);
+                    rec_slices.push(st.layers[l].rec_state.expand_dims(0)?);
+                }
+                let conv_refs: Vec<&MxArray> = conv_slices.iter().collect();
+                let rec_refs: Vec<&MxArray> = rec_slices.iter().collect();
+                conv_batched.push(MxArray::concatenate_many(conv_refs, Some(0))?);
+                rec_batched.push(MxArray::concatenate_many(rec_refs, Some(0))?);
+            }
+        }
+        Ok((conv_batched, rec_batched))
+    }
+
+    /// Scatter batched per-layer output states (`[B, 3, C_conv]`, `[B, H, d_v, d_k]`)
+    /// back into `B` individual lane states (zero `eval()` / CPU sync).
+    pub fn scatter_batch(
+        states: &mut [&mut Self],
+        conv_batched: &[MxArray],
+        rec_batched: &[MxArray],
+        new_seq_lens: &[usize],
+    ) -> Result<()> {
+        let b = states.len();
+        if b == 0 {
+            return Ok(());
+        }
+        if new_seq_lens.len() != b {
+            return Err(Error::from_reason(format!(
+                "NemoChonkRecurrentState::scatter_batch: new_seq_lens len {} != batch {b}",
+                new_seq_lens.len()
+            )));
+        }
+        let n_layers = states[0].layers.len();
+        if conv_batched.len() != n_layers || rec_batched.len() != n_layers {
+            return Err(Error::from_reason(format!(
+                "NemoChonkRecurrentState::scatter_batch: layer count mismatch ({}/{} vs {n_layers})",
+                conv_batched.len(),
+                rec_batched.len()
+            )));
+        }
+
+        if b == 1 {
+            let st = &mut states[0];
+            for l in 0..n_layers {
+                st.layers[l].conv_state = conv_batched[l].squeeze(Some(&[0]))?;
+                st.layers[l].rec_state = rec_batched[l].squeeze(Some(&[0]))?;
+            }
+            st.seq_len = new_seq_lens[0];
+            return Ok(());
+        }
+
+        for l in 0..n_layers {
+            let cs = conv_batched[l].shape()?;
+            let rs = rec_batched[l].shape()?;
+            let c_conv = cs[2];
+            let h = rs[1];
+            let dv = rs[2];
+            let dk = rs[3];
+            for (lane, st) in states.iter_mut().enumerate() {
+                let li = lane as i64;
+                // Detach each lane into compact standalone storage via `deep_copy`
+                // so retaining one lane (e.g. parked boundary state) never pins
+                // the entire `[B, ...]` batched buffer.
+                st.layers[l].conv_state = conv_batched[l]
+                    .slice(&[li, 0, 0], &[li + 1, 3, c_conv])?
+                    .squeeze(Some(&[0]))?
+                    .deep_copy()?;
+                st.layers[l].rec_state = rec_batched[l]
+                    .slice(&[li, 0, 0, 0], &[li + 1, h, dv, dk])?
+                    .squeeze(Some(&[0]))?
+                    .deep_copy()?;
+            }
+        }
+        for (st, &sl) in states.iter_mut().zip(new_seq_lens.iter()) {
+            st.seq_len = sl;
+        }
+        Ok(())
+    }
+
+    /// Encode this recurrent GDP state into a compact binary payload for `PrefixDisk`.
+    pub fn encode_binary(&self) -> Result<Vec<u8>> {
+        let mut w = Writer(Vec::new());
+        w.u32(RECURRENT_MAGIC);
+        w.u32(RECURRENT_VERSION);
+        w.u64(self.seq_len as u64);
+        w.u32(self.layers.len() as u32);
+        let mut refs: Vec<Option<&MxArray>> = Vec::with_capacity(self.layers.len() * 2);
+        for layer in &self.layers {
+            refs.push(Some(&layer.rec_state));
+            refs.push(Some(&layer.conv_state));
+        }
+        let ok = w.arrays(&refs, true)?;
+        if !ok {
+            return Err(Error::from_reason(
+                "NemoChonkRecurrentState::encode_binary: unsupported array dtype",
+            ));
+        }
+        Ok(w.into_inner())
+    }
+
+    /// Two-phase binary decoder distinguishing confirmed payload corruption
+    /// ([`DecodeOutcome::Corrupt`]) from transient MLX materialization failures
+    /// ([`DecodeOutcome::Materialize`]).
+    ///
+    /// Phase 1 validates magic, version, `seq_len` (and `expected_seq_len` when
+    /// provided), layer count, array descriptors, exact dtypes, exact shapes,
+    /// exact byte lengths, and zero trailing bytes purely on the host with zero
+    /// MLX calls.
+    ///
+    /// Phase 2 materializes the validated raw slices into [`MxArray`]s via
+    /// fallible constructors so allocation failures return
+    /// [`DecodeOutcome::Materialize`] and preserve the valid SSD object.
+    pub fn try_decode_binary(
+        bytes: &[u8],
+        config: &NemoChonkConfig,
+        expected_seq_len: Option<usize>,
+    ) -> DecodeOutcome<Self> {
+        // Phase 1: Pure host validation (zero MLX calls).
+        let mut r = Reader::new(bytes);
+        if r.u32() != Some(RECURRENT_MAGIC) || r.u32() != Some(RECURRENT_VERSION) {
+            return DecodeOutcome::Corrupt;
+        }
+        let Some(seq_len) = r.usize() else {
+            return DecodeOutcome::Corrupt;
+        };
+        if expected_seq_len.is_some_and(|want| seq_len != want) {
+            return DecodeOutcome::Corrupt;
+        }
+        let Some(n_layers) = r.u32().map(|n| n as usize) else {
+            return DecodeOutcome::Corrupt;
+        };
+        let expected_layers = config.num_gdp_layers();
+        if n_layers != expected_layers {
+            return DecodeOutcome::Corrupt;
+        }
+        let Some(expected_arrays) = n_layers.checked_mul(2) else {
+            return DecodeOutcome::Corrupt;
+        };
+        let Some(raw_arrays) = r.raw_arrays(expected_arrays, true) else {
+            return DecodeOutcome::Corrupt;
+        };
+        if !r.at_end() {
+            return DecodeOutcome::Corrupt;
+        }
+
+        let expected_rec = [
+            config.gdp.n_qk_heads as i64,
+            config.gdp.v_head_dim as i64,
+            config.gdp.qk_head_dim as i64,
+        ];
+        let expected_conv = [3i64, config.gdp.conv_channels() as i64];
+
+        let mut pairs = Vec::with_capacity(n_layers);
+        let mut iter = raw_arrays.into_iter();
+        for _ in 0..n_layers {
+            let (Some(Some(rec_raw)), Some(Some(conv_raw))) = (iter.next(), iter.next()) else {
+                return DecodeOutcome::Corrupt;
+            };
+            if rec_raw.code != DTYPE_F32 || rec_raw.shape.as_slice() != expected_rec {
+                return DecodeOutcome::Corrupt;
+            }
+            if conv_raw.code != DTYPE_BF16 || conv_raw.shape.as_slice() != expected_conv {
+                return DecodeOutcome::Corrupt;
+            }
+            pairs.push((rec_raw, conv_raw));
+        }
+
+        // Phase 2: Fallible MLX array materialization.
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(reason) = decode_fault::current_fault() {
+            return DecodeOutcome::Materialize(Error::from_reason(reason));
+        }
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for (rec_raw, conv_raw) in pairs {
+            let rec_state = match rec_raw.to_mx_array() {
+                Ok(arr) => arr,
+                Err(err) => return DecodeOutcome::Materialize(err),
+            };
+            let conv_state = match conv_raw.to_mx_array() {
+                Ok(arr) => arr,
+                Err(err) => return DecodeOutcome::Materialize(err),
+            };
+            layers.push(NemoChonkGdpLayerState {
+                rec_state,
+                conv_state,
+            });
+        }
+        DecodeOutcome::Ok(Self { layers, seq_len })
+    }
+
+    /// Decode a binary payload written by [`Self::encode_binary`], validating
+    /// magic, version, layer count, and exact shapes/dtypes against `config`.
+    pub fn decode_binary(bytes: &[u8], config: &NemoChonkConfig) -> Result<Self> {
+        match Self::try_decode_binary(bytes, config, None) {
+            DecodeOutcome::Ok(state) => Ok(state),
+            DecodeOutcome::Corrupt => Err(Error::from_reason(
+                "NemoChonkRecurrentState: corrupt or invalid binary payload",
+            )),
+            DecodeOutcome::Materialize(err) => Err(err),
+        }
+    }
+}
+
+/// Per-layer compact deferred-fold GDP tape captured during multi-step speculative
+/// verification (`K > 1, save_tape = true`), ~16x smaller than a full `[B, K, H, 64, 128]`
+/// FP32 state tape and bit-exact with AR decode.
+///
+/// Stores direct O(1) per-lane handle clones (`rec_states_in`, `conv_states_in`) so verify
+/// and batched replay commit require zero `stack_batch` / `scatter_batch` / `deep_copy` copies.
+pub struct NemoChonkGdpDeferredLayerTape {
+    /// Pre-verify per-lane standalone recurrent states (`len == B`): each `[H, d_v, d_k]` Float32.
+    pub rec_states_in: Vec<MxArray>,
+    /// Pre-verify per-lane standalone conv states (`len == B`): each `[3, C_conv]` BFloat16.
+    pub conv_states_in: Vec<MxArray>,
+    /// Per-step normalized Householder keys: `[B, K, H, n_H, 128]` Float32.
+    pub k_hat_tape: MxArray,
+    /// Per-step Householder values: `[B, K, H, n_H, 64]` Float32.
+    pub v_tape: MxArray,
+    /// Per-step decay + Householder betas: `[B, K, H, 1 + n_H]` Float32.
+    pub g_beta_tape: MxArray,
+    /// Per-step trailing conv1d window: `[B, K, 3, C_conv]` BFloat16.
+    pub conv_state_tape: MxArray,
+}
+
+/// Deferred-fold GDP tape captured during batched multi-step speculative verification
+/// (`K > 1, save_tape = true`) so lanes can commit cleanly to `keep_steps` (`0..=K`)
+/// in a single batched Metal dispatch per GDP layer via `gdp_replay_commit_lanes`
+/// (emitting standalone compact `[H, d_v, d_k]` F32 and `[3, C_conv]` BF16 states
+/// with zero `stack_batch` and zero `deep_copy()`!).
+pub struct NemoChonkGdpDeferredTape {
+    /// One deferred tape per GDP layer.
+    pub layers: Vec<NemoChonkGdpDeferredLayerTape>,
+}
+
+impl NemoChonkGdpDeferredTape {
+    /// Batched commit of one or more distinct lanes sharing this deferred tape.
+    ///
+    /// Each entry in `requests` is `(lane_idx, keep_steps, new_seq_len)`.
+    /// - All `keep_steps == 0`: O(1) handle clone of pre-verify standalone states (0 GPU dispatches).
+    /// - Single request: 1-lane `gdp_replay_commit_lanes` (1 dispatch/layer for both `rec` & `conv`).
+    /// - Multi-lane (`>= 2` requests): ONE `gdp_replay_commit_lanes` dispatch per GDP layer across
+    ///   all `B` lanes (`B <= 4` = 1 dispatch/layer, chunked by 4 for `B > 4`), zero `deep_copy()`.
+    ///
+    /// Returns one standalone compact [`NemoChonkRecurrentState`] per entry in `requests` order.
+    /// Pure lazy GPU ops, zero `eval()`.
+    pub fn commit_lanes_batch(
+        &self,
+        requests: &[(usize, usize, usize)],
+    ) -> Result<Vec<NemoChonkRecurrentState>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n_layers = self.layers.len();
+        if n_layers == 0 {
+            return Ok(requests
+                .iter()
+                .map(|&(_, _, new_seq_len)| NemoChonkRecurrentState {
+                    layers: Vec::new(),
+                    seq_len: new_seq_len,
+                })
+                .collect());
+        }
+
+        // Validate every layer and every request upfront before launching any GPU ops.
+        let b_dim = self.layers[0].rec_states_in.len();
+        if b_dim == 0 {
+            return Err(Error::from_reason(
+                "NemoChonkGdpDeferredTape::commit_lanes_batch: empty tape batch B=0",
+            ));
+        }
+        let mut seen_lane = vec![false; b_dim];
+        let mut req_keep_u32 = Vec::with_capacity(requests.len());
+        for &(lane, keep_steps, _) in requests {
+            if lane >= b_dim {
+                return Err(Error::from_reason(format!(
+                    "NemoChonkGdpDeferredTape::commit_lanes_batch: lane={lane} out of bounds for B={b_dim}"
+                )));
+            }
+            if seen_lane[lane] {
+                return Err(Error::from_reason(format!(
+                    "NemoChonkGdpDeferredTape::commit_lanes_batch: duplicate lane={lane}"
+                )));
+            }
+            seen_lane[lane] = true;
+            let keep_u32 = u32::try_from(keep_steps).map_err(|_| {
+                Error::from_reason("NemoChonkGdpDeferredTape: keep_steps overflows u32")
+            })?;
+            req_keep_u32.push(keep_u32);
+        }
+        for (l, layer_tape) in self.layers.iter().enumerate() {
+            if layer_tape.rec_states_in.len() != b_dim || layer_tape.conv_states_in.len() != b_dim {
+                return Err(Error::from_reason(format!(
+                    "NemoChonkGdpDeferredTape::commit_lanes_batch: layer {l} state counts \
+                     rec={} conv={} != B={b_dim}",
+                    layer_tape.rec_states_in.len(),
+                    layer_tape.conv_states_in.len()
+                )));
+            }
+            let cs = layer_tape.conv_state_tape.shape()?;
+            let k_max = cs[1] as usize;
+            if cs[0] as usize != b_dim {
+                return Err(Error::from_reason(format!(
+                    "NemoChonkGdpDeferredTape::commit_lanes_batch: layer {l} tape B={} != B={b_dim}",
+                    cs[0]
+                )));
+            }
+            for &(lane, keep_steps, _) in requests {
+                if keep_steps > k_max {
+                    return Err(Error::from_reason(format!(
+                        "NemoChonkGdpDeferredTape::commit_lanes_batch: (lane={lane}, keep_steps={keep_steps}) \
+                         out of bounds for B={b_dim}, K={k_max} at GDP layer {l}"
+                    )));
+                }
+            }
+        }
+
+        let mut per_req_layers: Vec<Vec<NemoChonkGdpLayerState>> = (0..requests.len())
+            .map(|_| Vec::with_capacity(n_layers))
+            .collect();
+
+        if requests.iter().all(|&(_, keep, _)| keep == 0) {
+            for layer_tape in &self.layers {
+                for (req_idx, &(lane, _, _)) in requests.iter().enumerate() {
+                    per_req_layers[req_idx].push(NemoChonkGdpLayerState {
+                        rec_state: layer_tape.rec_states_in[lane].clone(),
+                        conv_state: layer_tape.conv_states_in[lane].clone(),
+                    });
+                }
+            }
+        } else if requests.len() == 1 {
+            let lane = requests[0].0;
+            let keep_u32 = req_keep_u32[0];
+            let li = lane as i64;
+            for layer_tape in &self.layers {
+                let committed = if b_dim == 1 {
+                    nc_kernels::gdp_replay_commit_lanes(
+                        &[&layer_tape.rec_states_in[0]],
+                        &[&layer_tape.conv_states_in[0]],
+                        &layer_tape.k_hat_tape,
+                        &layer_tape.v_tape,
+                        &layer_tape.g_beta_tape,
+                        &layer_tape.conv_state_tape,
+                        &[keep_u32],
+                    )?
+                } else {
+                    let kt_1 = layer_tape.k_hat_tape.slice_axis(0, li, li + 1)?;
+                    let vt_1 = layer_tape.v_tape.slice_axis(0, li, li + 1)?;
+                    let gbt_1 = layer_tape.g_beta_tape.slice_axis(0, li, li + 1)?;
+                    let ct_1 = layer_tape.conv_state_tape.slice_axis(0, li, li + 1)?;
+                    nc_kernels::gdp_replay_commit_lanes(
+                        &[&layer_tape.rec_states_in[lane]],
+                        &[&layer_tape.conv_states_in[lane]],
+                        &kt_1,
+                        &vt_1,
+                        &gbt_1,
+                        &ct_1,
+                        &[keep_u32],
+                    )?
+                };
+                let rec_state = committed.rec_states_out.into_iter().next().ok_or_else(|| {
+                    Error::from_reason("NemoChonkGdpDeferredTape: missing single-lane rec output")
+                })?;
+                let conv_state = committed
+                    .conv_states_out
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "NemoChonkGdpDeferredTape: missing single-lane conv output",
+                        )
+                    })?;
+                per_req_layers[0].push(NemoChonkGdpLayerState {
+                    rec_state,
+                    conv_state,
+                });
+            }
+        } else {
+            let mut keep_all = vec![0u32; b_dim];
+            for (&(lane, _, _), &keep_u32) in requests.iter().zip(req_keep_u32.iter()) {
+                keep_all[lane] = keep_u32;
+            }
+            for layer_tape in &self.layers {
+                let rec_refs: Vec<&MxArray> = layer_tape.rec_states_in.iter().collect();
+                let conv_refs: Vec<&MxArray> = layer_tape.conv_states_in.iter().collect();
+                let committed = nc_kernels::gdp_replay_commit_lanes(
+                    &rec_refs,
+                    &conv_refs,
+                    &layer_tape.k_hat_tape,
+                    &layer_tape.v_tape,
+                    &layer_tape.g_beta_tape,
+                    &layer_tape.conv_state_tape,
+                    &keep_all,
+                )?;
+                let mut rec_slots: Vec<Option<MxArray>> =
+                    committed.rec_states_out.into_iter().map(Some).collect();
+                let mut conv_slots: Vec<Option<MxArray>> =
+                    committed.conv_states_out.into_iter().map(Some).collect();
+                for (req_idx, &(lane, _, _)) in requests.iter().enumerate() {
+                    let rec_state = rec_slots[lane].take().ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "NemoChonkGdpDeferredTape: missing rec output for lane {lane}"
+                        ))
+                    })?;
+                    let conv_state = conv_slots[lane].take().ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "NemoChonkGdpDeferredTape: missing conv output for lane {lane}"
+                        ))
+                    })?;
+                    per_req_layers[req_idx].push(NemoChonkGdpLayerState {
+                        rec_state,
+                        conv_state,
+                    });
+                }
+            }
+        }
+
+        Ok(per_req_layers
+            .into_iter()
+            .zip(requests.iter())
+            .map(|(layers, &(_, _, new_seq_len))| NemoChonkRecurrentState {
+                layers,
+                seq_len: new_seq_len,
+            })
+            .collect())
+    }
+
+    /// Commit `lane`'s GDP state by replaying `0..keep_steps` (`keep_steps in 0..=K`)
+    /// from pre-verify `rec_states_in[lane]` using the compact deferred tape.
+    ///
+    /// Produces standalone compact `[H, d_v, d_k]` F32 `rec_state` and `[3, C_conv]` BF16
+    /// `conv_state` directly via `gdp_replay_commit_lanes` (zero `deep_copy()`). Pure lazy GPU ops,
+    /// zero `eval()`.
+    pub fn commit_lane_step(
+        &self,
+        lane: usize,
+        keep_steps: usize,
+        dst: &mut NemoChonkRecurrentState,
+        new_seq_len: usize,
+    ) -> Result<()> {
+        if self.layers.len() != dst.layers.len() {
+            return Err(Error::from_reason(format!(
+                "NemoChonkGdpDeferredTape::commit_lane_step: tape layer count {} != state {}",
+                self.layers.len(),
+                dst.layers.len()
+            )));
+        }
+        let committed = self
+            .commit_lanes_batch(&[(lane, keep_steps, new_seq_len)])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                Error::from_reason("NemoChonkGdpDeferredTape::commit_lane_step: empty commit")
+            })?;
+        *dst = committed;
+        Ok(())
+    }
+}
+
+/// Step granularity (in tokens) for growing preallocated flat DSA KV/index slabs.
+pub const FLAT_DSA_CACHE_STEP: usize = 256;
+
+/// Write `src [n, dim]` into rows `[start..end)` of a step-grown `[cap, dim]` slab
+/// without mutating any sibling `MxArray` handle sharing the prior descriptor.
+fn write_rows_into_slab(
+    slot: &mut Option<MxArray>,
+    start: usize,
+    end: usize,
+    cap: usize,
+    src: &MxArray,
+) -> Result<()> {
+    let dim = src.shape_at(1)?;
+    let dtype = src.dtype()?;
+    let need_grow = match slot.as_ref() {
+        Some(existing) => (existing.shape_at(0)? as usize) < cap,
+        None => true,
+    };
+    if need_grow {
+        let fresh = MxArray::zeros(&[(cap - start) as i64, dim], Some(dtype))?;
+        let grown = match slot.as_ref() {
+            Some(old) if start > 0 => {
+                MxArray::concatenate(&old.slice_axis(0, 0, start as i64)?, &fresh, 0)?
+            }
+            _ => fresh,
+        };
+        *slot = Some(grown);
+    }
+    let buf = slot
+        .as_mut()
+        .ok_or_else(|| Error::from_reason("NemoChonkFlatDsaLayerCache: slab missing after grow"))?;
+    let buf_rows = buf.shape_at(0)?;
+    // Fresh C++ `mlx::core::array` descriptor so `slice_assign_axis_inplace` never
+    // mutates a cloned sibling's `Arc<MxHandle>`.
+    let mut owned = buf.reshape(&[buf_rows, dim])?;
+    owned.slice_assign_axis_inplace(0, start as i64, end as i64, src)?;
+    *buf = owned;
+    Ok(())
+}
+
+/// Flat (non-paged) per-layer KV + indexer-key cache for one DSA layer (or MTP layer).
+///
+/// Uses a step-256 preallocated slab with in-place `slice_assign_axis_inplace` for O(1)
+/// amortized appends and O(1) truncation/rollback. Speculative snapshots created via
+/// [`Self::clone_snapshot`] borrow the committed base slab read-only and stage draft
+/// tokens (`<= 3`) in a tiny delta overlay so drafting never copies or mutates the
+/// committed `[N, 256]` base buffer.
+#[derive(Clone, Default)]
+pub struct NemoChonkFlatDsaLayerCache {
+    /// Preallocated `[base_cap, head_dim]` BFloat16 slab (rows `0..base_len` valid).
+    base_keys: Option<MxArray>,
+    /// Preallocated `[base_cap, head_dim]` BFloat16 slab.
+    base_values: Option<MxArray>,
+    /// Optional preallocated `[base_cap, index_dim]` BFloat16 slab.
+    base_index_keys: Option<MxArray>,
+    base_len: usize,
+    base_cap: usize,
+    /// When `true`, `base_*` is immutable (read-only snapshot) and appends land in `overlay_*`.
+    is_overlay: bool,
+    overlay_keys: Option<MxArray>,
+    overlay_values: Option<MxArray>,
+    overlay_index_keys: Option<MxArray>,
+    overlay_len: usize,
+}
+
+impl NemoChonkFlatDsaLayerCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.base_len + self.overlay_len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn base_len(&self) -> usize {
+        self.base_len
+    }
+
+    #[inline]
+    pub fn overlay_len(&self) -> usize {
+        self.overlay_len
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.base_cap
+    }
+
+    #[inline]
+    pub fn is_overlay(&self) -> bool {
+        self.is_overlay
+    }
+
+    /// Active committed base `(keys, values)` slices `[base_len, head_dim]` (zero-copy view).
+    pub fn active_base_kv(&self) -> Result<Option<(MxArray, MxArray)>> {
+        if self.base_len == 0 {
+            return Ok(None);
+        }
+        let k = self.base_keys.as_ref().ok_or_else(|| {
+            Error::from_reason("NemoChonkFlatDsaLayerCache: missing base_keys while base_len > 0")
+        })?;
+        let v = self.base_values.as_ref().ok_or_else(|| {
+            Error::from_reason("NemoChonkFlatDsaLayerCache: missing base_values while base_len > 0")
+        })?;
+        let bl = self.base_len as i64;
+        Ok(Some((k.slice_axis(0, 0, bl)?, v.slice_axis(0, 0, bl)?)))
+    }
+
+    /// Active committed base index keys `[base_len, index_dim]` (zero-copy view).
+    pub fn active_base_index_keys(&self) -> Result<Option<MxArray>> {
+        if self.base_len == 0 {
+            return Ok(None);
+        }
+        match self.base_index_keys.as_ref() {
+            Some(ki) => Ok(Some(ki.slice_axis(0, 0, self.base_len as i64)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Speculative overlay `(keys, values)` `[overlay_len, head_dim]` when `overlay_len > 0`.
+    pub fn overlay_kv(&self) -> Result<Option<(MxArray, MxArray)>> {
+        if self.overlay_len == 0 {
+            return Ok(None);
+        }
+        let k = self.overlay_keys.as_ref().ok_or_else(|| {
+            Error::from_reason(
+                "NemoChonkFlatDsaLayerCache: missing overlay_keys while overlay_len > 0",
+            )
+        })?;
+        let v = self.overlay_values.as_ref().ok_or_else(|| {
+            Error::from_reason(
+                "NemoChonkFlatDsaLayerCache: missing overlay_values while overlay_len > 0",
+            )
+        })?;
+        Ok(Some((k.clone(), v.clone())))
+    }
+
+    /// Speculative overlay index keys `[overlay_len, index_dim]` when `overlay_len > 0`.
+    pub fn overlay_index_keys(&self) -> Option<&MxArray> {
+        if self.overlay_len == 0 {
+            None
+        } else {
+            self.overlay_index_keys.as_ref()
+        }
+    }
+
+    /// Collect all live backing arrays for asynchronous graph evaluation.
+    pub fn collect_arrays_for_eval<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        if let Some(ref k) = self.base_keys {
+            out.push(k);
+        }
+        if let Some(ref v) = self.base_values {
+            out.push(v);
+        }
+        if let Some(ref ki) = self.base_index_keys {
+            out.push(ki);
+        }
+        if let Some(ref k) = self.overlay_keys {
+            out.push(k);
+        }
+        if let Some(ref v) = self.overlay_values {
+            out.push(v);
+        }
+        if let Some(ref ki) = self.overlay_index_keys {
+            out.push(ki);
+        }
+    }
+
+    /// Append `k [N, head_dim]`, `v [N, head_dim]`, and optional `k_idx [N, index_dim]`.
+    ///
+    /// - On committed caches (`!is_overlay`), writes into step-256 preallocated slabs
+    ///   in-place via `slice_assign_axis_inplace` (O(1) amortized, zero per-token full copy).
+    /// - On speculative overlay snapshots (`is_overlay`), appends only to tiny `overlay_*`
+    ///   buffers so the committed `[N, head_dim]` base slab is never copied or mutated.
+    pub fn append(&mut self, k: &MxArray, v: &MxArray, k_idx: Option<&MxArray>) -> Result<()> {
+        let n = k.shape_at(0)? as usize;
+        if n == 0 {
+            return Ok(());
+        }
+        if self.is_overlay {
+            self.overlay_keys = Some(match &self.overlay_keys {
+                Some(prev) => MxArray::concatenate(prev, k, 0)?,
+                None => k.clone(),
+            });
+            self.overlay_values = Some(match &self.overlay_values {
+                Some(prev) => MxArray::concatenate(prev, v, 0)?,
+                None => v.clone(),
+            });
+            if let Some(ki) = k_idx {
+                self.overlay_index_keys = Some(match &self.overlay_index_keys {
+                    Some(prev) => MxArray::concatenate(prev, ki, 0)?,
+                    None => ki.clone(),
+                });
+            }
+            self.overlay_len += n;
+            return Ok(());
+        }
+
+        let start = self.base_len;
+        let end = start + n;
+        let target_cap = if end > self.base_cap {
+            end.next_multiple_of(FLAT_DSA_CACHE_STEP)
+        } else {
+            self.base_cap
+        };
+        write_rows_into_slab(&mut self.base_keys, start, end, target_cap, k)?;
+        write_rows_into_slab(&mut self.base_values, start, end, target_cap, v)?;
+        if let Some(ki) = k_idx {
+            write_rows_into_slab(&mut self.base_index_keys, start, end, target_cap, ki)?;
+        }
+        self.base_len = end;
+        self.base_cap = target_cap;
+        Ok(())
+    }
+
+    /// Truncate the cache to `new_len` tokens (O(1) cursor rewind on the slab;
+    /// used for MTP rollback and chained-cycle anchor rewind).
+    pub fn truncate(&mut self, new_len: usize) -> Result<()> {
+        let cur_len = self.len();
+        if new_len >= cur_len {
+            return Ok(());
+        }
+        if new_len == 0 {
+            self.reset();
+            return Ok(());
+        }
+        if new_len <= self.base_len {
+            self.overlay_keys = None;
+            self.overlay_values = None;
+            self.overlay_index_keys = None;
+            self.overlay_len = 0;
+            self.base_len = new_len;
+            return Ok(());
+        }
+        let ov_keep = (new_len - self.base_len) as i64;
+        if let Some(ref k) = self.overlay_keys {
+            self.overlay_keys = Some(k.slice_axis(0, 0, ov_keep)?);
+        }
+        if let Some(ref v) = self.overlay_values {
+            self.overlay_values = Some(v.slice_axis(0, 0, ov_keep)?);
+        }
+        if let Some(ref ki) = self.overlay_index_keys {
+            self.overlay_index_keys = Some(ki.slice_axis(0, 0, ov_keep)?);
+        }
+        self.overlay_len = ov_keep as usize;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.base_keys = None;
+        self.base_values = None;
+        self.base_index_keys = None;
+        self.base_len = 0;
+        self.base_cap = 0;
+        self.is_overlay = false;
+        self.overlay_keys = None;
+        self.overlay_values = None;
+        self.overlay_index_keys = None;
+        self.overlay_len = 0;
+    }
+
+    /// O(1) read-only base + delta overlay snapshot for speculative rollout without
+    /// mutating or copying the live committed base slab.
+    pub fn clone_snapshot(&self) -> Self {
+        let bl = self.base_len as i64;
+        // Slice `[0..base_len]` creates fresh `MxArray` views (zero data copy, distinct
+        // `MxHandle` descriptors) so future committed appends never alias snapshot handles.
+        let (base_keys, base_values, base_index_keys) = if self.base_len > 0 {
+            (
+                self.base_keys
+                    .as_ref()
+                    .and_then(|a| a.slice_axis(0, 0, bl).ok()),
+                self.base_values
+                    .as_ref()
+                    .and_then(|a| a.slice_axis(0, 0, bl).ok()),
+                self.base_index_keys
+                    .as_ref()
+                    .and_then(|a| a.slice_axis(0, 0, bl).ok()),
+            )
+        } else {
+            (None, None, None)
+        };
+        Self {
+            base_keys,
+            base_values,
+            base_index_keys,
+            base_len: self.base_len,
+            base_cap: self.base_len,
+            is_overlay: true,
+            overlay_keys: self.overlay_keys.clone(),
+            overlay_values: self.overlay_values.clone(),
+            overlay_index_keys: self.overlay_index_keys.clone(),
+            overlay_len: self.overlay_len,
+        }
+    }
+}
+
+/// Complete flat (non-paged) cache for NemoChonk (GDP recurrent states + flat DSA KV/index caches).
+#[derive(Clone)]
+pub struct NemoChonkFlatCache {
+    pub gdp: NemoChonkRecurrentState,
+    pub dsa: Vec<NemoChonkFlatDsaLayerCache>,
+    pub offset: usize,
+}
+
+impl NemoChonkFlatCache {
+    pub fn new(config: &NemoChonkConfig) -> Result<Self> {
+        let gdp = NemoChonkRecurrentState::zeros(config)?;
+        let dsa = vec![NemoChonkFlatDsaLayerCache::new(); config.num_dsa_layers()];
+        Ok(Self {
+            gdp,
+            dsa,
+            offset: 0,
+        })
+    }
+
+    pub fn reset(&mut self, config: &NemoChonkConfig) -> Result<()> {
+        self.gdp = NemoChonkRecurrentState::zeros(config)?;
+        for c in &mut self.dsa {
+            c.reset();
+        }
+        self.offset = 0;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn clone_snapshot(&self) -> Self {
+        Self {
+            gdp: self.gdp.clone_detached(),
+            dsa: self
+                .dsa
+                .iter()
+                .map(NemoChonkFlatDsaLayerCache::clone_snapshot)
+                .collect(),
+            offset: self.offset,
+        }
+    }
+}
+
+/// Build NemoChonk's exact [`PagedAttentionConfig`], KV [`MetalDtype`], and
+/// token-major KV + per-token BF16 indexer [`PageLayout`] specification.
+pub fn nemochonk_paged_pool_spec(
+    config: &NemoChonkConfig,
+    block_size: u32,
+    kv_format: KvFormat,
+) -> Result<(PagedAttentionConfig, MetalDtype, PageLayout)> {
+    let cache_dtype = match kv_format {
+        KvFormat::Bf16 => MetalDtype::BFloat16,
+        KvFormat::Int8 => MetalDtype::Int8,
+        other => {
+            return Err(Error::from_reason(format!(
+                "NemoChonk paged DSA cache supports Bf16 and Int8, got {other:?}"
+            )));
+        }
+    };
+    let num_dsa = config.num_dsa_layers() as u32;
+    if num_dsa == 0 {
+        return Err(Error::from_reason(
+            "create_nemochonk_paged_adapter: config has 0 DSA layers",
+        ));
+    }
+    let pa_cfg = PagedAttentionConfig {
+        block_size,
+        gpu_memory_mb: 1024,
+        head_size: config.head_dim as u32,
+        num_kv_heads: config.n_kv_heads as u32,
+        num_layers: num_dsa,
+        max_seq_len: Some(config.max_position_embeddings.min(u32::MAX as usize) as u32),
+        max_batch_size: Some(64),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: block_size,
+        index_dimension: config.dsa_index_dim() as u32,
+    };
+    Ok((pa_cfg, cache_dtype, layout))
+}
+
+/// Construct a [`PagedKVCacheAdapter`] configured with NemoChonk's exact
+/// token-major KV + per-token BF16 indexer plane layout (`[nb, 1, block_size, 256]`
+/// K/V in BF16 or INT8 + `[nb, block_size, 128]` BF16 index plane), sharing
+/// `recency` with the hybrid state store for unified LRU eviction order.
+pub fn create_nemochonk_paged_adapter_with_recency(
+    config: &NemoChonkConfig,
+    num_blocks: u32,
+    max_num_blocks: u32,
+    block_size: u32,
+    kv_format: KvFormat,
+    recency: Arc<CacheRecency>,
+) -> Result<PagedKVCacheAdapter> {
+    let (pa_cfg, cache_dtype, layout) = nemochonk_paged_pool_spec(config, block_size, kv_format)?;
+    let pool = LayerKVPool::new_with_index_dtype(
+        pa_cfg,
+        num_blocks,
+        max_num_blocks,
+        cache_dtype,
+        layout,
+        MetalDtype::BFloat16,
+    )
+    .map_err(Error::from_reason)?;
+    let allocator = Arc::new(Mutex::new(BlockAllocator::with_recency(
+        num_blocks,
+        max_num_blocks,
+        block_size,
+        recency,
+    )));
+    PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size).map_err(Error::from_reason)
+}
+
+/// Construct a [`PagedKVCacheAdapter`] configured with NemoChonk's exact
+/// token-major KV + per-token BF16 indexer plane layout (`[nb, 1, block_size, 256]`
+/// K/V in BF16 or INT8 + `[nb, block_size, 128]` BF16 index plane).
+pub fn create_nemochonk_paged_adapter(
+    config: &NemoChonkConfig,
+    num_blocks: u32,
+    max_num_blocks: u32,
+    block_size: u32,
+    kv_format: KvFormat,
+) -> Result<PagedKVCacheAdapter> {
+    create_nemochonk_paged_adapter_with_recency(
+        config,
+        num_blocks,
+        max_num_blocks,
+        block_size,
+        kv_format,
+        Arc::new(CacheRecency::new()),
+    )
+}

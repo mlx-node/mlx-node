@@ -6,9 +6,13 @@ import type { ChatResult, ChatStreamProgress, SchedulerStats } from '@mlx-node/c
 import type { SessionCapableModel } from '@mlx-node/lm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+const mockMemoryStats = vi.fn<
+  () => { active: number; peak: number; cache: number; wiredLimit: number; kvPool?: number }
+>(() => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }));
+
 vi.mock('@mlx-node/core', () => ({
   __internal__: { clearCache: () => {} },
-  memoryStats: () => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }),
+  memoryStats: () => mockMemoryStats(),
 }));
 
 import {
@@ -370,6 +374,8 @@ describe('runtime sampler', () => {
   afterEach(async () => {
     await sampler?.stop();
     sampler = null;
+    mockMemoryStats.mockReset();
+    mockMemoryStats.mockImplementation(() => ({ active: 0, peak: 0, cache: 0, wiredLimit: 0 }));
     vi.useRealTimers();
     rmSync(dir, { recursive: true, force: true });
     if (savedEnv === undefined) delete process.env.MLX_AGENT_METRICS;
@@ -763,6 +769,7 @@ describe('runtime sampler', () => {
         slotReason: null,
         prepareMs: null,
         prefillElapsedMs: null,
+        prefillOwnMs: null,
         decodeElapsedMs: null,
         promptTokens: 100,
         cachedTokens: 60,
@@ -779,6 +786,41 @@ describe('runtime sampler', () => {
     expect(existsSync(liveFile)).toBe(false);
     expect(records.at(-1)).toMatchObject({ k: 'exit' });
     expect(records.at(-2)).toMatchObject({ k: 'sample' });
+  });
+
+  it('publishes rounded prefillOwnMs on live turns alongside wall prefillElapsedMs', async () => {
+    const binding = fakeBinding();
+    binding.state.live = 1;
+    binding.state.turns = [
+      {
+        traceId: 't-own',
+        model: 'claude-haiku-4-5',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0,
+        stream: true,
+        dispatch: 'start',
+        progress: {
+          phase: 'prefill',
+          prefillTotal: 4096,
+          prefillDone: 2048,
+          cachedTokens: 0,
+          prefillElapsedMs: 1420.4,
+          prefillOwnMs: 312.6,
+        },
+        clientSession: null,
+      },
+    ];
+    start([binding.entry]);
+    await landed();
+    const liveFile = join(dir, `live-${process.pid}.json`);
+    const live = JSON.parse(readFileSync(liveFile, 'utf8')) as RuntimeLiveFile;
+    expect(live.turns[0]).toMatchObject({
+      traceId: 't-own',
+      phase: 'prefill',
+      prefillElapsedMs: 1420,
+      prefillOwnMs: 313,
+    });
   });
 
   it('writes a null capture limit when the host has the disk cache off', async () => {
@@ -2281,5 +2323,74 @@ describe('runtime sampler', () => {
     expect(getActiveRuntimeStartedAt()).toBe(T0 + 60_000);
     await sampler!.stop();
     sampler = null;
+  });
+
+  it('emits kvPool in live snapshots and memKvPool in samples while keeping mem.peak unchanged and degrading gracefully when absent', async () => {
+    // 1. Default safeMemory() reads kvPool from core.memoryStats() (positive value).
+    mockMemoryStats.mockReturnValue({
+      active: 12_000_000_000,
+      peak: 15_000_000_000,
+      cache: 2_000_000_000,
+      wiredLimit: 96_000_000_000,
+      kvPool: 18_000_000_000,
+    });
+    const posRecords = start([], { memory: undefined, wiredLimit: undefined });
+    await landed();
+    const posLive = readLive();
+    expect(posLive.mem).toMatchObject({
+      active: 12_000_000_000,
+      peak: 15_000_000_000,
+      cache: 2_000_000_000,
+      kvPool: 18_000_000_000,
+      wiredLimit: 96_000_000_000,
+    });
+    expect(samples(posRecords)[0]).toMatchObject({
+      memActive: 12_000_000_000,
+      memPeak: 15_000_000_000,
+      memCache: 2_000_000_000,
+      memKvPool: 18_000_000_000,
+    });
+
+    await sampler!.stop();
+    sampler = null;
+
+    // 2. Genuine zero kvPool is preserved as 0 (not dropped).
+    mockMemoryStats.mockReturnValue({
+      active: 4_000_000_000,
+      peak: 6_000_000_000,
+      cache: 500_000_000,
+      wiredLimit: 96_000_000_000,
+      kvPool: 0,
+    });
+    const zeroRecords = start([], { memory: undefined, wiredLimit: undefined });
+    await landed();
+    expect(readLive().mem.kvPool).toBe(0);
+    expect(samples(zeroRecords)[0]?.memKvPool).toBe(0);
+
+    await sampler!.stop();
+    sampler = null;
+
+    // 3. Older native binary / mock omitting kvPool omits kvPool & memKvPool cleanly.
+    mockMemoryStats.mockReturnValue({
+      active: 4_000_000_000,
+      peak: 6_000_000_000,
+      cache: 500_000_000,
+      wiredLimit: 96_000_000_000,
+    });
+    const legacyRecords = start([], { memory: undefined, wiredLimit: undefined });
+    await landed();
+    expect('kvPool' in readLive().mem).toBe(false);
+    expect('memKvPool' in samples(legacyRecords)[0]!).toBe(false);
+
+    await sampler!.stop();
+    sampler = null;
+
+    // 4. Invalid kvPoolBytes (-1 / NaN) from a custom memory reader is omitted cleanly.
+    const badRecords = start([], {
+      memory: () => ({ activeBytes: 100, peakBytes: 200, cacheBytes: 50, kvPoolBytes: -10 }),
+    });
+    await landed();
+    expect('kvPool' in readLive().mem).toBe(false);
+    expect('memKvPool' in samples(badRecords)[0]!).toBe(false);
   });
 });

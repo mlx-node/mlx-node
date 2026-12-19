@@ -23,6 +23,7 @@ import {
   formatRelativeTime,
 } from '../../lib/format';
 import { modelColor } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import type { RuntimeProcessLive, RuntimeSeries } from '../../lib/types';
 import { PageGrid, PageSection } from '../../shell/page';
 
@@ -95,7 +96,7 @@ function PoolCard({
             })}
           </p>
           <CellGrid
-            label={fill(S.gridLabel, { model: chosen })}
+            label={fill(S.gridLabel, { model: parseModelDisplay(chosen).name })}
             capacity={latest.blockCapacity}
             segments={pool.segments}
             reserved={pool.reserved > 0 ? { value: pool.reserved, label: S.reserved } : undefined}
@@ -197,7 +198,7 @@ export function PoolSection({
   const chosen = model !== null && names.includes(model) ? model : (names[0] ?? model);
   const entry = entries.find((item) => item.model === chosen);
   const live = loaded.find((item) => item.name === chosen);
-  const options: Segment[] = names.map((name) => ({ value: name, label: name }));
+  const options: Segment[] = names.map((name) => ({ value: name, label: parseModelDisplay(name).name }));
 
   const actions = rangeControl;
   // In the grid, not in the section head: a long list of names then scrolls inside the switch, not past the page.
@@ -261,7 +262,10 @@ export function PoolSection({
           {switcher}
           <Panel className="col-span-12">
             {flat ? (
-              <MetricsLine before={fill(S.flat, { model: chosen ?? S.thisModel })} after={S.flatEnd} />
+              <MetricsLine
+                before={fill(S.flat, { model: chosen !== null ? parseModelDisplay(chosen).name : S.thisModel })}
+                after={S.flatEnd}
+              />
             ) : (
               <p className="text-caption text-secondary">{S.unread}</p>
             )}

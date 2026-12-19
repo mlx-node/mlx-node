@@ -1334,7 +1334,7 @@ pub(crate) fn admit_paged_turn_ref_with_prerendered<B: ChatBackend>(
             && pre.cache_salt == setup.params.cache_salt
             && setup.tokenizer.is_prerender_history_fresh(
                 pre.cache_salt,
-                pre.is_inkling2,
+                pre.uses_native_turn_history,
                 pre.turn_history_snapshot,
                 pre.pending_pin.as_ref(),
             )
@@ -1805,7 +1805,7 @@ fn run_admitted_turn<B: ChatBackend>(
     let mut turn_streaming = streaming.as_ref().map(|_| {
         TurnStreaming::new(
             backend,
-            tokenizer.inner(),
+            tokenizer.as_ref(),
             thinking.enabled,
             stream_skip_special,
         )
@@ -2015,6 +2015,7 @@ fn run_admitted_turn<B: ChatBackend>(
     };
     if reuse_cache {
         let logical_prompt = backend.template_history_comparison_tokens(&tokens);
+        let uses_native_history = matches!(backend.family_name(), "inkling2" | "nemochonk");
         tokenizer.record_turn_token_history_with_pin(
             p.cache_salt,
             &logical_prompt,
@@ -2022,7 +2023,7 @@ fn run_admitted_turn<B: ChatBackend>(
             &pre_finalize_finish_reason,
             eos_id,
             &extra_eos_ids,
-            backend.family_name() == "inkling2",
+            uses_native_history,
             crate::tokenizer::turn_history::TurnHistoryPin::from_option(turn_history_pin.as_ref()),
         );
     }

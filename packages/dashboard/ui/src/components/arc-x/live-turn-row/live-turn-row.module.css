@@ -38,7 +38,8 @@
 
 /* The checkpoint name wins the model cell: the alias and then the dispatch word give way first. */
 .modelName {
-  flex: 0 0 auto;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .alias {

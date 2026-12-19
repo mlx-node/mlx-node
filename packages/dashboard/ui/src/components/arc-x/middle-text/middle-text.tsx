@@ -19,12 +19,13 @@ export function MiddleText({
 }: {
   text: string;
   className?: string;
-  /** Hover text. Default `text`. */
-  title?: string;
+  /** Hover text. Default `text`. Pass `null` to omit the native `title` attribute. */
+  title?: string | null;
 }): ReactElement {
+  const titleAttr = title === null ? undefined : title;
   if (text.length <= MIDDLE_MIN) {
     return (
-      <span className={cn(styles.single, className)} title={title}>
+      <span className={cn(styles.single, className)} title={titleAttr}>
         {text}
       </span>
     );
@@ -33,7 +34,7 @@ export function MiddleText({
   const cut = text.length - MIDDLE_TAIL;
   const space = text[cut - 1] === ' ';
   return (
-    <span className={cn(styles.root, className)} title={title}>
+    <span className={cn(styles.root, className)} title={titleAttr}>
       <span className={styles.head} aria-hidden="true">
         {text.slice(0, space ? cut - 1 : cut)}
       </span>

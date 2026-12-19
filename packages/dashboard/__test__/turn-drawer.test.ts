@@ -213,6 +213,38 @@ describe('TurnDrawer', () => {
     expect(text).toContain('2,000 tokens in 1.00 s');
   });
 
+  it('shows GPU prefill duration alongside wall duration when ownPrefillMs differs from prefillMs', async () => {
+    await mountDrawer('/?turn=t-gpu', [
+      turnRow('t-gpu', {
+        ttftMs: 2200,
+        setupMs: 200,
+        prefillMs: 2000,
+        ownPrefillMs: 400,
+        prefillTokens: 4000,
+        prefillTps: 10_000,
+      }),
+    ]);
+    const text = drawerText();
+    expect(text).toContain('10K tok/s');
+    expect(text).toContain('4,000 tokens in 400 ms GPU (2.00 s wall)');
+  });
+
+  it('omits redundant GPU/wall split when ownPrefillMs formats identically to prefillMs', async () => {
+    await mountDrawer('/?turn=t-same', [
+      turnRow('t-same', {
+        ttftMs: 1200,
+        setupMs: 200,
+        prefillMs: 1000,
+        ownPrefillMs: 999.8,
+        prefillTokens: 2000,
+        prefillTps: 2000,
+      }),
+    ]);
+    const text = drawerText();
+    expect(text).toContain('2,000 tokens in 1.00 s');
+    expect(text).not.toContain('wall)');
+  });
+
   it('gives a small prefill its size but no rate', async () => {
     await mountDrawer('/?turn=t5', [
       turnRow('t5', { ttftMs: 400, setupMs: 350, prefillMs: 50, prefillTokens: 100, prefillTps: null }),

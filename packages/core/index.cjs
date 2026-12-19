@@ -1013,6 +1013,7 @@ module.exports.Lfm2Model = nativeBinding.Lfm2Model;
 module.exports.MuseGlimmerModel = nativeBinding.MuseGlimmerModel;
 module.exports.MxArray = nativeBinding.MxArray;
 module.exports.NativeRewardRegistry = nativeBinding.NativeRewardRegistry;
+module.exports.NemoChonkModel = nativeBinding.NemoChonkModel;
 module.exports.NemotronHModel = nativeBinding.NemotronHModel;
 module.exports.OutputStore = nativeBinding.OutputStore;
 module.exports.PcmPlayer = nativeBinding.PcmPlayer;

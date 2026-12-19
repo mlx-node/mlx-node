@@ -6,7 +6,8 @@ use mlx_core::cache_limit::{
     DECODE_CACHE_LIMIT_FLOOR, GIB, GPU_HEADROOM_ENV, MIN_FREELIST_BYTES, ModelCacheProfile,
     ONE_GIB, PolicyOverride, apply_limit_with, cache_policy, compute_cache_limit,
     compute_cache_limit_with_headroom_for_backend, coordinator, decode_cache_limit,
-    estimate_metal_overhead, estimate_user_headroom, metal_steady_cache_cap, recompute_locked_with,
+    estimate_metal_overhead, estimate_user_headroom, memory_stats, metal_steady_cache_cap,
+    recompute_locked_with,
 };
 
 /// Serializes tests that touch process-global env vars so one test
@@ -1133,4 +1134,41 @@ fn recompute_reads_live_pool_once_and_recovers_after_dip_and_regrow() {
 
     coord.unregister_pool(pool_id);
     coord.unregister(model_id);
+}
+
+#[test]
+fn memory_stats_exposes_live_kv_pool_bytes() {
+    let stats = memory_stats();
+    assert!(stats.kv_pool.is_finite() && stats.kv_pool >= 0.0);
+
+    let cfg = mlx_paged_attn::PagedAttentionConfig {
+        block_size: 16,
+        gpu_memory_mb: 256,
+        head_size: 64,
+        num_kv_heads: 2,
+        num_layers: 2,
+        max_seq_len: Some(128),
+        max_batch_size: Some(2),
+    };
+    let pool = match mlx_paged_attn::LayerKVPool::new(
+        cfg,
+        4,
+        8,
+        mlx_paged_attn::metal::MetalDtype::Float16,
+    ) {
+        Ok(p) => p,
+        Err(e) if e.contains("No Metal device") || e.contains("CUDA is unavailable") => return,
+        Err(e) => panic!("unexpected LayerKVPool::new failure: {e}"),
+    };
+
+    // Other tests in `core_runtime` may hold pools concurrently, so assert the
+    // lower bound guaranteed by our live pool.
+    let expected_min = pool.resident_bytes() as f64;
+    assert!(expected_min > 0.0);
+    assert!(
+        memory_stats().kv_pool >= expected_min,
+        "memory_stats().kv_pool ({}) must include live LayerKVPool resident bytes ({expected_min})",
+        memory_stats().kv_pool
+    );
+    drop(pool);
 }

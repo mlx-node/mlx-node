@@ -823,10 +823,195 @@ impl std::fmt::Debug for ChatMessage {
     }
 }
 
+/// Internal backend backing [`Qwen3Tokenizer`]: either a HuggingFace
+/// `tokenizers::Tokenizer` or a native Mistral [`tekken::TekkenTokenizer`].
+#[derive(Clone)]
+pub(crate) enum TokenizerBackend {
+    Hf(Arc<Tokenizer>),
+    Tekken(Arc<tekken::TekkenTokenizer>),
+}
+
+impl TokenizerBackend {
+    pub(crate) fn as_hf(&self) -> Option<&Arc<Tokenizer>> {
+        match self {
+            Self::Hf(tok) => Some(tok),
+            Self::Tekken(_) => None,
+        }
+    }
+
+    pub(crate) fn as_tekken(&self) -> Option<&Arc<tekken::TekkenTokenizer>> {
+        match self {
+            Self::Hf(_) => None,
+            Self::Tekken(tok) => Some(tok),
+        }
+    }
+
+    fn vocab_size(&self) -> usize {
+        match self {
+            Self::Hf(tok) => tok.get_vocab_size(true),
+            Self::Tekken(tok) => tok.vocab_size(),
+        }
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        match self {
+            Self::Hf(tok) => tok.id_to_token(id),
+            Self::Tekken(tok) => tok.id_to_token(id),
+        }
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        match self {
+            Self::Hf(tok) => tok.token_to_id(token),
+            Self::Tekken(tok) => tok.token_to_id(token),
+        }
+    }
+
+    fn decode(&self, token_ids: &[u32], skip_special: bool) -> Result<String> {
+        match self {
+            Self::Hf(tok) => tok
+                .decode(token_ids, skip_special)
+                .map_err(|e| Error::from_reason(format!("Failed to decode tokens: {e}"))),
+            Self::Tekken(tok) => tok.decode(token_ids, skip_special),
+        }
+    }
+
+    fn decode_batch(&self, token_ids_batch: &[&[u32]], skip_special: bool) -> Result<Vec<String>> {
+        match self {
+            Self::Hf(tok) => tok
+                .decode_batch(token_ids_batch, skip_special)
+                .map_err(|e| Error::from_reason(format!("Batch decoding failed: {e}"))),
+            Self::Tekken(tok) => token_ids_batch
+                .iter()
+                .map(|ids| tok.decode(ids, skip_special))
+                .collect(),
+        }
+    }
+}
+
+/// Borrowed tokenizer handle for incremental streaming detokenization,
+/// supporting both HuggingFace and Mistral Tekken backends.
+#[derive(Clone, Copy)]
+pub enum TokenizerRef<'t> {
+    Hf(&'t Tokenizer),
+    Tekken(&'t tekken::TekkenTokenizer),
+}
+
+impl<'t> TokenizerRef<'t> {
+    /// Create an incremental detokenization stream for this tokenizer.
+    pub fn decode_stream(self, skip_special: bool) -> Qwen3DecodeStream<'t> {
+        match self {
+            Self::Hf(tok) => Qwen3DecodeStream::Hf(tok.decode_stream(skip_special)),
+            Self::Tekken(tok) => Qwen3DecodeStream::Tekken(tok.decode_stream(skip_special)),
+        }
+    }
+}
+
+impl<'t> From<&'t Tokenizer> for TokenizerRef<'t> {
+    fn from(tok: &'t Tokenizer) -> Self {
+        Self::Hf(tok)
+    }
+}
+
+impl<'t> From<&'t tekken::TekkenTokenizer> for TokenizerRef<'t> {
+    fn from(tok: &'t tekken::TekkenTokenizer) -> Self {
+        Self::Tekken(tok)
+    }
+}
+
+impl<'t> From<&'t Qwen3Tokenizer> for TokenizerRef<'t> {
+    fn from(tok: &'t Qwen3Tokenizer) -> Self {
+        tok.as_tokenizer_ref()
+    }
+}
+
+/// Concrete HuggingFace `tokenizers::DecodeStream` type alias.
+pub type HfDecodeStream<'t> = tokenizers::DecodeStream<
+    't,
+    tokenizers::ModelWrapper,
+    tokenizers::NormalizerWrapper,
+    tokenizers::PreTokenizerWrapper,
+    tokenizers::PostProcessorWrapper,
+    tokenizers::DecoderWrapper,
+>;
+
+/// Incremental detokenizer stream spanning both HuggingFace and Tekken backends.
+pub enum Qwen3DecodeStream<'t> {
+    Hf(HfDecodeStream<'t>),
+    Tekken(tekken::TekkenDecodeStream<'t>),
+}
+
+/// Trait unifying [`HfDecodeStream`] and [`Qwen3DecodeStream`] for
+/// [`Qwen3Tokenizer::step_decode_stream`] so existing HF-only callers keep
+/// working unchanged while generic engine loops support both HF and Tekken.
+pub trait DecodeStreamStep<'a> {
+    type Tokenizer: Copy;
+
+    fn step_with_recovery(
+        &mut self,
+        tokenizer: Self::Tokenizer,
+        token_id: u32,
+        generated_tokens: &[u32],
+        streamed_text_len: usize,
+    ) -> String;
+}
+
+impl<'a> DecodeStreamStep<'a> for HfDecodeStream<'a> {
+    type Tokenizer = &'a Tokenizer;
+
+    fn step_with_recovery(
+        &mut self,
+        tokenizer: &'a Tokenizer,
+        token_id: u32,
+        generated_tokens: &[u32],
+        streamed_text_len: usize,
+    ) -> String {
+        Qwen3Tokenizer::step_decode_stream_inner(
+            self,
+            tokenizer,
+            token_id,
+            generated_tokens,
+            streamed_text_len,
+        )
+    }
+}
+
+impl<'a> DecodeStreamStep<'a> for Qwen3DecodeStream<'a> {
+    type Tokenizer = TokenizerRef<'a>;
+
+    fn step_with_recovery(
+        &mut self,
+        tokenizer: TokenizerRef<'a>,
+        token_id: u32,
+        generated_tokens: &[u32],
+        streamed_text_len: usize,
+    ) -> String {
+        match (self, tokenizer) {
+            (Self::Hf(stream), TokenizerRef::Hf(tok)) => Qwen3Tokenizer::step_decode_stream_inner(
+                stream,
+                tok,
+                token_id,
+                generated_tokens,
+                streamed_text_len,
+            ),
+            (Self::Tekken(stream), TokenizerRef::Tekken(_)) => stream.step(token_id),
+            (Self::Tekken(stream), TokenizerRef::Hf(_)) => stream.step(token_id),
+            (Self::Hf(_), TokenizerRef::Tekken(tok)) => {
+                tok.decode(&[token_id], false).unwrap_or_default()
+            }
+        }
+    }
+}
+
+enum EncodedTokenBuffer {
+    Hf(Box<Encoding>),
+    Tekken(Vec<u32>),
+}
+
 /// Qwen3 Tokenizer class with NAPI bindings
 #[napi]
 pub struct Qwen3Tokenizer {
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: TokenizerBackend,
     pad_token_id: u32,
     eos_token_id: u32,
     bos_token_id: Option<u32>,
@@ -925,13 +1110,19 @@ impl Qwen3Tokenizer {
     /// Internal tokenizers handle for protocol-aware stream parsers that must
     /// retain special-token provenance. This never crosses N-API.
     pub(crate) fn inner_arc(&self) -> Arc<Tokenizer> {
-        self.tokenizer.clone()
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => Arc::clone(tok),
+            TokenizerBackend::Tekken(_) => unreachable!(
+                "Qwen3Tokenizer::inner_arc() called on a Tekken tokenizer; \
+                 use backend-neutral Qwen3Tokenizer methods instead"
+            ),
+        }
     }
 
-    /// Load tokenizer from tokenizer.json file
+    /// Load tokenizer from tokenizer.json or tekken.json file
     ///
     /// # Arguments
-    /// * `path` - Path to tokenizer.json file (default: "../.cache/assets/tokenizers/qwen3_tokenizer.json")
+    /// * `path` - Path to tokenizer.json or tekken.json file
     ///
     /// # Example
     /// ```typescript
@@ -945,6 +1136,11 @@ impl Qwen3Tokenizer {
     ) -> Result<PromiseRaw<'_, Qwen3Tokenizer>> {
         env.spawn_future(async move {
             napi::bindgen_prelude::spawn_blocking(move || {
+                let tokenizer_path_ref = Path::new(&tokenizer_path);
+                if tekken::is_tekken_path(tokenizer_path_ref) {
+                    return Self::from_tekken_file(tokenizer_path_ref);
+                }
+
                 let tokenizer = Tokenizer::from_file(&tokenizer_path)
                     .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {}", e)))?;
 
@@ -956,14 +1152,13 @@ impl Qwen3Tokenizer {
                 // Read special token IDs from tokenizer_config.json if available.
                 // Falls back to Qwen defaults (pad=151643, eos=151645, bos=None)
                 // for backward compatibility with Qwen3/3.5 models.
-                let tokenizer_path_ref = Path::new(&tokenizer_path);
                 let (pad_token_id, eos_token_id, bos_token_id) =
                     Self::resolve_special_tokens(&tokenizer, tokenizer_path_ref);
 
                 let control_markers = Self::detect_control_markers(&tokenizer);
 
                 Self {
-                    tokenizer: Arc::new(tokenizer),
+                    tokenizer: TokenizerBackend::Hf(Arc::new(tokenizer)),
                     pad_token_id,
                     eos_token_id,
                     bos_token_id,
@@ -1643,11 +1838,15 @@ impl Qwen3Tokenizer {
     /// Load tokenizer from file synchronously (for internal use)
     ///
     /// # Arguments
-    /// * `tokenizer_path` - Path to the tokenizer.json file
+    /// * `tokenizer_path` - Path to the tokenizer.json or tekken.json file
     ///
     /// # Returns
     /// Qwen3Tokenizer instance or error
     pub fn from_file(tokenizer_path: &Path) -> std::result::Result<Self, String> {
+        if tekken::is_tekken_path(tokenizer_path) {
+            return Self::from_tekken_file(tokenizer_path).map_err(|e| e.reason);
+        }
+
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| format!("Failed to load tokenizer: {}", e))?;
 
@@ -1665,7 +1864,7 @@ impl Qwen3Tokenizer {
         let control_markers = Self::detect_control_markers(&tokenizer);
 
         Self {
-            tokenizer: Arc::new(tokenizer),
+            tokenizer: TokenizerBackend::Hf(Arc::new(tokenizer)),
             pad_token_id,
             eos_token_id,
             bos_token_id,
@@ -1679,6 +1878,181 @@ impl Qwen3Tokenizer {
             turn_history: Arc::default(),
         }
         .with_thinking_end()
+    }
+
+    /// Load a Mistral Tekken (`tekken.json`) tokenizer synchronously.
+    pub fn from_tekken_file(path: &Path) -> Result<Self> {
+        let tekken = tekken::TekkenTokenizer::from_file(path)?;
+        Ok(Self::from_tekken(tekken))
+    }
+
+    /// Wrap an already-parsed [`tekken::TekkenTokenizer`] into [`Qwen3Tokenizer`].
+    pub fn from_tekken(tekken: tekken::TekkenTokenizer) -> Self {
+        let pad_token_id = tekken.pad_token_id();
+        let eos_token_id = tekken.eos_token_id();
+        let bos_token_id = Some(tekken.bos_token_id());
+        let think_end_id = tekken.think_end_id();
+        let think_end_str = think_end_id.map(|_| "[/THINK]".to_string());
+        let thinking_end: Arc<[u32]> = match think_end_id {
+            Some(id) => Arc::from([id]),
+            None => Arc::from([]),
+        };
+        Self {
+            tokenizer: TokenizerBackend::Tekken(Arc::new(tekken)),
+            pad_token_id,
+            eos_token_id,
+            bos_token_id,
+            chat_template: None,
+            think_end_id,
+            think_end_str,
+            thinking_end,
+            thinking_end_tail: String::new(),
+            control_markers: &[],
+            generation_suffixes: Arc::default(),
+            turn_history: Arc::default(),
+        }
+    }
+
+    /// Returns `true` when this tokenizer is backed by a Mistral Tekken tokenizer.
+    pub fn is_tekken(&self) -> bool {
+        matches!(self.tokenizer, TokenizerBackend::Tekken(_))
+    }
+
+    /// Return the underlying [`tekken::TekkenTokenizer`] if this tokenizer uses Tekken.
+    pub fn tekken(&self) -> Option<&Arc<tekken::TekkenTokenizer>> {
+        self.tokenizer.as_tekken()
+    }
+
+    /// Return the underlying HuggingFace `tokenizers::Tokenizer` if HF-backed.
+    pub fn try_inner(&self) -> Option<&Tokenizer> {
+        self.tokenizer.as_hf().map(Arc::as_ref)
+    }
+
+    /// Borrow this tokenizer as a backend-neutral [`TokenizerRef`].
+    pub fn as_tokenizer_ref(&self) -> TokenizerRef<'_> {
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => TokenizerRef::Hf(tok),
+            TokenizerBackend::Tekken(tok) => TokenizerRef::Tekken(tok),
+        }
+    }
+
+    /// Create an incremental streaming detokenizer supporting both HF and Tekken.
+    pub fn decode_stream(&self, skip_special: bool) -> Qwen3DecodeStream<'_> {
+        self.as_tokenizer_ref().decode_stream(skip_special)
+    }
+
+    /// Step an owned incremental decode state for scheduled multi-lane turns
+    /// (`hybrid_scheduler`), supporting both HF and Tekken backends.
+    ///
+    /// For HF tokenizers this delegates to `tokenizers::tokenizer::step_decode_stream`
+    /// with replay fallback on error. For Tekken tokenizers `decode_ids` stores
+    /// the up to 3 pending incomplete UTF-8 bytes as `u32` values so callers do
+    /// not need extra backend-specific state fields.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_decode_stream_owned(
+        &self,
+        token_id: u32,
+        skip_special: bool,
+        decode_ids: &mut Vec<u32>,
+        decode_prefix: &mut String,
+        decode_prefix_index: &mut usize,
+        generated_tokens: &[u32],
+        streamed_text_len: usize,
+    ) -> String {
+        self.step_decode_stream_owned_inner(
+            token_id,
+            skip_special,
+            decode_ids,
+            decode_prefix,
+            decode_prefix_index,
+            generated_tokens,
+            streamed_text_len,
+        )
+    }
+
+    /// Step an owned incremental decode state for scheduled multi-lane turns
+    /// (`hybrid_scheduler`), supporting both HF and Tekken backends.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_decode_stream_owned(
+        &self,
+        token_id: u32,
+        skip_special: bool,
+        decode_ids: &mut Vec<u32>,
+        decode_prefix: &mut String,
+        decode_prefix_index: &mut usize,
+        generated_tokens: &[u32],
+        streamed_text_len: usize,
+    ) -> String {
+        self.step_decode_stream_owned_inner(
+            token_id,
+            skip_special,
+            decode_ids,
+            decode_prefix,
+            decode_prefix_index,
+            generated_tokens,
+            streamed_text_len,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_decode_stream_owned_inner(
+        &self,
+        token_id: u32,
+        skip_special: bool,
+        decode_ids: &mut Vec<u32>,
+        decode_prefix: &mut String,
+        decode_prefix_index: &mut usize,
+        generated_tokens: &[u32],
+        streamed_text_len: usize,
+    ) -> String {
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => match tokenizers::tokenizer::step_decode_stream(
+                tok,
+                vec![token_id],
+                skip_special,
+                decode_ids,
+                decode_prefix,
+                decode_prefix_index,
+            ) {
+                Ok(Some(text)) => text,
+                Ok(None) => String::new(),
+                Err(_) => {
+                    decode_ids.clear();
+                    decode_prefix.clear();
+                    *decode_prefix_index = 0;
+                    let mut replayed = String::new();
+                    for &token in generated_tokens {
+                        if let Ok(Some(text)) = tokenizers::tokenizer::step_decode_stream(
+                            tok,
+                            vec![token],
+                            skip_special,
+                            decode_ids,
+                            decode_prefix,
+                            decode_prefix_index,
+                        ) {
+                            replayed.push_str(&text);
+                        }
+                    }
+                    replayed
+                        .get(streamed_text_len..)
+                        .unwrap_or_default()
+                        .to_string()
+                }
+            },
+            TokenizerBackend::Tekken(tok) => {
+                let mut pending: Vec<u8> = decode_ids
+                    .iter()
+                    .filter_map(|&b| u8::try_from(b).ok())
+                    .collect();
+                let piece = tok.step_pending_bytes(&mut pending, token_id, skip_special);
+                decode_ids.clear();
+                decode_ids.extend(pending.into_iter().map(u32::from));
+                piece
+            }
+        }
     }
 
     /// Resolve special token IDs from tokenizer_config.json.
@@ -1783,8 +2157,16 @@ impl Qwen3Tokenizer {
         let tokenizer = self.tokenizer.clone();
         env.spawn_future_with_callback(
             async move {
-                napi::bindgen_prelude::spawn_blocking(move || {
-                    Self::encode_internal(&tokenizer, text, add_special_tokens)
+                napi::bindgen_prelude::spawn_blocking(move || match &tokenizer {
+                    TokenizerBackend::Hf(tok) => {
+                        Self::encode_internal(tok, text, add_special_tokens)
+                            .map(|enc| EncodedTokenBuffer::Hf(Box::new(enc)))
+                    }
+                    TokenizerBackend::Tekken(tok) => {
+                        let add_bos = add_special_tokens.unwrap_or(true);
+                        tok.encode(&text, add_bos, false)
+                            .map(EncodedTokenBuffer::Tekken)
+                    }
                 })
                 .await
                 .map_err(|join_error| {
@@ -1794,7 +2176,7 @@ impl Qwen3Tokenizer {
                     )
                 })?
             },
-            encoding_to_uint32_array,
+            encoded_buffer_to_uint32_array,
         )
     }
 
@@ -1833,10 +2215,24 @@ impl Qwen3Tokenizer {
 
         env.spawn_future_with_callback(
             async move {
-                napi::bindgen_prelude::spawn_blocking(move || {
-                    tokenizer.encode_batch(texts, add_special).map_err(|e| {
-                        Error::new(Status::InvalidArg, format!("Batch encoding failed: {}", e))
-                    })
+                napi::bindgen_prelude::spawn_blocking(move || match &tokenizer {
+                    TokenizerBackend::Hf(tok) => tok
+                        .encode_batch(texts, add_special)
+                        .map(|encs| {
+                            encs.into_iter()
+                                .map(|enc| EncodedTokenBuffer::Hf(Box::new(enc)))
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| {
+                            Error::new(Status::InvalidArg, format!("Batch encoding failed: {}", e))
+                        }),
+                    TokenizerBackend::Tekken(tok) => texts
+                        .iter()
+                        .map(|text| {
+                            tok.encode(text, add_special, false)
+                                .map(EncodedTokenBuffer::Tekken)
+                        })
+                        .collect::<Result<Vec<_>>>(),
                 })
                 .await
                 .map_err(|join_error| {
@@ -1846,10 +2242,10 @@ impl Qwen3Tokenizer {
                     )
                 })?
             },
-            |env, encodings| {
-                encodings
+            |env, buffers| {
+                buffers
                     .into_iter()
-                    .map(|encoding| encoding_to_uint32_array(env, encoding))
+                    .map(|buf| encoded_buffer_to_uint32_array(env, buf))
                     .collect()
             },
         )
@@ -1883,7 +2279,7 @@ impl Qwen3Tokenizer {
             napi::bindgen_prelude::spawn_blocking(move || {
                 tokenizer
                     .decode(&token_ids, skip_special)
-                    .map_err(|e| Error::from_reason(format!("Decoding failed: {}", e)))
+                    .map_err(|e| Error::from_reason(format!("Decoding failed: {}", e.reason)))
             })
             .await
             .map_err(|join_error| {
@@ -1917,9 +2313,7 @@ impl Qwen3Tokenizer {
             napi::bindgen_prelude::spawn_blocking(move || {
                 let token_ids_vec: Vec<&[u32]> =
                     token_ids_batch.iter().map(|arr| arr.as_ref()).collect();
-                tokenizer
-                    .decode_batch(&token_ids_vec, skip_special)
-                    .map_err(|e| Error::from_reason(format!("Batch decoding failed: {}", e)))
+                tokenizer.decode_batch(&token_ids_vec, skip_special)
             })
             .await
             .map_err(|join_error| {
@@ -1993,40 +2387,56 @@ impl Qwen3Tokenizer {
 
         env.spawn_future_with_callback(
             async move {
-                napi::bindgen_prelude::spawn_blocking(move || {
-                    // Neutralize hostile input before formatting, in the one place
-                    // both apply paths share.
-                    let (sanitized, tools, inline_splits) =
-                        Self::sanitize_for_render_with_placeholder(
+                napi::bindgen_prelude::spawn_blocking(move || match &tokenizer {
+                    TokenizerBackend::Tekken(tekken) => {
+                        let ids = tekken.encode_chat_v15(
                             &messages,
                             tools.as_deref(),
-                            control_markers,
-                            existing_image_placeholder.as_deref(),
-                        )
-                        .map_err(Error::from_reason)?;
-
-                    let chat_template = chat_template
-                        .ok_or_else(|| Error::from_reason(MISSING_CHAT_TEMPLATE_ERROR))?;
-                    let formatted =
-                        Self::render_chat_template_jinja2_with_content_order_with_inline_splits(
-                            &chat_template,
-                            &sanitized,
-                            tools.as_deref(),
-                            add_prompt,
-                            enable_thinking,
-                            &bos_str,
-                            &eos_str,
-                            content_order,
-                            existing_image_placeholder.as_deref(),
-                            RenderContextOptions {
-                                reasoning_effort,
-                                ..Default::default()
+                            &tekken::MistralChatOptions {
+                                reasoning_effort: reasoning_effort.as_deref(),
+                                enable_thinking,
+                                json_schema: None,
+                                image_dimensions: None,
                             },
-                            inline_splits.as_ref(),
-                        )
-                        .map_err(Error::from_reason)?;
+                        )?;
+                        Ok(EncodedTokenBuffer::Tekken(ids))
+                    }
+                    TokenizerBackend::Hf(hf) => {
+                        // Neutralize hostile input before formatting, in the one place
+                        // both apply paths share.
+                        let (sanitized, tools, inline_splits) =
+                            Self::sanitize_for_render_with_placeholder(
+                                &messages,
+                                tools.as_deref(),
+                                control_markers,
+                                existing_image_placeholder.as_deref(),
+                            )
+                            .map_err(Error::from_reason)?;
 
-                    Self::encode_internal(&tokenizer, formatted, Some(false)) // Don't add extra special tokens
+                        let chat_template = chat_template
+                            .ok_or_else(|| Error::from_reason(MISSING_CHAT_TEMPLATE_ERROR))?;
+                        let formatted =
+                            Self::render_chat_template_jinja2_with_content_order_with_inline_splits(
+                                &chat_template,
+                                &sanitized,
+                                tools.as_deref(),
+                                add_prompt,
+                                enable_thinking,
+                                &bos_str,
+                                &eos_str,
+                                content_order,
+                                existing_image_placeholder.as_deref(),
+                                RenderContextOptions {
+                                    reasoning_effort,
+                                    ..Default::default()
+                                },
+                                inline_splits.as_ref(),
+                            )
+                            .map_err(Error::from_reason)?;
+
+                        Self::encode_internal(hf, formatted, Some(false)) // Don't add extra special tokens
+                            .map(|enc| EncodedTokenBuffer::Hf(Box::new(enc)))
+                    }
                 })
                 .await
                 .map_err(|join_error| {
@@ -2036,20 +2446,7 @@ impl Qwen3Tokenizer {
                     )
                 })?
             },
-            |env, encoding| {
-                let ids = encoding.get_ids();
-                unsafe {
-                    Uint32ArraySlice::from_external(
-                        env,
-                        ids.as_ptr().cast_mut(),
-                        ids.len(),
-                        encoding,
-                        |_, encoding| {
-                            drop(encoding);
-                        },
-                    )
-                }
-            },
+            encoded_buffer_to_uint32_array,
         )
     }
 
@@ -4050,7 +4447,7 @@ impl Qwen3Tokenizer {
     /// Get vocabulary size
     #[napi]
     pub fn vocab_size(&self) -> u32 {
-        self.tokenizer.get_vocab_size(true) as u32
+        self.tokenizer.vocab_size() as u32
     }
 
     /// Get PAD token ID
@@ -4105,6 +4502,10 @@ impl Qwen3Tokenizer {
     ///
     /// This is used by load() to load the tokenizer without async overhead.
     pub fn load_from_file_sync(tokenizer_path: &str) -> Result<Self> {
+        let path = Path::new(tokenizer_path);
+        if tekken::is_tekken_path(path) {
+            return Self::from_tekken_file(path);
+        }
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {}", e)))?;
 
@@ -4119,7 +4520,7 @@ impl Qwen3Tokenizer {
         let (think_end_id, think_end_str) = Self::detect_think_end(&tokenizer);
         let control_markers = Self::detect_control_markers(&tokenizer);
         Self {
-            tokenizer: Arc::new(tokenizer),
+            tokenizer: TokenizerBackend::Hf(Arc::new(tokenizer)),
             pad_token_id: ENDOFTEXT_TOKEN_ID,
             eos_token_id: IM_END_TOKEN_ID,
             bos_token_id: None,
@@ -4146,8 +4547,25 @@ impl Qwen3Tokenizer {
 
     /// Encode text synchronously (for internal use by generate())
     pub fn encode_sync(&self, text: &str, add_special_tokens: Option<bool>) -> Result<Vec<u32>> {
-        let encoding = Self::encode_internal(&self.tokenizer, text, add_special_tokens)?;
-        Ok(encoding.get_ids().to_vec())
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => {
+                let encoding = Self::encode_internal(tok, text, add_special_tokens)?;
+                Ok(encoding.get_ids().to_vec())
+            }
+            TokenizerBackend::Tekken(tok) => {
+                let add_bos = add_special_tokens.unwrap_or(true);
+                tok.encode(text, add_bos, false)
+            }
+        }
+    }
+
+    /// Encode ordinary text synchronously without matching literal special
+    /// token spellings or adding BOS/EOS tokens.
+    pub fn encode_ordinary_sync(&self, text: &str) -> Result<Vec<u32>> {
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => encode_literal_text_inner(tok, text),
+            TokenizerBackend::Tekken(tok) => tok.encode_ordinary(text),
+        }
     }
 
     /// Encode fragments in one batch call (for per-fragment encoding paths
@@ -4158,10 +4576,18 @@ impl Qwen3Tokenizer {
         add_special_tokens: Option<bool>,
     ) -> Result<Vec<Vec<u32>>> {
         let add_special = add_special_tokens.unwrap_or(true);
-        self.tokenizer
-            .encode_batch(texts.to_vec(), add_special)
-            .map(|encodings| encodings.iter().map(|e| e.get_ids().to_vec()).collect())
-            .map_err(|e| Error::new(Status::InvalidArg, format!("Batch encoding failed: {}", e)))
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => tok
+                .encode_batch(texts.to_vec(), add_special)
+                .map(|encodings| encodings.iter().map(|e| e.get_ids().to_vec()).collect())
+                .map_err(|e| {
+                    Error::new(Status::InvalidArg, format!("Batch encoding failed: {}", e))
+                }),
+            TokenizerBackend::Tekken(tok) => texts
+                .iter()
+                .map(|text| tok.encode(text, add_special, false))
+                .collect(),
+        }
     }
 
     /// Encode text synchronously and return both token ids and per-token
@@ -4175,22 +4601,34 @@ impl Qwen3Tokenizer {
         text: &str,
         add_special_tokens: Option<bool>,
     ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
-        let encoding = Self::encode_internal(&self.tokenizer, text, add_special_tokens)?;
-        let ids = encoding.get_ids().to_vec();
-        let offsets = encoding.get_offsets().to_vec();
-        Ok((ids, offsets))
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => {
+                let encoding = Self::encode_internal(tok, text, add_special_tokens)?;
+                let ids = encoding.get_ids().to_vec();
+                let offsets = encoding.get_offsets().to_vec();
+                Ok((ids, offsets))
+            }
+            TokenizerBackend::Tekken(tok) => {
+                let add_bos = add_special_tokens.unwrap_or(true);
+                tok.encode_with_offsets(text, add_bos)
+            }
+        }
     }
 
     /// Decode token IDs synchronously (for internal use by generate())
     pub fn decode_sync(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        self.tokenizer
-            .decode(token_ids, skip_special_tokens)
-            .map_err(|e| Error::from_reason(format!("Failed to decode tokens: {}", e)))
+        self.tokenizer.decode(token_ids, skip_special_tokens)
     }
 
-    /// Get a reference to the inner tokenizer for creating a DecodeStream.
+    /// Get a reference to the inner HF tokenizer.
     fn inner_ref(&self) -> &tokenizers::Tokenizer {
-        &self.tokenizer
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => tok,
+            TokenizerBackend::Tekken(_) => unreachable!(
+                "Qwen3Tokenizer::inner() called on a Tekken tokenizer; \
+                 use backend-neutral Qwen3Tokenizer methods instead"
+            ),
+        }
     }
 
     /// Step the decode stream with error recovery. On InvalidPrefix,
@@ -4369,6 +4807,9 @@ impl Qwen3Tokenizer {
         &self,
         inputs: &RenderInputs,
     ) -> Result<Option<Arc<[u32]>>> {
+        let Some(hf) = self.tokenizer.as_hf() else {
+            return Ok(None);
+        };
         if let Some(hit) = self
             .generation_suffixes
             .lock()
@@ -4398,7 +4839,7 @@ impl Qwen3Tokenizer {
                 None,
                 inputs.render_ctx.clone(),
             )?;
-            Ok(Self::encode_internal(&self.tokenizer, text, Some(false))?
+            Ok(Self::encode_internal(hf, text, Some(false))?
                 .get_ids()
                 .to_vec())
         };
@@ -4413,6 +4854,54 @@ impl Qwen3Tokenizer {
         Ok(suffix)
     }
 
+    /// Render a Mistral Tekken v15 / NemoChonk chat prompt with multi-turn
+    /// [`turn_history::TurnTokenHistory`] splicing, exact
+    /// [`crate::engine::prompt_parts::PendingPromptParts`] counting, static and
+    /// hinted (`cache_control`) prefix breakpoints, and multimodal `image_order`.
+    ///
+    /// Returns `Ok(None)` when this tokenizer is not backed by
+    /// [`tekken::TekkenTokenizer`].
+    pub fn encode_tekken_chat_counted_with_breakpoints(
+        &self,
+        messages: &[ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<Option<tekken::TekkenCountedChatV15>> {
+        let Some(tekken) = self.tokenizer.as_tekken() else {
+            return Ok(None);
+        };
+        if config
+            .thinking_token_budget
+            .is_some_and(|budget| budget < 0)
+        {
+            return Err(Error::from_reason(
+                "thinkingTokenBudget must be non-negative",
+            ));
+        }
+        let inputs = RenderInputs::from_config(config, preserve_thinking);
+        let history_salt = preserve_thinking
+            .then(|| crate::engine::params::cache_salt(config.cache_salt.as_deref()));
+        let history_adapter = history_salt.map(|salt| turn_history::TekkenHistoryLookup {
+            tokenizer: self,
+            cache_salt: salt,
+        });
+        let rendered = tekken.encode_chat_v15_counted_with_breakpoints_and_history(
+            messages,
+            config.tools.as_deref(),
+            &tekken::MistralChatOptions {
+                reasoning_effort: inputs.render_ctx.reasoning_effort.as_deref(),
+                enable_thinking: inputs.enable_thinking,
+                json_schema: None,
+                image_dimensions: None,
+            },
+            config.prefix_breakpoint_hints.as_deref().unwrap_or(&[]),
+            history_adapter
+                .as_ref()
+                .map(|h| h as &dyn tekken::TekkenTurnHistory),
+        )?;
+        Ok(Some(rendered))
+    }
+
     fn apply_chat_template_with_config_inner(
         &self,
         messages: &[ChatMessage],
@@ -4420,6 +4909,37 @@ impl Qwen3Tokenizer {
         config: &crate::engine::types::ChatConfig,
         preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
+        if let Some(tekken) = self.tokenizer.as_tekken() {
+            if config
+                .thinking_token_budget
+                .is_some_and(|budget| budget < 0)
+            {
+                return Err(Error::from_reason(
+                    "thinkingTokenBudget must be non-negative",
+                ));
+            }
+            let inputs = RenderInputs::from_config(config, preserve_thinking);
+            let history_salt = (preserve_thinking && add_generation_prompt)
+                .then(|| crate::engine::params::cache_salt(config.cache_salt.as_deref()));
+            let history_adapter = history_salt.map(|salt| turn_history::TekkenHistoryLookup {
+                tokenizer: self,
+                cache_salt: salt,
+            });
+            let (tokens, _) = tekken.encode_chat_v15_with_history(
+                messages,
+                config.tools.as_deref(),
+                &tekken::MistralChatOptions {
+                    reasoning_effort: inputs.render_ctx.reasoning_effort.as_deref(),
+                    enable_thinking: inputs.enable_thinking,
+                    json_schema: None,
+                    image_dimensions: None,
+                },
+                history_adapter
+                    .as_ref()
+                    .map(|h| h as &dyn tekken::TekkenTurnHistory),
+            )?;
+            return Ok(tokens);
+        }
         let text = self.render_chat_template_with_config(
             messages,
             add_generation_prompt,
@@ -4444,6 +4964,11 @@ impl Qwen3Tokenizer {
         Vec<u32>,
         Option<crate::engine::prompt_parts::PendingPromptParts>,
     )> {
+        if let Some(rendered) =
+            self.encode_tekken_chat_counted_with_breakpoints(messages, config, preserve_thinking)?
+        {
+            return Ok((rendered.tokens, rendered.prompt_parts));
+        }
         let text =
             self.render_chat_template_with_config(messages, true, config, preserve_thinking)?;
         let history_salt = preserve_thinking
@@ -4487,9 +5012,9 @@ impl Qwen3Tokenizer {
 
     /// The first token of the generation prompt, when it is an added token.
     pub(crate) fn turn_opener_id(&self, config: &crate::engine::types::ChatConfig) -> Option<u32> {
+        let hf = self.tokenizer.as_hf()?;
         let first = *self.generation_suffix(config).ok()??.first()?;
-        self.tokenizer
-            .get_added_vocabulary()
+        hf.get_added_vocabulary()
             .get_added_tokens_decoder()
             .contains_key(&first)
             .then_some(first)
@@ -4587,6 +5112,32 @@ impl Qwen3Tokenizer {
         preserve_thinking: bool,
         cache_salt: Option<u64>,
     ) -> Result<Vec<u32>> {
+        if let Some(tekken) = self.tokenizer.as_tekken() {
+            let add_prompt = add_generation_prompt.unwrap_or(true);
+            let history_salt = if preserve_thinking && add_prompt {
+                cache_salt
+            } else {
+                None
+            };
+            let history_adapter = history_salt.map(|salt| turn_history::TekkenHistoryLookup {
+                tokenizer: self,
+                cache_salt: salt,
+            });
+            let (tokens, _) = tekken.encode_chat_v15_with_history(
+                messages,
+                tools,
+                &tekken::MistralChatOptions {
+                    reasoning_effort: None,
+                    enable_thinking,
+                    json_schema: None,
+                    image_dimensions: None,
+                },
+                history_adapter
+                    .as_ref()
+                    .map(|h| h as &dyn tekken::TekkenTurnHistory),
+            )?;
+            return Ok(tokens);
+        }
         let formatted = self.render_chat_template_sync_with_content_order(
             messages,
             add_generation_prompt,
@@ -4691,7 +5242,12 @@ impl Qwen3Tokenizer {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn inner_tokenizer_arc(&self) -> &Arc<Tokenizer> {
-        &self.tokenizer
+        match &self.tokenizer {
+            TokenizerBackend::Hf(tok) => tok,
+            TokenizerBackend::Tekken(_) => {
+                unreachable!("Qwen3Tokenizer::inner_tokenizer_arc() called on a Tekken tokenizer")
+            }
+        }
     }
 
     #[cfg(not(feature = "test-hooks"))]
@@ -4911,52 +5467,26 @@ impl Qwen3Tokenizer {
     }
 
     #[cfg(not(feature = "test-hooks"))]
-    pub(crate) fn step_decode_stream<'a>(
-        decode_stream: &mut tokenizers::DecodeStream<
-            'a,
-            tokenizers::ModelWrapper,
-            tokenizers::NormalizerWrapper,
-            tokenizers::PreTokenizerWrapper,
-            tokenizers::PostProcessorWrapper,
-            tokenizers::DecoderWrapper,
-        >,
-        tokenizer: &'a tokenizers::Tokenizer,
+    pub(crate) fn step_decode_stream<'a, S: DecodeStreamStep<'a>>(
+        decode_stream: &mut S,
+        tokenizer: S::Tokenizer,
         token_id: u32,
         generated_tokens: &[u32],
         streamed_text_len: usize,
     ) -> String {
-        Self::step_decode_stream_inner(
-            decode_stream,
-            tokenizer,
-            token_id,
-            generated_tokens,
-            streamed_text_len,
-        )
+        decode_stream.step_with_recovery(tokenizer, token_id, generated_tokens, streamed_text_len)
     }
 
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    pub fn step_decode_stream<'a>(
-        decode_stream: &mut tokenizers::DecodeStream<
-            'a,
-            tokenizers::ModelWrapper,
-            tokenizers::NormalizerWrapper,
-            tokenizers::PreTokenizerWrapper,
-            tokenizers::PostProcessorWrapper,
-            tokenizers::DecoderWrapper,
-        >,
-        tokenizer: &'a tokenizers::Tokenizer,
+    pub fn step_decode_stream<'a, S: DecodeStreamStep<'a>>(
+        decode_stream: &mut S,
+        tokenizer: S::Tokenizer,
         token_id: u32,
         generated_tokens: &[u32],
         streamed_text_len: usize,
     ) -> String {
-        Self::step_decode_stream_inner(
-            decode_stream,
-            tokenizer,
-            token_id,
-            generated_tokens,
-            streamed_text_len,
-        )
+        decode_stream.step_with_recovery(tokenizer, token_id, generated_tokens, streamed_text_len)
     }
 
     #[cfg(not(feature = "test-hooks"))]
@@ -5291,6 +5821,32 @@ impl Qwen3Tokenizer {
         &self,
         config: &crate::engine::types::ChatConfig,
     ) -> crate::engine::backend::ThinkEndResolution {
+        if let Some(tekken) = self.tokenizer.as_tekken() {
+            let thinking_end = match (config.thinking_end_text.as_deref(), self.think_end_id) {
+                (Some(text), Some(close_id)) if !text.is_empty() => {
+                    match tekken.encode_ordinary(text) {
+                        Ok(mut ids) => {
+                            ids.push(close_id);
+                            if ids.len() <= crate::engine::gen_prompt::MAX_THINKING_END_TOKENS {
+                                Arc::from(ids)
+                            } else {
+                                self.thinking_end.clone()
+                            }
+                        }
+                        Err(_) => self.thinking_end.clone(),
+                    }
+                }
+                _ => self.thinking_end.clone(),
+            };
+            return crate::engine::backend::ThinkEndResolution {
+                think_end_id: self.think_end_id,
+                think_end_str: self.think_end_str.clone(),
+                thinking_end,
+                think_end_extra_ids: Vec::new(),
+                think_open_id: tekken.think_open_id(),
+            };
+        }
+
         let thinking_end = match (
             config.thinking_end_text.as_deref(),
             self.think_end_id,
@@ -5330,14 +5886,14 @@ impl Qwen3Tokenizer {
         close_id: u32,
         tag: &str,
     ) -> std::result::Result<Vec<u32>, String> {
-        let ids = Self::encode_internal(&self.tokenizer, text, Some(false))
+        let Some(hf) = self.tokenizer.as_hf() else {
+            return Err("thinking_end_tokens requires a HuggingFace tokenizer".to_string());
+        };
+        let ids = Self::encode_internal(hf, text, Some(false))
             .map_err(|e| e.reason)?
             .get_ids()
             .to_vec();
-        let added = self
-            .tokenizer
-            .get_added_vocabulary()
-            .get_added_tokens_decoder();
+        let added = hf.get_added_vocabulary().get_added_tokens_decoder();
         let Some((&last, before)) = ids.split_last() else {
             return Err(format!(
                 "the thinking end {text:?} must end with {tag} and hold no other special token"
@@ -6395,6 +6951,24 @@ fn serialize_message_for_jinja_with_policy_inner(
     serde_json::Value::Object(obj)
 }
 
+fn encoded_buffer_to_uint32_array<'env>(
+    env: &'env Env,
+    buffer: EncodedTokenBuffer,
+) -> Result<Uint32ArraySlice<'env>> {
+    match buffer {
+        EncodedTokenBuffer::Hf(encoding) => encoding_to_uint32_array(env, *encoding),
+        EncodedTokenBuffer::Tekken(ids) => {
+            let ptr = ids.as_ptr().cast_mut();
+            let len = ids.len();
+            unsafe {
+                Uint32ArraySlice::from_external(env, ptr, len, ids, |_, ids| {
+                    drop(ids);
+                })
+            }
+        }
+    }
+}
+
 fn encoding_to_uint32_array<'env>(
     env: &'env Env,
     encoding: Encoding,
@@ -6412,6 +6986,8 @@ fn encoding_to_uint32_array<'env>(
         )
     }
 }
+
+pub mod tekken;
 
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) mod prefix_breakpoints;
@@ -6454,7 +7030,7 @@ pub fn audio_test_tokenizer() -> Qwen3Tokenizer {
         ])
         .unwrap();
     Qwen3Tokenizer {
-        tokenizer: Arc::new(tokenizer),
+        tokenizer: TokenizerBackend::Hf(Arc::new(tokenizer)),
         pad_token_id: 0,
         eos_token_id: 0,
         bos_token_id: None,

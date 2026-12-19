@@ -78,6 +78,7 @@ function liveFile(pid: number, extra: Partial<WriterLiveFile> = {}): WriterLiveF
         slotReason: null,
         prepareMs: 210,
         prefillElapsedMs: 180,
+        prefillOwnMs: null,
         decodeElapsedMs: 1_600,
         promptTokens: 1200,
         cachedTokens: 1000,
@@ -302,6 +303,24 @@ describe('live: watcher', () => {
       ['busy', 'queued', 75_070, null, null],
       ['slot', 'slot', 3, 1_500, 0],
       ['prep', 'prepare', 2, 0, 4_000],
+    ]);
+  });
+
+  it('reads prefillOwnMs on live turns and falls back to null when absent or malformed', () => {
+    const turn = liveFile(31).turns[0]!;
+    const { prefillOwnMs: _own, ...older } = turn;
+    const turns = [
+      { ...turn, traceId: 'gpu', prefillElapsedMs: 2000, prefillOwnMs: 320 },
+      { ...older, traceId: 'older' },
+      { ...turn, traceId: 'neg', prefillOwnMs: -5 },
+      { ...turn, traceId: 'bad', prefillOwnMs: 'fast' as unknown as number },
+    ];
+    const parsed = parseLiveFile(liveFile(31, { turns }));
+    expect(parsed?.turns.map((t) => [t.traceId, t.prefillElapsedMs, t.prefillOwnMs])).toEqual([
+      ['gpu', 2000, 320],
+      ['older', 180, null],
+      ['neg', 180, null],
+      ['bad', 180, null],
     ]);
   });
 
@@ -560,16 +579,23 @@ describe('live: watcher', () => {
         ...base,
         mem: {
           ...base.mem,
+          kvPool: bad,
           physFootprint: bad,
           peakPhysFootprint: 99,
           swapUsed: bad,
         },
       });
       expect(parsed).not.toBeNull();
+      expect('kvPool' in parsed!.mem).toBe(false);
       expect('physFootprint' in parsed!.mem).toBe(false);
       expect(parsed!.mem.peakPhysFootprint).toBe(99);
       expect('swapUsed' in parsed!.mem).toBe(false);
     }
+
+    // Optional kvPool preserves positive bytes and 0, and stays absent when omitted.
+    expect('kvPool' in omitted!.mem).toBe(false);
+    expect(parseLiveFile({ ...base, mem: { ...base.mem, kvPool: 16_000_000_000 } })?.mem.kvPool).toBe(16_000_000_000);
+    expect(parseLiveFile({ ...base, mem: { ...base.mem, kvPool: 0 } })?.mem.kvPool).toBe(0);
   });
 
   it('preserves hardware fingerprint, extended mem fields, unhealthyModels, and lastLoad while staying backward compatible', () => {

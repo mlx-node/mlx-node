@@ -800,6 +800,9 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
     const setupMs = num(row.setup_ms);
     const ttftMs = num(row.ttft_ms);
     const prefillMs = num(row.prefill_ms);
+    const ownPrefillCol = num(row.own_prefill_ms);
+    const ownPrefillMs = ownPrefillCol !== null && ownPrefillCol > 0 ? ownPrefillCol : null;
+    const prefillRateMs = ownPrefillMs ?? prefillMs;
     const prefillTokens = num(row.prefill_tokens);
     const decodeElapsedMs = num(row.decode_elapsed_ms);
     const decodeTps = num(row.decode_tps);
@@ -824,8 +827,8 @@ export function buildPerfSummary(input: PerfSummaryInput): PerfSummary {
 
     if (ttftMs !== null && ttftMs >= 0) ttftValues.push(ttftMs);
     const prefillTps =
-      prefillMs !== null && prefillMs > 0 && prefillTokens !== null && prefillTokens > 0
-        ? round((prefillTokens / prefillMs) * 1000, 1)
+      prefillRateMs !== null && prefillRateMs > 0 && prefillTokens !== null && prefillTokens > 0
+        ? round((prefillTokens / prefillRateMs) * 1000, 1)
         : null;
     if (prefillTps !== null) prefillTpsValues.push(prefillTps);
     if (decodeTps !== null && decodeTps > 0) decodeTpsValues.push(decodeTps);

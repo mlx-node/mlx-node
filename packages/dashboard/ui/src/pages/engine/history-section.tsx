@@ -22,7 +22,7 @@ import {
 } from '../../lib/format';
 import { BANDS, METRIC } from '../../lib/metric-strings';
 import { axisNumber } from '../../lib/metrics-view';
-import { SERIES_A, SERIES_B, SERIES_REF } from '../../lib/series';
+import { SERIES_A, SERIES_B, SERIES_C, SERIES_REF } from '../../lib/series';
 import type { RuntimeLive, RuntimeSeries } from '../../lib/types';
 import { PageGrid, PageSection } from '../../shell/page';
 
@@ -190,6 +190,8 @@ export function HistorySection({
     () => (series === undefined ? null : memoryPoints(series, starts, newestProc?.wiredLimitBytes ?? null)),
     [series, starts, newestProc],
   );
+  const hasKvPoolSeries =
+    series !== undefined && series.points.some((point) => point.memKvPoolAvg != null && point.memKvPoolAvg > 0);
   const flight = useMemo(() => (series === undefined ? [] : flightPoints(series, starts)), [series, starts]);
   const phases = useMemo(() => (series === undefined ? null : phasePoints(series, starts)), [series, starts]);
   const rates = useMemo(() => (series === undefined ? [] : outputRatePoints(series, starts)), [series, starts]);
@@ -355,6 +357,7 @@ export function HistorySection({
               data={memory?.data ?? []}
               series={[
                 { key: 'active', label: 'MLX active', color: SERIES_A },
+                ...(hasKvPoolSeries ? [{ key: 'kvPool', label: 'KV cache pool', color: SERIES_C }] : []),
                 { key: 'cache', label: 'MLX cache', color: SERIES_B },
                 { key: 'limit', label: 'Wired limit', ...SERIES_REF },
               ]}

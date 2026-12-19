@@ -93,6 +93,7 @@ import { formatBytes, formatClock, formatCount } from '../lib/format';
 import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { type LoginLine, loginThread } from '../lib/login-tools';
+import { parseModelDisplay } from '../lib/model-display';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
 import {
   type AllowedMark,
@@ -1365,7 +1366,7 @@ const ModelSwitchRow = memo(function ModelSwitchRow({ modelId }: { modelId: stri
   return (
     <RuleLabel>
       <Cpu size={12} strokeWidth={1.75} aria-hidden="true" />
-      {`Model switched to ${modelId}`}
+      {`Model switched to ${parseModelDisplay(modelId).name}`}
     </RuleLabel>
   );
 });
@@ -1886,7 +1887,7 @@ function PendingRow(props: {
       ? null
       : variant === 'in-memory'
         ? CHAT.load.inMemory
-        : fill(CHAT.load.status, { model: loadModel });
+        : fill(CHAT.load.status, { model: parseModelDisplay(loadModel).name });
   const onStatus = props.onStatus;
   useEffect(() => {
     if (loadStatus !== null) onStatus?.(loadStatus);

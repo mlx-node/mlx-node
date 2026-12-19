@@ -210,8 +210,9 @@ function pointsByStart(series: RuntimeSeries): Map<number, RuntimeSeries['points
 }
 
 /**
- * MLX active, MLX cache and the wired limit per bucket, in one byte unit. Buckets with no sample are gaps. No sample
- * counts: these are gauges read once per sampler tick, not statistics, so a quiet minute is not a low sample.
+ * MLX active, KV cache pool, MLX cache and the wired limit per bucket, in one byte unit. Buckets with no sample are
+ * gaps. No sample counts: these are gauges read once per sampler tick, not statistics, so a quiet minute is not a low
+ * sample.
  */
 export function memoryPoints(
   series: RuntimeSeries,
@@ -221,6 +222,7 @@ export function memoryPoints(
   const byStart = pointsByStart(series);
   const max = maxOf([
     ...series.points.map((point) => point.memActiveAvg),
+    ...series.points.map((point) => point.memKvPoolAvg ?? null),
     ...series.points.map((point) => point.memCacheAvg),
     limitBytes,
   ]);
@@ -233,6 +235,7 @@ export function memoryPoints(
       ...runtimeBucketPoint(t, series.bucketMs),
       values: {
         active: samples > 0 ? scaled(point?.memActiveAvg ?? null) : null,
+        kvPool: samples > 0 ? scaled(point?.memKvPoolAvg ?? null) : null,
         cache: samples > 0 ? scaled(point?.memCacheAvg ?? null) : null,
         limit: samples > 0 && limitBytes !== null && limitBytes > 0 ? limitBytes / div : null,
       },
@@ -330,7 +333,13 @@ export function tickerChip(diff: number | null, digits: number, goodWhen: Ticker
 
 const inFlight: Pick1 = (sample) => sample.inFlight;
 const queued: Pick1 = (sample) => sample.queued;
-const memActive: Pick1 = (sample) => sample.memActive;
+const memUsedSample: Pick1 = (sample) =>
+  sample.memActive === null ? null : sample.memActive + (sample.memKvPool ?? 0);
+
+/** Live MLX active bytes plus paged KV cache pool bytes when reported. */
+export function memUsed(process: Pick<RuntimeProcessLive, 'mem'>): number {
+  return process.mem.active + (process.mem.kvPool ?? 0);
+}
 
 function sum(values: readonly number[]): number {
   let total = 0;
@@ -427,9 +436,11 @@ export function nowItems(process: RuntimeProcessLive, history: readonly LiveSamp
   const flight = sum(process.models.map((model) => model.inFlight));
   const waiting = sum(process.models.map((model) => model.queued));
   const limits = process.models.map((model) => model.queueLimit).filter((limit): limit is number => limit !== null);
-  const mem = formatBytesParts(process.mem.active);
+  const kvPool = typeof process.mem.kvPool === 'number' && process.mem.kvPool > 0 ? process.mem.kvPool : 0;
+  const usedBytes = memUsed(process);
+  const mem = formatBytesParts(usedBytes);
   const memDiv = BYTE_DIV[mem.unit] ?? 1;
-  const memDelta = tickerDelta(history, memActive, now, process.pid);
+  const memDelta = tickerDelta(history, memUsedSample, now, process.pid);
   const wired = process.mem.wiredLimit;
   const finished = process.counters.ok + process.counters.error + process.counters.cancelled;
   return [
@@ -460,12 +471,13 @@ export function nowItems(process: RuntimeProcessLive, history: readonly LiveSamp
       value: mem.value === '—' ? null : mem.value,
       unit: mem.unit === '' ? undefined : mem.unit,
       delta: tickerChip(memDelta === null ? null : memDelta / memDiv, 1, 'neutral'),
-      spark: spark(memActive, 'MLX memory'),
+      spark: spark(memUsedSample, 'MLX memory'),
       facts: [
         {
           label: 'Of the wired limit',
-          value: wired > 0 ? formatPercent(process.mem.active / wired) : 'limit unknown',
+          value: wired > 0 ? formatPercent(usedBytes / wired) : 'limit unknown',
         },
+        ...(kvPool > 0 ? [{ label: 'KV cache pool', value: formatBytes(kvPool) }] : []),
         { label: 'Wired limit', value: formatBytes(wired > 0 ? wired : null) },
       ],
     },
@@ -571,7 +583,7 @@ export function engineSummary(live: RuntimeLive, process: RuntimeProcessLive | n
   const head = `Inference ${STATUS_WORD[live.status]}.`;
   if (process === null) return head;
   const wired = process.mem.wiredLimit;
-  const memory = wired > 0 ? formatPercent(process.mem.active / wired) : 'unknown';
+  const memory = wired > 0 ? formatPercent(memUsed(process) / wired) : 'unknown';
   const output = rateText(process.rates.outputTps);
   const prefill = rateText(process.rates.prefillTps);
   return [

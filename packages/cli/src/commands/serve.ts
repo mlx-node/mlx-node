@@ -49,8 +49,8 @@ Options:
   --kv-format <fmt>   Target K/V cache format: int8 or bf16 (default: int8
                       where the int8 kernels serve the model, else bf16).
                       Sets the block-paged pool (qwen3_5, qwen3_5_moe,
-                      qwen4_exp, inkling2; Inkling-2 off its paged backend
-                      takes int8 only on the CUDA fast path).
+                      qwen4_exp, inkling2, nemochonk; Inkling-2 off its paged
+                      backend takes int8 only on the CUDA fast path).
                       bf16 uses more memory.
   --max-memory <size> Metal memory budget, e.g. 28G; it can only lower the
                       automatic budget (default: auto). Qwen3.5 dense and

@@ -11,6 +11,7 @@ import { mutate } from '../../lib/api';
 import { hasUpdate } from '../../lib/catalog';
 import { getConnectionGeneration, subscribeConnection } from '../../lib/connection';
 import { errMessage } from '../../lib/errors';
+import { parseModelDisplay } from '../../lib/model-display';
 import { errorReason } from '../../lib/remote-engine';
 import { toast } from '../../lib/toast';
 import type {
@@ -59,8 +60,12 @@ export function jobDoneToast(
   folder: string | undefined,
 ): { title: string; description: string } {
   const { keptDir, removed } = result;
+  const displaySlug = parseModelDisplay(slug).name;
   if (kind === 'locate')
-    return { title: 'Model located', description: folder === undefined ? slug : `Uses the files in ${folder}.` };
+    return {
+      title: 'Model located',
+      description: folder === undefined ? displaySlug : `Uses the files in ${folder}.`,
+    };
   const title = kind === 'update' ? 'Update complete' : 'Download complete';
   if (kind === 'cleanup') {
     const link = blocker?.kind === 'symlink';
@@ -69,19 +74,23 @@ export function jobDoneToast(
       return {
         title,
         description: link
-          ? `The link ${slug} could not be removed. It is in ${keptDir}.${unchanged}`
-          : `The old ${slug} could not go to the Trash. It is in ${keptDir}. Nothing was deleted.`,
+          ? `The link ${displaySlug} could not be removed. It is in ${keptDir}.${unchanged}`
+          : `The old ${displaySlug} could not go to the Trash. It is in ${keptDir}. Nothing was deleted.`,
       };
     }
-    if (removed === 'link') return { title, description: `The link ${slug} was removed.${unchanged}` };
+    if (removed === 'link') return { title, description: `The link ${displaySlug} was removed.${unchanged}` };
     if (removed === 'trash') {
-      return { title, description: `The old ${blocker?.kind === 'file' ? 'file' : 'folder'} ${slug} is in the Trash.` };
+      return {
+        title,
+        description: `The old ${blocker?.kind === 'file' ? 'file' : 'folder'} ${displaySlug} is in the Trash.`,
+      };
     }
-    return { title, description: slug };
+    return { title, description: displaySlug };
   }
   return {
     title,
-    description: keptDir === undefined ? slug : `Files that were added or changed in the old folder are in ${keptDir}.`,
+    description:
+      keptDir === undefined ? displaySlug : `Files that were added or changed in the old folder are in ${keptDir}.`,
   };
 }
 
@@ -289,7 +298,7 @@ function modelNameOf(items: readonly CatalogItem[] | undefined, slug: string): s
     const build = item.builds.find((candidate) => candidate.slug === slug);
     if (build !== undefined) return item.builds.length > 1 ? `${item.label} (${build.id})` : item.label;
   }
-  return slug;
+  return parseModelDisplay(slug).name;
 }
 
 /**
@@ -417,7 +426,7 @@ export function useModelDownloads(
         continue;
       }
       if (!isTerminalJob(job.state)) continue;
-      if (job.state === 'error') toast.error(FAILED_TITLE[job.kind], { description: job.slug });
+      if (job.state === 'error') toast.error(FAILED_TITLE[job.kind], { description: parseModelDisplay(job.slug).name });
       if (job.state === 'done' && job.kind === 'cleanup') {
         showJobDone(job.kind, job.slug, job.entry ?? null, { keptDir: job.keptDir, removed: job.removed }, undefined);
       }
@@ -646,7 +655,7 @@ export function useModelDownloads(
     try {
       await mutate<CancelDownloadResponse>('DELETE', `${downloadsPath}/${encodeURIComponent(id)}`);
       const title = kind === 'locate' ? 'Locate cancelled' : 'Download cancelled';
-      if (hostId === undefined) toast.success(title, { description: slug });
+      if (hostId === undefined) toast.success(title, { description: parseModelDisplay(slug).name });
       else {
         followed.set(followedKey(hostId, id), true);
         toast.success(`${title} on ${hostName}`, { description: modelNameOf(catalogBody.current?.items, slug) });

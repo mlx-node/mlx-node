@@ -481,6 +481,8 @@ export interface MetricsTraceRecord
   startToFirstTokenMs?: number;
   /** Prefill window: `begin_prefill` to the first token sampled. Ok streamed turns that native measured only. */
   prefillMs?: number;
+  /** Active GPU prefill duration from native `TurnProgress.prefillOwnMs` (excluding interleaved decode and host I/O wait). */
+  prefillOwnMs?: number;
   /** Tokens that prefill window processed (cached prefix excluded); written with `prefillMs`, never alone. */
   prefillTokens?: number;
   /** Written only when > 0: native reports 0.0 for a rate it could not measure. */
@@ -1279,6 +1281,8 @@ export class MetricsTrace {
         out.prefillMs = prefillMs;
         out.prefillTokens = prefillTokens;
       }
+      const prefillOwnMs = nonNeg(rec.prefillOwnMs);
+      if (prefillOwnMs !== undefined) out.prefillOwnMs = prefillOwnMs;
       const decodeTps = positive(rec.decodeTps);
       if (decodeTps !== undefined) out.decodeTps = decodeTps;
       for (const key of [

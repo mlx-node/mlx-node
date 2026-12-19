@@ -71,6 +71,15 @@ describe('model colors', () => {
     expect(series.every((s) => s.pattern === 'solid')).toBe(true);
   });
 
+  it('formats preview model slugs in default series labels while keeping raw series keys', () => {
+    const raw = 'mistralai-nemochonk-nano-95b-a7b-preview';
+    const series = modelSeries([raw]);
+    expect(series).toEqual([{ key: raw, label: 'Nemochonk-nano', color: 'var(--model-1)', pattern: 'solid' }]);
+    expect(modelColor(raw).ordinal).toBe(0);
+    const overridden = modelSeries([raw], new Map([[raw, 'Custom label']]));
+    expect(overridden[0]?.label).toBe('Custom label');
+  });
+
   it('marks models 9-16 as alt series', () => {
     ensureModelColors(Array.from({ length: 9 }, (_, i) => `n${i}`));
     expect(modelSeries(['n8'])[0]).toEqual({ key: 'n8', label: 'n8', color: 'var(--model-1)', pattern: 'alt' });

@@ -4,11 +4,12 @@
 
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { MODEL_CATALOG } from '../../agent/src/catalog.js';
+import { LoadCard } from '../ui/src/components/arc-x/load-card/load-card.js';
 import { ModelBadge } from '../ui/src/components/arc-x/model-badge/model-badge.js';
-import { classifyModel, ModelLogo } from '../ui/src/components/arc-x/model-badge/model-logos.js';
+import { classifyModel, ModelLogo, parseModelDisplay } from '../ui/src/components/arc-x/model-badge/model-logos.js';
 import './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
@@ -32,6 +33,9 @@ afterEach(() => {
 
 /** The colours of the official hy.tencent.com mark. */
 const HY_COLOURS = new Set(['#B3DDF2', '#0053E0', '#2AB9FF', '#ECECEE']);
+
+/** The five rainbow bands of the official Mistral AI pixel "M" mark. */
+const MISTRAL_COLOURS = ['#FFD800', '#FFAF00', '#FF8205', '#FA500F', '#E10500'] as const;
 
 describe('classifyModel', () => {
   it('names the family of every model the catalog lists', () => {
@@ -101,6 +105,28 @@ describe('classifyModel', () => {
   ])('does not give the Tencent Hy mark to %s', (name) => {
     expect(classifyModel(name)).not.toBe('hy');
   });
+
+  it.each([
+    'mistralai-nemochonk-nano-95b-a7b-preview',
+    'mistralai/NemoChonk-Nano-95B-A7B-Preview',
+    'NemoChonk-Flash-422B',
+    'nemochonk',
+    'Mistral-Small-3.2-24B',
+    'Ministral-8B-Instruct',
+    'Devstral-Small-2505',
+    'Codestral-22B',
+    'Pixtral-12B',
+    'Mixtral-8x7B',
+  ])('gives the Mistral mark to %s', (name) => {
+    expect(classifyModel(name)).toBe('mistral');
+  });
+
+  it.each(['Nemotron-3.5-Lightning-30B-A3B', 'nemotron_h', 'Qwen3.8-27B', 'Inkling-2-Mini'])(
+    'does not give the Mistral mark to %s',
+    (name) => {
+      expect(classifyModel(name)).not.toBe('mistral');
+    },
+  );
 });
 
 describe('the Tencent Hy mark', () => {
@@ -133,5 +159,139 @@ describe('the Tencent Hy mark', () => {
     const container = mount(createElement(ModelLogo, { model: 'Inkling-2-Mini' }));
     expect(container.querySelector('svg')).toBeNull();
     expect(container.textContent).toBe('IN');
+  });
+});
+
+describe('the Mistral mark', () => {
+  function expectMistralMark(svg: SVGSVGElement | null): void {
+    expect(svg).not.toBeNull();
+    expect(svg!.getAttribute('viewBox')).toBe('0 0 16 16');
+    expect(svg!.getAttribute('aria-hidden')).toBe('true');
+    expect(svg!.hasAttribute('fill')).toBe(false);
+    const paths = [...svg!.querySelectorAll('path')];
+    expect(paths.map((path) => path.getAttribute('fill'))).toEqual([...MISTRAL_COLOURS]);
+    expect(svg!.querySelector('[id], mask, use')).toBeNull();
+  }
+
+  it('shows the rainbow M mark for NemoChonk instead of the MI monogram', () => {
+    const container = mount(
+      createElement(ModelLogo, {
+        model: 'mistralai-nemochonk-nano-95b-a7b-preview',
+        className: 'size-[18px] shrink-0',
+      }),
+    );
+    expectMistralMark(container.querySelector('svg'));
+    expect(container.querySelector('svg')!.getAttribute('class')).toBe('size-[18px] shrink-0');
+    expect(container.textContent).toBe('');
+  });
+
+  it('shows in the chat badge and load card with short name, experimental flask icon, and Preview hover card', () => {
+    vi.useFakeTimers();
+    try {
+      for (const showLogo of [true, false]) {
+        const container = mount(
+          createElement(ModelBadge, {
+            name: 'mistralai-nemochonk-nano-95b-a7b-preview',
+            showLogo,
+          }),
+        );
+        const badge = container.querySelector<HTMLElement>('[data-model]')!;
+        if (showLogo) expectMistralMark(badge.querySelector('svg:not([data-preview-icon])'));
+        expect(badge.dataset.model).toBe('mistralai-nemochonk-nano-95b-a7b-preview');
+        expect(badge.hasAttribute('data-preview')).toBe(true);
+        expect(badge.textContent).toBe('Nemochonk-nano');
+        const flask = badge.querySelector<SVGSVGElement>('[data-preview-icon]');
+        expect(flask).not.toBeNull();
+        expect(flask!.getAttribute('aria-hidden')).toBe('true');
+      }
+
+      const loadContainer = mount(
+        createElement(LoadCard, {
+          modelId: 'mistralai-nemochonk-nano-95b-a7b-preview',
+          variant: 'loading',
+          since: 0,
+          sizeBytes: 59 * 1024 ** 3,
+          now: () => 4000,
+        }),
+      );
+      const loadBadge = loadContainer.querySelector<HTMLElement>('[data-model]')!;
+      expect(loadBadge.dataset.model).toBe('mistralai-nemochonk-nano-95b-a7b-preview');
+      expect(loadBadge.hasAttribute('data-preview')).toBe(true);
+      expect(loadBadge.querySelector('[data-preview-icon]')).not.toBeNull();
+      expect(loadBadge.querySelector('[title]')).toBeNull();
+      expect(loadContainer.textContent).toContain('Nemochonk-nano');
+      expect(loadContainer.textContent).not.toContain('mistralai-nemochonk-nano-95b-a7b-preview');
+
+      // Hovering opens the Arc preview hover card with Preview badge and full checkpoint id.
+      const trigger = loadBadge.querySelector<HTMLElement>('[data-preview-trigger]')!;
+      act(() => {
+        trigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+        vi.advanceTimersByTime(300);
+      });
+      const tooltip = document.body.querySelector<HTMLElement>('[role="tooltip"]');
+      expect(tooltip).not.toBeNull();
+      expect(tooltip!.textContent).toContain('Preview');
+      expect(tooltip!.textContent).toContain('mistralai-nemochonk-nano-95b-a7b-preview');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('omits competing native title on preview ModelBadge fit="width" while keeping it on non-preview models', () => {
+    const preview = mount(
+      createElement(ModelBadge, {
+        name: 'mistralai-nemochonk-nano-95b-a7b-preview',
+        fit: 'width',
+      }),
+    );
+    expect(preview.querySelector('[title]')).toBeNull();
+
+    const regular = mount(
+      createElement(ModelBadge, {
+        name: 'Qwen4-35B-A3B',
+        fit: 'width',
+      }),
+    );
+    expect(regular.querySelector('[title="Qwen4-35B-A3B"]')).not.toBeNull();
+
+    const queued = mount(
+      createElement(LoadCard, {
+        modelId: 'Qwen4-35B-A3B',
+        variant: 'other-first',
+        other: 'mistralai-nemochonk-nano-95b-a7b-preview',
+        since: 0,
+        sizeBytes: null,
+        now: () => 2000,
+      }),
+    );
+    expect(queued.textContent).toContain('Nemochonk-nano');
+    expect(queued.textContent).not.toContain('mistralai-nemochonk-nano-95b-a7b-preview');
+  });
+
+  it('shortens verbose NemoChonk preview slugs while keeping non-preview models verbatim', () => {
+    expect(parseModelDisplay('mistralai-nemochonk-nano-95b-a7b-preview')).toEqual({
+      name: 'Nemochonk-nano',
+      preview: true,
+    });
+    expect(parseModelDisplay('nemochonk-nano-95b-a7b-preview')).toEqual({
+      name: 'Nemochonk-nano',
+      preview: true,
+    });
+    expect(parseModelDisplay('mistralai-nemochonk-flash-422b-a20b-preview')).toEqual({
+      name: 'Nemochonk-flash',
+      preview: true,
+    });
+    expect(parseModelDisplay('Custom-Model-Preview')).toEqual({
+      name: 'Custom-Model',
+      preview: true,
+    });
+    expect(parseModelDisplay('Qwen4-35B-A3B')).toEqual({
+      name: 'Qwen4-35B-A3B',
+      preview: false,
+    });
+    expect(parseModelDisplay('Hy4-flash')).toEqual({
+      name: 'Hy4-flash',
+      preview: false,
+    });
   });
 });

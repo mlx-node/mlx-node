@@ -8,6 +8,7 @@ fn pass(prefill: &[SeqId], decode: bool) -> PassWork {
         prefill: prefill.to_vec(),
         decode,
         prefill_seconds: 0.0,
+        decode_seconds: 0.0,
     }
 }
 
@@ -22,6 +23,7 @@ fn prefill_inside_a_gap_is_counted() {
         prefill: vec![9],
         decode: true,
         prefill_seconds: 0.6,
+        decode_seconds: 0.0,
     };
     let mut metrics = Metrics::default();
     let mut lane = GapClock::default();
@@ -173,4 +175,113 @@ fn whole_turn_waits_are_claim_wait() {
     assert_eq!(parts[TtftPart::ClaimWait as usize], 0.5);
     assert_eq!(parts[TtftPart::OwnPrefill as usize], 1.5);
     assert_eq!(parts[TtftPart::Decode as usize], 0.125);
+}
+
+#[test]
+fn split_holds_attributes_mixed_decode_and_prefill_phases_and_conserves_total() {
+    let assert_holds_close = |got: [(f64, Option<TtftPart>); 2],
+                              want: [(f64, Option<TtftPart>); 2]| {
+        for i in 0..2 {
+            assert_eq!(got[i].1, want[i].1, "part[{i}]: got={got:?} want={want:?}");
+            assert!(
+                (got[i].0 - want[i].0).abs() < 1e-12,
+                "secs[{i}]: got={got:?} want={want:?}"
+            );
+        }
+    };
+
+    let leader: SeqId = 7;
+    let peer: SeqId = 8;
+    let work = PassWork {
+        prefill: vec![leader],
+        decode: true,
+        decode_seconds: 0.040,
+        prefill_seconds: 0.110,
+    };
+
+    // Exact match (d + p == seconds): leader gets Decode + OwnPrefill,
+    // held peer & queued timeline get Decode + OtherPrefill.
+    assert_holds_close(
+        work.split_holds(0.150, Some(leader), false),
+        [
+            (0.040, Some(TtftPart::Decode)),
+            (0.110, Some(TtftPart::OwnPrefill)),
+        ],
+    );
+    let peer_holds = work.split_holds(0.150, Some(peer), false);
+    assert_holds_close(
+        peer_holds,
+        [
+            (0.040, Some(TtftPart::Decode)),
+            (0.110, Some(TtftPart::OtherPrefill)),
+        ],
+    );
+    assert_holds_close(work.split_holds(0.150, None, false), peer_holds);
+
+    // Claim wait precedence is preserved: a waiting peer attributes both
+    // sub-intervals to ClaimWait; a prefill leader whose claim waited gets
+    // ClaimWait for decode and OwnPrefill for its own prefill phase.
+    let mut waiting_clock = TtftClock::default();
+    for (s, part) in work.split_holds(0.150, Some(peer), true) {
+        waiting_clock.hold(s, part);
+    }
+    assert!(
+        (waiting_clock.held[TtftPart::ClaimWait as usize] - 0.150).abs() < 1e-12,
+        "{:?}",
+        waiting_clock.held
+    );
+    assert_holds_close(
+        work.split_holds(0.150, Some(leader), true),
+        [
+            (0.040, Some(TtftPart::ClaimWait)),
+            (0.110, Some(TtftPart::OwnPrefill)),
+        ],
+    );
+
+    // Overhead remainder (`seconds > d + p`) folds into the longer phase:
+    // prefill-dominant folds into prefill; decode-dominant folds into decode.
+    assert_holds_close(
+        work.split_holds(0.165, Some(leader), false),
+        [
+            (0.040, Some(TtftPart::Decode)),
+            (0.125, Some(TtftPart::OwnPrefill)),
+        ],
+    );
+
+    let decode_dom_work = PassWork {
+        prefill: vec![leader],
+        decode: true,
+        decode_seconds: 0.110,
+        prefill_seconds: 0.040,
+    };
+    assert_holds_close(
+        decode_dom_work.split_holds(0.165, Some(leader), false),
+        [
+            (0.125, Some(TtftPart::Decode)),
+            (0.040, Some(TtftPart::OwnPrefill)),
+        ],
+    );
+
+    // Oversized measured sub-walls (`d + p > seconds`) scale proportionally
+    // and strictly conserve `seconds`.
+    let clamped = work.split_holds(0.075, Some(peer), false);
+    assert_holds_close(
+        clamped,
+        [
+            (0.020, Some(TtftPart::Decode)),
+            (0.055, Some(TtftPart::OtherPrefill)),
+        ],
+    );
+    assert!(((clamped[0].0 + clamped[1].0) - 0.075).abs() < 1e-12);
+
+    // When either phase duration is zero, falls back to single-interval `holder_of`.
+    let unmeasured = pass(&[leader], true);
+    assert_holds_close(
+        unmeasured.split_holds(0.150, Some(leader), false),
+        [(0.150, Some(TtftPart::OwnPrefill)), (0.0, None)],
+    );
+    assert_holds_close(
+        unmeasured.split_holds(0.150, Some(peer), false),
+        [(0.150, Some(TtftPart::Decode)), (0.0, None)],
+    );
 }

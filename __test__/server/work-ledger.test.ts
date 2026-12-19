@@ -468,6 +468,73 @@ describe('WorkLedger.rates', () => {
     ledger.advance(2000, []);
     expect(ledger.rates(2000)).toEqual({ windowMs: RATE_WINDOW_MS, outputTps: null, prefillTps: 2048 });
   });
+
+  it('rates prefill on active GPU prefillOwnMs while keeping work.ms.prefill wall-clock', () => {
+    const ledger = new WorkLedger();
+    const lane = ledger.open(0);
+    // Two 2048-token slices: each spans 1000 ms wall (800 ms peer decode + 200 ms own GPU prefill).
+    ledger.observe(
+      lane,
+      snap({
+        phase: 'prefill',
+        prefillTotal: 4096,
+        prefillDone: 2048,
+        prefillElapsedMs: 1000,
+        prefillOwnMs: 200,
+      }),
+      1000,
+    );
+    ledger.advance(1000, []);
+    // 200 ms < RATE_MIN_MS (250 ms) so rate waits for enough active GPU prefill time.
+    expect(ledger.rates(1000).prefillTps).toBeNull();
+    expect(ledger.totals().ms.prefill).toBe(1000);
+    expect([ledger.totals().prefillTokens, ledger.totals().prefillMs]).toEqual([2048, 200]);
+
+    ledger.observe(
+      lane,
+      snap({
+        phase: 'decode',
+        prefillTotal: 4096,
+        prefillDone: 4096,
+        prefillElapsedMs: 2000,
+        prefillOwnMs: 400,
+        decodeElapsedMs: 10,
+        generatedTokens: 1,
+      }),
+      2010,
+    );
+    ledger.advance(2010, []);
+    // Phase occupancy stays wall-clock (2000 ms); rated prefill uses pure GPU (400 ms -> 10,240 tok/s).
+    expect(ledger.totals().ms.prefill).toBe(2000);
+    expect([ledger.totals().prefillTokens, ledger.totals().prefillMs]).toEqual([4096, 400]);
+    expect(ledger.rates(2010).prefillTps).toBe(10240);
+
+    // Sliding window cuts workMs proportionally to the credit's wall [start, end] overlap.
+    // At t = 10_500, window is [500, 10_500]: half of credit 1 ([0, 1000] -> 1024 tok / 100 ms)
+    // plus all of credit 2 ([1000, 2000] -> 2048 tok / 200 ms) = 3072 tok / 300 ms = 10,240 tok/s.
+    expect(ledger.rates(10_500).prefillTps).toBe(10240);
+    // At t = 11_000, window is [1000, 11_000]: only credit 2 remains (200 ms < RATE_MIN_MS).
+    expect(ledger.rates(11_000).prefillTps).toBeNull();
+  });
+
+  it('handles zero-wall-length prefill credits without dividing by zero', () => {
+    const ledger = new WorkLedger();
+    const lane = ledger.open(500);
+    ledger.observe(
+      lane,
+      snap({
+        phase: 'prefill',
+        prefillTotal: 1024,
+        prefillDone: 1024,
+        prefillElapsedMs: 0,
+        prefillOwnMs: 300,
+      }),
+      500,
+    );
+    ledger.advance(500, []);
+    expect(ledger.rates(500).prefillTps).toBe(3413.33);
+    expect(ledger.rates(10_500).prefillTps).toBeNull();
+  });
 });
 
 interface FixtureRow {

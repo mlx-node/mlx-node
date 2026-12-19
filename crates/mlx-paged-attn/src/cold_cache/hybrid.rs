@@ -11,6 +11,18 @@ pub enum ColdObject {
     Sidecar(ColdSidecar),
 }
 
+/// Outcome of [`ColdCacheManager::offer_tracked`].
+pub enum ColdOfferOutcome {
+    /// Accepted onto the block lane with strictly increasing writer sequence
+    /// `seq`. Once [`ColdCacheManager::block_writer_completed_seq`] reaches
+    /// `>= seq`, the writer has completely finished processing this job
+    /// (published into the in-memory index, failed, or refused on shutdown).
+    Accepted(u64),
+    /// No queue slot freed before the deadline; the unconsumed object is
+    /// returned unchanged so the caller can retry without losing data.
+    Refused(ColdObject),
+}
+
 impl ColdObject {
     fn into_job(self) -> WriteJob {
         match self {
@@ -504,6 +516,21 @@ impl ColdCacheManager {
         object: ColdObject,
         deadline: Instant,
     ) -> Result<Option<ColdObject>, String> {
+        match self.offer_tracked(object, deadline)? {
+            ColdOfferOutcome::Accepted(_) => Ok(None),
+            ColdOfferOutcome::Refused(returned) => Ok(Some(returned)),
+        }
+    }
+
+    /// Like [`Self::offer`], returning the accepted job's monotonic block-lane
+    /// writer sequence number so callers can observe lock-free completion via
+    /// [`Self::block_writer_completed_seq`] without submitting barriers or
+    /// clearing the writer's durability failure latch.
+    pub fn offer_tracked(
+        &self,
+        object: ColdObject,
+        deadline: Instant,
+    ) -> Result<ColdOfferOutcome, String> {
         match &object {
             ColdObject::Block(block) => block.validate()?,
             ColdObject::Sidecar(sidecar) => sidecar.validate()?,
@@ -512,9 +539,9 @@ impl ColdCacheManager {
             .try_send_block_lane_detailed(object.into_job())
             .map_err(|refused| *refused)
         {
-            Ok(()) => {
+            Ok(seq) => {
                 self.shared.stats.enqueued.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
+                return Ok(ColdOfferOutcome::Accepted(seq));
             }
             Err(BlockLaneSendErr::Disconnected(_)) => {
                 return Err("cold-cache writer stopped".to_string());
@@ -523,7 +550,10 @@ impl ColdCacheManager {
                 BlockLaneSendErr::StagingFull(returned) | BlockLaneSendErr::ChannelFull(returned),
             ) => {
                 if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                    return Ok(ColdObject::from_job(returned));
+                    let Some(returned) = ColdObject::from_job(returned) else {
+                        return Err("cold-cache offer returned unexpected job variant".to_string());
+                    };
+                    return Ok(ColdOfferOutcome::Refused(returned));
                 }
                 returned
             }
@@ -534,22 +564,32 @@ impl ColdCacheManager {
                 .try_send_block_lane_detailed(job)
                 .map_err(|refused| *refused)
             {
-                Ok(()) => {
+                Ok(seq) => {
                     self.shared.stats.enqueued.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
+                    return Ok(ColdOfferOutcome::Accepted(seq));
                 }
                 Err(BlockLaneSendErr::Disconnected(_)) => {
                     return Err("cold-cache writer stopped".to_string());
                 }
                 Err(BlockLaneSendErr::StagingFull(returned)) => {
                     if !self.shared.wait_staging_freed_since(seen, deadline) {
-                        return Ok(ColdObject::from_job(returned));
+                        let Some(returned) = ColdObject::from_job(returned) else {
+                            return Err(
+                                "cold-cache offer returned unexpected job variant".to_string()
+                            );
+                        };
+                        return Ok(ColdOfferOutcome::Refused(returned));
                     }
                     job = returned;
                 }
                 Err(BlockLaneSendErr::ChannelFull(returned)) => {
                     if !self.shared.wait_channel_freed_since(seen, deadline) {
-                        return Ok(ColdObject::from_job(returned));
+                        let Some(returned) = ColdObject::from_job(returned) else {
+                            return Err(
+                                "cold-cache offer returned unexpected job variant".to_string()
+                            );
+                        };
+                        return Ok(ColdOfferOutcome::Refused(returned));
                     }
                     job = returned;
                 }

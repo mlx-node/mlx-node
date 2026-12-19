@@ -58,6 +58,7 @@ function laneFields(lane: LiveLane): LaneSpeedFields & Pick<LiveTurnRowProps, 'w
     slotMs: turn.slotMs,
     slotReason: turn.slotReason,
     prefillElapsedMs: turn.prefillElapsedMs,
+    prefillOwnMs: turn.prefillOwnMs ?? null,
     decodeElapsedMs: turn.decodeElapsedMs,
   };
 }

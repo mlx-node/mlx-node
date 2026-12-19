@@ -82,6 +82,8 @@ export interface RuntimeLiveTurn {
   prepareMs: number | null;
   /** Prefill start to the first token (or to now); null before the prefill. */
   prefillElapsedMs: number | null;
+  /** Active GPU time in this turn's own scheduled prefill slices; null when unavailable or from an older engine. */
+  prefillOwnMs?: number | null;
   /** Time since the first token; null before it. */
   decodeElapsedMs: number | null;
   promptTokens: number | null;
@@ -163,6 +165,7 @@ export interface RuntimeLiveFile extends RuntimeHardwareFingerprint {
     active: number;
     peak: number;
     cache: number;
+    kvPool?: number;
     wiredLimit: number;
     rss: number;
     physFootprint?: number;
@@ -548,6 +551,7 @@ function parseTurn(value: unknown): RuntimeLiveTurn | null {
     slotReason: value.slotReason === 'exclusive' ? 'exclusive' : null,
     prepareMs,
     prefillElapsedMs,
+    prefillOwnMs: nonNeg(value.prefillOwnMs),
     decodeElapsedMs,
     promptTokens,
     cachedTokens,
@@ -624,6 +628,7 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     mem[key] = n;
   }
   const optionalMemKeys = [
+    'kvPool',
     'physFootprint',
     'peakPhysFootprint',
     'swapUsed',

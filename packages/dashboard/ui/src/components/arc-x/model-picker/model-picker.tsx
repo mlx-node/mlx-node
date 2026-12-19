@@ -1,5 +1,14 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Gauge, Layers, TriangleAlert } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  FlaskConical,
+  Gauge,
+  Layers,
+  TriangleAlert,
+} from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Fragment,
@@ -22,10 +31,12 @@ import { Link } from 'react-router-dom';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { cn } from '../../../lib/cn';
+import { Badge } from '../../arc/badge/badge';
+import { HoverCard } from '../../arc/hover-card/hover-card';
 import { motionTokens } from '../../arc/motion-tokens';
 import { Tooltip } from '../../arc/tooltip/tooltip';
 import { LiveLabel } from '../live-label/live-label';
-import { classifyModel, type ModelFamily, ModelLogo } from '../model-badge/model-logos';
+import { classifyModel, type ModelFamily, ModelLogo, parseModelDisplay } from '../model-badge/model-logos';
 import { MorphLoader } from '../morph-loader/morph-loader';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
@@ -180,6 +191,8 @@ function providerLabel(family: ModelFamily): string {
       return 'Gemma';
     case 'hy':
       return 'Tencent Hy';
+    case 'mistral':
+      return 'Mistral';
     case 'liquid':
       return 'Liquid';
     case 'cloudflare':
@@ -232,14 +245,18 @@ function firstFocusableMenuItem(list: HTMLElement | null): HTMLElement | null {
 
 function TriggerLabel({
   modelId,
+  logoModel,
   displayName,
+  preview,
   level,
   levelWarning,
   crowded,
   reduced,
 }: {
   modelId: string;
+  logoModel: string;
   displayName: string;
+  preview: boolean;
   level: string | null;
   levelWarning: boolean;
   crowded: boolean;
@@ -282,6 +299,9 @@ function TriggerLabel({
       <span className={styles.triggerName} data-model={hidden ? undefined : modelId}>
         {displayName}
       </span>
+      {preview ? (
+        <FlaskConical className={styles.triggerPreviewIcon} size={12} strokeWidth={1.75} aria-hidden="true" />
+      ) : null}
       {level !== null ? (
         <span
           className={styles.triggerEffort}
@@ -313,7 +333,7 @@ function TriggerLabel({
             }
             transition={reduced ? INSTANT : { duration: duration.fast, ease: standard }}
           >
-            <ModelLogo model={displayName} className={styles.mark} />
+            <ModelLogo model={logoModel} className={styles.mark} />
           </motion.span>
         </AnimatePresence>
       </span>
@@ -941,12 +961,18 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
   const renderOutsideBase = (base: ModelBaseOption): ReactElement => {
     const single = base.variants.length === 1 ? base.variants[0] : undefined;
     const isSelected = base === valueBase;
+    const shownBase = parseModelDisplay(base.base);
     const content = (
       <>
         <ModelLogo model={base.base} className={styles.itemMark} />
         <span className={styles.itemText}>
           <span className={styles.itemName}>
-            <span className={styles.itemNameText}>{base.base}</span>
+            <span className={styles.itemNameText}>{shownBase.name}</span>
+            {shownBase.preview ? (
+              <Badge color="amber" size="sm" outline pill className={styles.previewBadge}>
+                {CHAT.modelPreview.badge}
+              </Badge>
+            ) : null}
             <StateDot state={base.state} />
           </span>
           <BaseBlurb note={base.note} facts={base.facts} warning={base.warning} />
@@ -960,7 +986,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
           key={base.base}
           value={single.id}
           disabled={listDisabled}
-          textValue={base.base}
+          textValue={shownBase.name}
           className={styles.item}
         >
           {content}
@@ -979,7 +1005,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
           className={styles.item}
           data-row={`quant:${base.base}`}
           data-checked={isSelected ? '' : undefined}
-          textValue={base.base}
+          textValue={shownBase.name}
           onSelect={goTo({ kind: 'quant', base: base.base, from: 'main' })}
         >
           {content}
@@ -998,7 +1024,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
         <Menu.SubTrigger
           disabled={listDisabled}
           className={styles.item}
-          textValue={base.base}
+          textValue={shownBase.name}
           data-checked={isSelected ? '' : undefined}
           onPointerDown={onMultiBasePointerDown(base)}
           onClick={onMultiBaseClick(base)}
@@ -1014,7 +1040,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
         <SubSurface
           reduced={reduced}
           className={styles.quantMenu}
-          label={fill(CHAT.modelQuantList, { base: base.base })}
+          label={fill(CHAT.modelQuantList, { base: shownBase.name })}
         >
           {renderQuantList(base)}
         </SubSurface>
@@ -1025,11 +1051,17 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
   const renderMoreBase = (base: ModelBaseOption): ReactElement => {
     const single = base.variants.length === 1 ? base.variants[0] : undefined;
     const isSelected = base === valueBase;
+    const shownBase = parseModelDisplay(base.base);
     const content = (
       <>
         <ModelLogo model={base.base} className={styles.compactMark} />
         <span className={styles.compactName}>
-          <span className={styles.compactNameText}>{base.base}</span>
+          <span className={styles.compactNameText}>{shownBase.name}</span>
+          {shownBase.preview ? (
+            <Badge color="amber" size="sm" outline pill className={styles.previewBadge}>
+              {CHAT.modelPreview.badge}
+            </Badge>
+          ) : null}
           <StateDot state={base.state} />
         </span>
         {base.warning !== undefined ? (
@@ -1047,7 +1079,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
           key={base.base}
           value={single.id}
           disabled={listDisabled}
-          textValue={base.base}
+          textValue={shownBase.name}
           className={cn(styles.item, styles.compact)}
         >
           {content}
@@ -1066,7 +1098,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
           className={cn(styles.item, styles.compact)}
           data-row={`quant:${base.base}`}
           data-checked={isSelected ? '' : undefined}
-          textValue={base.base}
+          textValue={shownBase.name}
           onSelect={goTo({ kind: 'quant', base: base.base, from: 'more' })}
         >
           {content}
@@ -1085,7 +1117,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
         <Menu.SubTrigger
           disabled={listDisabled}
           className={cn(styles.item, styles.compact)}
-          textValue={base.base}
+          textValue={shownBase.name}
           data-checked={isSelected ? '' : undefined}
           onPointerDown={onMultiBasePointerDown(base)}
           onClick={onMultiBaseClick(base)}
@@ -1101,7 +1133,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
         <SubSurface
           reduced={reduced}
           className={styles.quantMenu}
-          label={fill(CHAT.modelQuantList, { base: base.base })}
+          label={fill(CHAT.modelQuantList, { base: shownBase.name })}
         >
           {renderQuantList(base)}
         </SubSurface>
@@ -1169,7 +1201,9 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
     <>
       <Layers className={styles.rowIcon} aria-hidden="true" />
       <span className={styles.rowLabel}>{CHAT.modelMore}</span>
-      {inMore && valueBase !== undefined ? <span className={styles.rowValue}>{valueBase.base}</span> : null}
+      {inMore && valueBase !== undefined ? (
+        <span className={styles.rowValue}>{parseModelDisplay(valueBase.base).name}</span>
+      ) : null}
       <ChevronRight className={styles.rowChevron} aria-hidden="true" />
     </>
   );
@@ -1215,7 +1249,9 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
             </Menu.SubTrigger>
             <SubSurface
               reduced={reduced}
-              label={fill(CHAT.thinkingLevel.list, { model: effortBase?.base ?? '' })}
+              label={fill(CHAT.thinkingLevel.list, {
+                model: effortBase === undefined ? '' : parseModelDisplay(effortBase.base).name,
+              })}
               className={styles.effortMenu}
             >
               {effortGroup}
@@ -1271,7 +1307,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
       if (targetBase !== undefined) {
         return (
           <>
-            {back(targetBase.base, shown.from === 'more' ? { kind: 'more' } : MAIN_PAGE)}
+            {back(parseModelDisplay(targetBase.base).name, shown.from === 'more' ? { kind: 'more' } : MAIN_PAGE)}
             {renderQuantList(targetBase)}
           </>
         );
@@ -1329,19 +1365,26 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
       </div>
     ) : null;
 
-  const displayName = valueBase?.base ?? props.value ?? '';
-  const triggerTitle = empty
-    ? undefined
-    : levelShown === null
-      ? (props.value ?? undefined)
-      : fill(CHAT.thinkingLevel.chip, { model: props.value ?? '', level: levelShown });
+  const rawDisplayName = valueBase?.base ?? props.value ?? '';
+  const shownTrigger = parseModelDisplay(rawDisplayName);
+  const displayName = shownTrigger.name;
+  const isPreview = !empty && (shownTrigger.preview || parseModelDisplay(props.value ?? '').preview);
+  const showDisabledTip = props.disabled === true && props.disabledReason !== undefined;
+  const showPreviewCard = isPreview && !showDisabledTip;
+  const triggerTitle =
+    empty || showPreviewCard
+      ? undefined
+      : levelShown === null
+        ? (props.value ?? undefined)
+        : fill(CHAT.thinkingLevel.chip, { model: props.value ?? '', level: levelShown });
+  const previewSuffix = isPreview ? ` (${CHAT.modelPreview.badge})` : '';
   const triggerAriaLabel = empty
     ? CHAT.noModel
     : withLevel(
         selected === undefined || valueBase === undefined
-          ? `${CHAT.model}: ${props.value}`
+          ? `${CHAT.model}: ${displayName}${previewSuffix}`
           : fill(CHAT.pillName, {
-              model: `${valueBase.base} ${selected.label}`,
+              model: `${displayName}${previewSuffix} ${selected.label}`,
               state: CHAT.pillStates[selected.state],
             }),
         levelShown,
@@ -1396,6 +1439,7 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
       className={styles.trigger}
       disabled={disabled}
       data-state={selected?.state ?? undefined}
+      data-preview={isPreview ? '' : undefined}
       data-crowded={props.crowded === true ? '' : undefined}
       title={triggerTitle}
       aria-label={triggerAriaLabel}
@@ -1407,7 +1451,9 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
       ) : (
         <TriggerLabel
           modelId={props.value ?? ''}
+          logoModel={rawDisplayName}
           displayName={displayName}
+          preview={isPreview}
           level={levelShown}
           levelWarning={props.levelWarning === true}
           crowded={props.crowded === true}
@@ -1436,12 +1482,42 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
     );
   }
 
+  const previewCardContent = showPreviewCard ? (
+    <div className={styles.previewCard}>
+      <div className={styles.previewCardHead}>
+        <ModelLogo model={rawDisplayName} className={styles.previewCardMark} />
+        <span className={styles.previewCardName}>{displayName}</span>
+        <Badge color="amber" size="sm" outline pill>
+          {CHAT.modelPreview.badge}
+        </Badge>
+      </div>
+      <p className={styles.previewCardNote}>{CHAT.modelPreview.note}</p>
+      <div className={styles.previewCardMeta}>
+        <span className={styles.previewCardId}>{props.value ?? rawDisplayName}</span>
+        {valueBase !== undefined && valueBase.facts.length > 0 ? (
+          <span className={styles.previewCardFacts}>{valueBase.facts.join(' · ')}</span>
+        ) : null}
+      </div>
+    </div>
+  ) : null;
+
   return (
     <Menu.Root open={rootOpen} onOpenChange={changeOpen}>
-      {props.disabled === true && props.disabledReason !== undefined ? (
+      {showDisabledTip ? (
         <Tooltip content={props.disabledReason}>
           <span className={styles.tipTarget}>{triggerNode}</span>
         </Tooltip>
+      ) : previewCardContent !== null ? (
+        <HoverCard
+          content={previewCardContent}
+          side={props.side ?? 'top'}
+          align={props.align ?? 'start'}
+          openDelay={220}
+          clickOpens={false}
+          className={styles.previewHoverCard}
+        >
+          <span className={styles.tipTarget}>{triggerNode}</span>
+        </HoverCard>
       ) : (
         triggerNode
       )}

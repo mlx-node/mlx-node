@@ -12,6 +12,7 @@ import {
   PREFILL_PROGRESS,
   WAIT_REASON,
 } from '../../../lib/metric-strings';
+import { parseModelDisplay } from '../../../lib/model-display';
 import { PREFILL_MIN_TOKENS } from '../../../lib/prefill';
 import { Badge } from '../../arc/badge/badge';
 import { withUnit } from '../chart/value-format';
@@ -48,8 +49,10 @@ export interface LiveTurnRowProps {
   slotMs?: number | null;
   /** Why the lane is held in `slot`; `'exclusive'` shows "waiting for active turns" instead of "no free lane". */
   slotReason?: 'exclusive' | null;
-  /** ms of this lane's prefill so far: the time of a one-shot prefill and the lane's prefill speed. */
+  /** ms of this lane's prefill so far (wall-clock): the time of a one-shot prefill and fallback for lane speed. */
   prefillElapsedMs?: number | null;
+  /** Active GPU ms in this lane's own scheduled prefill slices: preferred denominator for lane prefill speed. */
+  prefillOwnMs?: number | null;
   /** ms since this lane's first token: the lane's decode speed. */
   decodeElapsedMs?: number | null;
   /** The name the client asked for, when it differs from `model`: 11 px muted text after the badge. */
@@ -160,18 +163,19 @@ export function progressText(props: ProgressFields): string {
 
 export type LaneSpeedFields = Pick<
   LiveTurnRowProps,
-  'phase' | 'prefillDone' | 'prefillTotal' | 'generatedTokens' | 'prefillElapsedMs' | 'decodeElapsedMs'
+  'phase' | 'prefillDone' | 'prefillTotal' | 'generatedTokens' | 'prefillElapsedMs' | 'prefillOwnMs' | 'decodeElapsedMs'
 >;
 
 /**
- * This lane's speed, or null. Prefill: tokens counted ÷ prefill time, only for a prefill of `PREFILL_MIN_TOKENS`+
- * tokens that has counted some. Decode: tokens after the first ÷ decode time, from 2 tokens and 250 ms.
+ * This lane's speed, or null. Prefill: tokens counted ÷ active GPU prefill time (falling back to wall prefill time),
+ * only for a prefill of `PREFILL_MIN_TOKENS`+ tokens that has counted some. Decode: tokens after the first ÷ decode
+ * time, from 2 tokens and 250 ms.
  */
 export function laneSpeed(lane: LaneSpeedFields): { kind: 'prefill' | 'decode'; tps: number } | null {
   if (lane.phase === 'prefill') {
     const done = lane.prefillDone;
     const total = lane.prefillTotal;
-    const ms = lane.prefillElapsedMs;
+    const ms = known(lane.prefillOwnMs) && lane.prefillOwnMs > 0 ? lane.prefillOwnMs : lane.prefillElapsedMs;
     if (!known(done) || !known(total) || !known(ms)) return null;
     if (total < PREFILL_MIN_TOKENS || done <= 0 || ms <= 0) return null;
     return { kind: 'prefill', tps: (done * 1000) / ms };
@@ -227,6 +231,7 @@ type ProgressProps = Pick<
   | 'slotMs'
   | 'slotReason'
   | 'prefillElapsedMs'
+  | 'prefillOwnMs'
   | 'decodeElapsedMs'
 > & {
   /** Append the lane's speed after the words while the cell is wide enough (rows with no Speed column of their own). */
@@ -306,6 +311,7 @@ export function TurnProgress(props: ProgressProps): ReactElement {
   const rich = useRichMotion();
   const live = props.live !== false;
   const progress = progressText(props);
+  const modelName = parseModelDisplay(props.model).name;
   const speed = props.withSpeed === true ? laneSpeedText(props) : null;
   let middle: ReactNode;
   if (props.phase === 'prefill' && props.prefillDone === 0 && props.prefillTotal !== null) {
@@ -314,7 +320,7 @@ export function TurnProgress(props: ProgressProps): ReactElement {
         <span
           className={styles.busyBar}
           role="progressbar"
-          aria-label={`${props.model} prefill`}
+          aria-label={`${modelName} prefill`}
           aria-valuetext={progress}
           data-busy={live && rich ? '' : undefined}
         />
@@ -327,7 +333,7 @@ export function TurnProgress(props: ProgressProps): ReactElement {
     middle = (
       <>
         <Meter
-          label={`${props.model} prefill`}
+          label={`${modelName} prefill`}
           value={props.prefillDone}
           max={props.prefillTotal}
           size="dense"
@@ -378,7 +384,13 @@ export function ContextFill(props: ProgressProps): ReactElement {
         <span className={styles.progressMuted}>ctx {NO_VALUE}</span>
       ) : (
         <>
-          <Meter label={`${props.model} context`} value={share} max={1} size="dense" className={styles.ctxMeter} />
+          <Meter
+            label={`${parseModelDisplay(props.model).name} context`}
+            value={share}
+            max={1}
+            size="dense"
+            className={styles.ctxMeter}
+          />
           <span className={styles.ctxText}>{formatPercent(share)}</span>
         </>
       )}
@@ -395,7 +407,7 @@ export function LiveTurnRow(props: LiveTurnRowProps): ReactElement {
   const progress = progressText(props);
   const speed = laneSpeedText(props);
   const name = [
-    props.model,
+    parseModelDisplay(props.model).name,
     word.toLowerCase(),
     progress,
     ...(speed === null ? [] : [speed]),

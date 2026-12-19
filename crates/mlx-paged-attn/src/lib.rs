@@ -25,6 +25,7 @@ mod block_table;
 mod cold_cache;
 mod config;
 mod layer_kv_pool;
+mod live_pool_bytes;
 pub mod prefill_plan;
 mod prefix_registry;
 pub mod profile;
@@ -60,6 +61,7 @@ pub use config::*;
 #[doc(hidden)]
 pub use layer_kv_pool::set_shrink_fail_at_layer;
 pub use layer_kv_pool::{LayerKVPool, PageLayout, RESTORE_STAGING_BYTES};
+pub use live_pool_bytes::live_kv_pool_bytes;
 pub use prefix_registry::{PrefixKeys, chain_hashes, chain_hashes_per_block, hash_tokens};
 pub use recency::CacheRecency;
 pub use ssd_kv_planes::SsdKvPlanes;

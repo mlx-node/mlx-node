@@ -38,10 +38,12 @@ import { isDraftOnlyConfig } from '@mlx-node/lm/draft-companion';
 import { readGgufDiscoveryMetadataSync, type GgufDiscoveryMetadata } from '@mlx-node/lm/gguf-metadata';
 import {
   bareGgufFamily,
+  collectNemoChonkSplitShardGroups,
   ggufSplitPartNames,
   ggufSplitPrefixPartNames,
   isGgufCompanionName,
   isGgufEngramName,
+  isNemoChonkSingleWeightName,
   pickGgufEngramName,
 } from '@mlx-node/lm/model-discovery';
 import { ggufNames, ggufVariant } from '@mlx-node/lm/model-variant';
@@ -296,10 +298,18 @@ export function isModelInstalled(modelDir: string, configless?: ConfiglessBuild)
   const files = marker.files;
   // A loadable checkpoint needs a config AND a weight; a marker missing either
   // describes a hollow/one-sided publish that must NOT read as installed.
-  const hasConfig = files.some((file) => file === 'config.json');
+  const hasHfConfig = files.some((file) => file === 'config.json');
+  const hasNativeMistralConfig = !hasHfConfig && files.includes('params.json') && files.includes('tekken.json');
+  const hasConfig = hasHfConfig || hasNativeMistralConfig;
   const hasWeight = files.some((file) => typeof file === 'string' && isWeightFile(file));
   if (hasConfig === (configless !== undefined) || !hasWeight) return false;
   if (!files.every((file) => typeof file === 'string' && isRegularFile(join(modelDir, file)))) return false;
+  if (hasNativeMistralConfig) {
+    return readNativeNemoChonkCheckpoint(modelDir) !== undefined;
+  }
+  if (hasHfConfig && isNemoChonkConfigFile(modelDir)) {
+    return files.includes('tekken.json') && isValidTekkenJson(modelDir) && hasCompleteNemoChonkWeights(modelDir);
+  }
   if (configless === undefined) return true;
   const globs = configless.globs?.map(globToRegex);
   const selected = (file: string): boolean =>
@@ -444,7 +454,12 @@ export function isModelPresent(modelDir: string): boolean {
   } catch {
     return false;
   }
-  if (!isRegularFile(join(modelDir, 'config.json'))) return bareGgufFiles(modelDir).length > 0;
+  if (!isRegularFile(join(modelDir, 'config.json'))) {
+    return readNativeNemoChonkCheckpoint(modelDir) !== undefined || bareGgufFiles(modelDir).length > 0;
+  }
+  if (isNemoChonkConfigFile(modelDir)) {
+    return isValidTekkenJson(modelDir) && hasCompleteNemoChonkWeights(modelDir);
+  }
   let entries: string[];
   try {
     entries = readdirSync(modelDir);
@@ -461,6 +476,7 @@ export function isModelPresent(modelDir: string): boolean {
   // "needs cleanup" notice suppressed because `present` short-circuits it.
   if (isRegularFile(join(modelDir, 'model.safetensors'))) return true;
   if (isRegularFile(join(modelDir, 'weights.safetensors'))) return true;
+  if (isRegularFile(join(modelDir, 'consolidated.safetensors'))) return true;
   if (isRegularFile(join(modelDir, 'inference.pdiparams'))) return true;
   // A companion `.gguf` (mmproj/imatrix/dflash/draft) or an incomplete split
   // set (missing a sibling shard or standalone Engram sidecar) is NOT a
@@ -484,16 +500,20 @@ export function isModelPresent(modelDir: string): boolean {
 
 /**
  * A primary safetensors name of the native loaders, the same set discovery reads (`PRIMARY_SAFETENSORS` in
- * `packages/lm/src/model-discovery.ts`): `model.safetensors`, `weights.safetensors`, or `model-…-of-….safetensors` /
- * `model.safetensors-…-of-….safetensors`.
+ * `packages/lm/src/model-discovery.ts`): `model.safetensors`, `weights.safetensors`, `consolidated.safetensors`,
+ * or `model-…-of-….safetensors` / `consolidated-…-of-….safetensors`.
  */
 function isPrimarySafetensorsName(name: string): boolean {
-  if (name === 'model.safetensors' || name === 'weights.safetensors') return true;
+  if (name === 'model.safetensors' || name === 'weights.safetensors' || name === 'consolidated.safetensors') {
+    return true;
+  }
   const suffix = '.safetensors';
   if (!name.endsWith(suffix)) return false;
   let prefix: string;
   if (name.startsWith('model.safetensors-')) prefix = 'model.safetensors-';
   else if (name.startsWith('model-')) prefix = 'model-';
+  else if (name.startsWith('consolidated.safetensors-')) prefix = 'consolidated.safetensors-';
+  else if (name.startsWith('consolidated-')) prefix = 'consolidated-';
   else return false;
   const middle = name.slice(prefix.length, name.length - suffix.length);
   const of = middle.indexOf('-of-', 1);
@@ -734,7 +754,7 @@ export function catalogFolderModel(
   configlessBuild: boolean,
 ): { configless: boolean; builds: string[] } | undefined {
   if (!isModelPresent(modelDir)) return undefined;
-  if (existsSync(join(modelDir, 'config.json'))) {
+  if (existsSync(join(modelDir, 'config.json')) || readNativeNemoChonkCheckpoint(modelDir) !== undefined) {
     return configlessBuild ? undefined : { configless: false, builds: ggufBuilds(modelDir, folderName) };
   }
   const builds = buildsOf(
@@ -811,15 +831,73 @@ export function holdsModelFiles(dir: string, maxEntries: number = HELD_SCAN_MAX_
   return false;
 }
 
+const MAX_TEKKEN_JSON_BYTES = 128 * 1024 * 1024;
+const TEKKEN_CACHE_MAX = 64;
+const tekkenCache = new Map<string, { stamp: string; valid: boolean }>();
+
+function isNonEmptyRegularFile(path: string): boolean {
+  try {
+    const stat = statSync(path);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Every shard referenced by `model.safetensors.index.json`'s `weight_map` is a
- * regular file. Both the index and the shards it names go through the type gates:
- * a `weight_map` entry pointing at a directory describes nothing the loader can
- * open, and an index that is itself a FIFO would otherwise block this scan — and
- * with it the server — forever.
+ * Verify `<dir>/tekken.json` is a regular, non-empty, valid JSON object file
+ * without ever blocking on a FIFO. Cached by file stat stamp so repeated
+ * synchronous `/api/models` scans do not re-parse a ~33 MiB vocabulary.
  */
-function shardsComplete(modelDir: string): boolean {
-  const raw = readRegularFile(join(modelDir, 'model.safetensors.index.json'));
+function isValidTekkenJson(dir: string): boolean {
+  const path = join(dir, 'tekken.json');
+  let stat;
+  try {
+    stat = statSync(path, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (!stat.isFile() || stat.size <= 0n || stat.size > BigInt(MAX_TEKKEN_JSON_BYTES)) return false;
+  const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  const cached = tekkenCache.get(path);
+  if (cached?.stamp === stamp) return cached.valid;
+
+  const raw = readRegularFile(path);
+  let valid = false;
+  if (raw !== undefined) {
+    try {
+      valid = asObject(JSON.parse(raw) as unknown) !== undefined;
+    } catch {
+      valid = false;
+    }
+  }
+  if (tekkenCache.size >= TEKKEN_CACHE_MAX) tekkenCache.clear();
+  tekkenCache.set(path, { stamp, valid });
+  return valid;
+}
+
+function isNemoChonkConfigObject(dir: string, config: Record<string, unknown>): boolean {
+  try {
+    return matchFamily(dir, config, { allowNullishDefault: false }) === 'nemochonk';
+  } catch {
+    return false;
+  }
+}
+
+function isNemoChonkConfigFile(dir: string): boolean {
+  const read = readCheckpointConfig(dir);
+  return 'config' in read && isNemoChonkConfigObject(dir, read.config);
+}
+
+/**
+ * Every shard referenced by `indexFileName`'s `weight_map` is a regular file
+ * (and non-empty when `requireNonEmpty` is set). Both the index and the shards
+ * it names go through the type gates: a `weight_map` entry pointing at a
+ * directory describes nothing the loader can open, and an index that is itself
+ * a FIFO would otherwise block this scan — and with it the server — forever.
+ */
+function shardsCompleteFromIndex(modelDir: string, indexFileName: string, requireNonEmpty = false): boolean {
+  const raw = readRegularFile(join(modelDir, indexFileName));
   if (raw === undefined) return false;
   let parsed: unknown;
   try {
@@ -831,16 +909,97 @@ function shardsComplete(modelDir: string): boolean {
     parsed !== null && typeof parsed === 'object' && 'weight_map' in parsed
       ? (parsed as { weight_map?: unknown }).weight_map
       : undefined;
-  if (weightMap === null || typeof weightMap !== 'object') return false;
+  if (weightMap === null || typeof weightMap !== 'object' || Array.isArray(weightMap)) return false;
   const shards = new Set<string>();
   for (const value of Object.values(weightMap as Record<string, unknown>)) {
-    if (typeof value === 'string') shards.add(value);
+    if (typeof value !== 'string' || !isSafeRelPath(value)) return false;
+    shards.add(value);
   }
   if (shards.size === 0) return false;
   for (const shard of shards) {
-    if (!isRegularFile(join(modelDir, shard))) return false;
+    const full = join(modelDir, shard);
+    if (requireNonEmpty ? !isNonEmptyRegularFile(full) : !isRegularFile(full)) return false;
   }
   return true;
+}
+
+function shardsComplete(modelDir: string): boolean {
+  return (
+    shardsCompleteFromIndex(modelDir, 'model.safetensors.index.json') ||
+    shardsCompleteFromIndex(modelDir, 'consolidated.safetensors.index.json')
+  );
+}
+
+/**
+ * Whether `modelDir` holds a complete safetensors weight set for a NemoChonk
+ * checkpoint: whenever `consolidated.safetensors.index.json` or
+ * `model.safetensors.index.json` exists, every referenced shard must exist as a
+ * regular non-empty file; otherwise (unindexed) require no dangling primary
+ * safetensors symlink and either a regular non-empty single weight file
+ * (`consolidated.safetensors`, `model.safetensors`, `weights.safetensors`) or
+ * complete numbered split shard set(s) `<prefix>-<idx>-of-<total>.safetensors`
+ * where every shard `1..=total` exists as a regular non-empty file.
+ */
+function hasCompleteNemoChonkWeights(modelDir: string): boolean {
+  for (const indexFileName of ['consolidated.safetensors.index.json', 'model.safetensors.index.json'] as const) {
+    if (isPathOccupied(join(modelDir, indexFileName))) {
+      return shardsCompleteFromIndex(modelDir, indexFileName, true);
+    }
+  }
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(modelDir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  const fileNames: string[] = [];
+  for (const entry of entries) {
+    if (entry.isFile()) {
+      fileNames.push(entry.name);
+    } else if (entry.isSymbolicLink()) {
+      if (!isRegularFile(join(modelDir, entry.name))) {
+        if (isPrimarySafetensorsName(entry.name)) return false;
+      } else {
+        fileNames.push(entry.name);
+      }
+    }
+  }
+  for (const name of fileNames) {
+    if (isNemoChonkSingleWeightName(name) && isNonEmptyRegularFile(join(modelDir, name))) {
+      return true;
+    }
+  }
+  const shardGroups = collectNemoChonkSplitShardGroups(fileNames);
+  if (shardGroups.length === 0) return false;
+  for (const group of shardGroups) {
+    if (!group.complete) return false;
+    for (const name of group.files) {
+      if (!isNonEmptyRegularFile(join(modelDir, name))) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Recognize a complete native Mistral/NemoChonk install when `config.json` is
+ * absent: readable `params.json` identifying `nemochonk`, valid non-empty
+ * `tekken.json`, and complete consolidated safetensors weights.
+ */
+function readNativeNemoChonkCheckpoint(dir: string): { config: Record<string, unknown> } | undefined {
+  if (isPathOccupied(join(dir, 'config.json'))) return undefined;
+  const raw = readRegularFile(join(dir, 'params.json'));
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+  const config = asObject(parsed);
+  if (config === undefined || !isNemoChonkConfigObject(dir, config)) return undefined;
+  if (!isValidTekkenJson(dir)) return undefined;
+  if (!hasCompleteNemoChonkWeights(dir)) return undefined;
+  return { config };
 }
 
 /**
@@ -1183,7 +1342,12 @@ function detectModelTypeLabel(modelDir: string, config: Record<string, unknown>)
  */
 function detectQuantLabel(config: Record<string, unknown>): string | null {
   const quant = asObject(config.quantization) ?? asObject(config.quantization_config);
-  if (quant === undefined) return null;
+  const moe = asObject(config.moe);
+  const converted = asObject(config.converted);
+  const hasMistralMxfp4Experts =
+    (typeof moe?.experts_fake_quant === 'string' && moe.experts_fake_quant.toLowerCase() === 'mxfp4') ||
+    converted?.PackMxfp4RoutedExperts === true;
+  if (quant === undefined) return hasMistralMxfp4Experts ? 'mxfp4' : null;
   if (quant.quant_method === 'modelopt' && typeof quant.quant_algo === 'string' && quant.quant_algo !== '') {
     if (asObject(config.mxfp8_dense) !== undefined) return 'nvfp4-mxfp8';
     return quant.quant_algo.toLowerCase();
@@ -1208,6 +1372,16 @@ function detectQuantLabel(config: Record<string, unknown>): string | null {
   }
   if (bits !== undefined) return `affine-${bits}bit`;
   if (mode === 'affine') return 'affine';
+  const qformatWeight = typeof quant.qformat_weight === 'string' ? quant.qformat_weight.toLowerCase() : undefined;
+  const trunkQuant =
+    qformatWeight === 'fp8_e4m3' || qformatWeight === 'fp8_e5m2' || qformatWeight === 'fp8'
+      ? quant.use_ue8m0_for_qscales === true
+        ? 'mxfp8'
+        : 'fp8'
+      : undefined;
+  if (hasMistralMxfp4Experts && trunkQuant !== undefined) return `mxfp4-${trunkQuant}`;
+  if (hasMistralMxfp4Experts) return 'mxfp4';
+  if (trunkQuant !== undefined) return trunkQuant;
   return null;
 }
 
@@ -1221,14 +1395,16 @@ function positiveSafeInteger(value: unknown): number | undefined {
 }
 
 /**
- * `max_position_embeddings` at the root, then in `text_config`; without either, `model_max_length` in `text_config`
- * (Inkling-2 states its window only there), then at the root; else `null`.
+ * `max_position_embeddings` at the root, then in `text_config`; without either, `max_seq_len`, then
+ * `model_max_length` in `text_config` (Inkling-2 states its window only there), then at the root; else `null`.
  */
 function detectContextWindow(config: Record<string, unknown>): number | null {
   const textConfig = asObject(config.text_config);
   return (
     positiveInteger(config.max_position_embeddings) ??
     positiveInteger(textConfig?.max_position_embeddings) ??
+    positiveSafeInteger(config.max_seq_len) ??
+    positiveSafeInteger(textConfig?.max_seq_len) ??
     positiveSafeInteger(textConfig?.model_max_length) ??
     positiveSafeInteger(config.model_max_length) ??
     null
@@ -1464,7 +1640,9 @@ function isListedEntry(path: string, kind: Pick<Dirent, 'isDirectory' | 'isSymbo
   return (
     !basename(path).startsWith('.') &&
     isUsableDir(path, kind) &&
-    ('config' in readCheckpointConfig(path) || configlessGguf(path, basename(path)) !== undefined)
+    ('config' in readCheckpointConfig(path) ||
+      readNativeNemoChonkCheckpoint(path) !== undefined ||
+      configlessGguf(path, basename(path)) !== undefined)
   );
 }
 
@@ -1507,6 +1685,28 @@ export function discoverLocalModels(
     if (entry.name.startsWith('.')) continue;
     const read = readCheckpointConfig(full);
     if ('problem' in read) {
+      const nativeNemoChonk = readNativeNemoChonkCheckpoint(full);
+      if (nativeNemoChonk !== undefined) {
+        const { config } = nativeNemoChonk;
+        const { sizeBytes, fileCount, truncated } =
+          options.includeStats === false ? { sizeBytes: 0, fileCount: 0, truncated: false } : walkDirStats(full);
+        if (truncated) {
+          warnings.push(`${entry.name}: directory too large to size fully; reported size is a lower bound`);
+        }
+        models.push({
+          name: entry.name,
+          path: full,
+          modelType: 'nemochonk',
+          quant: detectQuantLabel(config),
+          contextWindow: detectContextWindow(config),
+          sizeBytes,
+          fileCount,
+          servedIds: [],
+          located: locatedState(full),
+          link: entry.isSymbolicLink(),
+        });
+        continue;
+      }
       const label = configlessGguf(full, entry.name);
       if (label === undefined) {
         if (readImageModelFolder(full).holds) continue;
@@ -1674,7 +1874,10 @@ export function summarizeForeignEntry(
       truncated: false,
       names: [],
       listed: holdsModel && isListedEntry(path, stat),
-      modelLike: !dangling && existsSync(join(path, 'config.json')),
+      modelLike:
+        !dangling &&
+        (existsSync(join(path, 'config.json')) ||
+          (existsSync(join(path, 'params.json')) && existsSync(join(path, 'tekken.json')))),
       holdsModel,
       linkTarget,
       dangling,
@@ -1719,7 +1922,9 @@ export function summarizeForeignEntry(
     truncated: walk.truncated,
     names,
     listed: holdsModel && isListedEntry(path, stat),
-    modelLike: isPathOccupied(join(path, 'config.json')),
+    modelLike:
+      isPathOccupied(join(path, 'config.json')) ||
+      (isPathOccupied(join(path, 'params.json')) && isPathOccupied(join(path, 'tekken.json'))),
     holdsModel,
     linkTarget: null,
     dangling: false,
@@ -1755,7 +1960,12 @@ const FILE_MANAGER =
 
 /** Throws unless `dir` is a checkpoint or holds files of the picture models. `isLink`: only the link would go. */
 function assertDeletable(dir: string, name: string, isLink: boolean): void {
-  if (existsSync(join(dir, 'config.json')) || configlessGguf(dir, name) !== undefined) return;
+  if (
+    existsSync(join(dir, 'config.json')) ||
+    readNativeNemoChonkCheckpoint(dir) !== undefined ||
+    configlessGguf(dir, name) !== undefined
+  )
+    return;
   const images = readImageModelFolder(dir);
   if (!images.holds) throw new Error(`Refusing to delete "${name}": not a model checkpoint directory`);
   if (images.others && !isLink) {

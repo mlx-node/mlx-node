@@ -195,7 +195,7 @@ describe('standalone GGUF model detection', () => {
     );
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { kvFormat: 'int8' })).rejects.toThrow(
-      'only supported by qwen3_5, qwen3_5_moe, qwen4_exp and inkling2',
+      'only supported by qwen3_5, qwen3_5_moe, qwen4_exp, inkling2 and nemochonk',
     );
   });
 
@@ -228,7 +228,7 @@ describe('standalone GGUF model detection', () => {
     );
     const other = await writeStandaloneGguf('deepseek41');
     await expect(loadModel(other.modelPath, { maxMemoryBytes: 1_024 })).rejects.toThrow(
-      'maxMemoryBytes (Metal memory budget) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2',
+      'maxMemoryBytes (Metal memory budget) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
     );
   });
 
@@ -253,7 +253,7 @@ describe('standalone GGUF model detection', () => {
     });
     const other = await writeStandaloneGguf('deepseek41');
     await expect(loadModel(other.modelPath, { maxContextTokens: 102_400 })).rejects.toThrow(
-      'maxContextTokens (context token limit) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2',
+      'maxContextTokens (context token limit) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
     );
   });
 
@@ -281,7 +281,7 @@ describe('standalone GGUF model detection', () => {
     });
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { cacheDisk: '0' })).rejects.toThrow(
-      'cacheDisk and cacheDir (the SSD state tier) are only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2',
+      'cacheDisk and cacheDir (the SSD state tier) are only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
     );
   });
 

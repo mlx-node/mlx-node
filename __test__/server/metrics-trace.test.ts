@@ -457,6 +457,28 @@ describe('MetricsTrace', () => {
     for (const line of lines) expect('prefillTps' in line).toBe(false);
   });
 
+  it('allowlists prefillOwnMs when finite and non-negative, dropping malformed values', () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const cases: Array<[string, Partial<RecordInput>]> = [
+      ['pos', { prefillMs: 400, prefillOwnMs: 120.5, prefillTokens: 800 }],
+      ['zero', { prefillOwnMs: 0 }],
+      ['cancelled-pos', { outcome: 'cancelled', prefillOwnMs: 88.25 }],
+      ['neg', { prefillOwnMs: -1 }],
+      ['nan', { prefillOwnMs: Number.NaN }],
+      ['inf', { prefillOwnMs: Number.POSITIVE_INFINITY }],
+      ['str', { prefillOwnMs: '120' as unknown as number }],
+    ];
+    for (const [traceId, fields] of cases) trace.record(baseRecord({ traceId, ...fields }));
+    const lines = readLines(trace.currentFile()) as Record<string, unknown>[];
+    expect(lines.map((l) => l.traceId)).toEqual(cases.map(([id]) => id));
+    expect(lines[0]).toMatchObject({ prefillMs: 400, prefillOwnMs: 120.5, prefillTokens: 800 });
+    expect(lines[1]!.prefillOwnMs).toBe(0);
+    expect(lines[2]!.prefillOwnMs).toBe(88.25);
+    for (const line of lines.slice(3)) {
+      expect('prefillOwnMs' in line).toBe(false);
+    }
+  });
+
   /**
    * `record()` rebuilds the output field by field from an allowlist, so a
    * counter added to the interface and to the delta computation but NOT to the

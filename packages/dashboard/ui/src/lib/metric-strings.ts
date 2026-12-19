@@ -29,7 +29,7 @@ export const METRIC = {
   prefillSpeed: {
     label: 'Prefill speed',
     unit: 'tok/s',
-    tip: 'New prompt tokens per second of prefill. Cached tokens and prefills under 256 tokens are not counted.',
+    tip: 'New prompt tokens per second of active GPU prefill, excluding decode pauses. Under 256 tokens not counted.',
   },
   firstToken: {
     label: 'First token',

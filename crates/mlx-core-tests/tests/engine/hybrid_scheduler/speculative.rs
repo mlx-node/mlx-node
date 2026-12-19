@@ -1979,6 +1979,8 @@ pub(super) mod tests {
         inner: B,
         greedy_argmax_enabled: bool,
         device_verify_calls: usize,
+        device_draft_proposals: usize,
+        device_draft_rows: usize,
         greedy_argmax_calls: usize,
         patched_seqs: Vec<(SeqId, Vec<u32>)>,
         restored_seqs: Vec<SeqId>,
@@ -2004,6 +2006,8 @@ pub(super) mod tests {
                 inner,
                 greedy_argmax_enabled,
                 device_verify_calls: 0,
+                device_draft_proposals: 0,
+                device_draft_rows: 0,
                 greedy_argmax_calls: 0,
                 patched_seqs: Vec::new(),
                 restored_seqs: Vec::new(),
@@ -2190,6 +2194,7 @@ pub(super) mod tests {
                 assert!(!dev.is_available());
                 self.pending_host_ids
                     .insert(dev.as_raw_ptr() as usize, host_ids);
+                self.device_draft_proposals += 1;
                 prop.device_draft_ids = Some(dev);
             }
             Ok(prop)
@@ -2217,6 +2222,7 @@ pub(super) mod tests {
             greedy_argmax: bool,
         ) -> Result<MxArray> {
             self.device_verify_calls += 1;
+            self.device_draft_rows += device_draft_ids.iter().filter(|dev| dev.is_some()).count();
             self.verify_wave_counter += 1;
             if self.fail_verify_on_wave == Some(self.verify_wave_counter) {
                 return Err(Error::from_reason("injected device verify forward error"));
@@ -3227,5 +3233,371 @@ pub(super) mod tests {
         let wrapped =
             DeviceVerifyTestBackend::new(seeded_tiny_paged_inner_with_draft(1729).unwrap(), true);
         assert_eq!(wrapped.multi_lane_tree_max_lanes(), 4);
+    }
+
+    #[test]
+    fn device_verify_stays_active_inside_thinking_until_cut_touches_draft_depth() {
+        use mlx_core::engine::penalties::ReasoningOutcome;
+
+        struct LaneSpec<'a> {
+            seq_id: u32,
+            prompt: Vec<u32>,
+            speculate: bool,
+            budget: i32,
+            end: &'a [u32],
+            temperature: f64,
+        }
+
+        struct RunSummary {
+            completed: Vec<(u32, Vec<u32>, ReasoningOutcome)>,
+            device_draft_proposals: usize,
+            device_draft_rows: usize,
+            wave_events: Vec<(usize, usize)>,
+        }
+
+        fn drive_lanes(lanes: &[LaneSpec<'_>], use_device_backend: bool) -> RunSummary {
+            fn drive_with<B: HybridSchedulerBackend>(
+                inner: &mut B,
+                lanes: &[LaneSpec<'_>],
+            ) -> (Vec<(u32, Vec<u32>, ReasoningOutcome)>, Vec<(usize, usize)>) {
+                let mut scheduler = Scheduler::<_, (), ()>::new(lanes.len(), 12).unwrap();
+                for lane in lanes {
+                    let mut turn = request(
+                        inner,
+                        lane.seq_id,
+                        lane.prompt.clone(),
+                        lane.speculate,
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    if let Some(cfg) = turn.payload.params.sampling_config.as_mut() {
+                        cfg.temperature = Some(lane.temperature);
+                        if lane.temperature > 0.0 {
+                            cfg.top_k = None;
+                            cfg.top_p = Some(0.95);
+                        }
+                    }
+                    turn.payload.reasoning_tracker =
+                        ReasoningTracker::new(true, Some(lane.budget), lane.end);
+                    scheduler.enqueue_turn(turn).unwrap();
+                }
+
+                let mut completed = Vec::new();
+                let mut wave_events = Vec::new();
+                for _ in 0..120 {
+                    let draft_before = TEST_DRAFT_EVAL_COUNT.with(|c| c.get());
+                    let verify_before = TEST_VERIFY_EVAL_COUNT.with(|c| c.get());
+                    let action = scheduler
+                        .drive_once(&mut HybridStepExecutor::new(inner))
+                        .unwrap();
+                    let draft_delta = TEST_DRAFT_EVAL_COUNT.with(|c| c.get()) - draft_before;
+                    let verify_delta = TEST_VERIFY_EVAL_COUNT.with(|c| c.get()) - verify_before;
+                    if let SchedulerAction::Stepped {
+                        plan,
+                        completed: turns,
+                        ..
+                    } = action
+                    {
+                        let decode_rows = plan
+                            .rows
+                            .iter()
+                            .filter(|row| row.kind == StepKind::Decode)
+                            .count();
+                        if decode_rows > 0 && verify_delta > 0 {
+                            assert_eq!(verify_delta, 1);
+                            wave_events.push((decode_rows, draft_delta));
+                        }
+                        for turn in turns {
+                            assert!(turn.payload.failure.is_none(), "{:?}", turn.payload.failure);
+                            inner.release_scheduled_speculation(turn.seq_id);
+                            let outcome = turn.payload.reasoning_tracker.outcome();
+                            completed.push((turn.seq_id, turn.payload.generated_tokens, outcome));
+                        }
+                    }
+                    if completed.len() == lanes.len() {
+                        break;
+                    }
+                }
+                assert_eq!(completed.len(), lanes.len());
+                completed.sort_by_key(|(seq, _, _)| *seq);
+                (completed, wave_events)
+            }
+
+            let base = seeded_tiny_paged_inner_with_draft(1729).unwrap();
+            if use_device_backend {
+                let mut wrapped = DeviceVerifyTestBackend::new(base, true);
+                let (completed, wave_events) = drive_with(&mut wrapped, lanes);
+                RunSummary {
+                    completed,
+                    device_draft_proposals: wrapped.device_draft_proposals,
+                    device_draft_rows: wrapped.device_draft_rows,
+                    wave_events,
+                }
+            } else {
+                let mut inner = base;
+                let (completed, wave_events) = drive_with(&mut inner, lanes);
+                RunSummary {
+                    completed,
+                    device_draft_proposals: 0,
+                    device_draft_rows: 0,
+                    wave_events,
+                }
+            }
+        }
+
+        // Out-of-vocab close token (like `eos_id = 999`) for far-above-depth runs so the tiny
+        // 16-vocab fixture never closes `<think>` spontaneously and `item.cut` stays `Some` on
+        // every wave.
+        let unreached_end = [13u32, 998];
+        let prompt_a = vec![0, 1, 2, 3, 4, 5, 6];
+        let prompt_b = vec![4, 5, 6, 7, 8, 9, 10, 11, 12];
+
+        // 1. Greedy inside `<think>` with budget far above draft depth (`row > len` on every wave):
+        //    `use_device_verify` stays active (0 draft evals) and matches AR bit-for-bit.
+        let greedy_ar_far = {
+            let ar_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a.clone(),
+                    speculate: false,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.0,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b.clone(),
+                    speculate: false,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.0,
+                },
+            ];
+            let spec_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a.clone(),
+                    speculate: true,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.0,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b.clone(),
+                    speculate: true,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.0,
+                },
+            ];
+            let ar = drive_lanes(&ar_lanes, false);
+            let dev = drive_lanes(&spec_lanes, true);
+            assert_eq!(dev.completed, ar.completed);
+            for (seq, _, outcome) in &dev.completed {
+                assert_eq!(
+                    outcome.close,
+                    Some(ReasoningClose::Open),
+                    "lane {seq} must remain inside <think> so item.cut is Some on every wave"
+                );
+            }
+            assert!(
+                dev.wave_events.iter().all(|&(_, d)| d == 0),
+                "far-away thinking budget must never trigger host draft eval: {:?}",
+                dev.wave_events
+            );
+            assert!(dev.wave_events.iter().any(|&(rows, _)| rows == 2));
+            assert!(dev.device_draft_proposals > 0);
+            assert_eq!(dev.device_draft_rows, dev.device_draft_proposals);
+            ar
+        };
+
+        // 2. Sampled (`submit_dense_sampled_lane`) inside `<think>` with budget far above depth:
+        //    `use_device_verify` stays active (0 draft evals) and matches host-draft parity.
+        {
+            let sampled_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a.clone(),
+                    speculate: true,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.8,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b.clone(),
+                    speculate: true,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.8,
+                },
+            ];
+            let host = drive_lanes(&sampled_lanes, false);
+            let dev = drive_lanes(&sampled_lanes, true);
+            assert_eq!(dev.completed, host.completed);
+            for (seq, _, outcome) in &dev.completed {
+                assert_eq!(
+                    outcome.close,
+                    Some(ReasoningClose::Open),
+                    "sampled lane {seq} must remain inside <think> so item.cut is Some on every wave"
+                );
+            }
+            assert!(
+                dev.wave_events.iter().all(|&(_, d)| d == 0),
+                "sampled wave with far-away thinking budget must never trigger host draft eval: {:?}",
+                dev.wave_events
+            );
+            assert!(dev.wave_events.iter().any(|&(rows, _)| rows == 2));
+            assert!(dev.device_draft_proposals > 0);
+            assert_eq!(dev.device_draft_rows, dev.device_draft_proposals);
+        }
+
+        // Pick an in-vocab close token (vocab_size = 16) that neither greedy lane emits in its
+        // first 6 tokens so budget = 6 is guaranteed to be enforced by the cutoff itself.
+        let close_tok = (0u32..16)
+            .find(|tok| {
+                !greedy_ar_far.completed[0].1[..6].contains(tok)
+                    && !greedy_ar_far.completed[1].1[..6].contains(tok)
+            })
+            .expect("tiny 16-vocab model must leave an unused token across 12 prefix tokens");
+        let in_vocab_end = [if close_tok == 13 { 12 } else { 13 }, close_tok];
+
+        // 3. Greedy crossing thinking budget boundary mid-turn (`budget = 6`):
+        //    Wave 1 (`row = 5 > len = 3`) uses device verify (0 draft evals), then the boundary
+        //    wave(s) (`row <= len`) fall back cleanly and emit `in_vocab_end` identically to AR.
+        {
+            let ar_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a.clone(),
+                    speculate: false,
+                    budget: 6,
+                    end: &in_vocab_end,
+                    temperature: 0.0,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b.clone(),
+                    speculate: false,
+                    budget: 6,
+                    end: &in_vocab_end,
+                    temperature: 0.0,
+                },
+            ];
+            let spec_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a.clone(),
+                    speculate: true,
+                    budget: 6,
+                    end: &in_vocab_end,
+                    temperature: 0.0,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b.clone(),
+                    speculate: true,
+                    budget: 6,
+                    end: &in_vocab_end,
+                    temperature: 0.0,
+                },
+            ];
+            let ar = drive_lanes(&ar_lanes, false);
+            let dev = drive_lanes(&spec_lanes, true);
+            assert_eq!(dev.completed, ar.completed);
+            for (seq, tokens, outcome) in &dev.completed {
+                assert_eq!(
+                    &tokens[6..8],
+                    &in_vocab_end,
+                    "lane {seq} must emit exact thinking-cut end tokens: {tokens:?}"
+                );
+                assert_eq!(outcome.close, Some(ReasoningClose::Budget));
+            }
+            assert_eq!(
+                dev.wave_events.first().map(|&(_, d)| d),
+                Some(0),
+                "Wave 1 (row = 5 > len = 3 inside <think>) must stay on device verify: {:?}",
+                dev.wave_events
+            );
+            assert!(
+                dev.wave_events.iter().any(|&(_, d)| d > 0),
+                "boundary wave(s) where row <= len must fall back to host draft eval: {:?}",
+                dev.wave_events
+            );
+            assert!(
+                dev.device_draft_rows > 0 && dev.device_draft_rows < dev.device_draft_proposals,
+                "expected both device-verify waves and boundary fallback waves (rows={}, proposals={})",
+                dev.device_draft_rows,
+                dev.device_draft_proposals
+            );
+        }
+
+        // 4. Mixed wave: host/AR lane (`device_draft_ids: None`, `len == 0`) hits `row == 0`
+        //    (`budget = 1`, `c.touches(0) == true`) while speculative peer (`device_draft_ids: Some`)
+        //    has `budget = 100` (`row > len`). Must fall back during lane 41's cut, then stay on
+        //    device verify for lane 42 while lane 42 is still inside `<think>`.
+        {
+            let ar_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a.clone(),
+                    speculate: false,
+                    budget: 1,
+                    end: &in_vocab_end,
+                    temperature: 0.0,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b.clone(),
+                    speculate: false,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.0,
+                },
+            ];
+            let mixed_lanes = [
+                LaneSpec {
+                    seq_id: 41,
+                    prompt: prompt_a,
+                    speculate: false,
+                    budget: 1,
+                    end: &in_vocab_end,
+                    temperature: 0.0,
+                },
+                LaneSpec {
+                    seq_id: 42,
+                    prompt: prompt_b,
+                    speculate: true,
+                    budget: 100,
+                    end: &unreached_end,
+                    temperature: 0.0,
+                },
+            ];
+            let ar = drive_lanes(&ar_lanes, false);
+            let dev = drive_lanes(&mixed_lanes, true);
+            assert_eq!(dev.completed, ar.completed);
+            assert_eq!(&dev.completed[0].1[1..3], &in_vocab_end);
+            assert_eq!(dev.completed[0].2.close, Some(ReasoningClose::Budget));
+            assert_eq!(dev.completed[1].2.close, Some(ReasoningClose::Open));
+            let two_lane_deltas: Vec<usize> = dev
+                .wave_events
+                .iter()
+                .filter_map(|&(rows, delta)| (rows == 2).then_some(delta))
+                .collect();
+            assert!(
+                two_lane_deltas.first().copied().unwrap_or(0) > 0,
+                "first 2-lane wave with AR peer at row == 0 (`c.touches(0)`) must fall back to host draft eval: {:?}",
+                dev.wave_events
+            );
+            assert!(
+                dev.device_draft_rows > 0
+                    && dev.device_draft_rows < dev.device_draft_proposals
+                    && two_lane_deltas.iter().skip(1).any(|&d| d == 0),
+                "after AR peer closes thinking, 2-lane waves with speculative peer inside <think> must use device verify (rows={}, proposals={}, events={:?})",
+                dev.device_draft_rows,
+                dev.device_draft_proposals,
+                dev.wave_events
+            );
+        }
     }
 }

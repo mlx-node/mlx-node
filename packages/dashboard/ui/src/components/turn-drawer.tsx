@@ -106,7 +106,17 @@ export function kernelItems(row: TurnRow): KeyValueItem[] {
 
 function speedItems(row: TurnRow | null): KeyValueItem[] {
   const measured = row !== null && row.prefillMs !== null && row.prefillTokens !== null;
-  const size = measured ? prefillSizeText(row.prefillTokens ?? 0, row.prefillMs ?? 0) : null;
+  const ownMs =
+    measured && row.ownPrefillMs !== undefined && row.ownPrefillMs !== null && row.ownPrefillMs > 0
+      ? row.ownPrefillMs
+      : null;
+  const wallMs = row?.prefillMs ?? 0;
+  const showGpuSplit = measured && ownMs !== null && formatDuration(ownMs) !== formatDuration(wallMs);
+  const size = measured
+    ? showGpuSplit
+      ? `${prefillSizeText(row.prefillTokens ?? 0, ownMs)} GPU (${formatDuration(wallMs)} wall)`
+      : prefillSizeText(row.prefillTokens ?? 0, ownMs ?? wallMs)
+    : null;
   const rated = measured && row.prefillTps !== null;
   let prefillHint: string | undefined;
   if (row !== null) {
@@ -285,6 +295,7 @@ const EMPTY_ROW: TurnRow = {
   prepareMs: null,
   ttftMs: null,
   prefillMs: null,
+  ownPrefillMs: null,
   prefillTokens: null,
   setupMs: null,
   decodeMs: null,

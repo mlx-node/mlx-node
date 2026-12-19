@@ -9,6 +9,7 @@ import { EmptyState } from '../../components/arc/empty-state/empty-state';
 import { CHAT, fill } from '../../lib/chat-strings';
 import type { ChatHostState, ChatMode } from '../../lib/chat-types';
 import { storeText } from '../../lib/gmail-view';
+import { parseModelDisplay } from '../../lib/model-display';
 import { providerName } from '../../lib/web-tools';
 import type { BlockAction, BlockIcon, Blocker } from './blockers';
 
@@ -92,7 +93,7 @@ function ChatHero({ model, providers, onStarter }: Pick<NewScreenProps, 'model' 
       <div className="grid gap-1">
         <p className="m-0 font-heading text-title font-medium text-foreground">{CHAT.heroChatTitle}</p>
         <p className="m-0 text-body text-secondary">
-          {model !== null ? `${storeText(CHAT.heroChatModel, { model })} ` : ''}
+          {model !== null ? `${storeText(CHAT.heroChatModel, { model: parseModelDisplay(model).name })} ` : ''}
           {search !== null ? (
             fill(CHAT.heroChatWeb, { provider: providerName(search) })
           ) : (

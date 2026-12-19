@@ -196,14 +196,39 @@ export function ggufHeaderModelType(
   return modelType;
 }
 
-export async function readModelConfig(modelDir: string): Promise<unknown> {
-  const file = await open(join(modelDir, 'config.json'), constants.O_RDONLY | constants.O_NONBLOCK);
+async function readJsonConfigFile(filePath: string): Promise<unknown> {
+  const file = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     if (!(await file.stat()).isFile()) throw new Error('Model config must be a regular file');
     return JSON.parse(await file.readFile('utf8'));
   } finally {
     await file.close();
   }
+}
+
+async function readModelConfigWithSource(
+  modelDir: string,
+  allowParamsFallback: boolean,
+): Promise<{ config: unknown; source: 'config.json' | 'params.json' }> {
+  try {
+    return { config: await readJsonConfigFile(join(modelDir, 'config.json')), source: 'config.json' };
+  } catch (configError) {
+    if (!allowParamsFallback || (configError as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw configError;
+    }
+    try {
+      return { config: await readJsonConfigFile(join(modelDir, 'params.json')), source: 'params.json' };
+    } catch (paramsError) {
+      if ((paramsError as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw configError;
+      }
+      throw paramsError;
+    }
+  }
+}
+
+export async function readModelConfig(modelDir: string): Promise<unknown> {
+  return (await readModelConfigWithSource(modelDir, true)).config;
 }
 
 async function detectDecisionSidecar(sidecarDir: string, allowClef: boolean): Promise<'clef' | 'clairic' | undefined> {
@@ -361,12 +386,14 @@ export async function detectModelType(
   const isGguf = extname(modelPath).toLowerCase() === '.gguf';
   const sidecarDir = isGguf ? dirname(modelPath) : modelPath;
   // A sibling config.json stays authoritative: discovery cross-checks it
-  // against the GGUF header and rejects files that disagree. The header is
-  // only consulted when no config exists (bare GGUF loads, staged clef
-  // decision checkpoints reconstruct their own sidecars anyway).
-  let config: unknown;
+  // against the GGUF header and rejects files that disagree. Directory loads
+  // also fall back to Mistral-native `params.json` when `config.json` is
+  // absent. The header is only consulted when no config exists (bare GGUF
+  // loads, staged clef decision checkpoints reconstruct their own sidecars
+  // anyway).
+  let loaded: { config: unknown; source: 'config.json' | 'params.json' };
   try {
-    config = await readModelConfig(sidecarDir);
+    loaded = await readModelConfigWithSource(sidecarDir, !isGguf);
   } catch (error) {
     if (isGguf && (error as NodeJS.ErrnoException).code === 'ENOENT') {
       let metadata: Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'>;
@@ -409,7 +436,10 @@ export async function detectModelType(
     // not "not found" — discovery's onEntryFailure distinguishes the two.
     throw new Error(`Cannot detect model type: config.json not found in ${modelPath}`, { cause: error });
   }
-  const family = matchFamily(modelPath, config);
+  const family =
+    loaded.source === 'params.json'
+      ? matchFamily(modelPath, loaded.config, { allowNullishDefault: false })
+      : matchFamily(modelPath, loaded.config);
   if (family === 'qwen3_5' || family === 'qwen4_exp') {
     const promoted = await detectDecisionSidecar(sidecarDir, family === 'qwen4_exp' || !isGguf);
     if (family === 'qwen4_exp' && promoted === 'clairic') {

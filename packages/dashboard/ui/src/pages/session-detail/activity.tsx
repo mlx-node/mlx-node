@@ -28,6 +28,7 @@ import {
 import { METRIC } from '../../lib/metric-strings';
 import { axisNumber } from '../../lib/metrics-view';
 import { modelSeries } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import { PREFILL_MIN_TOKENS, PREFILL_SMALL_HINT } from '../../lib/prefill';
 import {
   decodeAverage,
@@ -493,7 +494,17 @@ function Subagents({
     {
       id: 'model',
       header: 'Model',
-      cell: (row) => (row.model !== null ? <ModelBadge name={row.model} size="sm" maxChars={20} /> : <span>—</span>),
+      cell: (row) =>
+        row.model !== null ? (
+          <ModelBadge
+            name={row.model}
+            size="sm"
+            maxChars={20}
+            to={row.exists && parseModelDisplay(row.model).preview ? sessionUrl(row.id) : undefined}
+          />
+        ) : (
+          <span>—</span>
+        ),
       sortValue: (row) => row.model,
       width: 160,
       minTableWidth: 700,

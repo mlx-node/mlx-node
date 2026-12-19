@@ -13,6 +13,7 @@ import SegmentedControl, { type Segment } from '../../components/arc/segmented-c
 import { formatCount, formatCountNoun, formatNumber, formatRate } from '../../lib/format';
 import { bucketWord, cacheReuse, dispatchText, RECORD_HINT, toBins } from '../../lib/metrics-view';
 import { modelColor } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import { TOKEN_SERIES } from '../../lib/series';
 import { pivotMeasures } from '../../lib/timeseries';
 import {
@@ -85,7 +86,7 @@ export function UsageTab(): ReactElement {
     return {
       key: row.model,
       label: <ModelBadge name={row.model} size="sm" />,
-      text: row.model,
+      text: parseModelDisplay(row.model).name,
       value,
       hint: formatRate(value, shareTotal),
       to: scope.urlWith({ model: row.model }),
@@ -98,7 +99,7 @@ export function UsageTab(): ReactElement {
     return {
       key: row.model,
       label: <ModelBadge name={row.model} size="sm" />,
-      text: row.model,
+      text: parseModelDisplay(row.model).name,
       value: tail ? fill.p95 : fill.p50,
       samples: fill.n,
       hint: tail ? undefined : `median, n=${String(fill.n)}`,

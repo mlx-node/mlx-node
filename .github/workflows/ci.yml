@@ -1070,6 +1070,7 @@ jobs:
             hy_v4_flash
             inkling2
             models_other
+            nemochonk
             qwen3_5
             qwen4_exp
             transformer_utils

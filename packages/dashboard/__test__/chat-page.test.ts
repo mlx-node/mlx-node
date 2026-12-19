@@ -2372,14 +2372,42 @@ describe('Chat page: the / command list', () => {
     await waitFor(() => byRole(page!.container, 'button', CHAT.perfMetrics.chip) === null);
   });
 
-  it('/perf-metrics is gated on existing conversations (blocked on New chat)', async () => {
-    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle));
+  it('New chat arms /perf-metrics before its first message and carries it into create', async () => {
+    const create = deferred({
+      conversation: info('p-new-pm', { perfMetrics: true }),
+      turnId: 't1',
+    });
+    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle), {
+      routes: { 'POST /chat/conversations': create.body },
+      conversations: {
+        'p-new-pm': sync(
+          'p-new-pm',
+          { entries: [], turn: { turnId: 't1', phase: 'starting', startedAt: NOW, wait: null } },
+          { perfMetrics: true },
+        ),
+      },
+    });
     type('/perf-metrics on');
-    expect(shown()).toContain(CHAT.perfMetrics.empty);
-    expect(sendFace().disabled).toBe(true);
     key(composer(), { key: 'Enter' });
-    await flushTimers();
+    await waitFor(() => composer().value === '');
     expect(writes()).toEqual([]);
+    await waitFor(() => byRole(page!.container, 'button', CHAT.perfMetrics.chip) !== null);
+    await waitFor(() => shown().includes(CHAT.perfMetrics.on));
+
+    type('Hello there');
+    key(composer(), { key: 'Enter' });
+    await waitFor(() => writes().length === 1);
+    expect(writes()[0]).toEqual({
+      method: 'POST',
+      path: '/chat/conversations',
+      body: {
+        mode: 'chat',
+        text: 'Hello there',
+        perfMetrics: true,
+      },
+    });
+    await act(async () => create.release());
+    await waitFor(() => where.search === '?c=p-new-pm');
   });
 });
 

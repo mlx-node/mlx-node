@@ -41,6 +41,7 @@ import { truncateMiddle } from '../../lib/labels';
 import { METRIC } from '../../lib/metric-strings';
 import { axisNumber, decodeSpeed, failPhaseText, outcomeText, speculationView } from '../../lib/metrics-view';
 import { modelColor } from '../../lib/model-colors';
+import { parseModelDisplay } from '../../lib/model-display';
 import { usageKeys, type ModelUsage } from '../../lib/model-usage';
 import type { AlignedRange } from '../../lib/range';
 import { formatModelFamily, isSystemOneModelType } from '../../lib/system-one';
@@ -104,7 +105,7 @@ export function ModelDrawer(props: ModelDrawerProps): ReactElement {
     >
       <DrawerContent
         side="right"
-        title={shown === null ? 'Model' : truncateMiddle(shown.name, 40)}
+        title={shown === null ? 'Model' : truncateMiddle(parseModelDisplay(shown.name).name, 40)}
         description={
           shown === null ? undefined : `${formatModelFamily(shown.modelType)} · ${shown.quant ?? 'full precision'}`
         }
@@ -439,7 +440,7 @@ function ModelDrawerBody(props: ModelDrawerProps & { model: LocalModel }): React
               <CompactField className="w-48">
                 <Select
                   label="Served as"
-                  options={keys.map((key) => ({ value: key, label: truncateMiddle(key, 28) }))}
+                  options={keys.map((key) => ({ value: key, label: truncateMiddle(parseModelDisplay(key).name, 28) }))}
                   value={usageId}
                   onValueChange={setChosen}
                 />

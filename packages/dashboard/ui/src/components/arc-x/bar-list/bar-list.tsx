@@ -92,7 +92,7 @@ function Row({ row, rank, share, format, unit, low, last, arriving, onSettled }:
           <span className={styles.cap} aria-hidden="true" />
         </>
       ) : null}
-      <span className={styles.label} title={row.text}>
+      <span className={styles.label} title={typeof row.label === 'string' ? row.text : undefined}>
         {row.to !== undefined ? (
           <Link className={cn(styles.link, styles.labelText)} to={row.to}>
             {row.label}

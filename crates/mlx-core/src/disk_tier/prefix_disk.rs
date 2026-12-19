@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use mlx_paged_attn::{
     BlockAllocator, ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout,
-    ColdCacheManager, ColdGroup, ColdLayerBlock, ColdObject, ColdSidecar, ColdStateLayout,
-    ColdStateObject, EnqueueRefused, Landed, LayerKVPool, MakeRoom, PhysicalBlock,
+    ColdCacheManager, ColdGroup, ColdLayerBlock, ColdObject, ColdOfferOutcome, ColdSidecar,
+    ColdStateLayout, ColdStateObject, EnqueueRefused, Landed, LayerKVPool, MakeRoom, PhysicalBlock,
     state_object_bytes,
 };
 use napi::{Error, Result};
@@ -31,7 +31,7 @@ use crate::disk_tier::binary_codec::{
     draft_segment_key, segment_sidecar_fits, segment_sidecar_layout,
 };
 use crate::disk_tier::state_disk::{adopt_states, label_of, lineage_keys};
-use crate::disk_tier::store::{DiskCopy, EntryId, HybridStateStore, Lineage, StateBytes};
+use crate::disk_tier::store::{DiskCopy, Entry, EntryId, HybridStateStore, Lineage, StateBytes};
 use crate::disk_tier::{DiskTier, TierHandle};
 use crate::transformer::paged_kv_cache_adapter::{
     ColdContextBacking, ColdTierContext, PagedKVCacheAdapter, SeqId,
@@ -291,7 +291,11 @@ const OFFER_BACKPRESSURE_SLICE: Duration = Duration::from_millis(25);
 pub enum ParkerItem {
     Ready(ColdObject),
     Pinned(PinnedBlockJob),
-    Copying { id: u64, bytes: u64 },
+    Copying {
+        id: u64,
+        key: ColdCacheKey,
+        bytes: u64,
+    },
 }
 
 fn parker_item_bytes(item: &ParkerItem) -> u64 {
@@ -299,6 +303,15 @@ fn parker_item_bytes(item: &ParkerItem) -> u64 {
         ParkerItem::Ready(object) => object_bytes(object),
         ParkerItem::Pinned(job) => job.bytes,
         ParkerItem::Copying { bytes, .. } => *bytes,
+    }
+}
+
+fn parker_item_object_key(item: &ParkerItem) -> (ColdCacheKey, ColdGroup) {
+    match item {
+        ParkerItem::Ready(ColdObject::Block(block)) => (block.key, ColdGroup::Kv),
+        ParkerItem::Ready(ColdObject::Sidecar(sidecar)) => (sidecar.key, sidecar.layout.group),
+        ParkerItem::Pinned(job) => (job.key, ColdGroup::Kv),
+        ParkerItem::Copying { key, .. } => (*key, ColdGroup::Kv),
     }
 }
 
@@ -324,12 +337,19 @@ fn materialize_next_pinned<'a>(
     };
     slot.copy_seq = slot.copy_seq.wrapping_add(1);
     let copy_id = slot.copy_seq;
-    let placeholder_bytes = slot.items.get(pos).map_or(0, parker_item_bytes);
+    let placeholder = match slot.items.get(pos) {
+        Some(ParkerItem::Pinned(job)) => Some((job.key, job.bytes)),
+        _ => None,
+    };
+    let Some((copy_key, placeholder_bytes)) = placeholder else {
+        return (slot, false);
+    };
     let taken = slot.items.get_mut(pos).map(|entry| {
         std::mem::replace(
             entry,
             ParkerItem::Copying {
                 id: copy_id,
+                key: copy_key,
                 bytes: placeholder_bytes,
             },
         )
@@ -471,6 +491,14 @@ pub struct Slot {
     /// first in line first.
     pub items: VecDeque<ParkerItem>,
     pub item_bytes: u64,
+    /// Object `(key, group)` currently popped from `items` and being
+    /// materialized or offered to `ColdCacheManager::offer_tracked` outside
+    /// `Slot`'s lock.
+    offering_block: Option<(ColdCacheKey, ColdGroup)>,
+    /// Objects accepted by `ColdCacheManager::offer_tracked` as
+    /// `(key, group, writer_seq)` that have not yet been retired past
+    /// `ColdCacheManager::block_writer_completed_seq()`.
+    offered_blocks: VecDeque<(ColdCacheKey, ColdGroup, u64)>,
     /// Live `PhysicalBlock` pins currently held by queued or in-flight
     /// `ParkerItem::Pinned` jobs.
     pinned_blocks: usize,
@@ -483,8 +511,6 @@ pub struct Slot {
     /// parker ignores `read_waiters > 0` so bounded-queue headroom opens up
     /// before [`Parker::flush`] runs.
     flushing_points: u32,
-    /// The last flush for which the thread waited out the copies it handed.
-    drained: u64,
     pub stop: bool,
     pub plan: Plan,
     /// A close asks the model thread to write the waiting states by then.
@@ -530,6 +556,16 @@ impl Slot {
             return wait;
         }
         SLOT_WAIT
+    }
+
+    fn prune_offered_blocks(&mut self, completed_seq: u64) {
+        while self
+            .offered_blocks
+            .front()
+            .is_some_and(|&(_, _, writer_seq)| writer_seq <= completed_seq)
+        {
+            self.offered_blocks.pop_front();
+        }
     }
 }
 
@@ -586,7 +622,7 @@ impl Parker {
                 .map(|(guard, _)| guard)
                 .unwrap_or_else(|poison| poison.into_inner().0);
         }
-        slot.flushed >= target && slot.items.is_empty()
+        slot.flushed >= target && slot.items.is_empty() && slot.offered_blocks.is_empty()
     }
 }
 
@@ -684,6 +720,7 @@ pub(crate) fn run(
                 continue;
             }
         }
+        slot.prune_offered_blocks(manager.block_writer_completed_seq());
         let now = Instant::now();
         let flushing = slot.flush > slot.flushed;
         let until = slot.flush_until.filter(|_| flushing);
@@ -700,6 +737,8 @@ pub(crate) fn run(
             || (!flushing && slot.flushing_points == 0 && read_waiters.load(Ordering::Acquire) > 0);
         if !paused && let Some(item) = slot.items.pop_front() {
             let bytes = parker_item_bytes(&item);
+            let obj_key = parker_item_object_key(&item);
+            slot.offering_block = Some(obj_key);
             let wait = now + slot.slot_wait().min(OFFER_BACKPRESSURE_SLICE);
             drop(slot);
             let object = match item {
@@ -714,22 +753,32 @@ pub(crate) fn run(
             };
             let Some(object) = object else {
                 slot = parker.lock();
+                slot.offering_block = None;
                 slot.item_bytes = slot.item_bytes.saturating_sub(bytes);
                 telemetry.owed.fetch_sub(1, Ordering::Relaxed);
                 DiskTelemetry::bump(&telemetry.refused);
                 continue;
             };
             let deadline = until.map_or(wait, |until| until.min(wait));
-            let sent = manager.offer(object, deadline);
+            let sent = manager.offer_tracked(object, deadline);
             slot = parker.lock();
+            slot.offering_block = None;
             match sent {
                 // No writer slot freed: it stays first in line (already
                 // materialized on the host, with no GPU block pinned), so the
                 // chain keeps no hole.
-                Ok(Some(object)) => slot.items.push_front(ParkerItem::Ready(object)),
-                Ok(None) => {
+                Ok(ColdOfferOutcome::Refused(object)) => {
+                    slot.items.push_front(ParkerItem::Ready(object));
+                }
+                Ok(ColdOfferOutcome::Accepted(writer_seq)) => {
                     slot.item_bytes = slot.item_bytes.saturating_sub(bytes);
                     slot.submitted_gen = slot.submitted_gen.wrapping_add(1);
+                    let completed_seq = manager.block_writer_completed_seq();
+                    slot.prune_offered_blocks(completed_seq);
+                    if writer_seq > completed_seq {
+                        slot.offered_blocks
+                            .push_back((obj_key.0, obj_key.1, writer_seq));
+                    }
                     telemetry.owed.fetch_sub(1, Ordering::Relaxed);
                 }
                 Err(_) => {
@@ -740,29 +789,22 @@ pub(crate) fn run(
             }
             continue;
         }
-        if flushing && slot.items.is_empty() {
-            if slot.drained < slot.flush {
-                slot.drained = slot.flush;
-                let target_gen = slot.submitted_gen;
-                drop(slot);
-                let drained = until.is_some_and(|until| {
-                    drain_sliced_unpinning(&parker, &manager, &telemetry, until, &mut read_scratch)
-                });
-                slot = parker.lock();
-                if drained {
-                    slot.drained_gen = target_gen;
-                    slot.last_drain_attempt_gen = target_gen;
-                }
-                continue;
-            }
+        if flushing && slot.items.is_empty() && slot.offered_blocks.is_empty() {
             slot.flushed = slot.flush;
             parker.done.notify_all();
         }
+        let still_flushing = slot.flush > slot.flushed;
         let plan = slot.plan;
         let need_drain = slot.drained_gen != slot.submitted_gen
             && (slot.last_drain_attempt_gen != slot.submitted_gen
                 || slot.drained_epoch != plan.epoch);
-        if !paused && slot.items.is_empty() && plan.owing && slot.states_owed && need_drain {
+        if !still_flushing
+            && !paused
+            && slot.items.is_empty()
+            && plan.owing
+            && slot.states_owed
+            && need_drain
+        {
             slot.drained_epoch = plan.epoch;
             let target_gen = slot.submitted_gen;
             slot.last_drain_attempt_gen = target_gen;
@@ -780,11 +822,19 @@ pub(crate) fn run(
             );
             slot = parker.lock();
             if drained {
-                slot.drained_gen = target_gen;
+                slot.drained_gen = slot.drained_gen.max(target_gen);
+                slot.prune_offered_blocks(manager.block_writer_completed_seq());
             }
             continue;
         }
         let mut wait = Duration::from_secs(3600);
+        if !slot.offered_blocks.is_empty() {
+            if still_flushing {
+                wait = wait.min(Duration::from_millis(1));
+            } else if !held {
+                wait = wait.min(OFFER_BACKPRESSURE_SLICE);
+            }
+        }
         let disk_at = (if plan.owing { Some(now) } else { plan.next_due })
             .map(|want| plan.next_step.map_or(want, |step| step.max(want)));
         let disk_at = disk_at.filter(|_| slot.woke != plan.epoch);
@@ -1031,6 +1081,10 @@ pub trait Blocks {
     fn pin_shared_block(&mut self, _i: usize, _hot: u64) -> Option<PinnedBlockSource> {
         None
     }
+    /// Whether block `hot` is currently resident in this hot block source.
+    fn is_hot(&self, _hot: u64) -> bool {
+        true
+    }
 }
 
 /// The paged KV pool's cached blocks.
@@ -1172,6 +1226,10 @@ impl Blocks for PoolBlocks<'_> {
     fn pin_shared_block(&mut self, _: usize, hot: u64) -> Option<PinnedBlockSource> {
         self.pin_block(hot)
     }
+
+    fn is_hot(&self, hot: u64) -> bool {
+        self.0.prefix_cached(hot)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,6 +1260,23 @@ pub(crate) enum DiskRead<S> {
     Io,
     /// It did not read back (missing or confirmed corrupt payload): the object is gone.
     Failed,
+}
+
+/// Outcome of reclaiming one state entry through [`PrefixDisk::reclaim_entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixReclaimOutcome {
+    /// Its RAM copy was dropped (or its owed chain settled); its durable SSD
+    /// copy remains intact.
+    RamDropped,
+    /// Its RAM copy was offloaded to SSD and dropped immediately.
+    Spilled,
+    /// The entry was removed from the store without keeping an SSD copy.
+    Erased,
+    /// A state write or KV chain upload is in flight; caller must wait for
+    /// landing before retrying.
+    Pending,
+    /// Nothing left in RAM or owed chain marks to reclaim for this entry.
+    Nothing,
 }
 
 /// Outcome of decoding a verified on-disk state or segment payload.
@@ -1677,6 +1752,12 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         Arc::downgrade(&self.closer)
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn closer_for_test(&self) -> Weak<Closer> {
+        self.closer()
+    }
+
     pub(crate) fn tier_handle(&self) -> TierHandle {
         TierHandle::of(Some(&self.closer.tier))
     }
@@ -1735,6 +1816,33 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn drain_runs(&self) -> u64 {
         self.parker.lock().drain_runs
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn offered_blocks_len(&self) -> usize {
+        let mut slot = self.parker.lock();
+        slot.prune_offered_blocks(self.manager.block_writer_completed_seq());
+        slot.offered_blocks.len()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn parker_item_bytes(&self) -> u64 {
+        self.parker.lock().item_bytes
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn parker_is_offering(&self) -> bool {
+        self.parker.lock().offering_block.is_some()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn judge_owed_at_for_test(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        now: Instant,
+    ) {
+        self.judge_owed(store, now);
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1823,6 +1931,788 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         let slot = self.parker.lock();
         slot.items.is_empty() && slot.pinned_blocks == 0
+    }
+
+    /// Arm Temp-tier copy demand for [`DEMAND_WINDOW`] so pressure-driven
+    /// spills copy both their state blob and KV chain even on temporary tiers.
+    pub(crate) fn arm_demand(&mut self) {
+        self.demand_until = Some(Instant::now() + DEMAND_WINDOW);
+    }
+
+    /// Wake `model` through the governor monitor whenever the underlying cold
+    /// cache writer finishes a tracked landing, so waiting claims resume
+    /// immediately without waiting for a periodic timer.
+    pub(crate) fn wake_model_on_landing(&self, model: u64) {
+        if model == 0 {
+            return;
+        }
+        self.manager.set_landing_wake(Some(Arc::new(move || {
+            crate::engine::governor::monitor::wake(model);
+        })));
+    }
+
+    /// Whether the tier still accepts writes.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn writable(&self) -> bool {
+        self.closer.tier.is_open()
+    }
+
+    /// Whether the tier still accepts writes.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn writable(&self) -> bool {
+        self.closer.tier.is_open()
+    }
+
+    /// Whether a state write is currently in flight on the single state lane.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn writing(&self) -> bool {
+        self.lane.pending.is_some()
+    }
+
+    /// Whether a state write is currently in flight on the single state lane.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn writing(&self) -> bool {
+        self.lane.pending.is_some()
+    }
+
+    /// Whether `entry` and its KV block chain fit in the tier under `room`.
+    pub(crate) fn point_fits(&self, entry: &Entry<C::StoreState>, room: MakeRoom) -> bool {
+        let Some(layout) = self.lane.layout(entry.depth()) else {
+            return false;
+        };
+        let state = state_object_bytes(&layout, &label_of(entry));
+        let block_bytes = self.codec.block_layout().map_or(0u64, |l| {
+            ((l.key_bytes_per_layer + l.value_bytes_per_layer) as u64)
+                .saturating_mul(u64::from(l.num_layers))
+        });
+        let row = entry.depth();
+        let n = row / C::BLOCK_ROWS;
+        if n == 0 || !row.is_multiple_of(C::BLOCK_ROWS) {
+            return false;
+        }
+        let line = Lineage {
+            tokens: &entry.tokens()[..row],
+            extra_keys: entry.extra_keys(),
+            salt: entry.salt(),
+        };
+        let cold = lineage_keys(ColdGroup::Kv, self.fingerprint, line, C::BLOCK_ROWS as u32);
+        let blocks = cold.len() as u64;
+        let missing = cold
+            .iter()
+            .filter(|k| !self.manager.contains_in(k, ColdGroup::Kv))
+            .count() as u64;
+        let on_disk = entry.disk().is_some_and(|copy| copy.landed);
+        let lacking = missing
+            .saturating_mul(block_bytes)
+            .saturating_add(if on_disk { 0 } else { state });
+        let limit = self.closer.tier.limit;
+        let taken = self.manager.total_bytes();
+        let Some(free) = self.manager.room_above_reserve() else {
+            return false;
+        };
+        match room {
+            MakeRoom::Evict => {
+                blocks.saturating_mul(block_bytes).saturating_add(state) <= limit
+                    && lacking <= free.saturating_add(taken)
+            }
+            MakeRoom::Refuse => taken <= limit && lacking <= (limit - taken).min(free),
+        }
+    }
+
+    /// Whether reclaiming RAM-only `id` will spill it to SSD before dropping
+    /// RAM (Splash `StateCache::reclaimWrites`). Disposable checkpoints skip
+    /// SSD writes and evaporate directly.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn reclaim_writes(
+        &self,
+        store: &HybridStateStore<C::StoreState>,
+        id: EntryId,
+    ) -> bool {
+        self.reclaim_writes_inner(store, id)
+    }
+
+    /// Whether reclaiming RAM-only `id` will spill it to SSD before dropping
+    /// RAM (Splash `StateCache::reclaimWrites`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn reclaim_writes(&self, store: &HybridStateStore<C::StoreState>, id: EntryId) -> bool {
+        self.reclaim_writes_inner(store, id)
+    }
+
+    fn reclaim_writes_inner(&self, store: &HybridStateStore<C::StoreState>, id: EntryId) -> bool {
+        if !self.closer.tier.is_open() {
+            return false;
+        }
+        store.get(id).is_some_and(|entry| {
+            entry.ram().is_some()
+                && entry.disk().is_none()
+                && !entry.checkpoint()
+                && entry.depth() >= C::BLOCK_ROWS
+                && !entry.chain().is_empty()
+                && self.point_fits(entry, MakeRoom::Evict)
+        })
+    }
+
+    /// Snapshot KV block keys currently queued or in-flight to `ColdCacheManager`.
+    ///
+    /// - Items still in `slot.items` or `slot.offering_block` have not yet been
+    ///   handed to `ColdCacheManager::offer_tracked` and are unconditionally pending.
+    /// - Items remaining in `slot.offered_blocks` after pruning against
+    ///   `ColdCacheManager::block_writer_completed_seq()` have
+    ///   `writer_seq > completed_seq`, so they are genuinely unfinished in the
+    ///   cold writer regardless of unrelated SSD evictions.
+    ///
+    /// Callers MUST snapshot `pending_kv_keys()` BEFORE probing SSD
+    /// (`contains_many_in` / `contains_in`) so a block finishing and retiring
+    /// between the two reads is guaranteed to appear either here or in SSD.
+    fn pending_kv_keys(&self) -> HashSet<ColdCacheKey> {
+        let mut slot = self.parker.lock();
+        let completed_seq = self.manager.block_writer_completed_seq();
+        slot.prune_offered_blocks(completed_seq);
+        let mut pending = HashSet::new();
+        for item in &slot.items {
+            let (key, group) = parker_item_object_key(item);
+            if group == ColdGroup::Kv {
+                pending.insert(key);
+            }
+        }
+        if let Some((key, ColdGroup::Kv)) = slot.offering_block {
+            pending.insert(key);
+        }
+        for &(key, group, writer_seq) in &slot.offered_blocks {
+            if group == ColdGroup::Kv && writer_seq > completed_seq {
+                pending.insert(key);
+            }
+        }
+        pending
+    }
+
+    /// Ensure every KV block `0..n` of `id`'s lineage is either indexed on SSD,
+    /// already queued/in-flight in the parker/writer, or explicitly queued now
+    /// from `source`. Returns `false` immediately if any missing non-pending
+    /// block is no longer hot in `source` or cannot be copied/queued (so
+    /// `reclaim_entry` knows the chain cannot be made durable and never waits
+    /// forever or drops the last usable RAM copy).
+    fn ensure_entry_blocks_queued_with_source(
+        &mut self,
+        store: &HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+        id: EntryId,
+    ) -> bool {
+        if !self.closer.tier.is_open() {
+            return false;
+        }
+        let Some(entry) = store.get(id) else {
+            return false;
+        };
+        let row = entry.depth();
+        let n = row / C::BLOCK_ROWS;
+        if n == 0
+            || !row.is_multiple_of(C::BLOCK_ROWS)
+            || entry.chain().len() < n
+            || entry.tokens().len() < row
+        {
+            return false;
+        }
+        let hot = entry.chain()[..n].to_vec();
+        let lineage = entry.tokens()[..row].to_vec();
+        let line = Lineage {
+            tokens: &lineage,
+            extra_keys: entry.extra_keys(),
+            salt: entry.salt(),
+        };
+        let cold = lineage_keys(ColdGroup::Kv, self.fingerprint, line, C::BLOCK_ROWS as u32);
+        if cold.len() != n {
+            return false;
+        }
+        // Snapshot pending/in-flight KV keys BEFORE probing SSD so a block
+        // completing and retiring in the writer between the two reads is
+        // guaranteed to appear either in `pending` or in `present`.
+        let pending = self.pending_kv_keys();
+        let Some((present, _)) = self.manager.contains_many_in(ColdGroup::Kv, &cold) else {
+            return false;
+        };
+        if present.iter().all(|&p| p) {
+            return true;
+        }
+        let missing_indices: Vec<usize> = (0..n)
+            .filter(|&i| !present[i] && !pending.contains(&cold[i]))
+            .collect();
+        if missing_indices.is_empty() {
+            // Every missing block is already queued or in-flight to ColdCacheManager.
+            self.work_queued_since_plan = true;
+            return true;
+        }
+        if missing_indices.iter().any(|&i| !source.is_hot(hot[i])) {
+            return false;
+        }
+
+        let queue_bytes = self.queue_bytes();
+        let (mut bytes, mut pinned) = {
+            let slot = self.parker.lock();
+            (slot.item_bytes, slot.pinned_blocks)
+        };
+        let fp = self.fingerprint;
+        let fixed_layout = self.codec.block_layout();
+        let use_shared_pin = source.supports_shared_pin();
+        let max_pinned = source.max_pinned_blocks();
+        let mut items: Vec<ParkerItem> = Vec::new();
+        let mut begun = false;
+        let mut overflow_start: Option<usize> = None;
+
+        for (pos, &i) in missing_indices.iter().enumerate() {
+            if bytes >= queue_bytes {
+                overflow_start = Some(pos);
+                break;
+            }
+            if !begun {
+                if !source.begin(&lineage) {
+                    return false;
+                }
+                begun = true;
+            }
+            if use_shared_pin && pinned < max_pinned {
+                let Some(pinned_src) = source.pin_shared_block(i, hot[i]) else {
+                    return false;
+                };
+                let layout = fixed_layout.clone().unwrap_or(pinned_src.layout);
+                let item_bytes = pinned_src.bytes;
+                let item = ParkerItem::Pinned(PinnedBlockJob {
+                    pinned: pinned_src.pinned,
+                    pool: pinned_src.pool,
+                    key: cold[i],
+                    fingerprint: fp,
+                    tokens: lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
+                    layout,
+                    bytes: item_bytes,
+                });
+                bytes += item_bytes;
+                pinned += 1;
+                items.push(item);
+                continue;
+            }
+            let Some(layers) = source.block(i, hot[i]) else {
+                return false;
+            };
+            let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers)) else {
+                return false;
+            };
+            let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
+                key: cold[i],
+                fingerprint: fp,
+                tokens: lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
+                layout,
+                layers,
+            }));
+            bytes += parker_item_bytes(&item);
+            items.push(item);
+        }
+
+        if !items.is_empty() {
+            self.work_queued_since_plan = true;
+            let mut slot = self.parker.lock();
+            for item in items {
+                slot.item_bytes += parker_item_bytes(&item);
+                if matches!(item, ParkerItem::Pinned(_)) {
+                    slot.pinned_blocks += 1;
+                }
+                slot.items.push_back(item);
+                self.telemetry.owed.fetch_add(1, Ordering::Relaxed);
+            }
+            self.parker.wake.notify_all();
+        }
+
+        if let Some(start) = overflow_start {
+            // Queue-byte backpressure stopped immediate capture partway through:
+            // schedule any remaining missing keys not already covered by an
+            // un-broken cursor's un-queued suffix onto a closed repair cursor so
+            // `top_up_all` queues them once headroom opens.
+            let mut cursor_scheduled: HashSet<ColdCacheKey> = HashSet::new();
+            for cursor in self.cursors.values() {
+                if cursor.broken {
+                    continue;
+                }
+                let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
+                if cursor.blocks < target {
+                    cursor_scheduled.extend(cursor.cold[cursor.blocks..target].iter().copied());
+                }
+            }
+            let mut repair_hot = Vec::new();
+            let mut repair_cold = Vec::new();
+            let mut repair_lineage = Vec::new();
+            for &i in &missing_indices[start..] {
+                if cursor_scheduled.insert(cold[i]) {
+                    repair_hot.push(hot[i]);
+                    repair_cold.push(cold[i]);
+                    repair_lineage
+                        .extend_from_slice(&lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS]);
+                }
+            }
+            if !repair_cold.is_empty() {
+                let mut synth_seq: SeqId = 0x8000_0000;
+                while self.cursors.contains_key(&synth_seq) {
+                    synth_seq = synth_seq.wrapping_add(1);
+                }
+                let repair_rows = repair_cold.len() * C::BLOCK_ROWS;
+                self.cursors.insert(
+                    synth_seq,
+                    Cursor {
+                        hot: repair_hot,
+                        lineage: repair_lineage,
+                        cold: repair_cold,
+                        draft_chain: Vec::new(),
+                        registered: repair_rows,
+                        pending: Vec::new(),
+                        segment_stride: 0,
+                        blocks: 0,
+                        segments: 0,
+                        broken: false,
+                        closed: true,
+                    },
+                );
+            }
+            self.work_queued_since_plan = true;
+        }
+        true
+    }
+
+    fn requeue_owed_chain(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        id: EntryId,
+        key: ColdCacheKey,
+        bytes: u64,
+    ) -> bool {
+        let Some(entry) = store.get(id) else {
+            return false;
+        };
+        let row = entry.depth();
+        if row < C::BLOCK_ROWS || !row.is_multiple_of(C::BLOCK_ROWS) {
+            return false;
+        }
+        let line = Lineage {
+            tokens: &entry.tokens()[..row],
+            extra_keys: entry.extra_keys(),
+            salt: entry.salt(),
+        };
+        let needs: Vec<(ColdCacheKey, ColdGroup)> =
+            lineage_keys(ColdGroup::Kv, self.fingerprint, line, C::BLOCK_ROWS as u32)
+                .into_iter()
+                .map(|k| (k, ColdGroup::Kv))
+                .collect();
+        if needs.is_empty() {
+            return false;
+        }
+        if let Some(copy) = store.disk_mut(id) {
+            copy.chain_owed = true;
+        }
+        if let Some(existing) = self.owed.iter_mut().find(|o| o.id == id && o.key == key) {
+            existing.needs = needs;
+            existing.landed = 0;
+            existing.stuck = None;
+            self.work_queued_since_plan = true;
+        } else {
+            self.owed.push(Owed {
+                id,
+                key,
+                needs,
+                landed: 0,
+                bytes: 0,
+                stuck: None,
+            });
+            let _ = bytes;
+            self.work_queued_since_plan = true;
+        }
+        true
+    }
+
+    /// Reclaim RAM (and, when `need_pages == true`, KV block marks) for `id`
+    /// under governor pressure across all 5 `(ram, disk)` entry states:
+    ///
+    /// - `allow_wait == true` (patient claim): preserves durable SSD entries
+    ///   via `store.drop_ram(id)` (`RamDropped`), spills RAM-only ordinary
+    ///   entries via `MakeRoom::Evict` (`Pending` until state + KV chain land,
+    ///   then `RamDropped` on retry), and erases checkpoints / unwritable /
+    ///   unfit entries (`Erased`).
+    /// - `allow_wait == false` (urgent claim): drops RAM immediately if an
+    ///   intact durable SSD copy exists (`RamDropped`), otherwise immediately
+    ///   erases (`Erased`) — never returning `Pending` and never deadlocking.
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn reclaim_entry(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        adapter: &mut PagedKVCacheAdapter,
+        id: EntryId,
+        allow_wait: bool,
+        need_pages: bool,
+    ) -> PrefixReclaimOutcome {
+        self.reclaim_entry_inner(store, adapter, id, allow_wait, need_pages)
+    }
+
+    /// Reclaim RAM / KV block marks for `id` under governor pressure.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn reclaim_entry(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        adapter: &mut PagedKVCacheAdapter,
+        id: EntryId,
+        allow_wait: bool,
+        need_pages: bool,
+    ) -> PrefixReclaimOutcome {
+        self.reclaim_entry_inner(store, adapter, id, allow_wait, need_pages)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn reclaim_entry_with_blocks_for_test(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+        id: EntryId,
+        allow_wait: bool,
+        need_pages: bool,
+    ) -> PrefixReclaimOutcome {
+        self.reclaim_entry_with_source(store, source, id, allow_wait, need_pages)
+    }
+
+    fn reclaim_entry_inner(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        adapter: &mut PagedKVCacheAdapter,
+        id: EntryId,
+        allow_wait: bool,
+        need_pages: bool,
+    ) -> PrefixReclaimOutcome {
+        self.reclaim_entry_with_source(store, &mut PoolBlocks(adapter), id, allow_wait, need_pages)
+    }
+
+    fn reclaim_entry_with_source(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        source: &mut dyn Blocks,
+        id: EntryId,
+        allow_wait: bool,
+        _need_pages: bool,
+    ) -> PrefixReclaimOutcome {
+        self.take_landings(store);
+        self.take_evictions(store);
+        self.judge_owed(store, Instant::now());
+
+        let Some((has_ram, disk_copy)) = store
+            .get(id)
+            .map(|entry| (entry.ram().is_some(), entry.disk().copied()))
+        else {
+            return PrefixReclaimOutcome::Nothing;
+        };
+
+        // Defensive cleanup of impossible `(None, None)` entry.
+        if !has_ram && disk_copy.is_none() {
+            let _ = store.remove(id);
+            return PrefixReclaimOutcome::Nothing;
+        }
+
+        // State B: disk-only `(None, Some(copy))`.
+        if !has_ram {
+            let Some(copy) = disk_copy else {
+                return PrefixReclaimOutcome::Nothing;
+            };
+            if !copy.chain_owed {
+                return PrefixReclaimOutcome::Nothing;
+            }
+            if allow_wait && self.closer.tier.is_open() {
+                self.arm_demand();
+                let queued = self.ensure_entry_blocks_queued_with_source(store, source, id);
+                self.judge_owed(store, Instant::now());
+                self.store_plan();
+                return match store.get(id).and_then(|e| e.disk().copied()) {
+                    None => PrefixReclaimOutcome::Erased,
+                    Some(updated) if !updated.chain_owed => PrefixReclaimOutcome::RamDropped,
+                    Some(_) if queued => PrefixReclaimOutcome::Pending,
+                    Some(_) => {
+                        self.owed.retain(|o| o.id != id);
+                        self.discard(store, id);
+                        PrefixReclaimOutcome::Erased
+                    }
+                };
+            }
+            self.owed.retain(|o| o.id != id);
+            self.discard(store, id);
+            return PrefixReclaimOutcome::Erased;
+        }
+
+        // Urgent path (`allow_wait == false`): never returns `Pending`.
+        if !allow_wait {
+            if let Some(copy) = disk_copy
+                && copy.landed
+                && !copy.chain_owed
+                && store.get(id).is_some_and(|e| {
+                    self.chain_ssd_intact_inner(
+                        copy.key,
+                        e.tokens(),
+                        e.extra_keys(),
+                        e.salt(),
+                        e.depth(),
+                        None,
+                    )
+                })
+            {
+                self.points.retain(|p| p.id != id);
+                let _ = store.drop_ram(id);
+                return PrefixReclaimOutcome::RamDropped;
+            }
+            self.points.retain(|p| p.id != id);
+            self.owed.retain(|o| o.id != id);
+            if let Some(copy) = disk_copy
+                && copy.landed
+            {
+                self.remove_object(&copy.key);
+            }
+            let _ = store.remove(id);
+            return PrefixReclaimOutcome::Erased;
+        }
+
+        // Patient path (`allow_wait == true`): handle existing disk copy first.
+        if let Some(copy) = disk_copy {
+            if !copy.landed {
+                // State C: state blob write in flight.
+                if self.closer.tier.is_open() {
+                    self.arm_demand();
+                    if self.ensure_entry_blocks_queued_with_source(store, source, id) {
+                        self.store_plan();
+                        return PrefixReclaimOutcome::Pending;
+                    }
+                }
+                self.points.retain(|p| p.id != id);
+                self.owed.retain(|o| o.id != id);
+                let _ = store.remove(id);
+                return PrefixReclaimOutcome::Erased;
+            }
+
+            // State D: state blob landed on SSD.
+            let intact = !copy.chain_owed
+                && store.get(id).is_some_and(|e| {
+                    self.chain_ssd_intact_inner(
+                        copy.key,
+                        e.tokens(),
+                        e.extra_keys(),
+                        e.salt(),
+                        e.depth(),
+                        None,
+                    )
+                });
+            if intact {
+                self.points.retain(|p| p.id != id);
+                let _ = store.drop_ram(id);
+                return PrefixReclaimOutcome::RamDropped;
+            }
+
+            if !copy.chain_owed {
+                // SSD evicted either the state blob or part of its KV chain.
+                if !self.manager.contains_in(&copy.key, ColdGroup::DFlash2State) {
+                    store.set_disk(id, None);
+                    // Fall through to State E (RAM-only spill or erase).
+                } else if self.closer.tier.is_open()
+                    && self.requeue_owed_chain(store, id, copy.key, copy.bytes)
+                {
+                    self.arm_demand();
+                    let queued = self.ensure_entry_blocks_queued_with_source(store, source, id);
+                    self.judge_owed(store, Instant::now());
+                    self.store_plan();
+                    if store.get(id).is_some_and(|e| {
+                        e.disk().is_some_and(|c| c.landed && !c.chain_owed)
+                            && self.chain_ssd_intact_inner(
+                                copy.key,
+                                e.tokens(),
+                                e.extra_keys(),
+                                e.salt(),
+                                e.depth(),
+                                None,
+                            )
+                    }) {
+                        self.points.retain(|p| p.id != id);
+                        let _ = store.drop_ram(id);
+                        return PrefixReclaimOutcome::RamDropped;
+                    }
+                    if queued {
+                        return PrefixReclaimOutcome::Pending;
+                    }
+                    self.owed.retain(|o| o.id != id);
+                    self.remove_object(&copy.key);
+                    self.points.retain(|p| p.id != id);
+                    let _ = store.remove(id);
+                    return PrefixReclaimOutcome::Erased;
+                } else {
+                    self.owed.retain(|o| o.id != id);
+                    self.remove_object(&copy.key);
+                    self.points.retain(|p| p.id != id);
+                    let _ = store.remove(id);
+                    return PrefixReclaimOutcome::Erased;
+                }
+            } else {
+                // `copy.landed && copy.chain_owed`: KV chain still uploading.
+                if self.closer.tier.is_open() {
+                    self.arm_demand();
+                    let queued = self.ensure_entry_blocks_queued_with_source(store, source, id);
+                    self.judge_owed(store, Instant::now());
+                    self.store_plan();
+                    if store.get(id).is_some_and(|e| {
+                        e.disk().is_some_and(|c| c.landed && !c.chain_owed)
+                            && self.chain_ssd_intact_inner(
+                                copy.key,
+                                e.tokens(),
+                                e.extra_keys(),
+                                e.salt(),
+                                e.depth(),
+                                None,
+                            )
+                    }) {
+                        self.points.retain(|p| p.id != id);
+                        let _ = store.drop_ram(id);
+                        return PrefixReclaimOutcome::RamDropped;
+                    }
+                    if queued {
+                        return PrefixReclaimOutcome::Pending;
+                    }
+                }
+                self.owed.retain(|o| o.id != id);
+                self.remove_object(&copy.key);
+                self.points.retain(|p| p.id != id);
+                let _ = store.remove(id);
+                return PrefixReclaimOutcome::Erased;
+            }
+        }
+
+        // State E: RAM-only `(Some(_), None)`.
+        if self.reclaim_writes_inner(store, id) {
+            self.arm_demand();
+            let queued = self.ensure_entry_blocks_queued_with_source(store, source, id);
+            if !queued {
+                self.points.retain(|p| p.id != id);
+                let _ = store.remove(id);
+                return PrefixReclaimOutcome::Erased;
+            }
+            if self.lane.pending.is_some() || self.has_read_waiters() {
+                self.store_plan();
+                return PrefixReclaimOutcome::Pending;
+            }
+            match self.write_with_room(store, id, MakeRoom::Evict) {
+                Written::Started => {
+                    self.points.retain(|p| p.id != id);
+                    self.store_plan();
+                    return PrefixReclaimOutcome::Pending;
+                }
+                Written::OnTier => {
+                    self.points.retain(|p| p.id != id);
+                    self.judge_owed(store, Instant::now());
+                    self.store_plan();
+                    let settled = store.get(id).is_some_and(|e| {
+                        e.disk().is_some_and(|c| {
+                            c.landed
+                                && !c.chain_owed
+                                && self.chain_ssd_intact_inner(
+                                    c.key,
+                                    e.tokens(),
+                                    e.extra_keys(),
+                                    e.salt(),
+                                    e.depth(),
+                                    None,
+                                )
+                        })
+                    });
+                    if settled {
+                        let _ = store.drop_ram(id);
+                        return PrefixReclaimOutcome::RamDropped;
+                    }
+                    return PrefixReclaimOutcome::Pending;
+                }
+                Written::Busy => {
+                    self.store_plan();
+                    return PrefixReclaimOutcome::Pending;
+                }
+                Written::Refused => {
+                    DiskTelemetry::bump(&self.telemetry.refused);
+                }
+            }
+        }
+
+        self.points.retain(|p| p.id != id);
+        let _ = store.remove(id);
+        PrefixReclaimOutcome::Erased
+    }
+
+    /// Number of KV pool pages currently held marked exclusively by disk-only
+    /// states whose KV chains are in flight to SSD (Splash
+    /// `Returning::landingPages`).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn landing_pages(
+        &self,
+        store: &HybridStateStore<C::StoreState>,
+        adapter: &PagedKVCacheAdapter,
+    ) -> u32 {
+        self.landing_pages_inner(store, adapter)
+    }
+
+    /// Number of KV pool pages held by disk-only states with chains in flight.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn landing_pages(
+        &self,
+        store: &HybridStateStore<C::StoreState>,
+        adapter: &PagedKVCacheAdapter,
+    ) -> u32 {
+        self.landing_pages_inner(store, adapter)
+    }
+
+    fn landing_pages_inner(
+        &self,
+        store: &HybridStateStore<C::StoreState>,
+        adapter: &PagedKVCacheAdapter,
+    ) -> u32 {
+        if !self.closer.tier.is_open() || self.owed.is_empty() {
+            return 0;
+        }
+        let marks: Vec<u64> = self
+            .owed
+            .iter()
+            .filter_map(|owed| {
+                let entry = store.get(owed.id)?;
+                (entry.ram().is_none() && entry.disk().is_some_and(|c| c.chain_owed))
+                    .then(|| entry.mark())
+            })
+            .collect();
+        if marks.is_empty() {
+            return 0;
+        }
+        adapter
+            .freed_by_marks(&marks)
+            .into_iter()
+            .fold(0u32, u32::saturating_add)
+    }
+
+    /// Snapshot of this prefix disk tier formatted for the governor's
+    /// [`crate::engine::governor::governor::DFlash2DiskStatus`] telemetry.
+    pub(crate) fn disk_status(&self) -> crate::engine::governor::governor::DFlash2DiskStatus {
+        use crate::engine::governor::governor::{DFlash2DiskStatus, DiskMode};
+        let tier = &self.closer.tier;
+        DFlash2DiskStatus {
+            mode: if !tier.is_open() {
+                DiskMode::Off
+            } else if tier.persistent {
+                DiskMode::Persistent
+            } else {
+                DiskMode::Temp
+            },
+            limit_bytes: tier.limit,
+            held_bytes: tier.held,
+            taken_back: self.telemetry.adopted.load(Ordering::Relaxed),
+            write_behind_waiting: self.telemetry.waiting.load(Ordering::Relaxed),
+            write_behind_durable: self.telemetry.durable.load(Ordering::Relaxed),
+            write_behind_unneeded: self.telemetry.unneeded.load(Ordering::Relaxed),
+            write_behind_refused: self.telemetry.refused.load(Ordering::Relaxed),
+        }
     }
 
     /// Whether the tier still takes writes and leases objects.
@@ -2592,6 +3482,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         } else {
             if ours {
                 store.set_disk(id, None);
+                if store.get(id).is_some_and(|entry| entry.ram().is_none()) {
+                    store.remove(id);
+                }
             }
             self.owed.retain(|owed| owed.key != key);
             DiskTelemetry::bump(&self.telemetry.refused);
@@ -2602,8 +3495,33 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if self.owed.is_empty() {
             return;
         }
-        let quiet = (!self.copying() || !self.cursors.keys().any(|&seq| self.owes(seq)))
-            && self.parker.lock().item_bytes == 0;
+        // Snapshot in-flight objects (queued/Copying items, `offering_block`,
+        // and unretired `offered_blocks` still in the cold writer) BEFORE
+        // probing `self.manager.contains_in` below. Because an entry is only
+        // retired from `offered_blocks` after the writer has committed it to
+        // `self.manager`, any block still queued/writing in the cold writer
+        // must appear in either `pending_objects` or `self.manager`.
+        let (parker_idle, pending_objects) = {
+            let mut slot = self.parker.lock();
+            let completed_seq = self.manager.block_writer_completed_seq();
+            slot.prune_offered_blocks(completed_seq);
+            let idle = slot.item_bytes == 0 && slot.offering_block.is_none();
+            let mut pending_objects = HashSet::new();
+            for item in &slot.items {
+                pending_objects.insert(parker_item_object_key(item));
+            }
+            if let Some(obj) = slot.offering_block {
+                pending_objects.insert(obj);
+            }
+            for &(key, group, writer_seq) in &slot.offered_blocks {
+                if writer_seq > completed_seq {
+                    pending_objects.insert((key, group));
+                }
+            }
+            (idle, pending_objects)
+        };
+        let quiet =
+            (!self.copying() || !self.cursors.keys().any(|&seq| self.owes(seq))) && parker_idle;
         let pending = self.lane.pending.map(|(_, key)| key);
         let mut kept = Vec::with_capacity(self.owed.len());
         for mut owed in std::mem::take(&mut self.owed) {
@@ -2626,20 +3544,80 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             }
             if owed.landed == owed.needs.len() {
                 if copy.landed {
-                    if let Some(copy) = store.disk_mut(owed.id) {
-                        copy.chain_owed = false;
+                    // Verify the COMPLETE SSD chain (state blob + every KV block
+                    // + every draft segment) in a single index lock acquisition
+                    // before clearing `chain_owed = false`, so an earlier block
+                    // evicted while later blocks were landing is never missed.
+                    let kv_keys: Vec<ColdCacheKey> = owed
+                        .needs
+                        .iter()
+                        .filter_map(|&(key, group)| (group == ColdGroup::Kv).then_some(key))
+                        .collect();
+                    let draft_keys: Vec<ColdCacheKey> = owed
+                        .needs
+                        .iter()
+                        .filter_map(|&(key, group)| {
+                            (group == ColdGroup::HybridDraft).then_some(key)
+                        })
+                        .collect();
+                    match self.manager.contains_all_groups_witness(&[
+                        (ColdGroup::DFlash2State, std::slice::from_ref(&copy.key)),
+                        (ColdGroup::Kv, kv_keys.as_slice()),
+                        (ColdGroup::HybridDraft, draft_keys.as_slice()),
+                    ]) {
+                        Some((None, _)) => {
+                            if let Some(copy) = store.disk_mut(owed.id) {
+                                copy.chain_owed = false;
+                            }
+                            DiskTelemetry::bump(&self.telemetry.durable);
+                            self.telemetry
+                                .state_bytes_written
+                                .fetch_add(owed.bytes, Ordering::Relaxed);
+                            continue;
+                        }
+                        Some((Some((ColdGroup::DFlash2State, _)), _)) => {
+                            store.set_disk(owed.id, None);
+                            if store
+                                .get(owed.id)
+                                .is_some_and(|entry| entry.ram().is_none())
+                            {
+                                store.remove(owed.id);
+                            }
+                            DiskTelemetry::bump(&self.telemetry.refused);
+                            continue;
+                        }
+                        Some((Some((missing_group, missing_key)), _)) => {
+                            if let Some(pos) = owed
+                                .needs
+                                .iter()
+                                .position(|&(k, g)| k == missing_key && g == missing_group)
+                            {
+                                owed.landed = pos;
+                            } else {
+                                owed.landed = 0;
+                            }
+                        }
+                        None => {
+                            owed.stuck = None;
+                            kept.push(owed);
+                            continue;
+                        }
                     }
-                    DiskTelemetry::bump(&self.telemetry.durable);
-                    self.telemetry
-                        .state_bytes_written
-                        .fetch_add(owed.bytes, Ordering::Relaxed);
+                } else {
+                    owed.stuck = None;
+                    kept.push(owed);
                     continue;
                 }
-                owed.stuck = None;
-                kept.push(owed);
-                continue;
             }
-            if !quiet {
+            let has_pending_missing = !pending_objects.is_empty()
+                && owed.needs[owed.landed..]
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, &(key, group))| {
+                        pending_objects.contains(&(key, group))
+                            && (offset == 0 || !self.manager.contains_in(&key, group))
+                    });
+            if !quiet || has_pending_missing {
                 owed.stuck = None;
                 kept.push(owed);
                 continue;
@@ -2648,6 +3626,12 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             if now.saturating_duration_since(since) >= self.give_up {
                 self.remove_object(&owed.key);
                 store.set_disk(owed.id, None);
+                if store
+                    .get(owed.id)
+                    .is_some_and(|entry| entry.ram().is_none())
+                {
+                    store.remove(owed.id);
+                }
                 DiskTelemetry::bump(&self.telemetry.refused);
                 continue;
             }
@@ -2714,6 +3698,20 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     fn write(&mut self, store: &mut HybridStateStore<C::StoreState>, id: EntryId) -> Written {
+        let room = if self.persistent {
+            MakeRoom::Evict
+        } else {
+            MakeRoom::Refuse
+        };
+        self.write_with_room(store, id, room)
+    }
+
+    fn write_with_room(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+        id: EntryId,
+        room: MakeRoom,
+    ) -> Written {
         if !self.closer.tier.is_open() {
             return Written::Refused;
         }
@@ -2801,11 +3799,6 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         let chain: Vec<ColdCacheKey> = owed.needs.iter().map(|(key, _)| *key).collect();
         self.manager.touch(&chain);
-        let room = if self.persistent {
-            MakeRoom::Evict
-        } else {
-            MakeRoom::Refuse
-        };
         let object = ColdStateObject {
             key,
             fingerprint: self.fingerprint,
@@ -3501,6 +4494,8 @@ impl<C: PrefixCodec> Drop for PrefixDisk<C> {
         slot.items.clear();
         slot.item_bytes = 0;
         slot.pinned_blocks = 0;
+        slot.offering_block = None;
+        slot.offered_blocks.clear();
     }
 }
 
@@ -3519,7 +4514,7 @@ mod tests {
 
     use super::{
         Blocks, DiskRead, DiskTelemetry, FlushPolicy, Landed, PrefixCodec, PrefixDisk,
-        TOP_UP_PROBE_BATCH, try_alloc_zeroed,
+        PrefixReclaimOutcome, TOP_UP_PROBE_BATCH, try_alloc_zeroed,
     };
     use crate::disk_tier::store::{HybridStateStore, Lineage, StateBytes, StateClass};
     use crate::disk_tier::{CacheDisk, DiskTierOptions, PersistentIdentity, open_disk_tier};
@@ -4206,6 +5201,1420 @@ mod tests {
             present,
             vec![true; total_blocks],
             "all 6 blocks including concurrently-evicted block 4 must be present on SSD"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_entry_requeues_evicted_block_behind_live_cursor_and_handles_missing_hot_block() {
+        use std::collections::HashSet;
+
+        struct HotToggleBlocks {
+            hot_set: HashSet<u64>,
+            copied: Vec<usize>,
+        }
+
+        impl Blocks for HotToggleBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn is_hot(&self, hot: u64) -> bool {
+                self.hot_set.contains(&hot)
+            }
+
+            fn block(&mut self, i: usize, hot: u64) -> Option<Vec<ColdLayerBlock>> {
+                if !self.hot_set.contains(&hot) {
+                    return None;
+                }
+                self.copied.push(i);
+                Some(vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }])
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        // --- Part 1: Block 0 evicted from SSD behind live cursor, still hot in PoolBlocks ---
+        let dir = temp_dir("reclaim-requeue-evicted-block");
+        let mut disk = open_unit_disk(&dir, "aabbccddeeff00112233445566778899");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let id = store
+            .insert(line, DummyState(4096), StateClass::Ordinary)
+            .unwrap()
+            .id;
+
+        let mut source = HotToggleBlocks {
+            hot_set: hot.iter().copied().collect(),
+            copied: Vec::new(),
+        };
+
+        // Start a live (unclosed) cursor and flush state + all 3 KV blocks to SSD.
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            disk.step_now_inner(&mut store, &mut source);
+            if store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "entry must start durably landed on SSD"
+        );
+        // Live cursor is advanced past block 0 (`cursor.blocks == 3`) and still open.
+        assert_eq!(disk.cursors.get(&1).unwrap().blocks, 3);
+        assert!(!disk.cursors.get(&1).unwrap().closed);
+
+        let cold_keys = disk.cursors.get(&1).unwrap().cold.clone();
+        assert!(
+            disk.manager
+                .contains_all_groups(&[(ColdGroup::Kv, cold_keys.as_slice())])
+                .is_some_and(|(ok, _)| ok)
+        );
+
+        // Evict block 0 from SSD while keeping it hot in `source` AND keeping
+        // the live cursor at `blocks == 3`.
+        assert!(disk.manager.remove(&cold_keys[0]));
+        assert!(!disk.manager.contains_in(&cold_keys[0], ColdGroup::Kv));
+        source.copied.clear();
+
+        // Hold the parker thread so we can inspect queued state before block 0 lands.
+        disk.parker.lock().hold = true;
+
+        // Byte-only reclaim (`need_pages == false`) MUST NOT drop RAM while block 0
+        // is missing from SSD; it must requeue block 0 and return `Pending`.
+        let out_bytes = disk.reclaim_entry_with_source(&mut store, &mut source, id, true, false);
+        assert_eq!(
+            out_bytes,
+            PrefixReclaimOutcome::Pending,
+            "byte-only reclaim must return Pending until evicted block 0 lands on SSD"
+        );
+        assert!(
+            store.get(id).is_some_and(|e| e.ram().is_some()),
+            "RAM copy must NOT be dropped before evicted block 0 lands on SSD"
+        );
+        assert_eq!(
+            source.copied,
+            vec![0],
+            "reclaim must explicitly requeue missing block 0 behind the live cursor"
+        );
+
+        // Retrying page reclaim (`need_pages == true`) while block 0 is already
+        // queued in the parker must return Pending and deduplicate block 0.
+        let out_pages = disk.reclaim_entry_with_source(&mut store, &mut source, id, true, true);
+        assert_eq!(out_pages, PrefixReclaimOutcome::Pending);
+        assert_eq!(
+            source.copied,
+            vec![0],
+            "already-pending block 0 must be deduplicated instead of copied twice"
+        );
+
+        // Release parker hold so block 0 lands on SSD.
+        {
+            let mut slot = disk.parker.lock();
+            slot.hold = false;
+            disk.parker.wake.notify_all();
+        }
+        let repair_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < repair_deadline {
+            disk.step_now_inner(&mut store, &mut source);
+            if store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            disk.manager
+                .contains_all_groups(&[(ColdGroup::Kv, cold_keys.as_slice())])
+                .is_some_and(|(ok, _)| ok),
+            "requeued block 0 must land back on SSD"
+        );
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "entry must settle chain_owed = false once block 0 lands"
+        );
+
+        // Now reclaim drops RAM cleanly into a durable disk-only entry.
+        let out_final = disk.reclaim_entry_with_source(&mut store, &mut source, id, true, false);
+        assert_eq!(out_final, PrefixReclaimOutcome::RamDropped);
+        assert!(store.get(id).is_some_and(|e| e.ram().is_none()));
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed)
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // --- Part 2: Block 0 evicted from BOTH SSD and hot pool behind live cursor ---
+        for need_pages in [false, true] {
+            let dir2 = temp_dir(&format!("reclaim-evicted-both-{need_pages}"));
+            let mut disk2 = open_unit_disk(&dir2, "bbccddeeff00112233445566778899aa");
+            let mut store2 = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+            let id2 = store2
+                .insert(line, DummyState(4096), StateClass::Ordinary)
+                .unwrap()
+                .id;
+            let mut source2 = HotToggleBlocks {
+                hot_set: hot.iter().copied().collect(),
+                copied: Vec::new(),
+            };
+            disk2.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+            disk2.published_with_head_inner(&store2, 1, tokens.len(), None, Some(id2), true);
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                disk2.step_now_inner(&mut store2, &mut source2);
+                if store2
+                    .get(id2)
+                    .and_then(|e| e.disk())
+                    .is_some_and(|c| c.landed && !c.chain_owed)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let state_key = store2.get(id2).unwrap().disk().unwrap().key;
+            let cold2 = disk2.cursors.get(&1).unwrap().cold.clone();
+            assert_eq!(disk2.cursors.get(&1).unwrap().blocks, 3);
+
+            // Evict block 0 from BOTH SSD and hot pool.
+            assert!(disk2.manager.remove(&cold2[0]));
+            source2.hot_set.remove(&hot[0]);
+
+            // Under `allow_wait == true`, reclaim must NOT wait forever (`Pending`)
+            // and must NOT silently drop RAM into a broken disk-only entry (`RamDropped`);
+            // it must immediately clean up and return `Erased`.
+            let outcome =
+                disk2.reclaim_entry_with_source(&mut store2, &mut source2, id2, true, need_pages);
+            assert_eq!(
+                outcome,
+                PrefixReclaimOutcome::Erased,
+                "missing block from both SSD and hot pool must return Erased (need_pages={need_pages})"
+            );
+            assert!(store2.get(id2).is_none());
+            assert!(
+                !disk2
+                    .manager
+                    .contains_in(&state_key, ColdGroup::DFlash2State),
+                "broken SSD state blob must be removed on Erased"
+            );
+
+            drop(disk2);
+            let _ = std::fs::remove_dir_all(&dir2);
+        }
+    }
+
+    #[test]
+    fn judge_owed_rechecks_full_chain_before_clearing_chain_owed() {
+        let dir = temp_dir("judge-owed-full-chain");
+        let mut disk = open_unit_disk(&dir, "ccddeeff00112233445566778899aabb");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let id = store
+            .insert(line, DummyState(4096), StateClass::Ordinary)
+            .unwrap()
+            .id;
+
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let cold = crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            disk.fingerprint,
+            line,
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        let fp = disk.fingerprint;
+        let put_block = |manager: &Arc<ColdCacheManager>, i: usize| {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key: cold[i],
+                fingerprint: fp,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(manager.drain(Duration::from_secs(5)));
+        };
+
+        // Pre-land block 0 only, then publish & land the state blob while
+        // holding off blocks 1..3.
+        put_block(&disk.manager, 0);
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), true);
+        disk.due_points(&mut store, Instant::now());
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let _ = disk.take_landings(&mut store);
+            if store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed)
+        );
+
+        // First judge_owed advances `owed.landed` past block 0 to 1.
+        disk.judge_owed(&mut store, Instant::now());
+        assert_eq!(disk.owed.len(), 1);
+        assert_eq!(disk.owed[0].landed, 1);
+        assert!(store.get(id).unwrap().disk().unwrap().chain_owed);
+
+        // Evict block 0, then land blocks 1 and 2.
+        assert!(disk.manager.remove(&cold[0]));
+        put_block(&disk.manager, 1);
+        put_block(&disk.manager, 2);
+
+        // judge_owed must verify the full chain, catch missing block 0, rewind
+        // `owed.landed = 0`, and keep `chain_owed == true`.
+        disk.judge_owed(&mut store, Instant::now());
+        assert!(
+            store.get(id).unwrap().disk().unwrap().chain_owed,
+            "judge_owed must NOT clear chain_owed when earlier block 0 was evicted"
+        );
+        assert_eq!(disk.owed.len(), 1);
+        assert_eq!(disk.owed[0].landed, 0);
+
+        // Re-land block 0 -> full chain now intact -> chain_owed clears!
+        put_block(&disk.manager, 0);
+        disk.judge_owed(&mut store, Instant::now());
+        assert!(
+            !store.get(id).unwrap().disk().unwrap().chain_owed,
+            "judge_owed must clear chain_owed once full SSD chain is verified intact"
+        );
+        assert!(disk.owed.is_empty());
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_only_uploads_without_states_owed_keep_offered_blocks_bounded() {
+        let dir = temp_dir("kv-only-offered-bounded");
+        let mut disk = open_unit_disk(&dir, "ddeeff00112233445566778899aabbcc");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        // Upload 4 batches x 40 = 160 KV blocks (> OFFER_RETIRE_BATCH = 32)
+        // while keeping `states_owed == false` (checkpoint points are skipped
+        // by `wanted()` and never enter `self.owed`).
+        const BATCHES: usize = 4;
+        const PER_BATCH: usize = 40;
+        let total_blocks = BATCHES * PER_BATCH;
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let cold = crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            disk.fingerprint,
+            line,
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        let mut source = FixedBlocks {
+            bytes_per_block: 32,
+        };
+
+        for batch in 0..BATCHES {
+            let end_blocks = (batch + 1) * PER_BATCH;
+            let end_rows = end_blocks * DummyCodec::BLOCK_ROWS;
+            let prefix_line = Lineage {
+                tokens: &tokens[..end_rows],
+                extra_keys: &extra_keys[..end_blocks],
+                salt: 0,
+            };
+            // Publish a disposable checkpoint state so `wanted()` skips it and
+            // `states_owed` remains false throughout.
+            let ckpt_id = store
+                .insert(prefix_line, DummyState(16), StateClass::Checkpoint)
+                .unwrap()
+                .id;
+            disk.start_inner(
+                1,
+                &tokens[..end_rows],
+                &extra_keys[..end_blocks],
+                &hot[..end_blocks],
+                0,
+                DummyCodec::BLOCK_ROWS,
+            );
+            disk.published_with_head_inner(&store, 1, end_rows, None, Some(ckpt_id), false);
+            disk.step_now_inner(&mut store, &mut source);
+            assert!(
+                disk.owed.is_empty(),
+                "checkpoint points must not create states_owed"
+            );
+
+            // Wait for parker to hand off every queued block AND retire
+            // `offered_blocks` back to 0 on its own once the writer catches up.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let (item_bytes, offering, offered_raw_len) = {
+                    let slot = disk.parker.lock();
+                    (
+                        slot.item_bytes,
+                        slot.offering_block.is_some(),
+                        slot.offered_blocks.len(),
+                    )
+                };
+                if item_bytes == 0 && !offering && offered_raw_len == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                disk.parker.lock().offered_blocks.len(),
+                0,
+                "parker must retire completed offered_blocks back to 0 after batch {batch} without states_owed"
+            );
+        }
+
+        let (present, _) = disk
+            .manager
+            .contains_many_in(ColdGroup::Kv, &cold)
+            .expect("index not poisoned");
+        assert_eq!(
+            present,
+            vec![true; total_blocks],
+            "all {total_blocks} KV-only blocks must persist on SSD"
+        );
+        assert_eq!(disk.offered_blocks_len(), 0);
+        assert_eq!(
+            disk.drain_runs(),
+            0,
+            "KV-only retirement must not run state-owed plan drains"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn judge_owed_does_not_abandon_state_while_missing_block_is_pending_or_unretired() {
+        let dir = temp_dir("judge-owed-pending-protect");
+        let mut disk = open_unit_disk(&dir, "eeff00112233445566778899aabbccdd");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let id = store
+            .insert(line, DummyState(4096), StateClass::Ordinary)
+            .unwrap()
+            .id;
+
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let cold = crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            disk.fingerprint,
+            line,
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        let fp = disk.fingerprint;
+        let put_block = |manager: &Arc<ColdCacheManager>, i: usize| {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key: cold[i],
+                fingerprint: fp,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(manager.drain(Duration::from_secs(5)));
+        };
+
+        // Land blocks 0 and 1 plus the state blob, leaving block 2 missing.
+        put_block(&disk.manager, 0);
+        put_block(&disk.manager, 1);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), true);
+        disk.due_points(&mut store, Instant::now());
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let _ = disk.take_landings(&mut store);
+            if store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state_key = store.get(id).unwrap().disk().unwrap().key;
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+        assert!(!disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+
+        // Hold the parker so our injected in-flight states stay deterministic
+        // while no cursor owes anything.
+        disk.parker.lock().hold = true;
+        assert!(disk.cursors.is_empty());
+
+        let t0 = Instant::now();
+        let past_give_up = t0 + disk.give_up + Duration::from_secs(5);
+
+        // 1. Missing block in `ParkerItem::Copying`: must NOT start or expire timer.
+        {
+            let mut slot = disk.parker.lock();
+            slot.items.push_back(super::ParkerItem::Copying {
+                id: 1,
+                key: cold[2],
+                bytes: 16,
+            });
+            slot.item_bytes = 16;
+        }
+        disk.judge_owed(&mut store, t0);
+        disk.judge_owed(&mut store, past_give_up);
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+        assert!(store.get(id).unwrap().disk().unwrap().chain_owed);
+        assert!(disk.owed[0].stuck.is_none());
+
+        // 2. Missing block in `offering_block` (with `item_bytes == 0`): must NOT expire.
+        {
+            let mut slot = disk.parker.lock();
+            slot.items.clear();
+            slot.item_bytes = 0;
+            slot.offering_block = Some((cold[2], ColdGroup::Kv));
+        }
+        disk.judge_owed(&mut store, t0);
+        disk.judge_owed(&mut store, past_give_up);
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+        assert!(store.get(id).unwrap().disk().unwrap().chain_owed);
+        assert!(disk.owed[0].stuck.is_none());
+
+        // 3. Missing block in unretired `offered_blocks` while parker queue is
+        //    completely idle (`item_bytes == 0 && offering_block.is_none()`):
+        //    must NOT start or expire abandonment timer.
+        {
+            let mut slot = disk.parker.lock();
+            slot.offering_block = None;
+            let unretired_seq = disk.manager.block_writer_completed_seq() + 1;
+            slot.offered_blocks
+                .push_back((cold[2], ColdGroup::Kv, unretired_seq));
+        }
+        disk.judge_owed(&mut store, t0);
+        disk.judge_owed(&mut store, past_give_up);
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State),
+            "landed state blob must NOT be deleted while missing block is unretired in offered_blocks"
+        );
+        assert!(store.get(id).unwrap().disk().unwrap().chain_owed);
+        assert_eq!(disk.owed.len(), 1);
+        assert!(disk.owed[0].stuck.is_none());
+        assert_eq!(disk.telemetry.refused.load(Ordering::Relaxed), 0);
+
+        // Once block 2 lands and the writer watermark advances past
+        // `unretired_seq`, `judge_owed` settles `chain_owed = false`.
+        put_block(&disk.manager, 2);
+        {
+            let mut slot = disk.parker.lock();
+            slot.prune_offered_blocks(disk.manager.block_writer_completed_seq());
+            slot.hold = false;
+            disk.parker.wake.notify_all();
+        }
+        disk.judge_owed(&mut store, Instant::now());
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "state must become durable once block 2 lands and retires"
+        );
+        assert!(disk.owed.is_empty());
+        assert_eq!(disk.offered_blocks_len(), 0);
+
+        // Keep `hot` used cleanly.
+        let _ = hot;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn judge_owed_paused_cold_writer_preserves_landed_state_past_give_up() {
+        let dir = temp_dir("judge-owed-paused-writer");
+        let mut disk = open_unit_disk(&dir, "ff00112233445566778899aabbccddee");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let id = store
+            .insert(line, DummyState(4096), StateClass::Ordinary)
+            .unwrap()
+            .id;
+
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let cold = crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            disk.fingerprint,
+            line,
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        let fp = disk.fingerprint;
+        for (i, &key) in cold.iter().enumerate().take(2) {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                disk.manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+
+        // Register cursor and land the state blob before pausing the writer.
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), true);
+        disk.due_points(&mut store, Instant::now());
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let _ = disk.take_landings(&mut store);
+            if store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state_key = store.get(id).unwrap().disk().unwrap().key;
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+        assert!(!disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+
+        // Pause the cold writer so it accepts block 2 into its channel without
+        // persisting it yet.
+        let pause = disk.manager.pause_writer_for_test().expect("pause writer");
+        let mut source = FixedBlocks {
+            bytes_per_block: 16,
+        };
+        disk.step_now_inner(&mut store, &mut source);
+        assert!(
+            !disk.owes(1),
+            "cursor must finish queuing block 2 to the parker"
+        );
+
+        // Wait until the parker hands block 2 to `manager.offer` so the parker
+        // queue is completely idle while block 2 sits inside the paused writer.
+        let offer_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < offer_deadline {
+            if disk.parker_item_bytes() == 0
+                && !disk.parker_is_offering()
+                && disk.offered_blocks_len() == 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(disk.parker_item_bytes(), 0);
+        assert!(!disk.parker_is_offering());
+        assert_eq!(disk.offered_blocks_len(), 1);
+        assert!(!disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+
+        // Advance `judge_owed` past the 10-second `give_up` grace period: the
+        // landed state blob must NOT be deleted while block 2 is in the paused
+        // cold writer.
+        let t0 = Instant::now();
+        disk.judge_owed(&mut store, t0);
+        disk.judge_owed(&mut store, t0 + disk.give_up + Duration::from_secs(5));
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State),
+            "landed state blob must NOT be deleted while last KV block is queued in paused writer"
+        );
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "state entry must remain landed and awaiting its chain"
+        );
+        assert_eq!(disk.owed.len(), 1);
+        assert!(disk.owed[0].stuck.is_none());
+
+        // Resume the cold writer and verify block 2 lands, `offered_blocks`
+        // retires back to 0, and `judge_owed` marks `chain_owed = false`.
+        drop(pause);
+        let land_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < land_deadline {
+            if disk.manager.contains_in(&cold[2], ColdGroup::Kv) && disk.offered_blocks_len() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+        assert_eq!(disk.offered_blocks_len(), 0);
+
+        disk.judge_owed(&mut store, Instant::now());
+        assert!(
+            store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "resuming writer must let the state become durable (chain_owed == false)"
+        );
+        assert!(disk.owed.is_empty());
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn open_unit_disk_with_limits(
+        dir: &std::path::Path,
+        ns: &str,
+        quota_bytes: u64,
+        queue_depth: usize,
+    ) -> PrefixDisk<DummyCodec> {
+        let temp_root = dir.join("tmp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(quota_bytes),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(temp_root),
+        };
+        let fp = ColdCacheFingerprint::from_components([ns.as_bytes()]);
+        let tier = crate::disk_tier::open_disk_tier_with_queue_depth(
+            &opts,
+            || {
+                Some(PersistentIdentity {
+                    namespace: ns.to_string(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+            Some(queue_depth),
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut disk = PrefixDisk::open_inner(tier, telemetry, DummyCodec).unwrap();
+        disk.minimum = DummyCodec::BLOCK_ROWS;
+        disk.delay = Duration::ZERO;
+        disk
+    }
+
+    #[test]
+    fn kv_only_write_failure_preserved_across_watermark_retirement_for_drain_and_close() {
+        for check_close in [false, true] {
+            let label = if check_close {
+                "kv-only-fail-preserved-close"
+            } else {
+                "kv-only-fail-preserved-drain"
+            };
+            let dir = temp_dir(label);
+            // Quota (512 B) is smaller than each 2048 B KV block, so every
+            // block write fails deterministically inside the cold writer on all
+            // platforms and storage modes without requiring extra hooks.
+            let ns = if check_close {
+                "11223344556677889900aabbccddeeff"
+            } else {
+                "223344556677889900aabbccddeeff11"
+            };
+            let mut disk = open_unit_disk_with_limits(&dir, ns, 512, 8);
+            let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+            const BLOCKS: usize = 8;
+            let tokens: Vec<u32> = (0..(BLOCKS * DummyCodec::BLOCK_ROWS) as u32).collect();
+            let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); BLOCKS];
+            let line = Lineage {
+                tokens: &tokens,
+                extra_keys: &extra_keys,
+                salt: 0,
+            };
+            let hot = store.compute_chain(line);
+            let ckpt_id = store
+                .insert(line, DummyState(16), StateClass::Checkpoint)
+                .unwrap()
+                .id;
+            let mut source = FixedBlocks {
+                bytes_per_block: 2048,
+            };
+
+            disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+            disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(ckpt_id), false);
+            disk.step_now_inner(&mut store, &mut source);
+            assert!(
+                disk.owed.is_empty(),
+                "KV-only path must keep states_owed false"
+            );
+
+            // Wait for parker to offer all blocks and retire `offered_blocks`
+            // back to 0 via the lock-free writer watermark (without barriers).
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                let (item_bytes, offering, offered_raw_len) = {
+                    let slot = disk.parker.lock();
+                    (
+                        slot.item_bytes,
+                        slot.offering_block.is_some(),
+                        slot.offered_blocks.len(),
+                    )
+                };
+                if item_bytes == 0
+                    && !offering
+                    && offered_raw_len == 0
+                    && disk.manager.stats().write_errors >= BLOCKS as u64
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(disk.offered_blocks_len(), 0);
+            assert_eq!(disk.parker.lock().offered_blocks.len(), 0);
+            assert_eq!(disk.drain_runs(), 0);
+            assert!(
+                disk.manager.stats().write_errors >= BLOCKS as u64,
+                "every oversized KV block write must record a write_error"
+            );
+
+            // Background watermark retirement must NEVER clear the writer's
+            // failure latch before an explicit durability drain or close().
+            if check_close {
+                let closer = disk.closer().upgrade().expect("live closer");
+                let closed_ok = closer.close(Instant::now() + Duration::from_secs(5));
+                assert!(
+                    !closed_ok,
+                    "Closer::close() must still report false after earlier KV-only write failures"
+                );
+            } else {
+                assert!(
+                    !disk.manager.drain(Duration::from_secs(5)),
+                    "explicit durability drain must still report false after earlier KV-only write failures"
+                );
+            }
+
+            drop(disk);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn kv_only_injected_write_failure_preserved_after_subsequent_succeeding_retirements() {
+        for check_close in [false, true] {
+            let label = if check_close {
+                "kv-only-injected-fail-close"
+            } else {
+                "kv-only-injected-fail-drain"
+            };
+            let dir = temp_dir(label);
+            let ns = if check_close {
+                "3344556677889900aabbccddeeff1122"
+            } else {
+                "44556677889900aabbccddeeff112233"
+            };
+            let mut disk = open_unit_disk(&dir, ns);
+            let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+            const FAIL_BLOCKS: usize = 4;
+            const OK_BLOCKS: usize = 48;
+            const TOTAL_BLOCKS: usize = FAIL_BLOCKS + OK_BLOCKS;
+            let tokens: Vec<u32> = (0..(TOTAL_BLOCKS * DummyCodec::BLOCK_ROWS) as u32).collect();
+            let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); TOTAL_BLOCKS];
+            let line = Lineage {
+                tokens: &tokens,
+                extra_keys: &extra_keys,
+                salt: 0,
+            };
+            let hot = store.compute_chain(line);
+            let cold = crate::disk_tier::state_disk::lineage_keys(
+                ColdGroup::Kv,
+                disk.fingerprint,
+                line,
+                DummyCodec::BLOCK_ROWS as u32,
+            );
+            let mut source = FixedBlocks {
+                bytes_per_block: 64,
+            };
+
+            // Inject a writer space failure for the first 4 KV-only blocks.
+            disk.manager.set_space_override_for_test(Some(Box::new(|| {
+                Err("injected KV-only write failure".to_string())
+            })));
+            let fail_rows = FAIL_BLOCKS * DummyCodec::BLOCK_ROWS;
+            let fail_ckpt = store
+                .insert(
+                    Lineage {
+                        tokens: &tokens[..fail_rows],
+                        extra_keys: &extra_keys[..FAIL_BLOCKS],
+                        salt: 0,
+                    },
+                    DummyState(16),
+                    StateClass::Checkpoint,
+                )
+                .unwrap()
+                .id;
+            disk.start_inner(
+                1,
+                &tokens[..fail_rows],
+                &extra_keys[..FAIL_BLOCKS],
+                &hot[..FAIL_BLOCKS],
+                0,
+                DummyCodec::BLOCK_ROWS,
+            );
+            disk.published_with_head_inner(&store, 1, fail_rows, None, Some(fail_ckpt), false);
+            disk.step_now_inner(&mut store, &mut source);
+
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                if disk.parker_item_bytes() == 0
+                    && !disk.parker_is_offering()
+                    && disk.offered_blocks_len() == 0
+                    && disk.manager.stats().write_errors >= FAIL_BLOCKS as u64
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(disk.offered_blocks_len(), 0);
+            assert!(disk.manager.stats().write_errors >= FAIL_BLOCKS as u64);
+
+            // Clear the failure hook and stream 48 succeeding KV-only blocks
+            // so background watermark retirement advances repeatedly across
+            // many clean writes.
+            disk.manager.set_space_override_for_test(None);
+            let ok_ckpt = store
+                .insert(line, DummyState(16), StateClass::Checkpoint)
+                .unwrap()
+                .id;
+            disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+            disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(ok_ckpt), false);
+            disk.step_now_inner(&mut store, &mut source);
+
+            let dl2 = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl2 {
+                let (item_bytes, offering, offered_raw_len) = {
+                    let slot = disk.parker.lock();
+                    (
+                        slot.item_bytes,
+                        slot.offering_block.is_some(),
+                        slot.offered_blocks.len(),
+                    )
+                };
+                if item_bytes == 0 && !offering && offered_raw_len == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(disk.offered_blocks_len(), 0);
+            assert_eq!(disk.parker.lock().offered_blocks.len(), 0);
+            assert_eq!(disk.drain_runs(), 0);
+            let (present, _) = disk
+                .manager
+                .contains_many_in(ColdGroup::Kv, &cold[FAIL_BLOCKS..])
+                .expect("index not poisoned");
+            assert_eq!(
+                present,
+                vec![true; OK_BLOCKS],
+                "all {OK_BLOCKS} subsequent KV-only blocks must persist"
+            );
+
+            // Despite 48 succeeding blocks retiring through the watermark, the
+            // earlier failure latch must remain preserved for drain()/close().
+            if check_close {
+                let closer = disk.closer().upgrade().expect("live closer");
+                let closed_ok = closer.close(Instant::now() + Duration::from_secs(5));
+                assert!(
+                    !closed_ok,
+                    "Closer::close() must still report false after earlier failure + 48 clean retirements"
+                );
+            } else {
+                assert!(
+                    !disk.manager.drain(Duration::from_secs(5)),
+                    "explicit drain() must still report false after earlier failure + 48 clean retirements"
+                );
+            }
+
+            drop(disk);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn kv_only_sustained_channel_saturation_keeps_offered_blocks_bounded() {
+        const QUEUE_DEPTH: usize = 4;
+        const BATCHES: usize = 8;
+        const PER_BATCH: usize = 32;
+        const TOTAL_BLOCKS: usize = BATCHES * PER_BATCH;
+
+        let dir = temp_dir("kv-only-sustained-saturation");
+        let mut disk = open_unit_disk_with_limits(
+            &dir,
+            "556677889900aabbccddeeff11223344",
+            128 << 20,
+            QUEUE_DEPTH,
+        );
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        let tokens: Vec<u32> = (0..(TOTAL_BLOCKS * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); TOTAL_BLOCKS];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let cold = crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            disk.fingerprint,
+            line,
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        let mut source = FixedBlocks {
+            bytes_per_block: 16 * 1024,
+        };
+
+        let mut max_raw_offered = 0usize;
+        let mut max_pruned_offered = 0usize;
+        // Stream 8 back-to-back batches of 32 blocks (256 total >> QUEUE_DEPTH=4)
+        // WITHOUT calling explicit `drain()` between batches.
+        for batch in 0..BATCHES {
+            let end_blocks = (batch + 1) * PER_BATCH;
+            let end_rows = end_blocks * DummyCodec::BLOCK_ROWS;
+            let prefix_line = Lineage {
+                tokens: &tokens[..end_rows],
+                extra_keys: &extra_keys[..end_blocks],
+                salt: 0,
+            };
+            let ckpt_id = store
+                .insert(prefix_line, DummyState(16), StateClass::Checkpoint)
+                .unwrap()
+                .id;
+            disk.start_inner(
+                1,
+                &tokens[..end_rows],
+                &extra_keys[..end_blocks],
+                &hot[..end_blocks],
+                0,
+                DummyCodec::BLOCK_ROWS,
+            );
+            disk.published_with_head_inner(&store, 1, end_rows, None, Some(ckpt_id), false);
+
+            let dl = Instant::now() + Duration::from_secs(10);
+            while disk.owes(1) && Instant::now() < dl {
+                disk.step_now_inner(&mut store, &mut source);
+                let raw_len = disk.parker.lock().offered_blocks.len();
+                max_raw_offered = max_raw_offered.max(raw_len);
+                max_pruned_offered = max_pruned_offered.max(disk.offered_blocks_len());
+                if disk.owes(1) {
+                    std::thread::yield_now();
+                }
+            }
+            assert!(
+                !disk.owes(1),
+                "cursor must finish queuing batch {batch} under sustained saturation"
+            );
+            let raw_len = disk.parker.lock().offered_blocks.len();
+            max_raw_offered = max_raw_offered.max(raw_len);
+            max_pruned_offered = max_pruned_offered.max(disk.offered_blocks_len());
+        }
+
+        // Wait for the writer to catch up (still without calling `drain()`),
+        // sampling `offered_blocks` continuously.
+        let settle = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < settle {
+            let (item_bytes, offering, raw_len) = {
+                let slot = disk.parker.lock();
+                (
+                    slot.item_bytes,
+                    slot.offering_block.is_some(),
+                    slot.offered_blocks.len(),
+                )
+            };
+            max_raw_offered = max_raw_offered.max(raw_len);
+            max_pruned_offered = max_pruned_offered.max(disk.offered_blocks_len());
+            if item_bytes == 0 && !offering && raw_len == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // With lock-free writer watermark pruning, `offered_blocks` is bounded
+        // by at most the writer's in-flight window (`QUEUE_DEPTH + 1`) even
+        // under sustained saturation across 256 blocks without any drain().
+        assert!(
+            max_raw_offered <= QUEUE_DEPTH + 1,
+            "raw offered_blocks len ({max_raw_offered}) exceeded in-flight window ({})",
+            QUEUE_DEPTH + 1
+        );
+        assert!(
+            max_pruned_offered <= QUEUE_DEPTH + 1,
+            "pruned offered_blocks_len ({max_pruned_offered}) exceeded in-flight window ({})",
+            QUEUE_DEPTH + 1
+        );
+        assert_eq!(disk.offered_blocks_len(), 0);
+        assert_eq!(disk.parker.lock().offered_blocks.len(), 0);
+        assert_eq!(disk.drain_runs(), 0);
+
+        let (present, _) = disk
+            .manager
+            .contains_many_in(ColdGroup::Kv, &cold)
+            .expect("index not poisoned");
+        assert_eq!(
+            present,
+            vec![true; TOTAL_BLOCKS],
+            "all {TOTAL_BLOCKS} blocks must persist under sustained saturation"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn reclaim_entry_preserves_state_when_queued_kv_block_survives_unrelated_ssd_removal() {
+        use std::collections::HashSet;
+
+        struct HotToggleBlocks {
+            hot_set: HashSet<u64>,
+        }
+
+        impl Blocks for HotToggleBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn is_hot(&self, hot: u64) -> bool {
+                self.hot_set.contains(&hot)
+            }
+
+            fn block(&mut self, i: usize, hot: u64) -> Option<Vec<ColdLayerBlock>> {
+                if !self.hot_set.contains(&hot) {
+                    return None;
+                }
+                Some(vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }])
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let dir = temp_dir("reclaim-queued-kv-unrelated-removal");
+        let mut disk = open_unit_disk(&dir, "8899aabbccddeeff0011223344556677");
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let id = store
+            .insert(line, DummyState(4096), StateClass::Ordinary)
+            .unwrap()
+            .id;
+
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let cold = crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            disk.fingerprint,
+            line,
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        let fp = disk.fingerprint;
+        // Land blocks 0 and 1 plus one unrelated KV block so we can later
+        // remove the unrelated block to bump the global `removal_epoch`.
+        for (i, &key) in cold.iter().enumerate().take(2) {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key,
+                fingerprint: fp,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                disk.manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let unrelated_tokens = vec![99_001u32, 99_002, 99_003, 99_004];
+        let unrelated_key =
+            ColdCacheKey::chain(ColdGroup::Kv, fp, None, &unrelated_tokens, &[], 0, 0);
+        let unrelated_block = ColdObject::Block(ColdCacheBlock {
+            key: unrelated_key,
+            fingerprint: fp,
+            tokens: unrelated_tokens,
+            layout,
+            layers: vec![ColdLayerBlock {
+                keys: vec![0xAB; 16],
+                values: Vec::new(),
+            }],
+        });
+        assert!(
+            disk.manager
+                .offer(unrelated_block, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+        assert!(disk.manager.contains_in(&unrelated_key, ColdGroup::Kv));
+
+        // Land the state blob on SSD while block 2 is still missing.
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, Some(id), true);
+        disk.due_points(&mut store, Instant::now());
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let _ = disk.take_landings(&mut store);
+            if store
+                .get(id)
+                .and_then(|e| e.disk())
+                .is_some_and(|c| c.landed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let state_key = store.get(id).unwrap().disk().unwrap().key;
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+        assert!(!disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+
+        // Pause the cold writer, queue block 2 into it via the parker, then
+        // release block 2 from the hot GPU pool so it exists ONLY in the paused
+        // cold writer queue (`offered_blocks`).
+        let pause = disk.manager.pause_writer_for_test().expect("pause writer");
+        let mut source = HotToggleBlocks {
+            hot_set: hot.iter().copied().collect(),
+        };
+        disk.step_now_inner(&mut store, &mut source);
+        let offer_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < offer_dl {
+            if disk.parker_item_bytes() == 0
+                && !disk.parker_is_offering()
+                && disk.offered_blocks_len() == 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(disk.offered_blocks_len(), 1);
+        assert!(!disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+
+        // Drop block 2 from the hot GPU source and bump `removal_epoch` by
+        // removing the unrelated SSD object.
+        source.hot_set.remove(&hot[2]);
+        let epoch_before = disk.manager.removal_epoch().expect("removal_epoch");
+        assert!(disk.manager.remove(&unrelated_key));
+        let epoch_after = disk.manager.removal_epoch().expect("removal_epoch");
+        assert!(
+            epoch_after > epoch_before,
+            "removing unrelated SSD object must advance global removal_epoch"
+        );
+
+        // Reclaim MUST treat block 2 as pending (returning `Pending`, NOT
+        // `Erased`) and preserve both the state entry and its landed SSD blob.
+        for need_pages in [false, true] {
+            let outcome =
+                disk.reclaim_entry_with_source(&mut store, &mut source, id, true, need_pages);
+            assert_eq!(
+                outcome,
+                PrefixReclaimOutcome::Pending,
+                "reclaim must return Pending while block 2 is queued in writer even after unrelated SSD removal (need_pages={need_pages})"
+            );
+            assert!(
+                store.get(id).is_some_and(
+                    |e| e.ram().is_some() && e.disk().is_some_and(|c| c.landed && c.chain_owed)
+                ),
+                "reclaim must not drop RAM or erase state while block 2 is queued"
+            );
+            assert!(
+                disk.manager
+                    .contains_in(&state_key, ColdGroup::DFlash2State),
+                "reclaim must not delete landed state blob while block 2 is queued"
+            );
+        }
+
+        // Resume the cold writer: block 2 lands, watermark retires it, and a
+        // subsequent reclaim drops RAM cleanly into a durable disk-only entry.
+        drop(pause);
+        let land_dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < land_dl {
+            if disk.manager.contains_in(&cold[2], ColdGroup::Kv) && disk.offered_blocks_len() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(disk.manager.contains_in(&cold[2], ColdGroup::Kv));
+        assert_eq!(disk.offered_blocks_len(), 0);
+
+        let final_outcome =
+            disk.reclaim_entry_with_source(&mut store, &mut source, id, true, false);
+        assert_eq!(
+            final_outcome,
+            PrefixReclaimOutcome::RamDropped,
+            "reclaim must succeed cleanly once queued block 2 lands"
+        );
+        assert!(
+            store.get(id).is_some_and(
+                |e| e.ram().is_none() && e.disk().is_some_and(|c| c.landed && !c.chain_owed)
+            ),
+            "entry must become durable disk-only after reclaim"
+        );
+        assert!(
+            disk.manager
+                .contains_in(&state_key, ColdGroup::DFlash2State)
         );
 
         drop(disk);

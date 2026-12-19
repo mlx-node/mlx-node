@@ -206,7 +206,8 @@
   cursor: pointer;
 }
 
-.cell :is(button, a:not(.rowLink), input, [role='button']) {
+.cell :is(button, a:not(.rowLink), input, [role='button']),
+.rowLink [data-preview-trigger] {
   position: relative;
   z-index: 1;
 }

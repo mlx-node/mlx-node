@@ -22,6 +22,7 @@ import {
   formatNumber,
   formatTokenSize,
 } from '../../../lib/format';
+import { parseModelDisplay } from '../../../lib/model-display';
 import type { SessionUsage } from '../../../lib/session-usage';
 import { Button } from '../../arc/button/button';
 import { Tooltip } from '../../arc/tooltip/tooltip';
@@ -523,7 +524,7 @@ export function ContextWindow(props: ContextWindowProps): ReactElement {
       <div className={styles.body} aria-busy={props.parts === undefined || undefined}>
         <MotionGate open={false}>
           <CellGrid
-            label={fill(CHAT.history.contextGrid, { model: props.model })}
+            label={fill(CHAT.history.contextGrid, { model: parseModelDisplay(props.model).name })}
             capacity={window}
             segments={segments}
             threshold={

@@ -192,9 +192,17 @@ bool mlx_array_pack_u32_views(const uint32_t* data,
 mlx_array* mlx_array_from_float32(const float* data,
                                   const int64_t* shape,
                                   size_t ndim) {
-  Shape target_shape = make_shape(shape, ndim);
-  auto arr = new array(data, target_shape, mlx::core::float32);
-  return reinterpret_cast<mlx_array*>(arr);
+  try {
+    Shape target_shape = make_shape(shape, ndim);
+    auto arr = new array(data, target_shape, mlx::core::float32);
+    return reinterpret_cast<mlx_array*>(arr);
+  } catch (const std::exception& e) {
+    std::cerr << "[MLX] mlx_array_from_float32: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "[MLX] mlx_array_from_float32: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Create array from bfloat16 raw bytes (uint16 representation)
@@ -202,12 +210,20 @@ mlx_array* mlx_array_from_float32(const float* data,
 mlx_array* mlx_array_from_bfloat16(const uint16_t* data,
                                    const int64_t* shape,
                                    size_t ndim) {
-  Shape target_shape = make_shape(shape, ndim);
-  // bfloat16_t has the same memory layout as uint16_t (just the bits_ field)
-  // so we can safely reinterpret_cast
-  auto bf16_data = reinterpret_cast<const mlx::core::bfloat16_t*>(data);
-  auto arr = new array(bf16_data, target_shape, mlx::core::bfloat16);
-  return reinterpret_cast<mlx_array*>(arr);
+  try {
+    Shape target_shape = make_shape(shape, ndim);
+    // bfloat16_t has the same memory layout as uint16_t (just the bits_ field)
+    // so we can safely reinterpret_cast
+    auto bf16_data = reinterpret_cast<const mlx::core::bfloat16_t*>(data);
+    auto arr = new array(bf16_data, target_shape, mlx::core::bfloat16);
+    return reinterpret_cast<mlx_array*>(arr);
+  } catch (const std::exception& e) {
+    std::cerr << "[MLX] mlx_array_from_bfloat16: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "[MLX] mlx_array_from_bfloat16: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Create array from float16 raw bytes (uint16 representation)
@@ -215,11 +231,19 @@ mlx_array* mlx_array_from_bfloat16(const uint16_t* data,
 mlx_array* mlx_array_from_float16(const uint16_t* data,
                                   const int64_t* shape,
                                   size_t ndim) {
-  Shape target_shape = make_shape(shape, ndim);
-  // float16_t has the same memory layout as uint16_t
-  auto f16_data = reinterpret_cast<const mlx::core::float16_t*>(data);
-  auto arr = new array(f16_data, target_shape, mlx::core::float16);
-  return reinterpret_cast<mlx_array*>(arr);
+  try {
+    Shape target_shape = make_shape(shape, ndim);
+    // float16_t has the same memory layout as uint16_t
+    auto f16_data = reinterpret_cast<const mlx::core::float16_t*>(data);
+    auto arr = new array(f16_data, target_shape, mlx::core::float16);
+    return reinterpret_cast<mlx_array*>(arr);
+  } catch (const std::exception& e) {
+    std::cerr << "[MLX] mlx_array_from_float16: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "[MLX] mlx_array_from_float16: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 // Create array from uint8 raw bytes

@@ -7,12 +7,16 @@
 
 .head {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
 }
 
-.lead {
+.headEnd {
+  align-items: flex-end;
+}
+
+.readouts {
   display: flex;
   min-width: 0;
   flex-wrap: wrap;
@@ -23,7 +27,6 @@
 .state {
   display: flex;
   min-width: 0;
-  align-self: center;
   align-items: center;
 }
 

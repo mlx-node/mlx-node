@@ -58,8 +58,10 @@ export const DECODE_TPS_SQL = 'CASE WHEN decode_tps > 0 AND output_tokens > 1 TH
 const MEASURED = 'prefill_ms > 0 AND prefill_tokens > 0';
 /** The row carries a measured prefill window. */
 export const PREFILL_MEASURED_SQL = MEASURED;
-/** Prefill tokens ÷ prefill window, rated rows only. */
-export const PREFILL_TPS_SQL = `CASE WHEN prefill_ms > 0 AND prefill_tokens >= ${String(PREFILL_MIN_TOKENS)} THEN prefill_tokens * 1000.0 / prefill_ms END`;
+/** Prefill duration used for rate calculation: active GPU `own_prefill_ms` when available, else wall `prefill_ms`. */
+export const PREFILL_RATE_MS_SQL = 'CASE WHEN own_prefill_ms > 0 THEN own_prefill_ms ELSE prefill_ms END';
+/** Prefill tokens ÷ active prefill time, rated rows only. */
+export const PREFILL_TPS_SQL = `CASE WHEN (${PREFILL_RATE_MS_SQL}) > 0 AND prefill_tokens >= ${String(PREFILL_MIN_TOKENS)} THEN prefill_tokens * 1000.0 / (${PREFILL_RATE_MS_SQL}) END`;
 
 const nonNegative = (sql: string): string => `MAX(COALESCE(${sql}, 0), 0)`;
 const PRE = nonNegative('pre_dispatch_ms');

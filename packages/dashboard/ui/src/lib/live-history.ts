@@ -24,6 +24,7 @@ export interface LiveSample {
   work: WorkMs | null;
   memActive: number | null;
   memCache: number | null;
+  memKvPool: number | null;
   inFlight: number | null;
   queued: number | null;
 }
@@ -74,6 +75,7 @@ function samplesOf(snapshot: RuntimeLive): LiveSample[] {
       work: process.work.ms,
       memActive: process.mem.active,
       memCache: process.mem.cache,
+      memKvPool: process.mem.kvPool ?? null,
       inFlight,
       queued,
     });
@@ -89,6 +91,7 @@ function samplesOf(snapshot: RuntimeLive): LiveSample[] {
       work: null,
       memActive: null,
       memCache: null,
+      memKvPool: null,
       inFlight: null,
       queued: null,
     },

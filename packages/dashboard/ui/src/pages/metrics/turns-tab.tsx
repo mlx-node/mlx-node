@@ -29,6 +29,7 @@ import {
   turnPhases,
   type OutcomeFilter,
 } from '../../lib/metrics-view';
+import { parseModelDisplay } from '../../lib/model-display';
 import type { MetricsTurns, TurnRow } from '../../lib/types';
 import { LIVE_REFETCH_FAST_MS, useJson } from '../../lib/use-api';
 import { useMetricsScope, useReportBusy } from './shared';
@@ -145,7 +146,15 @@ export function TurnsTab(): ReactElement {
       flex: true,
       minWidth: 140,
       truncate: true,
-      cell: (row) => <ModelBadge name={row.model} size="sm" fit="width" detail={row.alias} />,
+      cell: (row) => (
+        <ModelBadge
+          name={row.model}
+          size="sm"
+          fit="width"
+          detail={row.alias}
+          to={parseModelDisplay(row.model).preview ? scope.urlWith({ turn: row.traceId }) : undefined}
+        />
+      ),
     },
     {
       id: 'result',

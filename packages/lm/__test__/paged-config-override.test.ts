@@ -271,6 +271,7 @@ describe('PagedConfigOverrideManager persist-paged-cache', () => {
         'deepseek_v41',
         'hy_v4_flash',
         'inkling2',
+        'nemochonk',
         'gemma4',
         'muse_glimmer',
         'lfm2',

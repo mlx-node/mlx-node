@@ -10,6 +10,7 @@ import { BarList } from '../ui/src/components/arc-x/bar-list/bar-list.js';
 import { bandLayout, niceTicks } from '../ui/src/components/arc-x/chart/scale.js';
 import type { ChartPoint, ChartSeries } from '../ui/src/components/arc-x/chart/types.js';
 import { MiniSpark } from '../ui/src/components/arc-x/mini-spark/mini-spark.js';
+import { ModelBadge } from '../ui/src/components/arc-x/model-badge/model-badge.js';
 import { groupedLayout, StackedBarChart } from '../ui/src/components/arc-x/stacked-bar-chart/stacked-bar-chart.js';
 import { spreadLabels, TrendChart } from '../ui/src/components/arc-x/trend-chart/trend-chart.js';
 import { modelSeries, resetModelColors } from '../ui/src/lib/model-colors.js';
@@ -268,5 +269,30 @@ describe('BarList', () => {
     const rules = cssRules('components/arc-x/bar-list/bar-list.module.css');
     expect(cssValue(rules, '.labelText', 'text-overflow', 'base')).toBe('ellipsis');
     expect(cssValue(rules, '.labelText', 'min-width', 'base')).toBe('0');
+  });
+
+  it('lifts preview triggers above the row link and omits competing native title on element labels', () => {
+    const rules = cssRules('components/arc-x/bar-list/bar-list.module.css');
+    expect(cssValue(rules, '.label [data-preview-trigger]', 'position', 'base')).toBe('relative');
+    expect(cssValue(rules, '.label [data-preview-trigger]', 'z-index', 'base')).toBe('1');
+
+    const raw = 'mistralai-nemochonk-nano-95b-a7b-preview';
+    const container = mount(
+      createElement(BarList, {
+        label: 'Most used',
+        unit: 'turns',
+        rows: [
+          {
+            key: raw,
+            label: createElement(ModelBadge, { name: raw, size: 'sm' }),
+            text: 'Nemochonk-nano',
+            value: 12,
+          },
+        ],
+      }),
+    );
+    expect(container.querySelector('li [title]')).toBeNull();
+    expect(container.querySelector('[data-preview-trigger]')).not.toBeNull();
+    expect(container.textContent).toContain('Nemochonk-nano');
   });
 });

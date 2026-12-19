@@ -1053,6 +1053,7 @@ describe('ingestTraces', () => {
       nativeFirstTokenMs: 320.5,
       startToFirstTokenMs: 365.25,
       setupMs: 14.25,
+      prefillOwnMs: 95.25,
       decodeElapsedMs: 1850.5,
       memCacheBytes: 2_500_000_000,
       perfMetrics: true,
@@ -1145,6 +1146,7 @@ describe('ingestTraces', () => {
       nativeFirstTokenMs: Number.NaN,
       startToFirstTokenMs: -0.1,
       setupMs: -5,
+      prefillOwnMs: -5,
       decodeElapsedMs: Number.NaN,
       memCacheBytes: -100,
       perfMetrics: 'yes',
@@ -1168,6 +1170,8 @@ describe('ingestTraces', () => {
       pid: 8888,
       model: 'Qwen4-35B-A3B',
       outcome: 'ok',
+      // Legacy traces lack `prefillOwnMs` and must NOT copy `ttftPartsMs.ownPrefill` into `own_prefill_ms`.
+      ttftPartsMs: { ownPrefill: 120.5, claimWait: 5.2, decode: 18.1, otherPrefill: 2.0 },
     };
     writeFileSync(
       join(dir, '2026-12-14-8888.jsonl'),
@@ -1180,6 +1184,7 @@ describe('ingestTraces', () => {
     expect(good).toMatchObject({
       errorCode: 'E_METAL_OOM-1.2',
       slotReason: 'prefill_order',
+      ownPrefillMs: 95.25,
       preflightMs: 11.25,
       serverPrepMs: 27.5,
       nativeFirstTokenMs: 320.5,
@@ -1223,23 +1228,40 @@ describe('ingestTraces', () => {
       prefixReuseLostTokens: 78_403,
     });
 
-    for (const id of ['trace-perf-bad', 'trace-perf-legacy']) {
-      const row = dash.db.select().from(traces).where(eq(traces.traceId, id)).all()[0];
-      expect(row).toMatchObject({
-        errorCode: null,
-        slotReason: null,
-        preflightMs: null,
-        serverPrepMs: null,
-        nativeFirstTokenMs: null,
-        startToFirstTokenMs: null,
-        setupMs: null,
-        decodeElapsedMs: null,
-        memCacheBytes: null,
-        perfMetrics: null,
-        turnConfigJson: null,
-        perfDetailJson: null,
-      });
-    }
+    const badRow = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-perf-bad')).all()[0];
+    expect(badRow).toMatchObject({
+      errorCode: null,
+      slotReason: null,
+      ownPrefillMs: null,
+      preflightMs: null,
+      serverPrepMs: null,
+      nativeFirstTokenMs: null,
+      startToFirstTokenMs: null,
+      setupMs: null,
+      decodeElapsedMs: null,
+      memCacheBytes: null,
+      perfMetrics: null,
+      turnConfigJson: null,
+      perfDetailJson: null,
+    });
+    const legacyRow = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-perf-legacy')).all()[0];
+    expect(legacyRow).toMatchObject({
+      errorCode: null,
+      slotReason: null,
+      ownPrefillMs: null,
+      preflightMs: null,
+      serverPrepMs: null,
+      nativeFirstTokenMs: null,
+      startToFirstTokenMs: null,
+      setupMs: null,
+      decodeElapsedMs: null,
+      memCacheBytes: null,
+      perfMetrics: null,
+      turnConfigJson: null,
+    });
+    expect(JSON.parse(legacyRow.perfDetailJson!)).toEqual({
+      ttftPartsMs: legacy.ttftPartsMs,
+    });
   });
 
   it('ingests always-on v20 trace columns, topStalls offsetMs, and cheap perfDetail when perfMetrics is absent/false', async () => {

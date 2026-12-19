@@ -785,7 +785,53 @@ describe('TurnTraceModel', () => {
     await drainStart(model);
     const [line] = readTraceLines(dir);
     expect(line).toMatchObject({ outcome: 'ok', stream: true, prefillMs: 250, prefillTokens: 400 });
+    expect('prefillOwnMs' in line!).toBe(false);
     expect('prefillTps' in line!).toBe(false);
+  });
+
+  it('persists prefillOwnMs directly from native TurnProgress independent of ttftPartsMs.ownPrefill', async () => {
+    const model = new TurnTraceModel(
+      streamWith(
+        () => ({ ...FINISHED, prefillOwnMs: 82.5 }),
+        makeFinalEvent({
+          performance: {
+            ttftMs: 260,
+            prefillTokensPerSecond: 1600,
+            decodeTokensPerSecond: 50,
+            ttftPartsMs: { ownPrefill: 190, claimWait: 10, decode: 50, otherPrefill: 10 },
+          },
+        }),
+      ),
+      deps(),
+    );
+    await drainStart(model);
+    const [line] = readTraceLines(dir);
+    expect(line).toMatchObject({
+      outcome: 'ok',
+      prefillMs: 250,
+      prefillOwnMs: 82.5,
+      prefillTokens: 400,
+      ttftPartsMs: { ownPrefill: 190, claimWait: 10, decode: 50, otherPrefill: 10 },
+    });
+
+    // Zero or non-finite prefillOwnMs is omitted even when ttftPartsMs.ownPrefill is present.
+    const zeroModel = new TurnTraceModel(
+      streamWith(
+        () => ({ ...FINISHED, prefillOwnMs: 0 }),
+        makeFinalEvent({
+          performance: {
+            ttftMs: 260,
+            prefillTokensPerSecond: 1600,
+            decodeTokensPerSecond: 50,
+            ttftPartsMs: { ownPrefill: 190, claimWait: 10, decode: 50, otherPrefill: 10 },
+          },
+        }),
+      ),
+      deps(),
+    );
+    await drainStart(zeroModel);
+    const lines = readTraceLines(dir);
+    expect('prefillOwnMs' in lines[1]!).toBe(false);
   });
 
   it('writes no prefill window when native never began a prefill', async () => {

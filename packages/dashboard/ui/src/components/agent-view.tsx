@@ -28,6 +28,7 @@ import {
 import { CHAT, fill } from '../lib/chat-strings';
 import type { AgentLive, HelperProgress, LiveActivity, TurnState } from '../lib/chat-types';
 import { type RowWords, rowWords } from '../lib/helper-words';
+import { parseModelDisplay } from '../lib/model-display';
 import { retryTitleOf } from '../lib/sessions';
 import { useStickToBottom } from '../lib/stick-to-bottom';
 import { toast } from '../lib/toast';
@@ -391,7 +392,7 @@ export function AgentView(props: AgentViewProps): ReactElement {
     return ids.size > 0 ? ids : undefined;
   }, [props.asks, props.attempt]);
   const attemptAt = row.attempts.indexOf(props.attempt);
-  const model = row.entry?.model ?? null;
+  const model = row.entry?.model ? parseModelDisplay(row.entry.model).name : null;
   const line3 = [
     props.runName !== null ? (row.phase !== null ? `${props.runName} › ${row.phase}` : props.runName) : null,
     model,

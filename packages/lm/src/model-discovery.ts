@@ -1,7 +1,7 @@
 /** Shared, native-free discovery of local chat checkpoints. */
 
 import { constants, type Dirent } from 'node:fs';
-import { open, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import type { ChatConfig } from '@mlx-node/core';
@@ -88,9 +88,25 @@ interface DiscoveryMetadata {
   config: unknown;
 }
 
-// Match the native loaders' primary files/shards. A draft or projector
-// SafeTensors file beside a GGUF is not a converted target checkpoint.
-const PRIMARY_SAFETENSORS = /^(?:model|weights)\.safetensors$|^model(?:-|\.safetensors-).+-of-.+\.safetensors$/;
+// Match the native loaders' primary files/shards (including Mistral-native
+// `consolidated*.safetensors`). A draft or projector SafeTensors file beside a
+// GGUF is not a converted target checkpoint.
+function isPrimarySafetensorsName(name: string): boolean {
+  if (name === 'model.safetensors' || name === 'weights.safetensors' || name === 'consolidated.safetensors') {
+    return true;
+  }
+  const suffix = '.safetensors';
+  if (!name.endsWith(suffix)) return false;
+  let prefix: string;
+  if (name.startsWith('model.safetensors-')) prefix = 'model.safetensors-';
+  else if (name.startsWith('model-')) prefix = 'model-';
+  else if (name.startsWith('consolidated.safetensors-')) prefix = 'consolidated.safetensors-';
+  else if (name.startsWith('consolidated-')) prefix = 'consolidated-';
+  else return false;
+  const middle = name.slice(prefix.length, name.length - suffix.length);
+  const of = middle.indexOf('-of-', 1);
+  return of > 0 && of + '-of-'.length < middle.length;
+}
 
 /**
  * The parts of a split GGUF name `STEM-0000K-of-0000N.gguf` (any `.gguf`
@@ -418,9 +434,11 @@ async function hasGgufAssets(modelDir: string, onIoFailure?: (error: unknown) =>
 }
 
 interface ModelFileInventory {
+  files: string[];
   targetGgufs: string[];
   hasGguf: boolean;
   hasPrimarySafetensors: boolean;
+  hasDeadPrimarySafetensors: boolean;
   /** A link named like weights (`.gguf`, `.safetensors`) whose target cannot be reached: a disk that is away. */
   hasDeadWeightLink: boolean;
   /** I/O error encountered while probing `model.safetensors.index.json`, reported without hiding independent GGUFs. */
@@ -476,25 +494,30 @@ async function modelFileInventory(modelDir: string): Promise<ModelFileInventory>
       })
     );
   };
-  const deadPrimarySafetensors = deadWeightLinks.some((name) => PRIMARY_SAFETENSORS.test(name));
-  const primarySafetensors = deadPrimarySafetensors
-    ? []
-    : files.filter((name) => PRIMARY_SAFETENSORS.test(name)).sort();
+  const deadPrimarySafetensors = deadWeightLinks.some(isPrimarySafetensorsName);
+  const primarySafetensors = deadPrimarySafetensors ? [] : files.filter(isPrimarySafetensorsName).sort();
   let hasIndexedSafetensors = false;
   let indexError: unknown;
-  if (primarySafetensors.length === 0 && files.includes('model.safetensors.index.json')) {
+  const indexFileName = files.includes('model.safetensors.index.json')
+    ? 'model.safetensors.index.json'
+    : files.includes('consolidated.safetensors.index.json')
+      ? 'consolidated.safetensors.index.json'
+      : undefined;
+  if (primarySafetensors.length === 0 && indexFileName !== undefined) {
     try {
-      hasIndexedSafetensors = (await resolveIndexedSafetensorsShards(modelDir)) !== null;
+      hasIndexedSafetensors = (await resolveIndexedSafetensorsShards(modelDir, indexFileName)) !== null;
     } catch (err) {
       indexError = err;
     }
   }
   return {
+    files,
     targetGgufs: files
       .filter((name) => name.toLowerCase().endsWith('.gguf') && !isGgufCompanionName(name) && !deadSplitPart(name))
       .sort(),
     hasGguf: files.some((name) => name.toLowerCase().endsWith('.gguf')),
     hasPrimarySafetensors: primarySafetensors.length > 0 || hasIndexedSafetensors,
+    hasDeadPrimarySafetensors: deadPrimarySafetensors,
     hasDeadWeightLink: deadWeightLinks.length > 0,
     ...(indexError !== undefined ? { indexError } : {}),
   };
@@ -509,6 +532,259 @@ function nonEmptyRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const MAX_SAFETENSORS_HEADER_BYTES = 16 * 1024 * 1024;
+const MAX_NEMOCHONK_INDEX_BYTES = 64 * 1024 * 1024;
+const MAX_TEKKEN_JSON_BYTES = 128 * 1024 * 1024;
+const TEKKEN_VALIDATION_CACHE_MAX = 64;
+const tekkenValidationCache = new Map<string, { stamp: string; valid: boolean }>();
+
+function isSafeRelativeShardPath(relPath: string): boolean {
+  if (relPath.length === 0 || relPath.includes('\\') || relPath.includes('\0') || relPath.startsWith('/')) {
+    return false;
+  }
+  if (
+    relPath.length >= 2 &&
+    relPath[1] === ':' &&
+    ((relPath[0]! >= 'a' && relPath[0]! <= 'z') || (relPath[0]! >= 'A' && relPath[0]! <= 'Z'))
+  ) {
+    return false;
+  }
+  for (const segment of relPath.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false;
+  }
+  return true;
+}
+
+const NEMOCHONK_SINGLE_WEIGHT_NAMES = new Set(['consolidated.safetensors', 'model.safetensors', 'weights.safetensors']);
+
+const NEMOCHONK_SPLIT_SHARD_PREFIXES = [
+  'consolidated.safetensors',
+  'consolidated',
+  'model.safetensors',
+  'model',
+] as const;
+
+export interface NemoChonkSplitShard {
+  prefix: string;
+  index: number;
+  total: number;
+  width: number;
+}
+
+export interface NemoChonkSplitShardGroup {
+  prefix: string;
+  total: number;
+  width: number;
+  complete: boolean;
+  /** Matched shard filenames (in shard order `1..=total` when `complete` is true). */
+  files: string[];
+}
+
+function parseAsciiDecimal(text: string): number | null {
+  if (text.length === 0) return null;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x30 || code > 0x39) return null;
+  }
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+export function isNemoChonkSingleWeightName(name: string): boolean {
+  return NEMOCHONK_SINGLE_WEIGHT_NAMES.has(name);
+}
+
+/**
+ * Plain hand-written parser (no regex) for unindexed HF/Mistral split shard names
+ * `<prefix>-<idx>-of-<total>.safetensors`. Verifies `total >= 1`, `1 <= idx <= total`,
+ * and equal zero-padded ASCII digit width for `<idx>` and `<total>`.
+ */
+export function parseNemoChonkSplitShard(name: string): NemoChonkSplitShard | null {
+  const suffix = '.safetensors';
+  if (!name.endsWith(suffix)) return null;
+
+  let prefix: string | undefined;
+  for (const candidate of NEMOCHONK_SPLIT_SHARD_PREFIXES) {
+    if (name.startsWith(`${candidate}-`)) {
+      prefix = candidate;
+      break;
+    }
+  }
+  if (prefix === undefined) return null;
+
+  const middle = name.slice(prefix.length + 1, name.length - suffix.length);
+  const ofIdx = middle.indexOf('-of-');
+  if (ofIdx <= 0) return null;
+
+  const idxStr = middle.slice(0, ofIdx);
+  const totalStr = middle.slice(ofIdx + 4);
+  if (idxStr.length === 0 || idxStr.length !== totalStr.length) return null;
+
+  const index = parseAsciiDecimal(idxStr);
+  const total = parseAsciiDecimal(totalStr);
+  if (index === null || total === null || total < 1 || index < 1 || index > total) return null;
+
+  return { prefix, index, total, width: idxStr.length };
+}
+
+/**
+ * Group numbered split shard filenames by `(prefix, width, total)`.
+ * A group is complete only when every shard `1..=total` is present.
+ */
+export function collectNemoChonkSplitShardGroups(fileNames: readonly string[]): NemoChonkSplitShardGroup[] {
+  const groups = new Map<string, { prefix: string; total: number; width: number; byIndex: Map<number, string> }>();
+  for (const name of fileNames) {
+    const parsed = parseNemoChonkSplitShard(name);
+    if (parsed === null) continue;
+    const key = `${parsed.prefix}\0${parsed.width}\0${parsed.total}`;
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = { prefix: parsed.prefix, total: parsed.total, width: parsed.width, byIndex: new Map() };
+      groups.set(key, group);
+    }
+    group.byIndex.set(parsed.index, name);
+  }
+  const out: NemoChonkSplitShardGroup[] = [];
+  for (const group of groups.values()) {
+    if (group.byIndex.size === group.total) {
+      const ordered: string[] = [];
+      let complete = true;
+      for (let idx = 1; idx <= group.total; idx++) {
+        const fileName = group.byIndex.get(idx);
+        if (fileName === undefined) {
+          complete = false;
+          break;
+        }
+        ordered.push(fileName);
+      }
+      if (complete) {
+        out.push({ prefix: group.prefix, total: group.total, width: group.width, complete: true, files: ordered });
+        continue;
+      }
+    }
+    out.push({
+      prefix: group.prefix,
+      total: group.total,
+      width: group.width,
+      complete: false,
+      files: [...group.byIndex.values()],
+    });
+  }
+  return out;
+}
+
+async function hasEntryOnDisk(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return false;
+    throw error;
+  }
+}
+
+async function hasNonEmptyRegularFile(filePath: string): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    return info.isFile() && info.size > 0;
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return false;
+    throw error;
+  }
+}
+
+/**
+ * Verify `<modelDir>/tekken.json` is a regular, non-empty, valid JSON object
+ * file. Cached by stat stamp so repeated discovery scans do not re-parse a
+ * ~33 MiB vocabulary on every poll. Real I/O errors (e.g. `EACCES`) propagate
+ * to `onEntryFailure`.
+ */
+async function hasValidTekkenJson(modelDir: string): Promise<boolean> {
+  const tekkenPath = join(modelDir, 'tekken.json');
+  let info;
+  try {
+    info = await stat(tekkenPath, { bigint: true });
+  } catch (error) {
+    if (isMissingOrNonFileFsError(error)) return false;
+    throw error;
+  }
+  if (!info.isFile() || info.size <= 0n || info.size > BigInt(MAX_TEKKEN_JSON_BYTES)) return false;
+  const stamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const cached = tekkenValidationCache.get(tekkenPath);
+  if (cached?.stamp === stamp) return cached.valid;
+
+  const raw = await readBoundedRegularFile(tekkenPath, MAX_TEKKEN_JSON_BYTES);
+  let valid = false;
+  if (raw !== null) {
+    try {
+      const parsed: unknown = JSON.parse(raw.toString('utf8'));
+      valid = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+    } catch {
+      valid = false;
+    }
+  }
+  if (tekkenValidationCache.size >= TEKKEN_VALIDATION_CACHE_MAX) tekkenValidationCache.clear();
+  tekkenValidationCache.set(tekkenPath, { stamp, valid });
+  return valid;
+}
+
+/**
+ * Verify a NemoChonk checkpoint holds a complete safetensors weight set
+ * matching native `discover_safetensors_shards` (`models/nemochonk/weights.rs`):
+ * - Whenever `consolidated.safetensors.index.json` or `model.safetensors.index.json`
+ *   exists, parse `weight_map` and require EVERY referenced shard to exist as a
+ *   regular non-empty file (never falling back when an index is present).
+ * - Otherwise (unindexed), require no dangling primary safetensors symlink, and
+ *   either a regular non-empty single weight file (`consolidated.safetensors`,
+ *   `model.safetensors`, `weights.safetensors`) or complete numbered split shard
+ *   set(s) `<prefix>-<idx>-of-<total>.safetensors` where every shard `1..=total`
+ *   exists as a regular non-empty file.
+ */
+async function hasCompleteNemoChonkWeights(modelDir: string, inventory: ModelFileInventory): Promise<boolean> {
+  for (const indexFileName of ['consolidated.safetensors.index.json', 'model.safetensors.index.json'] as const) {
+    const indexPath = join(modelDir, indexFileName);
+    if (!(await hasEntryOnDisk(indexPath))) continue;
+    const raw = await readBoundedRegularFile(indexPath, MAX_NEMOCHONK_INDEX_BYTES);
+    if (raw === null) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString('utf8')) as unknown;
+    } catch {
+      return false;
+    }
+    if (!nonEmptyRecord(parsed) || !nonEmptyRecord(parsed.weight_map)) return false;
+    const uniqueShards = new Set<string>();
+    for (const value of Object.values(parsed.weight_map)) {
+      if (typeof value !== 'string' || !isSafeRelativeShardPath(value)) return false;
+      uniqueShards.add(value);
+    }
+    if (uniqueShards.size === 0) return false;
+    for (const shard of uniqueShards) {
+      if (!(await hasNonEmptyRegularFile(join(modelDir, shard)))) return false;
+    }
+    return true;
+  }
+
+  if (inventory.hasDeadPrimarySafetensors) return false;
+  for (const name of inventory.files) {
+    if (isNemoChonkSingleWeightName(name) && (await hasNonEmptyRegularFile(join(modelDir, name)))) {
+      return true;
+    }
+  }
+  const shardGroups = collectNemoChonkSplitShardGroups(inventory.files);
+  if (shardGroups.length === 0) return false;
+  for (const group of shardGroups) {
+    if (!group.complete) return false;
+    for (const name of group.files) {
+      if (!(await hasNonEmptyRegularFile(join(modelDir, name)))) return false;
+    }
+  }
+  return true;
+}
+
+async function isCompleteNemoChonkCheckpoint(modelDir: string, inventory: ModelFileInventory): Promise<boolean> {
+  if (!(await hasValidTekkenJson(modelDir))) return false;
+  return await hasCompleteNemoChonkWeights(modelDir, inventory);
+}
 const UNSUPPORTED_QWEN4_SAFETENSORS_DTYPES = new Set(['F8_E4M3', 'F8_E5M2']);
 
 function isPleNgramTarget(name: string): boolean {
@@ -835,7 +1111,10 @@ async function resolveShardWithinRoot(canonicalRoot: string, shardPath: string):
  * deduplicate `weight_map` shard filenames, reject malformed entries, missing shards, or any
  * path/symlink escaping `modelDir`, and return the canonical shard paths.
  */
-async function resolveIndexedSafetensorsShards(modelDir: string): Promise<string[] | null> {
+async function resolveIndexedSafetensorsShards(
+  modelDir: string,
+  indexFileName = 'model.safetensors.index.json',
+): Promise<string[] | null> {
   let canonicalRoot: string;
   try {
     canonicalRoot = await realpath(modelDir);
@@ -843,10 +1122,7 @@ async function resolveIndexedSafetensorsShards(modelDir: string): Promise<string
     if (isMissingOrNonFileFsError(error)) return null;
     throw error;
   }
-  const raw = await readBoundedRegularFile(
-    join(modelDir, 'model.safetensors.index.json'),
-    MAX_SAFETENSORS_HEADER_BYTES,
-  );
+  const raw = await readBoundedRegularFile(join(modelDir, indexFileName), MAX_SAFETENSORS_HEADER_BYTES);
   if (raw === null) return null;
   let parsed: unknown;
   try {
@@ -1284,10 +1560,15 @@ async function readDiscoveryMetadata(
 ): Promise<DiscoveryMetadata> {
   try {
     const config = (await readModelConfig(modelPath)) as Record<string, unknown>;
-    const root = positiveInteger(config.max_position_embeddings) ?? positiveInteger(config.model_max_length);
+    const root =
+      positiveInteger(config.max_position_embeddings) ??
+      positiveInteger(config.max_seq_len) ??
+      positiveInteger(config.model_max_length);
     const textConfig = config.text_config;
     const nested = nonEmptyRecord(textConfig)
-      ? (positiveInteger(textConfig.max_position_embeddings) ?? positiveInteger(textConfig.model_max_length))
+      ? (positiveInteger(textConfig.max_position_embeddings) ??
+        positiveInteger(textConfig.max_seq_len) ??
+        positiveInteger(textConfig.model_max_length))
       : undefined;
     const supportsImages =
       familyDataFor(modelType)?.visionConfigKeys?.some((key) => nonEmptyRecord(config[key])) ?? false;
@@ -1832,6 +2113,12 @@ export async function discoverLocalChatModels(
           continue;
         }
         if (decisionConfig && !(await hasClef2Tokenizer(full))) continue;
+      }
+      if (modelType === 'nemochonk') {
+        if (!(await isCompleteNemoChonkCheckpoint(full, inventory))) {
+          if (debug) console.warn(`[mlx] skip ${full}: incomplete nemochonk checkpoint`);
+          continue;
+        }
       }
       await append(
         entry.name,

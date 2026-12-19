@@ -831,3 +831,670 @@ fn pool_blocks_begin_aborts_on_stream_sync_failure() {
         "PoolBlocks::begin must succeed after cache purge/reset"
     );
 }
+
+#[test]
+fn judge_owed_paused_cold_writer_preserves_landed_state_past_give_up() {
+    use mlx_paged_attn::{ColdCacheBlock, ColdObject};
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-prefix-disk-paused-writer-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(64 << 20),
+        persistent: true,
+        cache_dir: Some(dir.join("cache")),
+        temp_root: Some(dir.join("tmp")),
+    };
+    let fp = ColdCacheFingerprint::from_components([b"dummy-paused-writer-test".as_slice()]);
+    let tier = open_disk_tier(
+        &opts,
+        || {
+            Some(PersistentIdentity {
+                namespace: "445566778899aabb445566778899aabb".into(),
+                state: fp,
+                kv: fp,
+            })
+        },
+        16,
+    )
+    .unwrap();
+    let telemetry = Arc::new(DiskTelemetry::default());
+    let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+    disk.minimum = DummyCodec::BLOCK_ROWS;
+    disk.delay = Duration::ZERO;
+
+    let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+    let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+    let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+    let line = Lineage {
+        tokens: &tokens,
+        extra_keys: &extra_keys,
+        salt: 0,
+    };
+    let hot = store.compute_chain(line);
+    let id = store
+        .insert(line, DummyState(4096), StateClass::Ordinary)
+        .unwrap()
+        .id;
+
+    let layout = ColdCacheLayout {
+        block_size: DummyCodec::BLOCK_ROWS as u32,
+        num_layers: 1,
+        num_kv_heads: 1,
+        head_size: 4,
+        cache_dtype: "Float16".to_string(),
+        key_bytes_per_layer: 16,
+        value_bytes_per_layer: 0,
+    };
+    let cold = lineage_keys(ColdGroup::Kv, fp, line, DummyCodec::BLOCK_ROWS as u32);
+    for (i, &key) in cold.iter().enumerate().take(2) {
+        let block = ColdObject::Block(ColdCacheBlock {
+            key,
+            fingerprint: fp,
+            tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS].to_vec(),
+            layout: layout.clone(),
+            layers: vec![ColdLayerBlock {
+                keys: vec![(i as u8).wrapping_add(1); 16],
+                values: Vec::new(),
+            }],
+        });
+        assert!(
+            disk.manager()
+                .offer(block, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(disk.manager().drain(Duration::from_secs(5)));
+
+    // Land the state blob before pausing the cold writer (blocks 0 and 1 are on
+    // SSD, while block 2 has not been uploaded yet).
+    disk.published(&store, 1, tokens.len(), None, Some(id));
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        disk.step_now(&mut store, &mut NoBlocks);
+        if store
+            .get(id)
+            .and_then(|e| e.disk())
+            .is_some_and(|c| c.landed)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state_key = store.get(id).unwrap().disk().unwrap().key;
+    assert!(
+        disk.manager()
+            .contains_in(&state_key, ColdGroup::DFlash2State)
+    );
+    assert!(!disk.manager().contains_in(&cold[2], ColdGroup::Kv));
+
+    // Pause the cold writer so it accepts block 2 into its bounded channel
+    // without persisting it yet.
+    let pause = disk
+        .manager()
+        .pause_writer_for_test()
+        .expect("pause cold writer");
+    let mut blocks = FixedBlocks {
+        bytes_per_block: 16,
+    };
+    disk.start(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+    disk.published(&store, 1, tokens.len(), None, None);
+    assert_eq!(disk.owed_items_for_test(), 3);
+    disk.step_now(&mut store, &mut blocks);
+    assert_eq!(
+        disk.owed_items_for_test(),
+        0,
+        "cursor must hand block 2 to the parker"
+    );
+
+    let offer_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < offer_deadline {
+        if disk.parker_item_bytes() == 0
+            && !disk.parker_is_offering()
+            && disk.offered_blocks_len() == 1
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(disk.parker_item_bytes(), 0);
+    assert!(!disk.parker_is_offering());
+    assert_eq!(disk.offered_blocks_len(), 1);
+    assert!(!disk.manager().contains_in(&cold[2], ColdGroup::Kv));
+
+    // Advance `judge_owed` well past the 10-second `GIVE_UP` grace period: the
+    // landed state blob must NOT be deleted while block 2 is in the paused
+    // cold writer.
+    let t0 = Instant::now();
+    disk.judge_owed_at_for_test(&mut store, t0);
+    disk.judge_owed_at_for_test(
+        &mut store,
+        t0 + mlx_core::disk_tier::prefix_disk::GIVE_UP + Duration::from_secs(5),
+    );
+    assert!(
+        disk.manager()
+            .contains_in(&state_key, ColdGroup::DFlash2State),
+        "landed state blob must NOT be deleted while last KV block is queued in paused writer"
+    );
+    assert!(
+        store
+            .get(id)
+            .and_then(|e| e.disk())
+            .is_some_and(|c| c.landed && c.chain_owed),
+        "state entry must remain landed and awaiting its chain"
+    );
+    assert_eq!(disk.owed_states(), 1);
+
+    // Resume the writer and verify block 2 lands, `offered_blocks` retires to
+    // 0, and `judge_owed` clears `chain_owed = false`.
+    drop(pause);
+    let land_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < land_deadline {
+        if disk.manager().contains_in(&cold[2], ColdGroup::Kv) && disk.offered_blocks_len() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(disk.manager().contains_in(&cold[2], ColdGroup::Kv));
+    assert_eq!(disk.offered_blocks_len(), 0);
+
+    disk.judge_owed_at_for_test(&mut store, Instant::now());
+    assert!(
+        store
+            .get(id)
+            .and_then(|e| e.disk())
+            .is_some_and(|c| c.landed && !c.chain_owed),
+        "resuming writer must let the state become durable (chain_owed == false)"
+    );
+    assert_eq!(disk.owed_states(), 0);
+
+    drop(disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kv_only_write_failure_preserved_across_watermark_retirement() {
+    for check_close in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-prefix-disk-kv-fail-preserve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = DiskTierOptions {
+            cache_disk: CacheDisk::Bytes(64 << 20),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(dir.join("tmp")),
+        };
+        let fp = ColdCacheFingerprint::from_components([b"dummy-kv-fail-preserve".as_slice()]);
+        let tier = open_disk_tier(
+            &opts,
+            || {
+                Some(PersistentIdentity {
+                    namespace: "66778899aabbccdd66778899aabbccdd".into(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+        disk.minimum = DummyCodec::BLOCK_ROWS;
+        disk.delay = Duration::ZERO;
+
+        let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+        const FAIL_BLOCKS: usize = 4;
+        const OK_BLOCKS: usize = 48;
+        const TOTAL_BLOCKS: usize = FAIL_BLOCKS + OK_BLOCKS;
+        let tokens: Vec<u32> = (0..(TOTAL_BLOCKS * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); TOTAL_BLOCKS];
+        let line = Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        };
+        let hot = store.compute_chain(line);
+        let mut blocks = FixedBlocks {
+            bytes_per_block: 64,
+        };
+
+        // Fail the first 4 KV-only writes via injected space error.
+        disk.manager()
+            .set_space_override_for_test(Some(Box::new(|| {
+                Err("injected space failure".to_string())
+            })));
+        let fail_rows = FAIL_BLOCKS * DummyCodec::BLOCK_ROWS;
+        let fail_ckpt = store
+            .insert(
+                Lineage {
+                    tokens: &tokens[..fail_rows],
+                    extra_keys: &extra_keys[..FAIL_BLOCKS],
+                    salt: 0,
+                },
+                DummyState(16),
+                StateClass::Checkpoint,
+            )
+            .unwrap()
+            .id;
+        disk.start(
+            1,
+            &tokens[..fail_rows],
+            &extra_keys[..FAIL_BLOCKS],
+            &hot[..FAIL_BLOCKS],
+            0,
+            DummyCodec::BLOCK_ROWS,
+        );
+        disk.published(&store, 1, fail_rows, None, Some(fail_ckpt));
+        disk.step_now(&mut store, &mut blocks);
+
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if disk.parker_item_bytes() == 0
+                && !disk.parker_is_offering()
+                && disk.offered_blocks_len() == 0
+                && disk.manager().stats().write_errors >= FAIL_BLOCKS as u64
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(disk.offered_blocks_len(), 0);
+        assert!(disk.manager().stats().write_errors >= FAIL_BLOCKS as u64);
+
+        // Clear fault injection and upload 48 clean KV-only blocks so
+        // lock-free retirement runs repeatedly across succeeding writes.
+        disk.manager().set_space_override_for_test(None);
+        let ok_ckpt = store
+            .insert(line, DummyState(16), StateClass::Checkpoint)
+            .unwrap()
+            .id;
+        disk.start(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published(&store, 1, tokens.len(), None, Some(ok_ckpt));
+        disk.step_now(&mut store, &mut blocks);
+
+        let dl2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl2 {
+            if disk.parker_item_bytes() == 0
+                && !disk.parker_is_offering()
+                && disk.offered_blocks_len() == 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(disk.offered_blocks_len(), 0);
+        assert_eq!(disk.drain_runs(), 0);
+
+        if check_close {
+            let closer = disk.closer_for_test().upgrade().expect("live closer");
+            assert!(
+                !closer.close(Instant::now() + Duration::from_secs(5)),
+                "Closer::close() must preserve earlier KV-only write failure after watermark retirement"
+            );
+        } else {
+            assert!(
+                !disk.manager().drain(Duration::from_secs(5)),
+                "explicit durability drain must preserve earlier KV-only write failure after watermark retirement"
+            );
+        }
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn kv_only_sustained_saturation_keeps_offered_blocks_bounded() {
+    let queue_depth = mlx_core::disk_tier::writer_shape(None, 0).0;
+    const BATCHES: usize = 8;
+    const PER_BATCH: usize = 32;
+    const TOTAL_BLOCKS: usize = BATCHES * PER_BATCH;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-prefix-disk-sustained-sat-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(128 << 20),
+        persistent: true,
+        cache_dir: Some(dir.join("cache")),
+        temp_root: Some(dir.join("tmp")),
+    };
+    let fp = ColdCacheFingerprint::from_components([b"dummy-sustained-sat".as_slice()]);
+    let tier = open_disk_tier(
+        &opts,
+        || {
+            Some(PersistentIdentity {
+                namespace: "778899aabbccddeeff00112233445566".into(),
+                state: fp,
+                kv: fp,
+            })
+        },
+        16,
+    )
+    .unwrap();
+    let telemetry = Arc::new(DiskTelemetry::default());
+    let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+    disk.minimum = DummyCodec::BLOCK_ROWS;
+    disk.delay = Duration::ZERO;
+
+    let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+    let tokens: Vec<u32> = (0..(TOTAL_BLOCKS * DummyCodec::BLOCK_ROWS) as u32).collect();
+    let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); TOTAL_BLOCKS];
+    let line = Lineage {
+        tokens: &tokens,
+        extra_keys: &extra_keys,
+        salt: 0,
+    };
+    let hot = store.compute_chain(line);
+    let cold = lineage_keys(ColdGroup::Kv, fp, line, DummyCodec::BLOCK_ROWS as u32);
+    let mut blocks = FixedBlocks {
+        bytes_per_block: 16 * 1024,
+    };
+
+    let mut max_offered = 0usize;
+    for batch in 0..BATCHES {
+        let end_blocks = (batch + 1) * PER_BATCH;
+        let end_rows = end_blocks * DummyCodec::BLOCK_ROWS;
+        let prefix_line = Lineage {
+            tokens: &tokens[..end_rows],
+            extra_keys: &extra_keys[..end_blocks],
+            salt: 0,
+        };
+        let ckpt_id = store
+            .insert(prefix_line, DummyState(16), StateClass::Checkpoint)
+            .unwrap()
+            .id;
+        disk.start(
+            1,
+            &tokens[..end_rows],
+            &extra_keys[..end_blocks],
+            &hot[..end_blocks],
+            0,
+            DummyCodec::BLOCK_ROWS,
+        );
+        disk.published(&store, 1, end_rows, None, Some(ckpt_id));
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        while disk.owed_items_for_test() > 0 && Instant::now() < dl {
+            disk.step_now(&mut store, &mut blocks);
+            max_offered = max_offered.max(disk.offered_blocks_len());
+            if disk.owed_items_for_test() > 0 {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(disk.owed_items_for_test(), 0);
+        max_offered = max_offered.max(disk.offered_blocks_len());
+    }
+
+    let settle = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < settle {
+        max_offered = max_offered.max(disk.offered_blocks_len());
+        if disk.parker_item_bytes() == 0
+            && !disk.parker_is_offering()
+            && disk.offered_blocks_len() == 0
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    assert!(
+        max_offered <= queue_depth + 1,
+        "offered_blocks_len ({max_offered}) must remain bounded by writer window ({})",
+        queue_depth + 1
+    );
+    assert_eq!(disk.offered_blocks_len(), 0);
+    assert_eq!(disk.drain_runs(), 0);
+
+    let (present, _) = disk
+        .manager()
+        .contains_many_in(ColdGroup::Kv, &cold)
+        .expect("index not poisoned");
+    assert_eq!(present, vec![true; TOTAL_BLOCKS]);
+
+    drop(disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reclaim_entry_preserves_state_when_queued_kv_block_survives_unrelated_ssd_removal() {
+    use mlx_core::disk_tier::prefix_disk::PrefixReclaimOutcome;
+    use mlx_paged_attn::{ColdCacheBlock, ColdCacheKey, ColdObject};
+    use std::collections::HashSet;
+
+    struct HotToggleBlocks {
+        hot_set: HashSet<u64>,
+    }
+
+    impl Blocks for HotToggleBlocks {
+        fn begin(&mut self, _: &[u32]) -> bool {
+            true
+        }
+
+        fn is_hot(&self, hot: u64) -> bool {
+            self.hot_set.contains(&hot)
+        }
+
+        fn block(&mut self, i: usize, hot: u64) -> Option<Vec<ColdLayerBlock>> {
+            if !self.hot_set.contains(&hot) {
+                return None;
+            }
+            Some(vec![ColdLayerBlock {
+                keys: vec![(i as u8).wrapping_add(1); 16],
+                values: Vec::new(),
+            }])
+        }
+
+        fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+            let first = layers.first()?;
+            Some(ColdCacheLayout {
+                block_size: DummyCodec::BLOCK_ROWS as u32,
+                num_layers: layers.len() as u32,
+                num_kv_heads: 1,
+                head_size: 4,
+                cache_dtype: "Float16".to_string(),
+                key_bytes_per_layer: first.keys.len(),
+                value_bytes_per_layer: first.values.len(),
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-prefix-disk-reclaim-queued-unrelated-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(64 << 20),
+        persistent: true,
+        cache_dir: Some(dir.join("cache")),
+        temp_root: Some(dir.join("tmp")),
+    };
+    let fp = ColdCacheFingerprint::from_components([b"dummy-reclaim-queued-unrelated".as_slice()]);
+    let tier = open_disk_tier(
+        &opts,
+        || {
+            Some(PersistentIdentity {
+                namespace: "99aabbccddeeff001122334455667788".into(),
+                state: fp,
+                kv: fp,
+            })
+        },
+        16,
+    )
+    .unwrap();
+    let telemetry = Arc::new(DiskTelemetry::default());
+    let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+    disk.minimum = DummyCodec::BLOCK_ROWS;
+    disk.delay = Duration::ZERO;
+
+    let mut store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+    let tokens: Vec<u32> = (0..(3 * DummyCodec::BLOCK_ROWS) as u32).collect();
+    let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 3];
+    let line = Lineage {
+        tokens: &tokens,
+        extra_keys: &extra_keys,
+        salt: 0,
+    };
+    let hot = store.compute_chain(line);
+    let id = store
+        .insert(line, DummyState(4096), StateClass::Ordinary)
+        .unwrap()
+        .id;
+
+    let layout = ColdCacheLayout {
+        block_size: DummyCodec::BLOCK_ROWS as u32,
+        num_layers: 1,
+        num_kv_heads: 1,
+        head_size: 4,
+        cache_dtype: "Float16".to_string(),
+        key_bytes_per_layer: 16,
+        value_bytes_per_layer: 0,
+    };
+    let cold = lineage_keys(ColdGroup::Kv, fp, line, DummyCodec::BLOCK_ROWS as u32);
+    for (i, &key) in cold.iter().enumerate().take(2) {
+        let block = ColdObject::Block(ColdCacheBlock {
+            key,
+            fingerprint: fp,
+            tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS].to_vec(),
+            layout: layout.clone(),
+            layers: vec![ColdLayerBlock {
+                keys: vec![(i as u8).wrapping_add(1); 16],
+                values: Vec::new(),
+            }],
+        });
+        assert!(
+            disk.manager()
+                .offer(block, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let unrelated_tokens = vec![88_001u32, 88_002, 88_003, 88_004];
+    let unrelated_key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &unrelated_tokens, &[], 0, 0);
+    let unrelated_block = ColdObject::Block(ColdCacheBlock {
+        key: unrelated_key,
+        fingerprint: fp,
+        tokens: unrelated_tokens,
+        layout,
+        layers: vec![ColdLayerBlock {
+            keys: vec![0xCD; 16],
+            values: Vec::new(),
+        }],
+    });
+    assert!(
+        disk.manager()
+            .offer(unrelated_block, Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .is_none()
+    );
+    assert!(disk.manager().drain(Duration::from_secs(5)));
+
+    // Land the state blob before pausing the cold writer.
+    disk.published(&store, 1, tokens.len(), None, Some(id));
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        disk.step_now(&mut store, &mut NoBlocks);
+        if store
+            .get(id)
+            .and_then(|e| e.disk())
+            .is_some_and(|c| c.landed)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state_key = store.get(id).unwrap().disk().unwrap().key;
+    assert!(
+        disk.manager()
+            .contains_in(&state_key, ColdGroup::DFlash2State)
+    );
+    assert!(!disk.manager().contains_in(&cold[2], ColdGroup::Kv));
+
+    // Pause the cold writer, queue block 2 into it via the parker, then
+    // release block 2 from the hot GPU pool.
+    let pause = disk
+        .manager()
+        .pause_writer_for_test()
+        .expect("pause writer");
+    let mut blocks = HotToggleBlocks {
+        hot_set: hot.iter().copied().collect(),
+    };
+    disk.start(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+    disk.published(&store, 1, tokens.len(), None, None);
+    disk.step_now(&mut store, &mut blocks);
+    assert_eq!(disk.owed_items_for_test(), 0);
+
+    let offer_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < offer_dl {
+        if disk.parker_item_bytes() == 0
+            && !disk.parker_is_offering()
+            && disk.offered_blocks_len() == 1
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(disk.offered_blocks_len(), 1);
+    assert!(!disk.manager().contains_in(&cold[2], ColdGroup::Kv));
+
+    // Drop block 2 from the hot source and remove an unrelated SSD block to
+    // bump the global removal epoch.
+    blocks.hot_set.remove(&hot[2]);
+    let epoch_before = disk.manager().removal_epoch().expect("removal_epoch");
+    assert!(disk.manager().remove(&unrelated_key));
+    let epoch_after = disk.manager().removal_epoch().expect("removal_epoch");
+    assert!(epoch_after > epoch_before);
+
+    for need_pages in [false, true] {
+        let outcome =
+            disk.reclaim_entry_with_blocks_for_test(&mut store, &mut blocks, id, true, need_pages);
+        assert_eq!(
+            outcome,
+            PrefixReclaimOutcome::Pending,
+            "reclaim must return Pending while block 2 is queued in writer even after unrelated SSD removal"
+        );
+        assert!(store.get(id).is_some_and(
+            |e| e.ram().is_some() && e.disk().is_some_and(|c| c.landed && c.chain_owed)
+        ));
+        assert!(
+            disk.manager()
+                .contains_in(&state_key, ColdGroup::DFlash2State)
+        );
+    }
+
+    // Resume the writer: block 2 lands and reclaim drops RAM cleanly.
+    drop(pause);
+    let land_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < land_dl {
+        if disk.manager().contains_in(&cold[2], ColdGroup::Kv) && disk.offered_blocks_len() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(disk.manager().contains_in(&cold[2], ColdGroup::Kv));
+    assert_eq!(disk.offered_blocks_len(), 0);
+
+    let final_outcome =
+        disk.reclaim_entry_with_blocks_for_test(&mut store, &mut blocks, id, true, false);
+    assert_eq!(final_outcome, PrefixReclaimOutcome::RamDropped);
+    assert!(
+        store.get(id).is_some_and(
+            |e| e.ram().is_none() && e.disk().is_some_and(|c| c.landed && !c.chain_owed)
+        )
+    );
+    assert!(
+        disk.manager()
+            .contains_in(&state_key, ColdGroup::DFlash2State)
+    );
+
+    drop(disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
