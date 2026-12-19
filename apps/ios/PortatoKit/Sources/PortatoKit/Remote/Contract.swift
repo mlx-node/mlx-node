@@ -64,6 +64,9 @@ public enum LinkProblem: Sendable, Equatable {
   case notPaired
   /// The certificate or the identity is not the one from the pairing.
   case identityChanged
+
+  /// A short wait can bring the link back.
+  var canPass: Bool { self == .unreachable || self == .hostOffline }
 }
 
 public enum LinkState: Sendable, Equatable {
