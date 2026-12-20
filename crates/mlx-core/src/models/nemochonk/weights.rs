@@ -913,9 +913,10 @@ struct RoutedExpertScratch {
 }
 
 /// Upload raw host bytes directly into a CUDA device-resident leaf `MxArray`
-/// via the persistent 4-slot pinned staging ring (`sync_after_copy = false`
-/// during weight load so SSD reads overlap with H2D DMA; caller flushes via
-/// [`flush_cuda_upload_stream`] before any GPU eval). Returns `Ok(None)` off
+/// via the persistent 4-slot pinned staging ring. Uses `sync_after_copy = true`
+/// (`cudaEventSynchronize` on the isolated copy stream) so every returned leaf
+/// tensor is immediately visible to MLX's compute stream and any eager/fallback
+/// consumer without risking a cross-stream H2D race. Returns `Ok(None)` off
 /// CUDA, for scalar/tiny `<= 8 B` tensors, or on fallback.
 #[inline]
 fn try_upload_cuda_pooled_bytes(
@@ -933,7 +934,7 @@ fn try_upload_cuda_pooled_bytes(
             shape.as_ptr(),
             shape.len(),
             dtype as i32,
-            false,
+            true,
         )
     };
     if handle.is_null() {
@@ -969,8 +970,8 @@ impl Drop for CudaUploadStagingGuard {
 }
 
 /// Deferred per-block GPU evaluation batch for weight packing, concatenation,
-/// and swizzling so we execute ONE `flush_cuda_upload_stream` + ONE
-/// `MxArray::eval_arrays` per decoder block instead of syncing every projection.
+/// and swizzling so we execute ONE `MxArray::eval_arrays` per decoder block
+/// instead of syncing every projection.
 #[derive(Default)]
 struct WeightEvalBatch {
     arrays: Vec<MxArray>,
