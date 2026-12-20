@@ -10,7 +10,7 @@ function BrandSvg({ brand, size, className }: { brand: Brand; size: number; clas
   const mark = BRAND_PATHS[brand];
   return (
     <svg className={className} viewBox={mark.viewBox} width={size} height={size} fill={mark.fill} aria-hidden>
-      <path d={mark.d} />
+      <path d={mark.d} fillRule={mark.fillRule} />
     </svg>
   );
 }

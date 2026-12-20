@@ -112,6 +112,8 @@ import Testing
     #expect(CommandProgram.brand("GH.exe") == "github")
     #expect(CommandProgram.brand("python3.12") == "python" && CommandProgram.brand("pythonista") == nil)
     #expect(CommandProgram.brand("ls") == nil)
+    #expect(CommandProgram.brand("pwsh.exe") == "powershell" && CommandProgram.brand("powershell") == "powershell")
+    #expect(CommandProgram.brand("WSL.EXE") == "wsl" && CommandProgram.brand("wslg") == "wsl")
   }
 
   @Test func slashText() {

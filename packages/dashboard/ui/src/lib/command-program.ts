@@ -19,7 +19,9 @@ export type CommandBrand =
   | 'oxc'
   | 'bun'
   | 'xcode'
-  | 'python';
+  | 'python'
+  | 'powershell'
+  | 'wsl';
 
 const BRANDS: ReadonlyMap<string, CommandBrand> = new Map<string, CommandBrand>([
   ['gh', 'github'],
@@ -43,6 +45,10 @@ const BRANDS: ReadonlyMap<string, CommandBrand> = new Map<string, CommandBrand>(
   ['xcodebuild', 'xcode'],
   ['xcrun', 'xcode'],
   ['xcode-select', 'xcode'],
+  ['powershell', 'powershell'],
+  ['pwsh', 'powershell'],
+  ['wsl', 'wsl'],
+  ['wslg', 'wsl'],
 ]);
 
 /** Words that run the next word as the program; the dash options right after them are theirs. */
