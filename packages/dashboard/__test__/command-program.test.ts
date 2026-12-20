@@ -24,4 +24,26 @@ describe('command-program brand resolution', () => {
     expect(programBrand(commandProgram('python3.exe -m pytest')!)).toBe('python');
     expect(programBrand('.exe')).toBeNull();
   });
+
+  it('resolves PowerShell 7 and WSL commands, including Windows aliases', () => {
+    expect(programBrand('powershell')).toBe('powershell');
+    expect(programBrand('pwsh')).toBe('powershell');
+    expect(programBrand(commandProgram('pwsh.exe -File setup.ps1')!)).toBe('powershell');
+    expect(programBrand(commandProgram('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile')!)).toBe(
+      'powershell',
+    );
+    expect(programBrand(commandProgram('powershell.exe Get-ChildItem')!)).toBe('powershell');
+    expect(programBrand('POWERSHELL.EXE')).toBe('powershell');
+    expect(programBrand('wsl')).toBe('wsl');
+    expect(programBrand('wslg')).toBe('wsl');
+    expect(programBrand(commandProgram('wsl.exe -d Ubuntu -- bash')!)).toBe('wsl');
+    expect(programBrand(commandProgram('"C:\\Windows\\System32\\wsl.exe" ls')!)).toBe('wsl');
+    expect(programBrand('WSL.EXE')).toBe('wsl');
+    expect(BRAND_PATHS.powershell.fill).toBe('currentColor');
+    expect(BRAND_PATHS.powershell.fillRule).toBe('evenodd');
+    expect(BRAND_PATHS.powershell.d.length).toBeGreaterThan(0);
+    expect(BRAND_PATHS.wsl.fill).toBe('#0078D4');
+    expect(BRAND_PATHS.wsl.fillRule).toBe('evenodd');
+    expect(BRAND_PATHS.wsl.d.length).toBeGreaterThan(0);
+  });
 });

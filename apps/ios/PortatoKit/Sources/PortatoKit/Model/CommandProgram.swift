@@ -43,6 +43,8 @@ public enum CommandProgram {
     case "oxlint", "oxfmt", "oxnode": "oxc"
     case "bun", "bunx": "bun"
     case "xcodebuild", "xcrun", "xcode-select": "xcode"
+    case "powershell", "pwsh": "powershell"
+    case "wsl", "wslg": "wsl"
     default: isPython(name) ? "python" : nil
     }
   }

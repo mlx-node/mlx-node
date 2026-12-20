@@ -181,7 +181,7 @@ struct ActivitySheet: View {
           openTool = OpenTool(id: task.entry)
         } label: {
           HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: task.isMonitor ? "dot.radiowaves.left.and.right" : "terminal").iconColumn(20)
+            Image(systemName: task.isMonitor ? "radar" : "terminal").iconColumn(20)
               .foregroundStyle(Theme.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
               Text(PlainText.oneLine(task.title)).font(.ui(.subheadline, .medium)).lineLimit(2)
