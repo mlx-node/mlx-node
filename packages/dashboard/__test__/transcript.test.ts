@@ -685,6 +685,54 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(toggle.textContent).toContain('1.30 s');
   });
 
+  it('formats a monitor tool row with the radar icon, not the generic wrench', () => {
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, {
+          sessionId: 'child-1',
+          entries: [
+            {
+              kind: 'tool',
+              ts: T0 + 100,
+              id: 't-monitor',
+              name: 'monitor',
+              title: '[monitor] WeChat new messages (freq: 5s)',
+              status: 'completed',
+              input: JSON.stringify({ command: 'wsl -l -v', description: 'WeChat new messages' }),
+              endTs: T0 + 200,
+              task: { id: 'task-mon', kind: 'monitor', label: 'WeChat new messages' },
+            },
+            {
+              kind: 'tool',
+              ts: T0 + 250,
+              id: 't-generic',
+              name: 'search_tool',
+              title: 'web search',
+              status: 'completed',
+              input: JSON.stringify({ query: 'web' }),
+              endTs: T0 + 350,
+            },
+          ],
+          live: false,
+          model: 'qwen3.8-27b',
+          folder: '/work/mlx-node',
+        }),
+      ),
+    );
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(2);
+    const monitorRow = rows.find((row) => (row.textContent ?? '').includes('[monitor] WeChat new messages'))!;
+    expect(monitorRow.querySelector('.lucide-radar')).not.toBeNull();
+    expect(monitorRow.querySelector('.lucide-wrench')).toBeNull();
+    const genericRow = rows.find((row) => (row.textContent ?? '').includes('search_tool'))!;
+    expect(genericRow.querySelector('.lucide-wrench')).not.toBeNull();
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    expect(toggle.querySelector('.lucide-radar')).not.toBeNull();
+    expect(toggle.querySelector('.lucide-wrench')).not.toBeNull();
+  });
+
   it('renders denied web calls as not sent and hides the denial note in TranscriptStream', () => {
     const entries: TranscriptEntry[] = [
       {
@@ -1029,6 +1077,44 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     ) as HTMLButtonElement;
     act(() => readButton.click());
     expect(container.textContent).toContain('{"path":"planner.rs"}');
+  });
+
+  it('Transcript (Sessions Detail) maps a monitor row to radar in the row and the group mark', () => {
+    const entries: TranscriptEntry[] = [
+      { kind: 'user', ts: T0, text: 'Watch WeChat', promptIndex: 0 },
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'm1',
+        name: 'monitor',
+        title: '[monitor] WeChat new messages (freq: 5s)',
+        status: 'completed',
+        input: JSON.stringify({ command: 'wsl -l -v', description: 'WeChat new messages' }),
+        endTs: T0 + 200,
+        task: { id: 'task-m1', kind: 'monitor', label: 'WeChat new messages' },
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 250,
+        id: 'g1',
+        name: 'custom_tool',
+        title: 'Custom action',
+        status: 'completed',
+        input: '{"a":1}',
+        endTs: T0 + 350,
+      },
+      { kind: 'assistant', ts: T0 + 400, text: 'Watching.', endTs: T0 + 500 },
+      { kind: 'turn-end', ts: T0 + 500, stopReason: 'end_turn', elapsedMs: 500 },
+    ];
+    const container = mount(transcript({ entries, turns: [metric(T0)] }));
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.querySelector('.lucide-radar')).not.toBeNull();
+    expect(rows[0]!.querySelector('.lucide-wrench')).toBeNull();
+    expect(rows[1]!.querySelector('.lucide-wrench')).not.toBeNull();
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    expect(toggle.querySelector('.lucide-radar')).not.toBeNull();
+    expect(toggle.querySelector('.lucide-wrench')).not.toBeNull();
   });
 
   it('ended TranscriptStream marks interrupted web and Gmail calls as not finished, not active', () => {

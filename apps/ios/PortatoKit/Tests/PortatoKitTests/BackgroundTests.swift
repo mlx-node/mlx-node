@@ -116,6 +116,19 @@ import Testing
     #expect(CommandProgram.brand("WSL.EXE") == "wsl" && CommandProgram.brand("wslg") == "wsl")
   }
 
+  @Test func monitorToolRowUsesRadar() {
+    #expect(ToolCall.monitorSymbol == "radar")
+    #expect(ToolCall.fallbackSymbol(name: "monitor", isMonitorTask: false) == "radar")
+    #expect(ToolCall.fallbackSymbol(name: "run_terminal_command", isMonitorTask: true) == "radar")
+    #expect(ToolCall.fallbackSymbol(name: "search_tool", isMonitorTask: false) == "wrench.adjustable")
+    let call = ToolCall([
+      "id": "m1", "name": "monitor", "title": "[monitor] WeChat new messages (freq: 5s)", "status": "completed",
+      "task": ["id": "b2", "kind": "monitor", "label": "WeChat new messages"],
+    ])
+    #expect(call.task?.isMonitor == true)
+    #expect(ToolCall.fallbackSymbol(name: call.name, isMonitorTask: call.task?.isMonitor == true) == "radar")
+  }
+
   @Test func slashText() {
     func read(_ text: String, _ mode: ChatMode = .work) -> Slash.Reading { Slash.read(text, mode: mode, names: ["goal", "Fix"]) }
     #expect(read("hello /goal") == .text)
