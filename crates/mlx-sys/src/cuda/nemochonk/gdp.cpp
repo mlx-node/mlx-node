@@ -83,6 +83,7 @@ CUfunction gdp_kernel(cu::Device& device, std::string_view entry) {
       static constexpr const char* kAllEntries[] = {
           "nemochonk_gdp_decode_vsplit4",
           "nemochonk_gdp_decode_lanes_vsplit4",
+          "nemochonk_gdp_decode_lanes_fused",
           "nemochonk_gdp_decode_batch",
           "nemochonk_gdp_verify_deferred",
           "nemochonk_gdp_verify_deferred_lanes",
@@ -172,6 +173,117 @@ inline array align_conv_w(
       : cu::ensure_row_contiguous_aligned<8>(a, s, enc);
 }
 
+inline bool clear_sibling_inputs_if_not_tracer(
+    const std::vector<array>& inputs, std::vector<array>& outputs) {
+  bool any_tracer = false;
+  for (const auto& o : outputs) {
+    if (o.is_tracer()) {
+      any_tracer = true;
+      break;
+    }
+  }
+  if (!any_tracer) {
+    for (auto& o : outputs) {
+      if (&o.inputs() != &inputs) {
+        o.inputs().clear();
+      }
+    }
+  }
+  return any_tracer;
+}
+
+inline bool is_device_resident(const array& a, cu::CommandEncoder& enc) {
+  const auto* cbuf =
+      a.data_shared_ptr() != nullptr
+          ? static_cast<const cu::CudaBuffer*>(a.buffer().ptr())
+          : nullptr;
+  return cbuf != nullptr &&
+      (cbuf->device == enc.device().cuda_device() ||
+       (cbuf->device == -1 && enc.device().concurrent_managed_access()));
+}
+
+inline bool is_dense_gpu_aligned16(
+    const array& raw, const array& dst, bool any_tracer, cu::CommandEncoder& enc) {
+  if (any_tracer || raw.is_tracer()) return false;
+  if (!raw.flags().row_contiguous || raw.offset() != 0 ||
+      raw.shape() != dst.shape() || raw.dtype() != dst.dtype()) {
+    return false;
+  }
+  if (!is_device_resident(raw, enc)) return false;
+  return (reinterpret_cast<uintptr_t>(mlx::core::gpu_ptr<void>(raw)) & 15u) == 0u;
+}
+
+inline bool can_donate_inplace(
+    const array& raw, const array& dst, bool any_tracer, cu::CommandEncoder& enc) {
+  return is_dense_gpu_aligned16(raw, dst, any_tracer, enc) &&
+      mlx::core::is_donatable(raw, dst);
+}
+
+// Accept zero-copy row-strided 2D [T, C_all] or 3D [B, T, C_all] BF16 slices
+// (e.g. fused wqkv_gate_db GEMM output) when every row is 8-byte aligned for uint2 loads.
+inline std::pair<array, uint32_t> prepare_prefill_qkv(
+    const array& raw,
+    uint32_t B,
+    uint32_t T,
+    uint32_t C_all,
+    const Stream& s,
+    cu::CommandEncoder& enc) {
+  if (is_device_resident(raw, enc)) {
+    const uintptr_t ptr =
+        reinterpret_cast<uintptr_t>(mlx::core::gpu_ptr<void>(raw));
+    if ((ptr & 7u) == 0u) {
+      if (raw.ndim() == 2 && raw.strides(1) == 1 &&
+          raw.strides(0) >= static_cast<int64_t>(C_all) &&
+          raw.strides(0) <= static_cast<int64_t>(UINT32_MAX)) {
+        const uint32_t ld = static_cast<uint32_t>(raw.strides(0));
+        if ((ld & 3u) == 0u || T <= 1u) {
+          return {raw, ld};
+        }
+      } else if (raw.ndim() == 3 && raw.strides(2) == 1 &&
+                 raw.strides(1) >= static_cast<int64_t>(C_all) &&
+                 raw.strides(1) <= static_cast<int64_t>(UINT32_MAX) &&
+                 (B <= 1u ||
+                  raw.strides(0) == static_cast<int64_t>(T) * raw.strides(1))) {
+        const uint32_t ld = static_cast<uint32_t>(raw.strides(1));
+        if ((ld & 3u) == 0u || (B <= 1u && T <= 1u)) {
+          return {raw, ld};
+        }
+      }
+    }
+  }
+  return {cu::ensure_row_contiguous_aligned<16>(raw, s, enc), C_all};
+}
+
+// Accept zero-copy row-strided 2D [T, C_db] or 3D [B, T, C_db] BF16/FP32 slices
+// when scalar-aligned (2B for BF16, 4B for FP32).
+inline std::pair<array, uint32_t> prepare_prefill_db(
+    const array& raw,
+    uint32_t B,
+    uint32_t T,
+    uint32_t C_db,
+    const Stream& s,
+    cu::CommandEncoder& enc) {
+  if (is_device_resident(raw, enc)) {
+    const uintptr_t align = (raw.dtype() == mlx::core::float32) ? 4u : 2u;
+    const uintptr_t ptr =
+        reinterpret_cast<uintptr_t>(mlx::core::gpu_ptr<void>(raw));
+    if ((ptr & (align - 1u)) == 0u) {
+      if (raw.ndim() == 2 && raw.strides(1) == 1 &&
+          raw.strides(0) >= static_cast<int64_t>(C_db) &&
+          raw.strides(0) <= static_cast<int64_t>(UINT32_MAX)) {
+        return {raw, static_cast<uint32_t>(raw.strides(0))};
+      } else if (raw.ndim() == 3 && raw.strides(2) == 1 &&
+                 raw.strides(1) >= static_cast<int64_t>(C_db) &&
+                 raw.strides(1) <= static_cast<int64_t>(UINT32_MAX) &&
+                 (B <= 1u ||
+                  raw.strides(0) == static_cast<int64_t>(T) * raw.strides(1))) {
+        return {raw, static_cast<uint32_t>(raw.strides(1))};
+      }
+    }
+  }
+  return {align_bf16_or_f32_scalar(raw, s, enc), C_db};
+}
+
 // Persistent per-(device, stream) workspace for GDP decode/verify/prefill.
 // Stays warm across consecutive prefill chunks and decode steps for CUDA Graph
 // pointer stability and zero per-chunk cudaMallocAsync churn; released cleanly
@@ -182,6 +294,9 @@ struct GdpWorkspace {
 
   size_t cap_o = 0;
   std::optional<array> o_tmp;
+
+  size_t cap_done = 0;
+  std::optional<array> done_cnt;
 
   size_t cap_bth = 0;
   size_t cap_bthn = 0;
@@ -203,6 +318,7 @@ struct GdpWorkspace {
 
   void reset_locked() {
     o_tmp.reset();
+    done_cnt.reset();
     q_hat.reset();
     k_hat.reset();
     v_act.reset();
@@ -211,6 +327,7 @@ struct GdpWorkspace {
     state_ping.reset();
     state_pong.reset();
     cap_o = 0;
+    cap_done = 0;
     cap_bth = 0;
     cap_bthn = 0;
     cap_bh = 0;
@@ -231,6 +348,26 @@ struct GdpWorkspace {
       cap_o = new_cap;
     }
     return *o_tmp;
+  }
+
+  // Zero-initialized once on allocation/growth via cudaMemsetAsync on enc.stream().
+  // Kernels self-reset done_cnt[bh] = 0 on the last arriving split so no per-call
+  // memset is ever needed (CUDA Graph replay safe).
+  array ensure_done_cnt_locked(size_t need_elems, cu::CommandEncoder& enc) {
+    if (!done_cnt || need_elems > cap_done) {
+      const size_t new_cap = bucket(std::max(need_elems, cap_done), 256, 256);
+      auto next = alloc_persistent(
+          {static_cast<int>(new_cap)}, mlx::core::int32, enc);
+      enc.device().make_current();
+      mlx::core::check_cuda_error(
+          "cudaMemsetAsync(gdp done_cnt)",
+          cudaMemsetAsync(
+              mlx::core::gpu_ptr<void>(next), 0, next.nbytes(), enc.stream()));
+      retire(done_cnt, enc);
+      done_cnt.emplace(std::move(next));
+      cap_done = new_cap;
+    }
+    return *done_cnt;
   }
 
   void ensure_prefill_locked(
@@ -328,6 +465,25 @@ inline array borrow_o_tmp(
   return o_tmp;
 }
 
+inline std::pair<array, array> borrow_o_tmp_and_done_cnt(
+    cu::CommandEncoder& enc,
+    const Stream& s,
+    size_t need_o_elems,
+    size_t need_done_elems) {
+  auto& ws = get_gdp_workspace(enc.device().cuda_device(), s.index);
+  array o_tmp(0.0f);
+  array done_cnt(0);
+  {
+    std::lock_guard<std::mutex> lk(ws.mu);
+    o_tmp = ws.ensure_o_tmp_locked(need_o_elems, enc);
+    done_cnt = ws.ensure_done_cnt_locked(need_done_elems, enc);
+    ++ws.use_gen;
+  }
+  enc.add_temporary(o_tmp);
+  enc.add_temporary(done_cnt);
+  return {std::move(o_tmp), std::move(done_cnt)};
+}
+
 inline void dispatch_gdp_gate_norm(
     cu::CommandEncoder& enc,
     const array& o_tmp,
@@ -340,7 +496,7 @@ inline void dispatch_gdp_gate_norm(
     uint32_t total_T,
     uint32_t H,
     uint32_t C_conv,
-    uint32_t C_all,
+    uint32_t ld_qkv,
     float norm_eps,
     uint32_t flags) {
   auto fn = gdp_kernel(enc.device(), "nemochonk_gdp_prefill_gate_norm");
@@ -365,7 +521,7 @@ inline void dispatch_gdp_gate_norm(
   args.append<uint32_t>(total_T);
   args.append<uint32_t>(H);
   args.append<uint32_t>(C_conv);
-  args.append<uint32_t>(C_all);
+  args.append<uint32_t>(ld_qkv);
   args.append<float>(norm_eps);
   args.append<uint32_t>(flags);
   enc.add_kernel_node_raw(
@@ -427,22 +583,56 @@ class GdpDecodeBatchCuda final : public Primitive {
     auto& s = stream();
     auto& enc = cu::get_command_encoder(s);
 
+    const bool any_tracer = clear_sibling_inputs_if_not_tracer(inputs, outputs);
+
     array qkv = cu::ensure_row_contiguous_aligned<16>(inputs[0], s, enc);
     array db = align_bf16_or_f32_scalar(inputs[1], s, enc);
     array cw = align_conv_w(inputs[2], s, enc);
     array alog = cu::ensure_row_contiguous_aligned<4>(inputs[3], s, enc);
     array dtb = cu::ensure_row_contiguous_aligned<4>(inputs[4], s, enc);
     array onw = align_bf16_or_f32_scalar(inputs[5], s, enc);
-    array cin = cu::ensure_row_contiguous_aligned<16>(inputs[6], s, enc);
-    array rin = cu::ensure_row_contiguous_aligned<16>(inputs[7], s, enc);
-
-    for (auto& o : outputs) {
-      o.set_data(cu::malloc_async(o.nbytes(), enc));
-    }
 
     const uint32_t B = static_cast<uint32_t>(qkv.shape(0));
     const uint32_t K = static_cast<uint32_t>(qkv.shape(1));
     const uint32_t C_all = static_cast<uint32_t>(qkv.shape(2));
+    const uint32_t C_db = H_ * (1u + n_H_);
+    const bool use_vsplit4 = (K == 1u && !save_tape_);
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+
+    // conv_state in-place donation is ONLY safe for v_splits == 1 (decode_batch).
+    // NEVER donate conv_state when v_splits == 4 (4 CTAs read same Q/K conv rows concurrently).
+    const array& raw_c = inputs[6];
+    const bool conv_donated =
+        !use_vsplit4 && can_donate_inplace(raw_c, outputs[1], any_tracer, enc);
+    array cin = conv_donated
+        ? raw_c
+        : cu::ensure_row_contiguous_aligned<16>(raw_c, s, enc);
+    if (conv_donated) {
+      outputs[1].copy_shared_buffer(raw_c);
+    } else {
+      outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), enc));
+    }
+
+    // rec_state in-place donation is 100% alias-safe for both v_splits == 4 and v_splits == 1:
+    // each CTA/warp owns strictly disjoint d_v rows loaded into registers before writeback.
+    const array& raw_r = inputs[7];
+    const bool rec_donated =
+        can_donate_inplace(raw_r, outputs[2], any_tracer, enc);
+    array rin = rec_donated
+        ? raw_r
+        : cu::ensure_row_contiguous_aligned<16>(raw_r, s, enc);
+    if (rec_donated) {
+      outputs[2].copy_shared_buffer(raw_r);
+    } else {
+      outputs[2].set_data(cu::malloc_async(outputs[2].nbytes(), enc));
+    }
+
+    if (save_tape_) {
+      outputs[3].set_data(cu::malloc_async(outputs[3].nbytes(), enc));
+      outputs[4].set_data(cu::malloc_async(outputs[4].nbytes(), enc));
+    }
+
     const uint32_t C_conv = static_cast<uint32_t>(cin.shape(2));
 
     uint32_t flags = (1u << 1u) | (1u << 2u) | (1u << 7u);
@@ -452,8 +642,9 @@ class GdpDecodeBatchCuda final : public Primitive {
     if (onw.dtype() == mlx::core::float32) flags |= (1u << 5u);
     if (norm_shared_) flags |= (1u << 6u);
 
-    if (K == 1u && !save_tape_) {
-      array o_tmp = borrow_o_tmp(enc, s, static_cast<size_t>(B) * H_ * 64u);
+    if (use_vsplit4) {
+      auto [o_tmp, done_cnt] = borrow_o_tmp_and_done_cnt(
+          enc, s, static_cast<size_t>(B) * H_ * 64u, static_cast<size_t>(B) * H_);
       auto fn = gdp_kernel(enc.device(), "nemochonk_gdp_decode_vsplit4");
       ensure_smem_carveout(fn, 0);
 
@@ -462,9 +653,12 @@ class GdpDecodeBatchCuda final : public Primitive {
       enc.set_input_array(cw);
       enc.set_input_array(alog);
       enc.set_input_array(dtb);
+      enc.set_input_array(onw);
       enc.set_input_array(cin);
-      enc.set_input_array(rin);
+      if (!rec_donated) enc.set_input_array(rin);
       enc.set_output_array(o_tmp);
+      enc.set_output_array(done_cnt);
+      enc.set_output_array(outputs[0]);
       enc.set_output_array(outputs[1]);
       enc.set_output_array(outputs[2]);
 
@@ -474,9 +668,12 @@ class GdpDecodeBatchCuda final : public Primitive {
       args.append(cw);
       args.append(alog);
       args.append(dtb);
+      args.append(onw);
       args.append(cin);
       args.append(rin);
       args.append(o_tmp);
+      args.append(done_cnt);
+      args.append(outputs[0]);
       args.append(outputs[1]);
       args.append(outputs[2]);
       args.append<uint32_t>(B);
@@ -484,13 +681,12 @@ class GdpDecodeBatchCuda final : public Primitive {
       args.append<uint32_t>(n_H_);
       args.append<uint32_t>(C_conv);
       args.append<uint32_t>(C_all);
+      args.append<uint32_t>(C_db);
       args.append<float>(decay_lower_bound_);
+      args.append<float>(norm_eps_);
       args.append<uint32_t>(flags);
       enc.add_kernel_node_raw(
           fn, dim3(H_ * 4u, B, 1), dim3(128, 1, 1), {}, 0, args.args());
-
-      dispatch_gdp_gate_norm(
-          enc, o_tmp, qkv, onw, outputs[0], B, 1u, 0u, 1u, H_, C_conv, C_all, norm_eps_, flags);
       return;
     }
 
@@ -503,8 +699,8 @@ class GdpDecodeBatchCuda final : public Primitive {
     enc.set_input_array(alog);
     enc.set_input_array(dtb);
     enc.set_input_array(onw);
-    enc.set_input_array(cin);
-    enc.set_input_array(rin);
+    if (!conv_donated) enc.set_input_array(cin);
+    if (!rec_donated) enc.set_input_array(rin);
     enc.set_output_array(outputs[0]);
     enc.set_output_array(outputs[1]);
     enc.set_output_array(outputs[2]);
@@ -538,6 +734,7 @@ class GdpDecodeBatchCuda final : public Primitive {
     args.append<uint32_t>(n_H_);
     args.append<uint32_t>(C_conv);
     args.append<uint32_t>(C_all);
+    args.append<uint32_t>(C_db);
     args.append<float>(decay_lower_bound_);
     args.append<float>(norm_eps_);
     args.append<uint32_t>(flags);
@@ -605,6 +802,8 @@ class GdpDecodeLanesCuda final : public Primitive {
     auto& s = stream();
     auto& enc = cu::get_command_encoder(s);
 
+    const bool any_tracer = clear_sibling_inputs_if_not_tracer(inputs, outputs);
+
     array qkv = cu::ensure_row_contiguous_aligned<16>(inputs[0], s, enc);
     array db = align_bf16_or_f32_scalar(inputs[1], s, enc);
     array cw = align_conv_w(inputs[2], s, enc);
@@ -612,17 +811,43 @@ class GdpDecodeLanesCuda final : public Primitive {
     array dtb = cu::ensure_row_contiguous_aligned<4>(inputs[4], s, enc);
     array onw = align_bf16_or_f32_scalar(inputs[5], s, enc);
 
+    const uint64_t sm_count =
+        static_cast<uint64_t>(device_sm_count(enc.device().cuda_device()));
+    const bool use_fused =
+        static_cast<uint64_t>(H_) * static_cast<uint64_t>(B_) >= sm_count;
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+
     std::vector<array> conv_ins;
     std::vector<array> rec_ins;
+    std::vector<uint8_t> conv_donated(B_, 0u);
+    std::vector<uint8_t> rec_donated(B_, 0u);
     conv_ins.reserve(B_);
     rec_ins.reserve(B_);
     for (uint32_t i = 0u; i < B_; ++i) {
-      conv_ins.push_back(cu::ensure_row_contiguous_aligned<16>(inputs[6u + i], s, enc));
-      rec_ins.push_back(cu::ensure_row_contiguous_aligned<16>(inputs[6u + B_ + i], s, enc));
-    }
+      const array& raw_c = inputs[6u + i];
+      const array& raw_r = inputs[6u + B_ + i];
 
-    for (auto& o : outputs) {
-      o.set_data(cu::malloc_async(o.nbytes(), enc));
+      // conv_state in-place donation is ONLY safe for v_splits == 1 (decode_lanes_fused).
+      // NEVER donate conv_state when v_splits == 4 (4 CTAs read same Q/K conv rows concurrently).
+      if (use_fused && can_donate_inplace(raw_c, outputs[1u + i], any_tracer, enc)) {
+        outputs[1u + i].copy_shared_buffer(raw_c);
+        conv_ins.push_back(raw_c);
+        conv_donated[i] = 1u;
+      } else {
+        conv_ins.push_back(cu::ensure_row_contiguous_aligned<16>(raw_c, s, enc));
+        outputs[1u + i].set_data(cu::malloc_async(outputs[1u + i].nbytes(), enc));
+      }
+
+      // rec_state in-place donation is 100% alias-safe for both fused and v_splits == 4.
+      if (can_donate_inplace(raw_r, outputs[1u + B_ + i], any_tracer, enc)) {
+        outputs[1u + B_ + i].copy_shared_buffer(raw_r);
+        rec_ins.push_back(raw_r);
+        rec_donated[i] = 1u;
+      } else {
+        rec_ins.push_back(cu::ensure_row_contiguous_aligned<16>(raw_r, s, enc));
+        outputs[1u + B_ + i].set_data(cu::malloc_async(outputs[1u + B_ + i].nbytes(), enc));
+      }
     }
 
     const uint32_t C_all = static_cast<uint32_t>(qkv.shape(2));
@@ -634,7 +859,66 @@ class GdpDecodeLanesCuda final : public Primitive {
     if (onw.dtype() == mlx::core::float32) flags |= (1u << 5u);
     if (norm_shared_) flags |= (1u << 6u);
 
-    array o_tmp = borrow_o_tmp(enc, s, static_cast<size_t>(B_) * H_ * 64u);
+    if (use_fused) {
+      auto fn = gdp_kernel(enc.device(), "nemochonk_gdp_decode_lanes_fused");
+      ensure_smem_carveout(fn, 0);
+
+      for (uint32_t b0 = 0u; b0 < B_; b0 += 8u) {
+        const uint32_t L = std::min<uint32_t>(8u, B_ - b0);
+        PtrArray8 conv_in_ptrs{};
+        PtrArray8 rec_in_ptrs{};
+        PtrArray8 conv_out_ptrs{};
+        PtrArray8 rec_out_ptrs{};
+
+        enc.set_input_array(qkv);
+        enc.set_input_array(db);
+        enc.set_input_array(cw);
+        enc.set_input_array(alog);
+        enc.set_input_array(dtb);
+        enc.set_input_array(onw);
+        enc.set_output_array(outputs[0]);
+
+        for (uint32_t li = 0u; li < L; ++li) {
+          const size_t lane = static_cast<size_t>(b0 + li);
+          if (!conv_donated[lane]) enc.set_input_array(conv_ins[lane]);
+          if (!rec_donated[lane]) enc.set_input_array(rec_ins[lane]);
+          enc.set_output_array(outputs[1u + lane]);
+          enc.set_output_array(outputs[1u + B_ + lane]);
+          conv_in_ptrs.p[li] = dev_ptr_u64(conv_ins[lane]);
+          rec_in_ptrs.p[li] = dev_ptr_u64(rec_ins[lane]);
+          conv_out_ptrs.p[li] = dev_ptr_u64(outputs[1u + lane]);
+          rec_out_ptrs.p[li] = dev_ptr_u64(outputs[1u + B_ + lane]);
+        }
+
+        cu::KernelArgs args;
+        args.append(qkv);
+        args.append(db);
+        args.append(cw);
+        args.append(alog);
+        args.append(dtb);
+        args.append(onw);
+        args.append_ptr(&conv_in_ptrs);
+        args.append_ptr(&rec_in_ptrs);
+        args.append(outputs[0]);
+        args.append_ptr(&conv_out_ptrs);
+        args.append_ptr(&rec_out_ptrs);
+        args.append<uint32_t>(L);
+        args.append<uint32_t>(b0);
+        args.append<uint32_t>(H_);
+        args.append<uint32_t>(n_H_);
+        args.append<uint32_t>(C_conv);
+        args.append<uint32_t>(C_all);
+        args.append<float>(decay_lower_bound_);
+        args.append<float>(norm_eps_);
+        args.append<uint32_t>(flags);
+        enc.add_kernel_node_raw(
+            fn, dim3(H_, L, 1), dim3(256, 1, 1), {}, 0, args.args());
+      }
+      return;
+    }
+
+    auto [o_tmp, done_cnt] = borrow_o_tmp_and_done_cnt(
+        enc, s, static_cast<size_t>(B_) * H_ * 64u, static_cast<size_t>(B_) * H_);
     auto fn = gdp_kernel(enc.device(), "nemochonk_gdp_decode_lanes_vsplit4");
     ensure_smem_carveout(fn, 0);
 
@@ -650,12 +934,15 @@ class GdpDecodeLanesCuda final : public Primitive {
       enc.set_input_array(cw);
       enc.set_input_array(alog);
       enc.set_input_array(dtb);
+      enc.set_input_array(onw);
       enc.set_output_array(o_tmp);
+      enc.set_output_array(done_cnt);
+      enc.set_output_array(outputs[0]);
 
       for (uint32_t li = 0u; li < L; ++li) {
         const size_t lane = static_cast<size_t>(b0 + li);
         enc.set_input_array(conv_ins[lane]);
-        enc.set_input_array(rec_ins[lane]);
+        if (!rec_donated[lane]) enc.set_input_array(rec_ins[lane]);
         enc.set_output_array(outputs[1u + lane]);
         enc.set_output_array(outputs[1u + B_ + lane]);
         conv_in_ptrs.p[li] = dev_ptr_u64(conv_ins[lane]);
@@ -670,7 +957,10 @@ class GdpDecodeLanesCuda final : public Primitive {
       args.append(cw);
       args.append(alog);
       args.append(dtb);
+      args.append(onw);
       args.append(o_tmp);
+      args.append(done_cnt);
+      args.append(outputs[0]);
       args.append_ptr(&conv_in_ptrs);
       args.append_ptr(&rec_in_ptrs);
       args.append_ptr(&conv_out_ptrs);
@@ -682,13 +972,11 @@ class GdpDecodeLanesCuda final : public Primitive {
       args.append<uint32_t>(C_conv);
       args.append<uint32_t>(C_all);
       args.append<float>(decay_lower_bound_);
+      args.append<float>(norm_eps_);
       args.append<uint32_t>(flags);
       enc.add_kernel_node_raw(
           fn, dim3(H_ * 4u, L, 1), dim3(128, 1, 1), {}, 0, args.args());
     }
-
-    dispatch_gdp_gate_norm(
-        enc, o_tmp, qkv, onw, outputs[0], B_, 1u, 0u, 1u, H_, C_conv, C_all, norm_eps_, flags);
   }
 
  private:
@@ -1381,7 +1669,8 @@ class GdpPrefillCuda final : public Primitive {
       float norm_eps,
       bool has_conv_in,
       bool has_rec_in,
-      bool norm_shared)
+      bool norm_shared,
+      bool out_2d)
       : Primitive(s),
         H_(H),
         n_H_(n_H),
@@ -1389,7 +1678,8 @@ class GdpPrefillCuda final : public Primitive {
         norm_eps_(norm_eps),
         has_conv_in_(has_conv_in),
         has_rec_in_(has_rec_in),
-        norm_shared_(norm_shared) {}
+        norm_shared_(norm_shared),
+        out_2d_(out_2d) {}
   DEFINE_NAME(GdpPrefillCuda)
 
   bool is_equivalent(const Primitive& other) const override {
@@ -1397,14 +1687,23 @@ class GdpPrefillCuda final : public Primitive {
     const auto& o = static_cast<const GdpPrefillCuda&>(other);
     return H_ == o.H_ && n_H_ == o.n_H_ && decay_lower_bound_ == o.decay_lower_bound_ &&
         norm_eps_ == o.norm_eps_ && has_conv_in_ == o.has_conv_in_ &&
-        has_rec_in_ == o.has_rec_in_ && norm_shared_ == o.norm_shared_;
+        has_rec_in_ == o.has_rec_in_ && norm_shared_ == o.norm_shared_ &&
+        out_2d_ == o.out_2d_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
-    const int B = inputs[0].shape(0);
-    const int T = inputs[0].shape(1);
     const int H = static_cast<int>(H_);
     const int C_conv = static_cast<int>(H_ * (128u + n_H_ * 128u + n_H_ * 64u));
+    if (out_2d_) {
+      const int T = inputs[0].shape(0);
+      return {
+          Shape{T, H * 64},
+          Shape{3, C_conv},
+          Shape{H, 64, 128},
+      };
+    }
+    const int B = inputs[0].shape(0);
+    const int T = inputs[0].shape(1);
     return {
         Shape{B, T, H * 64},
         Shape{B, 3, C_conv},
@@ -1420,31 +1719,73 @@ class GdpPrefillCuda final : public Primitive {
     auto& s = stream();
     auto& enc = cu::get_command_encoder(s);
 
-    array qkv = cu::ensure_row_contiguous_aligned<16>(inputs[0], s, enc);
-    array db = align_bf16_or_f32_scalar(inputs[1], s, enc);
+    const bool any_tracer = clear_sibling_inputs_if_not_tracer(inputs, outputs);
+
+    const uint32_t B = out_2d_ ? 1u : static_cast<uint32_t>(inputs[0].shape(0));
+    const uint32_t T = out_2d_
+        ? static_cast<uint32_t>(inputs[0].shape(0))
+        : static_cast<uint32_t>(inputs[0].shape(1));
+    const uint32_t C_all = static_cast<uint32_t>(
+        out_2d_ ? inputs[0].shape(1) : inputs[0].shape(2));
+    const uint32_t C_conv = H_ * (128u + n_H_ * 128u + n_H_ * 64u);
+    const uint32_t C_db = H_ * (1u + n_H_);
+
+    auto [qkv, ld_qkv] = prepare_prefill_qkv(inputs[0], B, T, C_all, s, enc);
+    auto [db, ld_db] = prepare_prefill_db(inputs[1], B, T, C_db, s, enc);
     array cw = align_conv_w(inputs[2], s, enc);
     array alog = cu::ensure_row_contiguous_aligned<4>(inputs[3], s, enc);
     array dtb = cu::ensure_row_contiguous_aligned<4>(inputs[4], s, enc);
     array onw = align_bf16_or_f32_scalar(inputs[5], s, enc);
 
+    const uint32_t chunk_cap = (T >= 32u)
+        ? std::min<uint32_t>(T, std::max<uint32_t>(512u, 2048u / std::max<uint32_t>(1u, B)))
+        : T;
+    const uint32_t num_chunks = (T >= 32u) ? ((T + chunk_cap - 1u) / chunk_cap) : 1u;
+
+    // conv_state donation is safe ONLY when no two CTAs concurrently read conv_state_in
+    // and write conv_state_out:
+    //   - T == 1: decode_vsplit4 (v_splits == 4) -> NEVER donate conv_state
+    //   - 2 <= T < 32: decode_batch (v_splits == 1) -> safe
+    //   - T >= 32: safe when single 32-token prep tile (T == 32) or multi-chunk
+    //     (chunk 0 reads conv_state_in while last chunk writes conv_state_out at t0 >= 512).
+    const bool allow_conv_donate =
+        has_conv_in_ &&
+        ((T >= 2u && T < 32u) || (T >= 32u && (T <= 32u || num_chunks > 1u)));
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+
     size_t next_idx = 6u;
     std::optional<array> cin;
     std::optional<array> rin;
+    bool conv_donated = false;
+    bool rec_donated = false;
     if (has_conv_in_) {
-      cin.emplace(cu::ensure_row_contiguous_aligned<16>(inputs[next_idx++], s, enc));
+      const array& raw_c = inputs[next_idx++];
+      if (allow_conv_donate && can_donate_inplace(raw_c, outputs[1], any_tracer, enc)) {
+        outputs[1].copy_shared_buffer(raw_c);
+        cin.emplace(raw_c);
+        conv_donated = true;
+      } else {
+        cin.emplace(cu::ensure_row_contiguous_aligned<16>(raw_c, s, enc));
+        outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), enc));
+      }
+    } else {
+      outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), enc));
     }
     if (has_rec_in_) {
-      rin.emplace(cu::ensure_row_contiguous_aligned<16>(inputs[next_idx++], s, enc));
+      const array& raw_r = inputs[next_idx++];
+      // rec_state in-place donation is 100% alias-safe across T == 1, short-T, and long-T.
+      if (can_donate_inplace(raw_r, outputs[2], any_tracer, enc)) {
+        outputs[2].copy_shared_buffer(raw_r);
+        rin.emplace(raw_r);
+        rec_donated = true;
+      } else {
+        rin.emplace(cu::ensure_row_contiguous_aligned<16>(raw_r, s, enc));
+        outputs[2].set_data(cu::malloc_async(outputs[2].nbytes(), enc));
+      }
+    } else {
+      outputs[2].set_data(cu::malloc_async(outputs[2].nbytes(), enc));
     }
-
-    for (auto& o : outputs) {
-      o.set_data(cu::malloc_async(o.nbytes(), enc));
-    }
-
-    const uint32_t B = static_cast<uint32_t>(qkv.shape(0));
-    const uint32_t T = static_cast<uint32_t>(qkv.shape(1));
-    const uint32_t C_all = static_cast<uint32_t>(qkv.shape(2));
-    const uint32_t C_conv = H_ * (128u + n_H_ * 128u + n_H_ * 64u);
 
     // Fast exact FP32 path for short sequences T < 32 (zero prefill scratch DRAM).
     if (T < 32u) {
@@ -1457,7 +1798,8 @@ class GdpPrefillCuda final : public Primitive {
       if (norm_shared_) flags |= (1u << 6u);
 
       if (T == 1u) {
-        array o_tmp = borrow_o_tmp(enc, s, static_cast<size_t>(B) * H_ * 64u);
+        auto [o_tmp, done_cnt] = borrow_o_tmp_and_done_cnt(
+            enc, s, static_cast<size_t>(B) * H_ * 64u, static_cast<size_t>(B) * H_);
         auto fn = gdp_kernel(enc.device(), "nemochonk_gdp_decode_vsplit4");
         ensure_smem_carveout(fn, 0);
 
@@ -1466,9 +1808,12 @@ class GdpPrefillCuda final : public Primitive {
         enc.set_input_array(cw);
         enc.set_input_array(alog);
         enc.set_input_array(dtb);
+        enc.set_input_array(onw);
         if (has_conv_in_) enc.set_input_array(*cin);
-        if (has_rec_in_) enc.set_input_array(*rin);
+        if (has_rec_in_ && !rec_donated) enc.set_input_array(*rin);
         enc.set_output_array(o_tmp);
+        enc.set_output_array(done_cnt);
+        enc.set_output_array(outputs[0]);
         enc.set_output_array(outputs[1]);
         enc.set_output_array(outputs[2]);
 
@@ -1478,23 +1823,25 @@ class GdpPrefillCuda final : public Primitive {
         args.append(cw);
         args.append(alog);
         args.append(dtb);
+        args.append(onw);
         if (has_conv_in_) args.append(*cin); else args.append<CUdeviceptr>(0);
         if (has_rec_in_) args.append(*rin); else args.append<CUdeviceptr>(0);
         args.append(o_tmp);
+        args.append(done_cnt);
+        args.append(outputs[0]);
         args.append(outputs[1]);
         args.append(outputs[2]);
         args.append<uint32_t>(B);
         args.append<uint32_t>(H_);
         args.append<uint32_t>(n_H_);
         args.append<uint32_t>(C_conv);
-        args.append<uint32_t>(C_all);
+        args.append<uint32_t>(ld_qkv);
+        args.append<uint32_t>(ld_db);
         args.append<float>(decay_lower_bound_);
+        args.append<float>(norm_eps_);
         args.append<uint32_t>(flags);
         enc.add_kernel_node_raw(
             fn, dim3(H_ * 4u, B, 1), dim3(128, 1, 1), {}, 0, args.args());
-
-        dispatch_gdp_gate_norm(
-            enc, o_tmp, qkv, onw, outputs[0], B, 1u, 0u, 1u, H_, C_conv, C_all, norm_eps_, flags);
         return;
       }
 
@@ -1507,8 +1854,8 @@ class GdpPrefillCuda final : public Primitive {
       enc.set_input_array(alog);
       enc.set_input_array(dtb);
       enc.set_input_array(onw);
-      if (has_conv_in_) enc.set_input_array(*cin);
-      if (has_rec_in_) enc.set_input_array(*rin);
+      if (has_conv_in_ && !conv_donated) enc.set_input_array(*cin);
+      if (has_rec_in_ && !rec_donated) enc.set_input_array(*rin);
       enc.set_output_array(outputs[0]);
       enc.set_output_array(outputs[1]);
       enc.set_output_array(outputs[2]);
@@ -1532,7 +1879,8 @@ class GdpPrefillCuda final : public Primitive {
       args.append<uint32_t>(H_);
       args.append<uint32_t>(n_H_);
       args.append<uint32_t>(C_conv);
-      args.append<uint32_t>(C_all);
+      args.append<uint32_t>(ld_qkv);
+      args.append<uint32_t>(ld_db);
       args.append<float>(decay_lower_bound_);
       args.append<float>(norm_eps_);
       args.append<uint32_t>(flags);
@@ -1542,11 +1890,8 @@ class GdpPrefillCuda final : public Primitive {
 
     // Long-T path (T >= 32): chunked Tensor Core WY scan (n_H == 3 && decay_lb <= 0)
     // or v_splits = 4 register-resident scan fallback.
-    const uint32_t chunk_cap =
-        std::min<uint32_t>(T, std::max<uint32_t>(512u, 2048u / std::max<uint32_t>(1u, B)));
     const bool use_wy_tc = (n_H_ == 3u && decay_lower_bound_ <= 0.0f &&
                             enc.device().compute_capability_major() >= 8);
-    const uint32_t num_chunks = (T + chunk_cap - 1u) / chunk_cap;
 
     const size_t need_bth = static_cast<size_t>(B) * chunk_cap * H_;
     const size_t need_bthn = need_bth * n_H_;
@@ -1622,7 +1967,10 @@ class GdpPrefillCuda final : public Primitive {
         enc.set_input_array(cw);
         enc.set_input_array(alog);
         enc.set_input_array(dtb);
-        if (has_conv_in_) enc.set_input_array(*cin);
+        // Only chunk 0 reads conv_state_in (subsequent chunks start at t0 >= 512 >= 3).
+        if (is_first && has_conv_in_ && !(is_last && conv_donated)) {
+          enc.set_input_array(*cin);
+        }
         enc.set_output_array(q_hat);
         enc.set_output_array(k_hat);
         enc.set_output_array(v_act);
@@ -1636,7 +1984,7 @@ class GdpPrefillCuda final : public Primitive {
         args.append(cw);
         args.append(alog);
         args.append(dtb);
-        if (has_conv_in_) args.append(*cin); else args.append<CUdeviceptr>(0);
+        if (is_first && has_conv_in_) args.append(*cin); else args.append<CUdeviceptr>(0);
         args.append(q_hat);
         args.append(k_hat);
         args.append(v_act);
@@ -1650,7 +1998,8 @@ class GdpPrefillCuda final : public Primitive {
         args.append<uint32_t>(H_);
         args.append<uint32_t>(n_H_);
         args.append<uint32_t>(C_conv);
-        args.append<uint32_t>(C_all);
+        args.append<uint32_t>(ld_qkv);
+        args.append<uint32_t>(ld_db);
         args.append<float>(decay_lower_bound_);
         args.append<uint32_t>(chunk_flags);
         enc.add_kernel_node_raw(
@@ -1679,7 +2028,7 @@ class GdpPrefillCuda final : public Primitive {
         if (scan_in_ptr) {
           if (!is_first) {
             enc.set_output_array(*scan_in_ptr);
-          } else {
+          } else if (!(is_last && rec_donated)) {
             enc.set_input_array(*scan_in_ptr);
           }
         }
@@ -1708,7 +2057,7 @@ class GdpPrefillCuda final : public Primitive {
 
       // Dispatch 3: Mamba2 output gate + per-head RMSNorm epilogue
       dispatch_gdp_gate_norm(
-          enc, o_tmp, qkv, onw, outputs[0], B, tc, t0, T, H_, C_conv, C_all,
+          enc, o_tmp, qkv, onw, outputs[0], B, tc, t0, T, H_, C_conv, ld_qkv,
           norm_eps_, chunk_flags);
       t0 += tc;
     }
@@ -1722,6 +2071,7 @@ class GdpPrefillCuda final : public Primitive {
   bool has_conv_in_;
   bool has_rec_in_;
   bool norm_shared_;
+  bool out_2d_;
 };
 
 }  // namespace
@@ -2022,8 +2372,8 @@ bool gdp_prefill(
         !std::isfinite(decay_lower_bound) || !std::isfinite(norm_eps) || norm_eps < 0.0f) {
       return false;
     }
-    auto qkv_a = *reinterpret_cast<array*>(qkv_gate);
-    auto db_a = *reinterpret_cast<array*>(decay_beta);
+    const auto& qkv_a = *reinterpret_cast<array*>(qkv_gate);
+    const auto& db_a = *reinterpret_cast<array*>(decay_beta);
     const auto& cw_a = *reinterpret_cast<array*>(conv_w);
     const auto& alog_a = *reinterpret_cast<array*>(a_log);
     const auto& dt_a = *reinterpret_cast<array*>(dt_bias);
@@ -2036,28 +2386,29 @@ bool gdp_prefill(
     }
 
     const bool was_2d = (qkv_a.ndim() == 2);
-    if (was_2d) {
-      qkv_a = mlx::core::reshape(qkv_a, {1, qkv_a.shape(0), qkv_a.shape(1)});
-    } else if (qkv_a.ndim() != 3) {
-      return false;
-    }
-    if (db_a.ndim() == 2) {
-      db_a = mlx::core::reshape(db_a, {1, db_a.shape(0), db_a.shape(1)});
-    } else if (db_a.ndim() != 3) {
+    if (!was_2d && qkv_a.ndim() != 3) {
       return false;
     }
 
-    const int B = qkv_a.shape(0);
-    const int T = qkv_a.shape(1);
+    const int B = was_2d ? 1 : qkv_a.shape(0);
+    const int T = was_2d ? qkv_a.shape(0) : qkv_a.shape(1);
+    const int qkv_C = was_2d ? qkv_a.shape(1) : qkv_a.shape(2);
     const int H = static_cast<int>(alog_a.size());
     const int n_H = static_cast<int>(num_householder);
     const int C_conv = H * (128 + n_H * 128 + n_H * 64);
     const int C_all = C_conv + H * 64;
+    const int C_db = H * (1 + n_H);
 
-    if (B < 1 || T < 1 || H < 1 || qkv_a.shape(2) != C_all ||
-        db_a.shape(0) != B || db_a.shape(1) != T || db_a.shape(2) != H * (1 + n_H) ||
+    if (B < 1 || T < 1 || H < 1 || qkv_C != C_all ||
         cw_a.size() != static_cast<size_t>(C_conv) * 4u ||
         dt_a.size() != static_cast<size_t>(H)) {
+      return false;
+    }
+    if (db_a.ndim() == 2) {
+      if (B != 1 || db_a.shape(0) != T || db_a.shape(1) != C_db) return false;
+    } else if (db_a.ndim() == 3) {
+      if (db_a.shape(0) != B || db_a.shape(1) != T || db_a.shape(2) != C_db) return false;
+    } else {
       return false;
     }
     const bool norm_shared = (nw_a.size() == 64u);
@@ -2070,11 +2421,22 @@ bool gdp_prefill(
     if (has_conv_in) {
       auto cin = *reinterpret_cast<array*>(conv_state_in);
       if (cin.dtype() != mlx::core::bfloat16) return false;
-      if (cin.ndim() == 2 && B == 1 && cin.shape(0) == 3 && cin.shape(1) == C_conv) {
-        cin = mlx::core::reshape(cin, {1, 3, C_conv});
-      } else if (cin.ndim() != 3 || cin.shape(0) != B || cin.shape(1) != 3 ||
-                 cin.shape(2) != C_conv) {
-        return false;
+      if (was_2d) {
+        if (cin.ndim() == 2 && cin.shape(0) == 3 && cin.shape(1) == C_conv) {
+          // Keep direct 2D array for zero-reshape in-place donation.
+        } else if (cin.ndim() == 3 && cin.shape(0) == 1 && cin.shape(1) == 3 &&
+                   cin.shape(2) == C_conv) {
+          cin = mlx::core::reshape(cin, {3, C_conv});
+        } else {
+          return false;
+        }
+      } else {
+        if (cin.ndim() == 2 && B == 1 && cin.shape(0) == 3 && cin.shape(1) == C_conv) {
+          cin = mlx::core::reshape(cin, {1, 3, C_conv});
+        } else if (cin.ndim() != 3 || cin.shape(0) != B || cin.shape(1) != 3 ||
+                   cin.shape(2) != C_conv) {
+          return false;
+        }
       }
       in.push_back(std::move(cin));
     }
@@ -2082,12 +2444,24 @@ bool gdp_prefill(
     if (has_rec_in) {
       auto rin = *reinterpret_cast<array*>(rec_state_in);
       if (rin.dtype() != mlx::core::float32) return false;
-      if (rin.ndim() == 3 && B == 1 && rin.shape(0) == H && rin.shape(1) == 64 &&
-          rin.shape(2) == 128) {
-        rin = mlx::core::reshape(rin, {1, H, 64, 128});
-      } else if (rin.ndim() != 4 || rin.shape(0) != B || rin.shape(1) != H ||
-                 rin.shape(2) != 64 || rin.shape(3) != 128) {
-        return false;
+      if (was_2d) {
+        if (rin.ndim() == 3 && rin.shape(0) == H && rin.shape(1) == 64 &&
+            rin.shape(2) == 128) {
+          // Keep direct 3D array for zero-reshape in-place donation.
+        } else if (rin.ndim() == 4 && rin.shape(0) == 1 && rin.shape(1) == H &&
+                   rin.shape(2) == 64 && rin.shape(3) == 128) {
+          rin = mlx::core::reshape(rin, {H, 64, 128});
+        } else {
+          return false;
+        }
+      } else {
+        if (rin.ndim() == 3 && B == 1 && rin.shape(0) == H && rin.shape(1) == 64 &&
+            rin.shape(2) == 128) {
+          rin = mlx::core::reshape(rin, {1, H, 64, 128});
+        } else if (rin.ndim() != 4 || rin.shape(0) != B || rin.shape(1) != H ||
+                   rin.shape(2) != 64 || rin.shape(3) != 128) {
+          return false;
+        }
       }
       in.push_back(std::move(rin));
     }
@@ -2095,18 +2469,18 @@ bool gdp_prefill(
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto prim = std::make_shared<GdpPrefillCuda>(
         stream, static_cast<uint32_t>(H), num_householder,
-        decay_lower_bound, norm_eps, has_conv_in, has_rec_in, norm_shared);
+        decay_lower_bound, norm_eps, has_conv_in, has_rec_in, norm_shared, was_2d);
+    std::vector<Shape> out_shapes = was_2d
+        ? std::vector<Shape>{Shape{T, H * 64}, Shape{3, C_conv}, Shape{H, 64, 128}}
+        : std::vector<Shape>{Shape{B, T, H * 64}, Shape{B, 3, C_conv}, Shape{B, H, 64, 128}};
     auto res = array::make_arrays(
-        {Shape{B, T, H * 64}, Shape{B, 3, C_conv}, Shape{B, H, 64, 128}},
+        std::move(out_shapes),
         {mlx::core::bfloat16, mlx::core::bfloat16, mlx::core::float32},
         prim, std::move(in));
 
-    array y_arr = was_2d ? mlx::core::reshape(res[0], {T, H * 64}) : res[0];
-    array c_arr = was_2d ? mlx::core::reshape(res[1], {3, C_conv}) : res[1];
-    array r_arr = was_2d ? mlx::core::reshape(res[2], {H, 64, 128}) : res[2];
-    auto oy = std::make_unique<array>(std::move(y_arr));
-    auto oc = std::make_unique<array>(std::move(c_arr));
-    auto or_s = std::make_unique<array>(std::move(r_arr));
+    auto oy = std::make_unique<array>(std::move(res[0]));
+    auto oc = std::make_unique<array>(std::move(res[1]));
+    auto or_s = std::make_unique<array>(std::move(res[2]));
     *out_y = reinterpret_cast<mlx_array*>(oy.release());
     *out_conv_state = reinterpret_cast<mlx_array*>(oc.release());
     *out_rec_state = reinterpret_cast<mlx_array*>(or_s.release());

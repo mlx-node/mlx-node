@@ -9,7 +9,7 @@
 use napi::{Error, Result};
 
 use crate::array::attention::scaled_dot_product_attention;
-use crate::array::{DType, MxArray};
+use crate::array::{DType, MxArray, PackedU32Builder, PackedU32Slot};
 use crate::engine::backend::{DeviceSparseRows, DsparkProposal};
 use crate::engine::mtp_decode::mtp_draft_sampling_config;
 use crate::kernels::dflash2 as dflash2_kernels;
@@ -226,6 +226,7 @@ fn forward_mtp_lane_dsa_attn_q1(
     q_idx_i: Option<&MxArray>,
     block_tables_1: Option<&MxArray>,
     q_seq_ids_1: Option<&MxArray>,
+    q_positions_i: Option<&MxArray>,
 ) -> Result<MxArray> {
     let base_len = dsa_cache.base_len();
     let ov_len = dsa_cache.overlay_len();
@@ -295,7 +296,14 @@ fn forward_mtp_lane_dsa_attn_q1(
         let q_seq_ids = q_seq_ids_1
             .ok_or_else(|| Error::from_reason("forward_mtp_trunk_batched: missing q_seq_ids_1"))?;
 
-        let q_positions = MxArray::from_int32(&[start_pos as i32], &[1])?;
+        let q_positions_owned;
+        let q_positions = match q_positions_i {
+            Some(qp) => qp,
+            None => {
+                q_positions_owned = MxArray::from_int32(&[start_pos as i32], &[1])?;
+                &q_positions_owned
+            }
+        };
         let idx_view = k_idx_base.reshape(&[1, base_i64, idx_dim])?;
         let topk_indices = nc_kernels::dsa_indexer_topk_with_overlay(
             q_idx,
@@ -304,7 +312,7 @@ fn forward_mtp_lane_dsa_attn_q1(
             Some(k_idx_ov),
             block_tables,
             q_seq_ids,
-            &q_positions,
+            q_positions,
             topk as u32,
             idx_scale,
             fp8_indexer,
@@ -346,7 +354,14 @@ fn forward_mtp_lane_dsa_attn_q1(
         })?;
         let q_seq_ids = q_seq_ids_1
             .ok_or_else(|| Error::from_reason("forward_mtp_trunk_batched: missing q_seq_ids_1"))?;
-        let q_positions = MxArray::from_int32(&[start_pos as i32], &[1])?;
+        let q_positions_owned;
+        let q_positions = match q_positions_i {
+            Some(qp) => qp,
+            None => {
+                q_positions_owned = MxArray::from_int32(&[start_pos as i32], &[1])?;
+                &q_positions_owned
+            }
+        };
 
         let need_sparse = total_len > topk && !matches!(dsa_mode, DsaMode::Off);
         let topk_indices = if need_sparse {
@@ -365,7 +380,7 @@ fn forward_mtp_lane_dsa_attn_q1(
                 &idx_view,
                 block_tables,
                 q_seq_ids,
-                &q_positions,
+                q_positions,
                 topk as u32,
                 idx_scale,
                 fp8_indexer,
@@ -385,7 +400,7 @@ fn forward_mtp_lane_dsa_attn_q1(
             None,
             block_tables,
             q_seq_ids,
-            &q_positions,
+            q_positions,
             topk_indices.as_ref(),
             sm_scale,
             Some(total_len as u32),
@@ -424,6 +439,19 @@ pub fn forward_mtp_trunk_batched(
     hidden_hs: &MxArray,
     states: &mut [&mut NemoChonkMtpState],
 ) -> Result<MxArray> {
+    forward_mtp_trunk_batched_with_meta(weights, embs, hidden_hs, states, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_mtp_trunk_batched_with_meta(
+    weights: &NemoChonkWeights,
+    embs: &MxArray,
+    hidden_hs: &MxArray,
+    states: &mut [&mut NemoChonkMtpState],
+    prebuilt_block_tables_1: Option<&MxArray>,
+    prebuilt_q_seq_ids_1: Option<&MxArray>,
+    prebuilt_q_positions: Option<&[Vec<Option<&MxArray>>]>,
+) -> Result<MxArray> {
     let b = states.len();
     if b == 0 {
         return Err(Error::from_reason(
@@ -446,7 +474,11 @@ pub fn forward_mtp_trunk_batched(
             hidden_hs.shape()?.as_ref()
         )));
     }
-    if b == 1 {
+    if b == 1
+        && prebuilt_block_tables_1.is_none()
+        && prebuilt_q_seq_ids_1.is_none()
+        && prebuilt_q_positions.is_none()
+    {
         return forward_mtp_trunk(weights, embs, hidden_hs, states[0]);
     }
 
@@ -506,14 +538,24 @@ pub fn forward_mtp_trunk_batched(
         DsaConfig::indexer_weight_scale,
     );
 
-    let (block_tables_1, q_seq_ids_1) = if config.head_dim == 256 {
+    let (block_tables_1_owned, q_seq_ids_1_owned) = if config.head_dim == 256 {
         (
-            Some(MxArray::zeros(&[1, 1], Some(DType::Int32))?),
-            Some(MxArray::zeros(&[1], Some(DType::Int32))?),
+            if prebuilt_block_tables_1.is_some() {
+                None
+            } else {
+                Some(MxArray::zeros(&[1, 1], Some(DType::Int32))?)
+            },
+            if prebuilt_q_seq_ids_1.is_some() {
+                None
+            } else {
+                Some(MxArray::zeros(&[1], Some(DType::Int32))?)
+            },
         )
     } else {
         (None, None)
     };
+    let block_tables_1 = prebuilt_block_tables_1.or(block_tables_1_owned.as_ref());
+    let q_seq_ids_1 = prebuilt_q_seq_ids_1.or(q_seq_ids_1_owned.as_ref());
 
     for (li, layer) in mtp.layers.iter().enumerate() {
         let x_attn = rms_norm_scaled(&res, &layer.attention_norm_w, eps)?; // [B, D]
@@ -564,26 +606,45 @@ pub fn forward_mtp_trunk_batched(
         let mut lane_attns: Vec<MxArray> = Vec::with_capacity(b);
         for (lane_idx, st) in states.iter_mut().enumerate() {
             let i_i64 = lane_idx as i64;
-            let q_i = q_all.slice(&[i_i64, 0, 0], &[i_i64 + 1, h_q, hd])?;
-            let k_i = k_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?;
-            let v_i = v_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?;
-            let k_idx_i = match k_idx_all_opt.as_ref() {
-                Some(ki) => Some(ki.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
-                None => None,
-            };
-            let w_proj_i = match w_proj_all_opt.as_ref() {
-                Some(wp) => Some(wp.slice(&[i_i64, 0], &[i_i64 + 1, idx_heads])?),
-                None => None,
-            };
-            let q_idx_i = match q_idx_all_opt.as_ref() {
-                Some(qi) => Some(qi.slice(&[i_i64, 0, 0], &[i_i64 + 1, idx_heads, idx_dim])?),
-                None => None,
+            let (q_i, k_i, v_i, k_idx_i, w_proj_i, q_idx_i) = if b == 1 {
+                (
+                    q_all.clone(),
+                    k_all.clone(),
+                    v_all.clone(),
+                    k_idx_all_opt.clone(),
+                    w_proj_all_opt.clone(),
+                    q_idx_all_opt.clone(),
+                )
+            } else {
+                (
+                    q_all.slice(&[i_i64, 0, 0], &[i_i64 + 1, h_q, hd])?,
+                    k_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
+                    v_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
+                    match k_idx_all_opt.as_ref() {
+                        Some(ki) => Some(ki.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
+                        None => None,
+                    },
+                    match w_proj_all_opt.as_ref() {
+                        Some(wp) => Some(wp.slice(&[i_i64, 0], &[i_i64 + 1, idx_heads])?),
+                        None => None,
+                    },
+                    match q_idx_all_opt.as_ref() {
+                        Some(qi) => {
+                            Some(qi.slice(&[i_i64, 0, 0], &[i_i64 + 1, idx_heads, idx_dim])?)
+                        }
+                        None => None,
+                    },
+                )
             };
 
             let dsa_cache = &mut st.dsa_caches[li];
             let start_pos = dsa_cache.len();
             dsa_cache.append(&k_i, &v_i, k_idx_i.as_ref())?;
             let total_len = dsa_cache.len();
+            let q_pos_i = prebuilt_q_positions
+                .and_then(|layers| layers.get(li))
+                .and_then(|lanes| lanes.get(lane_idx))
+                .and_then(|opt| *opt);
 
             let attn_i = forward_mtp_lane_dsa_attn_q1(
                 &q_i,
@@ -601,15 +662,20 @@ pub fn forward_mtp_trunk_batched(
                 topk,
                 w_proj_i.as_ref(),
                 q_idx_i.as_ref(),
-                block_tables_1.as_ref(),
-                q_seq_ids_1.as_ref(),
+                block_tables_1,
+                q_seq_ids_1,
+                q_pos_i,
             )?;
             lane_attns.push(attn_i.reshape(&[1, q_dim])?);
         }
 
         // Batched `wo`, residual add, and MoE/Dense FFN across [B, D].
-        let attn_refs: Vec<&MxArray> = lane_attns.iter().collect();
-        let attn_flat = MxArray::concatenate_many(attn_refs, Some(0))?; // [B, q_dim]
+        let attn_flat = if lane_attns.len() == 1 {
+            lane_attns.swap_remove(0)
+        } else {
+            let attn_refs: Vec<&MxArray> = lane_attns.iter().collect();
+            MxArray::concatenate_many(attn_refs, Some(0))? // [B, q_dim]
+        };
         let u_attn = layer.dsa.wo.forward(&attn_flat)?; // [B, D]
         let res_mid = res.add(&u_attn)?;
 
@@ -845,11 +911,28 @@ pub fn forward_mtp_kv_only_batched(
     lane_hiddens: &[&MxArray],
     states: &mut [&mut NemoChonkMtpState],
 ) -> Result<()> {
+    let pairs: Vec<(&MxArray, Option<&MxArray>)> =
+        lane_hiddens.iter().map(|&h| (h, None)).collect();
+    forward_mtp_kv_only_batched_segments(weights, lane_tokens, &pairs, states)
+}
+
+/// Batched multi-lane KV-only MTP cache advance accepting per-lane
+/// `(prev_h, optional prefix_h)` hidden segments directly so all lanes'
+/// segments flatten into ONE `MxArray::concatenate_many` (avoiding `B`
+/// per-lane `Concatenate` launches) and all `3 * B` `(K, V, K_idx)` slab
+/// stores execute in ONE `mlx_kv_store_rows` primitive via
+/// [`NemoChonkFlatDsaLayerCache::append_batch`].
+pub(crate) fn forward_mtp_kv_only_batched_segments(
+    weights: &NemoChonkWeights,
+    lane_tokens: &[&[u32]],
+    lane_hidden_pairs: &[(&MxArray, Option<&MxArray>)],
+    states: &mut [&mut NemoChonkMtpState],
+) -> Result<()> {
     let n = lane_tokens.len();
-    if lane_hiddens.len() != n || states.len() != n {
+    if lane_hidden_pairs.len() != n || states.len() != n {
         return Err(Error::from_reason(format!(
             "forward_mtp_kv_only_batched: length mismatch (tokens={n}, hiddens={}, states={})",
-            lane_hiddens.len(),
+            lane_hidden_pairs.len(),
             states.len()
         )));
     }
@@ -857,7 +940,16 @@ pub fn forward_mtp_kv_only_batched(
         return Ok(());
     }
     if n == 1 {
-        return forward_mtp_kv_only(weights, lane_tokens[0], lane_hiddens[0], states[0]);
+        let (prev_h, prefix_h) = lane_hidden_pairs[0];
+        let h_owned;
+        let h_ref = match prefix_h {
+            Some(pref) => {
+                h_owned = MxArray::concatenate(prev_h, pref, 0)?;
+                &h_owned
+            }
+            None => prev_h,
+        };
+        return forward_mtp_kv_only(weights, lane_tokens[0], h_ref, states[0]);
     }
 
     let mtp = weights.mtp.as_ref().ok_or_else(|| {
@@ -872,12 +964,20 @@ pub fn forward_mtp_kv_only_batched(
         ));
     }
     if mtp.layers.len() > 1 {
-        for ((&toks, &hid), st) in lane_tokens
+        for ((&toks, &(prev_h, prefix_h)), st) in lane_tokens
             .iter()
-            .zip(lane_hiddens.iter())
+            .zip(lane_hidden_pairs.iter())
             .zip(states.iter_mut())
         {
-            forward_mtp_kv_only(weights, toks, hid, st)?;
+            let h_owned;
+            let h_ref = match prefix_h {
+                Some(pref) => {
+                    h_owned = MxArray::concatenate(prev_h, pref, 0)?;
+                    &h_owned
+                }
+                None => prev_h,
+            };
+            forward_mtp_kv_only(weights, toks, h_ref, st)?;
         }
         return Ok(());
     }
@@ -890,11 +990,13 @@ pub fn forward_mtp_kv_only_batched(
     let idx_eps = mtp_dsa_cfg.map_or(1e-6_f32, |d| d.norm_eps);
     let fp8_indexer = mtp_dsa_cfg.is_some_and(|d| d.fp8_indexer);
 
-    // Validate every lane upfront before mutating any state.
+    // Validate every lane upfront before mutating any state, and flatten all
+    // `(prev_h, prefix_h?)` segments into ONE `concatenate_many` list.
     let mut total_t: usize = 0;
-    for (i, ((&toks, &h_i), st)) in lane_tokens
+    let mut flat_hiddens: Vec<&MxArray> = Vec::with_capacity(n * 2);
+    for (i, ((&toks, &(prev_h, prefix_h)), st)) in lane_tokens
         .iter()
-        .zip(lane_hiddens.iter())
+        .zip(lane_hidden_pairs.iter())
         .zip(states.iter())
         .enumerate()
     {
@@ -910,10 +1012,27 @@ pub fn forward_mtp_kv_only_batched(
                 "forward_mtp_kv_only_batched: lane {i} token_ids must not be empty"
             )));
         }
-        if h_i.ndim()? != 2 || h_i.shape_at(0)? != t_i as i64 || h_i.shape_at(1)? != d_i64 {
+        if prev_h.ndim()? != 2 || prev_h.shape_at(1)? != d_i64 {
             return Err(Error::from_reason(format!(
                 "forward_mtp_kv_only_batched: lane {i} hidden_h shape {:?} does not match [{t_i}, {d_i64}]",
-                h_i.shape()?.as_ref()
+                prev_h.shape()?.as_ref()
+            )));
+        }
+        let mut rows_i = prev_h.shape_at(0)?;
+        flat_hiddens.push(prev_h);
+        if let Some(pref) = prefix_h {
+            if pref.ndim()? != 2 || pref.shape_at(1)? != d_i64 {
+                return Err(Error::from_reason(format!(
+                    "forward_mtp_kv_only_batched: lane {i} prefix_h shape {:?} has invalid dim (expected {d_i64})",
+                    pref.shape()?.as_ref()
+                )));
+            }
+            rows_i += pref.shape_at(0)?;
+            flat_hiddens.push(pref);
+        }
+        if rows_i != t_i as i64 {
+            return Err(Error::from_reason(format!(
+                "forward_mtp_kv_only_batched: lane {i} hidden_h rows {rows_i} != {t_i}"
             )));
         }
         total_t = total_t.checked_add(t_i).ok_or_else(|| {
@@ -928,7 +1047,7 @@ pub fn forward_mtp_kv_only_batched(
     let total_i64 = total_t as i64;
     let ids_arr = MxArray::from_int32(&all_ids_i32, &[total_i64])?;
     let emb = weights.tok_embeddings.take(&ids_arr, 0)?;
-    let all_hiddens = MxArray::concatenate_many(lane_hiddens.to_vec(), Some(0))?;
+    let all_hiddens = MxArray::concatenate_many(flat_hiddens, Some(0))?;
 
     let (e_in, h_in) = match (&mtp.norm_e_w, &mtp.norm_h_w) {
         (Some(ne), Some(nh)) => (
@@ -972,8 +1091,16 @@ pub fn forward_mtp_kv_only_batched(
         offset = end;
     }
 
-    for (st, (k_i, v_i, k_idx_i)) in states.iter_mut().zip(lane_slices) {
-        st.dsa_caches[0].append(&k_i, &v_i, k_idx_i.as_ref())?;
+    {
+        let mut cache_refs: Vec<&mut NemoChonkFlatDsaLayerCache> =
+            states.iter_mut().map(|st| &mut st.dsa_caches[0]).collect();
+        let append_items: Vec<(&MxArray, &MxArray, Option<&MxArray>)> = lane_slices
+            .iter()
+            .map(|(k_i, v_i, k_idx_i)| (k_i, v_i, k_idx_i.as_ref()))
+            .collect();
+        NemoChonkFlatDsaLayerCache::append_batch(&mut cache_refs, &append_items)?;
+    }
+    for st in states.iter_mut() {
         st.committed_len = st.dsa_caches[0].len();
     }
     Ok(())
@@ -1166,6 +1293,7 @@ fn sparse_sample_mtp_row(
     precomputed_topk16: Option<(&MxArray, &MxArray)>,
     no_nan: &MxArray,
     draft_cfg: SamplingConfig,
+    prebuilt_u_arr: Option<&MxArray>,
     rng: &mut dyn rand::Rng,
     scalars: &SparseSampleScalars,
 ) -> Result<(MxArray, MxArray, MxArray)> {
@@ -1278,10 +1406,17 @@ fn sparse_sample_mtp_row(
         .logical_and(&all_ids_valid)?;
 
     use rand::RngExt;
-    let u = rng.random::<f32>();
-    let u_arr = MxArray::from_float32(&[u], &[1])?;
+    let u_arr_owned;
+    let u_arr = match prebuilt_u_arr {
+        Some(u) => u,
+        None => {
+            let u = rng.random::<f32>();
+            u_arr_owned = MxArray::from_float32(&[u], &[1])?;
+            &u_arr_owned
+        }
+    };
     let cdf = norm_p.cumsum(-1)?;
-    let gt_i32 = cdf.greater(&u_arr)?.astype(DType::Int32)?;
+    let gt_i32 = cdf.greater(u_arr)?.astype(DType::Int32)?;
     let any_gt = gt_i32.sum(None, Some(false))?.greater(&scalars.zero_i32)?;
     let raw_slot = gt_i32.argmax(0, Some(false))?;
     let fallback_slot = norm_p.argmax(0, Some(false))?;
@@ -1374,12 +1509,15 @@ pub fn propose_mtp_batch_lazy(
 
     let mut plans: Vec<MtpLanePlan> = Vec::with_capacity(n_lanes);
     let mut draft_states: Vec<Option<NemoChonkMtpState>> = Vec::with_capacity(n_lanes);
-    let mut cur_embed_ids: Vec<Option<MxArray>> = Vec::with_capacity(n_lanes);
+    let mut cur_embed_ids: Vec<Option<MxArray>> = vec![None; n_lanes];
     let mut cur_hiddens: Vec<Option<MxArray>> = Vec::with_capacity(n_lanes);
     let mut lane_draft_ids: Vec<Vec<MxArray>> = Vec::with_capacity(n_lanes);
     let mut lane_sparse_steps: Vec<Vec<(MxArray, MxArray)>> = Vec::with_capacity(n_lanes);
+    let mut step0_anchors_i32: Vec<i32> = Vec::with_capacity(n_lanes);
+    let mut init_cache_lens: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n_lanes);
 
-    // Validate every active lane upfront and build O(1) read-only overlay snapshots.
+    // Validate every active lane upfront (before touching any RNG) and build O(1)
+    // read-only overlay snapshots.
     for (i, lane) in lanes.iter().enumerate() {
         let greedy =
             sampling::is_greedy_temperature(lane.sampling_config.temperature.unwrap_or(1.0));
@@ -1395,10 +1533,10 @@ pub fn propose_mtp_batch_lazy(
 
         if lane.max_drafts == 0 {
             draft_states.push(None);
-            cur_embed_ids.push(None);
             cur_hiddens.push(None);
             lane_draft_ids.push(Vec::new());
             lane_sparse_steps.push(Vec::new());
+            init_cache_lens.push(Vec::new());
             continue;
         }
 
@@ -1441,8 +1579,15 @@ pub fn propose_mtp_batch_lazy(
             )));
         };
 
+        let layer_lens: Vec<(usize, usize)> = lane
+            .state
+            .dsa_caches
+            .iter()
+            .map(|c| (c.base_len(), c.overlay_len()))
+            .collect();
+        init_cache_lens.push(layer_lens);
+        step0_anchors_i32.push(anchor_i32);
         draft_states.push(Some(lane.state.clone_snapshot()));
-        cur_embed_ids.push(Some(MxArray::from_int32(&[anchor_i32], &[1])?));
         cur_hiddens.push(Some(h_norm));
         lane_draft_ids.push(Vec::with_capacity(lane.max_drafts));
         lane_sparse_steps.push(if use_sparse {
@@ -1452,16 +1597,61 @@ pub fn propose_mtp_batch_lazy(
         });
     }
 
-    let any_sampled = lanes
-        .iter()
-        .zip(&plans)
-        .any(|(l, p)| l.max_drafts > 0 && p.use_sparse);
-    let sparse_scalars = if any_sampled {
-        Some(SparseSampleScalars::new(vocab_size)?)
+    // Pre-plan all `max_depth` steps and pack step-0 anchors, constant `block_tables_1`
+    // + `q_seq_ids_1`, per-step `q_positions`, scalar `0`/`-1`, and all `max_depth` steps'
+    // `uniforms` (+ mixed group gather indices) into ONE `PackedU32Builder` H2D upload.
+    let mtp_cfg = weights.config.mtp.as_ref().ok_or_else(|| {
+        Error::from_reason("propose_mtp_batch_lazy: model config has no mtp section")
+    })?;
+    let mtp_dsa_cfg = mtp_cfg.dsa.as_ref().or(weights.config.dsa.as_ref());
+    let dsa_mode = if mtp_dsa_cfg.is_some() {
+        DsaMode::Full
     } else {
-        None
+        DsaMode::Off
+    };
+    let topk = mtp_dsa_cfg.map_or(usize::MAX, |d| d.topk);
+    let is_hd256 = weights.config.head_dim == 256;
+    let use_mxfp4_sparse = weights.draft_lm_head_mxfp4.is_some() && vocab_size >= 16;
+    let n_mtp_layers = mtp.layers.len();
+
+    struct SampleGroupPlan {
+        temp: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+        positions: Vec<usize>,
+        uniforms_slot: PackedU32Slot,
+        gather_idx_slot: Option<PackedU32Slot>,
+    }
+
+    struct StepPlan {
+        active: Vec<usize>,
+        all_greedy: bool,
+        q_pos_slots: Vec<Vec<Option<PackedU32Slot>>>,
+        mxfp4_groups: Vec<SampleGroupPlan>,
+        fallback_u_slots: Vec<Option<PackedU32Slot>>,
+    }
+
+    let est_views = 4 + max_depth * (n_lanes * n_mtp_layers + n_lanes + 2);
+    let est_words = est_views * 4 + step0_anchors_i32.len();
+    let mut pack = PackedU32Builder::with_capacity(est_words, est_views);
+
+    let step0_anchors_slot =
+        pack.push_i32(&step0_anchors_i32, &[step0_anchors_i32.len() as i64])?;
+    let (block_tables_1_slot, q_seq_ids_1_slot) = if is_hd256 {
+        (
+            Some(pack.push_i32(&[0i32], &[1, 1])?),
+            Some(pack.push_i32(&[0i32], &[1])?),
+        )
+    } else {
+        (None, None)
     };
 
+    let mut need_pack_zero_i32 = false;
+    let mut need_pack_neg_one_i32 = false;
+    let mut step_plans: Vec<StepPlan> = Vec::with_capacity(max_depth);
+
+    use rand::RngExt;
     for step in 0..max_depth {
         let active: Vec<usize> = (0..n_lanes)
             .filter(|&i| step < lanes[i].max_drafts)
@@ -1470,47 +1660,208 @@ pub fn propose_mtp_batch_lazy(
             break;
         }
         let b_act = active.len();
+        let all_greedy = active.iter().all(|&i| plans[i].greedy);
+
+        let q_pos_slots: Vec<Vec<Option<PackedU32Slot>>> = (0..n_mtp_layers)
+            .map(|li| {
+                let mut layer_slots: Vec<Option<PackedU32Slot>> = Vec::with_capacity(b_act);
+                for &i in &active {
+                    let (base_len, init_ov) = init_cache_lens[i][li];
+                    let start_pos = base_len + init_ov + step;
+                    let total_after = start_pos + 1;
+                    let needs_qpos = is_hd256
+                        && (base_len == 0
+                            || (total_after > topk && !matches!(dsa_mode, DsaMode::Off)));
+                    if needs_qpos {
+                        layer_slots.push(Some(pack.push_i32(&[start_pos as i32], &[1])?));
+                    } else {
+                        layer_slots.push(None);
+                    }
+                }
+                Ok(layer_slots)
+            })
+            .collect::<Result<_>>()?;
+
+        let mut mxfp4_groups: Vec<SampleGroupPlan> = Vec::new();
+        let mut fallback_u_slots: Vec<Option<PackedU32Slot>> = Vec::new();
+
+        if !all_greedy && use_mxfp4_sparse {
+            #[allow(clippy::type_complexity)]
+            let mut raw_groups: Vec<(
+                (u32, i32, u32, u32),
+                f32,
+                i32,
+                f32,
+                f32,
+                Vec<usize>,
+            )> = Vec::new();
+            for (pos, &i) in active.iter().enumerate() {
+                if plans[i].greedy {
+                    need_pack_zero_i32 = true;
+                    need_pack_neg_one_i32 = true;
+                } else {
+                    if step + 1 < lanes[i].max_drafts {
+                        need_pack_zero_i32 = true;
+                    }
+                    let cfg = plans[i].draft_cfg;
+                    let temp = cfg.temperature.unwrap_or(1.0) as f32;
+                    let top_k = cfg.top_k.unwrap_or(0).max(0);
+                    let top_p = cfg.top_p.unwrap_or(1.0) as f32;
+                    let min_p = cfg.min_p.unwrap_or(0.0) as f32;
+                    let key = (temp.to_bits(), top_k, top_p.to_bits(), min_p.to_bits());
+                    if let Some(group) = raw_groups.iter_mut().find(|g| g.0 == key) {
+                        group.5.push(pos);
+                    } else {
+                        raw_groups.push((key, temp, top_k, top_p, min_p, vec![pos]));
+                    }
+                }
+            }
+            for (_key, temp, top_k, top_p, min_p, positions) in raw_groups {
+                let m = positions.len();
+                let mut uniforms_vec = Vec::with_capacity(m);
+                for &pos in &positions {
+                    let i = active[pos];
+                    if plans[i].draft_greedy {
+                        uniforms_vec.push(0.0f32);
+                    } else {
+                        uniforms_vec.push(lanes[i].rng.random::<f32>());
+                    }
+                }
+                let uniforms_slot = pack.push_f32(&uniforms_vec, &[m as i64])?;
+                let gather_idx_slot = if m > 1 && m < b_act {
+                    let idx_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+                    Some(pack.push_i32(&idx_i32, &[m as i64])?)
+                } else {
+                    None
+                };
+                mxfp4_groups.push(SampleGroupPlan {
+                    temp,
+                    top_k,
+                    top_p,
+                    min_p,
+                    positions,
+                    uniforms_slot,
+                    gather_idx_slot,
+                });
+            }
+        } else if !all_greedy {
+            fallback_u_slots.reserve(b_act);
+            for &i in &active {
+                if plans[i].use_sparse && !plans[i].draft_greedy {
+                    let u = lanes[i].rng.random::<f32>();
+                    fallback_u_slots.push(Some(pack.push_f32(&[u], &[1])?));
+                } else {
+                    fallback_u_slots.push(None);
+                }
+            }
+        }
+
+        step_plans.push(StepPlan {
+            active,
+            all_greedy,
+            q_pos_slots,
+            mxfp4_groups,
+            fallback_u_slots,
+        });
+    }
+
+    let zero_i32_slot = if need_pack_zero_i32 {
+        Some(pack.push_i32(&[0i32], &[])?)
+    } else {
+        None
+    };
+    let neg_one_i32_slot = if need_pack_neg_one_i32 {
+        Some(pack.push_i32(&[-1i32], &[])?)
+    } else {
+        None
+    };
+
+    let packed_views = pack.finish()?;
+    let block_tables_1 = block_tables_1_slot.map(|s| &packed_views[s.index()]);
+    let q_seq_ids_1 = q_seq_ids_1_slot.map(|s| &packed_views[s.index()]);
+    let packed_zero_i32 = zero_i32_slot.map(|s| &packed_views[s.index()]);
+    let packed_neg_one_i32 = neg_one_i32_slot.map(|s| &packed_views[s.index()]);
+
+    // Construct `SparseSampleScalars` lazily ONLY on the non-MXFP4 fallback path
+    // (avoids 6 scalar MxArray allocations on every CUDA/Metal MXFP4 draft cycle).
+    let mut sparse_scalars: Option<SparseSampleScalars> = None;
+
+    // Fast-path carryover `(tok_ids_batch, hidden_hs)` when consecutive steps share
+    // the exact same active lane set (avoids slicing + `Concatenate` between steps).
+    let mut carryover_batch: Option<(MxArray, MxArray)> = None;
+
+    for (step, sp) in step_plans.iter().enumerate() {
+        let active = &sp.active;
+        let b_act = active.len();
+        let next_same_active = step_plans
+            .get(step + 1)
+            .is_some_and(|next_sp| next_sp.active == *active);
 
         // 1. Gather active lanes' device token IDs & hidden states into [B_act] / [B_act, D].
-        let tok_ids_batch = if b_act == 1 {
-            cur_embed_ids[active[0]]
-                .take()
-                .ok_or_else(|| Error::from_reason("propose_mtp_batch_lazy: missing embed token"))?
+        let (tok_ids_batch, hidden_hs) = if let Some((carry_ids, carry_hs)) = carryover_batch.take()
+        {
+            (carry_ids, carry_hs)
         } else {
-            let mut id_parts = Vec::with_capacity(b_act);
-            for &i in &active {
-                id_parts.push(cur_embed_ids[i].take().ok_or_else(|| {
+            let tok_ids = if step == 0 {
+                packed_views[step0_anchors_slot.index()].clone()
+            } else if b_act == 1 {
+                cur_embed_ids[active[0]].take().ok_or_else(|| {
                     Error::from_reason("propose_mtp_batch_lazy: missing embed token")
-                })?);
-            }
-            concat_axis0(&id_parts)?
+                })?
+            } else {
+                let mut id_parts = Vec::with_capacity(b_act);
+                for &i in active {
+                    id_parts.push(cur_embed_ids[i].take().ok_or_else(|| {
+                        Error::from_reason("propose_mtp_batch_lazy: missing embed token")
+                    })?);
+                }
+                concat_axis0(&id_parts)?
+            };
+            let hs = if b_act == 1 {
+                cur_hiddens[active[0]].take().ok_or_else(|| {
+                    Error::from_reason("propose_mtp_batch_lazy: missing hidden state")
+                })?
+            } else {
+                let mut h_parts = Vec::with_capacity(b_act);
+                for &i in active {
+                    h_parts.push(cur_hiddens[i].take().ok_or_else(|| {
+                        Error::from_reason("propose_mtp_batch_lazy: missing hidden state")
+                    })?);
+                }
+                concat_axis0(&h_parts)?
+            };
+            (tok_ids, hs)
         };
         let embs = weights.tok_embeddings.take(&tok_ids_batch, 0)?; // [B_act, D] BF16
 
-        let hidden_hs = if b_act == 1 {
-            cur_hiddens[active[0]]
-                .take()
-                .ok_or_else(|| Error::from_reason("propose_mtp_batch_lazy: missing hidden state"))?
-        } else {
-            let mut h_parts = Vec::with_capacity(b_act);
-            for &i in &active {
-                h_parts.push(cur_hiddens[i].take().ok_or_else(|| {
-                    Error::from_reason("propose_mtp_batch_lazy: missing hidden state")
-                })?);
-            }
-            concat_axis0(&h_parts)?
-        };
-
         // 2. Run ONE batched MTP trunk pass across all B_act active lanes.
         let mut active_states: Vec<NemoChonkMtpState> = Vec::with_capacity(b_act);
-        for &i in &active {
+        for &i in active {
             active_states.push(draft_states[i].take().ok_or_else(|| {
                 Error::from_reason("propose_mtp_batch_lazy: missing draft MTP state")
             })?);
         }
+        let step_q_pos_refs: Vec<Vec<Option<&MxArray>>> = sp
+            .q_pos_slots
+            .iter()
+            .map(|layer_slots| {
+                layer_slots
+                    .iter()
+                    .map(|opt| opt.map(|slot| &packed_views[slot.index()]))
+                    .collect()
+            })
+            .collect();
         let h_next_batch = {
             let mut state_refs: Vec<&mut NemoChonkMtpState> = active_states.iter_mut().collect();
-            forward_mtp_trunk_batched(weights, &embs, &hidden_hs, &mut state_refs)?
+            forward_mtp_trunk_batched_with_meta(
+                weights,
+                &embs,
+                &hidden_hs,
+                &mut state_refs,
+                block_tables_1,
+                q_seq_ids_1,
+                Some(&step_q_pos_refs),
+            )?
         };
         for (&i, st) in active.iter().zip(active_states) {
             if step + 1 < lanes[i].max_drafts {
@@ -1519,8 +1870,7 @@ pub fn propose_mtp_batch_lazy(
         }
 
         // 3. Batched draft LM head + greedy/sparse selection.
-        let all_greedy = active.iter().all(|&i| plans[i].greedy);
-        if all_greedy {
+        if sp.all_greedy {
             let ids_batch = if let Some((ref w_q, ref w_s)) = weights.draft_lm_head_mxfp4 {
                 nc_kernels::mxfp4_lm_head_argmax(&h_next_batch, w_q, w_s)?
             } else {
@@ -1534,7 +1884,7 @@ pub fn propose_mtp_batch_lazy(
                     ids_batch.slice(&[pos_i64], &[pos_i64 + 1])?
                 };
                 lane_draft_ids[i].push(next_id.clone());
-                if step + 1 < lanes[i].max_drafts {
+                if !next_same_active && step + 1 < lanes[i].max_drafts {
                     cur_embed_ids[i] = Some(next_id);
                     let h_i = if b_act == 1 {
                         h_next_batch.clone()
@@ -1544,12 +1894,12 @@ pub fn propose_mtp_batch_lazy(
                     cur_hiddens[i] = Some(h_i);
                 }
             }
+            if next_same_active {
+                carryover_batch = Some((ids_batch.reshape(&[b_act as i64])?, h_next_batch));
+            }
         } else if let Some((ref w_q, ref w_s)) = weights.draft_lm_head_mxfp4
             && vocab_size >= 16
         {
-            let scalars = sparse_scalars.as_ref().ok_or_else(|| {
-                Error::from_reason("propose_mtp_batch_lazy: missing sparse sample scalars")
-            })?;
             let vocab_i32 = i32::try_from(vocab_size).map_err(|_| {
                 Error::from_reason("propose_mtp_batch_lazy: vocabulary exceeds Int32 range")
             })?;
@@ -1557,72 +1907,51 @@ pub fn propose_mtp_batch_lazy(
             let (top16_ids, top16_vals, batch_no_nan) =
                 nc_kernels::mxfp4_lm_head_topk16(&h_next_batch, w_q, w_s)?;
 
-            let mut step_out: Vec<Option<(MxArray, MxArray, Option<(MxArray, MxArray)>)>> =
+            let mut step_out: Vec<Option<(MxArray, Option<MxArray>, Option<(MxArray, MxArray)>)>> =
                 vec![None; b_act];
 
-            // Group sampled active lanes by exact sampling config so homogeneous waves
-            // execute ONE single-SG `sparse_topk16_sample` Metal dispatch per step.
-            #[allow(clippy::type_complexity)]
-            let mut sample_groups: Vec<(
-                (u32, i32, u32, u32),
-                f32,
-                i32,
-                f32,
-                f32,
-                Vec<usize>,
-            )> = Vec::new();
-
+            // Handle any greedy lanes in a mixed greedy+sampled wave.
             for (pos, &i) in active.iter().enumerate() {
-                let pos_i64 = pos as i64;
-                if plans[i].greedy {
-                    // Greedy lane in a mixed wave: extract argmax directly from top16[:, 15],
-                    // rejecting NaN / non-finite rows with `-1` while clamping embed index >= 0.
-                    let raw_id = top16_ids
-                        .slice(&[pos_i64, 15], &[pos_i64 + 1, 16])?
-                        .reshape(&[1])?;
-                    let top_val = top16_vals
-                        .slice(&[pos_i64, 15], &[pos_i64 + 1, 16])?
-                        .reshape(&[1])?;
-                    let no_nan_i = if b_act == 1 {
-                        batch_no_nan.reshape(&[1])?
-                    } else {
-                        batch_no_nan.slice(&[pos_i64], &[pos_i64 + 1])?
-                    };
-                    let valid = top_val
-                        .isfinite()?
-                        .logical_and(&no_nan_i)?
-                        .logical_and(&raw_id.greater_equal(&scalars.zero_i32)?)?;
-                    let published_id = valid.where_(&raw_id, &scalars.neg_one_i32)?;
-                    let safe_embed_id = published_id.maximum(&scalars.zero_i32)?;
-                    step_out[pos] = Some((published_id, safe_embed_id, None));
-                } else {
-                    let cfg = plans[i].draft_cfg;
-                    let temp = cfg.temperature.unwrap_or(1.0) as f32;
-                    let top_k = cfg.top_k.unwrap_or(0).max(0);
-                    let top_p = cfg.top_p.unwrap_or(1.0) as f32;
-                    let min_p = cfg.min_p.unwrap_or(0.0) as f32;
-                    let key = (temp.to_bits(), top_k, top_p.to_bits(), min_p.to_bits());
-                    if let Some(group) = sample_groups.iter_mut().find(|g| g.0 == key) {
-                        group.5.push(pos);
-                    } else {
-                        sample_groups.push((key, temp, top_k, top_p, min_p, vec![pos]));
-                    }
+                if !plans[i].greedy {
+                    continue;
                 }
+                let zero_i32 = packed_zero_i32.ok_or_else(|| {
+                    Error::from_reason("propose_mtp_batch_lazy: missing packed zero_i32")
+                })?;
+                let neg_one_i32 = packed_neg_one_i32.ok_or_else(|| {
+                    Error::from_reason("propose_mtp_batch_lazy: missing packed neg_one_i32")
+                })?;
+                let pos_i64 = pos as i64;
+                let raw_id = top16_ids
+                    .slice(&[pos_i64, 15], &[pos_i64 + 1, 16])?
+                    .reshape(&[1])?;
+                let top_val = top16_vals
+                    .slice(&[pos_i64, 15], &[pos_i64 + 1, 16])?
+                    .reshape(&[1])?;
+                let no_nan_i = if b_act == 1 {
+                    batch_no_nan.reshape(&[1])?
+                } else {
+                    batch_no_nan.slice(&[pos_i64], &[pos_i64 + 1])?
+                };
+                let valid = top_val
+                    .isfinite()?
+                    .logical_and(&no_nan_i)?
+                    .logical_and(&raw_id.greater_equal(zero_i32)?)?;
+                let published_id = valid.where_(&raw_id, neg_one_i32)?;
+                let safe_embed_id = if step + 1 < lanes[i].max_drafts {
+                    Some(published_id.maximum(zero_i32)?)
+                } else {
+                    None
+                };
+                step_out[pos] = Some((published_id, safe_embed_id, None));
             }
 
-            use rand::RngExt;
-            for (_key, temp, top_k, top_p, min_p, positions) in sample_groups {
+            let mut homogeneous_safe_embed_batch: Option<MxArray> = None;
+
+            for grp in &sp.mxfp4_groups {
+                let positions = &grp.positions;
                 let m = positions.len();
-                let mut uniforms_vec = Vec::with_capacity(m);
-                for &pos in &positions {
-                    let i = active[pos];
-                    if plans[i].draft_greedy {
-                        uniforms_vec.push(0.0f32);
-                    } else {
-                        uniforms_vec.push(lanes[i].rng.random::<f32>());
-                    }
-                }
-                let uniforms = MxArray::from_float32(&uniforms_vec, &[m as i64])?;
+                let uniforms = &packed_views[grp.uniforms_slot.index()];
                 let (g_ids, g_vals, g_no_nan) = if m == b_act {
                     (top16_ids.clone(), top16_vals.clone(), batch_no_nan.clone())
                 } else if m == 1 {
@@ -1633,20 +1962,49 @@ pub fn propose_mtp_batch_lazy(
                         batch_no_nan.slice(&[p0], &[p0 + 1])?,
                     )
                 } else {
-                    let idx_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
-                    let idx_arr = MxArray::from_int32(&idx_i32, &[m as i64])?;
+                    let idx_arr = match grp.gather_idx_slot {
+                        Some(slot) => &packed_views[slot.index()],
+                        None => {
+                            return Err(Error::from_reason(
+                                "propose_mtp_batch_lazy: missing packed group gather indices",
+                            ));
+                        }
+                    };
                     (
-                        top16_ids.take(&idx_arr, 0)?,
-                        top16_vals.take(&idx_arr, 0)?,
-                        batch_no_nan.take(&idx_arr, 0)?,
+                        top16_ids.take(idx_arr, 0)?,
+                        top16_vals.take(idx_arr, 0)?,
+                        batch_no_nan.take(idx_arr, 0)?,
                     )
                 };
 
                 let (sampled_batch, sp_ids_batch, sp_probs_batch) =
                     nc_kernels::sparse_topk16_sample(
-                        &g_ids, &g_vals, &g_no_nan, &uniforms, temp, top_k, top_p, min_p, vocab_i32,
+                        &g_ids, &g_vals, &g_no_nan, uniforms, grp.temp, grp.top_k, grp.top_p,
+                        grp.min_p, vocab_i32,
                     )?;
                 let eff_k = sp_ids_batch.shape_at(1)?;
+
+                // Run `sampled_batch.maximum(&zero_i32)` ONCE per sample group (not per lane),
+                // and SKIP completely on the final draft step when no lane in this group continues!
+                let any_continues = positions
+                    .iter()
+                    .any(|&pos| step + 1 < lanes[active[pos]].max_drafts);
+                let safe_embed_batch = if any_continues {
+                    let zero_i32 = packed_zero_i32.ok_or_else(|| {
+                        Error::from_reason("propose_mtp_batch_lazy: missing packed zero_i32")
+                    })?;
+                    Some(sampled_batch.maximum(zero_i32)?)
+                } else {
+                    None
+                };
+
+                let direct_carryover = next_same_active && m == b_act && sp.mxfp4_groups.len() == 1;
+                if direct_carryover {
+                    homogeneous_safe_embed_batch = safe_embed_batch
+                        .as_ref()
+                        .map(|b| b.reshape(&[b_act as i64]))
+                        .transpose()?;
+                }
 
                 for (j, &pos) in positions.iter().enumerate() {
                     let j_i64 = j as i64;
@@ -1663,7 +2021,18 @@ pub fn propose_mtp_batch_lazy(
                             sp_probs_batch.slice(&[j_i64, 0], &[j_i64 + 1, eff_k])?,
                         )
                     };
-                    let safe_embed_id = sampled_id.maximum(&scalars.zero_i32)?;
+                    let safe_embed_id = if !direct_carryover
+                        && step + 1 < lanes[active[pos]].max_drafts
+                        && let Some(ref sb) = safe_embed_batch
+                    {
+                        Some(if m == 1 {
+                            sb.reshape(&[1])?
+                        } else {
+                            sb.slice(&[j_i64], &[j_i64 + 1])?
+                        })
+                    } else {
+                        None
+                    };
                     step_out[pos] = Some((sampled_id, safe_embed_id, Some((sp_ids, sp_probs))));
                 }
             }
@@ -1678,8 +2047,10 @@ pub fn propose_mtp_batch_lazy(
                     lane_sparse_steps[i].push((sp_ids, sp_probs));
                 }
                 lane_draft_ids[i].push(published_id);
-                if step + 1 < lanes[i].max_drafts {
-                    cur_embed_ids[i] = Some(next_embed_id);
+                if homogeneous_safe_embed_batch.is_none() && step + 1 < lanes[i].max_drafts {
+                    cur_embed_ids[i] = Some(next_embed_id.ok_or_else(|| {
+                        Error::from_reason("propose_mtp_batch_lazy: missing next_embed_id")
+                    })?);
                     let h_i = if b_act == 1 {
                         h_next_batch.clone()
                     } else {
@@ -1688,8 +2059,14 @@ pub fn propose_mtp_batch_lazy(
                     cur_hiddens[i] = Some(h_i);
                 }
             }
+            if let Some(carry_ids) = homogeneous_safe_embed_batch {
+                carryover_batch = Some((carry_ids, h_next_batch));
+            }
         } else {
             let logits_batch = compute_lm_logits(weights, &h_next_batch)?;
+            if sparse_scalars.is_none() {
+                sparse_scalars = Some(SparseSampleScalars::new(vocab_size)?);
+            }
             let scalars = sparse_scalars.as_ref().ok_or_else(|| {
                 Error::from_reason("propose_mtp_batch_lazy: missing sparse sample scalars")
             })?;
@@ -1719,13 +2096,15 @@ pub fn propose_mtp_batch_lazy(
                         .slice(&[pos_i64, 0], &[pos_i64 + 1, vocab_i64])?
                         .reshape(&[vocab_i64])?
                 };
+                let continues = step + 1 < lanes[i].max_drafts;
 
                 let (published_id, next_embed_id) = if plans[i].greedy {
                     let id_k = logits_row
                         .argmax(-1, Some(false))?
                         .reshape(&[1])?
                         .astype(DType::Int32)?;
-                    (id_k.clone(), id_k)
+                    let next_id = continues.then(|| id_k.clone());
+                    (id_k, next_id)
                 } else {
                     let row_topk = if !plans[i].draft_greedy
                         && let Some((ref b_ids, ref b_vals)) = topk_step
@@ -1746,24 +2125,32 @@ pub fn propose_mtp_batch_lazy(
                     } else {
                         batch_no_nan.slice(&[pos_i64], &[pos_i64 + 1])?
                     };
+                    let u_arr = sp
+                        .fallback_u_slots
+                        .get(pos)
+                        .and_then(|opt| opt.map(|slot| &packed_views[slot.index()]));
                     let (sampled_id, sp_ids, sp_probs) = sparse_sample_mtp_row(
                         &logits_row,
                         row_topk.as_ref().map(|(ids, vals)| (ids, vals)),
                         &no_nan_i,
                         plans[i].draft_cfg,
+                        u_arr,
                         lanes[i].rng,
                         scalars,
                     )?;
                     lane_sparse_steps[i].push((sp_ids, sp_probs));
-                    // Clamp chaining embed index to >= 0 so `-1` sentinel never indexes
-                    // `-1` in `tok_embeddings.take` while remaining intact in `published_id`.
-                    let safe_embed_id = sampled_id.maximum(&scalars.zero_i32)?;
+                    // Clamp chaining embed index to >= 0 only if this lane continues to `step + 1`.
+                    let safe_embed_id = if continues {
+                        Some(sampled_id.maximum(&scalars.zero_i32)?)
+                    } else {
+                        None
+                    };
                     (sampled_id, safe_embed_id)
                 };
 
                 lane_draft_ids[i].push(published_id);
-                if step + 1 < lanes[i].max_drafts {
-                    cur_embed_ids[i] = Some(next_embed_id);
+                if continues {
+                    cur_embed_ids[i] = next_embed_id;
                     let h_i = if b_act == 1 {
                         h_next_batch.clone()
                     } else {

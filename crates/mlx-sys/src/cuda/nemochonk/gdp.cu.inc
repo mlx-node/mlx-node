@@ -52,6 +52,12 @@ __device__ __forceinline__ float dot4(float4 a, float4 b) {
   return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
 
+__device__ __forceinline__ float ld_cg_f32(const float* ptr) {
+  float v;
+  asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
 __device__ __forceinline__ float read_scalar(
     const unsigned char* ptr, size_t idx, bool is_f32) {
   if (is_f32) {
@@ -132,7 +138,7 @@ struct GdpVsplit4Shared {
 }  // namespace nc_gdp
 
 // ============================================================================
-// 1. Decode Fast Path (K == 1, !save_tape, v_splits = 4)
+// 1. Decode Fast Path (K == 1, !save_tape, v_splits = 4, fused last-split gate+norm)
 //    Grid: (H * 4, B, 1), Block: (128, 1, 1)
 // ============================================================================
 extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
@@ -141,17 +147,22 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
     const unsigned char* __restrict__ conv_w_raw,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
+    const unsigned char* __restrict__ o_norm_w_raw,
     const nv_bfloat16* __restrict__ conv_state_in,
-    const float* __restrict__ rec_state_in,
+    const float* rec_state_in,
     float* __restrict__ o_tmp,
+    int* __restrict__ done_cnt,
+    nv_bfloat16* __restrict__ out,
     nv_bfloat16* __restrict__ conv_state_out,
-    float* __restrict__ rec_state_out,
+    float* rec_state_out,
     unsigned int B,
     unsigned int H,
     unsigned int n_H,
     unsigned int C_conv,
-    unsigned int C_all,
+    unsigned int ld_qkv,
+    unsigned int ld_db,
     float decay_lower_bound,
+    float norm_eps,
     unsigned int flags) {
   using namespace nc_gdp;
   const unsigned int h = blockIdx.x >> 2u;
@@ -163,7 +174,6 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
   const unsigned int warp = threadIdx.x >> 5u;
   const unsigned int C_q = H * kDk;
   const unsigned int C_k = H * n_H * kDk;
-  const unsigned int db_stride = H * (1u + n_H);
   const unsigned int v_base = v_split * 16u;
   const unsigned int v_row0 = v_base + warp * 4u;
 
@@ -171,8 +181,11 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
   const bool has_rec_in = ((flags >> 2u) & 1u) != 0u;
   const bool db_is_f32 = ((flags >> 3u) & 1u) != 0u;
   const bool cw_is_f32 = ((flags >> 4u) & 1u) != 0u;
+  const bool norm_is_f32 = ((flags >> 5u) & 1u) != 0u;
+  const bool norm_shared = ((flags >> 6u) & 1u) != 0u;
 
-  const size_t state_bh_base = (static_cast<size_t>(b) * H + h) * (kDv * kDk);
+  const size_t bh = static_cast<size_t>(b) * H + h;
+  const size_t state_bh_base = bh * (kDv * kDk);
   float4 st[4];
   if (has_rec_in) {
 #pragma unroll
@@ -189,8 +202,8 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
 
   __shared__ GdpVsplit4Shared sh;
 
-  const size_t qkv_b_base = static_cast<size_t>(b) * C_all;
-  const size_t db_b_base = static_cast<size_t>(b) * db_stride;
+  const size_t qkv_b_base = static_cast<size_t>(b) * ld_qkv;
+  const size_t db_b_base = static_cast<size_t>(b) * ld_db;
   const size_t cin_b_base = static_cast<size_t>(b) * 3u * C_conv;
   const size_t cout_b_base = static_cast<size_t>(b) * 3u * C_conv;
 
@@ -276,7 +289,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
   }
 
   const float4 qm = *reinterpret_cast<const float4*>(&sh.q[lane * 4u]);
-  const size_t o_base = (static_cast<size_t>(b) * H + h) * kDv + v_row0;
+  const size_t o_base = bh * kDv + v_row0;
 #pragma unroll
   for (unsigned int r = 0u; r < 4u; ++r) {
     const float o_val = warp_sum(dot4(st[r], qm));
@@ -286,12 +299,58 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_vsplit4(
     const size_t row_off = state_bh_base + static_cast<size_t>(v_row0 + r) * kDk + lane * 4u;
     *reinterpret_cast<float4*>(rec_state_out + row_off) = st[r];
   }
+
+  // Fused atomic last-split epilogue: every o_tmp writer fences to L2, then thread 0
+  // signals arrival. Only the 4th (last) CTA resets done_cnt[bh] = 0 and runs gate+norm.
+  if (lane == 0u) {
+    __threadfence();
+  }
+  __syncthreads();
+  __shared__ unsigned int s_is_last;
+  if (threadIdx.x == 0u) {
+    const int arrived = atomicAdd(done_cnt + bh, 1) + 1;
+    if (arrived == 4) {
+      done_cnt[bh] = 0;
+      s_is_last = 1u;
+    } else {
+      s_is_last = 0u;
+    }
+  }
+  __syncthreads();
+  if (!s_is_last) {
+    return;
+  }
+
+  if (warp == 0u) {
+    const size_t o_head_base = bh * kDv;
+    const size_t z_base = qkv_b_base + C_conv + static_cast<size_t>(h) * kDv;
+    const size_t out_base = bh * kDv;
+    const float o0 = ld_cg_f32(o_tmp + o_head_base + lane);
+    const float o1 = ld_cg_f32(o_tmp + o_head_base + lane + 32u);
+    const float z0 = __bfloat162float(qkv_gate[z_base + lane]);
+    const float z1 = __bfloat162float(qkv_gate[z_base + lane + 32u]);
+    const float y0 = o0 * silu_f32(z0);
+    const float y1 = o1 * silu_f32(z1);
+
+    const float sq0 = warp_sum(y0 * y0);
+    const float sq1 = warp_sum(y1 * y1);
+    const float mean_sq = (sq0 + sq1) * (1.0f / static_cast<float>(kDv));
+    const float inv_rms = 1.0f / sqrtf(mean_sq + norm_eps);
+
+    const size_t w_base = norm_shared ? 0u : static_cast<size_t>(h * kDv);
+    const float w0 = read_scalar(o_norm_w_raw, w_base + lane, norm_is_f32);
+    const float w1 = read_scalar(o_norm_w_raw, w_base + lane + 32u, norm_is_f32);
+
+    out[out_base + lane] = __float2bfloat16_rn(y0 * inv_rms * w0);
+    out[out_base + lane + 32u] = __float2bfloat16_rn(y1 * inv_rms * w1);
+  }
 }
 
 )cuda"
 R"cuda(
 // ============================================================================
-// 1b. Zero-Copy Multi-Lane Decode Fast Path (L <= 8 lanes per launch)
+// 1b. Zero-Copy Multi-Lane Decode Fast Path (L <= 8 lanes per launch, v_splits = 4,
+//     fused atomic last-split gate+norm)
 //     Grid: (H * 4, L, 1), Block: (128, 1, 1)
 // ============================================================================
 extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_lanes_vsplit4(
@@ -300,7 +359,10 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_lanes_vsp
     const unsigned char* __restrict__ conv_w_raw,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
+    const unsigned char* __restrict__ o_norm_w_raw,
     float* __restrict__ o_tmp,
+    int* __restrict__ done_cnt,
+    nv_bfloat16* __restrict__ out,
     PtrArray8 conv_in_ptrs,
     PtrArray8 rec_in_ptrs,
     PtrArray8 conv_out_ptrs,
@@ -312,6 +374,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_lanes_vsp
     unsigned int C_conv,
     unsigned int C_all,
     float decay_lower_bound,
+    float norm_eps,
     unsigned int flags) {
   using namespace nc_gdp;
   const unsigned int h = blockIdx.x >> 2u;
@@ -341,7 +404,10 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_lanes_vsp
   const bool has_rec_in = ((flags >> 2u) & 1u) != 0u;
   const bool db_is_f32 = ((flags >> 3u) & 1u) != 0u;
   const bool cw_is_f32 = ((flags >> 4u) & 1u) != 0u;
+  const bool norm_is_f32 = ((flags >> 5u) & 1u) != 0u;
+  const bool norm_shared = ((flags >> 6u) & 1u) != 0u;
 
+  const size_t bh = static_cast<size_t>(global_b) * H + h;
   const size_t state_h_base = static_cast<size_t>(h) * (kDv * kDk);
   float4 st[4];
   if (has_rec_in) {
@@ -444,7 +510,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_lanes_vsp
   }
 
   const float4 qm = *reinterpret_cast<const float4*>(&sh.q[lane * 4u]);
-  const size_t o_base = (static_cast<size_t>(global_b) * H + h) * kDv + v_row0;
+  const size_t o_base = bh * kDv + v_row0;
 #pragma unroll
   for (unsigned int r = 0u; r < 4u; ++r) {
     const float o_val = warp_sum(dot4(st[r], qm));
@@ -453,6 +519,241 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_decode_lanes_vsp
     }
     const size_t row_off = state_h_base + static_cast<size_t>(v_row0 + r) * kDk + lane * 4u;
     *reinterpret_cast<float4*>(rec_state_out + row_off) = st[r];
+  }
+
+  if (lane == 0u) {
+    __threadfence();
+  }
+  __syncthreads();
+  __shared__ unsigned int s_is_last;
+  if (threadIdx.x == 0u) {
+    const int arrived = atomicAdd(done_cnt + bh, 1) + 1;
+    if (arrived == 4) {
+      done_cnt[bh] = 0;
+      s_is_last = 1u;
+    } else {
+      s_is_last = 0u;
+    }
+  }
+  __syncthreads();
+  if (!s_is_last) {
+    return;
+  }
+
+  if (warp == 0u) {
+    const size_t o_head_base = bh * kDv;
+    const size_t z_base = qkv_b_base + C_conv + static_cast<size_t>(h) * kDv;
+    const size_t out_base = bh * kDv;
+    const float o0 = ld_cg_f32(o_tmp + o_head_base + lane);
+    const float o1 = ld_cg_f32(o_tmp + o_head_base + lane + 32u);
+    const float z0 = __bfloat162float(qkv_gate[z_base + lane]);
+    const float z1 = __bfloat162float(qkv_gate[z_base + lane + 32u]);
+    const float y0 = o0 * silu_f32(z0);
+    const float y1 = o1 * silu_f32(z1);
+
+    const float sq0 = warp_sum(y0 * y0);
+    const float sq1 = warp_sum(y1 * y1);
+    const float mean_sq = (sq0 + sq1) * (1.0f / static_cast<float>(kDv));
+    const float inv_rms = 1.0f / sqrtf(mean_sq + norm_eps);
+
+    const size_t w_base = norm_shared ? 0u : static_cast<size_t>(h * kDv);
+    const float w0 = read_scalar(o_norm_w_raw, w_base + lane, norm_is_f32);
+    const float w1 = read_scalar(o_norm_w_raw, w_base + lane + 32u, norm_is_f32);
+
+    out[out_base + lane] = __float2bfloat16_rn(y0 * inv_rms * w0);
+    out[out_base + lane + 32u] = __float2bfloat16_rn(y1 * inv_rms * w1);
+  }
+}
+
+)cuda"
+R"cuda(
+// ============================================================================
+// 1c. Zero-Copy Multi-Lane Decode Fast Path (v_splits = 1, fused gate+norm)
+//     Grid: (H, L, 1), Block: (256, 1, 1), L <= 8 lanes per launch
+//     Used when H * B >= sm_count: 1x conv4+silu+L2-norm, 0 o_tmp round-trip,
+//     safe for in-place rec_state and conv_state donation.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_lanes_fused(
+    const nv_bfloat16* __restrict__ qkv_gate,
+    const unsigned char* __restrict__ decay_beta_raw,
+    const unsigned char* __restrict__ conv_w_raw,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    const unsigned char* __restrict__ o_norm_w_raw,
+    PtrArray8 conv_in_ptrs,
+    PtrArray8 rec_in_ptrs,
+    nv_bfloat16* __restrict__ out,
+    PtrArray8 conv_out_ptrs,
+    PtrArray8 rec_out_ptrs,
+    unsigned int L,
+    unsigned int b0,
+    unsigned int H,
+    unsigned int n_H,
+    unsigned int C_conv,
+    unsigned int C_all,
+    float decay_lower_bound,
+    float norm_eps,
+    unsigned int flags) {
+  using namespace nc_gdp;
+  const unsigned int h = blockIdx.x;
+  const unsigned int local_b = blockIdx.y;
+  if (h >= H || local_b >= L) return;
+
+  const nv_bfloat16* conv_state_in =
+      reinterpret_cast<const nv_bfloat16*>(conv_in_ptrs.p[local_b]);
+  const float* rec_state_in =
+      reinterpret_cast<const float*>(rec_in_ptrs.p[local_b]);
+  nv_bfloat16* conv_state_out =
+      reinterpret_cast<nv_bfloat16*>(conv_out_ptrs.p[local_b]);
+  float* rec_state_out =
+      reinterpret_cast<float*>(rec_out_ptrs.p[local_b]);
+
+  const unsigned int global_b = b0 + local_b;
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int warp = tid >> 5u;
+  const unsigned int C_q = H * kDk;
+  const unsigned int C_k = H * n_H * kDk;
+  const unsigned int db_stride = H * (1u + n_H);
+
+  const bool has_conv_in = ((flags >> 1u) & 1u) != 0u;
+  const bool has_rec_in = ((flags >> 2u) & 1u) != 0u;
+  const bool db_is_f32 = ((flags >> 3u) & 1u) != 0u;
+  const bool cw_is_f32 = ((flags >> 4u) & 1u) != 0u;
+  const bool norm_is_f32 = ((flags >> 5u) & 1u) != 0u;
+  const bool norm_shared = ((flags >> 6u) & 1u) != 0u;
+
+  const size_t state_h_base = static_cast<size_t>(h) * (kDv * kDk);
+  float4 st[8];
+  if (has_rec_in) {
+#pragma unroll
+    for (unsigned int r = 0u; r < 8u; ++r) {
+      const size_t row_off = state_h_base + static_cast<size_t>(warp * 8u + r) * kDk + lane * 4u;
+      st[r] = *reinterpret_cast<const float4*>(rec_state_in + row_off);
+    }
+  } else {
+#pragma unroll
+    for (unsigned int r = 0u; r < 8u; ++r) {
+      st[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+
+  __shared__ GdpDecodeShared sh;
+
+  const size_t qkv_b_base = static_cast<size_t>(global_b) * C_all;
+  const size_t db_b_base = static_cast<size_t>(global_b) * db_stride;
+
+  auto load_tap4 = [&](int tap, size_t c0) -> uint2 {
+    if (tap < 0) {
+      if (!has_conv_in) return make_uint2(0u, 0u);
+      return *reinterpret_cast<const uint2*>(
+          conv_state_in + static_cast<size_t>(tap + 3) * C_conv + c0);
+    }
+    return *reinterpret_cast<const uint2*>(qkv_gate + qkv_b_base + c0);
+  };
+
+  const unsigned int total_vecs = 1u + 2u * n_H;
+  for (unsigned int vec = warp; vec < total_vecs; vec += 8u) {
+    if (vec <= n_H) {
+      const size_t c0 = (vec == 0u)
+          ? (static_cast<size_t>(h) * kDk + lane * 4u)
+          : (static_cast<size_t>(C_q) + static_cast<size_t>(h * n_H + (vec - 1u)) * kDk + lane * 4u);
+      const uint2 x0 = load_tap4(-3, c0);
+      const uint2 x1 = load_tap4(-2, c0);
+      const uint2 x2 = load_tap4(-1, c0);
+      const uint2 x3 = load_tap4(0, c0);
+      const float4 act = conv4_silu_bf16x4(x0, x1, x2, x3, conv_w_raw, c0, cw_is_f32);
+      *reinterpret_cast<uint2*>(conv_state_out + c0) = x1;
+      *reinterpret_cast<uint2*>(conv_state_out + C_conv + c0) = x2;
+      *reinterpret_cast<uint2*>(conv_state_out + 2u * static_cast<size_t>(C_conv) + c0) = x3;
+      const float sum_sq = warp_sum(dot4(act, act));
+      if (vec == 0u) {
+        const float inv = (1.0f / sqrtf(sum_sq + 1e-6f)) * kInvSqrtDk;
+        *reinterpret_cast<float4*>(&sh.q[lane * 4u]) =
+            make_float4(act.x * inv, act.y * inv, act.z * inv, act.w * inv);
+      } else {
+        const unsigned int m = vec - 1u;
+        const float inv = 1.0f / sqrtf(sum_sq + 1e-6f);
+        *reinterpret_cast<float4*>(&sh.k[m * kDk + lane * 4u]) =
+            make_float4(act.x * inv, act.y * inv, act.z * inv, act.w * inv);
+      }
+    } else if (lane < 16u) {
+      const unsigned int m = vec - 1u - n_H;
+      const size_t c0 = static_cast<size_t>(C_q + C_k) +
+          static_cast<size_t>(h * n_H + m) * kDv + lane * 4u;
+      const uint2 x0 = load_tap4(-3, c0);
+      const uint2 x1 = load_tap4(-2, c0);
+      const uint2 x2 = load_tap4(-1, c0);
+      const uint2 x3 = load_tap4(0, c0);
+      const float4 act = conv4_silu_bf16x4(x0, x1, x2, x3, conv_w_raw, c0, cw_is_f32);
+      *reinterpret_cast<float4*>(&sh.v[m * kDv + lane * 4u]) = act;
+      *reinterpret_cast<uint2*>(conv_state_out + c0) = x1;
+      *reinterpret_cast<uint2*>(conv_state_out + C_conv + c0) = x2;
+      *reinterpret_cast<uint2*>(conv_state_out + 2u * static_cast<size_t>(C_conv) + c0) = x3;
+    }
+  }
+  __syncthreads();
+
+  const float a_val = read_scalar(decay_beta_raw, db_b_base + h, db_is_f32);
+  const float g = fmaxf(-expf(A_log[h]) * softplus_f32(a_val + dt_bias[h]), decay_lower_bound);
+  const float decay = expf(g);
+#pragma unroll
+  for (unsigned int r = 0u; r < 8u; ++r) {
+    st[r].x *= decay;
+    st[r].y *= decay;
+    st[r].z *= decay;
+    st[r].w *= decay;
+  }
+
+  for (unsigned int m = 0u; m < n_H; ++m) {
+    const float b_val = read_scalar(decay_beta_raw, db_b_base + H + h * n_H + m, db_is_f32);
+    const float beta_m = sigmoid_f32(b_val);
+    const float4 km = *reinterpret_cast<const float4*>(&sh.k[m * kDk + lane * 4u]);
+    const unsigned int v_off = m * kDv + warp * 8u;
+#pragma unroll
+    for (unsigned int r = 0u; r < 8u; ++r) {
+      const float kv_mem = warp_sum(dot4(st[r], km));
+      const float delta = beta_m * (sh.v[v_off + r] - kv_mem);
+      st[r].x += delta * km.x;
+      st[r].y += delta * km.y;
+      st[r].z += delta * km.z;
+      st[r].w += delta * km.w;
+    }
+  }
+
+  const float4 qm = *reinterpret_cast<const float4*>(&sh.q[lane * 4u]);
+#pragma unroll
+  for (unsigned int r = 0u; r < 8u; ++r) {
+    const float o_val = warp_sum(dot4(st[r], qm));
+    if (lane == 0u) {
+      sh.y[warp * 8u + r] = o_val;
+    }
+    const size_t row_off = state_h_base + static_cast<size_t>(warp * 8u + r) * kDk + lane * 4u;
+    *reinterpret_cast<float4*>(rec_state_out + row_off) = st[r];
+  }
+  __syncthreads();
+
+  if (warp == 0u) {
+    const size_t z_base = qkv_b_base + C_conv + static_cast<size_t>(h) * kDv;
+    const size_t out_base = (static_cast<size_t>(global_b) * H + h) * kDv;
+    const float o0 = sh.y[lane];
+    const float o1 = sh.y[lane + 32u];
+    const float z0 = __bfloat162float(qkv_gate[z_base + lane]);
+    const float z1 = __bfloat162float(qkv_gate[z_base + lane + 32u]);
+    const float y0 = o0 * silu_f32(z0);
+    const float y1 = o1 * silu_f32(z1);
+
+    const float sq0 = warp_sum(y0 * y0);
+    const float sq1 = warp_sum(y1 * y1);
+    const float mean_sq = (sq0 + sq1) * (1.0f / static_cast<float>(kDv));
+    const float inv_rms = 1.0f / sqrtf(mean_sq + norm_eps);
+
+    const size_t w_base = norm_shared ? 0u : static_cast<size_t>(h * kDv);
+    const float w0 = read_scalar(o_norm_w_raw, w_base + lane, norm_is_f32);
+    const float w1 = read_scalar(o_norm_w_raw, w_base + lane + 32u, norm_is_f32);
+
+    out[out_base + lane] = __float2bfloat16_rn(y0 * inv_rms * w0);
+    out[out_base + lane + 32u] = __float2bfloat16_rn(y1 * inv_rms * w1);
   }
 }
 )cuda"
@@ -468,11 +769,11 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
     const unsigned char* __restrict__ o_norm_w_raw,
-    const nv_bfloat16* __restrict__ conv_state_in,
-    const float* __restrict__ rec_state_in,
+    const nv_bfloat16* conv_state_in,
+    const float* rec_state_in,
     nv_bfloat16* __restrict__ out,
-    nv_bfloat16* __restrict__ conv_state_out,
-    float* __restrict__ rec_state_out,
+    nv_bfloat16* conv_state_out,
+    float* rec_state_out,
     float* __restrict__ rec_state_tape,
     nv_bfloat16* __restrict__ conv_state_tape,
     unsigned int B,
@@ -480,7 +781,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
     unsigned int H,
     unsigned int n_H,
     unsigned int C_conv,
-    unsigned int C_all,
+    unsigned int ld_qkv,
+    unsigned int ld_db,
     float decay_lower_bound,
     float norm_eps,
     unsigned int flags) {
@@ -494,7 +796,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
   const unsigned int warp = tid >> 5u;
   const unsigned int C_q = H * kDk;
   const unsigned int C_k = H * n_H * kDk;
-  const unsigned int db_stride = H * (1u + n_H);
 
   const bool save_tape = (flags & 1u) != 0u;
   const bool has_conv_in = ((flags >> 1u) & 1u) != 0u;
@@ -524,8 +825,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
   const float neg_exp_A = -expf(A_log[h]);
   const float bias_h = dt_bias[h];
 
-  const size_t qkv_b_base = static_cast<size_t>(b) * K * C_all;
-  const size_t db_b_base = static_cast<size_t>(b) * K * db_stride;
+  const size_t qkv_b_base = static_cast<size_t>(b) * K * ld_qkv;
+  const size_t db_b_base = static_cast<size_t>(b) * K * ld_db;
   const size_t cin_b_base = static_cast<size_t>(b) * 3u * C_conv;
   const size_t cout_b_base = static_cast<size_t>(b) * 3u * C_conv;
   const size_t out_b_base = static_cast<size_t>(b) * K * (H * kDv);
@@ -537,7 +838,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
           conv_state_in + cin_b_base + static_cast<size_t>(step_pos + 3) * C_conv + c0);
     }
     return *reinterpret_cast<const uint2*>(
-        qkv_gate + qkv_b_base + static_cast<size_t>(step_pos) * C_all + c0);
+        qkv_gate + qkv_b_base + static_cast<size_t>(step_pos) * ld_qkv + c0);
   };
 
   auto load_tap2 = [&](int step_pos, size_t c0) -> unsigned int {
@@ -547,7 +848,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
           conv_state_in + cin_b_base + static_cast<size_t>(step_pos + 3) * C_conv + c0);
     }
     return *reinterpret_cast<const unsigned int*>(
-        qkv_gate + qkv_b_base + static_cast<size_t>(step_pos) * C_all + c0);
+        qkv_gate + qkv_b_base + static_cast<size_t>(step_pos) * ld_qkv + c0);
   };
 
   const unsigned int total_vecs = 1u + 2u * n_H;
@@ -609,7 +910,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
     }
     __syncthreads();
 
-    const size_t db_row = db_b_base + static_cast<size_t>(t) * db_stride;
+    const size_t db_row = db_b_base + static_cast<size_t>(t) * ld_db;
     const float a_val = read_scalar(decay_beta_raw, db_row + h, db_is_f32);
     const float g = fmaxf(neg_exp_A * softplus_f32(a_val + bias_h), decay_lower_bound);
     const float decay = expf(g);
@@ -654,7 +955,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
     float y_val = 0.0f;
     if (tid < kDv) {
       const float z_val = __bfloat162float(
-          qkv_gate[qkv_b_base + static_cast<size_t>(t) * C_all + C_conv + h * kDv + tid]);
+          qkv_gate[qkv_b_base + static_cast<size_t>(t) * ld_qkv + C_conv + h * kDv + tid]);
       y_val = sh.y[tid] * silu_f32(z_val);
     }
     const float w_sq = warp_sum(y_val * y_val);
@@ -699,21 +1000,25 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_decode_batch(
       const size_t c0 = (vec == 0u)
           ? (static_cast<size_t>(h) * kDk + lane * 4u)
           : (static_cast<size_t>(C_q) + static_cast<size_t>(h * n_H + (vec - 1u)) * kDk + lane * 4u);
+      // Load all 3 taps into registers before storing for in-place conv_state aliasing safety.
+      const uint2 r0 = load_tap4(k_last - 2, c0);
+      const uint2 r1 = load_tap4(k_last - 1, c0);
+      const uint2 r2 = load_tap4(k_last, c0);
       const size_t co_base = cout_b_base + c0;
-      *reinterpret_cast<uint2*>(conv_state_out + co_base) = load_tap4(k_last - 2, c0);
-      *reinterpret_cast<uint2*>(conv_state_out + co_base + C_conv) = load_tap4(k_last - 1, c0);
-      *reinterpret_cast<uint2*>(conv_state_out + co_base + 2u * static_cast<size_t>(C_conv)) =
-          load_tap4(k_last, c0);
+      *reinterpret_cast<uint2*>(conv_state_out + co_base) = r0;
+      *reinterpret_cast<uint2*>(conv_state_out + co_base + C_conv) = r1;
+      *reinterpret_cast<uint2*>(conv_state_out + co_base + 2u * static_cast<size_t>(C_conv)) = r2;
     } else {
       const unsigned int m = vec - 1u - n_H;
       const size_t c0 = static_cast<size_t>(C_q + C_k) +
           static_cast<size_t>(h * n_H + m) * kDv + lane * 2u;
+      const unsigned int r0 = load_tap2(k_last - 2, c0);
+      const unsigned int r1 = load_tap2(k_last - 1, c0);
+      const unsigned int r2 = load_tap2(k_last, c0);
       const size_t co_base = cout_b_base + c0;
-      *reinterpret_cast<unsigned int*>(conv_state_out + co_base) = load_tap2(k_last - 2, c0);
-      *reinterpret_cast<unsigned int*>(conv_state_out + co_base + C_conv) =
-          load_tap2(k_last - 1, c0);
-      *reinterpret_cast<unsigned int*>(conv_state_out + co_base + 2u * static_cast<size_t>(C_conv)) =
-          load_tap2(k_last, c0);
+      *reinterpret_cast<unsigned int*>(conv_state_out + co_base) = r0;
+      *reinterpret_cast<unsigned int*>(conv_state_out + co_base + C_conv) = r1;
+      *reinterpret_cast<unsigned int*>(conv_state_out + co_base + 2u * static_cast<size_t>(C_conv)) = r2;
     }
   }
 }
@@ -1525,13 +1830,13 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_prefill_conv_pre
     const unsigned char* __restrict__ conv_w_raw,
     const float* __restrict__ A_log,
     const float* __restrict__ dt_bias,
-    const nv_bfloat16* __restrict__ conv_state_in,
+    const nv_bfloat16* conv_state_in,
     __half* __restrict__ q_hat,
     __half* __restrict__ k_hat,
     __half* __restrict__ v_act,
     float* __restrict__ g_out,
     float* __restrict__ beta_out,
-    nv_bfloat16* __restrict__ conv_state_out,
+    nv_bfloat16* conv_state_out,
     unsigned int B,
     unsigned int tc,
     unsigned int t0,
@@ -1539,7 +1844,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_prefill_conv_pre
     unsigned int H,
     unsigned int n_H,
     unsigned int C_conv,
-    unsigned int C_all,
+    unsigned int ld_qkv,
+    unsigned int ld_db,
     float decay_lower_bound,
     unsigned int flags) {
   using namespace nc_gdp;
@@ -1552,7 +1858,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_prefill_conv_pre
 
   const unsigned int C_q = H * kDk;
   const unsigned int C_k = H * n_H * kDk;
-  const unsigned int db_stride = H * (1u + n_H);
 
   const bool has_conv_in = ((flags >> 1u) & 1u) != 0u;
   const bool db_is_f32 = ((flags >> 3u) & 1u) != 0u;
@@ -1569,7 +1874,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_prefill_conv_pre
   const unsigned int global_warp = blockIdx.x * 8u + warp;
   const unsigned int global_tid = blockIdx.x * 256u + tid;
 
-  const size_t qkv_b_base = static_cast<size_t>(b) * total_T * C_all;
+  const size_t qkv_b_base = static_cast<size_t>(b) * total_T * ld_qkv;
   const size_t cin_b_base = static_cast<size_t>(b) * 3u * C_conv;
   const size_t cout_b_base = static_cast<size_t>(b) * 3u * C_conv;
 
@@ -1580,7 +1885,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_prefill_conv_pre
           conv_state_in + cin_b_base + static_cast<size_t>(global_t + 3) * C_conv + c0);
     }
     return *reinterpret_cast<const uint2*>(
-        qkv_gate + qkv_b_base + static_cast<size_t>(global_t) * C_all + c0);
+        qkv_gate + qkv_b_base + static_cast<size_t>(global_t) * ld_qkv + c0);
   };
 
   if (global_warp < total_vecs * num_t_tiles) {
@@ -1686,7 +1991,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_gdp_prefill_conv_pre
     const unsigned int lt = global_tid / H;
     const unsigned int h = global_tid - lt * H;
     const unsigned int gt = t0 + lt;
-    const size_t db_row = (static_cast<size_t>(b) * total_T + gt) * db_stride;
+    const size_t db_row = (static_cast<size_t>(b) * total_T + gt) * ld_db;
     const float a_val = read_scalar(decay_beta_raw, db_row + h, db_is_f32);
     const float g = fmaxf(-expf(A_log[h]) * softplus_f32(a_val + dt_bias[h]), decay_lower_bound);
     const size_t g_idx = (static_cast<size_t>(b) * tc + lt) * H + h;
@@ -1710,9 +2015,9 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_prefill_scan(
     const __half* __restrict__ v_act,
     const float* __restrict__ g_exp,
     const float* __restrict__ beta,
-    const float* __restrict__ state_in,
+    const float* state_in,
     float* __restrict__ o_tmp,
-    float* __restrict__ state_out,
+    float* state_out,
     unsigned int B,
     unsigned int tc,
     unsigned int H,
@@ -1973,9 +2278,9 @@ extern "C" __global__ __launch_bounds__(128, 3) void nemochonk_gdp_prefill_wy_sc
     const __half* __restrict__ v_act,
     const float* __restrict__ g_log,
     const float* __restrict__ beta,
-    const float* __restrict__ state_in,
+    const float* state_in,
     float* __restrict__ o_tmp,
-    float* __restrict__ state_out,
+    float* state_out,
     unsigned int B,
     unsigned int tc,
     unsigned int H,
@@ -2472,7 +2777,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_prefill_gate_nor
     unsigned int total_T,
     unsigned int H,
     unsigned int C_conv,
-    unsigned int C_all,
+    unsigned int ld_qkv,
     float norm_eps,
     unsigned int flags) {
   using namespace nc_gdp;
@@ -2491,7 +2796,7 @@ extern "C" __global__ __launch_bounds__(128) void nemochonk_gdp_prefill_gate_nor
   const size_t th_chunk = (static_cast<size_t>(b) * tc + lt) * H + h;
   const size_t o_base = th_chunk * kDv;
   const size_t z_base =
-      (static_cast<size_t>(b) * total_T + gt) * C_all + C_conv + h * kDv;
+      (static_cast<size_t>(b) * total_T + gt) * ld_qkv + C_conv + h * kDv;
   const size_t out_base =
       (static_cast<size_t>(b) * total_T + gt) * (H * kDv) + h * kDv;
 

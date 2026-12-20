@@ -3909,16 +3909,33 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         {
             return Ok((Self::fail(turn, row, error), row_io_wait));
         }
-        if let Err(error) =
-            MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample").and_then(
-                |()| {
+        let sample_eval_res =
+            MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample");
+        let sync_res = match sample_eval_res {
+            Ok(()) => {
+                if crate::accelerator::active_backend()
+                    == crate::accelerator::ActiveBackend::CudaGpu
+                    && !crate::accelerator::supports_secondary_gpu_streams()
+                {
+                    // Single-stream CUDA: synchronous `eval_arrays` on `sampled`
+                    // already drained the sole GPU stream through the last
+                    // enqueued prefill + sample op; preserve prefill cache-trim
+                    // cadence without a redundant `cudaStreamSynchronize`.
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                    Ok(())
+                } else {
                     synchronize_and_maybe_clear_cache_checked(
                         turn.payload.generation_stream,
                         "scheduled_prefill_sample_sync",
                     )
-                },
-            )
-        {
+                }
+            }
+            Err(error) => {
+                crate::array::clear_cache();
+                Err(error)
+            }
+        };
+        if let Err(error) = sync_res {
             return Ok((Self::fail(turn, row, error), row_io_wait));
         }
         let prefill_micros = Self::elapsed_micros(started);
@@ -4275,10 +4292,15 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         )));
                     }
                     MxArray::eval_arrays_with_context(&[&tokens_i32], "scheduled_greedy_sampling")?;
-                    (0..expected)
-                        .map(|row| tokens_i32.item_at_int32(row).map(|token| token as u32))
-                        .collect::<Result<Vec<_>>>()
-                        .map(Some)
+                    let vals = tokens_i32.to_int32()?;
+                    if vals.len() != expected {
+                        return Err(Error::from_reason(format!(
+                            "{} scheduled greedy decode readback returned {} tokens for {expected} rows",
+                            B::SCHEDULER_NAME,
+                            vals.len()
+                        )));
+                    }
+                    Ok(Some(vals.iter().map(|&token| token as u32).collect()))
                 })
             }
             Ok(Some(logits))

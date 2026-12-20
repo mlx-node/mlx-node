@@ -617,19 +617,11 @@ impl NemoChonkGdpDeferredTape {
 /// Step granularity (in tokens) for growing preallocated flat DSA KV/index slabs.
 pub const FLAT_DSA_CACHE_STEP: usize = 256;
 
-/// Write `src [n, dim]` into rows `[start..end)` of a step-grown `[cap, dim]` slab
-/// in place without mutating any sibling `MxArray` handle sharing the prior descriptor.
-///
-/// Uses `crate::kernels::kv::store_rows_2d` on GPU (CUDA / Metal) so appending to
-/// the unused `[start..end)` tail NEVER triggers MLX's `is_donatable()` COW full-slab
-/// copy even when a transient rollback clone holds a ref to the committed `[0..start)`
-/// prefix (e.g. `commit_scheduled_verify_wave` holding `lane.mtp_state` at `base_len = start`
-/// while advancing `scratch_mtp_state` into `[start..end)`). Falls back to
-/// `slice_assign_axis_inplace` on CPU or unsupported geometries.
-fn write_rows_into_slab(
+/// Ensure a step-grown `[cap, dim]` slab has at least `cap` rows (preserving
+/// rows `[0..start)` when growing) without writing rows `[start..end)` yet.
+fn ensure_slab_capacity(
     slot: &mut Option<MxArray>,
     start: usize,
-    end: usize,
     cap: usize,
     src: &MxArray,
 ) -> Result<()> {
@@ -649,6 +641,25 @@ fn write_rows_into_slab(
         };
         *slot = Some(grown);
     }
+    Ok(())
+}
+
+/// Write `src [n, dim]` into rows `[start..end)` of an already-grown `[cap, dim]` slab
+/// in place without mutating any sibling `MxArray` handle sharing the prior descriptor.
+///
+/// Uses `crate::kernels::kv::store_rows_2d` on GPU (CUDA / Metal) so appending to
+/// the unused `[start..end)` tail NEVER triggers MLX's `is_donatable()` COW full-slab
+/// copy even when a transient rollback clone holds a ref to the committed `[0..start)`
+/// prefix (e.g. `commit_scheduled_verify_wave` holding `lane.mtp_state` at `base_len = start`
+/// while advancing `scratch_mtp_state` into `[start..end)`). Falls back to
+/// `slice_assign_axis_inplace` on CPU or unsupported geometries.
+fn write_rows_into_grown_slab(
+    slot: &mut Option<MxArray>,
+    start: usize,
+    end: usize,
+    src: &MxArray,
+) -> Result<()> {
+    let dim = src.shape_at(1)?;
     let buf = slot
         .as_mut()
         .ok_or_else(|| Error::from_reason("NemoChonkFlatDsaLayerCache: slab missing after grow"))?;
@@ -839,13 +850,205 @@ impl NemoChonkFlatDsaLayerCache {
         } else {
             self.base_cap
         };
-        write_rows_into_slab(&mut self.base_keys, start, end, target_cap, k)?;
-        write_rows_into_slab(&mut self.base_values, start, end, target_cap, v)?;
+        ensure_slab_capacity(&mut self.base_keys, start, target_cap, k)?;
+        ensure_slab_capacity(&mut self.base_values, start, target_cap, v)?;
         if let Some(ki) = k_idx {
-            write_rows_into_slab(&mut self.base_index_keys, start, end, target_cap, ki)?;
+            ensure_slab_capacity(&mut self.base_index_keys, start, target_cap, ki)?;
+        }
+        self.base_cap = target_cap;
+
+        let batched_ok = if let Ok(offset) = i32::try_from(start)
+            && let (Some(kb), Some(vb)) = (self.base_keys.as_ref(), self.base_values.as_ref())
+        {
+            let mut entries: Vec<(&MxArray, &MxArray, i32)> = Vec::with_capacity(3);
+            entries.push((kb, k, offset));
+            entries.push((vb, v, offset));
+            if let (Some(kib), Some(ki)) = (self.base_index_keys.as_ref(), k_idx) {
+                entries.push((kib, ki, offset));
+            }
+            if let Some(updated) = crate::kernels::kv::store_rows_2d_batch(&entries)? {
+                let mut iter = updated.into_iter();
+                if let Some(uk) = iter.next() {
+                    self.base_keys = Some(uk);
+                }
+                if let Some(uv) = iter.next() {
+                    self.base_values = Some(uv);
+                }
+                if k_idx.is_some()
+                    && let Some(uki) = iter.next()
+                {
+                    self.base_index_keys = Some(uki);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !batched_ok {
+            write_rows_into_grown_slab(&mut self.base_keys, start, end, k)?;
+            write_rows_into_grown_slab(&mut self.base_values, start, end, v)?;
+            if let Some(ki) = k_idx {
+                write_rows_into_grown_slab(&mut self.base_index_keys, start, end, ki)?;
+            }
         }
         self.base_len = end;
-        self.base_cap = target_cap;
+        Ok(())
+    }
+
+    /// Batched append across `B` flat DSA caches in ONE `mlx_kv_store_rows`
+    /// GPU primitive dispatch (`3 * B` slabs -> 1 primitive).
+    ///
+    /// Overlay caches and empty appends are handled inline; committed caches
+    /// have their slabs grown if needed and then written together via
+    /// [`crate::kernels::kv::store_rows_2d_batch`], falling back cleanly to
+    /// per-slab writes on CPU or unsupported geometries.
+    pub fn append_batch(
+        caches: &mut [&mut Self],
+        items: &[(&MxArray, &MxArray, Option<&MxArray>)],
+    ) -> Result<()> {
+        if caches.len() != items.len() {
+            return Err(Error::from_reason(format!(
+                "NemoChonkFlatDsaLayerCache::append_batch: length mismatch ({} != {})",
+                caches.len(),
+                items.len()
+            )));
+        }
+        if caches.is_empty() {
+            return Ok(());
+        }
+        if caches.len() == 1 {
+            let (k, v, ki) = items[0];
+            return caches[0].append(k, v, ki);
+        }
+
+        #[derive(Clone, Copy)]
+        enum SlabKind {
+            Keys,
+            Values,
+            IndexKeys,
+        }
+
+        struct CommittedPlan {
+            cache_idx: usize,
+            start: usize,
+            end: usize,
+            offset_i32: Option<i32>,
+            has_idx: bool,
+        }
+
+        let mut committed: Vec<CommittedPlan> = Vec::with_capacity(caches.len());
+        let mut all_offsets_i32 = true;
+        let mut total_slabs = 0usize;
+
+        for (idx, (&(k, v, ki), cache)) in items.iter().zip(caches.iter_mut()).enumerate() {
+            let n = k.shape_at(0)? as usize;
+            if n == 0 {
+                continue;
+            }
+            if cache.is_overlay {
+                cache.append(k, v, ki)?;
+                continue;
+            }
+            let start = cache.base_len;
+            let end = start + n;
+            let target_cap = if end > cache.base_cap {
+                end.next_multiple_of(FLAT_DSA_CACHE_STEP)
+            } else {
+                cache.base_cap
+            };
+            ensure_slab_capacity(&mut cache.base_keys, start, target_cap, k)?;
+            ensure_slab_capacity(&mut cache.base_values, start, target_cap, v)?;
+            if let Some(k_idx) = ki {
+                ensure_slab_capacity(&mut cache.base_index_keys, start, target_cap, k_idx)?;
+            }
+            cache.base_cap = target_cap;
+            let offset_i32 = i32::try_from(start).ok();
+            if offset_i32.is_none() {
+                all_offsets_i32 = false;
+            }
+            total_slabs += if ki.is_some() { 3 } else { 2 };
+            committed.push(CommittedPlan {
+                cache_idx: idx,
+                start,
+                end,
+                offset_i32,
+                has_idx: ki.is_some(),
+            });
+        }
+
+        if committed.is_empty() {
+            return Ok(());
+        }
+
+        let batched_updated = if all_offsets_i32 && total_slabs <= 256 {
+            let mut entries: Vec<(&MxArray, &MxArray, i32)> = Vec::with_capacity(total_slabs);
+            let mut targets: Vec<(usize, SlabKind)> = Vec::with_capacity(total_slabs);
+            for plan in &committed {
+                let offset = match plan.offset_i32 {
+                    Some(o) => o,
+                    None => continue,
+                };
+                let cache = &caches[plan.cache_idx];
+                let (k, v, ki) = items[plan.cache_idx];
+                let kb = cache.base_keys.as_ref().ok_or_else(|| {
+                    Error::from_reason("NemoChonkFlatDsaLayerCache: base_keys missing after grow")
+                })?;
+                let vb = cache.base_values.as_ref().ok_or_else(|| {
+                    Error::from_reason("NemoChonkFlatDsaLayerCache: base_values missing after grow")
+                })?;
+                entries.push((kb, k, offset));
+                targets.push((plan.cache_idx, SlabKind::Keys));
+                entries.push((vb, v, offset));
+                targets.push((plan.cache_idx, SlabKind::Values));
+                if plan.has_idx
+                    && let Some(k_idx) = ki
+                {
+                    let kib = cache.base_index_keys.as_ref().ok_or_else(|| {
+                        Error::from_reason(
+                            "NemoChonkFlatDsaLayerCache: base_index_keys missing after grow",
+                        )
+                    })?;
+                    entries.push((kib, k_idx, offset));
+                    targets.push((plan.cache_idx, SlabKind::IndexKeys));
+                }
+            }
+            crate::kernels::kv::store_rows_2d_batch(&entries)?.map(|updated| (targets, updated))
+        } else {
+            None
+        };
+
+        if let Some((targets, updated)) = batched_updated {
+            for ((cache_idx, kind), arr) in targets.into_iter().zip(updated) {
+                match kind {
+                    SlabKind::Keys => caches[cache_idx].base_keys = Some(arr),
+                    SlabKind::Values => caches[cache_idx].base_values = Some(arr),
+                    SlabKind::IndexKeys => caches[cache_idx].base_index_keys = Some(arr),
+                }
+            }
+            for plan in committed {
+                caches[plan.cache_idx].base_len = plan.end;
+            }
+            return Ok(());
+        }
+
+        for plan in committed {
+            let cache = &mut caches[plan.cache_idx];
+            let (k, v, ki) = items[plan.cache_idx];
+            write_rows_into_grown_slab(&mut cache.base_keys, plan.start, plan.end, k)?;
+            write_rows_into_grown_slab(&mut cache.base_values, plan.start, plan.end, v)?;
+            if let Some(k_idx) = ki {
+                write_rows_into_grown_slab(
+                    &mut cache.base_index_keys,
+                    plan.start,
+                    plan.end,
+                    k_idx,
+                )?;
+            }
+            cache.base_len = plan.end;
+        }
         Ok(())
     }
 

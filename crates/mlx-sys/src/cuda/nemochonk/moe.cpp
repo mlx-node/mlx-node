@@ -80,6 +80,7 @@ CUfunction moe_kernel(cu::Device& device, std::string_view entry) {
       static constexpr const char* kAllEntries[] = {
           "nc_clamped_relu2_kernel",
           "nc_moe_router_kernel",
+          "nc_moe_router_warp_kernel",
           "nc_moe_plan",
           "nc_mxfp4_moe_w1_act_r4",
           "nc_mxfp4_moe_w2_combine_norm_t1<4>",
@@ -568,7 +569,6 @@ class NemochonkMoeRouterCuda final : public Primitive {
     encoder.set_output_array(out_indices);
     encoder.set_output_array(out_weights);
 
-    auto fn = moe_kernel(encoder.device(), "nc_moe_router_kernel");
     cu::KernelArgs args;
     args.append(logits);
     args.append<CUdeviceptr>(bias_ptr);
@@ -580,8 +580,23 @@ class NemochonkMoeRouterCuda final : public Primitive {
     args.append<float>(routed_scale_);
     args.append<uint32_t>(flags);
 
-    encoder.add_kernel_node_raw(
-        fn, dim3(T, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+    if (E <= 512u) {
+      auto fn = moe_kernel(encoder.device(), "nc_moe_router_warp_kernel");
+      ensure_smem_carveout(fn, 0);
+      const uint32_t warps_per_cta = std::min<uint32_t>(T, 8u);
+      const uint32_t blocks = (T + warps_per_cta - 1u) / warps_per_cta;
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3(blocks, 1, 1),
+          dim3(warps_per_cta * 32u, 1, 1),
+          {},
+          0,
+          args.args());
+    } else {
+      auto fn = moe_kernel(encoder.device(), "nc_moe_router_kernel");
+      encoder.add_kernel_node_raw(
+          fn, dim3(T, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+    }
   }
 
  private:
@@ -1086,6 +1101,7 @@ class NemochonkMxfp4MoeCuda final : public UnaryPrimitive {
         encoder.set_output_array(h2_out);
 
         auto fn = moe_kernel(dev, "nc_mxfp4_moe_combine_norm");
+        ensure_smem_carveout(fn, 0);
         cu::KernelArgs args;
         args.append(h2_out);
         args.append(indices);
@@ -1098,8 +1114,11 @@ class NemochonkMxfp4MoeCuda final : public UnaryPrimitive {
         args.append<uint32_t>(top_k);
         args.append<float>(norm_eps_);
         args.append<uint32_t>(flags);
+        const uint32_t d4 = D_lat >> 2u;
+        const uint32_t combine_threads =
+            (d4 == 0u) ? 32u : std::min<uint32_t>(256u, ((d4 + 31u) & ~31u));
         encoder.add_kernel_node_raw(
-            fn, dim3(T, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+            fn, dim3(T, 1, 1), dim3(combine_threads, 1, 1), {}, 0, args.args());
       }
       return;
     }

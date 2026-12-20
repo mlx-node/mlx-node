@@ -24,6 +24,12 @@ mlx_array* mxfp8_few_with_clamp(
     mlx_array* w,
     mlx_array* scales,
     float clamp_relu2_scale);
+mlx_array* mxfp8_prefill_with_clamp(
+    mlx_array* x,
+    mlx_array* w,
+    mlx_array* scales,
+    int32_t mode,
+    float clamp_relu2_scale);
 }  // namespace mlx::core::mxfp8_dense_cuda
 
 namespace mlx_node::nemochonk_cuda {
@@ -103,13 +109,19 @@ CUfunction lm_head_kernel(cu::Device& device, std::string_view entry) {
           "nc_bf16_u4<2, 4, 2, false>",
           "nc_bf16_u4<4, 8, 2, false>",
           "nc_bf16_u4<8, 4, 2, false>",
-          // BF16 single-pass few-row Tensor Core MMA (M = 9..24, 1x weight read)
+          // BF16 single-pass few-row Tensor Core MMA (M = 5..24, 1x weight read)
+          "nc_bf16_few_mma<1, 0, false>",
+          "nc_bf16_few_mma<1, 0, true>",
           "nc_bf16_few_mma<2, 0, false>",
           "nc_bf16_few_mma<2, 0, true>",
           "nc_bf16_few_mma<3, 0, false>",
           "nc_bf16_few_mma<3, 0, true>",
+          "nc_bf16_few_mma<1, 1, false>",
           "nc_bf16_few_mma<2, 1, false>",
           "nc_bf16_few_mma<3, 1, false>",
+          "nc_bf16_few_mma<1, 2, false>",
+          "nc_bf16_few_mma<2, 2, false>",
+          "nc_bf16_few_mma<3, 2, false>",
           // BF16 Tensor Core MMA prefill
           "nc_bf16_gemm_mma<32, 64, 0, false>",
           "nc_bf16_gemm_mma<32, 64, 0, true>",
@@ -610,14 +622,13 @@ class NemochonkBf16LinearCuda final : public UnaryPrimitive {
     args.append<int32_t>(0);
     args.append<float>(clamp_relu2_scale_);
 
-    if (M <= 8) {
-      static constexpr const char* kEntries[4][2] = {
+    if (M <= 4) {
+      static constexpr const char* kEntries[3][2] = {
           {"nc_bf16_u4<1, 4, 0, false>", "nc_bf16_u4<1, 4, 0, true>"},
           {"nc_bf16_u4<2, 4, 0, false>", "nc_bf16_u4<2, 4, 0, true>"},
           {"nc_bf16_u4<4, 8, 0, false>", "nc_bf16_u4<4, 8, 0, true>"},
-          {"nc_bf16_u4<8, 4, 0, false>", "nc_bf16_u4<8, 4, 0, true>"},
       };
-      const int bucket = (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : 3));
+      const int bucket = (M == 1) ? 0 : (M == 2 ? 1 : 2);
       const int num_warps = (bucket == 2) ? 8 : 4;
       auto fn = lm_head_kernel(
           encoder.device(), kEntries[bucket][has_clamp ? 1 : 0]);
@@ -633,11 +644,12 @@ class NemochonkBf16LinearCuda final : public UnaryPrimitive {
     }
 
     if (M <= 24) {
-      static constexpr const char* kFewMmaEntries[2][2] = {
+      static constexpr const char* kFewMmaEntries[3][2] = {
+          {"nc_bf16_few_mma<1, 0, false>", "nc_bf16_few_mma<1, 0, true>"},
           {"nc_bf16_few_mma<2, 0, false>", "nc_bf16_few_mma<2, 0, true>"},
           {"nc_bf16_few_mma<3, 0, false>", "nc_bf16_few_mma<3, 0, true>"},
       };
-      const int m_bucket = (M <= 16) ? 0 : 1;
+      const int m_bucket = (M - 1) >> 3;
       auto fn = lm_head_kernel(
           encoder.device(), kFewMmaEntries[m_bucket][has_clamp ? 1 : 0]);
       ensure_smem_carveout(fn, 50);
@@ -737,14 +749,13 @@ class NemochonkBf16LinearSplit2Cuda final : public Primitive {
     args.append<int32_t>(static_cast<int32_t>(split_n_));
     args.append<float>(0.0f);
 
-    if (M <= 8) {
-      static constexpr const char* kEntries[4] = {
+    if (M <= 4) {
+      static constexpr const char* kEntries[3] = {
           "nc_bf16_u4<1, 4, 1, false>",
           "nc_bf16_u4<2, 4, 1, false>",
           "nc_bf16_u4<4, 8, 1, false>",
-          "nc_bf16_u4<8, 4, 1, false>",
       };
-      const int bucket = (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : 3));
+      const int bucket = (M == 1) ? 0 : (M == 2 ? 1 : 2);
       const int num_warps = (bucket == 2) ? 8 : 4;
       auto fn = lm_head_kernel(encoder.device(), kEntries[bucket]);
       ensure_smem_carveout(fn, 0);
@@ -759,10 +770,13 @@ class NemochonkBf16LinearSplit2Cuda final : public Primitive {
     }
 
     if (M <= 24) {
-      const char* entry =
-          (M <= 16) ? "nc_bf16_few_mma<2, 1, false>"
-                    : "nc_bf16_few_mma<3, 1, false>";
-      auto fn = lm_head_kernel(encoder.device(), entry);
+      static constexpr const char* kFewMmaEntries[3] = {
+          "nc_bf16_few_mma<1, 1, false>",
+          "nc_bf16_few_mma<2, 1, false>",
+          "nc_bf16_few_mma<3, 1, false>",
+      };
+      const int m_bucket = (M - 1) >> 3;
+      auto fn = lm_head_kernel(encoder.device(), kFewMmaEntries[m_bucket]);
       ensure_smem_carveout(fn, 50);
       const int row_blocks = (N + 15) / 16;
       const uint32_t gx = persistent_grid(
@@ -951,34 +965,64 @@ class NemochonkLmHeadF32Cuda final : public UnaryPrimitive {
     args.append<int32_t>(0);
     args.append<float>(0.0f);
 
-    const int sm_count = device_sm_count(encoder.device().cuda_device());
-    const uint32_t m32 = static_cast<uint32_t>((M + 31) / 32);
-    const uint32_t v64 = static_cast<uint32_t>((V + 63) / 64);
-    // For small (M, V) such as 4-lane MTP MoE router (M=16, V=512 -> 8 MMA CTAs
-    // on 48 SMs), slicing M by 8 across gridDim.y in nc_bf16_u4<8, 4, 2, false>
-    // launches 256 CTAs (full SM saturation, 0 SMEM, exact FP32 FMA, 1 launch).
-    const bool small_grid_u4 =
-        (M <= 32) && (V <= 2048) && (static_cast<int64_t>(m32) * v64 < sm_count);
-
-    if (M <= 8 || small_grid_u4) {
-      static constexpr const char* kEntries[4] = {
+    if (M <= 4) {
+      static constexpr const char* kEntries[3] = {
           "nc_bf16_u4<1, 4, 2, false>",
           "nc_bf16_u4<2, 4, 2, false>",
           "nc_bf16_u4<4, 8, 2, false>",
-          "nc_bf16_u4<8, 4, 2, false>",
       };
-      const int bucket = (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : 3));
+      const int bucket = (M == 1) ? 0 : (M == 2 ? 1 : 2);
       const int num_warps = (bucket == 2) ? 8 : 4;
-      const int m_cap = (bucket == 0) ? 1 : (bucket == 1 ? 2 : (bucket == 2 ? 4 : 8));
       auto fn = lm_head_kernel(encoder.device(), kEntries[bucket]);
       ensure_smem_carveout(fn, 0);
       encoder.add_kernel_node_raw(
           fn,
-          dim3(
-              static_cast<uint32_t>((V + num_warps - 1) / num_warps),
-              static_cast<uint32_t>((M + m_cap - 1) / m_cap),
-              1),
+          dim3(static_cast<uint32_t>((V + num_warps - 1) / num_warps), 1, 1),
           dim3(32, static_cast<uint32_t>(num_warps), 1),
+          {},
+          0,
+          args.args());
+      return;
+    }
+
+    if (M <= 24) {
+      static constexpr const char* kFewMmaEntries[3] = {
+          "nc_bf16_few_mma<1, 2, false>",
+          "nc_bf16_few_mma<2, 2, false>",
+          "nc_bf16_few_mma<3, 2, false>",
+      };
+      const int m_bucket = (M - 1) >> 3;
+      auto fn = lm_head_kernel(encoder.device(), kFewMmaEntries[m_bucket]);
+      ensure_smem_carveout(fn, 50);
+      const int row_blocks = (V + 15) / 16;
+      const uint32_t gx = persistent_grid(
+          fn, encoder.device().cuda_device(), row_blocks, 256);
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3(gx, 1, 1),
+          dim3(32, 8, 1),
+          {},
+          0,
+          args.args());
+      return;
+    }
+
+    const int sm_count = device_sm_count(encoder.device().cuda_device());
+    const uint32_t m32 = static_cast<uint32_t>((M + 31) / 32);
+    const uint32_t v64 = static_cast<uint32_t>((V + 63) / 64);
+    const bool small_grid_u4 =
+        (M <= 32) && (V <= 2048) && (static_cast<int64_t>(m32) * v64 < sm_count);
+
+    if (small_grid_u4) {
+      auto fn = lm_head_kernel(encoder.device(), "nc_bf16_u4<8, 4, 2, false>");
+      ensure_smem_carveout(fn, 0);
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3(
+              static_cast<uint32_t>((V + 3) / 4),
+              static_cast<uint32_t>((M + 7) / 8),
+              1),
+          dim3(32, 4, 1),
           {},
           0,
           args.args());
@@ -1359,7 +1403,12 @@ class NemochonkMxfp4LmHeadTopk16Cuda final : public Primitive {
     const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
     const int V = w.shape(0);
 
-    const int num_splits = std::max(1, std::min(4096, (V + 63) / 64));
+    const bool use_mma = (M >= 5 && V <= 262144);
+    // On the s1_u4 (M <= 4) path, 384 splits = 8 waves x 48 SMs keeps scratch
+    // traffic L2-resident (~49 KB/row vs 524 KB/row at 4096 splits) and shrinks
+    // s2 to 128 threads; s1_mma processes 64 rows/CTA so it uses ceil(V / 64).
+    const int max_splits = use_mma ? 4096 : 384;
+    const int num_splits = std::max(1, std::min(max_splits, (V + 63) / 64));
     const int min_s2_threads = (num_splits + 3) / 4;
     int s2_threads = 32;
     while (s2_threads < min_s2_threads && s2_threads < 1024) {
@@ -1389,7 +1438,7 @@ class NemochonkMxfp4LmHeadTopk16Cuda final : public Primitive {
     s1_args.append<int32_t>(K);
     s1_args.append<int32_t>(num_splits);
 
-    if (M >= 5 && V <= 262144) {
+    if (use_mma) {
       auto fn = lm_head_kernel(encoder.device(), "nc_mxfp4_lm_head_topk16_s1_mma");
       ensure_smem_carveout(fn, 100);
       encoder.add_kernel_node_raw(
@@ -1850,12 +1899,20 @@ mlx_array* mxfp8_linear(
     if (M > static_cast<uint64_t>(INT32_MAX)) {
       return nullptr;
     }
-    // For M = 9..=32, route through Mxfp8FewCuda (2-stage BK=256 TC MMA + Split-K)
-    // with fused ClampedReLU2 epilogue (single launch for split_k == 1, 0 DRAM roundtrip).
-    if (M >= 9u && M <= 32u) {
+    // Route M = 1..=32 through Mxfp8FewCuda (1-warp/row 8-CTA/SM for M<=4,
+    // 2-stage BK=256 TC MMA + persistent Split-K for M=5..=32) and M >= 33
+    // through Mxfp8PrefillCuda (Bf16Tc mode=1 with fused ClampedReLU2 epilogue
+    // + lossless BF16 pre-scaling + persistent Split-K).
+    if (M >= 1u && M <= 32u) {
       if (auto* few_out = mlx::core::mxfp8_dense_cuda::mxfp8_few_with_clamp(
               x, w_u32, s_u8, clamp_relu2_scale)) {
         return few_out;
+      }
+    } else if (M >= 33u) {
+      if (auto* prefill_out =
+              mlx::core::mxfp8_dense_cuda::mxfp8_prefill_with_clamp(
+                  x, w_u32, s_u8, /*mode=*/1, clamp_relu2_scale)) {
+        return prefill_out;
       }
     }
 

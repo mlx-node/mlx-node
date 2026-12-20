@@ -158,6 +158,30 @@ inline array align_wide_scalar(
       : cu::ensure_row_contiguous_aligned<2>(a, s, enc);
 }
 
+inline bool can_donate_wide_r(
+    const std::vector<array>& inputs,
+    const array& r_aligned,
+    const array& out_r,
+    bool r_in_donatable) {
+  const array& r_in = inputs[0];
+  if (!r_in_donatable ||
+      r_aligned.data_shared_ptr() != r_in.data_shared_ptr() ||
+      !r_in.flags().row_contiguous ||
+      r_in.shape() != out_r.shape() ||
+      r_in.dtype() != out_r.dtype() ||
+      r_in.data_size() != out_r.size() ||
+      r_in.buffer_size() > std::max<size_t>(out_r.nbytes() * 2u, 1024u)) {
+    return false;
+  }
+  const auto& r_ptr = r_in.data_shared_ptr();
+  for (size_t i = 1; i < inputs.size(); ++i) {
+    if (inputs[i].data_shared_ptr() == r_ptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class WideReadNormCuda final : public Primitive {
  public:
   WideReadNormCuda(Stream s, float eps) : Primitive(s), eps_(eps) {}
@@ -321,6 +345,7 @@ class WideWriteCuda final : public Primitive {
     const uint32_t S = static_cast<uint32_t>(inputs[0].shape(1));
     const uint32_t D = static_cast<uint32_t>(inputs[0].shape(2));
 
+    const bool r_in_donatable = inputs[0].is_donatable();
     array r = align_wide_vec(inputs[0], D, s, enc);
     array ua = align_wide_vec(inputs[1], D, s, enc);
     array wl = align_wide_scalar(inputs[2], s, enc);
@@ -331,7 +356,11 @@ class WideWriteCuda final : public Primitive {
     }
 
     auto& out = outputs[0];
-    out.set_data(cu::malloc_async(out.nbytes(), enc));
+    if (can_donate_wide_r(inputs, r, out, r_in_donatable)) {
+      out.copy_shared_buffer(r);
+    } else {
+      out.set_data(cu::malloc_async(out.nbytes(), enc));
+    }
 
     enc.set_input_array(r);
     enc.set_input_array(ua);
@@ -407,6 +436,7 @@ class WideWriteReadNormCuda final : public Primitive {
     const uint32_t S = static_cast<uint32_t>(inputs[0].shape(1));
     const uint32_t D = static_cast<uint32_t>(inputs[0].shape(2));
 
+    const bool r_in_donatable = inputs[0].is_donatable();
     array r = align_wide_vec(inputs[0], D, s, enc);
     array ua = align_wide_vec(inputs[1], D, s, enc);
     array wl = align_wide_scalar(inputs[2], s, enc);
@@ -418,7 +448,11 @@ class WideWriteReadNormCuda final : public Primitive {
       ub.emplace(align_wide_vec(inputs[6], D, s, enc));
     }
 
-    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+    if (can_donate_wide_r(inputs, r, outputs[0], r_in_donatable)) {
+      outputs[0].copy_shared_buffer(r);
+    } else {
+      outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+    }
     outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), enc));
 
     enc.set_input_array(r);
@@ -503,6 +537,7 @@ class WideWriteDualReadNormCuda final : public Primitive {
     const uint32_t S = static_cast<uint32_t>(inputs[0].shape(1));
     const uint32_t D = static_cast<uint32_t>(inputs[0].shape(2));
 
+    const bool r_in_donatable = inputs[0].is_donatable();
     array r = align_wide_vec(inputs[0], D, s, enc);
     array ua = align_wide_vec(inputs[1], D, s, enc);
     array wl = align_wide_scalar(inputs[2], s, enc);
@@ -516,7 +551,11 @@ class WideWriteDualReadNormCuda final : public Primitive {
       ub.emplace(align_wide_vec(inputs[8], D, s, enc));
     }
 
-    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+    if (can_donate_wide_r(inputs, r, outputs[0], r_in_donatable)) {
+      outputs[0].copy_shared_buffer(r);
+    } else {
+      outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), enc));
+    }
     outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), enc));
     outputs[2].set_data(cu::malloc_async(outputs[2].nbytes(), enc));
 

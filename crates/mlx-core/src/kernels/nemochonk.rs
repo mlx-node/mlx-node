@@ -3445,10 +3445,15 @@ pub fn bf16_linear_split2(x: &MxArray, w: &MxArray, split_n: usize) -> Result<(M
 /// - CUDA `M == 1..=8`: dispatches `nc_mxfp8_linear_u4` streaming `uint4` with fused `ClampedReLU2`.
 /// - CUDA `M == 9..=32`: dispatches `sys::mlx_nemochonk_mxfp8_linear` -> `Mxfp8FewCuda`
 ///   (`mxfp8_few_mma`, 2-stage BK=256 TC MMA + Split-K) with fused `ClampedReLU2` epilogue.
-/// - CUDA `M >= 33`: routes to `mlx_mxfp8_prefill_cuda(..., mode=Auto)` (`bm32_bn64` + Split-K
-///   for `M = 33..=127`; Blackwell native FP8×FP8 `cublasLtMatmul` with `swizzled_scales` for
-///   `M >= 128`) + optional `clamped_relu2(..., false)`.
-///   Falls back cleanly to `sys::mlx_nemochonk_mxfp8_linear` / `mlx_quantized_matmul` if null.
+/// - CUDA `M >= 33`:
+///   - When `clamp_relu2_scale > 0.0 && (m < 128 || swizzled_scales.is_none())`: dispatches
+///     directly to `sys::mlx_nemochonk_mxfp8_linear` (`Mxfp8PrefillCuda` with fused
+///     `ClampedReLU2` epilogue in 1 kernel).
+///   - Otherwise (`clamp_relu2_scale == 0.0` or `m >= 128 && swizzled_scales.is_some()`):
+///     routes to `mlx_mxfp8_prefill_cuda(..., mode=Auto)` (Blackwell native FP8×FP8
+///     `cublasLtMatmul` with `swizzled_scales` at `M >= 128`) + optional `clamped_relu2`.
+///
+/// Falls back cleanly to `sys::mlx_nemochonk_mxfp8_linear` / `mlx_quantized_matmul` if null.
 ///
 /// Returns `[..., N]` BF16.
 #[inline]
@@ -3466,7 +3471,9 @@ pub fn mxfp8_linear_with_swizzled_scales(
             let k = x.shape_at(x_ndim - 1)? as usize;
             if k >= 32 && k.is_multiple_of(32) {
                 let m = (x.size()? as usize) / k;
-                if m >= 33 {
+                let use_fused_clamp_prefill =
+                    clamp_relu2_scale > 0.0 && (m < 128 || swizzled_scales.is_none());
+                if m >= 33 && !use_fused_clamp_prefill {
                     let mode = if swizzled_scales.is_some() {
                         crate::kernels::linear::Mxfp8PrefillMode::Auto
                     } else {

@@ -127,9 +127,11 @@ CUfunction dsa_kernel(cu::Device& device, std::string_view entry) {
           "nc_dsa_flat_overlay_mqa_splitk_cuda<true>",
           // 11. Split-K MQA Reduce
           "nc_dsa_mqa_reduce_cuda",
-          // 12-13. Prefill Tensor Core MQA (Sparse & Dense)
-          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false>",
-          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true>",
+          // 12-13. Tensor Core MQA (16-head Split-K Sparse & Dense + 4Q Dense Prefill)
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, false>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, true>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, false>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, true>",
           "nc_dsa_paged_mqa_prefill_dense_tc_cuda<false>",
           "nc_dsa_paged_mqa_prefill_dense_tc_cuda<true>",
       };
@@ -197,7 +199,7 @@ struct NemochonkDsaWorkspace {
 
   size_t cap_cand = 0;
   std::optional<array> cand_ids;     // [cap_cand] int32
-  std::optional<array> cand_scores;  // [cap_cand] float32
+  std::optional<array> cand_scores;  // [cap_cand] uint32 (ordered radix keys)
 
   size_t cap_q_round = 0;
   std::optional<array> q_round;      // [cap_q_round, 128] bfloat16
@@ -309,7 +311,7 @@ struct NemochonkDsaWorkspace {
       new_cand_ids.emplace(
           alloc_persistent({static_cast<int>(new_cap_cand)}, int32, encoder));
       new_cand_scores.emplace(
-          alloc_persistent({static_cast<int>(new_cap_cand)}, float32, encoder));
+          alloc_persistent({static_cast<int>(new_cap_cand)}, uint32, encoder));
     }
     if (alloc_q_round) {
       new_cap_q_round = bucket_elems(need_q_round_rows, 64u, 1024u);
@@ -472,6 +474,31 @@ inline uint32_t choose_mqa_k_splits(
   const uint32_t min_splits =
       (target_blocks + base_blocks - 1u) / base_blocks;
   return std::max<uint32_t>(2u, std::min<uint32_t>(4u, min_splits));
+}
+
+inline uint32_t choose_tc_mqa_k_splits(
+    uint32_t Q, uint32_t h_tiles, uint32_t work_keys, int sm_count) {
+  const uint32_t base_blocks = Q * h_tiles;
+  if (Q >= 32u || work_keys < 128u ||
+      base_blocks >= std::max<uint32_t>(48u, static_cast<uint32_t>(sm_count))) {
+    return 1u;
+  }
+  uint32_t want = 1u;
+  if (base_blocks == 1u) {
+    want = 32u;
+  } else if (base_blocks == 2u) {
+    want = 16u;
+  } else if (base_blocks <= 4u) {
+    want = 12u;
+  } else if (base_blocks <= 8u) {
+    want = 8u;
+  } else if (base_blocks <= 16u) {
+    want = 4u;
+  } else {
+    want = 2u;
+  }
+  const uint32_t max_by_keys = std::max<uint32_t>(1u, (work_keys + 63u) / 64u);
+  return std::min(want, max_by_keys);
 }
 
 // Zero-copy strided-row check: trailing dims [1 .. ndim-1] must be tightly
@@ -892,20 +919,44 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     const uint32_t score_grid_x_32 = (max_keys + 31u) / 32u;
     const uint32_t score_grid_x_64 = (max_keys + 63u) / 64u;
 
-    // Tile Q so the temporary FP32 scores buffer stays <= 20 MiB (fits in 24 MiB
-    // L2 between score_tc and radix11 selection while keeping tile_q >= 32 at
-    // 154K-164K ctx).
-    const size_t bytes_per_row = static_cast<size_t>(score_stride) * sizeof(float);
-    constexpr size_t kScoreBudgetBytes = 20ULL << 20;
-    uint32_t max_tile_q = std::max<uint32_t>(
-        1u,
-        static_cast<uint32_t>(
-            std::min<size_t>(256u, kScoreBudgetBytes / std::max<size_t>(1u, bytes_per_row))));
+    constexpr uint32_t kNcPass1RegCacheElemsHost = 20u;
+    constexpr uint32_t kKPartSize = 16384u;
+    const bool use_k_partitioned =
+        need_score && h_divides_16 && (max_keys > kKPartSize) &&
+        (Q >= 64u) && (topk_ <= 8192u);
+    const uint32_t k_num_parts = use_k_partitioned
+        ? ((max_keys + kKPartSize - 1u) / kKPartSize)
+        : 1u;
+
+    // Tile Q:
+    // - In K-partitioned mode (`max_keys > 16384 && Q >= 64`): keep tile_q up
+    //   to 256 so compact [tile_q, 16384] scores (<= 16 MiB) + 16,384 keys
+    //   (4 MiB) stay resident in 24 MiB L2 between score_tc and radix11_part!
+    // - Otherwise: bound temporary FP32 scores to <= 20 MiB.
+    uint32_t max_tile_q = 1u;
+    if (use_k_partitioned) {
+      constexpr size_t kKPartCandBudgetElems = 8ULL << 20; // 64 MiB across ids+scores
+      const size_t cand_per_q =
+          static_cast<size_t>(k_num_parts) * static_cast<size_t>(topk_);
+      max_tile_q = std::max<uint32_t>(
+          1u,
+          static_cast<uint32_t>(std::min<size_t>(
+              256u, kKPartCandBudgetElems / std::max<size_t>(1u, cand_per_q))));
+    } else {
+      const size_t bytes_per_row = static_cast<size_t>(score_stride) * sizeof(float);
+      constexpr size_t kScoreBudgetBytes = 20ULL << 20;
+      max_tile_q = std::max<uint32_t>(
+          1u,
+          static_cast<uint32_t>(std::min<size_t>(
+              256u, kScoreBudgetBytes / std::max<size_t>(1u, bytes_per_row))));
+    }
 
     // Determine multi-wave super_bq for TC scoring (up to 4 waves reusing staged K[64,128]).
     const uint32_t tc_wave_q = h_divides_16 ? (4u * (16u / H_idx)) : 0u;
     uint32_t tc_super_bq = tc_wave_q;
     const bool prefill_tc_eligible = h_divides_16 && (Q >= 25u);
+    const uint32_t score_grid_x_64_eff =
+        use_k_partitioned ? (kKPartSize / 64u) : score_grid_x_64;
     if (prefill_tc_eligible && std::min<uint32_t>(Q, max_tile_q) >= 8u) {
       uint32_t waves = 4u;
       while (waves > 1u) {
@@ -915,7 +966,8 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
               (Q > max_tile_q) ? ((max_tile_q / sbq) * sbq) : max_tile_q;
           const uint32_t eff_tile_q = std::min<uint32_t>(Q, aligned_max);
           const uint32_t grid_q = (eff_tile_q + sbq - 1u) / sbq;
-          if (static_cast<uint64_t>(grid_q) * static_cast<uint64_t>(score_grid_x_64) >=
+          if (static_cast<uint64_t>(grid_q) *
+                  static_cast<uint64_t>(score_grid_x_64_eff) >=
               static_cast<uint64_t>(sm_u) * 4ull) {
             break;
           }
@@ -939,23 +991,23 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     };
     auto plan_2stage = [&](uint32_t nq) -> Stage2Plan {
       Stage2Plan pl;
-      if (!need_score || max_keys < 2u * topk_ || topk_ > 8192u) {
+      if (!need_score || topk_ > 8192u ||
+          max_keys <= std::max<uint32_t>(16384u, 2u * topk_)) {
         return pl;
       }
-      // Decode/verify (`nq < sm_u && max_keys > 4096`): split across SMs for high
-      // parallelism even at Q=1! Long-context prefill (`max_keys > 16384`): split
-      // into <= 16,384-key partitions so every Stage-1 CTA keeps `cache_pass1 == true`
-      // in registers (eliminating 3-4x DRAM re-reads of `scores_ws`).
-      const bool is_decode_2stage = (nq < sm_u && max_keys > 4096u);
-      const bool is_prefill_2stage = (max_keys > 16384u);
-      if (!is_decode_2stage && !is_prefill_2stage) {
-        return pl;
-      }
+      // Require every partition to filter (`chunk >= 2 * topk_`) and cap
+      // `num_parts` so `total_cands = num_parts * topk_` stays within Stage-2's
+      // register-cache capacity (`kNcPass1RegCacheElems * 1024`).
+      const uint32_t max_p_filter = max_keys / (2u * topk_);
+      const uint32_t max_p_cache = std::max<uint32_t>(
+          2u, (kNcPass1RegCacheElemsHost * 1024u) / topk_);
       const uint32_t max_p = std::min<uint32_t>(
-          32u, std::min<uint32_t>(65536u / topk_, max_keys / topk_));
+          32u,
+          std::min<uint32_t>(
+              65536u / topk_, std::min(max_p_filter, max_p_cache)));
       const uint32_t cache_p = (max_keys + 16383u) / 16384u;
       uint32_t want_p = std::max<uint32_t>(2u, cache_p);
-      if (is_decode_2stage) {
+      if (nq < sm_u) {
         const uint32_t occ_p = (sm_u + nq - 1u) / nq;
         want_p = std::max(want_p, occ_p);
       }
@@ -979,27 +1031,35 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     };
 
     size_t max_cand_elems = 0;
-    for (uint32_t q0 = 0u; q0 < Q; q0 += tile_q) {
-      const uint32_t nq = std::min<uint32_t>(tile_q, Q - q0);
-      const auto pl = plan_2stage(nq);
-      if (pl.active) {
-        max_cand_elems = std::max<size_t>(
-            max_cand_elems,
-            static_cast<size_t>(nq) * static_cast<size_t>(pl.num_parts) *
-                static_cast<size_t>(topk_));
+    if (use_k_partitioned) {
+      max_cand_elems = static_cast<size_t>(tile_q) *
+          static_cast<size_t>(k_num_parts) * static_cast<size_t>(topk_);
+    } else {
+      for (uint32_t q0 = 0u; q0 < Q; q0 += tile_q) {
+        const uint32_t nq = std::min<uint32_t>(tile_q, Q - q0);
+        const auto pl = plan_2stage(nq);
+        if (pl.active) {
+          max_cand_elems = std::max<size_t>(
+              max_cand_elems,
+              static_cast<size_t>(nq) * static_cast<size_t>(pl.num_parts) *
+                  static_cast<size_t>(topk_));
+        }
       }
     }
 
     const size_t need_scores = need_score
-        ? (static_cast<size_t>(tile_q) * static_cast<size_t>(score_stride))
+        ? (use_k_partitioned
+               ? (static_cast<size_t>(tile_q) * static_cast<size_t>(kKPartSize))
+               : (static_cast<size_t>(tile_q) * static_cast<size_t>(score_stride)))
         : 0u;
     // Fuse FP8 E4M3FN + UE8M0 query round-trip directly into `decode_sharedk`
     // and `simd` scorers (eliminating the standalone 4-CTA launch + DRAM
     // round-trip on all decode / verify / MTP draft steps where Q <= 24).
     // Only allocate `q_round_ws` and run the 1-shot pre-round pass when at
     // least one tile uses the cp.async Tensor Core scorer (`score_tc`).
-    const bool any_tc_tile = need_score && h_divides_16 &&
-        (prefill_tc_eligible ? (tile_q >= 8u) : (tile_q >= 25u));
+    const bool any_tc_tile = use_k_partitioned ||
+        (need_score && h_divides_16 &&
+         (prefill_tc_eligible ? (tile_q >= 8u) : (tile_q >= 25u)));
     const bool need_q_round_pass = need_score && fp8_round_q_ && any_tc_tile;
     const size_t need_q_round_rows = need_q_round_pass
         ? (static_cast<size_t>(Q) * static_cast<size_t>(H_idx))
@@ -1058,6 +1118,7 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
 
     auto fn_select_1 =
         dsa_kernel(encoder.device(), "nc_dsa_indexer_select_radix11_cuda");
+    ensure_smem_carveout(fn_select_1, 100);
     CUfunction fn_part = nullptr;
     CUfunction fn_merge = nullptr;
     if (max_cand_elems > 0) {
@@ -1065,6 +1126,8 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
           encoder.device(), "nc_dsa_indexer_select_radix11_part_cuda");
       fn_merge = dsa_kernel(
           encoder.device(), "nc_dsa_indexer_select_radix11_merge_cuda");
+      ensure_smem_carveout(fn_part, 100);
+      ensure_smem_carveout(fn_merge, 100);
     }
 
     auto get_tc_entry = [&](uint32_t h) -> const char* {
@@ -1118,6 +1181,120 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     for (uint32_t q0 = 0u; q0 < Q; q0 += tile_q) {
       const uint32_t nq = std::min<uint32_t>(tile_q, Q - q0);
 
+      if (use_k_partitioned) {
+        auto fn_tc = dsa_kernel(encoder.device(), get_tc_entry(H_idx));
+        ensure_smem_carveout(fn_tc, 100);
+        const uint32_t tc_grid_x = (nq + tc_super_bq - 1u) / tc_super_bq;
+
+        for (uint32_t p = 0u; p < k_num_parts; ++p) {
+          const uint32_t k_lo = p * kKPartSize;
+          const uint32_t k_hi = std::min<uint32_t>(k_lo + kKPartSize, max_keys);
+          const uint32_t part_len = k_hi - k_lo;
+          const uint32_t part_stride =
+              std::max<uint32_t>(32u, round_up_32(part_len));
+          const uint32_t part_grid_y = (part_len + 63u) / 64u;
+          const uint32_t tg_part =
+              (part_len <= 4096u) ? 256u : ((part_len <= 8192u) ? 512u : 1024u);
+
+          encoder.set_input_array(q_score_src);
+          encoder.set_input_array(weights);
+          encoder.set_input_array(index_cache);
+          if (overlay_keys) encoder.set_input_array(*overlay_keys);
+          encoder.set_input_array(block_tables);
+          encoder.set_input_array(q_seq_ids);
+          encoder.set_input_array(q_positions);
+          encoder.set_output_array(*scores_ws);
+
+          cu::KernelArgs sargs;
+          sargs.append(q_score_src);
+          sargs.append(weights);
+          sargs.append(index_cache);
+          if (overlay_keys) {
+            sargs.append(*overlay_keys);
+          } else {
+            sargs.append<CUdeviceptr>(0);
+          }
+          sargs.append(block_tables);
+          sargs.append(q_seq_ids);
+          sargs.append(q_positions);
+          sargs.append(*scores_ws);
+          sargs.append<uint32_t>(nq);
+          sargs.append<uint32_t>(q0);
+          sargs.append<uint32_t>(tc_super_bq);
+          sargs.append<uint32_t>(topk_);
+          sargs.append<uint32_t>(max_keys);
+          sargs.append<uint32_t>(k_lo);
+          sargs.append<uint32_t>(k_hi);
+          sargs.append<uint32_t>(part_stride);
+          sargs.append<uint32_t>(block_size);
+          sargs.append<uint32_t>(num_pages);
+          sargs.append<uint32_t>(max_blocks);
+          sargs.append<uint32_t>(num_seqs);
+          sargs.append<uint32_t>(base_len);
+          sargs.append<uint32_t>(overlay_len);
+          sargs.append<float>(scale_);
+          sargs.append<uint64_t>(w_row_stride);
+          encoder.add_kernel_node_raw(
+              fn_tc, dim3(tc_grid_x, part_grid_y, 1), dim3(256, 1, 1), {}, 0,
+              sargs.args());
+
+          encoder.set_input_array(*scores_ws);
+          encoder.set_input_array(q_positions);
+          encoder.set_output_array(*cand_ids_ws);
+          encoder.set_output_array(*cand_scores_ws);
+          // WAR barrier on scores_ws before the next K-partition overwrites it.
+          encoder.set_output_array(*scores_ws);
+
+          cu::KernelArgs pargs;
+          pargs.append(*scores_ws);
+          pargs.append(q_positions);
+          pargs.append(*cand_ids_ws);
+          pargs.append(*cand_scores_ws);
+          pargs.append<uint32_t>(nq);
+          pargs.append<uint32_t>(q0);
+          pargs.append<uint32_t>(topk_);
+          pargs.append<uint32_t>(max_keys);
+          pargs.append<uint32_t>(part_stride);
+          pargs.append<uint32_t>(k_num_parts);
+          pargs.append<uint32_t>(p);
+          pargs.append<uint32_t>(k_lo);
+          pargs.append<uint32_t>(k_hi);
+          encoder.add_kernel_node_raw(
+              fn_part, dim3(nq, 1, 1), dim3(tg_part, 1, 1), {}, 0,
+              pargs.args());
+        }
+
+        const uint32_t total_cands = k_num_parts * topk_;
+        const uint32_t tg_merge = (total_cands <= 4096u)
+            ? 256u
+            : ((total_cands <= 8192u) ? 512u : 1024u);
+
+        encoder.set_input_array(*cand_ids_ws);
+        encoder.set_input_array(*cand_scores_ws);
+        encoder.set_input_array(q_positions);
+        encoder.set_output_array(out);
+        // WAR barriers on all reusable workspace buffers consumed in this tile.
+        encoder.set_output_array(*scores_ws);
+        encoder.set_output_array(*cand_ids_ws);
+        encoder.set_output_array(*cand_scores_ws);
+        if (q_round_ws) encoder.set_output_array(*q_round_ws);
+
+        cu::KernelArgs margs;
+        margs.append(*cand_ids_ws);
+        margs.append(*cand_scores_ws);
+        margs.append(q_positions);
+        margs.append(out);
+        margs.append<uint32_t>(nq);
+        margs.append<uint32_t>(q0);
+        margs.append<uint32_t>(topk_);
+        margs.append<uint32_t>(max_keys);
+        margs.append<uint32_t>(k_num_parts);
+        encoder.add_kernel_node_raw(
+            fn_merge, dim3(nq, 1, 1), dim3(tg_merge, 1, 1), {}, 0,
+            margs.args());
+        continue;
+      }
+
       // Dispatch 1: Score
       if (need_score) {
         encoder.set_input_array(q_score_src);
@@ -1154,6 +1331,8 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
           sargs.append<uint32_t>(tc_super_bq);
           sargs.append<uint32_t>(topk_);
           sargs.append<uint32_t>(max_keys);
+          sargs.append<uint32_t>(0u);
+          sargs.append<uint32_t>(max_keys);
           sargs.append<uint32_t>(score_stride);
           sargs.append<uint32_t>(block_size);
           sargs.append<uint32_t>(num_pages);
@@ -1172,10 +1351,16 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
               encoder.device(),
               kSharedKEntries[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0]);
           ensure_smem_carveout(fn_sk, 0);
-          constexpr uint32_t kSharedKQGroup = 4u;
+          const uint32_t q_group_size = std::max<uint32_t>(
+              1u,
+              (num_seqs == 1u && nq <= 8u)
+                  ? nq
+                  : ((nq % num_seqs == 0u && (nq / num_seqs) <= 8u)
+                         ? (nq / num_seqs)
+                         : 4u));
           const uint32_t sk_grid_y =
-              (nq + kSharedKQGroup - 1u) / kSharedKQGroup;
-          sargs.append<uint32_t>(kSharedKQGroup);
+              (nq + q_group_size - 1u) / q_group_size;
+          sargs.append<uint32_t>(q_group_size);
           sargs.append<uint32_t>(H_idx);
           sargs.append<uint32_t>(topk_);
           sargs.append<uint32_t>(max_keys);
@@ -1234,6 +1419,9 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
         pargs.append<uint32_t>(max_keys);
         pargs.append<uint32_t>(score_stride);
         pargs.append<uint32_t>(pl.num_parts);
+        pargs.append<uint32_t>(0xFFFFFFFFu);
+        pargs.append<uint32_t>(0u);
+        pargs.append<uint32_t>(0u);
         encoder.add_kernel_node_raw(
             fn_part, dim3(nq, pl.num_parts, 1), dim3(pl.tg_part, 1, 1), {}, 0,
             pargs.args());
@@ -1401,17 +1589,161 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
         ? std::min<uint32_t>(cap_keys, ((raw_max_keys + 16383u) / 16384u) * 16384u)
         : bucket_dsa_max_keys(raw_max_keys, cap_keys);
 
-    // Prefill Tensor Core FlashAttention MQA above the split-K SM-saturation crossover:
-    //   - Sparse TC (`Q` CTAs): Split-K saturates 48+ SMs better for `Q < 32`; Sparse TC
-    //     takes over at `Q >= 32`.
-    //   - Dense TC (`ceil(Q/4)` CTAs): Split-K saturates 48+ SMs better for `Q < 48` or
-    //     multi-seq batches with `< 16` queries/seq; Dense TC takes over at
-    //     `Q >= 48 && Q >= num_seqs * 16`.
-    const bool use_tc_prefill = use_sparse_
-        ? (Q >= 32u)
-        : (Q >= 48u && Q >= num_seqs * 16u);
+    // Tensor Core MQA dispatch tiers (SM >= 80, D = 256, H_kv = 1):
+    //   1. Dense 4Q TC (`Kernel 13`, ceil(Q/4) CTAs): takes over at
+    //      `Q >= 192 && Q >= num_seqs * 16` where 48+ SMs are saturated.
+    //   2. 16-head Split-K TC (`Kernel 12`, Q * ceil(H_q/16) * k_splits CTAs):
+    //      handles `H_q >= 8` for BOTH sparse (all Q, Split-K for Q = 1..31,
+    //      k_splits = 1 for Q >= 32) AND dense (Q < 192 or small Q/seq).
+    //   3. Scalar/SIMD Split-K MQA (`Kernel 9`): fallback for H_q < 8 or sm < 80.
+    const int cuda_dev = encoder.device().cuda_device();
+    const int sm_count = device_sm_count(cuda_dev);
+    const int sm_major = encoder.device().compute_capability_major();
+    const uint32_t h_tiles = (H_q + 15u) / 16u;
 
-    if (use_tc_prefill) {
+    const bool use_dense_4q_tc =
+        (!use_sparse_) && (sm_major >= 8) && (Q >= 192u) && (Q >= num_seqs * 16u);
+    if (use_dense_4q_tc) {
+      encoder.set_input_array(q_b);
+      encoder.set_input_array(kc_b);
+      encoder.set_input_array(vc_b);
+      if (is_int8_) {
+        encoder.set_input_array(*ks_b);
+        encoder.set_input_array(*vs_b);
+      }
+      encoder.set_input_array(bt_b);
+      encoder.set_input_array(sid_b);
+      encoder.set_input_array(pos_b);
+      encoder.set_output_array(out);
+
+      auto fn = dsa_kernel(
+          encoder.device(),
+          is_int8_ ? "nc_dsa_paged_mqa_prefill_dense_tc_cuda<true>"
+                   : "nc_dsa_paged_mqa_prefill_dense_tc_cuda<false>");
+      constexpr int kDenseSmemBytes = 49664;
+      ensure_dynamic_smem(fn, kDenseSmemBytes);
+      ensure_smem_carveout(fn, 100);
+      cu::KernelArgs args;
+      args.append(q_b);
+      args.append(kc_b);
+      args.append(vc_b);
+      if (is_int8_) {
+        args.append(*ks_b);
+        args.append(*vs_b);
+      } else {
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+      }
+      args.append(bt_b);
+      args.append(sid_b);
+      args.append(pos_b);
+      args.append(out);
+      args.append<uint32_t>(Q);
+      args.append<uint32_t>(H_q);
+      args.append<uint32_t>(block_size);
+      args.append<uint32_t>(num_pages);
+      args.append<uint32_t>(max_blocks);
+      args.append<uint32_t>(num_seqs);
+      args.append<uint32_t>(max_keys);
+      args.append<float>(sm_scale_);
+      args.append<uint64_t>(q_row_stride);
+      encoder.add_kernel_node_raw(
+          fn, dim3((Q + 3u) / 4u, h_tiles, 1), dim3(128, 1, 1), {},
+          kDenseSmemBytes, args.args());
+      return;
+    }
+
+    const uint32_t work_keys = use_sparse_ ? topk : max_keys;
+    if (sm_major >= 8 && H_q >= 8u) {
+      static constexpr const char* kTc16hEntries[2][2] = {
+          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, false>",
+           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, true>"},
+          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, false>",
+           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, true>"},
+      };
+      auto fn = dsa_kernel(
+          encoder.device(),
+          kTc16hEntries[is_int8_ ? 1 : 0][use_sparse_ ? 1 : 0]);
+      ensure_smem_carveout(fn, 100);
+
+      const uint32_t k_splits =
+          choose_tc_mqa_k_splits(Q, h_tiles, work_keys, sm_count);
+
+      if (k_splits == 1u) {
+        encoder.set_input_array(q_b);
+        encoder.set_input_array(kc_b);
+        encoder.set_input_array(vc_b);
+        if (is_int8_) {
+          encoder.set_input_array(*ks_b);
+          encoder.set_input_array(*vs_b);
+        }
+        encoder.set_input_array(bt_b);
+        encoder.set_input_array(sid_b);
+        encoder.set_input_array(pos_b);
+        if (use_sparse_) encoder.set_input_array(*tk_b);
+        encoder.set_output_array(out);
+
+        cu::KernelArgs args;
+        args.append(q_b);
+        args.append(kc_b);
+        args.append(vc_b);
+        if (is_int8_) {
+          args.append(*ks_b);
+          args.append(*vs_b);
+        } else {
+          args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+        }
+        args.append(bt_b);
+        args.append(sid_b);
+        args.append(pos_b);
+        if (use_sparse_) {
+          args.append(*tk_b);
+        } else {
+          args.append<CUdeviceptr>(0);
+        }
+        args.append(out);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append<CUdeviceptr>(0);
+        args.append<uint32_t>(Q);
+        args.append<uint32_t>(H_q);
+        args.append<uint32_t>(block_size);
+        args.append<uint32_t>(num_pages);
+        args.append<uint32_t>(max_blocks);
+        args.append<uint32_t>(num_seqs);
+        args.append<uint32_t>(topk);
+        args.append<uint32_t>(1u);
+        args.append<uint32_t>(max_keys);
+        args.append<float>(sm_scale_);
+        args.append<uint64_t>(q_row_stride);
+        encoder.add_kernel_node_raw(
+            fn, dim3(Q, h_tiles, 1), dim3(128, 1, 1), {}, 0, args.args());
+        return;
+      }
+
+      const size_t need_part = static_cast<size_t>(Q) * static_cast<size_t>(H_q) *
+          static_cast<size_t>(k_splits);
+      auto& ws = get_dsa_workspace(cuda_dev, stream().index);
+      uint64_t my_gen = 0;
+      size_t alloc_bytes = 0;
+      std::optional<array> po_ws;
+      std::optional<array> pm_ws;
+      std::optional<array> pl_ws;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        my_gen = ++ws.use_gen;
+        ws.ensure_locked(0u, 0u, 0u, need_part, encoder);
+        po_ws.emplace(*ws.partial_o);
+        pm_ws.emplace(*ws.partial_m);
+        pl_ws.emplace(*ws.partial_l);
+        alloc_bytes = ws.allocated_bytes_locked();
+      }
+      encoder.add_temporary(*po_ws);
+      encoder.add_temporary(*pm_ws);
+      encoder.add_temporary(*pl_ws);
+      schedule_dsa_idle_release(ws, my_gen, alloc_bytes, encoder);
+
       encoder.set_input_array(q_b);
       encoder.set_input_array(kc_b);
       encoder.set_input_array(vc_b);
@@ -1423,85 +1755,71 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       encoder.set_input_array(sid_b);
       encoder.set_input_array(pos_b);
       if (use_sparse_) encoder.set_input_array(*tk_b);
-      encoder.set_output_array(out);
+      encoder.set_output_array(*po_ws);
+      encoder.set_output_array(*pm_ws);
+      encoder.set_output_array(*pl_ws);
 
-      const uint32_t h_tiles = (H_q + 15u) / 16u;
-      if (use_sparse_) {
-        auto fn = dsa_kernel(
-            encoder.device(),
-            is_int8_ ? "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true>"
-                     : "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false>");
-        ensure_smem_carveout(fn, 100);
-        cu::KernelArgs args;
-        args.append(q_b);
-        args.append(kc_b);
-        args.append(vc_b);
-        if (is_int8_) {
-          args.append(*ks_b);
-          args.append(*vs_b);
-        } else {
-          args.append<CUdeviceptr>(0);
-          args.append<CUdeviceptr>(0);
-        }
-        args.append(bt_b);
-        args.append(sid_b);
-        args.append(pos_b);
-        args.append(*tk_b);
-        args.append(out);
-        args.append<uint32_t>(Q);
-        args.append<uint32_t>(H_q);
-        args.append<uint32_t>(block_size);
-        args.append<uint32_t>(num_pages);
-        args.append<uint32_t>(max_blocks);
-        args.append<uint32_t>(num_seqs);
-        args.append<uint32_t>(topk);
-        args.append<float>(sm_scale_);
-        args.append<uint64_t>(q_row_stride);
-        encoder.add_kernel_node_raw(
-            fn, dim3(Q, h_tiles, 1), dim3(128, 1, 1), {}, 0, args.args());
+      cu::KernelArgs s1args;
+      s1args.append(q_b);
+      s1args.append(kc_b);
+      s1args.append(vc_b);
+      if (is_int8_) {
+        s1args.append(*ks_b);
+        s1args.append(*vs_b);
       } else {
-        auto fn = dsa_kernel(
-            encoder.device(),
-            is_int8_ ? "nc_dsa_paged_mqa_prefill_dense_tc_cuda<true>"
-                     : "nc_dsa_paged_mqa_prefill_dense_tc_cuda<false>");
-        constexpr int kDenseSmemBytes = 49664;
-        ensure_dynamic_smem(fn, kDenseSmemBytes);
-        ensure_smem_carveout(fn, 100);
-        cu::KernelArgs args;
-        args.append(q_b);
-        args.append(kc_b);
-        args.append(vc_b);
-        if (is_int8_) {
-          args.append(*ks_b);
-          args.append(*vs_b);
-        } else {
-          args.append<CUdeviceptr>(0);
-          args.append<CUdeviceptr>(0);
-        }
-        args.append(bt_b);
-        args.append(sid_b);
-        args.append(pos_b);
-        args.append(out);
-        args.append<uint32_t>(Q);
-        args.append<uint32_t>(H_q);
-        args.append<uint32_t>(block_size);
-        args.append<uint32_t>(num_pages);
-        args.append<uint32_t>(max_blocks);
-        args.append<uint32_t>(num_seqs);
-        args.append<uint32_t>(max_keys);
-        args.append<float>(sm_scale_);
-        args.append<uint64_t>(q_row_stride);
-        encoder.add_kernel_node_raw(
-            fn, dim3((Q + 3u) / 4u, h_tiles, 1), dim3(128, 1, 1), {},
-            kDenseSmemBytes, args.args());
+        s1args.append<CUdeviceptr>(0);
+        s1args.append<CUdeviceptr>(0);
       }
+      s1args.append(bt_b);
+      s1args.append(sid_b);
+      s1args.append(pos_b);
+      if (use_sparse_) {
+        s1args.append(*tk_b);
+      } else {
+        s1args.append<CUdeviceptr>(0);
+      }
+      s1args.append<CUdeviceptr>(0);
+      s1args.append(*po_ws);
+      s1args.append(*pm_ws);
+      s1args.append(*pl_ws);
+      s1args.append<uint32_t>(Q);
+      s1args.append<uint32_t>(H_q);
+      s1args.append<uint32_t>(block_size);
+      s1args.append<uint32_t>(num_pages);
+      s1args.append<uint32_t>(max_blocks);
+      s1args.append<uint32_t>(num_seqs);
+      s1args.append<uint32_t>(topk);
+      s1args.append<uint32_t>(k_splits);
+      s1args.append<uint32_t>(max_keys);
+      s1args.append<float>(sm_scale_);
+      s1args.append<uint64_t>(q_row_stride);
+      encoder.add_kernel_node_raw(
+          fn, dim3(Q, h_tiles, k_splits), dim3(128, 1, 1), {}, 0, s1args.args());
+
+      auto fn_s2 = dsa_kernel(encoder.device(), "nc_dsa_mqa_reduce_cuda");
+      ensure_smem_carveout(fn_s2, 0);
+      encoder.set_input_array(*po_ws);
+      encoder.set_input_array(*pm_ws);
+      encoder.set_input_array(*pl_ws);
+      encoder.set_output_array(out);
+      // WAR barriers on reusable split-K workspace buffers.
+      encoder.set_output_array(*po_ws);
+      encoder.set_output_array(*pm_ws);
+      encoder.set_output_array(*pl_ws);
+      cu::KernelArgs s2args;
+      s2args.append(*po_ws);
+      s2args.append(*pm_ws);
+      s2args.append(*pl_ws);
+      s2args.append(out);
+      s2args.append<uint32_t>(Q);
+      s2args.append<uint32_t>(H_q);
+      s2args.append<uint32_t>(k_splits);
+      encoder.add_kernel_node_raw(
+          fn_s2, dim3(Q, H_q, 1), dim3(256, 1, 1), {}, 0, s2args.args());
       return;
     }
 
-    // Decode / Small-Q Split-K MQA
-    const int cuda_dev = encoder.device().cuda_device();
-    const int sm_count = device_sm_count(cuda_dev);
-    const uint32_t work_keys = use_sparse_ ? topk : max_keys;
+    // Fallback: Scalar/SIMD Split-K MQA (H_q < 8 or SM < 80)
     const uint32_t k_splits =
         choose_mqa_k_splits(Q, head_groups, work_keys, sm_count);
 

@@ -215,10 +215,73 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_read_norm(
     const size_t r_t_base8 = static_cast<size_t>(t) * S * D8;
     const size_t out_base8 = static_cast<size_t>(t) * D8;
     const bool single_pass = (D8 <= kWideThreads * kWideCacheCap8);
+    uint4* out8 = reinterpret_cast<uint4*>(out);
 
-    uint4 mix_cache[kWideCacheCap8];
+    if (single_pass) {
+      uint4 mix_cache[kWideCacheCap8];
+      float local_sq = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float a = (s < 64u)
+                ? sh_alpha[s]
+                : load_alpha_fallback(read_logit_raw, s, logit_is_f32, r_is_f32);
+            const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
+            acc = fma8(a, rv, acc);
+          }
+          const uint4 m_bf = pack_bf16x8(acc);
+          const Float8 m_f = unpack_bf16x8(m_bf);
+          local_sq += dot8(m_f, m_f);
+          mix_cache[ci] = m_bf;
+        }
+      }
+
+      const float w_sq = warp_sum(local_sq);
+      if (lane == 0u) sh_sq[warp] = w_sq;
+      __syncthreads();
+
+      float total_sq = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
+      const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          const Float8 m_f = unpack_bf16x8(mix_cache[ci]);
+          const Float8 w = load_vec8(norm_w_raw, static_cast<size_t>(d8), w_is_f32);
+          out8[out_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
+        }
+      }
+      return;
+    }
+
     float local_sq = 0.0f;
-    unsigned int c_idx = 0u;
+    for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
+      Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float a = (s < 64u)
+            ? sh_alpha[s]
+            : load_alpha_fallback(read_logit_raw, s, logit_is_f32, r_is_f32);
+        const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
+        acc = fma8(a, rv, acc);
+      }
+      const Float8 m_f = unpack_bf16x8(pack_bf16x8(acc));
+      local_sq += dot8(m_f, m_f);
+    }
+
+    const float w_sq = warp_sum(local_sq);
+    if (lane == 0u) sh_sq[warp] = w_sq;
+    __syncthreads();
+
+    float total_sq = 0.0f;
+#pragma unroll
+    for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
+    const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
 
     for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
       Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
@@ -229,12 +292,76 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_read_norm(
         const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
         acc = fma8(a, rv, acc);
       }
-      const uint4 m_bf = pack_bf16x8(acc);
-      const Float8 m_f = unpack_bf16x8(m_bf);
-      local_sq += dot8(m_f, m_f);
-      if (single_pass) {
-        mix_cache[c_idx++] = m_bf;
+      const Float8 m_f = unpack_bf16x8(pack_bf16x8(acc));
+      const Float8 w = load_vec8(norm_w_raw, static_cast<size_t>(d8), w_is_f32);
+      out8[out_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
+    }
+    return;
+  }
+)cuda"
+R"cuda(
+  if ((D & 3u) == 0u) {
+    const unsigned int D4 = D >> 2u;
+    const size_t r_t_base4 = static_cast<size_t>(t) * S * D4;
+    const size_t out_base4 = static_cast<size_t>(t) * D4;
+    const bool single_pass = (D4 <= kWideThreads * kWideCacheCap4);
+    uint2* out4 = reinterpret_cast<uint2*>(out);
+
+    if (single_pass) {
+      uint2 mix_cache[kWideCacheCap4];
+      float local_sq = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float a = (s < 64u)
+                ? sh_alpha[s]
+                : load_alpha_fallback(read_logit_raw, s, logit_is_f32, r_is_f32);
+            const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
+            acc = fma4(a, rv, acc);
+          }
+          const uint2 m_bf = pack_bf16x4(acc);
+          const float4 m_f = unpack_bf16x4(m_bf);
+          local_sq += dot4(m_f, m_f);
+          mix_cache[ci] = m_bf;
+        }
       }
+
+      const float w_sq = warp_sum(local_sq);
+      if (lane == 0u) sh_sq[warp] = w_sq;
+      __syncthreads();
+
+      float total_sq = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
+      const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          const float4 m_f = unpack_bf16x4(mix_cache[ci]);
+          const float4 w = load_vec4(norm_w_raw, static_cast<size_t>(d4), w_is_f32);
+          out4[out_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
+        }
+      }
+      return;
+    }
+
+    float local_sq = 0.0f;
+    for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
+      float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float a = (s < 64u)
+            ? sh_alpha[s]
+            : load_alpha_fallback(read_logit_raw, s, logit_is_f32, r_is_f32);
+        const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
+        acc = fma4(a, rv, acc);
+      }
+      const float4 m_f = unpack_bf16x4(pack_bf16x4(acc));
+      local_sq += dot4(m_f, m_f);
     }
 
     const float w_sq = warp_sum(local_sq);
@@ -245,42 +372,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_read_norm(
 #pragma unroll
     for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
     const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
-    uint4* out8 = reinterpret_cast<uint4*>(out);
-
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        const Float8 m_f = unpack_bf16x8(mix_cache[c_idx++]);
-        const Float8 w = load_vec8(norm_w_raw, static_cast<size_t>(d8), w_is_f32);
-        out8[out_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
-      }
-    } else {
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float a = (s < 64u)
-              ? sh_alpha[s]
-              : load_alpha_fallback(read_logit_raw, s, logit_is_f32, r_is_f32);
-          const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
-          acc = fma8(a, rv, acc);
-        }
-        const Float8 m_f = unpack_bf16x8(pack_bf16x8(acc));
-        const Float8 w = load_vec8(norm_w_raw, static_cast<size_t>(d8), w_is_f32);
-        out8[out_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
-      }
-    }
-    return;
-  }
-
-  if ((D & 3u) == 0u) {
-    const unsigned int D4 = D >> 2u;
-    const size_t r_t_base4 = static_cast<size_t>(t) * S * D4;
-    const size_t out_base4 = static_cast<size_t>(t) * D4;
-    const bool single_pass = (D4 <= kWideThreads * kWideCacheCap4);
-
-    uint2 mix_cache[kWideCacheCap4];
-    float local_sq = 0.0f;
-    unsigned int c_idx = 0u;
 
     for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
       float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -291,45 +382,9 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_read_norm(
         const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
         acc = fma4(a, rv, acc);
       }
-      const uint2 m_bf = pack_bf16x4(acc);
-      const float4 m_f = unpack_bf16x4(m_bf);
-      local_sq += dot4(m_f, m_f);
-      if (single_pass) {
-        mix_cache[c_idx++] = m_bf;
-      }
-    }
-
-    const float w_sq = warp_sum(local_sq);
-    if (lane == 0u) sh_sq[warp] = w_sq;
-    __syncthreads();
-
-    float total_sq = 0.0f;
-#pragma unroll
-    for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
-    const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
-    uint2* out4 = reinterpret_cast<uint2*>(out);
-
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        const float4 m_f = unpack_bf16x4(mix_cache[c_idx++]);
-        const float4 w = load_vec4(norm_w_raw, static_cast<size_t>(d4), w_is_f32);
-        out4[out_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
-      }
-    } else {
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float a = (s < 64u)
-              ? sh_alpha[s]
-              : load_alpha_fallback(read_logit_raw, s, logit_is_f32, r_is_f32);
-          const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
-          acc = fma4(a, rv, acc);
-        }
-        const float4 m_f = unpack_bf16x4(pack_bf16x4(acc));
-        const float4 w = load_vec4(norm_w_raw, static_cast<size_t>(d4), w_is_f32);
-        out4[out_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
-      }
+      const float4 m_f = unpack_bf16x4(pack_bf16x4(acc));
+      const float4 w = load_vec4(norm_w_raw, static_cast<size_t>(d4), w_is_f32);
+      out4[out_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
     }
     return;
   }
@@ -441,12 +496,114 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_dual_read_norm(
     const size_t r_t_base8 = static_cast<size_t>(t) * S * D8;
     const size_t out_base8 = static_cast<size_t>(t) * D8;
     const bool single_pass = (D8 <= kWideThreads * kWideCacheCap8);
+    uint4* oa8 = reinterpret_cast<uint4*>(out_a);
+    uint4* ob8 = reinterpret_cast<uint4*>(out_b);
 
-    uint4 cache_a[kWideCacheCap8];
-    uint4 cache_b[kWideCacheCap8];
+    if (single_pass) {
+      uint4 cache_a[kWideCacheCap8];
+      uint4 cache_b[kWideCacheCap8];
+      float local_sq_a = 0.0f;
+      float local_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+          Float8 acc_b = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float aa = (s < 64u)
+                ? sh_alpha_a[s]
+                : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+            const float ab = (s < 64u)
+                ? sh_alpha_b[s]
+                : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+            const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
+            acc_a = fma8(aa, rv, acc_a);
+            acc_b = fma8(ab, rv, acc_b);
+          }
+          const uint4 ma_bf = pack_bf16x8(acc_a);
+          const uint4 mb_bf = pack_bf16x8(acc_b);
+          const Float8 ma_f = unpack_bf16x8(ma_bf);
+          const Float8 mb_f = unpack_bf16x8(mb_bf);
+          local_sq_a += dot8(ma_f, ma_f);
+          local_sq_b += dot8(mb_f, mb_f);
+          cache_a[ci] = ma_bf;
+          cache_b[ci] = mb_bf;
+        }
+      }
+
+      const float w_sq_a = warp_sum(local_sq_a);
+      const float w_sq_b = warp_sum(local_sq_b);
+      if (lane == 0u) {
+        sh_sq_a[warp] = w_sq_a;
+        sh_sq_b[warp] = w_sq_b;
+      }
+      __syncthreads();
+
+      float total_sq_a = 0.0f;
+      float total_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) {
+        total_sq_a += sh_sq_a[g];
+        total_sq_b += sh_sq_b[g];
+      }
+      const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
+      const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          const Float8 ma_f = unpack_bf16x8(cache_a[ci]);
+          const Float8 mb_f = unpack_bf16x8(cache_b[ci]);
+          const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
+          const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
+          oa8[out_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
+          ob8[out_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
+        }
+      }
+      return;
+    }
+
     float local_sq_a = 0.0f;
     float local_sq_b = 0.0f;
-    unsigned int c_idx = 0u;
+    for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
+      Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      Float8 acc_b = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float aa = (s < 64u)
+            ? sh_alpha_a[s]
+            : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+        const float ab = (s < 64u)
+            ? sh_alpha_b[s]
+            : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+        const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
+        acc_a = fma8(aa, rv, acc_a);
+        acc_b = fma8(ab, rv, acc_b);
+      }
+      const Float8 ma_f = unpack_bf16x8(pack_bf16x8(acc_a));
+      const Float8 mb_f = unpack_bf16x8(pack_bf16x8(acc_b));
+      local_sq_a += dot8(ma_f, ma_f);
+      local_sq_b += dot8(mb_f, mb_f);
+    }
+
+    const float w_sq_a = warp_sum(local_sq_a);
+    const float w_sq_b = warp_sum(local_sq_b);
+    if (lane == 0u) {
+      sh_sq_a[warp] = w_sq_a;
+      sh_sq_b[warp] = w_sq_b;
+    }
+    __syncthreads();
+
+    float total_sq_a = 0.0f;
+    float total_sq_b = 0.0f;
+#pragma unroll
+    for (unsigned int g = 0u; g < 8u; ++g) {
+      total_sq_a += sh_sq_a[g];
+      total_sq_b += sh_sq_b[g];
+    }
+    const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
+    const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
 
     for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
       Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
@@ -462,17 +619,111 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_dual_read_norm(
         acc_a = fma8(aa, rv, acc_a);
         acc_b = fma8(ab, rv, acc_b);
       }
-      const uint4 ma_bf = pack_bf16x8(acc_a);
-      const uint4 mb_bf = pack_bf16x8(acc_b);
-      const Float8 ma_f = unpack_bf16x8(ma_bf);
-      const Float8 mb_f = unpack_bf16x8(mb_bf);
-      local_sq_a += dot8(ma_f, ma_f);
-      local_sq_b += dot8(mb_f, mb_f);
-      if (single_pass) {
-        cache_a[c_idx] = ma_bf;
-        cache_b[c_idx] = mb_bf;
-        ++c_idx;
+      const Float8 ma_f = unpack_bf16x8(pack_bf16x8(acc_a));
+      const Float8 mb_f = unpack_bf16x8(pack_bf16x8(acc_b));
+      const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
+      const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
+      oa8[out_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
+      ob8[out_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
+    }
+    return;
+  }
+)cuda"
+R"cuda(
+  if ((D & 3u) == 0u) {
+    const unsigned int D4 = D >> 2u;
+    const size_t r_t_base4 = static_cast<size_t>(t) * S * D4;
+    const size_t out_base4 = static_cast<size_t>(t) * D4;
+    const bool single_pass = (D4 <= kWideThreads * kWideCacheCap4);
+    uint2* oa4 = reinterpret_cast<uint2*>(out_a);
+    uint2* ob4 = reinterpret_cast<uint2*>(out_b);
+
+    if (single_pass) {
+      uint2 cache_a[kWideCacheCap4];
+      uint2 cache_b[kWideCacheCap4];
+      float local_sq_a = 0.0f;
+      float local_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float aa = (s < 64u)
+                ? sh_alpha_a[s]
+                : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+            const float ab = (s < 64u)
+                ? sh_alpha_b[s]
+                : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+            const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
+            acc_a = fma4(aa, rv, acc_a);
+            acc_b = fma4(ab, rv, acc_b);
+          }
+          const uint2 ma_bf = pack_bf16x4(acc_a);
+          const uint2 mb_bf = pack_bf16x4(acc_b);
+          const float4 ma_f = unpack_bf16x4(ma_bf);
+          const float4 mb_f = unpack_bf16x4(mb_bf);
+          local_sq_a += dot4(ma_f, ma_f);
+          local_sq_b += dot4(mb_f, mb_f);
+          cache_a[ci] = ma_bf;
+          cache_b[ci] = mb_bf;
+        }
       }
+
+      const float w_sq_a = warp_sum(local_sq_a);
+      const float w_sq_b = warp_sum(local_sq_b);
+      if (lane == 0u) {
+        sh_sq_a[warp] = w_sq_a;
+        sh_sq_b[warp] = w_sq_b;
+      }
+      __syncthreads();
+
+      float total_sq_a = 0.0f;
+      float total_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) {
+        total_sq_a += sh_sq_a[g];
+        total_sq_b += sh_sq_b[g];
+      }
+      const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
+      const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          const float4 ma_f = unpack_bf16x4(cache_a[ci]);
+          const float4 mb_f = unpack_bf16x4(cache_b[ci]);
+          const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
+          const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
+          oa4[out_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
+          ob4[out_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
+        }
+      }
+      return;
+    }
+
+    float local_sq_a = 0.0f;
+    float local_sq_b = 0.0f;
+    for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
+      float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float aa = (s < 64u)
+            ? sh_alpha_a[s]
+            : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+        const float ab = (s < 64u)
+            ? sh_alpha_b[s]
+            : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+        const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
+        acc_a = fma4(aa, rv, acc_a);
+        acc_b = fma4(ab, rv, acc_b);
+      }
+      const float4 ma_f = unpack_bf16x4(pack_bf16x4(acc_a));
+      const float4 mb_f = unpack_bf16x4(pack_bf16x4(acc_b));
+      local_sq_a += dot4(ma_f, ma_f);
+      local_sq_b += dot4(mb_f, mb_f);
     }
 
     const float w_sq_a = warp_sum(local_sq_a);
@@ -492,58 +743,6 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_dual_read_norm(
     }
     const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
     const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
-    uint4* oa8 = reinterpret_cast<uint4*>(out_a);
-    uint4* ob8 = reinterpret_cast<uint4*>(out_b);
-
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        const Float8 ma_f = unpack_bf16x8(cache_a[c_idx]);
-        const Float8 mb_f = unpack_bf16x8(cache_b[c_idx]);
-        ++c_idx;
-        const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
-        const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
-        oa8[out_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
-        ob8[out_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
-      }
-    } else {
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-        Float8 acc_b = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float aa = (s < 64u)
-              ? sh_alpha_a[s]
-              : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
-          const float ab = (s < 64u)
-              ? sh_alpha_b[s]
-              : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
-          const Float8 rv = load_vec8(R_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
-          acc_a = fma8(aa, rv, acc_a);
-          acc_b = fma8(ab, rv, acc_b);
-        }
-        const Float8 ma_f = unpack_bf16x8(pack_bf16x8(acc_a));
-        const Float8 mb_f = unpack_bf16x8(pack_bf16x8(acc_b));
-        const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
-        const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
-        oa8[out_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
-        ob8[out_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
-      }
-    }
-    return;
-  }
-)cuda"
-R"cuda(
-  if ((D & 3u) == 0u) {
-    const unsigned int D4 = D >> 2u;
-    const size_t r_t_base4 = static_cast<size_t>(t) * S * D4;
-    const size_t out_base4 = static_cast<size_t>(t) * D4;
-    const bool single_pass = (D4 <= kWideThreads * kWideCacheCap4);
-
-    uint2 cache_a[kWideCacheCap4];
-    uint2 cache_b[kWideCacheCap4];
-    float local_sq_a = 0.0f;
-    float local_sq_b = 0.0f;
-    unsigned int c_idx = 0u;
 
     for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
       float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -559,72 +758,12 @@ R"cuda(
         acc_a = fma4(aa, rv, acc_a);
         acc_b = fma4(ab, rv, acc_b);
       }
-      const uint2 ma_bf = pack_bf16x4(acc_a);
-      const uint2 mb_bf = pack_bf16x4(acc_b);
-      const float4 ma_f = unpack_bf16x4(ma_bf);
-      const float4 mb_f = unpack_bf16x4(mb_bf);
-      local_sq_a += dot4(ma_f, ma_f);
-      local_sq_b += dot4(mb_f, mb_f);
-      if (single_pass) {
-        cache_a[c_idx] = ma_bf;
-        cache_b[c_idx] = mb_bf;
-        ++c_idx;
-      }
-    }
-
-    const float w_sq_a = warp_sum(local_sq_a);
-    const float w_sq_b = warp_sum(local_sq_b);
-    if (lane == 0u) {
-      sh_sq_a[warp] = w_sq_a;
-      sh_sq_b[warp] = w_sq_b;
-    }
-    __syncthreads();
-
-    float total_sq_a = 0.0f;
-    float total_sq_b = 0.0f;
-#pragma unroll
-    for (unsigned int g = 0u; g < 8u; ++g) {
-      total_sq_a += sh_sq_a[g];
-      total_sq_b += sh_sq_b[g];
-    }
-    const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
-    const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
-    uint2* oa4 = reinterpret_cast<uint2*>(out_a);
-    uint2* ob4 = reinterpret_cast<uint2*>(out_b);
-
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        const float4 ma_f = unpack_bf16x4(cache_a[c_idx]);
-        const float4 mb_f = unpack_bf16x4(cache_b[c_idx]);
-        ++c_idx;
-        const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
-        const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
-        oa4[out_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
-        ob4[out_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
-      }
-    } else {
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float aa = (s < 64u)
-              ? sh_alpha_a[s]
-              : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
-          const float ab = (s < 64u)
-              ? sh_alpha_b[s]
-              : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
-          const float4 rv = load_vec4(R_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
-          acc_a = fma4(aa, rv, acc_a);
-          acc_b = fma4(ab, rv, acc_b);
-        }
-        const float4 ma_f = unpack_bf16x4(pack_bf16x4(acc_a));
-        const float4 mb_f = unpack_bf16x4(pack_bf16x4(acc_b));
-        const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
-        const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
-        oa4[out_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
-        ob4[out_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
-      }
+      const float4 ma_f = unpack_bf16x4(pack_bf16x4(acc_a));
+      const float4 mb_f = unpack_bf16x4(pack_bf16x4(acc_b));
+      const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
+      const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
+      oa4[out_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
+      ob4[out_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
     }
     return;
   }
@@ -727,12 +866,12 @@ R"cuda(
 //    Grid: (ceil(vec_D / 256), T, 1), Block: (256, 1, 1)
 // ============================================================================
 extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write(
-    const unsigned char* __restrict__ R_raw,
+    const unsigned char* R_raw,
     const unsigned char* __restrict__ u_a_raw,
     const unsigned char* __restrict__ u_b_raw,
     const unsigned char* __restrict__ write_logit_raw,
     const unsigned char* __restrict__ retention_logit_raw,
-    unsigned char* __restrict__ R_out_raw,
+    unsigned char* R_out_raw,
     unsigned int T,
     unsigned int S,
     unsigned int D,
@@ -840,14 +979,14 @@ R"cuda(
 //    with ZERO DRAM re-read of R_out, then RMSNorm -> x_next[t, d] BF16.
 // ============================================================================
 extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_read_norm(
-    const unsigned char* __restrict__ R_raw,
+    const unsigned char* R_raw,
     const unsigned char* __restrict__ u_a_raw,
     const unsigned char* __restrict__ u_b_raw,
     const unsigned char* __restrict__ write_logit_raw,
     const unsigned char* __restrict__ retention_logit_raw,
     const unsigned char* __restrict__ next_read_logit_raw,
     const unsigned char* __restrict__ next_norm_w_raw,
-    unsigned char* __restrict__ R_out_raw,
+    unsigned char* R_out_raw,
     nv_bfloat16* __restrict__ x_next,
     unsigned int T,
     unsigned int S,
@@ -892,11 +1031,76 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_read_norm
     const size_t r_t_base8 = static_cast<size_t>(t) * S * D8;
     const size_t row_base8 = static_cast<size_t>(t) * D8;
     const bool single_pass = (D8 <= kWideThreads * kWideCacheCap8);
+    uint4* out8 = reinterpret_cast<uint4*>(x_next);
 
-    uint4 mix_cache[kWideCacheCap8];
+    if (single_pass) {
+      uint4 mix_cache[kWideCacheCap8];
+      float local_sq = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          Float8 u = load_vec8(u_a_raw, row_base8 + d8, u_a_is_f32);
+          if (has_u_b) {
+            u = add8(u, load_vec8(u_b_raw, row_base8 + d8, u_b_is_f32));
+          }
+          Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float beta = (s < 64u)
+                ? sh_beta[s]
+                : (2.0f * sigmoid_f32(load_scalar(write_logit_raw, static_cast<size_t>(s), wlogit_is_f32)));
+            const float rho = (s < 64u)
+                ? sh_rho[s]
+                : (1.0f - max_forget *
+                       sigmoid_f32(-load_scalar(retention_logit_raw, static_cast<size_t>(s), rlogit_is_f32)));
+            const float a = (s < 64u)
+                ? sh_alpha[s]
+                : load_alpha_fallback(next_read_logit_raw, s, logit_a_is_f32, r_is_f32);
+            const size_t r_idx8 = r_t_base8 + static_cast<size_t>(s) * D8 + d8;
+            const Float8 rv = load_vec8(R_raw, r_idx8, r_is_f32);
+            const Float8 r_new = linear8(rho, rv, beta, u);
+            Float8 r_eff;
+            if (r_is_f32) {
+              float4* p = reinterpret_cast<float4*>(R_out_raw) + r_idx8 * 2u;
+              p[0] = r_new.lo;
+              p[1] = r_new.hi;
+              r_eff = r_new;
+            } else {
+              const uint4 r_bf = pack_bf16x8(r_new);
+              reinterpret_cast<uint4*>(R_out_raw)[r_idx8] = r_bf;
+              r_eff = unpack_bf16x8(r_bf);
+            }
+            acc = fma8(a, r_eff, acc);
+          }
+          const uint4 m_bf = pack_bf16x8(acc);
+          const Float8 m_f = unpack_bf16x8(m_bf);
+          local_sq += dot8(m_f, m_f);
+          mix_cache[ci] = m_bf;
+        }
+      }
+
+      const float w_sq = warp_sum(local_sq);
+      if (lane == 0u) sh_sq[warp] = w_sq;
+      __syncthreads();
+
+      float total_sq = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
+      const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          const Float8 m_f = unpack_bf16x8(mix_cache[ci]);
+          const Float8 w = load_vec8(next_norm_w_raw, static_cast<size_t>(d8), w_a_is_f32);
+          out8[row_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
+        }
+      }
+      return;
+    }
+
     float local_sq = 0.0f;
-    unsigned int c_idx = 0u;
-
     for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
       Float8 u = load_vec8(u_a_raw, row_base8 + d8, u_a_is_f32);
       if (has_u_b) {
@@ -930,12 +1134,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_read_norm
         }
         acc = fma8(a, r_eff, acc);
       }
-      const uint4 m_bf = pack_bf16x8(acc);
-      const Float8 m_f = unpack_bf16x8(m_bf);
+      const Float8 m_f = unpack_bf16x8(pack_bf16x8(acc));
       local_sq += dot8(m_f, m_f);
-      if (single_pass) {
-        mix_cache[c_idx++] = m_bf;
-      }
     }
 
     const float w_sq = warp_sum(local_sq);
@@ -946,43 +1146,97 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_read_norm
 #pragma unroll
     for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
     const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
-    uint4* out8 = reinterpret_cast<uint4*>(x_next);
 
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        const Float8 m_f = unpack_bf16x8(mix_cache[c_idx++]);
-        const Float8 w = load_vec8(next_norm_w_raw, static_cast<size_t>(d8), w_a_is_f32);
-        out8[row_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
+    for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
+      Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float a = (s < 64u)
+            ? sh_alpha[s]
+            : load_alpha_fallback(next_read_logit_raw, s, logit_a_is_f32, r_is_f32);
+        const Float8 rv = load_vec8(R_out_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
+        acc = fma8(a, rv, acc);
       }
-    } else {
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        Float8 acc = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float a = (s < 64u)
-              ? sh_alpha[s]
-              : load_alpha_fallback(next_read_logit_raw, s, logit_a_is_f32, r_is_f32);
-          const Float8 rv = load_vec8(R_out_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
-          acc = fma8(a, rv, acc);
-        }
-        const Float8 m_f = unpack_bf16x8(pack_bf16x8(acc));
-        const Float8 w = load_vec8(next_norm_w_raw, static_cast<size_t>(d8), w_a_is_f32);
-        out8[row_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
-      }
+      const Float8 m_f = unpack_bf16x8(pack_bf16x8(acc));
+      const Float8 w = load_vec8(next_norm_w_raw, static_cast<size_t>(d8), w_a_is_f32);
+      out8[row_base8 + d8] = pack_bf16x8(mul8_s(m_f, inv_rms, w));
     }
     return;
   }
-
+)cuda"
+R"cuda(
   if ((D & 3u) == 0u) {
     const unsigned int D4 = D >> 2u;
     const size_t r_t_base4 = static_cast<size_t>(t) * S * D4;
     const size_t row_base4 = static_cast<size_t>(t) * D4;
     const bool single_pass = (D4 <= kWideThreads * kWideCacheCap4);
+    uint2* out4 = reinterpret_cast<uint2*>(x_next);
 
-    uint2 mix_cache[kWideCacheCap4];
+    if (single_pass) {
+      uint2 mix_cache[kWideCacheCap4];
+      float local_sq = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          float4 u = load_vec4(u_a_raw, row_base4 + d4, u_a_is_f32);
+          if (has_u_b) {
+            u = add4(u, load_vec4(u_b_raw, row_base4 + d4, u_b_is_f32));
+          }
+          float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float beta = (s < 64u)
+                ? sh_beta[s]
+                : (2.0f * sigmoid_f32(load_scalar(write_logit_raw, static_cast<size_t>(s), wlogit_is_f32)));
+            const float rho = (s < 64u)
+                ? sh_rho[s]
+                : (1.0f - max_forget *
+                       sigmoid_f32(-load_scalar(retention_logit_raw, static_cast<size_t>(s), rlogit_is_f32)));
+            const float a = (s < 64u)
+                ? sh_alpha[s]
+                : load_alpha_fallback(next_read_logit_raw, s, logit_a_is_f32, r_is_f32);
+            const size_t r_idx4 = r_t_base4 + static_cast<size_t>(s) * D4 + d4;
+            const float4 rv = load_vec4(R_raw, r_idx4, r_is_f32);
+            const float4 r_new = linear4(rho, rv, beta, u);
+            float4 r_eff;
+            if (r_is_f32) {
+              reinterpret_cast<float4*>(R_out_raw)[r_idx4] = r_new;
+              r_eff = r_new;
+            } else {
+              const uint2 r_bf = pack_bf16x4(r_new);
+              reinterpret_cast<uint2*>(R_out_raw)[r_idx4] = r_bf;
+              r_eff = unpack_bf16x4(r_bf);
+            }
+            acc = fma4(a, r_eff, acc);
+          }
+          const uint2 m_bf = pack_bf16x4(acc);
+          const float4 m_f = unpack_bf16x4(m_bf);
+          local_sq += dot4(m_f, m_f);
+          mix_cache[ci] = m_bf;
+        }
+      }
+
+      const float w_sq = warp_sum(local_sq);
+      if (lane == 0u) sh_sq[warp] = w_sq;
+      __syncthreads();
+
+      float total_sq = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
+      const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          const float4 m_f = unpack_bf16x4(mix_cache[ci]);
+          const float4 w = load_vec4(next_norm_w_raw, static_cast<size_t>(d4), w_a_is_f32);
+          out4[row_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
+        }
+      }
+      return;
+    }
+
     float local_sq = 0.0f;
-    unsigned int c_idx = 0u;
-
     for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
       float4 u = load_vec4(u_a_raw, row_base4 + d4, u_a_is_f32);
       if (has_u_b) {
@@ -1014,12 +1268,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_read_norm
         }
         acc = fma4(a, r_eff, acc);
       }
-      const uint2 m_bf = pack_bf16x4(acc);
-      const float4 m_f = unpack_bf16x4(m_bf);
+      const float4 m_f = unpack_bf16x4(pack_bf16x4(acc));
       local_sq += dot4(m_f, m_f);
-      if (single_pass) {
-        mix_cache[c_idx++] = m_bf;
-      }
     }
 
     const float w_sq = warp_sum(local_sq);
@@ -1030,29 +1280,19 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_read_norm
 #pragma unroll
     for (unsigned int g = 0u; g < 8u; ++g) total_sq += sh_sq[g];
     const float inv_rms = 1.0f / sqrtf(total_sq / static_cast<float>(D) + eps);
-    uint2* out4 = reinterpret_cast<uint2*>(x_next);
 
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        const float4 m_f = unpack_bf16x4(mix_cache[c_idx++]);
-        const float4 w = load_vec4(next_norm_w_raw, static_cast<size_t>(d4), w_a_is_f32);
-        out4[row_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
+    for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
+      float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float a = (s < 64u)
+            ? sh_alpha[s]
+            : load_alpha_fallback(next_read_logit_raw, s, logit_a_is_f32, r_is_f32);
+        const float4 rv = load_vec4(R_out_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
+        acc = fma4(a, rv, acc);
       }
-    } else {
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float a = (s < 64u)
-              ? sh_alpha[s]
-              : load_alpha_fallback(next_read_logit_raw, s, logit_a_is_f32, r_is_f32);
-          const float4 rv = load_vec4(R_out_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
-          acc = fma4(a, rv, acc);
-        }
-        const float4 m_f = unpack_bf16x4(pack_bf16x4(acc));
-        const float4 w = load_vec4(next_norm_w_raw, static_cast<size_t>(d4), w_a_is_f32);
-        out4[row_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
-      }
+      const float4 m_f = unpack_bf16x4(pack_bf16x4(acc));
+      const float4 w = load_vec4(next_norm_w_raw, static_cast<size_t>(d4), w_a_is_f32);
+      out4[row_base4 + d4] = pack_bf16x4(mul4_s(m_f, inv_rms, w));
     }
     return;
   }
@@ -1144,7 +1384,7 @@ R"cuda(
 //    with ZERO DRAM re-read of R_out.
 // ============================================================================
 extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_dual_read_norm(
-    const unsigned char* __restrict__ R_raw,
+    const unsigned char* R_raw,
     const unsigned char* __restrict__ u_a_raw,
     const unsigned char* __restrict__ u_b_raw,
     const unsigned char* __restrict__ write_logit_raw,
@@ -1153,7 +1393,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_dual_read
     const unsigned char* __restrict__ norm_w_a_raw,
     const unsigned char* __restrict__ read_logit_b_raw,
     const unsigned char* __restrict__ norm_w_b_raw,
-    unsigned char* __restrict__ R_out_raw,
+    unsigned char* R_out_raw,
     nv_bfloat16* __restrict__ x_a,
     nv_bfloat16* __restrict__ x_b,
     unsigned int T,
@@ -1206,13 +1446,101 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_dual_read
     const size_t r_t_base8 = static_cast<size_t>(t) * S * D8;
     const size_t row_base8 = static_cast<size_t>(t) * D8;
     const bool single_pass = (D8 <= kWideThreads * kWideCacheCap8);
+    uint4* xa8 = reinterpret_cast<uint4*>(x_a);
+    uint4* xb8 = reinterpret_cast<uint4*>(x_b);
 
-    uint4 cache_a[kWideCacheCap8];
-    uint4 cache_b[kWideCacheCap8];
+    if (single_pass) {
+      uint4 cache_a[kWideCacheCap8];
+      uint4 cache_b[kWideCacheCap8];
+      float local_sq_a = 0.0f;
+      float local_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          Float8 u = load_vec8(u_a_raw, row_base8 + d8, u_a_is_f32);
+          if (has_u_b) {
+            u = add8(u, load_vec8(u_b_raw, row_base8 + d8, u_b_is_f32));
+          }
+          Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+          Float8 acc_b = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float beta = (s < 64u)
+                ? sh_beta[s]
+                : (2.0f * sigmoid_f32(load_scalar(write_logit_raw, static_cast<size_t>(s), wlogit_is_f32)));
+            const float rho = (s < 64u)
+                ? sh_rho[s]
+                : (1.0f - max_forget *
+                       sigmoid_f32(-load_scalar(retention_logit_raw, static_cast<size_t>(s), rlogit_is_f32)));
+            const float aa = (s < 64u)
+                ? sh_alpha_a[s]
+                : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+            const float ab = (s < 64u)
+                ? sh_alpha_b[s]
+                : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+            const size_t r_idx8 = r_t_base8 + static_cast<size_t>(s) * D8 + d8;
+            const Float8 rv = load_vec8(R_raw, r_idx8, r_is_f32);
+            const Float8 r_new = linear8(rho, rv, beta, u);
+            Float8 r_eff;
+            if (r_is_f32) {
+              float4* p = reinterpret_cast<float4*>(R_out_raw) + r_idx8 * 2u;
+              p[0] = r_new.lo;
+              p[1] = r_new.hi;
+              r_eff = r_new;
+            } else {
+              const uint4 r_bf = pack_bf16x8(r_new);
+              reinterpret_cast<uint4*>(R_out_raw)[r_idx8] = r_bf;
+              r_eff = unpack_bf16x8(r_bf);
+            }
+            acc_a = fma8(aa, r_eff, acc_a);
+            acc_b = fma8(ab, r_eff, acc_b);
+          }
+          const uint4 ma_bf = pack_bf16x8(acc_a);
+          const uint4 mb_bf = pack_bf16x8(acc_b);
+          const Float8 ma_f = unpack_bf16x8(ma_bf);
+          const Float8 mb_f = unpack_bf16x8(mb_bf);
+          local_sq_a += dot8(ma_f, ma_f);
+          local_sq_b += dot8(mb_f, mb_f);
+          cache_a[ci] = ma_bf;
+          cache_b[ci] = mb_bf;
+        }
+      }
+
+      const float w_sq_a = warp_sum(local_sq_a);
+      const float w_sq_b = warp_sum(local_sq_b);
+      if (lane == 0u) {
+        sh_sq_a[warp] = w_sq_a;
+        sh_sq_b[warp] = w_sq_b;
+      }
+      __syncthreads();
+
+      float total_sq_a = 0.0f;
+      float total_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) {
+        total_sq_a += sh_sq_a[g];
+        total_sq_b += sh_sq_b[g];
+      }
+      const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
+      const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap8; ++ci) {
+        const unsigned int d8 = tid + ci * kWideThreads;
+        if (d8 < D8) {
+          const Float8 ma_f = unpack_bf16x8(cache_a[ci]);
+          const Float8 mb_f = unpack_bf16x8(cache_b[ci]);
+          const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
+          const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
+          xa8[row_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
+          xb8[row_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
+        }
+      }
+      return;
+    }
+
     float local_sq_a = 0.0f;
     float local_sq_b = 0.0f;
-    unsigned int c_idx = 0u;
-
     for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
       Float8 u = load_vec8(u_a_raw, row_base8 + d8, u_a_is_f32);
       if (has_u_b) {
@@ -1251,17 +1579,10 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_dual_read
         acc_a = fma8(aa, r_eff, acc_a);
         acc_b = fma8(ab, r_eff, acc_b);
       }
-      const uint4 ma_bf = pack_bf16x8(acc_a);
-      const uint4 mb_bf = pack_bf16x8(acc_b);
-      const Float8 ma_f = unpack_bf16x8(ma_bf);
-      const Float8 mb_f = unpack_bf16x8(mb_bf);
+      const Float8 ma_f = unpack_bf16x8(pack_bf16x8(acc_a));
+      const Float8 mb_f = unpack_bf16x8(pack_bf16x8(acc_b));
       local_sq_a += dot8(ma_f, ma_f);
       local_sq_b += dot8(mb_f, mb_f);
-      if (single_pass) {
-        cache_a[c_idx] = ma_bf;
-        cache_b[c_idx] = mb_bf;
-        ++c_idx;
-      }
     }
 
     const float w_sq_a = warp_sum(local_sq_a);
@@ -1281,42 +1602,27 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_wide_write_dual_read
     }
     const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
     const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
-    uint4* xa8 = reinterpret_cast<uint4*>(x_a);
-    uint4* xb8 = reinterpret_cast<uint4*>(x_b);
 
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        const Float8 ma_f = unpack_bf16x8(cache_a[c_idx]);
-        const Float8 mb_f = unpack_bf16x8(cache_b[c_idx]);
-        ++c_idx;
-        const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
-        const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
-        xa8[row_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
-        xb8[row_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
+    for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
+      Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      Float8 acc_b = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float aa = (s < 64u)
+            ? sh_alpha_a[s]
+            : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+        const float ab = (s < 64u)
+            ? sh_alpha_b[s]
+            : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+        const Float8 rv = load_vec8(R_out_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
+        acc_a = fma8(aa, rv, acc_a);
+        acc_b = fma8(ab, rv, acc_b);
       }
-    } else {
-      for (unsigned int d8 = tid; d8 < D8; d8 += kWideThreads) {
-        Float8 acc_a = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-        Float8 acc_b = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f)};
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float aa = (s < 64u)
-              ? sh_alpha_a[s]
-              : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
-          const float ab = (s < 64u)
-              ? sh_alpha_b[s]
-              : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
-          const Float8 rv = load_vec8(R_out_raw, r_t_base8 + static_cast<size_t>(s) * D8 + d8, r_is_f32);
-          acc_a = fma8(aa, rv, acc_a);
-          acc_b = fma8(ab, rv, acc_b);
-        }
-        const Float8 ma_f = unpack_bf16x8(pack_bf16x8(acc_a));
-        const Float8 mb_f = unpack_bf16x8(pack_bf16x8(acc_b));
-        const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
-        const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
-        xa8[row_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
-        xb8[row_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
-      }
+      const Float8 ma_f = unpack_bf16x8(pack_bf16x8(acc_a));
+      const Float8 mb_f = unpack_bf16x8(pack_bf16x8(acc_b));
+      const Float8 wa = load_vec8(norm_w_a_raw, static_cast<size_t>(d8), w_a_is_f32);
+      const Float8 wb = load_vec8(norm_w_b_raw, static_cast<size_t>(d8), w_b_is_f32);
+      xa8[row_base8 + d8] = pack_bf16x8(mul8_s(ma_f, inv_rms_a, wa));
+      xb8[row_base8 + d8] = pack_bf16x8(mul8_s(mb_f, inv_rms_b, wb));
     }
     return;
   }
@@ -1327,13 +1633,99 @@ R"cuda(
     const size_t r_t_base4 = static_cast<size_t>(t) * S * D4;
     const size_t row_base4 = static_cast<size_t>(t) * D4;
     const bool single_pass = (D4 <= kWideThreads * kWideCacheCap4);
+    uint2* xa4 = reinterpret_cast<uint2*>(x_a);
+    uint2* xb4 = reinterpret_cast<uint2*>(x_b);
 
-    uint2 cache_a[kWideCacheCap4];
-    uint2 cache_b[kWideCacheCap4];
+    if (single_pass) {
+      uint2 cache_a[kWideCacheCap4];
+      uint2 cache_b[kWideCacheCap4];
+      float local_sq_a = 0.0f;
+      float local_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          float4 u = load_vec4(u_a_raw, row_base4 + d4, u_a_is_f32);
+          if (has_u_b) {
+            u = add4(u, load_vec4(u_b_raw, row_base4 + d4, u_b_is_f32));
+          }
+          float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+          for (unsigned int s = 0u; s < S; ++s) {
+            const float beta = (s < 64u)
+                ? sh_beta[s]
+                : (2.0f * sigmoid_f32(load_scalar(write_logit_raw, static_cast<size_t>(s), wlogit_is_f32)));
+            const float rho = (s < 64u)
+                ? sh_rho[s]
+                : (1.0f - max_forget *
+                       sigmoid_f32(-load_scalar(retention_logit_raw, static_cast<size_t>(s), rlogit_is_f32)));
+            const float aa = (s < 64u)
+                ? sh_alpha_a[s]
+                : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+            const float ab = (s < 64u)
+                ? sh_alpha_b[s]
+                : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+            const size_t r_idx4 = r_t_base4 + static_cast<size_t>(s) * D4 + d4;
+            const float4 rv = load_vec4(R_raw, r_idx4, r_is_f32);
+            const float4 r_new = linear4(rho, rv, beta, u);
+            float4 r_eff;
+            if (r_is_f32) {
+              reinterpret_cast<float4*>(R_out_raw)[r_idx4] = r_new;
+              r_eff = r_new;
+            } else {
+              const uint2 r_bf = pack_bf16x4(r_new);
+              reinterpret_cast<uint2*>(R_out_raw)[r_idx4] = r_bf;
+              r_eff = unpack_bf16x4(r_bf);
+            }
+            acc_a = fma4(aa, r_eff, acc_a);
+            acc_b = fma4(ab, r_eff, acc_b);
+          }
+          const uint2 ma_bf = pack_bf16x4(acc_a);
+          const uint2 mb_bf = pack_bf16x4(acc_b);
+          const float4 ma_f = unpack_bf16x4(ma_bf);
+          const float4 mb_f = unpack_bf16x4(mb_bf);
+          local_sq_a += dot4(ma_f, ma_f);
+          local_sq_b += dot4(mb_f, mb_f);
+          cache_a[ci] = ma_bf;
+          cache_b[ci] = mb_bf;
+        }
+      }
+
+      const float w_sq_a = warp_sum(local_sq_a);
+      const float w_sq_b = warp_sum(local_sq_b);
+      if (lane == 0u) {
+        sh_sq_a[warp] = w_sq_a;
+        sh_sq_b[warp] = w_sq_b;
+      }
+      __syncthreads();
+
+      float total_sq_a = 0.0f;
+      float total_sq_b = 0.0f;
+#pragma unroll
+      for (unsigned int g = 0u; g < 8u; ++g) {
+        total_sq_a += sh_sq_a[g];
+        total_sq_b += sh_sq_b[g];
+      }
+      const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
+      const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
+
+#pragma unroll
+      for (unsigned int ci = 0u; ci < kWideCacheCap4; ++ci) {
+        const unsigned int d4 = tid + ci * kWideThreads;
+        if (d4 < D4) {
+          const float4 ma_f = unpack_bf16x4(cache_a[ci]);
+          const float4 mb_f = unpack_bf16x4(cache_b[ci]);
+          const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
+          const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
+          xa4[row_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
+          xb4[row_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
+        }
+      }
+      return;
+    }
+
     float local_sq_a = 0.0f;
     float local_sq_b = 0.0f;
-    unsigned int c_idx = 0u;
-
     for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
       float4 u = load_vec4(u_a_raw, row_base4 + d4, u_a_is_f32);
       if (has_u_b) {
@@ -1370,17 +1762,10 @@ R"cuda(
         acc_a = fma4(aa, r_eff, acc_a);
         acc_b = fma4(ab, r_eff, acc_b);
       }
-      const uint2 ma_bf = pack_bf16x4(acc_a);
-      const uint2 mb_bf = pack_bf16x4(acc_b);
-      const float4 ma_f = unpack_bf16x4(ma_bf);
-      const float4 mb_f = unpack_bf16x4(mb_bf);
+      const float4 ma_f = unpack_bf16x4(pack_bf16x4(acc_a));
+      const float4 mb_f = unpack_bf16x4(pack_bf16x4(acc_b));
       local_sq_a += dot4(ma_f, ma_f);
       local_sq_b += dot4(mb_f, mb_f);
-      if (single_pass) {
-        cache_a[c_idx] = ma_bf;
-        cache_b[c_idx] = mb_bf;
-        ++c_idx;
-      }
     }
 
     const float w_sq_a = warp_sum(local_sq_a);
@@ -1400,42 +1785,27 @@ R"cuda(
     }
     const float inv_rms_a = 1.0f / sqrtf(total_sq_a / static_cast<float>(D) + eps);
     const float inv_rms_b = 1.0f / sqrtf(total_sq_b / static_cast<float>(D) + eps);
-    uint2* xa4 = reinterpret_cast<uint2*>(x_a);
-    uint2* xb4 = reinterpret_cast<uint2*>(x_b);
 
-    if (single_pass) {
-      c_idx = 0u;
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        const float4 ma_f = unpack_bf16x4(cache_a[c_idx]);
-        const float4 mb_f = unpack_bf16x4(cache_b[c_idx]);
-        ++c_idx;
-        const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
-        const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
-        xa4[row_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
-        xb4[row_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
+    for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
+      float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned int s = 0u; s < S; ++s) {
+        const float aa = (s < 64u)
+            ? sh_alpha_a[s]
+            : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
+        const float ab = (s < 64u)
+            ? sh_alpha_b[s]
+            : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
+        const float4 rv = load_vec4(R_out_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
+        acc_a = fma4(aa, rv, acc_a);
+        acc_b = fma4(ab, rv, acc_b);
       }
-    } else {
-      for (unsigned int d4 = tid; d4 < D4; d4 += kWideThreads) {
-        float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (unsigned int s = 0u; s < S; ++s) {
-          const float aa = (s < 64u)
-              ? sh_alpha_a[s]
-              : load_alpha_fallback(read_logit_a_raw, s, logit_a_is_f32, r_is_f32);
-          const float ab = (s < 64u)
-              ? sh_alpha_b[s]
-              : load_alpha_fallback(read_logit_b_raw, s, logit_b_is_f32, r_is_f32);
-          const float4 rv = load_vec4(R_out_raw, r_t_base4 + static_cast<size_t>(s) * D4 + d4, r_is_f32);
-          acc_a = fma4(aa, rv, acc_a);
-          acc_b = fma4(ab, rv, acc_b);
-        }
-        const float4 ma_f = unpack_bf16x4(pack_bf16x4(acc_a));
-        const float4 mb_f = unpack_bf16x4(pack_bf16x4(acc_b));
-        const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
-        const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
-        xa4[row_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
-        xb4[row_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
-      }
+      const float4 ma_f = unpack_bf16x4(pack_bf16x4(acc_a));
+      const float4 mb_f = unpack_bf16x4(pack_bf16x4(acc_b));
+      const float4 wa = load_vec4(norm_w_a_raw, static_cast<size_t>(d4), w_a_is_f32);
+      const float4 wb = load_vec4(norm_w_b_raw, static_cast<size_t>(d4), w_b_is_f32);
+      xa4[row_base4 + d4] = pack_bf16x4(mul4_s(ma_f, inv_rms_a, wa));
+      xb4[row_base4 + d4] = pack_bf16x4(mul4_s(mb_f, inv_rms_b, wb));
     }
     return;
   }
