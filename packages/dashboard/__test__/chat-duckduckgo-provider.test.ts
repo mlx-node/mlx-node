@@ -145,7 +145,11 @@ describe('DuckDuckGo provider service', () => {
         baseUrl: 'http://127.0.0.1:9/',
         fetch: (input, init) => {
           const signal = init!.signal!;
-          sent.push({ url: String(input), method: init?.method, signal });
+          sent.push({
+            url: typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+            method: init?.method,
+            signal,
+          });
           return new Promise<Response>((_, reject) => {
             signal.addEventListener('abort', () => reject(signal.reason), { once: true });
           });
