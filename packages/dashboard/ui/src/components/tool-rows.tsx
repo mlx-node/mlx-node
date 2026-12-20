@@ -15,6 +15,7 @@ import {
   MoveVertical,
   PanelRight,
   PenLine,
+  Radar,
   Search,
   TextCursorInput,
   Workflow,
@@ -118,6 +119,8 @@ export const LOGIN_MARKS = {
   fill: <KeyRound size={14} strokeWidth={1.75} />,
 } as const;
 export const GENERIC_MARK = <Wrench size={14} strokeWidth={1.75} />;
+/** Same Lucide `Radar` as the Activity rail's monitor rows. */
+export const MONITOR_MARK = <Radar size={14} strokeWidth={1.75} />;
 export const WORKFLOW_MARK = <Workflow size={14} strokeWidth={1.75} />;
 export const MAIL_MARKS = {
   search: <Search size={14} strokeWidth={1.75} />,
@@ -173,6 +176,11 @@ export interface ToolMarkOptions {
   login?: LoginLine | null;
 }
 
+/** The Work `monitor` tool, or a call that started a monitor task. */
+export function isMonitorTool(entry: ToolEntry): boolean {
+  return entry.name === 'monitor' || entry.task?.kind === 'monitor';
+}
+
 /** A tool row's mark in its group's stack, from what its row draws: a command's program, a call kind, else the tool. */
 export function toolMark(entry: ToolEntry, options: ToolMarkOptions = {}): { key: string; icon: ReactNode } {
   const mode = options.mode ?? 'work';
@@ -202,6 +210,7 @@ export function toolMark(entry: ToolEntry, options: ToolMarkOptions = {}): { key
   }
   const web = webCallOf(entry);
   if (web !== null) return webMark(web.call, web.result);
+  if (isMonitorTool(entry)) return { key: 'monitor', icon: MONITOR_MARK };
   return { key: `tool:${entry.name}`, icon: GENERIC_MARK };
 }
 
@@ -806,7 +815,7 @@ export function GenericRow({
     <ToolCall
       name={entry.name === PLAN_TOOL ? CHAT.planReview : entry.name}
       nameStyle={entry.name === PLAN_TOOL ? 'word' : undefined}
-      icon={GENERIC_MARK}
+      icon={isMonitorTool(entry) ? MONITOR_MARK : GENERIC_MARK}
       title={entry.name === PLAN_TOOL && entry.title === PLAN_TOOL ? undefined : oneLine(entry.title)}
       status={status}
       statusText={unfinished ? 'not finished' : mapped.statusText}

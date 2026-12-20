@@ -21,6 +21,7 @@ import {
   type ChatThreadProps,
 } from '../ui/src/components/chat-thread.js';
 import { compactionMarkTip } from '../ui/src/components/compaction-mark.js';
+import { isMonitorTool, toolMark } from '../ui/src/components/tool-rows.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { HelperProgress, LiveActivity, PermissionMark, RetryLive } from '../ui/src/lib/chat-types.js';
 import { formatBytes, formatClock } from '../ui/src/lib/format.js';
@@ -838,6 +839,67 @@ describe('ChatThread: web calls in Work mode', () => {
     for (const row of rows) {
       expect(row.querySelector('.lucide-wrench')).not.toBeNull();
     }
+  });
+
+  it('monitor tool rows and group marks use the radar icon, not the generic wrench', () => {
+    const monitor = (id: string, title: string): TranscriptEntry => ({
+      kind: 'tool',
+      ts: T0 + 100,
+      id,
+      name: 'monitor',
+      title,
+      status: 'completed',
+      input: JSON.stringify({ command: 'wsl -l -v', description: 'WeChat new messages' }),
+      endTs: T0 + 200,
+      task: { id: `task-${id}`, kind: 'monitor', label: 'WeChat new messages' },
+    });
+    const named = monitor('m1', '[monitor] WeChat new messages (freq: 5s)');
+    const asTool = named as Extract<TranscriptEntry, { kind: 'tool' }>;
+    expect(isMonitorTool(asTool)).toBe(true);
+    expect(toolMark(asTool).key).toBe('monitor');
+    const byTask = { ...asTool, name: 'custom_tool' };
+    expect(isMonitorTool(byTask)).toBe(true);
+    expect(toolMark(byTask).key).toBe('monitor');
+    expect(isMonitorTool({ ...asTool, name: 'search_tool', task: undefined })).toBe(false);
+
+    const container = mount(
+      threadOf({
+        mode: 'work',
+        entries: [
+          user('Watch WeChat'),
+          named,
+          {
+            kind: 'tool',
+            ts: T0 + 250,
+            id: 'g1',
+            name: 'todo_write',
+            title: 'Update checklist',
+            status: 'completed',
+            input: '{"todos":[]}',
+            output: 'ok',
+            endTs: T0 + 350,
+          },
+          answer('Watching.'),
+          end(),
+        ],
+        turns: [metric()],
+        turn: null,
+        lastEnd: { turnId: 't1', outcome: 'completed' },
+      }),
+    );
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    expect(toggle.querySelector('.lucide-radar')).not.toBeNull();
+    expect(toggle.querySelector('.lucide-wrench')).not.toBeNull();
+
+    openToolGroups(container);
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(2);
+    const monitorRow = rows.find((row) => (row.textContent ?? '').includes('[monitor] WeChat new messages'))!;
+    expect(monitorRow.querySelector('.lucide-radar')).not.toBeNull();
+    expect(monitorRow.querySelector('.lucide-wrench')).toBeNull();
+    const genericRow = rows.find((row) => (row.textContent ?? '').includes('todo_write'))!;
+    expect(genericRow.querySelector('.lucide-wrench')).not.toBeNull();
+    expect(genericRow.querySelector('.lucide-radar')).toBeNull();
   });
 });
 

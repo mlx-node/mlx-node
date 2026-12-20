@@ -128,6 +128,10 @@ struct ToolLabel: Equatable {
     case "mlx_logins__fill_login": return ToolLabel("key", nil, "Asking to sign in")
     case "exit_plan_mode": return ToolLabel("list.bullet.clipboard", nil, "Plan review")
     case "workflow": return workflow(input, tool)
+    case "monitor":
+      var label = other(tool, name)
+      label.icon = .symbol(ToolCall.monitorSymbol)
+      return label
     default: return name.hasPrefix("mlx_browser__browser_") ? browser(name, input, tool) : nil
     }
   }
@@ -205,7 +209,7 @@ struct ToolLabel: Equatable {
     let title = PlainText.oneLine(tool.title)
     let label = title.isEmpty ? PlainText.oneLine(name) : title
     if let server = tool.server { return ToolLabel("powerplug", nil, "\(PlainText.oneLine(server)): \(label)") }
-    return ToolLabel("wrench.adjustable", nil, label)
+    return ToolLabel(ToolCall.fallbackSymbol(name: name, isMonitorTask: tool.task?.isMonitor == true), nil, label)
   }
 
   private static func file(_ icon: String, _ words: Words, _ path: String, _ folder: String?) -> ToolLabel {

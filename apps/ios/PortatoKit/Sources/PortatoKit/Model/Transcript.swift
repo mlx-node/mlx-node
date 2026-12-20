@@ -258,6 +258,16 @@ public struct ToolCall: Sendable, Equatable {
       return Question(text: question.text.string ?? "", answer: parts.isEmpty ? nil : parts.joined(separator: ", "))
     }
   }
+
+  /// SF Symbol of a monitor tool row. Matches Desktop Lucide `Radar` and Activity `radar`.
+  public static let monitorSymbol = "radar"
+  /// SF Symbol of a tool the thread has no mark for.
+  public static let genericSymbol = "wrench.adjustable"
+
+  /// The generic/monitor row mark. Named Work, web, mail and browser calls pick their own.
+  public static func fallbackSymbol(name: String, isMonitorTask: Bool) -> String {
+    name == "monitor" || isMonitorTask ? monitorSymbol : genericSymbol
+  }
 }
 
 public struct PlanStep: Sendable, Equatable {
