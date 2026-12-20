@@ -7,16 +7,17 @@ use half::bf16;
 use mlx_core::array::{DType, MxArray};
 use mlx_core::engine::memory_plan::{KV_PAGE_TOKENS, KvLayout};
 use mlx_core::kernels::nemochonk::{
-    bf16_linear, bf16_linear_split2, clamped_relu2, dsa_flat_overlay_mqa, dsa_indexer_topk,
-    dsa_indexer_topk_with_overlay, dsa_kv_index_store, dsa_kv_index_store_host_fallback,
-    dsa_paged_mqa, fp8_roundtrip_128, gdp_decode_batch, gdp_decode_lanes, gdp_prefill,
-    gdp_replay_commit, gdp_replay_commit_lane, gdp_replay_commit_lanes, gdp_verify_deferred,
-    gdp_verify_deferred_lanes, lm_head_argmax, lm_head_f32, metal_kernels_available, moe_router,
-    mxfp4_lm_head_argmax, mxfp4_lm_head_topk16, mxfp4_moe_decode, mxfp4_moe_grouped,
-    mxfp4_moe_prefill, mxfp8_linear, mxfp8_linear_clamped_relu2, mxfp8_lm_head_argmax,
-    mxfp8_pack_with_scale, mxfp8_quantize, quantize_mxfp4_lm_head, sparse_topk16_sample,
-    sparse_topk16_sample_with_mode, wide_dual_read_norm, wide_read_norm, wide_write,
-    wide_write_dual_read_norm, wide_write_read_norm,
+    bf16_linear, bf16_linear_split2, clamped_relu2, cuda_kernels_available, dsa_flat_overlay_mqa,
+    dsa_indexer_topk, dsa_indexer_topk_with_overlay, dsa_kv_index_store,
+    dsa_kv_index_store_host_fallback, dsa_paged_mqa, fp8_roundtrip_128, gdp_decode_batch,
+    gdp_decode_lanes, gdp_prefill, gdp_replay_commit, gdp_replay_commit_lane,
+    gdp_replay_commit_lanes, gdp_verify_deferred, gdp_verify_deferred_lanes, lm_head_argmax,
+    lm_head_f32, metal_kernels_available, moe_router, mxfp4_lm_head_argmax, mxfp4_lm_head_topk16,
+    mxfp4_moe_decode, mxfp4_moe_grouped, mxfp4_moe_prefill, mxfp8_linear,
+    mxfp8_linear_clamped_relu2, mxfp8_lm_head_argmax, mxfp8_pack_with_scale, mxfp8_quantize,
+    quantize_mxfp4_lm_head, sparse_topk16_sample, sparse_topk16_sample_with_mode,
+    wide_dual_read_norm, wide_read_norm, wide_write, wide_write_dual_read_norm,
+    wide_write_read_norm,
 };
 use mlx_core::nn::normalization::rms_norm_scaled;
 use mlx_core::transformer::KvFormat;
@@ -224,6 +225,20 @@ fn metal_aot_kernels_loaded_on_macos() {
         metal_kernels_available(),
         "NemoChonk AOT Metal kernels must load from paged_attn.metallib on macOS"
     );
+}
+
+#[test]
+fn cuda_kernels_loaded_on_cuda() {
+    if mlx_core::accelerator::cuda_ops_available()
+        && mlx_core::accelerator::get_runtime_capabilities()
+            .cuda_sm_major
+            .is_some_and(|major| major >= 8)
+    {
+        assert!(
+            cuda_kernels_available(),
+            "NemoChonk CUDA kernels must be available on SM>=8 CUDA GPUs"
+        );
+    }
 }
 
 // ============================================================================
@@ -4412,7 +4427,7 @@ fn gdp_prefill_wy_nax_v4_parity() {
 
 #[test]
 fn dsa_kv_index_store_rejects_invalid_args_on_metal() {
-    if !metal_kernels_available() {
+    if !metal_kernels_available() && !cuda_kernels_available() {
         return;
     }
     let nb = 2i64;
@@ -5638,11 +5653,62 @@ fn mxfp4_moe_out_of_range_expert_ids_metal_and_fallback() {
             pf_bf16_fb[d_small..2 * d_small].iter().all(|&v| v == 0.0),
             "BF16 prefill fallback all-invalid token must be exact zero"
         );
+        // Verify `metal_grp` against exact FP64 reference (valid routes only: tok 0 -> e2,
+        // tok 1 -> none, tok 2 -> e0 & e7), and verify the off-contract `gather_qmm` fallback
+        // within the same tolerance as Case 2 (4 BF16 ULPs / 2e-2 floor).
+        let ref_t0: Vec<f32> = mxfp4_moe_fp64_reference(
+            &z_s.slice_axis(0, 0, 1).unwrap(),
+            &w1q_s,
+            &w1s_s,
+            &w2q_s,
+            &w2s_s,
+            &MxArray::from_uint32(&[2], &[1, 1]).unwrap(),
+            &MxArray::from_float32(&[0.8], &[1, 1]).unwrap(),
+            &nw_s,
+            1,
+            d_small,
+            i_small,
+            1,
+            clamp_scale,
+            norm_eps,
+        )
+        .into_iter()
+        .map(|v| round_bf16(v as f32))
+        .collect();
+        let ref_t2: Vec<f32> = mxfp4_moe_fp64_reference(
+            &z_s.slice_axis(0, 2, 3).unwrap(),
+            &w1q_s,
+            &w1s_s,
+            &w2q_s,
+            &w2s_s,
+            &MxArray::from_uint32(&[0, 7], &[1, 2]).unwrap(),
+            &MxArray::from_float32(&[0.6, 0.4], &[1, 2]).unwrap(),
+            &nw_s,
+            1,
+            d_small,
+            i_small,
+            2,
+            clamp_scale,
+            norm_eps,
+        )
+        .into_iter()
+        .map(|v| round_bf16(v as f32))
+        .collect();
+        let mut ref_small = vec![0.0f32; t_dim * d_small];
+        ref_small[..d_small].copy_from_slice(&ref_t0);
+        ref_small[2 * d_small..].copy_from_slice(&ref_t2);
+        assert_bf16_pair_within_ulps(
+            &metal_grp,
+            &ref_small,
+            1,
+            1e-3,
+            "off-contract BF16 grouped vs FP64",
+        );
         assert_bf16_pair_within_ulps(
             &metal_grp,
             &pf_bf16_fb,
-            1,
-            1e-3,
+            4,
+            2e-2,
             "off-contract BF16 prefill fallback vs Metal grouped",
         );
     }
@@ -5834,7 +5900,7 @@ fn mxfp4_moe_rejects_mismatched_expert_bank_counts() {
 
 #[test]
 fn dsa_kv_index_store_mixed_layout_cache_rejects_atomically() {
-    if !metal_kernels_available() {
+    if !metal_kernels_available() && !cuda_kernels_available() {
         return;
     }
     let nb = 2i64;

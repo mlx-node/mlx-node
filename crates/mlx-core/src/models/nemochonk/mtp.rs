@@ -525,9 +525,8 @@ pub fn forward_mtp_trunk_batched(
         let v_all = qkv.slice(&[0, q_dim + hd], &[b_i64, q_dim + 2 * hd])?;
 
         let (k_idx_all_opt, w_proj_all_opt) = if let Some(ref idx_w) = layer.dsa.indexer {
-            let kw = nc_kernels::bf16_linear(&x_attn, &idx_w.wk_wproj, 0.0)?;
-            let k_raw = kw.slice(&[0, 0], &[b_i64, idx_dim])?;
-            let w_proj = kw.slice(&[0, idx_dim], &[b_i64, idx_dim + idx_heads])?;
+            let (k_raw, w_proj) =
+                nc_kernels::bf16_linear_split2(&x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
             let mut k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
             if fp8_indexer {
                 k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;

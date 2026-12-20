@@ -874,11 +874,12 @@ impl NemoChonkInner {
         }
     }
 
-    /// Governor `MemoryAccounts` snapshot: allocated KV pool bytes + parked/live
-    /// GDP recurrent & MTP states (embeddings = 0).
+    /// Governor `MemoryAccounts` snapshot: resident KV pool bytes (including
+    /// CUDA VMM 2 MiB physical rounding) + parked/live GDP recurrent & MTP
+    /// states (embeddings = 0).
     pub(crate) fn nemochonk_memory_accounts(&self) -> Option<MemoryAccounts> {
         let adapter = self.paged_adapter.as_ref()?;
-        let kv = adapter.pool_allocated_bytes().unwrap_or(0);
+        let kv = adapter.pool_resident_bytes();
         let recurrent_unit = self.recurrent_state_bytes();
         let mtp_per_tok = if self.weights.mtp.is_some() {
             let head_dim = self.weights.config.head_dim as u64;

@@ -39,6 +39,10 @@ pub const BLOCK_ROWS: usize = NEMOCHONK_PAGE_TOKENS as usize;
 /// Identity tag for NemoChonk SSD persistence; bump whenever state or block encoding changes.
 pub const CODEC_TAG: &str = "nemochonk-prefix-v2";
 
+/// CUDA arithmetic version tag for NemoChonk SSD persistence; bump whenever
+/// CUDA kernel numerics or KV/index quantization semantics change.
+const NEMOCHONK_CUDA_ARITH_VERSION: &str = "cuda-arith-v1";
+
 /// Rolling checkpoint cadence (in tokens) during long prefills.
 pub const ROLLING_CHECKPOINT_STRIDE: usize = 4096;
 
@@ -273,7 +277,7 @@ pub fn build_persistent_identity(
         }
     };
 
-    let identity_text = format!(
+    let mut identity_text = format!(
         "{CODEC_TAG}\n\
          weights {weight_hex}\n\
          config {cfg_digest}\n\
@@ -292,6 +296,27 @@ pub fn build_persistent_identity(
         layout.value_bytes_per_layer,
         if mtp_loaded { "on" } else { "off" },
     );
+    if crate::accelerator::cuda_ops_available() {
+        use std::fmt::Write as _;
+        let mut major = 0i32;
+        let mut minor = 0i32;
+        // SAFETY: probe writes two i32 scalars through valid pointers.
+        let sm_ok =
+            unsafe { mlx_sys::mlx_cuda_compute_capability(&mut major, &mut minor) } && major > 0;
+        // SAFETY: pure read-only FFI getter returning active CUDA device SM count (or 0).
+        let sm_count = unsafe { mlx_sys::mlx_cuda_sm_count() }.max(0) as u32;
+        if sm_ok {
+            let _ = writeln!(
+                &mut identity_text,
+                "cuda sm={major}.{minor} sm_count={sm_count} arith={NEMOCHONK_CUDA_ARITH_VERSION}"
+            );
+        } else {
+            let _ = writeln!(
+                &mut identity_text,
+                "cuda sm=unknown sm_count={sm_count} arith={NEMOCHONK_CUDA_ARITH_VERSION}"
+            );
+        }
+    }
 
     let fp = ColdCacheFingerprint::from_components([identity_text.as_bytes()]);
     let hex = fp.to_hex();

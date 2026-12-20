@@ -1,10 +1,12 @@
-//! Fused AOT Metal kernel facades for Mistral 5 / NemoChonk, with pure-MLX
-//! fallbacks off Metal.
+//! Fused AOT Metal & CUDA kernel facades for Mistral 5 / NemoChonk, with pure-MLX
+//! fallbacks off GPU.
 //!
 //! Every wrapper dispatches directly to the prebuilt AOT Metal primitives in
 //! `crates/mlx-sys/src/metal/mlx_nemochonk_ops.cpp` (`paged_attn.metallib`)
-//! when `active_backend() == ActiveBackend::MetalGpu`, and falls back to an
-//! exact pure-MLX implementation off Metal (or on off-contract shapes/dtypes).
+//! when `active_backend() == ActiveBackend::MetalGpu`, or to the native CUDA
+//! kernels (`crates/mlx-sys/src/cuda/nemochonk/*`) when
+//! `active_backend() == ActiveBackend::CudaGpu`, and falls back to an exact
+//! pure-MLX implementation off GPU (or on off-contract shapes/dtypes).
 
 use mlx_sys as sys;
 use napi::bindgen_prelude::*;
@@ -18,6 +20,22 @@ use crate::nn::{Activations, normalization::rms_norm_scaled};
 #[inline]
 pub fn metal_kernels_available() -> bool {
     active_backend() == ActiveBackend::MetalGpu && unsafe { sys::mlx_nemochonk_metal_available() }
+}
+
+/// True when the NemoChonk CUDA kernels are ready on the active GPU.
+#[inline]
+pub fn cuda_kernels_available() -> bool {
+    active_backend() == ActiveBackend::CudaGpu && unsafe { sys::mlx_nemochonk_cuda_available() }
+}
+
+/// True when native Metal or CUDA NemoChonk kernels should be dispatched.
+#[inline]
+fn native_gpu_active() -> bool {
+    match active_backend() {
+        ActiveBackend::MetalGpu => true,
+        ActiveBackend::CudaGpu => cuda_kernels_available(),
+        ActiveBackend::Cpu => false,
+    }
 }
 
 // ============================================================================
@@ -36,7 +54,7 @@ pub fn wide_read_norm(
     norm_w: &MxArray,
     eps: f32,
 ) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_wide_read_norm(
                 r.as_raw_ptr(),
@@ -91,7 +109,7 @@ pub fn wide_dual_read_norm(
     norm_w_b: &MxArray,
     eps: f32,
 ) -> Result<(MxArray, MxArray)> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_a = std::ptr::null_mut();
         let mut out_b = std::ptr::null_mut();
         let ok = unsafe {
@@ -131,7 +149,7 @@ pub fn wide_write(
     retention_logit: &MxArray,
     max_forget: f32,
 ) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let u_b_ptr = u_b.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
         let raw = unsafe {
             sys::mlx_nemochonk_wide_write(
@@ -189,7 +207,7 @@ pub fn wide_write_read_norm(
     next_norm_w: &MxArray,
     eps: f32,
 ) -> Result<(MxArray, MxArray)> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_r = std::ptr::null_mut();
         let mut out_x = std::ptr::null_mut();
         let u_b_ptr = u_b.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
@@ -237,7 +255,7 @@ pub fn wide_write_dual_read_norm(
     norm_w_b: &MxArray,
     eps: f32,
 ) -> Result<(MxArray, MxArray, MxArray)> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_r = std::ptr::null_mut();
         let mut out_a = std::ptr::null_mut();
         let mut out_b = std::ptr::null_mut();
@@ -350,7 +368,7 @@ pub fn gdp_verify_deferred(
     decay_lower_bound: f32,
     norm_eps: f32,
 ) -> Result<GdpDeferredVerifyOutputs> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_y = std::ptr::null_mut();
         let mut out_kt = std::ptr::null_mut();
         let mut out_vt = std::ptr::null_mut();
@@ -462,7 +480,7 @@ pub fn gdp_verify_deferred_lanes(
         )));
     }
 
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let conv_ptrs: Vec<*mut sys::mlx_array> = conv_states_in
             .map(|ins| ins.iter().map(|a| a.as_raw_ptr()).collect())
             .unwrap_or_default();
@@ -747,7 +765,7 @@ pub fn gdp_replay_commit(
     g_beta_tape: &MxArray,
     keep_steps: &MxArray,
 ) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_gdp_replay_commit(
                 rec_state_in.as_raw_ptr(),
@@ -796,7 +814,7 @@ pub fn gdp_replay_commit_lane(
     lane_idx: u32,
     keep_steps: u32,
 ) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_gdp_replay_commit_lane(
                 rec_state_in.as_raw_ptr(),
@@ -846,7 +864,7 @@ pub fn gdp_replay_commit_lanes(
             keep_steps.len()
         )));
     }
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let rec_ptrs: Vec<*mut sys::mlx_array> =
             rec_states_in.iter().map(|a| a.as_raw_ptr()).collect();
         let conv_ptrs: Vec<*mut sys::mlx_array> =
@@ -1001,7 +1019,7 @@ pub fn gdp_decode_batch(
     norm_eps: f32,
     save_tape: bool,
 ) -> Result<GdpDecodeOutputs> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_y = std::ptr::null_mut();
         let mut out_conv = std::ptr::null_mut();
         let mut out_rec = std::ptr::null_mut();
@@ -1102,7 +1120,7 @@ pub fn gdp_decode_lanes(
             rec_states_in.len()
         )));
     }
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let conv_ptrs: Vec<*mut sys::mlx_array> =
             conv_states_in.iter().map(|a| a.as_raw_ptr()).collect();
         let rec_ptrs: Vec<*mut sys::mlx_array> =
@@ -1232,7 +1250,7 @@ pub fn gdp_prefill(
     decay_lower_bound: f32,
     norm_eps: f32,
 ) -> Result<GdpPrefillOutputs> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_y = std::ptr::null_mut();
         let mut out_conv = std::ptr::null_mut();
         let mut out_rec = std::ptr::null_mut();
@@ -1670,7 +1688,7 @@ pub fn dsa_kv_index_store(
         index_cache,
     )?;
     let is_int8 = validated.is_int8;
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_kc = std::ptr::null_mut();
         let mut out_vc = std::ptr::null_mut();
         let mut out_ks = std::ptr::null_mut();
@@ -1702,9 +1720,14 @@ pub fn dsa_kv_index_store(
             || out_ic.is_null()
             || (is_int8 && (out_ks.is_null() || out_vs.is_null()))
         {
-            return Err(Error::from_reason(
-                "nemochonk::dsa_kv_index_store: native in-place Metal store failed",
-            ));
+            let backend_name = if active_backend() == ActiveBackend::MetalGpu {
+                "Metal"
+            } else {
+                "CUDA"
+            };
+            return Err(Error::from_reason(format!(
+                "nemochonk::dsa_kv_index_store: native in-place {backend_name} store failed"
+            )));
         }
         return Ok(DsaKvIndexStoreOutputs {
             key_cache: MxArray::from_handle(out_kc, "nemochonk::dsa_kv_index_store:k")?,
@@ -2122,7 +2145,7 @@ pub fn dsa_indexer_topk_with_overlay(
             "nemochonk::dsa_indexer_topk: q_positions must be 1D Int32 [Q]",
         ));
     }
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let ov_ptr = overlay_index_keys.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
         let raw = unsafe {
             sys::mlx_nemochonk_dsa_indexer_topk_overlay(
@@ -2385,7 +2408,7 @@ pub fn dsa_paged_mqa(
             "nemochonk::dsa_paged_mqa: topk_indices must be 2D Int32 [Q, topk >= 1]",
         ));
     }
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_dsa_paged_mqa(
                 q.as_raw_ptr(),
@@ -2573,7 +2596,7 @@ pub fn dsa_flat_overlay_mqa(
     sm_scale: f32,
 ) -> Result<MxArray> {
     let use_sparse = topk_indices.is_some();
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_dsa_flat_overlay_mqa(
                 q.as_raw_ptr(),
@@ -2687,7 +2710,7 @@ pub fn dsa_flat_overlay_mqa(
 /// Vectorized `bf16(max(0, round(scale * tanh(x / scale)))^2)`.
 #[inline]
 pub fn clamped_relu2(x: &MxArray, scale: f32, round_tanh_bf16: bool) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw =
             unsafe { sys::mlx_nemochonk_clamped_relu2(x.as_raw_ptr(), scale, round_tanh_bf16) };
         if !raw.is_null() {
@@ -2718,7 +2741,7 @@ pub fn moe_router(
     routed_scale: f32,
     bias_in_logit_space: bool,
 ) -> Result<(MxArray, MxArray)> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_idx = std::ptr::null_mut();
         let mut out_w = std::ptr::null_mut();
         let ok = unsafe {
@@ -2885,7 +2908,7 @@ pub fn mxfp4_moe_decode(
 ) -> Result<MxArray> {
     let num_experts =
         validate_mxfp4_moe_expert_banks(w1_q, w1_s, w2_q, w2_s, "nemochonk::mxfp4_moe_decode")?;
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_mxfp4_moe_decode(
                 z_in.as_raw_ptr(),
@@ -2985,6 +3008,33 @@ pub fn mxfp4_moe_grouped(
     norm_eps: f32,
     round_tanh_bf16: bool,
 ) -> Result<MxArray> {
+    if cuda_kernels_available() {
+        let _num_experts = validate_mxfp4_moe_expert_banks(
+            w1_q,
+            w1_s,
+            w2_q,
+            w2_s,
+            "nemochonk::mxfp4_moe_grouped",
+        )?;
+        let raw = unsafe {
+            sys::mlx_nemochonk_mxfp4_moe_grouped(
+                z_in.as_raw_ptr(),
+                w1_q.as_raw_ptr(),
+                w1_s.as_raw_ptr(),
+                w2_q.as_raw_ptr(),
+                w2_s.as_raw_ptr(),
+                indices.as_raw_ptr(),
+                weights.as_raw_ptr(),
+                norm_w.as_raw_ptr(),
+                clamp_scale,
+                norm_eps,
+                round_tanh_bf16,
+            )
+        };
+        if !raw.is_null() {
+            return MxArray::from_handle(raw, "nemochonk::mxfp4_moe_grouped");
+        }
+    }
     mxfp4_moe_decode(
         z_in,
         w1_q,
@@ -3021,7 +3071,7 @@ pub fn mxfp4_moe_prefill(
 ) -> Result<MxArray> {
     let num_experts =
         validate_mxfp4_moe_expert_banks(w1_q, w1_s, w2_q, w2_s, "nemochonk::mxfp4_moe_prefill")?;
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_mxfp4_moe_prefill(
                 z_in.as_raw_ptr(),
@@ -3112,7 +3162,7 @@ pub fn mxfp4_moe_prefill(
 /// - Returns `(w_packed [..., K/4] UInt32, e8m0_scales [..., K/32] UInt8)`.
 #[inline]
 pub fn mxfp8_pack_with_scale(w: &MxArray, qscale_weight: &MxArray) -> Result<(MxArray, MxArray)> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_packed = std::ptr::null_mut();
         let mut out_scales = std::ptr::null_mut();
         let ok = unsafe {
@@ -3189,7 +3239,7 @@ pub fn mxfp8_pack_with_scale(w: &MxArray, qscale_weight: &MxArray) -> Result<(Mx
 /// computing per-32 upward-pow2 UE8M0 scales and E4M3FN packed bytes.
 #[inline]
 pub fn mxfp8_quantize(w: &MxArray) -> Result<(MxArray, MxArray)> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_packed = std::ptr::null_mut();
         let mut out_scales = std::ptr::null_mut();
         let ok = unsafe {
@@ -3261,15 +3311,23 @@ pub fn mxfp8_quantize(w: &MxArray) -> Result<(MxArray, MxArray)> {
 }
 
 /// AOT resident-budget BF16 linear (`x [..., K] BF16`, `w [N, K] BF16`, budget=0 on `w`):
-/// - `M == 1..3`: dispatches AOT `nemochonk_bf16_linear_{m1,simd}` (with fused `ClampedReLU2`
-///   epilogue, 0 CB budget, bit-exact across `M = 1..3`).
-/// - `M >= 4`: routes directly to MLX native Steel NAX GEMM (`x.matmul(&w.transpose(None)?)`,
-///   558 GB/s at M=4 and 62.9 TF at M=2048) + optional `clamped_relu2(..., false)`.
+/// - Metal `M == 1..=3`: dispatches AOT `nemochonk_bf16_linear_{m1,simd}` (with fused
+///   `ClampedReLU2` epilogue, 0 CB budget, bit-exact across `M = 1..=3`).
+/// - Metal `M >= 4`: routes directly to MLX native Steel NAX GEMM
+///   (`x.matmul(&w.transpose(None)?)`) + optional `clamped_relu2(..., false)`.
+/// - CUDA `M == 1..=8`: dispatches `nc_bf16_u4` streaming `uint4` (with fused `ClampedReLU2`).
+/// - CUDA `M == 9..=24`: dispatches single-pass `nc_bf16_few_mma` (`m16n8k16` TC MMA, 1× weight
+///   read, with fused `ClampedReLU2`).
+/// - CUDA `M >= 25`: routes directly to cuBLASLt (`x.matmul(&w.transpose(None)?)`)
+///   + optional `clamped_relu2(..., false)`.
 ///
 /// Returns `[..., N]` BF16.
 #[inline]
 pub fn bf16_linear(x: &MxArray, w: &MxArray, clamp_relu2_scale: f32) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    let backend = active_backend();
+    let is_metal = backend == ActiveBackend::MetalGpu;
+    let is_cuda_native = backend == ActiveBackend::CudaGpu && cuda_kernels_available();
+    if is_metal || is_cuda_native {
         let x_ndim = x.ndim()?;
         if x_ndim >= 2
             && w.ndim()? == 2
@@ -3279,7 +3337,8 @@ pub fn bf16_linear(x: &MxArray, w: &MxArray, clamp_relu2_scale: f32) -> Result<M
             let k = x.shape_at(x_ndim - 1)? as usize;
             let total = x.size()? as usize;
             let m = total.checked_div(k).unwrap_or(0);
-            if m >= 4 {
+            let matmul_min_m = if is_metal { 4 } else { 25 };
+            if m >= matmul_min_m {
                 let y = x.matmul(&w.transpose(None)?)?;
                 return if clamp_relu2_scale > 0.0 {
                     clamped_relu2(&y, clamp_relu2_scale, false)
@@ -3306,11 +3365,16 @@ pub fn bf16_linear(x: &MxArray, w: &MxArray, clamp_relu2_scale: f32) -> Result<M
     }
 }
 
-/// Single-dispatch fused split-output BF16 linear (`x [..., K]` BF16, `w [N, K]` BF16,
-/// `1 <= split_n < N`, budget=0 on `w`):
-/// computes `(x @ w[0..split_n]^T, x @ w[split_n..N]^T)` in ONE Metal dispatch across all `M`
-/// (`M == 1` uint4 GEMV, `M == 2..3` SIMD, `M == 4..32` Apple10 NAX split-K, `M > 32` Apple10
-/// NAX BM=64/BN=64 with direct cooperative stores).
+/// Split-output BF16 linear (`x [..., K]` BF16, `w [N, K]` BF16, `1 <= split_n < N`, budget=0 on `w`):
+/// computes `(x @ w[0..split_n]^T, x @ w[split_n..N]^T)`:
+/// - Metal (all `M`): single AOT dispatch (`M == 1` uint4 GEMV, `M == 2..=3` SIMD,
+///   `M == 4..=32` Apple10 NAX split-K, `M > 32` Apple10 NAX BM=64/BN=64).
+/// - CUDA `M <= 8`: single fused `sys::mlx_nemochonk_bf16_linear_split2` (`nc_bf16_u4`).
+/// - CUDA `M == 9..=24`: single fused `sys::mlx_nemochonk_bf16_linear_split2` (`nc_bf16_few_mma`,
+///   single-pass `m16n8k16` TC MMA, 1× weight read, bit-exact with `bf16_linear`).
+/// - CUDA `M >= 25`: two contiguous cuBLASLt matmuls on zero-copy dim-0 views `w[0..split_n]`
+///   and `w[split_n..N]` (full Blackwell Tensor Core throughput for prefill).
+///
 /// Returns contiguous `([..., split_n], [..., N - split_n])` BF16.
 #[inline]
 pub fn bf16_linear_split2(x: &MxArray, w: &MxArray, split_n: usize) -> Result<(MxArray, MxArray)> {
@@ -3330,7 +3394,23 @@ pub fn bf16_linear_split2(x: &MxArray, w: &MxArray, split_n: usize) -> Result<(M
             "nemochonk::bf16_linear_split2: split_n={split_n} overflows u32"
         ))
     })?;
-    if active_backend() == ActiveBackend::MetalGpu {
+    if cuda_kernels_available() {
+        let x_ndim = x.ndim()?;
+        if x_ndim >= 2 && x.dtype()? == DType::BFloat16 && w.dtype()? == DType::BFloat16 {
+            let k = x.shape_at(x_ndim - 1)? as usize;
+            let m = (x.size()? as usize).checked_div(k).unwrap_or(0);
+            if m >= 25 {
+                let split_i64 = split_n as i64;
+                let w0 = w.slice_axis(0, 0, split_i64)?;
+                let w1 = w.slice_axis(0, split_i64, n as i64)?;
+                return Ok((
+                    x.matmul(&w0.transpose(None)?)?,
+                    x.matmul(&w1.transpose(None)?)?,
+                ));
+            }
+        }
+    }
+    if native_gpu_active() {
         let mut out0 = std::ptr::null_mut();
         let mut out1 = std::ptr::null_mut();
         let ok = unsafe {
@@ -3356,32 +3436,79 @@ pub fn bf16_linear_split2(x: &MxArray, w: &MxArray, split_n: usize) -> Result<(M
 }
 
 /// Resident-budget MXFP8 linear (`x [..., K]` BF16, `w_u32 [N, K/4]` U32,
-/// `s_u8 [N, K/32]` U8) with optional `ClampedReLU2` epilogue (`clamp_relu2_scale > 0.0`,
-/// `round_tanh_bf16 = false`):
-/// - `M == 1..=5`: dispatches AOT `nemochonk_mxfp8_linear_{m1,simd}` (0 CB budget, fused
+/// `s_u8 [N, K/32]` U8) with optional pre-swizzled 128×4 cuBLASLt scales and
+/// optional `ClampedReLU2` epilogue (`clamp_relu2_scale > 0.0`, `round_tanh_bf16 = false`):
+/// - Metal `M == 1..=5`: dispatches AOT `nemochonk_mxfp8_linear_{m1,simd}` (0 CB budget, fused
 ///   `ClampedReLU2` epilogue, faster than MLX `quantized_matmul`).
-/// - `M >= 6`: routes directly to MLX native `quantized_matmul(..., mode="mxfp8")`
-///   (`fp_qmv_nax` / `fp_qmm_t`) + optional `clamped_relu2(..., false)` so larger batches
-///   and prefill never regress against MLX NAX kernels.
+/// - Metal `M >= 6`: routes directly to MLX native `quantized_matmul(..., mode="mxfp8")`
+///   + optional `clamped_relu2(..., false)`.
+/// - CUDA `M == 1..=8`: dispatches `nc_mxfp8_linear_u4` streaming `uint4` with fused `ClampedReLU2`.
+/// - CUDA `M == 9..=32`: dispatches `sys::mlx_nemochonk_mxfp8_linear` -> `Mxfp8FewCuda`
+///   (`mxfp8_few_mma`, 2-stage BK=256 TC MMA + Split-K) with fused `ClampedReLU2` epilogue.
+/// - CUDA `M >= 33`: routes to `mlx_mxfp8_prefill_cuda(..., mode=Auto)` (`bm32_bn64` + Split-K
+///   for `M = 33..=127`; Blackwell native FP8×FP8 `cublasLtMatmul` with `swizzled_scales` for
+///   `M >= 128`) + optional `clamped_relu2(..., false)`.
+///   Falls back cleanly to `sys::mlx_nemochonk_mxfp8_linear` / `mlx_quantized_matmul` if null.
 ///
 /// Returns `[..., N]` BF16.
 #[inline]
-pub fn mxfp8_linear(
+pub fn mxfp8_linear_with_swizzled_scales(
     x: &MxArray,
     w_u32: &MxArray,
     s_u8: &MxArray,
+    swizzled_scales: Option<&MxArray>,
     clamp_relu2_scale: f32,
 ) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    let backend = active_backend();
+    if backend == ActiveBackend::CudaGpu && cuda_kernels_available() {
         let x_ndim = x.ndim()?;
-        let use_aot = if x_ndim >= 2 && x.dtype()? == DType::BFloat16 {
+        if x_ndim >= 2 && x.dtype()? == DType::BFloat16 {
+            let k = x.shape_at(x_ndim - 1)? as usize;
+            if k >= 32 && k.is_multiple_of(32) {
+                let m = (x.size()? as usize) / k;
+                if m >= 33 {
+                    let mode = if swizzled_scales.is_some() {
+                        crate::kernels::linear::Mxfp8PrefillMode::Auto
+                    } else {
+                        crate::kernels::linear::Mxfp8PrefillMode::Bf16Tc
+                    };
+                    if let Some(y) = crate::kernels::linear::mxfp8_prefill(
+                        x,
+                        w_u32,
+                        s_u8,
+                        swizzled_scales,
+                        mode,
+                    )? {
+                        return if clamp_relu2_scale > 0.0 {
+                            clamped_relu2(&y, clamp_relu2_scale, false)
+                        } else {
+                            Ok(y)
+                        };
+                    }
+                }
+            }
+        }
+        let raw = unsafe {
+            sys::mlx_nemochonk_mxfp8_linear(
+                x.as_raw_ptr(),
+                w_u32.as_raw_ptr(),
+                s_u8.as_raw_ptr(),
+                clamp_relu2_scale,
+            )
+        };
+        if !raw.is_null() {
+            return MxArray::from_handle(raw, "nemochonk::mxfp8_linear");
+        }
+    } else if backend == ActiveBackend::MetalGpu {
+        let x_ndim = x.ndim()?;
+        let use_native = if x_ndim >= 2 && x.dtype()? == DType::BFloat16 {
             let k = x.shape_at(x_ndim - 1)? as usize;
             let m = (x.size()? as usize).checked_div(k).unwrap_or(0);
             (1..=5).contains(&m)
         } else {
             false
         };
-        if use_aot {
+        if use_native {
             let raw = unsafe {
                 sys::mlx_nemochonk_mxfp8_linear(
                     x.as_raw_ptr(),
@@ -3416,6 +3543,19 @@ pub fn mxfp8_linear(
     }
 }
 
+/// Resident-budget MXFP8 linear (`x [..., K]` BF16, `w_u32 [N, K/4]` U32,
+/// `s_u8 [N, K/32]` U8) with optional `ClampedReLU2` epilogue (`clamp_relu2_scale > 0.0`,
+/// `round_tanh_bf16 = false`). Returns `[..., N]` BF16.
+#[inline]
+pub fn mxfp8_linear(
+    x: &MxArray,
+    w_u32: &MxArray,
+    s_u8: &MxArray,
+    clamp_relu2_scale: f32,
+) -> Result<MxArray> {
+    mxfp8_linear_with_swizzled_scales(x, w_u32, s_u8, None, clamp_relu2_scale)
+}
+
 /// MXFP8 linear + `ClampedReLU2(clamp_scale, round_bf16=false)` (`M <= 5` fused AOT kernel,
 /// `M >= 6` MLX native `quantized_matmul(mxfp8)` + `clamped_relu2`). Returns `[..., N]` BF16.
 #[inline]
@@ -3432,7 +3572,7 @@ pub fn mxfp8_linear_clamped_relu2(
 /// zero FP32 weight copy.
 #[inline]
 pub fn lm_head_f32(x: &MxArray, w: &MxArray) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe { sys::mlx_nemochonk_lm_head_f32(x.as_raw_ptr(), w.as_raw_ptr()) };
         if !raw.is_null() {
             return MxArray::from_handle(raw, "nemochonk::lm_head_f32");
@@ -3446,7 +3586,7 @@ pub fn lm_head_f32(x: &MxArray, w: &MxArray) -> Result<MxArray> {
 /// 100% bit-exact with `argmax(lm_head_f32(x, w))` (breaking ties toward smaller vocab index).
 #[inline]
 pub fn lm_head_argmax(x: &MxArray, w: &MxArray) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe { sys::mlx_nemochonk_lm_head_argmax(x.as_raw_ptr(), w.as_raw_ptr()) };
         if !raw.is_null() {
             return MxArray::from_handle(raw, "nemochonk::lm_head_argmax");
@@ -3460,7 +3600,7 @@ pub fn lm_head_argmax(x: &MxArray, w: &MxArray) -> Result<MxArray> {
 /// -> `[...]` Int32) for MTP draft steps.
 #[inline]
 pub fn mxfp8_lm_head_argmax(x: &MxArray, w_u32: &MxArray, s_u8: &MxArray) -> Result<MxArray> {
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_mxfp8_lm_head_argmax(
                 x.as_raw_ptr(),
@@ -3533,7 +3673,7 @@ pub fn fp8_roundtrip_128(x: &MxArray) -> Result<MxArray> {
     if x.size()? == 0 {
         return x.astype(DType::BFloat16);
     }
-    if active_backend() == ActiveBackend::MetalGpu && x.dtype()? == DType::BFloat16 {
+    if native_gpu_active() && x.dtype()? == DType::BFloat16 {
         let raw = unsafe { sys::mlx_nemochonk_fp8_roundtrip_128(x.as_raw_ptr()) };
         if !raw.is_null() {
             return MxArray::from_handle(raw, "nemochonk::fp8_roundtrip_128");
@@ -3609,7 +3749,7 @@ pub fn quantize_mxfp4_lm_head(w: &MxArray) -> Result<(MxArray, MxArray)> {
             "nemochonk::quantize_mxfp4_lm_head: K={k} must be a positive multiple of 32"
         )));
     }
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_packed = std::ptr::null_mut();
         let mut out_scales = std::ptr::null_mut();
         let ok = unsafe {
@@ -3726,7 +3866,7 @@ fn mxfp4_dot_row_host(x_row: &[f32], wq_row: &[u8], ws_row: &[u8], n_groups: usi
 pub fn mxfp4_lm_head_argmax(x: &MxArray, w_q: &MxArray, w_s: &MxArray) -> Result<MxArray> {
     let (x_shape, m, v, k) =
         validate_mxfp4_lm_head_inputs(x, w_q, w_s, "nemochonk::mxfp4_lm_head_argmax")?;
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let raw = unsafe {
             sys::mlx_nemochonk_mxfp4_lm_head_argmax(
                 x.as_raw_ptr(),
@@ -3779,7 +3919,7 @@ pub fn mxfp4_lm_head_topk16(
 ) -> Result<(MxArray, MxArray, MxArray)> {
     let (x_shape, m, v, k) =
         validate_mxfp4_lm_head_inputs(x, w_q, w_s, "nemochonk::mxfp4_lm_head_topk16")?;
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_ids = std::ptr::null_mut();
         let mut out_vals = std::ptr::null_mut();
         let mut out_no_nan = std::ptr::null_mut();
@@ -3932,7 +4072,7 @@ pub fn sparse_topk16_sample_with_mode(
         )));
     }
 
-    if active_backend() == ActiveBackend::MetalGpu {
+    if native_gpu_active() {
         let mut out_sampled = std::ptr::null_mut();
         let mut out_ids = std::ptr::null_mut();
         let mut out_probs = std::ptr::null_mut();

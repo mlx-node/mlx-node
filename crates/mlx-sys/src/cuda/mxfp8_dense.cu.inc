@@ -209,6 +209,25 @@ __device__ __forceinline__ void mxfp8_unpack_w_g32(
   a_hi[2] = mxfp8_e4m3x2_to_bf16x2(static_cast<unsigned short>(r0_u1 >> 16));
   a_hi[3] = mxfp8_e4m3x2_to_bf16x2(static_cast<unsigned short>(r1_u1 >> 16));
 }
+
+template <bool HAS_CLAMP>
+__device__ __forceinline__ nv_bfloat16 mxfp8_epilogue(
+    float acc, float clamp_scale) {
+  if constexpr (!HAS_CLAMP) {
+    (void)clamp_scale;
+    return __float2bfloat16_rn(acc);
+  } else {
+    if (!(clamp_scale > 0.0f)) {
+      return __float2bfloat16_rn(acc);
+    }
+    const float v = __bfloat162float(__float2bfloat16_rn(acc));
+    if (!(v > 0.0f)) {
+      return __float2bfloat16_rn(0.0f);
+    }
+    const float t = clamp_scale * tanhf(fminf(v / clamp_scale, 20.0f));
+    return __float2bfloat16_rn(__fmul_rn(t, t));
+  }
+}
 )cuda"
 R"cuda(
 // ============================================================================
@@ -225,7 +244,7 @@ __global__ __launch_bounds__(
     const unsigned int* __restrict__ w,
     const unsigned char* __restrict__ scales,
     nv_bfloat16* __restrict__ out,
-    int M, int N, int K) {
+    int M, int N, int K, float clamp_scale) {
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
   const int n = static_cast<int>(blockIdx.x) * NUM_WARPS + warp;
@@ -269,7 +288,7 @@ __global__ __launch_bounds__(
     if (m < M) {
       const float v = hy4_warp_sum(acc[m]);
       if (lane == 0) {
-        out[static_cast<size_t>(m) * N + n] = __float2bfloat16_rn(v);
+        out[static_cast<size_t>(m) * N + n] = mxfp8_epilogue<true>(v, clamp_scale);
       }
     }
   }
@@ -285,7 +304,7 @@ __global__ __launch_bounds__(NUM_WARPS * 32, 4) void mxfp8_few_u4_1row(
     const unsigned int* __restrict__ w,
     const unsigned char* __restrict__ scales,
     nv_bfloat16* __restrict__ out,
-    int M, int N, int K) {
+    int M, int N, int K, float clamp_scale) {
   const int n = static_cast<int>(blockIdx.x);
   if (n >= N) {
     return;
@@ -330,7 +349,7 @@ __global__ __launch_bounds__(NUM_WARPS * 32, 4) void mxfp8_few_u4_1row(
     for (int ww = 0; ww < NUM_WARPS; ++ww) {
       sum += smem[ww][lane];
     }
-    out[static_cast<size_t>(lane) * N + n] = __float2bfloat16_rn(sum);
+    out[static_cast<size_t>(lane) * N + n] = mxfp8_epilogue<true>(sum, clamp_scale);
   }
 }
 )cuda"
@@ -342,13 +361,13 @@ R"cuda(
 //     M <= 8, 16, 24, 32 in a single pass, optional deterministic Split-K.
 //     Grid: dim3((N + 15) / 16, split_k, 1), Block: dim3(32, 8, 1)
 // ============================================================================
-template <int M_TILES, bool SPLIT_K>
+template <int M_TILES, bool SPLIT_K, bool HAS_CLAMP>
 __global__ __launch_bounds__(256, 2) void mxfp8_few_mma(
     const nv_bfloat16* __restrict__ x,
     const unsigned int* __restrict__ w,
     const unsigned char* __restrict__ scales,
     void* __restrict__ out,
-    int M, int N, int K) {
+    int M, int N, int K, float clamp_scale) {
   const int row0 = static_cast<int>(blockIdx.x) * 16;
   if (row0 >= N) {
     return;
@@ -575,7 +594,7 @@ __global__ __launch_bounds__(256, 2) void mxfp8_few_mma(
               (static_cast<size_t>(split_idx) * M + m) * N + n_col] = sum;
         } else {
           reinterpret_cast<nv_bfloat16*>(out)[static_cast<size_t>(m) * N + n_col] =
-              __float2bfloat16_rn(sum);
+              mxfp8_epilogue<HAS_CLAMP>(sum, clamp_scale);
         }
       }
     }
@@ -618,6 +637,45 @@ extern "C" __global__ __launch_bounds__(64, 4) void mxfp8_splitk_reduce_f32_to_b
     sum += partials[static_cast<size_t>(s) * total + tid];
   }
   out[tid] = __float2bfloat16_rn(sum);
+}
+
+extern "C" __global__ __launch_bounds__(64, 4) void mxfp8_splitk_reduce_f32_to_bf16_clamp(
+    const float* __restrict__ partials,
+    nv_bfloat16* __restrict__ out,
+    int M, int N, int split_k, float clamp_scale) {
+  const int total = M * N;
+  const int tid = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+  if ((total & 3) == 0) {
+    const int total4 = total >> 2;
+    if (tid >= total4) {
+      return;
+    }
+    const float4* p4 = reinterpret_cast<const float4*>(partials);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < split_k; ++s) {
+      const float4 v = p4[static_cast<size_t>(s) * total4 + tid];
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+    uint2 pk;
+    nv_bfloat16* p = reinterpret_cast<nv_bfloat16*>(&pk);
+    p[0] = mxfp8_epilogue<true>(acc.x, clamp_scale);
+    p[1] = mxfp8_epilogue<true>(acc.y, clamp_scale);
+    p[2] = mxfp8_epilogue<true>(acc.z, clamp_scale);
+    p[3] = mxfp8_epilogue<true>(acc.w, clamp_scale);
+    reinterpret_cast<uint2*>(out)[tid] = pk;
+    return;
+  }
+  if (tid >= total) {
+    return;
+  }
+  float sum = 0.0f;
+  for (int s = 0; s < split_k; ++s) {
+    sum += partials[static_cast<size_t>(s) * total + tid];
+  }
+  out[tid] = mxfp8_epilogue<true>(sum, clamp_scale);
 }
 )cuda"
 R"cuda(

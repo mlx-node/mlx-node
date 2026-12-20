@@ -618,7 +618,14 @@ impl NemoChonkGdpDeferredTape {
 pub const FLAT_DSA_CACHE_STEP: usize = 256;
 
 /// Write `src [n, dim]` into rows `[start..end)` of a step-grown `[cap, dim]` slab
-/// without mutating any sibling `MxArray` handle sharing the prior descriptor.
+/// in place without mutating any sibling `MxArray` handle sharing the prior descriptor.
+///
+/// Uses `crate::kernels::kv::store_rows_2d` on GPU (CUDA / Metal) so appending to
+/// the unused `[start..end)` tail NEVER triggers MLX's `is_donatable()` COW full-slab
+/// copy even when a transient rollback clone holds a ref to the committed `[0..start)`
+/// prefix (e.g. `commit_scheduled_verify_wave` holding `lane.mtp_state` at `base_len = start`
+/// while advancing `scratch_mtp_state` into `[start..end)`). Falls back to
+/// `slice_assign_axis_inplace` on CPU or unsupported geometries.
 fn write_rows_into_slab(
     slot: &mut Option<MxArray>,
     start: usize,
@@ -645,6 +652,12 @@ fn write_rows_into_slab(
     let buf = slot
         .as_mut()
         .ok_or_else(|| Error::from_reason("NemoChonkFlatDsaLayerCache: slab missing after grow"))?;
+    if let Ok(offset) = i32::try_from(start)
+        && let Some(updated) = crate::kernels::kv::store_rows_2d(buf, src, offset)?
+    {
+        *buf = updated;
+        return Ok(());
+    }
     let buf_rows = buf.shape_at(0)?;
     // Fresh C++ `mlx::core::array` descriptor so `slice_assign_axis_inplace` never
     // mutates a cloned sibling's `Arc<MxHandle>`.
@@ -1026,6 +1039,10 @@ pub fn create_nemochonk_paged_adapter_with_recency(
         MetalDtype::BFloat16,
     )
     .map_err(Error::from_reason)?;
+    // Skip WDDM `cudaMemsetAsync` tail zeroing on VMM grows: every NemoChonk
+    // paged reader strictly predicates accesses on written token/block bounds,
+    // and `BlockAllocator` already recycles freed blocks without zeroing.
+    pool.set_zero_on_vmm_grow(false);
     let allocator = Arc::new(Mutex::new(BlockAllocator::with_recency(
         num_blocks,
         max_num_blocks,

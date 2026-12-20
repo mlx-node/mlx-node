@@ -6715,7 +6715,7 @@ async fn test_32_block_weighted_prefill_pass_estimator_and_scheduler_config() {
     );
     let opts = no_disk_opts();
     let mut inner = NemoChonkInner::load_from_dir(&ckpt.0, Some(&opts)).expect("load inner");
-    assert_eq!(inner.measured_prefill_pass_ms(), 90);
+    assert_eq!(inner.measured_prefill_pass_ms(), 55);
     let cut = inner.measured_prefill_cut().expect("measured_prefill_cut");
     assert!((cut.decode_share - 0.45).abs() < 1e-12);
     assert!((inner.measured_decode_share_per_extra_lane() - 0.20).abs() < 1e-12);
@@ -7769,7 +7769,9 @@ async fn test_37_default_int8_kv_format_and_bf16_ssd_namespace_isolation() {
     let _serial = ForceSerialGuard::set(None);
 
     // 1. `default_nemochonk_kv_format()` and `resolve_kv_format(...)` unit checks.
-    let expected_default = if mlx_core::accelerator::host_has_metal() {
+    let expected_default = if mlx_core::accelerator::host_has_metal()
+        || mlx_core::kernels::nemochonk::cuda_kernels_available()
+    {
         KvFormat::Int8
     } else {
         KvFormat::Bf16

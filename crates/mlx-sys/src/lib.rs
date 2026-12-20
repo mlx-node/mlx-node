@@ -8180,6 +8180,22 @@ unsafe extern "C-unwind" {
         count: usize,
     ) -> usize;
     pub fn mlx_array_cuda_host_bytes(arr: *mut mlx_array) -> usize;
+    /// Allocate a CUDA device-resident leaf array (`device >= 0`) directly from
+    /// host bytes using a persistent 4-slot pinned staging ring on
+    /// `cuda_alloc_stream()` (eliminating per-tensor `cudaMallocHost`/`cudaFreeHost`
+    /// and MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff).
+    pub fn mlx_array_from_host_bytes_cuda_pooled(
+        data: *const std::ffi::c_void,
+        nbytes: usize,
+        shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        sync_after_copy: bool,
+    ) -> *mut mlx_array;
+    /// Drain any queued async pooled H2D uploads on `cuda_alloc_stream()`.
+    pub fn mlx_cuda_flush_upload_stream() -> bool;
+    /// Drain pending pooled H2D uploads and free the pinned upload staging ring.
+    pub fn mlx_cuda_release_upload_staging();
     /// External zero-initialized CUDA device KV plane allocated directly via
     /// `cudaMallocAsync`/`cudaMalloc` (outside `cu::allocator()`, so MLX's
     /// `active_memory_` does not double-count `LayerKVPool`). Returns null on
@@ -9260,6 +9276,9 @@ unsafe extern "C" {
     /// True when the NemoChonk AOT Metal kernels are available on the active GPU.
     pub fn mlx_nemochonk_metal_available() -> bool;
 
+    /// True when the NemoChonk CUDA kernels are available on the active GPU.
+    pub fn mlx_nemochonk_cuda_available() -> bool;
+
     /// Fused wide-residual read + RMSNorm: `R [T, S, D]` -> `out [T, D]` BF16.
     pub fn mlx_nemochonk_wide_read_norm(
         r: *mut mlx_array,
@@ -9713,6 +9732,10 @@ unsafe extern "C" {
         out0: *mut *mut mlx_array,
         out1: *mut *mut mlx_array,
     ) -> bool;
+
+    /// Parallel cold NVRTC precompile for all 5 NemoChonk CUDA kernel modules
+    /// (DSA, LM head, MoE, GDP, wide residual) on SM >= 80; no-op off CUDA.
+    pub fn mlx_nemochonk_cuda_precompile();
 }
 
 /// Path to the prebuilt `paged_attn.metallib` compiled by `mlx-sys/build.rs`.

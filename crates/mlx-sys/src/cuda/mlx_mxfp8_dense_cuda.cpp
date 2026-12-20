@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -466,15 +467,20 @@ CUfunction mxfp8_dense_kernel(cu::Device& device, std::string_view entry) {
           "mxfp8_few_u4_1row<8, 8>",
           "mxfp8_few_u4_1row<16, 4>",
           "mxfp8_few_u4_1row<32, 4>",
-          "mxfp8_few_mma<1, false>",
-          "mxfp8_few_mma<1, true>",
-          "mxfp8_few_mma<2, false>",
-          "mxfp8_few_mma<2, true>",
-          "mxfp8_few_mma<3, false>",
-          "mxfp8_few_mma<3, true>",
-          "mxfp8_few_mma<4, false>",
-          "mxfp8_few_mma<4, true>",
+          "mxfp8_few_mma<1, false, false>",
+          "mxfp8_few_mma<1, false, true>",
+          "mxfp8_few_mma<1, true, false>",
+          "mxfp8_few_mma<2, false, false>",
+          "mxfp8_few_mma<2, false, true>",
+          "mxfp8_few_mma<2, true, false>",
+          "mxfp8_few_mma<3, false, false>",
+          "mxfp8_few_mma<3, false, true>",
+          "mxfp8_few_mma<3, true, false>",
+          "mxfp8_few_mma<4, false, false>",
+          "mxfp8_few_mma<4, false, true>",
+          "mxfp8_few_mma<4, true, false>",
           "mxfp8_splitk_reduce_f32_to_bf16",
+          "mxfp8_splitk_reduce_f32_to_bf16_clamp",
           "mxfp8_quantize_x_swizzled",
           "mxfp8_prefill_bf16_bm64",
           "mxfp8_prefill_bf16_bm32_bn64<false>",
@@ -543,8 +549,8 @@ inline array alloc_persistent(
 // Persistent per-(device, stream) activation scratch workspace for direct
 // cublasLtMatmul MXFP8 prefill (`x_q` + `x_s_swizzled`; the shared 32 MiB
 // cuBLASLt workspace lives in `mlx_node_mxfp8_lt::Mxfp8LtWorkspace`).
-// Eliminates per-projection cudaMallocAsync churn and releases all buffers
-// back to the allocator when the stream goes idle.
+// Stays warm across consecutive prefill chunks and releases all buffers cleanly
+// on idle / memory-trim via `mlx_cuda_register_workspace_cleaner`.
 struct Mxfp8PrefillWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
@@ -658,7 +664,8 @@ Mxfp8PrefillWorkspace& get_mxfp8_prefill_workspace(int dev, int stream_idx) {
 // ============================================================================
 class Mxfp8FewCuda final : public UnaryPrimitive {
  public:
-  explicit Mxfp8FewCuda(Stream stream) : UnaryPrimitive(stream) {}
+  explicit Mxfp8FewCuda(Stream stream, float clamp_relu2_scale = 0.0f)
+      : UnaryPrimitive(stream), clamp_relu2_scale_(clamp_relu2_scale) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Mxfp8FewCuda requires CUDA");
@@ -679,6 +686,7 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
     const bool has_mma = encoder.device().compute_capability_major() >= 8;
+    const bool has_clamp = (clamp_relu2_scale_ > 0.0f);
 
     auto bind_and_build_args = [&](const array& target_out) {
       encoder.set_input_array(x);
@@ -693,6 +701,7 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
       args.append<int32_t>(M);
       args.append<int32_t>(N);
       args.append<int32_t>(K);
+      args.append<float>(clamp_relu2_scale_);
       return args;
     };
 
@@ -747,11 +756,17 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
     }
 
     // Path 3: M in 5..=32 on sm_80+ -> 2-stage BK=256 cp.async.cg + BF16 TC MMA (+ Split-K)
-    static constexpr const char* kMmaEntries[4][2] = {
-        {"mxfp8_few_mma<1, false>", "mxfp8_few_mma<1, true>"},
-        {"mxfp8_few_mma<2, false>", "mxfp8_few_mma<2, true>"},
-        {"mxfp8_few_mma<3, false>", "mxfp8_few_mma<3, true>"},
-        {"mxfp8_few_mma<4, false>", "mxfp8_few_mma<4, true>"},
+    static constexpr const char* kMmaSingleEntries[4][2] = {
+        {"mxfp8_few_mma<1, false, false>", "mxfp8_few_mma<1, false, true>"},
+        {"mxfp8_few_mma<2, false, false>", "mxfp8_few_mma<2, false, true>"},
+        {"mxfp8_few_mma<3, false, false>", "mxfp8_few_mma<3, false, true>"},
+        {"mxfp8_few_mma<4, false, false>", "mxfp8_few_mma<4, false, true>"},
+    };
+    static constexpr const char* kMmaSplitEntries[4] = {
+        "mxfp8_few_mma<1, true, false>",
+        "mxfp8_few_mma<2, true, false>",
+        "mxfp8_few_mma<3, true, false>",
+        "mxfp8_few_mma<4, true, false>",
     };
     const int m_tile_idx = (M - 1) >> 3;
     const int row_blocks = (N + 15) / 16;
@@ -769,7 +784,7 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
 
     if (split_k > 1) {
       array partials = alloc_temp({split_k, M, N}, float32, encoder);
-      auto fn = mxfp8_dense_kernel(encoder.device(), kMmaEntries[m_tile_idx][1]);
+      auto fn = mxfp8_dense_kernel(encoder.device(), kMmaSplitEntries[m_tile_idx]);
       auto args = bind_and_build_args(partials);
       encoder.add_kernel_node_raw(
           fn,
@@ -780,7 +795,9 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
           args.args());
 
       auto red_fn = mxfp8_dense_kernel(
-          encoder.device(), "mxfp8_splitk_reduce_f32_to_bf16");
+          encoder.device(),
+          has_clamp ? "mxfp8_splitk_reduce_f32_to_bf16_clamp"
+                    : "mxfp8_splitk_reduce_f32_to_bf16");
       encoder.set_input_array(partials);
       encoder.set_output_array(out);
       cu::KernelArgs red_args;
@@ -789,6 +806,9 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
       red_args.append<int32_t>(M);
       red_args.append<int32_t>(N);
       red_args.append<int32_t>(split_k);
+      if (has_clamp) {
+        red_args.append<float>(clamp_relu2_scale_);
+      }
       const int total = M * N;
       const int work = ((total & 3) == 0) ? (total >> 2) : total;
       encoder.add_kernel_node_raw(
@@ -801,7 +821,8 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
       return;
     }
 
-    auto fn = mxfp8_dense_kernel(encoder.device(), kMmaEntries[m_tile_idx][0]);
+    auto fn = mxfp8_dense_kernel(
+        encoder.device(), kMmaSingleEntries[m_tile_idx][has_clamp ? 1 : 0]);
     auto args = bind_and_build_args(out);
     encoder.add_kernel_node_raw(
         fn,
@@ -814,13 +835,17 @@ class Mxfp8FewCuda final : public UnaryPrimitive {
 
   DEFINE_NAME(Mxfp8FewCuda)
   bool is_equivalent(const Primitive& other) const override {
-    return dynamic_cast<const Mxfp8FewCuda*>(&other) != nullptr;
+    const auto* rhs = dynamic_cast<const Mxfp8FewCuda*>(&other);
+    return rhs != nullptr && rhs->clamp_relu2_scale_ == clamp_relu2_scale_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto shape = inputs[0].shape();
     shape.back() = inputs[1].shape(0);
     return {std::move(shape)};
   }
+
+ private:
+  float clamp_relu2_scale_;
 };
 
 // ============================================================================
@@ -896,16 +921,13 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
               static_cast<size_t>(pad_m) * static_cast<size_t>(pad_k32);
 
           auto& ws = get_mxfp8_prefill_workspace(dev_id, stream().index);
-          uint64_t my_gen = 0;
-          bool has_gen = false;
           std::optional<array> xq_ref;
           std::optional<array> xs_ref;
           bool reserved = false;
           try {
             std::lock_guard<std::mutex> lk(ws.mu);
             ws.ensure_locked(need_xq, need_xs, encoder);
-            my_gen = ++ws.use_gen;
-            has_gen = true;
+            ++ws.use_gen;
             xq_ref = ws.x_q;
             xs_ref = ws.x_s_swizzled;
             reserved = true;
@@ -927,15 +949,6 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
                 reserved = false;
               }
             }
-          }
-
-          if (has_gen) {
-            encoder.add_completed_handler([&ws, my_gen]() {
-              std::lock_guard<std::mutex> lk(ws.mu);
-              if (ws.use_gen == my_gen) {
-                ws.reset_locked();
-              }
-            });
           }
 
           if (reserved && plan && plan->has_heuristic && !plan->unsupported) {
@@ -1133,20 +1146,15 @@ class Mxfp8PrefillCuda final : public UnaryPrimitive {
 };
 
 }  // namespace
-}  // namespace mlx::core::mxfp8_dense_cuda
 
-// ============================================================================
-// Exported C FFI Entry Points
-// ============================================================================
-
-extern "C" mlx_array* mlx_mxfp8_few_cuda(
+mlx_array* mxfp8_few_with_clamp(
     mlx_array* x,
     mlx_array* w,
-    mlx_array* scales) {
+    mlx_array* scales,
+    float clamp_relu2_scale) {
   try {
-    using namespace mlx::core;
-    using namespace mlx::core::mxfp8_dense_cuda;
-    if (!x || !w || !scales || default_device() != Device::gpu) {
+    if (!x || !w || !scales || !std::isfinite(clamp_relu2_scale) ||
+        clamp_relu2_scale < 0.0f || default_device() != Device::gpu) {
       return nullptr;
     }
     const auto& xa = *reinterpret_cast<array*>(x);
@@ -1173,16 +1181,30 @@ extern "C" mlx_array* mlx_mxfp8_few_cuda(
     auto result = array(
         std::move(out_shape),
         bfloat16,
-        std::make_shared<Mxfp8FewCuda>(default_stream(Device::gpu)),
+        std::make_shared<Mxfp8FewCuda>(
+            default_stream(Device::gpu), clamp_relu2_scale),
         {xa, wa, sa});
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "mlx_mxfp8_few_cuda: %s\n", e.what());
+    std::fprintf(stderr, "mxfp8_few_with_clamp: %s\n", e.what());
     return nullptr;
   } catch (...) {
-    std::fprintf(stderr, "mlx_mxfp8_few_cuda: unknown exception\n");
+    std::fprintf(stderr, "mxfp8_few_with_clamp: unknown exception\n");
     return nullptr;
   }
+}
+
+}  // namespace mlx::core::mxfp8_dense_cuda
+
+// ============================================================================
+// Exported C FFI Entry Points
+// ============================================================================
+
+extern "C" mlx_array* mlx_mxfp8_few_cuda(
+    mlx_array* x,
+    mlx_array* w,
+    mlx_array* scales) {
+  return mlx::core::mxfp8_dense_cuda::mxfp8_few_with_clamp(x, w, scales, 0.0f);
 }
 
 extern "C" mlx_array* mlx_mxfp8_prefill_cuda(
