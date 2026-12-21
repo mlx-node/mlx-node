@@ -337,9 +337,10 @@ public final class HostSession: Identifiable {
     keyChecks.insert(id)
     do throws(RemoteError) {
       var save = KeySave(try await channel.call("PUT", "/api/providers/\(id)/key", ["key": .string(key)]))
-      // The host picks a provider for a new key only when search was off.
-      if save.isSaved, picks, provider.isSearch, save.providers.picked != id {
-        save.providers = try await setSearch(id)
+      // The host picks a provider for a new key only when search was off. A failed pick does not hide the saved key:
+      // a second Save would check it again. The page loads the list when the check ends.
+      if save.isSaved, picks, provider.isSearch, save.providers.picked != id, let picked = try? await setSearch(id) {
+        save.providers = picked
       }
       keyChecks.remove(id)
       return save

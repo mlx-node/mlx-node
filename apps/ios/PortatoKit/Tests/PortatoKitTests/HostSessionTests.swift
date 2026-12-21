@@ -371,6 +371,19 @@ private final class FakeChannel: HostChannel {
     #expect(channel.calls.count == 3)
   }
 
+  /// A pick that fails after the key was saved still answers with the saved key, so the page does not offer Save again.
+  @Test func aFailedPickKeepsTheSavedKey() async throws {
+    let channel = FakeChannel([
+      "/api/providers/exa/key": ["saved": true, "check": "ok", "providers": Self.keyed("duckduckgo")]
+    ])
+    let session = HostSession(host: Self.host, channel: channel)
+    let exa = try #require(WebProviders(Self.keyed("duckduckgo")).provider("exa"))
+    let save = try await session.saveKey("exa-new-key", for: exa, picks: true)
+    #expect(save.isSaved && save.providers.picked == "duckduckgo")
+    #expect(channel.calls.map(\.path) == ["/api/providers/exa/key", "/api/providers/selection"])
+    #expect(session.keyChecks.isEmpty)
+  }
+
   /// A lost answer keeps the provider in its check until the host has surely ended; a refusal ends it at once.
   @Test func aLostKeyAnswerWaitsForTheHost() async throws {
     let clock = ManualClock(), channel = FakeChannel([:])

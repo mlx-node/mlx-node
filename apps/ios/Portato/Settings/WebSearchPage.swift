@@ -233,6 +233,8 @@ private struct KeyRow: View {
   private var key: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
   /// Also a check that began on a page closed since.
   private var isSaving: Bool { session.keyChecks.contains(provider.id) }
+  /// The key store of the computer is down, or another key is checked.
+  private var canSave: Bool { !key.isEmpty && !isSaving && !isLocked }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -365,7 +367,7 @@ private struct KeyRow: View {
           }
         }
         .buttonStyle(.portato(.primary))
-        .disabled(key.isEmpty || isSaving)
+        .disabled(!canSave)
         .accessibilityLabel(isSaving ? "Checking the \(name) key" : "Save the \(name) key")
       }
       if let page = WebWords.keyPage(provider.id) {
@@ -418,7 +420,7 @@ private struct KeyRow: View {
   }
 
   private func save() async {
-    guard !key.isEmpty, !isSaving else { return }
+    guard canSave else { return }
     do throws(RemoteError) {
       let reply = try await session.saveKey(key, for: provider, picks: picks)
       if reply.isSaved {
