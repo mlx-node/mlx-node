@@ -9538,7 +9538,7 @@ fn e8m0_decode_ref(sb: u8) -> f32 {
 fn fp8_quantize_128_ref(row: &[f32]) -> (Vec<u8>, u8) {
     assert_eq!(row.len(), 128);
     let amax = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-    if !(amax > 0.0) {
+    if amax <= 0.0 || amax.is_nan() {
         return (vec![0u8; 128], 0u8);
     }
     let scale = ue8m0_ceil_ref(amax / 448.0);
@@ -9551,7 +9551,14 @@ fn fp8_quantize_128_ref(row: &[f32]) -> (Vec<u8>, u8) {
     let inv_s = 1.0 / scale;
     let q: Vec<u8> = row
         .iter()
-        .map(|&v| e4m3_encode_ref((v * inv_s).max(-448.0).min(448.0)))
+        .map(|&v| {
+            let c = if v.is_nan() {
+                0.0
+            } else {
+                (v * inv_s).clamp(-448.0, 448.0)
+            };
+            e4m3_encode_ref(c)
+        })
         .collect();
     (q, sb)
 }
