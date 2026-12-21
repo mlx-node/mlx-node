@@ -44,7 +44,7 @@ export interface AgentArgScan {
   /** A cache flag had a missing or bad value, or the cache flags conflict: the usage error. */
   cacheDiskError?: string;
   /** Value of `--kv-format` (lifted out of the argv, forwarded to `mlx serve`). */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /** `--kv-format` had a missing or unknown value (the raw value, `''` when missing) — usage error. */
   kvFormatInvalid?: string;
   /** Bytes of `--max-memory` (lifted out of the argv, forwarded to `mlx serve`); unset for `auto`. */
@@ -195,10 +195,10 @@ export function scanAgentArgs(
   const takeCacheDisk = (value: string): void =>
     takeCacheValue(parseMaxCacheDisk, value, (parsed) => (cacheDisk = parsed));
   const takeCacheDir = (value: string): void => takeCacheValue(parseCacheDir, value, (parsed) => (cacheDir = parsed));
-  let kvFormat: 'int8' | 'bf16' | undefined;
+  let kvFormat: 'fp8' | 'int8' | 'bf16' | undefined;
   let kvFormatInvalid: string | undefined;
   const takeKvFormat = (value: string): void => {
-    if (value === 'int8' || value === 'bf16') {
+    if (value === 'fp8' || value === 'int8' || value === 'bf16') {
       kvFormat = value;
       kvFormatInvalid = undefined;
     } else {

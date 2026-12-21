@@ -154,6 +154,9 @@ describe('scanAgentArgs', () => {
       const inline = scanAgentArgs(['--kv-format=bf16', '-c']);
       expect(inline.kvFormat).toBe('bf16');
       expect(inline.passthrough).toEqual(['-c']);
+      const fp8 = scanAgentArgs(['--kv-format=fp8', '-c']);
+      expect(fp8.kvFormat).toBe('fp8');
+      expect(fp8.passthrough).toEqual(['-c']);
     });
 
     it('keeps a --kv-format sitting in a grok value slot', () => {
@@ -163,7 +166,7 @@ describe('scanAgentArgs', () => {
     });
 
     it('reports a missing or unknown value without swallowing the next option', () => {
-      expect(scanAgentArgs(['--kv-format', 'fp8']).kvFormatInvalid).toBe('fp8');
+      expect(scanAgentArgs(['--kv-format', 'int4']).kvFormatInvalid).toBe('int4');
       expect(scanAgentArgs(['--kv-format=']).kvFormatInvalid).toBe('');
       const missing = scanAgentArgs(['--kv-format', '--help']);
       expect(missing.kvFormatInvalid).toBe('');
@@ -825,14 +828,14 @@ describe('run() argv routing', () => {
   });
 
   it('exits 1 on a bad --kv-format and hands a good one to the launcher', async () => {
-    for (const argv of [['--kv-format', 'fp8'], ['--kv-format'], ['--kv-format=']]) {
+    for (const argv of [['--kv-format', 'int4'], ['--kv-format'], ['--kv-format=']]) {
       const { deps, calls } = makeDeps();
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const prevExitCode = process.exitCode;
       try {
         await run(argv, deps);
         expect(process.exitCode).toBe(1);
-        expect(errorSpy.mock.calls.flat().join('\n')).toContain('--kv-format must be int8 or bf16');
+        expect(errorSpy.mock.calls.flat().join('\n')).toContain('--kv-format must be fp8, int8, or bf16');
       } finally {
         process.exitCode = prevExitCode;
         errorSpy.mockRestore();

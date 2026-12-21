@@ -160,8 +160,9 @@ describe('parseServeArgs', () => {
   it('maps --kv-format and rejects any other value', () => {
     expect(parseServeArgs(['--kv-format', 'bf16']).kvFormat).toBe('bf16');
     expect(parseServeArgs(['--kv-format=int8']).kvFormat).toBe('int8');
+    expect(parseServeArgs(['--kv-format=fp8']).kvFormat).toBe('fp8');
     expect(parseServeArgs([]).kvFormat).toBeUndefined();
-    expect(() => parseServeArgs(['--kv-format', 'fp8'])).toThrow('--kv-format must be int8 or bf16');
+    expect(() => parseServeArgs(['--kv-format', 'int4'])).toThrow('--kv-format must be fp8, int8, or bf16');
   });
 
   it('maps --max-memory to bytes and rejects a bad size', () => {
