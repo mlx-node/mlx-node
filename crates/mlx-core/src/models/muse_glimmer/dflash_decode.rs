@@ -316,11 +316,13 @@ impl MuseGlimmerInner {
         };
         let mut offset = 0usize;
         let mut last_logits = None;
+        let chunk_size = self.prefill_chunk_size() as usize;
         while offset < tokens.len() {
             if self.turn_cancelled() {
                 return Err(Error::from_reason(PREFILL_CANCELLED));
             }
-            let end = (offset + super::model::PREFILL_STEP_SIZE as usize).min(tokens.len());
+            let end = (offset + chunk_size).min(tokens.len());
+            let is_final = end >= tokens.len();
             let chunk = tokens[offset..end]
                 .iter()
                 .map(|&id| id as i32)
@@ -328,7 +330,7 @@ impl MuseGlimmerInner {
             let input = MxArray::from_int32(&chunk, &[1, chunk.len() as i64])?;
             let (logits, taps) = {
                 let _stream = StreamContext::new(stream);
-                self.forward_with_taps(&input, &tap_layers)?
+                self.forward_with_taps_inner(&input, &tap_layers, true, is_final)?
             };
             let draft = self
                 .dflash
@@ -336,8 +338,10 @@ impl MuseGlimmerInner {
                 .ok_or_else(|| Error::from_reason("Muse-Glimmer DFlash model disappeared"))?;
             let fused = draft.fuse_context(&taps)?;
             context.append(draft, &fused, position_base + offset as i32)?;
-            last_logits = Some(logits);
-            if end < tokens.len() {
+            if let Some(l) = logits {
+                last_logits = Some(l);
+            }
+            if !is_final {
                 self.eval_caches()?;
                 crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             }

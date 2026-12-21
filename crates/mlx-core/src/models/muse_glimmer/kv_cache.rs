@@ -29,11 +29,26 @@
 //!     aliasing key, so `shared_kv_anchor` stays `None` on every layer and each
 //!     logical layer owns its own physical storage.
 
+use std::sync::{Arc, Mutex};
+
+use mlx_paged_attn::metal::MetalDtype;
+use mlx_paged_attn::{BlockAllocator, CacheRecency, LayerKVPool, PageLayout, PagedAttentionConfig};
+use napi::bindgen_prelude::{Error, Result};
+
+use crate::cache_limit::PoolCacheLimitGuard;
+use crate::engine::governor::governor::{Governor, ModelGuard, ModelRegistration};
 use crate::models::muse_glimmer::config::{LayerKind, MuseGlimmerConfig};
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 use crate::transformer::{
-    AttentionKind, KVCacheDType, KVCacheGroup, KVCachePhysicalLayout, LayerKVCacheSpec,
-    group_layer_kv_cache_specs, validate_layer_kv_cache_specs,
+    Activations, AttentionKind, HybridKVCacheCoordinator, KVCacheDType, KVCacheGroup,
+    KVCachePhysicalLayout, KvFormat, LayerKVCacheSpec, group_layer_kv_cache_specs,
+    validate_layer_kv_cache_specs,
 };
+
+use super::memory::{MuseGlimmerPoolPlan, global_metal_dtype, global_spec_dtype};
+
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+const MIN_POOL_MEMORY_MB: u64 = mlx_paged_attn::MIN_GPU_MEMORY_MB as u64;
 
 /// Build Muse-Glimmer's model-independent per-layer KV-cache specs.
 ///
@@ -45,6 +60,19 @@ pub fn compute_layer_kv_cache_specs(
     config: &MuseGlimmerConfig,
     block_size: u32,
     cache_dtype: KVCacheDType,
+) -> std::result::Result<Vec<LayerKVCacheSpec>, String> {
+    compute_layer_kv_cache_specs_hybrid(config, block_size, cache_dtype, cache_dtype)
+}
+
+/// Build Muse-Glimmer's model-independent per-layer KV-cache specs with
+/// independent cache dtypes for full-attention layers (`full_dtype`, e.g.
+/// `KVCacheDType::Int8`) and sliding-window layers (`sliding_dtype`, e.g.
+/// `KVCacheDType::BFloat16`).
+pub fn compute_layer_kv_cache_specs_hybrid(
+    config: &MuseGlimmerConfig,
+    block_size: u32,
+    full_dtype: KVCacheDType,
+    sliding_dtype: KVCacheDType,
 ) -> std::result::Result<Vec<LayerKVCacheSpec>, String> {
     let text = &config.text_config;
 
@@ -90,10 +118,8 @@ pub fn compute_layer_kv_cache_specs(
         );
     }
 
-    // ONE layout for all 52 layers. This is loop-invariant precisely because the
-    // geometry is uniform — see the module docs. Do not move it inside the loop
-    // "for symmetry with gemma4": that would invite a per-kind override this
-    // checkpoint does not have.
+    // Head geometry is uniform across all 52 layers; only the cache dtype may
+    // differ between full-attention (Group 0) and sliding-window (Group 1) layers.
     let head_size = u32::try_from(text.head_dim).map_err(|_| {
         format!(
             "muse_glimmer KV cache specs: head_dim {} does not fit in a u32",
@@ -106,8 +132,10 @@ pub fn compute_layer_kv_cache_specs(
             text.num_key_value_heads
         )
     })?;
-    let layout = KVCachePhysicalLayout::new(block_size, num_kv_heads, head_size, cache_dtype);
-    if !layout.is_valid() {
+    let full_layout = KVCachePhysicalLayout::new(block_size, num_kv_heads, head_size, full_dtype);
+    let sliding_layout =
+        KVCachePhysicalLayout::new(block_size, num_kv_heads, head_size, sliding_dtype);
+    if !full_layout.is_valid() || !sliding_layout.is_valid() {
         return Err(format!(
             "muse_glimmer KV cache specs: invalid physical layout \
              block_size={block_size}, num_kv_heads={num_kv_heads}, head_size={head_size}"
@@ -157,9 +185,9 @@ pub fn compute_layer_kv_cache_specs(
         };
         // No `shared_with_anchor` branch: this decoder has no KV-shared layers.
         specs.push(match kind {
-            LayerKind::Full => LayerKVCacheSpec::full(layer_index, layout),
+            LayerKind::Full => LayerKVCacheSpec::full(layer_index, full_layout),
             LayerKind::Sliding => {
-                LayerKVCacheSpec::sliding_window(layer_index, sliding_window, layout)
+                LayerKVCacheSpec::sliding_window(layer_index, sliding_window, sliding_layout)
             }
         });
     }
@@ -188,6 +216,19 @@ pub fn compute_layer_kv_cache_groups(
     cache_dtype: KVCacheDType,
     max_chunk: u32,
 ) -> std::result::Result<Vec<KVCacheGroup>, String> {
+    compute_layer_kv_cache_groups_hybrid(config, block_size, cache_dtype, cache_dtype, max_chunk)
+}
+
+/// Group Muse-Glimmer's layers into two hybrid-precision KV cache pools:
+/// - Group 0: 13 `AttentionKind::Full` layers in `full_dtype` (e.g. `Int8`)
+/// - Group 1: 39 `AttentionKind::SlidingWindow` layers in `sliding_dtype` (e.g. `BFloat16`)
+pub fn compute_layer_kv_cache_groups_hybrid(
+    config: &MuseGlimmerConfig,
+    block_size: u32,
+    full_dtype: KVCacheDType,
+    sliding_dtype: KVCacheDType,
+    max_chunk: u32,
+) -> std::result::Result<Vec<KVCacheGroup>, String> {
     // 0 is not "no tokens in flight". In this repo it is the chunk-size sentinel
     // for "do not chunk; run legacy single-shot prefill"
     // (`crate::array::paged_prefill_chunk_size`), so the effective chunk is the
@@ -205,7 +246,7 @@ pub fn compute_layer_kv_cache_groups(
         );
     }
 
-    let specs = compute_layer_kv_cache_specs(config, block_size, cache_dtype)?;
+    let specs = compute_layer_kv_cache_specs_hybrid(config, block_size, full_dtype, sliding_dtype)?;
 
     // Both halves of the `max_position_embeddings` contract, re-checked here for
     // the same reason as the geometry above: this is `pub` and must not trust a
@@ -230,7 +271,15 @@ pub fn compute_layer_kv_cache_groups(
                 config.text_config.max_position_embeddings
             )
         })?;
-    let groups = group_layer_kv_cache_specs(&specs, max_model_len, max_chunk)
+    group_specs_enforcing_hybrid(&specs, max_model_len, max_chunk)
+}
+
+fn group_specs_enforcing_hybrid(
+    specs: &[LayerKVCacheSpec],
+    max_model_len: u32,
+    max_chunk: u32,
+) -> std::result::Result<Vec<KVCacheGroup>, String> {
+    let groups = group_layer_kv_cache_specs(specs, max_model_len, max_chunk)
         .map_err(|e| format!("muse_glimmer KV cache grouping failed: {e}"))?;
 
     // The two-group contract, enforced where it is produced.
@@ -338,3 +387,303 @@ pub use crate::transformer::kv_cache_spec::{
     PagedWindowSlot, WindowCarrier, admit_paged_dispatch_plan, paged_window_for_group,
     paged_window_for_kind,
 };
+
+// ─── Governor-managed hybrid dynamic KV pools ────────────────────────────────
+
+mod governor_pools_vis {
+    use super::*;
+
+    /// Governor-registered hybrid dynamic KV pools for Muse-Glimmer:
+    /// - Group 0: 13 Global (full-attention, NoPE) layers (`Int8` default or `Bf16`,
+    ///   geometric extent-grown, shared [`CacheRecency`] clock).
+    /// - Group 1: 39 Sliding-Window (`2048`) layers (`Bf16`, linearly extent-grown up
+    ///   to `plan.swa_max_blocks`).
+    ///
+    /// Field drop order is deliberate: `coordinator` and `pool_guards` drop BEFORE
+    /// `guard: ModelGuard<'static>` unregisters from the [`Governor`].
+    pub struct MuseGovernorPagedPools {
+        pub coordinator: HybridKVCacheCoordinator,
+        pub prefill_windows: Vec<PagedWindowSlot>,
+        pub decode_windows: Vec<PagedWindowSlot>,
+        pub pool_guards: Vec<PoolCacheLimitGuard>,
+        pub recency: Arc<CacheRecency>,
+        pub guard: ModelGuard<'static>,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use governor_pools_vis::MuseGovernorPagedPools;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use governor_pools_vis::MuseGovernorPagedPools;
+
+/// Build Muse-Glimmer's governor-managed hybrid dynamic KV pools from a resolved
+/// [`MuseGlimmerPoolPlan`].
+///
+/// - Group 0 (Full, `plan.kv_format` -> `MetalDtype::Int8` or `MetalDtype::BFloat16`,
+///   vLLM `PageLayout::default()`): `BlockAllocator::with_recency`, governor admission,
+///   geometric extent growth (`extent ..= extent * 8`), memory ceiling, and activations.
+/// - Group 1 (SWA, `MetalDtype::BFloat16`, vLLM `PageLayout::default()`):
+///   `BlockAllocator::new`, governor admission, linear extent growth, memory ceiling,
+///   and activations.
+/// - Wrapped in `governor.load_pool(...)`, held resident via `hold_resident_all()`,
+///   and registered with `cache_limit::coordinator()` via `register_dynamic_pool` for
+///   both groups.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn build_governor_paged_pools(
+    model_id: u64,
+    config: &MuseGlimmerConfig,
+    plan: &MuseGlimmerPoolPlan,
+    governor: &'static Governor,
+    activations: Activations,
+) -> Result<MuseGovernorPagedPools> {
+    build_governor_paged_pools_inner(model_id, config, plan, governor, activations)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn build_governor_paged_pools(
+    model_id: u64,
+    config: &MuseGlimmerConfig,
+    plan: &MuseGlimmerPoolPlan,
+    governor: &'static Governor,
+    activations: Activations,
+) -> Result<MuseGovernorPagedPools> {
+    build_governor_paged_pools_inner(model_id, config, plan, governor, activations)
+}
+
+fn build_governor_paged_pools_inner(
+    model_id: u64,
+    config: &MuseGlimmerConfig,
+    plan: &MuseGlimmerPoolPlan,
+    governor: &'static Governor,
+    activations: Activations,
+) -> Result<MuseGovernorPagedPools> {
+    if plan.kv_format == KvFormat::Nvfp4 {
+        return Err(Error::from_reason(
+            "Muse-Glimmer paged KV pools do not support nvfp4; use 'int8' or 'bf16'",
+        ));
+    }
+    let block_size = plan.block_size;
+    let max_model_len = plan.effective_window_tokens.max(block_size);
+    let max_chunk = plan.max_chunk.max(1);
+    let lanes = u32::try_from(plan.lanes.max(1)).unwrap_or(u32::MAX);
+    let full_spec_dtype = global_spec_dtype(plan.kv_format);
+    let sliding_spec_dtype = KVCacheDType::BFloat16;
+    let full_metal_dtype = global_metal_dtype(plan.kv_format);
+    let sliding_metal_dtype = MetalDtype::BFloat16;
+    // Muse-Glimmer hs128 always uses vLLM PageLayout::default() (never KTM).
+    let page_layout = PageLayout::default();
+
+    let specs =
+        compute_layer_kv_cache_specs_hybrid(config, block_size, full_spec_dtype, sliding_spec_dtype)
+            .map_err(Error::from_reason)?;
+    let groups = group_specs_enforcing_hybrid(&specs, max_model_len, max_chunk)
+        .map_err(Error::from_reason)?;
+
+    let prefill_windows: Vec<PagedWindowSlot> =
+        admit_paged_dispatch_plan(&groups, &vec![WindowCarrier::ExplicitMask; groups.len()])
+            .map_err(Error::from_reason)?;
+    let decode_windows: Vec<PagedWindowSlot> =
+        admit_paged_dispatch_plan(&groups, &vec![WindowCarrier::KernelArgument; groups.len()])
+            .map_err(Error::from_reason)?;
+
+    let mut group_configs = Vec::with_capacity(groups.len());
+    let mut runway_bytes = 0u64;
+    for group in &groups {
+        let num_layers = u32::try_from(group.physical_layer_indices.len())
+            .map_err(|_| Error::from_reason("Muse-Glimmer KV group layer count overflows u32"))?;
+        let (initial_blocks, max_blocks, bpb, extent_blocks, metal_dtype) =
+            match group.attention_kind {
+                AttentionKind::Full => (
+                    plan.global_runway_blocks,
+                    plan.global_max_blocks,
+                    plan.global_bytes_per_block,
+                    plan.global_extent_blocks,
+                    full_metal_dtype,
+                ),
+                AttentionKind::SlidingWindow { .. } => (
+                    plan.swa_runway_blocks,
+                    plan.swa_max_blocks,
+                    plan.swa_bytes_per_block,
+                    plan.swa_extent_blocks,
+                    sliding_metal_dtype,
+                ),
+            };
+        let group_memory_mb = bpb
+            .saturating_mul(u64::from(max_blocks))
+            .div_ceil(BYTES_PER_MIB)
+            .max(MIN_POOL_MEMORY_MB);
+        let group_memory_mb = u32::try_from(group_memory_mb).unwrap_or(u32::MAX);
+        let pa_config = PagedAttentionConfig {
+            block_size,
+            gpu_memory_mb: group_memory_mb,
+            head_size: group.physical_layout.head_size,
+            num_kv_heads: group.physical_layout.num_kv_heads,
+            num_layers,
+            max_seq_len: Some(max_model_len),
+            max_batch_size: Some(lanes),
+        };
+        let group_runway_bytes = LayerKVPool::projected_initial_resident_bytes_with_layout(
+            &pa_config,
+            initial_blocks,
+            max_blocks,
+            metal_dtype,
+            page_layout,
+        )
+        .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(bpb));
+        runway_bytes = runway_bytes.saturating_add(group_runway_bytes);
+        group_configs.push((
+            pa_config,
+            initial_blocks,
+            max_blocks,
+            extent_blocks,
+            metal_dtype,
+        ));
+    }
+
+    let registration = ModelRegistration {
+        model_id,
+        hard_budget: plan.memory_plan.hard_budget_bytes,
+        untracked: plan.memory_plan.untracked_reserve_bytes(),
+        page_bytes: plan.global_bytes_per_block,
+    };
+    let ceiling_bytes = plan.memory_plan.ceiling_bytes();
+    let recency = Arc::new(CacheRecency::new());
+    let recency_clone = Arc::clone(&recency);
+
+    let (guard, mut coordinator) = governor
+        .load_pool(registration, runway_bytes, || {
+            let mut adapters = Vec::with_capacity(groups.len());
+            for (group, (pa_config, initial_blocks, max_blocks, extent_blocks, metal_dtype)) in
+                groups.iter().zip(group_configs)
+            {
+                let allocator = match group.attention_kind {
+                    AttentionKind::Full => Arc::new(Mutex::new(BlockAllocator::with_recency(
+                        initial_blocks,
+                        max_blocks,
+                        block_size,
+                        Arc::clone(&recency_clone),
+                    ))),
+                    AttentionKind::SlidingWindow { .. } => Arc::new(Mutex::new(
+                        BlockAllocator::new(initial_blocks, max_blocks, block_size),
+                    )),
+                };
+                let pool = LayerKVPool::new_with_layout(
+                    pa_config,
+                    initial_blocks,
+                    max_blocks,
+                    metal_dtype,
+                    page_layout,
+                )
+                .map_err(|e| {
+                    format!(
+                        "Failed to construct Muse-Glimmer KV group {} pool: {e}",
+                        group.group_id
+                    )
+                })?;
+                let mut adapter = match group.attention_kind {
+                    AttentionKind::Full => {
+                        PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size)
+                    }
+                    AttentionKind::SlidingWindow { sliding_window } => {
+                        PagedKVCacheAdapter::new_sliding(
+                            allocator,
+                            Arc::new(pool),
+                            block_size,
+                            sliding_window,
+                            max_model_len,
+                        )
+                    }
+                }
+                .map_err(|e| {
+                    format!(
+                        "Failed to construct Muse-Glimmer KV group {} adapter: {e}",
+                        group.group_id
+                    )
+                })?;
+                adapter.set_admission(Arc::new(governor));
+                if initial_blocks < max_blocks {
+                    match group.attention_kind {
+                        AttentionKind::Full => {
+                            let extent = extent_blocks.max(1);
+                            adapter.set_extent_growth_geometric(extent, extent.saturating_mul(8));
+                        }
+                        AttentionKind::SlidingWindow { .. } => {
+                            adapter.set_extent_growth(extent_blocks.max(1));
+                        }
+                    }
+                }
+                adapter.set_memory_ceiling(ceiling_bytes);
+                adapter.set_activations(activations);
+                adapters.push(adapter);
+            }
+
+            HybridKVCacheCoordinator::new(&specs, groups, adapters, lanes)
+        })
+        .map_err(Error::from_reason)?;
+
+    coordinator
+        .hold_resident_all()
+        .map_err(Error::from_reason)?;
+
+    let mut pool_guards = Vec::with_capacity(coordinator.groups().len());
+    for gid in 0..coordinator.groups().len() {
+        let initial_bytes = coordinator
+            .adapter(gid)
+            .map(|a| a.pool_resident_bytes())
+            .unwrap_or(0);
+        let pool_guard = if let Ok(adapter) = coordinator.adapter_mut(gid) {
+            crate::engine::persistence::register_dynamic_pool(adapter, initial_bytes)
+        } else {
+            crate::cache_limit::coordinator().register_pool(initial_bytes)
+        };
+        pool_guards.push(pool_guard);
+    }
+
+    Ok(MuseGovernorPagedPools {
+        coordinator,
+        prefill_windows,
+        decode_windows,
+        pool_guards,
+        recency,
+        guard,
+    })
+}
+
+/// Ensure Group 1 (SWA) has free/evictable (or extent-grown) block headroom for
+/// `seq_id` to reach `target_total` logical tokens.
+///
+/// Intended to be called inside each row's governor `Scope` (e.g. `claim_step_rows`
+/// or prefill chunk loops) so extent growth on Group 1 is admitted under that row's
+/// claim before any reclaim/deferral decision.
+pub fn ensure_swa_headroom_for_total(
+    coordinator: &mut HybridKVCacheCoordinator,
+    seq_id: SeqId,
+    target_total: u32,
+) -> Result<()> {
+    let Some(swa) = coordinator.sliding_adapter_mut() else {
+        return Ok(());
+    };
+    let bs = swa.block_size();
+    if bs == 0 {
+        return Ok(());
+    }
+    let current_blocks = swa
+        .block_table_for(seq_id)
+        .map_or(0, |table| table.num_blocks() as u32);
+    let needed_blocks = target_total.div_ceil(bs).saturating_sub(current_blocks);
+    if needed_blocks == 0 {
+        return Ok(());
+    }
+    let tel = swa.block_telemetry().map_err(Error::from_reason)?;
+    let available = tel.free_blocks.saturating_add(tel.evictable_blocks);
+    if needed_blocks <= available {
+        return Ok(());
+    }
+    if tel.total_blocks < tel.max_total_blocks {
+        let shortfall = needed_blocks.saturating_sub(available);
+        let _ = swa.try_grow_pool(shortfall);
+    }
+    Ok(())
+}

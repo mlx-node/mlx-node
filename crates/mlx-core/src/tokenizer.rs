@@ -3060,10 +3060,11 @@ impl Qwen3Tokenizer {
     /// 4. **No `"`.** The checkpoint's own `response_template` open pattern is
     ///    `<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)">`, and `[^"]+` cannot cross a
     ///    quote. It also lands unescaped in `<tool_output name="…">`.
-    /// 5. **Not `user`, not `self`.** `stream_guard` routes those two recipients to
-    ///    `Channel::Content` and `Channel::Reasoning`. A tool named `user` does not
-    ///    merely fail to fire: the raw `<atem:invoke …>` markup is STREAMED to the
-    ///    end user as the answer.
+    /// 5. **Not `user`, `self`, or `commentary`.** `stream_guard` routes those
+    ///    recipients to `Channel::Content` (`user`, `commentary`) and
+    ///    `Channel::Reasoning` (`self`). A tool named `user` or `commentary`
+    ///    does not merely fail to fire: the raw `<atem:invoke …>` markup is
+    ///    STREAMED to the end user as content.
     ///
     /// Measured failure without this gate, for each class — all silent, none
     /// surfacing an error anywhere in the stack: a whitespace or `<` name makes the
@@ -3100,11 +3101,12 @@ impl Qwen3Tokenizer {
                 "it is empty, and the recipient grammar requires at least one character",
             );
         }
-        if name == "user" || name == "self" {
+        if matches!(name, "user" | "self" | "commentary") {
             return refuse(
-                "`user` and `self` are the protocol's own reserved recipients, routed to the \
-                 answer and reasoning channels — a tool with this name is never called, and its \
-                 call markup is delivered to the end user as content instead",
+                "`user`, `self`, and `commentary` are the protocol's own reserved recipients, \
+                 routed to the answer, commentary, and reasoning channels — a tool with this name \
+                 is never called, and its call markup is delivered to the end user as content \
+                 instead",
             );
         }
         if let Some(bad) = name.chars().find(|c| c.is_whitespace()) {
@@ -3776,6 +3778,12 @@ impl Qwen3Tokenizer {
         let ds41 = template_str.contains("effort_map") && template_str.contains("｜DSML｜");
         let hy4 = template_str.contains("reasoning_effort:") && template_str.contains("hy_start");
         let qwen4 = template_str.contains("('xhigh', 'high', 'low', 'off')");
+        // Muse-Glimmer 1.5 maps reasoning_effort through reasoning_effort_map
+        // (low=8, medium=32, high=256, xhigh=512) and raises on unsupported
+        // values such as none/off/minimal/max.
+        let muse_glimmer_15 = template_str.contains("reasoning_effort_map")
+            && (template_str.contains("'xhigh'") || template_str.contains("\"xhigh\""))
+            && template_str.contains("Unsupported reasoning_effort");
         if ds41 {
             env.add_filter("tojson", |value: minijinja::Value| -> String {
                 to_json_cpython_floats(&value).unwrap_or_else(|| "null".to_string())
@@ -3807,6 +3815,7 @@ impl Qwen3Tokenizer {
             hy4,
             qwen4,
             qwen38,
+            muse_glimmer_15,
         });
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -3873,6 +3882,7 @@ impl Qwen3Tokenizer {
         let hy4 = compiled.hy4;
         let qwen4 = compiled.qwen4;
         let qwen38 = compiled.qwen38;
+        let muse_glimmer_15 = compiled.muse_glimmer_15;
 
         let tmpl = compiled
             .env
@@ -4024,6 +4034,8 @@ impl Qwen3Tokenizer {
                 }
             } else if hy4 {
                 Some(hy4_reasoning_effort(effort))
+            } else if muse_glimmer_15 {
+                Some(muse_glimmer_15_reasoning_effort(effort))
             } else {
                 Some(match effort {
                     "off" => "none",
@@ -6126,6 +6138,7 @@ mod compiled_chat_template_vis {
         pub(super) hy4: bool,
         pub(super) qwen4: bool,
         pub(super) qwen38: bool,
+        pub(super) muse_glimmer_15: bool,
     }
 }
 
@@ -6575,6 +6588,32 @@ fn qwen4_reasoning_effort(effort: &str) -> &'static str {
         "medium" | "high" => "high",
         "xhigh" | "max" => "xhigh",
         _ => "high",
+    }
+}
+
+/// Muse-Glimmer 1.5's template accepts only `low`, `medium`, `high`, and `xhigh`
+/// (mapped to numeric strengths 8, 32, 256, 512) and calls `raise_exception` on
+/// any other string. Map unsupported mlx-node effort levels to the nearest
+/// supported tier (`none`/`off`/`minimal` -> `low`, `max` -> `xhigh`).
+#[cfg(not(feature = "test-hooks"))]
+fn muse_glimmer_15_reasoning_effort(effort: &str) -> &'static str {
+    muse_glimmer_15_reasoning_effort_inner(effort)
+}
+
+/// Muse-Glimmer 1.5's template accepts only `low`, `medium`, `high`, and `xhigh`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn muse_glimmer_15_reasoning_effort(effort: &str) -> &'static str {
+    muse_glimmer_15_reasoning_effort_inner(effort)
+}
+
+fn muse_glimmer_15_reasoning_effort_inner(effort: &str) -> &'static str {
+    match effort {
+        "none" | "off" | "minimal" | "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" | "max" => "xhigh",
+        _ => "xhigh",
     }
 }
 
