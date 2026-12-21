@@ -1931,6 +1931,33 @@ unsafe extern "C-unwind" {
         out_workspace: *mut *mut mlx_array,
     ) -> bool;
 
+    /// Sliding-window variant of `mlx_paged_prefill_attention_forward`
+    /// (`sliding_window == 0` is full causal attention; `> 0` masks keys older
+    /// than `q_pos + 1 - sliding_window` and skips evicted pages/blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_paged_prefill_attention_forward_with_window(
+        q: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scale: *mut mlx_array,
+        v_scale: *mut mlx_array,
+        block_table: *mut mlx_array,
+        workspace: *mut mlx_array,
+        committed_tokens: i32,
+        splits: i32,
+        max_splits: i32,
+        block_size: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        sliding_window: i32,
+        kv_dtype: u8,
+        int8_queries: bool,
+        scale: f32,
+        out_attention: *mut *mut mlx_array,
+        out_workspace: *mut *mut mlx_array,
+    ) -> bool;
+
     /// True when every in-place prefill attention pipeline this GPU runs
     /// builds (the q8q entries only on Apple10 and later).
     pub fn mlx_paged_prefill_mpp_builds() -> bool;
@@ -4938,6 +4965,19 @@ unsafe extern "C" {
         res: *mut mlx_array,
         w: *mut mlx_array,
         eps: *mut mlx_array,
+        out_h: *mut *mut mlx_array,
+        out_normed: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused sandwich norm: writes `h = x + rms_norm(delta, w_post, eps_post)`
+    /// and `normed = rms_norm(h, w_pre, eps_pre)` in one GPU dispatch (Metal &
+    /// CUDA). Returns false on CPU, contract violation, or kernel build failure.
+    pub fn mlx_fused_post_norm_add_pre_norm(
+        x: *mut mlx_array,
+        delta: *mut mlx_array,
+        w_post: *mut mlx_array,
+        w_pre: *mut mlx_array,
+        eps_post: f32,
+        eps_pre: f32,
         out_h: *mut *mut mlx_array,
         out_normed: *mut *mut mlx_array,
     ) -> bool;

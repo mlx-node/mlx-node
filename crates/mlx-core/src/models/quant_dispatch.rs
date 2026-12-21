@@ -35,10 +35,10 @@ use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::{
     GATE_QUANT_BITS, GATE_QUANT_GROUP_SIZE, LinearProj, MLPVariant, MXFP4_BITS, MXFP4_GROUP_SIZE,
     MXFP8_BITS, MXFP8_GROUP_SIZE, NVFP4_BITS, NVFP4_GROUP_SIZE, Nvfp4OuterScalePolicy,
-    QuantizedLinear, QuantizedSwitchLinear, resolve_optional_outer_scale_3d,
-    try_build_affine_quantized_linear_tiled, try_build_fp8_e4m3_quantized_linear,
-    try_build_fp8_e4m3_quantized_switch_linear, try_build_kquant_quantized_linear,
-    try_build_kquant_quantized_linear_tiled_with_host_policy,
+    QuantizedLinear, QuantizedSwitchLinear, normalize_scalar_outer_scale,
+    resolve_optional_outer_scale_3d, try_build_affine_quantized_linear_tiled,
+    try_build_fp8_e4m3_quantized_linear, try_build_fp8_e4m3_quantized_switch_linear,
+    try_build_kquant_quantized_linear, try_build_kquant_quantized_linear_tiled_with_host_policy,
     try_build_kquant_quantized_switch_linear, try_build_mxfp4_quantized_linear,
     try_build_mxfp4_quantized_switch_linear, try_build_mxfp8_quantized_linear,
     try_build_mxfp8_quantized_switch_linear, try_build_nvfp4_quantized_linear_with_policy,
@@ -1255,11 +1255,25 @@ fn quant_object(quant_cfg: Option<&Value>) -> Result<Option<&serde_json::Map<Str
     })
 }
 
+fn is_non_mlx_upstream_quant_block(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.contains_key("mode") {
+        return false;
+    }
+    match obj.get("quant_method").and_then(Value::as_str) {
+        Some("fractional_q4" | "modelopt") => true,
+        _ => matches!(
+            obj.get("quant_algo").and_then(Value::as_str),
+            Some("MIXED_PRECISION" | "W4A16_NVFP4" | "NVFP4")
+        ),
+    }
+}
+
 fn is_upstream_non_mlx_quant_config(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.contains_key("quant_method")
-        && !obj.contains_key("bits")
-        && !obj.contains_key("group_size")
-        && !obj.contains_key("mode")
+    is_non_mlx_upstream_quant_block(obj)
+        || (obj.contains_key("quant_method")
+            && !obj.contains_key("bits")
+            && !obj.contains_key("group_size")
+            && !obj.contains_key("mode"))
 }
 
 fn is_mlx_quant_block(obj: &serde_json::Map<String, Value>) -> bool {
@@ -1726,6 +1740,9 @@ pub fn parse_quant_block(
     fallback_group_size: i32,
 ) -> Result<(Option<PerLayerMode>, HashMap<String, PerLayerQuant>)> {
     let obj = quant_object(quant_cfg)?;
+    if obj.is_some_and(is_non_mlx_upstream_quant_block) {
+        return Ok((None, HashMap::new()));
+    }
     let top_level_mode = parse_explicit_mode(
         obj.and_then(|q| q.get("mode")),
         "top-level quantization.mode",
@@ -1777,6 +1794,9 @@ pub fn parse_quant_settings(
     HashMap<String, PerLayerQuant>,
 )> {
     let obj = quant_object(quant_cfg)?;
+    if obj.is_some_and(is_non_mlx_upstream_quant_block) {
+        return Ok((default_bits, default_group_size, None, HashMap::new()));
+    }
     let top_level_mode = parse_explicit_mode(
         obj.and_then(|q| q.get("mode")),
         "top-level quantization.mode",
@@ -2768,6 +2788,444 @@ pub(crate) fn compute_moe_gate_default(default_mode: PerLayerMode) -> PerLayerQu
         GATE_QUANT_GROUP_SIZE
     };
     default_per_layer_quant(GATE_QUANT_BITS, default_gate_group_size, default_gate_mode)
+}
+
+// ============================================
+// Meta `fractional_q4` (INT4) & NVIDIA ModelOpt NVFP4 Helpers
+// ============================================
+
+fn quant_sub_objects(config_json: &Value) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+    [
+        config_json.as_object(),
+        config_json
+            .get("quantization_config")
+            .and_then(Value::as_object),
+        config_json.get("quantization").and_then(Value::as_object),
+        config_json
+            .get("text_config")
+            .and_then(|t| t.get("quantization_config"))
+            .and_then(Value::as_object),
+        config_json
+            .get("text_config")
+            .and_then(|t| t.get("quantization"))
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Returns `true` when `config_json` declares Meta's `fractional_q4` QAT INT4
+/// quantization scheme (`quant_method == "fractional_q4"` at top level, inside
+/// `quantization_config` / `quantization`, or under `text_config`).
+pub fn is_fractional_q4_config(config_json: &Value) -> bool {
+    quant_sub_objects(config_json)
+        .any(|obj| obj.get("quant_method").and_then(Value::as_str) == Some("fractional_q4"))
+}
+
+/// Returns `true` when `config_json` declares an NVIDIA ModelOpt NVFP4 /
+/// `MIXED_PRECISION` quantization scheme (`quant_method == "modelopt"` or
+/// `quant_algo` in `{"MIXED_PRECISION", "W4A16_NVFP4", "NVFP4"}`).
+pub fn is_modelopt_nvfp4_config(config_json: &Value) -> bool {
+    quant_sub_objects(config_json).any(|obj| {
+        obj.get("quant_method").and_then(Value::as_str) == Some("modelopt")
+            || matches!(
+                obj.get("quant_algo").and_then(Value::as_str),
+                Some("MIXED_PRECISION" | "W4A16_NVFP4" | "NVFP4")
+            )
+    })
+}
+
+fn repack_fractional_q4_to_affine_group(
+    weight_packed: &MxArray,
+    weight_scale: &MxArray,
+    weight_offset: &MxArray,
+    target_group_size: i32,
+    target_dtype: DType,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    if !matches!(target_group_size, 64 | 128) {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: unsupported target_group_size {target_group_size} (expected 64 or 128)"
+        )));
+    }
+    if !matches!(
+        target_dtype,
+        DType::BFloat16 | DType::Float16 | DType::Float32
+    ) {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: target_dtype must be floating point, got {target_dtype:?}"
+        )));
+    }
+    if weight_packed.dtype()? != DType::Uint8 {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: weight_packed must be Uint8, got {:?}",
+            weight_packed.dtype()?
+        )));
+    }
+    let w_shape = weight_packed.shape()?;
+    if w_shape.len() != 2 || w_shape[0] <= 0 || w_shape[1] <= 0 {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: weight_packed must be non-empty 2-D [N, K/2], got {:?}",
+            w_shape.as_ref()
+        )));
+    }
+    let (n, k_half) = (w_shape[0], w_shape[1]);
+    if k_half % 4 != 0 {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: weight_packed columns K/2={k_half} must be divisible by 4 to bitcast to Uint32"
+        )));
+    }
+    let k = k_half
+        .checked_mul(2)
+        .ok_or_else(|| Error::from_reason("fractional_q4 repack: K dimension overflows i64"))?;
+    let s_shape = weight_scale.shape()?;
+    let o_shape = weight_offset.shape()?;
+    if s_shape.len() != 2 || o_shape.len() != 2 || s_shape.as_ref() != o_shape.as_ref() {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: weight_scale {:?} and weight_offset {:?} must be matching 2-D tensors",
+            s_shape.as_ref(),
+            o_shape.as_ref()
+        )));
+    }
+    let (s_n, g) = (s_shape[0], s_shape[1]);
+    if s_n != n || g <= 0 || k % g != 0 {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: scale shape [{s_n}, {g}] does not match unpacked weight shape [{n}, {k}]"
+        )));
+    }
+    let src_group_size = k / g;
+    let tgt_gs = i64::from(target_group_size);
+    if src_group_size < tgt_gs || src_group_size % tgt_gs != 0 {
+        return Err(Error::from_reason(format!(
+            "fractional_q4 repack: source group_size={src_group_size} is not a positive multiple of target_group_size={target_group_size}"
+        )));
+    }
+    for (label, arr) in [
+        ("weight_scale", weight_scale),
+        ("weight_offset", weight_offset),
+    ] {
+        let dt = arr.dtype()?;
+        if !matches!(dt, DType::Float16 | DType::BFloat16 | DType::Float32) {
+            return Err(Error::from_reason(format!(
+                "fractional_q4 repack: {label} must be floating point, got {dt:?}"
+            )));
+        }
+    }
+
+    // `low_nibble_even_col` packs consecutive nibbles (q0..q7) into 4 bytes in
+    // exact little-endian order, matching MLX's 4-bit Uint32 affine layout with
+    // zero nibble reshuffling.
+    let weight_u32 = weight_packed.view(DType::Uint32)?;
+
+    let scale_f32 = if weight_scale.dtype()? == DType::Float32 {
+        weight_scale.clone()
+    } else {
+        weight_scale.astype(DType::Float32)?
+    };
+    let offset_f32 = if weight_offset.dtype()? == DType::Float32 {
+        weight_offset.clone()
+    } else {
+        weight_offset.astype(DType::Float32)?
+    };
+    let bias_f32 = offset_f32.mul(&scale_f32)?;
+
+    let scales_base = if weight_scale.dtype()? == target_dtype {
+        weight_scale.clone()
+    } else if target_dtype == DType::Float32 {
+        scale_f32
+    } else {
+        scale_f32.astype(target_dtype)?
+    };
+    let biases_base = if target_dtype == DType::Float32 {
+        bias_f32
+    } else {
+        bias_f32.astype(target_dtype)?
+    };
+
+    let repeat_factor = (src_group_size / tgt_gs) as i32;
+    let (scales, biases) = if repeat_factor == 1 {
+        (scales_base, biases_base)
+    } else {
+        (
+            scales_base.repeat(repeat_factor, 1)?,
+            biases_base.repeat(repeat_factor, 1)?,
+        )
+    };
+    Ok((weight_u32, scales, biases))
+}
+
+/// Losslessly repack Meta `fractional_q4` tensors (`weight_packed: Uint8 [N, K/2]`,
+/// `weight_scale: F16/BF16/F32 [N, K/256]`, `weight_offset: F16/BF16/F32 [N, K/256]`)
+/// into MLX affine `bits=4, group_size=128` `(weight_u32, scales, biases)` with
+/// zero re-quantization.
+///
+/// Exact algebra: `((q + weight_offset) * weight_scale) = q * scales + biases`,
+/// with `biases = (weight_offset_f32 * weight_scale_f32).astype(target_dtype)`,
+/// replicated 2× along axis -1 so every 256-element group maps losslessly onto
+/// two identical 128-element MLX affine groups.
+pub fn repack_fractional_q4_to_affine_128(
+    weight_packed: &MxArray,
+    weight_scale: &MxArray,
+    weight_offset: &MxArray,
+    target_dtype: DType,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    repack_fractional_q4_to_affine_group(weight_packed, weight_scale, weight_offset, 128, target_dtype)
+}
+
+/// Losslessly repack Meta `fractional_q4` tensors (`gs=256`) into MLX affine
+/// `bits=4, group_size=64` `(weight_u32, scales, biases)` (4× group replication),
+/// enabling Metal `a4g64@t64` Tiled64 NAX kernels when `target_dtype == DType::BFloat16`.
+pub fn repack_fractional_q4_to_affine_64(
+    weight_packed: &MxArray,
+    weight_scale: &MxArray,
+    weight_offset: &MxArray,
+    target_dtype: DType,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    repack_fractional_q4_to_affine_group(weight_packed, weight_scale, weight_offset, 64, target_dtype)
+}
+
+fn resolve_fractional_q4_triplet<'a>(
+    params: &'a HashMap<String, MxArray>,
+    prefix: &str,
+) -> Result<Option<(&'a MxArray, &'a MxArray, &'a MxArray)>> {
+    let packed = params.get(&format!("{prefix}.weight_packed"));
+    let scale = params.get(&format!("{prefix}.weight_scale"));
+    let offset = params.get(&format!("{prefix}.weight_offset"));
+    match (packed, scale, offset) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(s), Some(o)) => Ok(Some((p, s, o))),
+        _ => Err(Error::from_reason(format!(
+            "fractional_q4 layer '{prefix}': incomplete tensor group (weight_packed={}, weight_scale={}, weight_offset={})",
+            packed.is_some(),
+            scale.is_some(),
+            offset.is_some()
+        ))),
+    }
+}
+
+/// Build an MLX affine `bits=4, group_size=128` [`QuantizedLinear`] from a
+/// `fractional_q4` group (`{prefix}.weight_packed`, `{prefix}.weight_scale`,
+/// `{prefix}.weight_offset`, optional `{prefix}.bias`).
+///
+/// Returns `Ok(None)` when none of the three `fractional_q4` tensors exist
+/// under `prefix`. Fails loud on a partial or malformed group.
+pub fn build_fractional_q4_linear(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+    target_dtype: DType,
+) -> Result<Option<QuantizedLinear>> {
+    let Some((packed, scale, offset)) = resolve_fractional_q4_triplet(params, prefix)? else {
+        return Ok(None);
+    };
+    let (w_u32, scales, biases) =
+        repack_fractional_q4_to_affine_128(packed, scale, offset, target_dtype)?;
+    let bias = params.get(&format!("{prefix}.bias")).cloned();
+    Ok(Some(QuantizedLinear::new(
+        w_u32,
+        scales,
+        Some(biases),
+        bias,
+        128,
+        4,
+        "affine".to_string(),
+    )))
+}
+
+/// Build an MLX affine `bits=4, group_size=64` [`QuantizedLinear`] from a
+/// `fractional_q4` group with BF16 sidecars, tiling into Metal `a4g64@t64`
+/// when `kquant_tiled_enabled()` holds and the shape is tileable.
+pub fn build_fractional_q4_linear_tiled64(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+) -> Result<Option<QuantizedLinear>> {
+    let Some((packed, scale, offset)) = resolve_fractional_q4_triplet(params, prefix)? else {
+        return Ok(None);
+    };
+    let (w_u32, scales, biases) =
+        repack_fractional_q4_to_affine_64(packed, scale, offset, DType::BFloat16)?;
+    let bias = params.get(&format!("{prefix}.bias")).cloned();
+    let mut ql = QuantizedLinear::new(
+        w_u32,
+        scales,
+        Some(biases),
+        bias,
+        64,
+        4,
+        "affine".to_string(),
+    );
+    if kquant_tiled_enabled() {
+        let _ = ql.tile_kquant_layout_any_shape()?;
+    }
+    Ok(Some(ql))
+}
+
+/// Load a `fractional_q4` embedding (`{prefix}.weight_packed`,
+/// `{prefix}.weight_scale`, `{prefix}.weight_offset`) into `embedding` as a
+/// packed affine `bits=4, group_size=128` table with `output_dtype = target_dtype`.
+///
+/// Returns `Ok(true)` if loaded, `Ok(false)` when no `fractional_q4` tensors
+/// are present under `prefix`, or `Err` on a partial/malformed group.
+pub fn load_fractional_q4_embedding(
+    embedding: &mut Embedding,
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+    target_dtype: DType,
+) -> Result<bool> {
+    let Some((packed, scale, offset)) = resolve_fractional_q4_triplet(params, prefix)? else {
+        return Ok(false);
+    };
+    let (w_u32, scales, biases) =
+        repack_fractional_q4_to_affine_128(packed, scale, offset, target_dtype)?;
+    embedding.load_quantized_packed(&w_u32, &scales, Some(&biases), 128, 4, "affine")?;
+    embedding.set_packed_output_dtype(target_dtype);
+    Ok(true)
+}
+
+fn resolve_modelopt_nvfp4_tensors(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+    let scale_key = format!("{prefix}.weight_scale");
+    let scale2_key = format!("{prefix}.weight_scale_2");
+    let Some(scales) = params.get(&scale_key) else {
+        if params.contains_key(&scale2_key) {
+            return Err(Error::from_reason(format!(
+                "ModelOpt NVFP4 layer '{prefix}': '{scale2_key}' present without '{scale_key}'"
+            )));
+        }
+        return Ok(None);
+    };
+    if params.contains_key(&format!("{prefix}.weight_packed"))
+        || params.contains_key(&format!("{prefix}.weight_offset"))
+    {
+        return Err(Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': found fractional_q4 sidecars alongside '{scale_key}'"
+        )));
+    }
+    let weight_key = format!("{prefix}.weight");
+    let weight = params.get(&weight_key).ok_or_else(|| {
+        Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': '{scale_key}' present without '{weight_key}'"
+        ))
+    })?;
+    if scales.dtype()? != DType::Uint8 {
+        return Err(Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': '{scale_key}' must be Uint8 (F8E4M3), got {:?}",
+            scales.dtype()?
+        )));
+    }
+    let w_shape = weight.shape()?;
+    let s_shape = scales.shape()?;
+    if w_shape.len() != 2 || s_shape.len() != 2 {
+        return Err(Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': expected 2-D weight and weight_scale, got {:?} and {:?}",
+            w_shape.as_ref(),
+            s_shape.as_ref()
+        )));
+    }
+    let weight_u32 = match weight.dtype()? {
+        DType::Uint8 => {
+            if w_shape[1] <= 0 || w_shape[1] % 8 != 0 {
+                return Err(Error::from_reason(format!(
+                    "ModelOpt NVFP4 layer '{prefix}': Uint8 weight shape {:?} requires K/2 divisible by 8 (K % 16 == 0)",
+                    w_shape.as_ref()
+                )));
+            }
+            weight.view(DType::Uint32)?
+        }
+        DType::Uint32 => {
+            if w_shape[1] <= 0 || w_shape[1] % 2 != 0 {
+                return Err(Error::from_reason(format!(
+                    "ModelOpt NVFP4 layer '{prefix}': Uint32 weight shape {:?} requires K/8 divisible by 2 (K % 16 == 0)",
+                    w_shape.as_ref()
+                )));
+            }
+            weight.clone()
+        }
+        other => {
+            return Err(Error::from_reason(format!(
+                "ModelOpt NVFP4 layer '{prefix}': '{weight_key}' must be Uint8 or Uint32, got {other:?}"
+            )));
+        }
+    };
+    let u32_shape = weight_u32.shape()?;
+    if s_shape[0] != u32_shape[0] || s_shape[1] * 2 != u32_shape[1] {
+        return Err(Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': weight_scale shape {:?} does not match packed Uint32 weight shape {:?} (expected [{}, {}])",
+            s_shape.as_ref(),
+            u32_shape.as_ref(),
+            u32_shape[0],
+            u32_shape[1] / 2
+        )));
+    }
+    let outer_scale = match params.get(&scale2_key) {
+        Some(s2) => Some(normalize_scalar_outer_scale(s2, &scale2_key)?),
+        None => None,
+    };
+    Ok(Some((weight_u32, scales.clone(), outer_scale)))
+}
+
+/// Build a ModelOpt NVFP4 [`QuantizedLinear`] from `{prefix}.weight`
+/// (`Uint8 [N, K/2]` or `Uint32 [N, K/8]`), `{prefix}.weight_scale`
+/// (`Uint8`/F8E4M3 `[N, K/16]`), optional `{prefix}.weight_scale_2` (direct F32
+/// scalar outer scale, NO `/ 2688.0`), and optional `{prefix}.bias`.
+///
+/// Returns `Ok(None)` when neither `.weight_scale` nor `.weight_scale_2` is
+/// present under `prefix`. Fails loud on partial or malformed groups.
+pub fn build_modelopt_nvfp4_linear(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+) -> Result<Option<QuantizedLinear>> {
+    let Some((weight_u32, scales, outer_scale)) = resolve_modelopt_nvfp4_tensors(params, prefix)?
+    else {
+        return Ok(None);
+    };
+    let bias = params.get(&format!("{prefix}.bias")).cloned();
+    let mut ql = QuantizedLinear::new(
+        weight_u32,
+        scales,
+        None,
+        bias,
+        NVFP4_GROUP_SIZE,
+        NVFP4_BITS,
+        "nvfp4".to_string(),
+    );
+    if let Some(outer) = outer_scale {
+        ql = ql.with_outer_scale(outer);
+    }
+    Ok(Some(ql))
+}
+
+/// Load a ModelOpt NVFP4 [`Embedding`] from `{prefix}.weight` (`Uint8 [V, H/2]`
+/// or `Uint32 [V, H/8]`), `{prefix}.weight_scale` (`Uint8`/F8E4M3 `[V, H/16]`),
+/// and optional `{prefix}.weight_scale_2` (direct F32 scalar outer scale),
+/// setting packed output dtype to `target_dtype` (e.g. `DType::BFloat16`).
+///
+/// Returns `Ok(true)` if loaded, `Ok(false)` if neither `.weight_scale` nor
+/// `.weight_scale_2` is present under `prefix`, or `Err` on a partial/malformed
+/// group.
+pub fn load_modelopt_nvfp4_embedding(
+    embedding: &mut Embedding,
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+    target_dtype: DType,
+) -> Result<bool> {
+    let Some((weight_u32, scales, outer_scale)) = resolve_modelopt_nvfp4_tensors(params, prefix)?
+    else {
+        return Ok(false);
+    };
+    embedding.load_quantized_packed(
+        &weight_u32,
+        &scales,
+        None,
+        NVFP4_GROUP_SIZE,
+        NVFP4_BITS,
+        "nvfp4",
+    )?;
+    embedding.set_packed_output_dtype(target_dtype);
+    if let Some(outer) = outer_scale {
+        embedding.set_outer_scale(outer)?;
+    }
+    Ok(true)
 }
 
 #[cfg(feature = "test-hooks")]

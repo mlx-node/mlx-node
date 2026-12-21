@@ -286,7 +286,18 @@ pub(crate) fn expand_symmetric_affine_biases_with_host_policy(
         let Some(base) = key.strip_suffix(".scales") else {
             continue;
         };
-        let Some(zero_point) = zero_points.for_key(&normalize_per_layer_key(base)) else {
+        // Check the wrapper-scoped key (e.g. `language_model.layers.N.*`) before the
+        // bare `layers.N.*` key, matching `muse_projection_quant`. Companion GGUFs
+        // (such as a Q8_0 DFlash2 draft merged alongside a Q4_K Muse-Glimmer target)
+        // share `config.json` with target overrides scoped one wrapper deeper so
+        // draft `layers.0..4` cannot shadow target `layers.0..4`.
+        let scoped = normalize_per_layer_key(&crate::utils::normalize_override_key(base));
+        let bare = normalize_per_layer_key(base);
+        let zero_point = match zero_points.per_layer.get(&scoped) {
+            Some(entry) => *entry,
+            None => zero_points.for_key(&bare),
+        };
+        let Some(zero_point) = zero_point else {
             continue;
         };
         if params.contains_key(&format!("{base}.biases")) {

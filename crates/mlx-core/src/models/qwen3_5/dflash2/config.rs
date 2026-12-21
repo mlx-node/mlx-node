@@ -13,6 +13,7 @@ struct RawDFlashConfig {
     mask_token_id: usize,
     selector_rank: usize,
     selector_top_k: usize,
+    #[serde(alias = "target_layers")]
     target_layer_ids: Vec<usize>,
     #[serde(default)]
     num_target_layers: Option<usize>,
@@ -34,6 +35,8 @@ struct RawDFlashConfig {
     projector_type: Option<String>,
     #[serde(default)]
     attention_value_scale: Option<f32>,
+    #[serde(default)]
+    rope_layout: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -52,7 +55,7 @@ pub struct RawConfig {
     max_position_embeddings: usize,
     sliding_window: usize,
     layer_types: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "causal")]
     is_causal: bool,
     #[serde(default)]
     rope_theta: Option<f64>,
@@ -72,7 +75,62 @@ pub struct RawConfig {
     projector_type: Option<String>,
     #[serde(default)]
     attention_value_scale: Option<f32>,
+    #[serde(default)]
+    rope_layout: Option<String>,
     dflash_config: RawDFlashConfig,
+}
+
+impl RawConfig {
+    /// Resolve whether Q/K weights use GGUF interleaved RoPE (`traditional = true`)
+    /// vs HF split-half RoPE (`traditional = false`, default).
+    pub(super) fn traditional_rope(&self) -> Result<bool> {
+        let parse_layout = |layout: Option<&str>| -> Result<Option<bool>> {
+            match layout {
+                None => Ok(None),
+                Some("half_split") => Ok(Some(false)),
+                Some("interleaved") => Ok(Some(true)),
+                Some(other) => Err(Error::from_reason(format!(
+                    "unsupported DFlash2 rope_layout '{other}' (expected 'half_split' or 'interleaved')"
+                ))),
+            }
+        };
+        let top = parse_layout(self.rope_layout.as_deref())?;
+        let nested = parse_layout(self.dflash_config.rope_layout.as_deref())?;
+        if let (Some(a), Some(b)) = (top, nested)
+            && a != b
+        {
+            return Err(Error::from_reason(
+                "conflicting DFlash2 rope_layout values between top-level config and dflash_config",
+            ));
+        }
+        Ok(nested.or(top).unwrap_or(false))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawMuseGgufDFlashConfig {
+    num_hidden_layers: usize,
+    block_size: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    sliding_window: usize,
+    max_position_embeddings: usize,
+    rms_norm_eps: f64,
+    rope_theta: f64,
+    #[serde(alias = "target_layer_ids")]
+    target_layers: Vec<usize>,
+    mask_token_id: usize,
+    #[serde(default, alias = "is_causal")]
+    causal: bool,
+    conv_kernel_size: usize,
+    conv_group_size: usize,
+    selector_rank: usize,
+    selector_top_k: usize,
+    #[serde(default)]
+    rope_layout: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +368,86 @@ impl DFlash2Config {
     #[doc(hidden)]
     pub fn from_raw(raw: RawConfig) -> Result<Self> {
         Self::from_raw_inner(raw)
+    }
+
+    /// Parse a Muse-Glimmer GGUF `dflash_config` JSON block (as synthesized by
+    /// `muse_dflash_config_value`) OR a standalone HF `DFlash2DraftModel`
+    /// `config.json` value into `(DFlash2Config, traditional_rope)`.
+    ///
+    /// When `dflash_json` is a flat GGUF `dflash_config` object (no nested
+    /// `dflash_config` field), `vocab_size` and `target_num_layers` supply the
+    /// target model geometry that the standalone drafter GGUF header omits.
+    pub fn from_muse_gguf_config(
+        dflash_json: &serde_json::Value,
+        vocab_size: usize,
+        target_num_layers: Option<usize>,
+    ) -> Result<(Self, bool)> {
+        if dflash_json.get("dflash_config").is_some() {
+            let raw: RawConfig = serde_json::from_value(dflash_json.clone()).map_err(|e| {
+                Error::from_reason(format!("Failed to parse DFlash2 config JSON: {e}"))
+            })?;
+            let traditional_rope = raw.traditional_rope()?;
+            let mut cfg = Self::from_raw_inner(raw)?;
+            if cfg.target_num_layers.is_none() {
+                cfg.target_num_layers = target_num_layers;
+            }
+            return Ok((cfg, traditional_rope));
+        }
+        let raw_gguf: RawMuseGgufDFlashConfig =
+            serde_json::from_value(dflash_json.clone()).map_err(|e| {
+                Error::from_reason(format!(
+                    "Failed to parse Muse-Glimmer GGUF dflash_config JSON: {e}"
+                ))
+            })?;
+        let raw = RawConfig {
+            architectures: vec!["DFlash2DraftModel".to_string()],
+            hidden_size: raw_gguf.hidden_size,
+            intermediate_size: raw_gguf.intermediate_size,
+            num_hidden_layers: raw_gguf.num_hidden_layers,
+            num_target_layers: target_num_layers,
+            num_attention_heads: raw_gguf.num_attention_heads,
+            num_key_value_heads: raw_gguf.num_key_value_heads,
+            head_dim: raw_gguf.head_dim,
+            vocab_size,
+            rms_norm_eps: raw_gguf.rms_norm_eps,
+            max_position_embeddings: raw_gguf.max_position_embeddings,
+            sliding_window: raw_gguf.sliding_window,
+            layer_types: vec!["sliding_attention".to_string(); raw_gguf.num_hidden_layers],
+            is_causal: raw_gguf.causal,
+            rope_theta: Some(raw_gguf.rope_theta),
+            rope_parameters: None,
+            final_logit_softcapping: None,
+            selector_softcap_mode: None,
+            valid_vocab_size: None,
+            unpadded_vocab_size: None,
+            capture_final_norm: None,
+            projector_type: None,
+            attention_value_scale: None,
+            rope_layout: raw_gguf.rope_layout.clone(),
+            dflash_config: RawDFlashConfig {
+                block_size: raw_gguf.block_size,
+                conv_group_size: raw_gguf.conv_group_size,
+                conv_kernel_size: raw_gguf.conv_kernel_size,
+                mask_token_id: raw_gguf.mask_token_id,
+                selector_rank: raw_gguf.selector_rank,
+                selector_top_k: raw_gguf.selector_top_k,
+                target_layer_ids: raw_gguf.target_layers,
+                num_target_layers: target_num_layers,
+                final_logit_softcapping: None,
+                selector_softcap_mode: None,
+                valid_vocab_size: None,
+                unpadded_vocab_size: None,
+                embedding_normalization: None,
+                capture_final_norm: None,
+                target_hidden_reduction: None,
+                projector_type: None,
+                attention_value_scale: None,
+                rope_layout: raw_gguf.rope_layout,
+            },
+        };
+        let traditional_rope = raw.traditional_rope()?;
+        let cfg = Self::from_raw_inner(raw)?;
+        Ok((cfg, traditional_rope))
     }
 
     #[cfg(test)]

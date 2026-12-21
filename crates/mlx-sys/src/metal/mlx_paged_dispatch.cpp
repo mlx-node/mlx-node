@@ -426,12 +426,17 @@ const std::string& paged_attention_grouped_kernel_name(
     GroupedPagedAttentionKind kind,
     KvDtype cache_dtype) {
   if (cache_dtype == KvDtype::Int8) {
+    static const std::string d128_int8 =
+        "paged_attention_grouped_int8_hs128_bs16_striped";
     static const std::string qwen35_int8 =
         "paged_attention_grouped_int8_hs256_bs16_striped";
-    if (kind != GroupedPagedAttentionKind::Qwen35D256) {
-      throw std::logic_error("grouped int8 paged attention is D256 only");
+    if (kind == GroupedPagedAttentionKind::D128Direct) {
+      return d128_int8;
     }
-    return qwen35_int8;
+    if (kind == GroupedPagedAttentionKind::Qwen35D256) {
+      return qwen35_int8;
+    }
+    throw std::logic_error("grouped int8 paged attention is D128/D256 only");
   }
   static const std::string qwen35 =
       "paged_attention_grouped_bfloat16_hs256_bs16_striped";
@@ -456,12 +461,17 @@ const std::string& paged_attention_grouped_reduce_kernel_name(
     GroupedPagedAttentionKind kind,
     KvDtype cache_dtype) {
   if (cache_dtype == KvDtype::Int8) {
+    static const std::string d128_int8 =
+        "paged_attention_grouped_int8_hs128_striped_reduce";
     static const std::string qwen35_int8 =
         "paged_attention_grouped_int8_hs256_striped_reduce";
-    if (kind != GroupedPagedAttentionKind::Qwen35D256) {
-      throw std::logic_error("grouped int8 paged attention is D256 only");
+    if (kind == GroupedPagedAttentionKind::D128Direct) {
+      return d128_int8;
     }
-    return qwen35_int8;
+    if (kind == GroupedPagedAttentionKind::Qwen35D256) {
+      return qwen35_int8;
+    }
+    throw std::logic_error("grouped int8 paged attention is D128/D256 only");
   }
   static const std::string qwen35 =
       "paged_attention_grouped_bfloat16_hs256_striped_reduce";
@@ -716,7 +726,8 @@ GroupedPagedAttentionKind select_grouped_paged_attention(
         : GroupedPagedAttentionKind::None;
   }
   if (route_hint == PagedAttentionRouteHint::ForceD128) {
-    return io_dtype == KvDtype::Bf16 && cache_dtype == KvDtype::Bf16 &&
+    return io_dtype == KvDtype::Bf16 &&
+        (cache_dtype == KvDtype::Bf16 || cache_dtype == KvDtype::Int8) &&
         num_seqs == 1 && grouped_d128_heads_supported(num_q_heads, num_kv_heads) &&
         head_size == 128 && block_size == 16 && query_rows == 1 &&
         max_context_len > static_cast<int>(kPartitionSize)
@@ -911,6 +922,11 @@ bool grouped_pipelines_supported(
     static const GroupedPipelineLimits qwen35_limits =
         load_grouped_pipeline_limits(device, kind, KvDtype::Bf16);
     limits_ptr = &qwen35_limits;
+  } else if (kind == GroupedPagedAttentionKind::D128Direct &&
+             cache_dtype == KvDtype::Int8) {
+    static const GroupedPipelineLimits d128_int8_limits =
+        load_grouped_pipeline_limits(device, kind, KvDtype::Int8);
+    limits_ptr = &d128_int8_limits;
   } else if (kind == GroupedPagedAttentionKind::D128Direct) {
     static const GroupedPipelineLimits d128_limits =
         load_grouped_pipeline_limits(device, kind, KvDtype::Bf16);

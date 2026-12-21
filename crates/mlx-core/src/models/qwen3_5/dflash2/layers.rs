@@ -260,10 +260,16 @@ impl DFlash2Attention {
         ))
     }
 
+    /// Whether Q/K projections use GGUF interleaved RoPE (`traditional = true`)
+    /// rather than HF split-half RoPE (`traditional = false`).
+    pub fn traditional_rope(&self) -> bool {
+        self.rope.traditional
+    }
+
     /// `rope(q_norm(q))`, `rope(k_norm(k))` in one dispatch
-    /// (`mlx_qk_norm_rope` on Metal / `mlx_qk_norm_rope_cuda` on CUDA, bit-identical
-    /// to the four-op chain) from `[B, T, H, D]` inputs to `[B, H, T, D]`;
-    /// `None` on a contract miss.
+    /// (`mlx_qk_norm_rope` / `mlx_qk_norm_rope_ext` on Metal & CUDA,
+    /// bit-identical to the four-op chain) from `[B, T, H, D]` inputs to
+    /// `[B, H, T, D]`; `None` on a contract miss.
     #[cfg(feature = "test-hooks")]
     pub fn fused_qk_norm_rope(
         &self,
@@ -271,7 +277,7 @@ impl DFlash2Attention {
         keys: &MxArray,
         query_base: i32,
     ) -> Option<(MxArray, MxArray)> {
-        if self.rope.traditional || self.q_norm.eps_f32() != self.k_norm.eps_f32() {
+        if self.q_norm.eps_f32() != self.k_norm.eps_f32() {
             return None;
         }
         let batch = queries.shape_at(0).ok()?;
@@ -285,8 +291,24 @@ impl DFlash2Attention {
         keys: &MxArray,
         offsets: &MxArray,
     ) -> Option<(MxArray, MxArray)> {
-        if self.rope.traditional || self.q_norm.eps_f32() != self.k_norm.eps_f32() {
+        if self.q_norm.eps_f32() != self.k_norm.eps_f32() {
             return None;
+        }
+        if self.rope.traditional {
+            return crate::kernels::attention::qk_norm_rope_offsets_ext(
+                queries,
+                keys,
+                self.q_norm.weight(),
+                self.k_norm.weight(),
+                offsets,
+                self.q_norm.eps_f32(),
+                self.rope.base,
+                self.rope.scale,
+                self.rope.dims,
+                true,
+            )
+            .ok()
+            .flatten();
         }
         crate::kernels::attention::qk_norm_rope_offsets(
             queries,

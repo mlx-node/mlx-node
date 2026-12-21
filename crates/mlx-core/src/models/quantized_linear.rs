@@ -8176,6 +8176,11 @@ impl QuantizedLinear {
         matches!(self.fp8_dequant_weight, Some(PlainFp8Weight::Transposed(_)))
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn get_bias(&self) -> Option<&MxArray> {
+        self.bias.as_ref()
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn get_bias(&self) -> Option<&MxArray> {

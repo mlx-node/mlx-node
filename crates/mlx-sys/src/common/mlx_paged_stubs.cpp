@@ -254,6 +254,36 @@ bool mlx_paged_prefill_attention_forward(
   return false;
 }
 
+bool mlx_paged_prefill_attention_forward_with_window(
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    mlx_array*,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    uint8_t,
+    bool,
+    float,
+    mlx_array** out_attention,
+    mlx_array** out_workspace) {
+  if (out_attention) {
+    *out_attention = nullptr;
+  }
+  if (out_workspace) {
+    *out_workspace = nullptr;
+  }
+  return false;
+}
+
 bool mlx_paged_prefill_mpp_builds() { return false; }
 
 bool mlx_inkling2_paged_attention_forward(

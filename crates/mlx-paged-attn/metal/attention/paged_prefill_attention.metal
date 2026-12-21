@@ -54,6 +54,7 @@ struct PagedPrefillParams {
   uint max_splits;
   uint block_size;
   uint kv_heads;
+  uint sliding_window;
 };
 
 // Mirrored by the host's PagedPrefillGateParams (mlx_paged_dispatch.cpp).
@@ -161,6 +162,21 @@ inline uint paged_prefill_pages(uint visible_tokens) {
 
 inline uint paged_prefill_pages_per_split(uint pages, uint splits) {
   return (pages + splits - 1) / splits;
+}
+
+// Active 32-token page range [first_page, last_page_excl) for a tile starting
+// at `first_pos` with `visible_tokens` visible history tokens.
+// When `sliding_window == 0`, `first_page == 0` (full causal history).
+inline void paged_prefill_active_page_range(uint first_pos, uint visible_tokens,
+                                            uint sliding_window,
+                                            thread uint &first_page,
+                                            thread uint &last_page_excl) {
+  const uint tile_min_k =
+      (sliding_window > 0u && first_pos + 1u > sliding_window)
+          ? (first_pos + 1u - sliding_window)
+          : 0u;
+  first_page = tile_min_k / PAGED_PREFILL_PAGE_TOKENS;
+  last_page_excl = paged_prefill_pages(visible_tokens);
 }
 
 // Splash int8_activations.h, the int8-activation rule:
@@ -275,7 +291,8 @@ inline void paged_prefill_page_softmax(
     device const int *table, device const float *key_scales,
     device const float *value_scales, constant PagedPrefillParams &params,
     uint kv_head, uint token_start, uint visible_tokens, uint visible_blocks,
-    uint committed_tokens, uint active_rows, uint thread_index) {
+    uint first_active_block, uint committed_tokens, uint active_rows,
+    uint thread_index) {
   constexpr uint N = PAGED_PREFILL_PAGE_TOKENS;
   constexpr uint FusedRows = Rows * Group;
   constexpr uint TokensPerLane = 8;
@@ -289,10 +306,14 @@ inline void paged_prefill_page_softmax(
   const uint column = thread_index % LanesPerRow * TokensPerLane;
   const uint token = token_start + column;
   uint limit = 0u;
+  uint row_lower = 0u;
   if constexpr (Masked) {
     const uint query_row = fused_row / Group;
     const uint causal_end = committed_tokens + min(query_row, active_rows - 1) + 1;
     limit = min(visible_tokens, causal_end);
+    row_lower = (params.sliding_window > 0u && causal_end > params.sliding_window)
+                    ? (causal_end - params.sliding_window)
+                    : 0u;
   }
   device const float4 *key_scales4 = nullptr;
   device const float4 *value_scales4 = nullptr;
@@ -303,8 +324,8 @@ inline void paged_prefill_page_softmax(
     const uint block_size = params.block_size;
     uint logical = token / block_size;
     if constexpr (Masked) {
-      if (logical >= visible_blocks)
-        logical = token_start / block_size;
+      if (logical < first_active_block || logical >= visible_blocks)
+        logical = max(token_start / block_size, first_active_block);
     }
     const ulong slot =
         (ulong(uint(table[logical])) * params.kv_heads + kv_head) * block_size +
@@ -330,7 +351,8 @@ inline void paged_prefill_page_softmax(
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
     if constexpr (Masked) {
-      score[j] = token + j < limit ? score[j] : -INFINITY;
+      const bool seen = (token + j >= row_lower) && (token + j < limit);
+      score[j] = seen ? score[j] : -INFINITY;
     }
     local_max = max(local_max, score[j]);
   }
@@ -343,7 +365,8 @@ inline void paged_prefill_page_softmax(
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
     if constexpr (Masked) {
-      probability[j] = token + j < limit ? fast::exp(score[j] - next_max) : 0.0f;
+      const bool seen = (token + j >= row_lower) && (token + j < limit);
+      probability[j] = seen ? fast::exp(score[j] - next_max) : 0.0f;
     } else {
       probability[j] = fast::exp(score[j] - next_max);
     }
@@ -352,11 +375,13 @@ inline void paged_prefill_page_softmax(
   local_sum += simd_shuffle_xor(local_sum, 1);
   local_sum += simd_shuffle_xor(local_sum, 2);
   if (column == 0) {
-    const float scale = next_max == -INFINITY || next_max == previous_max
+    const float prev_sum = row_sum[fused_row];
+    const float scale = next_max == -INFINITY || prev_sum == 0.0f ||
+                            next_max == previous_max
                             ? 1.0f
                             : fast::exp(previous_max - next_max);
     previous_scale[fused_row] = scale;
-    row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
+    row_sum[fused_row] = prev_sum * scale + local_sum;
     row_max[fused_row] = next_max;
     if (scale != 1.0f)
       atomic_store_explicit(rescale, 1u, memory_order_relaxed);
@@ -369,14 +394,16 @@ inline void paged_prefill_page_softmax(
       low_scales = value_scales4[0];
       high_scales = value_scales4[1];
     }
-    low = float4(token + 0 < limit ? probability[0] * low_scales.x : 0.0f,
-                 token + 1 < limit ? probability[1] * low_scales.y : 0.0f,
-                 token + 2 < limit ? probability[2] * low_scales.z : 0.0f,
-                 token + 3 < limit ? probability[3] * low_scales.w : 0.0f);
-    high = float4(token + 4 < limit ? probability[4] * high_scales.x : 0.0f,
-                  token + 5 < limit ? probability[5] * high_scales.y : 0.0f,
-                  token + 6 < limit ? probability[6] * high_scales.z : 0.0f,
-                  token + 7 < limit ? probability[7] * high_scales.w : 0.0f);
+    low = float4(
+        (token + 0 >= row_lower && token + 0 < limit) ? probability[0] * low_scales.x : 0.0f,
+        (token + 1 >= row_lower && token + 1 < limit) ? probability[1] * low_scales.y : 0.0f,
+        (token + 2 >= row_lower && token + 2 < limit) ? probability[2] * low_scales.z : 0.0f,
+        (token + 3 >= row_lower && token + 3 < limit) ? probability[3] * low_scales.w : 0.0f);
+    high = float4(
+        (token + 4 >= row_lower && token + 4 < limit) ? probability[4] * high_scales.x : 0.0f,
+        (token + 5 >= row_lower && token + 5 < limit) ? probability[5] * high_scales.y : 0.0f,
+        (token + 6 >= row_lower && token + 6 < limit) ? probability[6] * high_scales.z : 0.0f,
+        (token + 7 >= row_lower && token + 7 < limit) ? probability[7] * high_scales.w : 0.0f);
   } else {
     low = float4(probability[0], probability[1], probability[2], probability[3]);
     high = float4(probability[4], probability[5], probability[6], probability[7]);
@@ -435,10 +462,22 @@ inline void paged_prefill_page_loop(
   const uint visible_tokens = committed_tokens + active_rows;
   const uint visible_blocks =
       KeysTokenMajor ? 0u : (visible_tokens + block_size - 1) / block_size;
-  const uint pages = paged_prefill_pages(visible_tokens);
-  const uint per_split = paged_prefill_pages_per_split(pages, splits);
-  const uint page_begin = split * per_split;
-  if (page_begin >= pages) {
+  const uint tile_min_k =
+      (params.sliding_window > 0u && committed_tokens + 1u > params.sliding_window)
+          ? (committed_tokens + 1u - params.sliding_window)
+          : 0u;
+  const uint first_active_block = KeysTokenMajor ? 0u : (tile_min_k / block_size);
+  uint first_page = 0u;
+  uint last_page_excl = 0u;
+  paged_prefill_active_page_range(committed_tokens, visible_tokens,
+                                  params.sliding_window, first_page,
+                                  last_page_excl);
+  const uint active_pages =
+      last_page_excl > first_page ? (last_page_excl - first_page) : 0u;
+  const uint per_split =
+      active_pages > 0u ? paged_prefill_pages_per_split(active_pages, splits) : 0u;
+  const uint page_begin = first_page + split * per_split;
+  if (active_pages == 0u || page_begin >= last_page_excl) {
     if (splits == 1u) {
       const uint query_heads = kv_heads * Group;
       const uint total_elems = active_rows * Group * HeadDim;
@@ -452,7 +491,12 @@ inline void paged_prefill_page_loop(
     }
     return;
   }
-  const uint page_end = min(pages, page_begin + per_split);
+  const uint page_end = min(last_page_excl, page_begin + per_split);
+  const uint whole_min_k =
+      (params.sliding_window > 0u && visible_tokens > params.sliding_window)
+          ? (visible_tokens - params.sliding_window)
+          : 0u;
+  const uint whole_begin = (whole_min_k + N - 1u) / N;
   const uint whole_end = committed_tokens / N;
   static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
@@ -522,7 +566,7 @@ inline void paged_prefill_page_loop(
       // contiguous in the pool, vector v = chunk * block_size + token.
       for (uint j = 0; j < blocks_per_page; ++j) {
         const uint logical = page * blocks_per_page + j;
-        if (logical < visible_blocks) {
+        if (logical >= first_active_block && logical < visible_blocks) {
           device const uint4 *source = reinterpret_cast<device const uint4 *>(
               key_pool + (ulong(uint(table[logical])) * kv_heads + kv_head) * D * block_size);
           for (uint v = thread_index; v < vectors; v += PAGED_PREFILL_THREADS)
@@ -544,7 +588,7 @@ inline void paged_prefill_page_loop(
     if (thread_index == 0)
       atomic_store_explicit(rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (page < whole_end) {
+    if (page >= whole_begin && page < whole_end) {
       paged_prefill_page_softmax<Group, Rows, HeadDim, Quantized, Score,
                                  KeysTokenMajor, false>(
           page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale,
@@ -552,7 +596,8 @@ inline void paged_prefill_page_loop(
           KeysTokenMajor ? (key_scales + ktm_first) : key_scales,
           KeysTokenMajor ? (value_scales + ktm_first) : value_scales,
           params, kv_head, token_start, visible_tokens,
-          visible_blocks, committed_tokens, active_rows, thread_index);
+          visible_blocks, first_active_block, committed_tokens, active_rows,
+          thread_index);
     } else {
       paged_prefill_page_softmax<Group, Rows, HeadDim, Quantized, Score,
                                  KeysTokenMajor, true>(
@@ -561,7 +606,8 @@ inline void paged_prefill_page_loop(
           KeysTokenMajor ? (key_scales + ktm_first) : key_scales,
           KeysTokenMajor ? (value_scales + ktm_first) : value_scales,
           params, kv_head, token_start, visible_tokens,
-          visible_blocks, committed_tokens, active_rows, thread_index);
+          visible_blocks, first_active_block, committed_tokens, active_rows,
+          thread_index);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (atomic_load_explicit(rescale, memory_order_relaxed)) {
@@ -582,7 +628,7 @@ inline void paged_prefill_page_loop(
       for (uint step = 0; step < N / Half; ++step) {
         const uint first = token_start + step * Half;
         const uint logical = first / block_size;
-        if (logical >= visible_blocks)
+        if (logical < first_active_block || logical >= visible_blocks)
           continue;
         device CacheElement *values =
             value_pool + (ulong(uint(table[logical])) * kv_heads + kv_head) * D * block_size +
@@ -681,6 +727,7 @@ inline void paged_prefill_combine_splits(
   }
   const uint lane = thread_index % 32, sg = thread_index / 32;
   const ulong stat = ((head_slot + thread_index) * M + fused_row) * 2;
+  const float sum_val = thread_index < written ? statistics[stat + 1] : 0.0f;
   const float maximum = thread_index < written ? statistics[stat] : -INFINITY;
   const float group_maximum = simd_max(maximum);
   if (lane == 0)
@@ -688,7 +735,8 @@ inline void paged_prefill_combine_splits(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float row_maximum = simd_max(lane < D / 32 ? group_values[lane] : -INFINITY);
   if (thread_index < written)
-    weights[thread_index] = fast::exp(maximum - row_maximum);
+    weights[thread_index] =
+        (sum_val == 0.0f) ? 0.0f : fast::exp(maximum - row_maximum);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float numerator = 0.0f, denominator = 0.0f;
   // Keep both accumulations in the original split order. A parallel sum of
@@ -744,9 +792,20 @@ inline void paged_prefill_reduce_phase(
     row_output[thread_index] = bfloat(0.0f);
     return;
   }
-  const uint pages = paged_prefill_pages(tile.first_position + tile.active_rows);
-  const uint per_split = paged_prefill_pages_per_split(pages, tile.splits);
-  const uint written = (pages + per_split - 1) / per_split;
+  uint first_page = 0u;
+  uint last_page_excl = 0u;
+  paged_prefill_active_page_range(tile.first_position,
+                                  tile.first_position + tile.active_rows,
+                                  params.sliding_window, first_page,
+                                  last_page_excl);
+  const uint active_pages =
+      last_page_excl > first_page ? (last_page_excl - first_page) : 0u;
+  if (active_pages == 0u) {
+    row_output[thread_index] = bfloat(0.0f);
+    return;
+  }
+  const uint per_split = paged_prefill_pages_per_split(active_pages, tile.splits);
+  const uint written = (active_pages + per_split - 1u) / per_split;
   paged_prefill_combine_splits<Group, PartRows, HeadDim>(
       partials, statistics, row_output, row_gate, has_gate, tile.active_rows,
       written, tile.first_slot, fused_row % PartM, thread_index, weights,

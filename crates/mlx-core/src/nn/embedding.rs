@@ -36,6 +36,10 @@ struct QuantizedEmbeddingBackend {
     /// Optional target dtype after dequantizing gathered rows (e.g. cast
     /// FP16-scale symmetric Q8_0 embeddings to BF16).
     output_dtype: Option<DType>,
+    /// Optional per-tensor scalar `[1]` F32 outer scale (e.g. ModelOpt NVFP4
+    /// `weight_scale_2`), multiplied in FP32 after dequantize / matmul. `None`
+    /// keeps the existing path 100% zero-overhead.
+    outer_scale: Option<MxArray>,
 }
 
 #[inline]
@@ -217,7 +221,21 @@ impl Embedding {
                     q.bits,
                     &q.mode,
                 )?;
-                if let Some(target_dt) = q.output_dtype
+                if let Some(ref outer) = q.outer_scale {
+                    let orig_dt = g.dtype()?;
+                    let g_f32 = if orig_dt == DType::Float32 {
+                        g
+                    } else {
+                        g.astype(DType::Float32)?
+                    };
+                    let scaled = g_f32.mul(outer)?;
+                    let target_dt = q.output_dtype.unwrap_or(orig_dt);
+                    g = if target_dt == DType::Float32 {
+                        scaled
+                    } else {
+                        scaled.astype(target_dt)?
+                    };
+                } else if let Some(target_dt) = q.output_dtype
                     && g.dtype()? != target_dt
                 {
                     g = g.astype(target_dt)?;
@@ -355,9 +373,17 @@ impl Embedding {
                 .biases
                 .as_ref()
                 .map_or(std::ptr::null_mut(), |b| b.as_raw_ptr());
+            let input_dtype = x.dtype()?;
+            let x_f32_owned;
+            let x_qmm = if q.outer_scale.is_some() && input_dtype == DType::Float16 {
+                x_f32_owned = x.astype(DType::Float32)?;
+                &x_f32_owned
+            } else {
+                x
+            };
             let handle = unsafe {
                 sys::mlx_quantized_matmul(
-                    x.as_raw_ptr(),
+                    x_qmm.as_raw_ptr(),
                     q.weight.as_raw_ptr(),
                     q.scales.as_raw_ptr(),
                     biases_ptr,
@@ -367,7 +393,19 @@ impl Embedding {
                     mode_c.as_ptr(),
                 )
             };
-            return MxArray::from_handle(handle, "embedding_as_linear");
+            let mut out = MxArray::from_handle(handle, "embedding_as_linear")?;
+            if let Some(ref outer) = q.outer_scale {
+                let out_f32 = if out.dtype()? == DType::Float32 {
+                    out
+                } else {
+                    out.astype(DType::Float32)?
+                };
+                out = out_f32.mul(outer)?;
+                if out.dtype()? != input_dtype {
+                    out = out.astype(input_dtype)?;
+                }
+            }
+            return Ok(out);
         }
         // Dense path: x @ weight^T (equivalent to the prior tied-head matmul).
         let weight_t = self.weight.transpose(Some(&[1, 0]))?;
@@ -502,6 +540,9 @@ impl Embedding {
             if let Some(ref b) = q.biases {
                 arrays.push(b.clone());
             }
+            if let Some(ref os) = q.outer_scale {
+                arrays.push(os.clone());
+            }
         } else if let Some(ref sh) = self.sharded {
             arrays.extend(sh.shards.iter().cloned());
         } else {
@@ -593,6 +634,7 @@ impl Embedding {
             bits,
             mode: mode.to_string(),
             output_dtype: None,
+            outer_scale: None,
         });
         self.is_quantized_flag = true;
         // Drop the full-shape `[vocab, hidden]` dense `weight` graph allocated by
@@ -628,6 +670,45 @@ impl Embedding {
         if let Some(ref mut q) = self.quantized_packed {
             q.output_dtype = Some(dtype);
         }
+    }
+
+    /// Attach a per-tensor scalar outer scale (e.g. ModelOpt NVFP4
+    /// `weight_scale_2`) to a packed-quantized embedding. Multiplies
+    /// dequantized gathered rows (and `as_linear` outputs) in FP32 before
+    /// casting to the target output dtype.
+    pub fn with_outer_scale(mut self, outer_scale: MxArray) -> Result<Self> {
+        self.set_outer_scale(outer_scale)?;
+        Ok(self)
+    }
+
+    /// Set a per-tensor scalar outer scale on a packed-quantized embedding.
+    pub fn set_outer_scale(&mut self, outer_scale: MxArray) -> Result<()> {
+        let Some(ref mut q) = self.quantized_packed else {
+            return Err(Error::from_reason(
+                "Embedding::set_outer_scale requires a packed-quantized embedding backend",
+            ));
+        };
+        let outer_f32 = if outer_scale.dtype()? == DType::Float32 {
+            outer_scale
+        } else {
+            outer_scale.astype(DType::Float32)?
+        };
+        if outer_f32.size()? != 1 {
+            return Err(Error::from_reason(format!(
+                "Embedding outer_scale must be a scalar, got shape {:?}",
+                outer_f32.shape()?.as_ref()
+            )));
+        }
+        q.outer_scale = Some(outer_f32.reshape(&[1])?);
+        Ok(())
+    }
+
+    /// Optional per-tensor scalar `[1]` F32 outer scale attached to a
+    /// packed-quantized embedding.
+    pub fn outer_scale(&self) -> Option<&MxArray> {
+        self.quantized_packed
+            .as_ref()
+            .and_then(|q| q.outer_scale.as_ref())
     }
 
     /// Install a zero-copy read-only mmap GGUF Q8_0 embedding table (`34 B` per
@@ -711,6 +792,9 @@ impl Embedding {
             if let Some(ref mut b) = q.biases {
                 promoted += b.promote_cuda_device()?;
             }
+            if let Some(ref mut os) = q.outer_scale {
+                promoted += os.promote_cuda_device()?;
+            }
         } else if let Some(ref mut sh) = self.sharded {
             for shard in &mut sh.shards {
                 promoted += shard.promote_cuda_device()?;
@@ -755,7 +839,21 @@ impl Embedding {
                     q.bits,
                     &q.mode,
                 )?;
-                if let Some(target_dt) = q.output_dtype
+                if let Some(ref outer) = q.outer_scale {
+                    let orig_dt = w.dtype()?;
+                    let w_f32 = if orig_dt == DType::Float32 {
+                        w
+                    } else {
+                        w.astype(DType::Float32)?
+                    };
+                    let scaled = w_f32.mul(outer)?;
+                    let target_dt = q.output_dtype.unwrap_or(orig_dt);
+                    w = if target_dt == DType::Float32 {
+                        scaled
+                    } else {
+                        scaled.astype(target_dt)?
+                    };
+                } else if let Some(target_dt) = q.output_dtype
                     && w.dtype()? != target_dt
                 {
                     w = w.astype(target_dt)?;
@@ -803,6 +901,9 @@ impl Embedding {
             return None;
         }
         if let Some(ref q) = self.quantized_packed {
+            if q.outer_scale.is_some() {
+                return None;
+            }
             return Some(EmbeddingRawView::QuantizedPacked {
                 weight: &q.weight,
                 scales: &q.scales,
@@ -855,6 +956,7 @@ impl Clone for Embedding {
                     bits: q.bits,
                     mode: q.mode.clone(),
                     output_dtype: q.output_dtype,
+                    outer_scale: q.outer_scale.clone(),
                 }),
             sharded: self.sharded.clone(),
             gguf_q8_0_mmap: self.gguf_q8_0_mmap.clone(),
@@ -955,7 +1057,7 @@ fn forward_sharded(sh: &ShardedEmbedding, indices: &MxArray) -> Result<MxArray> 
 
 /// Dequantize a tensor using MLX's dequantize op, threading the quant `mode`.
 #[cfg(not(feature = "test-hooks"))]
-fn dequantize(
+pub(crate) fn dequantize(
     weight: &MxArray,
     scales: &MxArray,
     biases: Option<&MxArray>,

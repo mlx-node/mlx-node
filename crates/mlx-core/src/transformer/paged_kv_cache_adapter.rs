@@ -9230,13 +9230,6 @@ impl PagedKVCacheAdapter {
         pass: mlx_paged_attn::prefill_plan::Pass,
         scale: f32,
     ) -> Result<MxArray, String> {
-        if self.sliding_window != 0 {
-            return Err(format!(
-                "paged_prefill_attention: refusing a sliding group (sliding_window = {}); \
-                 the kernel attends every visible page",
-                self.sliding_window
-            ));
-        }
         if (layer_idx as usize) >= self.layer_kv_pool.num_layers() {
             return Err(format!(
                 "paged_prefill_attention: layer_idx {layer_idx} out of range (num_layers = {})",
@@ -9339,7 +9332,12 @@ impl PagedKVCacheAdapter {
             k_scale,
             v_scale,
         } = self.native_pool_arrays_for_layer(layer_idx)?;
-        let splits = prefill_plan::splits(pass, rows, committed, device_pages_per_split());
+        let effective_history = if self.sliding_window > 0 {
+            committed.min(self.sliding_window)
+        } else {
+            committed
+        };
+        let splits = prefill_plan::splits(pass, rows, effective_history, device_pages_per_split());
         let bound = prefill_plan::workspace_bound_floats(pass, query_heads, head_size);
         let workspace = match self.prefill_workspace.take() {
             Some(held) if held.size().map_err(|e| e.to_string())? >= bound => held,
@@ -9349,7 +9347,7 @@ impl PagedKVCacheAdapter {
         let mut attention = std::ptr::null_mut();
         let mut workspace_out = std::ptr::null_mut();
         let ok = unsafe {
-            mlx_sys::mlx_paged_prefill_attention_forward(
+            mlx_sys::mlx_paged_prefill_attention_forward_with_window(
                 queries.as_raw_ptr(),
                 k_pool.as_raw_ptr(),
                 v_pool.as_raw_ptr(),
@@ -9364,6 +9362,7 @@ impl PagedKVCacheAdapter {
                 query_heads as i32,
                 num_kv_heads as i32,
                 head_size as i32,
+                self.sliding_window as i32,
                 kv_dtype_raw,
                 int8_queries,
                 scale,
@@ -10898,6 +10897,14 @@ impl PagedKVCacheAdapter {
         Ok(released)
     }
 
+    /// Clear the one-shot cold-restore suppressor armed by
+    /// [`Self::release_request_and_purge_prefix_cache`]. Used when restoring a
+    /// held state tier after load-time warmup (`reset=1`) so the scratch warmup
+    /// reset never suppresses the first real post-load SSD restore.
+    pub(crate) fn clear_suppress_cold_restore_once(&mut self) {
+        self.suppress_cold_restore_once = false;
+    }
+
     fn record_gpu_sync_fault(&mut self) {
         self.gpu_sync_faulted = true;
         self.gpu_sync_fault_epoch = self.gpu_sync_fault_epoch.wrapping_add(1);
@@ -11866,6 +11873,11 @@ impl PagedKVCacheAdapter {
     #[doc(hidden)]
     pub fn paged_operand_dtype(&self) -> Option<DType> {
         metal_io_dtype(self.layer_kv_pool.cache_dtype()).ok()
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    pub(crate) fn cache_dtype(&self) -> mlx_paged_attn::metal::MetalDtype {
+        self.layer_kv_pool.cache_dtype()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

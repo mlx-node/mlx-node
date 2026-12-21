@@ -244,6 +244,7 @@ impl DFlash2Model {
                     arr_ready(q.get_weight())
                         && arr_ready(q.get_scales())
                         && q.get_biases().is_none_or(arr_ready)
+                        && q.outer_scale().is_none_or(arr_ready)
                 }
                 LinearProj::Standard(lin) => {
                     arr_ready(&lin.get_weight()) && lin.get_bias().as_ref().is_none_or(arr_ready)

@@ -83,7 +83,10 @@ pub use loader::{
     dense_linear, draft_linear, expected_tensor_shapes, quantize_draft_weight,
     validate_tensor_inventory,
 };
-pub use loader::{dflash2_file_bytes, dflash2_resident_bytes, load_dflash2, read_dflash2_config};
+pub use loader::{
+    dflash2_file_bytes, dflash2_resident_bytes, load_dflash2, load_dflash2_from_gguf_params,
+    read_dflash2_config,
+};
 #[cfg(not(feature = "test-hooks"))]
 use selector::CandidateSelector;
 #[cfg(feature = "test-hooks")]
@@ -453,6 +456,26 @@ pub struct DFlash2Model {
 }
 
 impl DFlash2Model {
+    /// Whether the draft attention layers apply GGUF interleaved RoPE
+    /// (`traditional = true`) rather than HF split-half RoPE (`false`).
+    pub fn traditional_rope(&self) -> bool {
+        self.layers
+            .first()
+            .is_some_and(|layer| layer.attention.traditional_rope())
+    }
+
+    /// Configure whether the draft attention layers use GGUF interleaved RoPE
+    /// (`traditional = true`) or HF split-half RoPE (`false`), invalidating
+    /// any previously compiled draft graphs.
+    pub fn set_traditional_rope(&mut self, traditional: bool) {
+        if self.traditional_rope() != traditional {
+            self.invalidate_compiled();
+        }
+        for layer in &mut self.layers {
+            layer.attention.rope.traditional = traditional;
+        }
+    }
+
     /// Dense CUDA uses the same compiled whole-block draft as the supported
     /// MoE profile. Metal retains the captured dense policy unchanged.
     #[cfg(not(feature = "test-hooks"))]
@@ -776,6 +799,9 @@ impl DFlash2Model {
                     push_array_bytes(&mut components, b"fc.biases", biases)?;
                 } else {
                     components.push(vec![0u8]);
+                }
+                if let Some(outer) = q.outer_scale() {
+                    push_array_bytes(&mut components, b"fc.outer_scale", outer)?;
                 }
             }
             LinearProj::Standard(lin) => {

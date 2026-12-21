@@ -33,6 +33,10 @@ const char* kStackedGateBiasBody =
 #include "metal/common/stacked_gate_bias.metal.inc"
     ;
 
+const char* kPostNormAddPreNormBody =
+#include "metal/common/post_norm_add_pre_norm.metal.inc"
+    ;
+
 bool metal_gpu_active() {
   return mlx::core::metal::is_available() &&
       mlx::core::default_device().type == mlx::core::Device::gpu;
@@ -184,6 +188,23 @@ mlx::core::fast::CustomKernelFunction& stacked_gate_bias_kernel() {
         {"stacked", "bias", "inter", "rows"},
         {"out"},
         kStackedGateBiasBody,
+        "",
+        /*ensure_row_contiguous=*/true,
+        /*atomic_outputs=*/false);
+  }
+  return kernel.value();
+}
+
+mlx::core::fast::CustomKernelFunction& post_norm_add_pre_norm_kernel() {
+  static std::mutex mtx;
+  static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (!kernel.has_value()) {
+    kernel = mlx::core::fast::metal_kernel(
+        "mlx_node_post_norm_add_pre_norm",
+        {"x", "delta", "w_post", "w_pre", "eps_post", "eps_pre"},
+        {"h_out", "normed"},
+        kPostNormAddPreNormBody,
         "",
         /*ensure_row_contiguous=*/true,
         /*atomic_outputs=*/false);
@@ -629,6 +650,37 @@ std::optional<mlx::core::array> stacked_gate_bias_metal(
       std::nullopt, false, default_stream(Device::gpu));
   return std::move(outs[0]);
 }
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_metal(const mlx::core::array& x,
+                                   const mlx::core::array& delta,
+                                   const mlx::core::array& w_post,
+                                   const mlx::core::array& w_pre,
+                                   float eps_post,
+                                   float eps_pre,
+                                   int rows,
+                                   int axis) {
+  using namespace mlx::core;
+  if (!metal_gpu_active()) {
+    return std::nullopt;
+  }
+  const auto dt = x.dtype();
+  if (!is_supported_float_dtype(dt) || rows < 1 || rows > 65535 || axis < 1) {
+    return std::nullopt;
+  }
+  constexpr int n_reads = 8;
+  const int lsize = axis <= 8192
+      ? ((axis + n_reads - 1) / n_reads + 31) / 32 * 32
+      : 1024;
+  auto outs = post_norm_add_pre_norm_kernel()(
+      {x, delta, w_post, w_pre, array(eps_post, float32),
+       array(eps_pre, float32)},
+      {x.shape(), x.shape()}, {dt, dt},
+      {lsize, rows, 1}, {lsize, 1, 1},
+      {{"T", dt}, {"AXIS", axis}},
+      std::nullopt, false, default_stream(Device::gpu));
+  return std::make_pair(std::move(outs[0]), std::move(outs[1]));
+}
 #else
 std::optional<std::pair<mlx::core::array, mlx::core::array>>
 fused_add_rmsnorm_metal(const mlx::core::array&,
@@ -713,6 +765,18 @@ std::optional<mlx::core::array> stacked_gate_bias_metal(
     const mlx::core::array&,
     const mlx::core::array*,
     bool) {
+  return std::nullopt;
+}
+
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_post_norm_add_pre_norm_metal(const mlx::core::array&,
+                                   const mlx::core::array&,
+                                   const mlx::core::array&,
+                                   const mlx::core::array&,
+                                   float,
+                                   float,
+                                   int,
+                                   int) {
   return std::nullopt;
 }
 #endif

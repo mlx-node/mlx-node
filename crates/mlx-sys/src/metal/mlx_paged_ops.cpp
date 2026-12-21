@@ -2197,6 +2197,7 @@ void validate_paged_prefill_inputs(
     int num_q_heads,
     int num_kv_heads,
     int head_size,
+    int sliding_window,
     KvDtype kv_dtype,
     bool int8_queries,
     const char* op_name) {
@@ -2251,6 +2252,9 @@ void validate_paged_prefill_inputs(
   }
   if (committed_tokens < 0) {
     prefill_reject(op_name, "committed_tokens must be >= 0");
+  }
+  if (sliding_window < 0) {
+    prefill_reject(op_name, "sliding_window must be >= 0");
   }
   const Shape staged{num_kv_heads, paged_prefill_stride(rows), group, head_size};
   if (q_staged.dtype() != mlx::core::bfloat16 || q_staged.shape() != staged) {
@@ -2329,7 +2333,7 @@ void PagedPrefillAttention::eval_gpu(
   validate_paged_prefill_inputs(
       q_staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
       committed_tokens_, rows_, splits_, max_splits_, block_size_, num_q_heads_,
-      num_kv_heads_, head_size_, kv_dtype_, int8_queries_,
+      num_kv_heads_, head_size_, sliding_window_, kv_dtype_, int8_queries_,
       "PagedPrefillAttention::eval_gpu");
 
   // The kernel reads table entries [0, ceil((committed + rows) / block_size))
@@ -2365,7 +2369,8 @@ void PagedPrefillAttention::eval_gpu(
       static_cast<uint32_t>(splits_),
       static_cast<uint32_t>(max_splits_),
       static_cast<uint32_t>(block_size_),
-      static_cast<uint32_t>(num_kv_heads_)};
+      static_cast<uint32_t>(num_kv_heads_),
+      static_cast<uint32_t>(sliding_window_)};
   mlx::core::fast::paged::dispatch_paged_prefill_attention(
       encoder,
       d,
@@ -2407,7 +2412,8 @@ bool PagedPrefillAttention::is_equivalent(const Primitive& other) const {
       splits_ == o.splits_ && max_splits_ == o.max_splits_ &&
       block_size_ == o.block_size_ && num_q_heads_ == o.num_q_heads_ &&
       num_kv_heads_ == o.num_kv_heads_ && head_size_ == o.head_size_ &&
-      kv_dtype_ == o.kv_dtype_ && int8_queries_ == o.int8_queries_;
+      kv_dtype_ == o.kv_dtype_ && int8_queries_ == o.int8_queries_ &&
+      sliding_window_ == o.sliding_window_;
 }
 
 void PagedQueryCodes::eval_gpu(
@@ -2504,7 +2510,8 @@ std::array<array, 2> paged_prefill_attention(
     KvDtype kv_dtype,
     bool int8_queries,
     float scale,
-    StreamOrDevice s_) {
+    StreamOrDevice s_,
+    int sliding_window) {
   const char* op_name = "paged_prefill_attention";
   auto s = to_stream(s_);
   if (q.ndim() != 3 || q.shape(1) != num_q_heads || q.shape(2) != head_size) {
@@ -2533,7 +2540,7 @@ std::array<array, 2> paged_prefill_attention(
   validate_paged_prefill_inputs(
       staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
       committed_tokens, rows, splits, max_splits, block_size, num_q_heads,
-      num_kv_heads, head_size, kv_dtype, int8_queries, op_name);
+      num_kv_heads, head_size, sliding_window, kv_dtype, int8_queries, op_name);
 
   auto fallback = [](std::vector<array>) -> std::vector<array> {
     throw std::runtime_error(
@@ -2541,7 +2548,8 @@ std::array<array, 2> paged_prefill_attention(
   };
   auto primitive = std::make_shared<PagedPrefillAttention>(
       s, std::move(fallback), committed_tokens, rows, splits, max_splits,
-      block_size, num_q_heads, num_kv_heads, head_size, kv_dtype, int8_queries);
+      block_size, num_q_heads, num_kv_heads, head_size, kv_dtype, int8_queries,
+      sliding_window);
   auto results = array::make_arrays(
       {Shape{rows, num_q_heads, head_size}, workspace.shape()},
       {mlx::core::bfloat16, mlx::core::float32},
@@ -2573,6 +2581,7 @@ uint32_t validate_paged_prefill_gated_inputs(
     int num_q_heads,
     int num_kv_heads,
     int head_size,
+    int sliding_window,
     KvDtype kv_dtype,
     bool int8_queries,
     int q_row_offset,
@@ -2617,6 +2626,9 @@ uint32_t validate_paged_prefill_gated_inputs(
   }
   if (committed_tokens < 0) {
     prefill_reject(op_name, "committed_tokens must be >= 0");
+  }
+  if (sliding_window < 0) {
+    prefill_reject(op_name, "sliding_window must be >= 0");
   }
   if (q_staged.dtype() != mlx::core::bfloat16 || q_staged.ndim() != 4 ||
       q_staged.shape(0) != num_kv_heads || q_staged.shape(2) != group ||
@@ -2715,7 +2727,8 @@ class PagedPrefillAttentionGated : public Custom {
       KvDtype kv_dtype,
       bool int8_queries,
       int q_row_offset,
-      bool has_gate)
+      bool has_gate,
+      int sliding_window = 0)
       : Custom(stream, std::move(fallback)),
         committed_tokens_(committed_tokens),
         rows_(rows),
@@ -2728,7 +2741,8 @@ class PagedPrefillAttentionGated : public Custom {
         kv_dtype_(kv_dtype),
         int8_queries_(int8_queries),
         q_row_offset_(q_row_offset),
-        has_gate_(has_gate) {}
+        has_gate_(has_gate),
+        sliding_window_(sliding_window) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("PagedPrefillAttentionGated CPU NYI");
@@ -2753,8 +2767,8 @@ class PagedPrefillAttentionGated : public Custom {
     const uint32_t gate_row_stride = validate_paged_prefill_gated_inputs(
         q_staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
         gate, committed_tokens_, rows_, splits_, max_splits_, block_size_,
-        num_q_heads_, num_kv_heads_, head_size_, kv_dtype_, int8_queries_,
-        q_row_offset_, /*in_eval_gpu=*/true,
+        num_q_heads_, num_kv_heads_, head_size_, sliding_window_, kv_dtype_,
+        int8_queries_, q_row_offset_, /*in_eval_gpu=*/true,
         "PagedPrefillAttentionGated::eval_gpu");
 
     const int32_t* table = block_table.data<int32_t>();
@@ -2790,7 +2804,8 @@ class PagedPrefillAttentionGated : public Custom {
         static_cast<uint32_t>(splits_),
         static_cast<uint32_t>(max_splits_),
         static_cast<uint32_t>(block_size_),
-        static_cast<uint32_t>(num_kv_heads_)};
+        static_cast<uint32_t>(num_kv_heads_),
+        static_cast<uint32_t>(sliding_window_)};
     mlx::core::fast::paged::dispatch_paged_prefill_attention_gated(
         encoder,
         d,
@@ -2836,7 +2851,8 @@ class PagedPrefillAttentionGated : public Custom {
         block_size_ == o.block_size_ && num_q_heads_ == o.num_q_heads_ &&
         num_kv_heads_ == o.num_kv_heads_ && head_size_ == o.head_size_ &&
         kv_dtype_ == o.kv_dtype_ && int8_queries_ == o.int8_queries_ &&
-        q_row_offset_ == o.q_row_offset_ && has_gate_ == o.has_gate_;
+        q_row_offset_ == o.q_row_offset_ && has_gate_ == o.has_gate_ &&
+        sliding_window_ == o.sliding_window_;
   }
 
   DEFINE_NAME(PagedPrefillAttentionGated);
@@ -2855,7 +2871,8 @@ class PagedPrefillAttentionGated : public Custom {
         static_cast<uint8_t>(kv_dtype_),
         int8_queries_,
         q_row_offset_,
-        has_gate_);
+        has_gate_,
+        sliding_window_);
   }
 
  private:
@@ -2871,6 +2888,7 @@ class PagedPrefillAttentionGated : public Custom {
   bool int8_queries_;
   int q_row_offset_;
   bool has_gate_;
+  int sliding_window_;
 };
 
 std::array<array, 2> paged_prefill_attention_gated(
@@ -2893,7 +2911,8 @@ std::array<array, 2> paged_prefill_attention_gated(
     bool int8_queries,
     int q_row_offset,
     const std::optional<array>& gate,
-    Stream s) {
+    Stream s,
+    int sliding_window = 0) {
   const char* op_name = "paged_prefill_attention_gated";
   std::optional<array> gate_in;
   if (gate.has_value()) {
@@ -2913,8 +2932,8 @@ std::array<array, 2> paged_prefill_attention_gated(
   validate_paged_prefill_gated_inputs(
       q_staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
       gate_in ? &*gate_in : nullptr, committed_tokens, rows, splits, max_splits,
-      block_size, num_q_heads, num_kv_heads, head_size, kv_dtype, int8_queries,
-      q_row_offset, /*in_eval_gpu=*/false, op_name);
+      block_size, num_q_heads, num_kv_heads, head_size, sliding_window,
+      kv_dtype, int8_queries, q_row_offset, /*in_eval_gpu=*/false, op_name);
 
   auto fallback = [](std::vector<array>) -> std::vector<array> {
     throw std::runtime_error(
@@ -2923,7 +2942,7 @@ std::array<array, 2> paged_prefill_attention_gated(
   auto primitive = std::make_shared<PagedPrefillAttentionGated>(
       s, std::move(fallback), committed_tokens, rows, splits, max_splits,
       block_size, num_q_heads, num_kv_heads, head_size, kv_dtype, int8_queries,
-      q_row_offset, gate_in.has_value());
+      q_row_offset, gate_in.has_value(), sliding_window);
   std::vector<array> prim_inputs{
       q_staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace};
   if (gate_in.has_value()) {
@@ -4631,7 +4650,7 @@ bool mlx_qwen35_paged_qkv_prep_forward(
 /// `PagedPrefillAttentionGated` when an armed `PendingPrefillScope` supplies
 /// pre-staged queries and/or a BF16 gate tensor. Returns false on a validation
 /// error; the outputs stay lazy.
-bool mlx_paged_prefill_attention_forward(
+bool mlx_paged_prefill_attention_forward_with_window(
     mlx_array* q_ptr,
     mlx_array* k_pool_ptr,
     mlx_array* v_pool_ptr,
@@ -4646,6 +4665,7 @@ bool mlx_paged_prefill_attention_forward(
     int num_q_heads,
     int num_kv_heads,
     int head_size,
+    int sliding_window,
     uint8_t kv_dtype_raw,
     bool int8_queries,
     float scale,
@@ -4763,7 +4783,8 @@ bool mlx_paged_prefill_attention_forward(
               int8_queries,
               q_row_offset,
               piece_gate,
-              s);
+              s,
+              sliding_window);
           auto out_attn = std::make_unique<array>(std::move(results[0]));
           auto out_ws = std::make_unique<array>(std::move(results[1]));
           scope.consumed_rows += piece_rows;
@@ -4797,7 +4818,9 @@ bool mlx_paged_prefill_attention_forward(
         head_size,
         kv_dtype,
         int8_queries,
-        scale);
+        scale,
+        StreamOrDevice{},
+        sliding_window);
     auto out_attn = std::make_unique<array>(std::move(results[0]));
     auto out_ws = std::make_unique<array>(std::move(results[1]));
     if (scope_matched) {
@@ -4816,6 +4839,49 @@ bool mlx_paged_prefill_attention_forward(
     mlx_trace_native_error("paged_prefill_attention_forward", "unknown exception");
     return false;
   }
+}
+
+bool mlx_paged_prefill_attention_forward(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* workspace_ptr,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    uint8_t kv_dtype_raw,
+    bool int8_queries,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace) {
+  return mlx_paged_prefill_attention_forward_with_window(
+      q_ptr,
+      k_pool_ptr,
+      v_pool_ptr,
+      k_scale_ptr,
+      v_scale_ptr,
+      block_table_ptr,
+      workspace_ptr,
+      committed_tokens,
+      splits,
+      max_splits,
+      block_size,
+      num_q_heads,
+      num_kv_heads,
+      head_size,
+      /*sliding_window=*/0,
+      kv_dtype_raw,
+      int8_queries,
+      scale,
+      out_attention,
+      out_workspace);
 }
 
 bool mlx_inkling2_paged_attention_forward(

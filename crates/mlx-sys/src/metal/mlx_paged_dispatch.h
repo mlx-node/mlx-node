@@ -219,8 +219,9 @@ struct PagedPrefillParams {
   uint32_t max_splits;
   uint32_t block_size;
   uint32_t kv_heads;
+  uint32_t sliding_window;
 };
-static_assert(sizeof(PagedPrefillParams) == 32, "matches the Metal struct");
+static_assert(sizeof(PagedPrefillParams) == 36, "matches the Metal struct");
 
 /// Query rows of a tile (Splash SPLASH_PREFILL_ATTENTION_TILE_ROWS).
 constexpr int kPagedPrefillTileRows = 8;

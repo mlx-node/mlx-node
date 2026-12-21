@@ -361,6 +361,10 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "dflash2_attention_reduce",
           "dflash2_attention_split_batched",
           "dflash2_attention_reduce_batched",
+          "dflash2_attention_split_r16",
+          "dflash2_attention_reduce_r16",
+          "dflash2_attention_split_batched_r16",
+          "dflash2_attention_reduce_batched_r16",
       };
       build = [&d, &names] {
         if (!metal::is_nax_available()) return int64_t(0);

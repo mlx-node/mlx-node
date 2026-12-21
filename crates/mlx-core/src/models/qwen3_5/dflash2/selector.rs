@@ -5,7 +5,7 @@ use rand::{Rng, RngExt};
 use super::spanned_head::{SpannedVocabLayout, remap_spanned_candidate_ids};
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
-use crate::nn::Embedding;
+use crate::nn::{Embedding, EmbeddingRawView};
 use crate::sampling::{SparseDistribution, is_greedy_temperature};
 
 pub struct CandidateSelector {
@@ -264,6 +264,16 @@ impl CandidateSelector {
             spanned_layout,
             confidence,
             rng,
+        )
+    }
+
+    fn has_dense_codebooks(&self) -> bool {
+        matches!(
+            self.predecessor_codebook.raw_view(),
+            Some(EmbeddingRawView::Dense(_))
+        ) && matches!(
+            self.successor_codebook.raw_view(),
+            Some(EmbeddingRawView::Dense(_))
         )
     }
 
@@ -626,7 +636,11 @@ impl CandidateSelector {
             && (softcap > 0.0
                 || std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32").is_ok_and(|v| v == "1"))
             && unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 };
-        if self.top_k == 16 && self.rank == 256 && (use_cuda || use_metal) {
+        if self.top_k == 16
+            && self.rank == 256
+            && (use_cuda || use_metal)
+            && self.has_dense_codebooks()
+        {
             let predecessor = self.predecessor_codebook.get_weight();
             let successor = self.successor_codebook.get_weight();
             let unary_arg;
@@ -731,7 +745,11 @@ impl CandidateSelector {
             && (softcap > 0.0
                 || std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32").is_ok_and(|v| v == "1"))
             && unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 };
-        if self.top_k == 16 && self.rank == 256 && (use_cuda || use_metal) {
+        if self.top_k == 16
+            && self.rank == 256
+            && (use_cuda || use_metal)
+            && self.has_dense_codebooks()
+        {
             let predecessor = self.predecessor_codebook.get_weight();
             let successor = self.successor_codebook.get_weight();
             let unary_arg;
