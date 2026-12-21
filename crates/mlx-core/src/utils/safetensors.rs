@@ -902,9 +902,12 @@ fn check_no_passthrough_alias(
 /// The canonical checkpoint `.safetensors` under `dir`, matching exactly what
 /// the main loader (`crate::engine::persistence::load_all_safetensors`) reads:
 /// a single `weights.safetensors`/`model.safetensors` when present, otherwise
-/// the sorted `model-*-of-*.safetensors` shards. Stray or auxiliary
-/// `.safetensors` files in the directory are deliberately ignored so a sharded
-/// lookup resolves against the same files that produced the sanitized params.
+/// the sorted `model-*-of-*.safetensors` / `model.safetensors-*-of-*.safetensors`
+/// shards, and only if neither exists, canonical shards listed in
+/// `model.safetensors.index.json` (e.g. `model-00001.safetensors`). Stray or
+/// auxiliary `.safetensors` files in the directory are deliberately ignored so
+/// a sharded lookup resolves against the same files that produced the sanitized
+/// params.
 pub(crate) fn checkpoint_safetensors_files(
     dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
@@ -913,6 +916,24 @@ pub(crate) fn checkpoint_safetensors_files(
         if p.exists() {
             return Ok(vec![p]);
         }
+    }
+    let mut shards: Vec<std::path::PathBuf> = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| Error::from_reason(format!("Failed to read model directory: {e}")))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| Error::from_reason(format!("Failed to read directory entry: {e}")))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_shard = (name.starts_with("model-") || name.starts_with("model.safetensors-"))
+            && name.ends_with(".safetensors")
+            && name.contains("-of-");
+        if is_shard {
+            shards.push(entry.path());
+        }
+    }
+    shards.sort();
+    if !shards.is_empty() {
+        return Ok(shards);
     }
     let index_path = dir.join("model.safetensors.index.json");
     if index_path.is_file() {
@@ -939,7 +960,7 @@ pub(crate) fn checkpoint_safetensors_files(
                 shard_names.insert(name.to_string());
             }
             if all_canonical && !shard_names.is_empty() {
-                let mut shards = Vec::with_capacity(shard_names.len());
+                let mut indexed_shards = Vec::with_capacity(shard_names.len());
                 for name in shard_names {
                     let shard_path = dir.join(&name);
                     if !shard_path.is_file() {
@@ -949,27 +970,12 @@ pub(crate) fn checkpoint_safetensors_files(
                             shard_path.display()
                         )));
                     }
-                    shards.push(shard_path);
+                    indexed_shards.push(shard_path);
                 }
-                return Ok(shards);
+                return Ok(indexed_shards);
             }
         }
     }
-    let mut shards: Vec<std::path::PathBuf> = Vec::new();
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| Error::from_reason(format!("Failed to read model directory: {e}")))?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| Error::from_reason(format!("Failed to read directory entry: {e}")))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        let is_shard = (name.starts_with("model-") || name.starts_with("model.safetensors-"))
-            && name.ends_with(".safetensors")
-            && name.contains("-of-");
-        if is_shard {
-            shards.push(entry.path());
-        }
-    }
-    shards.sort();
     Ok(shards)
 }
 
