@@ -59,7 +59,7 @@ export interface LiveTurnRowProps {
   alias?: string;
   /** "start" | "continue" | "continue_tool" -> small muted word after the model. */
   dispatchLabel?: string;
-  /** 44 px | 36 px; compact hides the context meter below 480 px. */
+  /** 44 px | 36 px; compact hides the context meter below 640 px. */
   density?: 'default' | 'compact';
   /** False when the snapshot is stale (the process stopped answering): no shimmer, no shine. Default true. */
   live?: boolean;
