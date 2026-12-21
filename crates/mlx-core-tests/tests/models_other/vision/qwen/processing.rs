@@ -460,6 +460,6 @@ fn with_max_pixels_caps_resize_geometry_and_processing() {
     // Caps smaller than `min_pixels` clamp up to `min_pixels` so resize stays valid.
     let tiny_cap = base.with_max_pixels(Some(100));
     let tiny_grid = tiny_cap.plan_grid_thw(2048, 2048).unwrap();
-    let tiny_pixels = (tiny_grid[1] * 16) as i32 * (tiny_grid[2] * 16) as i32;
+    let tiny_pixels = (tiny_grid[1] * 16) * (tiny_grid[2] * 16);
     assert!(tiny_pixels > 0 && tiny_pixels <= 147384);
 }

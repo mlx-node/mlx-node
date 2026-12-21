@@ -3604,7 +3604,7 @@ pub(super) mod tests {
     #[test]
     fn speculative_preemption_replay_preserves_initial_prompt_tokens_for_penalties() {
         use mlx_core::engine::penalties::apply_all_penalties_with_prompt_len;
-        use mlx_core::engine::scheduler::{TurnStatus, install_preemption_replay};
+        use mlx_core::engine::scheduler::{PreemptionMode, TurnStatus, install_preemption_replay};
 
         let prompt = vec![0, 1, 2, 3, 4, 5, 6];
         let original_prompt_len = prompt.len();
@@ -3685,7 +3685,14 @@ pub(super) mod tests {
                         .is_some_and(|t| t.num_tokens as usize >= original_prompt_len + 2)
                 {
                     let mut victim = scheduler.preempt_running(51).expect("preempt running turn");
-                    inner.preempt_scheduled_cache_with_prompt(51, original_prompt_len as u32);
+                    inner
+                        .preempt_scheduled_cache_with_prompt(
+                            51,
+                            original_prompt_len as u32,
+                            victim.payload.params.cache_salt,
+                            PreemptionMode::Recompute,
+                        )
+                        .unwrap();
                     inner.release_scheduled_speculation(51);
 
                     let replay = install_preemption_replay(&mut victim, &prompt, 16)
@@ -3706,10 +3713,10 @@ pub(super) mod tests {
                     // `victim.initial_prompt_tokens` must still penalize it, whereas
                     // the mutated `victim.prompt_tokens` would drop it.
                     let earlier_gen = victim.token_history[original_prompt_len] as usize;
-                    let vocab = 64usize;
-                    assert!(earlier_gen < vocab);
+                    const VOCAB: usize = 64;
+                    assert!(earlier_gen < VOCAB);
                     let raw_logits =
-                        MxArray::from_float32(&vec![10.0f32; vocab], &[1, vocab as i64]).unwrap();
+                        MxArray::from_float32(&[10.0f32; VOCAB], &[1, VOCAB as i64]).unwrap();
                     let with_initial = apply_all_penalties_with_prompt_len(
                         raw_logits.clone(),
                         &victim.token_history,
