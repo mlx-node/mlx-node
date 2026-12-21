@@ -3709,6 +3709,7 @@ describe('Chat service — Claude Code in Work', () => {
         expect(await svc.setWorkSettings({ claudeCode: false })).toEqual({
           claudeCode: false,
           defaultPermissionMode: 'ask',
+          maxAnswerTokens: 65536,
         });
         for (const end = Date.now() + 5_000; (await svc.state()).modes.work.state !== 'stopped';) {
           if (Date.now() > end) throw new Error('the Work agent did not stop');
@@ -3721,7 +3722,11 @@ describe('Chat service — Claude Code in Work', () => {
         expect(starts()[2]!.claudeSwitches).toEqual(CLAUDE_CODE_OFF_ENV);
 
         await fake.service.close();
-        expect(fake.restart().getWorkSettings()).toEqual({ claudeCode: false, defaultPermissionMode: 'ask' });
+        expect(fake.restart().getWorkSettings()).toEqual({
+          claudeCode: false,
+          defaultPermissionMode: 'ask',
+          maxAnswerTokens: 65536,
+        });
       },
       {
         mutate: (scenario) => {
@@ -3730,6 +3735,69 @@ describe('Chat service — Claude Code in Work', () => {
         },
       },
     );
+  }, 30_000);
+});
+
+describe('Chat service — the answer length', () => {
+  const work = (scenario: Json): void => {
+    scripted(scenario);
+    scenario.work = { session: { agentName: 'grok-build-plan' } };
+  };
+  const file = (fake: FakeService): unknown => JSON.parse(readFileSync(fake.paths.workSettings, 'utf8'));
+
+  // Mutations: `maxAnswerTokens` left out of the comparison in `saveWorkSettings` (no file, the restart reads the
+  // default), one host not marked stale (its idle agent keeps the old cap), or one host made with another number.
+  it('a new length is on disk, both idle agents stop, and the next ones and a restart use it', async () => {
+    await withWork(
+      'chat-basic',
+      async (fake, project) => {
+        const svc = fake.service;
+        const caps = (): unknown[] => fake.records().flatMap((r) => (r.kind === 'start' ? [r.outputCap] : []));
+        const idle = (id: string): Promise<void> => until(() => !svc.busyConversations().includes(id), 5_000);
+        const chat = (await svc.create({ mode: 'chat', text: 'hi' })).conversation;
+        await idle(chat.id);
+        const coding = (await svc.create({ mode: 'work', text: 'hi', cwd: project })).conversation;
+        await idle(coding.id);
+        expect(caps()).toEqual([77_536, 77_536]);
+        let host: ChatHostState | null = null;
+        const hostOff = svc.watchHost((e) => {
+          if (e.type === 'state') host = e.state;
+        });
+
+        expect(await svc.setWorkSettings({ maxAnswerTokens: 32_768 })).toMatchObject({ maxAnswerTokens: 32_768 });
+        expect(file(fake)).toEqual({
+          version: 1,
+          claudeCode: true,
+          defaultPermissionMode: 'ask',
+          maxAnswerTokens: 32_768,
+        });
+        await until(() => host?.modes.chat.state === 'stopped' && host.modes.work.state === 'stopped', 5_000);
+        await svc.prompt(chat.id, 'again');
+        await idle(chat.id);
+        await svc.prompt(coding.id, 'again');
+        await idle(coding.id);
+        expect(caps().slice(2)).toEqual([44_768, 44_768]);
+        hostOff();
+
+        await fake.service.close();
+        expect(fake.restart().getWorkSettings()).toMatchObject({ maxAnswerTokens: 32_768 });
+      },
+      { mutate: work },
+    );
+  }, 30_000);
+
+  // Mutations: the epoch checks on `maxAnswerTokens` dropped → an older save puts its number into memory and into the
+  // file for a moment (its answer names it), or the comparison in `saveWorkSettings` dropped → no file.
+  it('three saves at once: the last one is the number in memory and in the file', async () => {
+    await withService(async (fake) => {
+      const svc = fake.service;
+      const answers = await Promise.all(
+        [2_048, 4_096, 8_192].map((maxAnswerTokens) => svc.setWorkSettings({ maxAnswerTokens })),
+      );
+      expect(answers.map((a) => a.maxAnswerTokens)).toEqual([65_536, 65_536, 8_192]);
+      expect(svc.getWorkSettings().maxAnswerTokens).toBe(8_192);
+      expect(file(fake)).toMatchObject({ maxAnswerTokens: 8_192 });
+    });
   }, 30_000);
 });
 

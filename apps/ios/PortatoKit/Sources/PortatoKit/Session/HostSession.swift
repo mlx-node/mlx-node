@@ -295,6 +295,18 @@ public final class HostSession: Identifiable {
     return components.portatoPath
   }
 
+  // MARK: Answers
+
+  /// The most tokens one reply may use in Chat and Work, thinking not counted. Nil for a host without the setting.
+  public func maxOutputTokens() async throws(RemoteError) -> Int? {
+    try await channel.call("GET", "/api/chat/work/settings", nil).maxAnswerTokens.int
+  }
+
+  public func setMaxOutputTokens(_ tokens: Int) async throws(RemoteError) -> Int? {
+    let body: JSON = ["maxAnswerTokens": .number(Double(tokens))]
+    return try await channel.call("PUT", "/api/chat/work/settings", body).maxAnswerTokens.int
+  }
+
   // MARK: Web search and Gmail
 
   public func webProviders() async throws(RemoteError) -> WebProviders {

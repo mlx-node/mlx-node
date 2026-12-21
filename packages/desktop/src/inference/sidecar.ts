@@ -104,6 +104,7 @@ export function sidecarHostOptions(
     thinkingCycleGuard: AGENT_HOST_THINKING.cycleGuard,
     thinkingEndText: AGENT_HOST_THINKING.endText,
     thinkingLevels: AGENT_HOST_THINKING.levels,
+    uncappedOutput: true,
     ...(turnJournal !== null ? { turnJournal } : {}),
   };
 }
@@ -144,6 +145,8 @@ export interface SidecarHostOptions {
   thinkingEndText: string;
   /** The family thinking levels (`AGENT_HOST_THINKING.levels`). */
   thinkingLevels: boolean;
+  /** The app's Max output tokens setting decides how long a reply is, not the model family. */
+  uncappedOutput: true;
   turnJournal?: SidecarTurnJournal;
 }
 

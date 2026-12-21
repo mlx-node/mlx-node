@@ -103,6 +103,12 @@ import Testing
     #expect(message.attachments == [.file(name: name, bytes: 300_000)])
   }
 
+  @Test func theOutputLimitChanges() async throws {
+    #expect(try await session.maxOutputTokens() == 65_536)
+    #expect(try await session.setMaxOutputTokens(131_072) == 131_072)
+    #expect(try await session.maxOutputTokens() == 131_072)
+  }
+
   @Test func allowRunsTheCommand() async throws {
     let thread = try await open("demo-reminder")
     let card = try #require(thread.state.interactions.first)

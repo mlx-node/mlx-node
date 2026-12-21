@@ -53,6 +53,8 @@ record({
   firecrawlApiUrl: process.env.FIRECRAWL_API_URL ?? null,
   // Not secrets: the Claude Code switches, by name.
   claudeSwitches: Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GROK_CLAUDE_'))),
+  // Not a secret: the output cap each request of this process carries.
+  outputCap: JSON.parse(process.env.GROK_CONFIG ?? '{}').models?.max_completion_tokens ?? null,
   cwd: process.cwd(),
 });
 

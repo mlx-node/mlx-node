@@ -194,7 +194,7 @@ describe('resolveLoginPath', () => {
     const base = { PATH: LAUNCHD_PATH, HOME: home, EXA_API_KEY: 'app-key' };
     const loginPath = await resolveLoginPath({ base, home, shell: '/bin/zsh', log: () => {} });
     expect(loginPath?.startsWith(`${join(home, 'rc')}:`)).toBe(true);
-    const env = workAgentEnv({ base, endpoint, agentHome: '/Users/dev/.mlx-agent', loginPath });
+    const env = workAgentEnv({ base, endpoint, agentHome: '/Users/dev/.mlx-agent', maxAnswerTokens: 1_024, loginPath });
     expect(env).not.toHaveProperty('EXA_API_KEY');
     expect(JSON.stringify(env)).not.toContain('rc-key');
     expect(env.PATH).toBe(mergePath(loginPath!, LAUNCHD_PATH));

@@ -111,6 +111,15 @@ export const SETTINGS = {
       retried: 'Tried again after 1 minute',
     },
   },
+  answers: {
+    title: 'Answers',
+    maxTokens: 'Max output tokens',
+    maxTokensNote:
+      'The most one reply can use in Chat and Work, with every model. Thinking can use up to {thinking} more. A reply that is running keeps the old limit.',
+    range: '{min} to {max}',
+    unavailable: 'This setting is not available right now.',
+    saveFailed: 'Could not save the max output tokens',
+  },
   work: {
     title: 'Work',
     claudeCode: 'Claude Code in Work',
@@ -145,8 +154,22 @@ export const SETTINGS = {
   },
   goToCoding: {
     label: 'Coding settings',
-    description: 'Claude Code, skills and marketplaces',
-    keywords: ['settings', 'claude code', 'work', 'plugins', 'hooks', 'skills', 'marketplaces', 'mcp'],
+    description: 'Answer length, Claude Code, skills and marketplaces',
+    keywords: [
+      'settings',
+      'claude code',
+      'work',
+      'plugins',
+      'hooks',
+      'skills',
+      'marketplaces',
+      'mcp',
+      'output',
+      'tokens',
+      'max',
+      'length',
+      'limit',
+    ],
   },
   goToRemote: {
     label: 'Remote Access settings',

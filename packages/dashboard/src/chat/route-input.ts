@@ -15,6 +15,7 @@ import {
   type McpValue,
 } from './agent/elicit.js';
 import { OPTIONS_MAX, QUESTIONS_MAX, type QuestionAnswerInput } from './agent/questions.js';
+import { ANSWER_TOKENS_MAX, ANSWER_TOKENS_MIN, isAnswerTokens } from './answer-tokens.js';
 import {
   ATTACH_MAX,
   attachmentView,
@@ -884,28 +885,40 @@ export function providerKeyInput(body: unknown): { key: string } {
 export interface WorkSettingsPatch {
   claudeCode?: boolean;
   defaultPermissionMode?: PermissionMode;
+  maxAnswerTokens?: number;
   up?: boolean;
   temp?: string;
 }
 
 /**
- * `PUT /api/chat/work/settings`: `{claudeCode}` or `{defaultPermissionMode, up?, temp?}`, never both; `up` and
- * `temp` only with `defaultPermissionMode`.
+ * `PUT /api/chat/work/settings`: `{claudeCode}`, `{defaultPermissionMode, up?, temp?}` or `{maxAnswerTokens}`, exactly
+ * one; `up` and `temp` only with `defaultPermissionMode`.
  */
 export function workSettingsInput(body: unknown): WorkSettingsPatch {
   const record = exactBody(
     body,
-    { claudeCode: 'boolean', defaultPermissionMode: 'string', up: 'boolean', temp: 'string' },
+    {
+      claudeCode: 'boolean',
+      defaultPermissionMode: 'string',
+      maxAnswerTokens: 'number',
+      up: 'boolean',
+      temp: 'string',
+    },
     [],
   );
-  const mode = record.defaultPermissionMode;
-  if ((mode === undefined) === (record.claudeCode === undefined)) {
-    throw bad('Name one setting: "claudeCode" or "defaultPermissionMode".');
+  const { claudeCode, defaultPermissionMode: mode, maxAnswerTokens } = record;
+  if ([claudeCode, mode, maxAnswerTokens].filter((value) => value !== undefined).length !== 1) {
+    throw bad('Name one setting: "claudeCode", "defaultPermissionMode" or "maxAnswerTokens".');
   }
-  if (record.claudeCode !== undefined) {
-    if (record.up !== undefined || record.temp !== undefined)
-      throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
-    return { claudeCode: record.claudeCode as boolean, up: false };
+  if (mode === undefined && (record.up !== undefined || record.temp !== undefined)) {
+    throw bad('Fields "up" and "temp" go with "defaultPermissionMode".');
+  }
+  if (claudeCode !== undefined) return { claudeCode: claudeCode as boolean, up: false };
+  if (maxAnswerTokens !== undefined) {
+    if (!isAnswerTokens(maxAnswerTokens)) {
+      throw bad(`Field "maxAnswerTokens" must be a whole number from ${ANSWER_TOKENS_MIN} to ${ANSWER_TOKENS_MAX}.`);
+    }
+    return { maxAnswerTokens };
   }
   if (mode !== 'ask' && mode !== 'auto' && mode !== 'bypass') {
     throw bad('Field "defaultPermissionMode" must be "ask", "auto" or "bypass".');

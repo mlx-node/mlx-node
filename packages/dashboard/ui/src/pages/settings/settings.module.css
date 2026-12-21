@@ -187,6 +187,18 @@
   border-top: 1px solid var(--border-subtle);
 }
 
+/* The number at the end of a row: a width of its own, or the field grows and shrinks with its digits. */
+.rowNumber {
+  width: 164px;
+  flex: none;
+}
+
+/* While typing, the field hides its rolling digits with `visibility`, which each digit sets back to visible: past
+   999 they show beside the typed text, moved by the comma. */
+.rowNumber [data-hidden] {
+  opacity: 0;
+}
+
 .toggleText {
   display: grid;
   min-width: 0;
