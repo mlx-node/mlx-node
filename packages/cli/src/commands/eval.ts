@@ -36,7 +36,7 @@ export interface EvalScoreOptions {
   /** Positions per head projection (default 64). */
   logitChunk?: number;
   /** Flat full-attention K/V cache format of the candidate (qwen3_5 / qwen3_5_moe); unset = the load default. */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /**
    * Int8 activations of the candidate's load (`--activations`); unset = the
    * load default (bf16: the candidate loads with no DFlash2 draft).
@@ -294,8 +294,8 @@ export async function run(argv: string[]) {
       const modelPath = resolve(args.model);
       requireModelDir('--model', modelPath);
       const kvFormat = args['kv-format'];
-      if (kvFormat !== undefined && kvFormat !== 'bf16' && kvFormat !== 'int8') {
-        console.error(`Error: --kv-format must be bf16 or int8, got "${kvFormat}"`);
+      if (kvFormat !== undefined && kvFormat !== 'fp8' && kvFormat !== 'bf16' && kvFormat !== 'int8') {
+        console.error(`Error: --kv-format must be fp8, bf16, or int8, got "${kvFormat}"`);
         process.exit(1);
       }
       const activations = args.activations;

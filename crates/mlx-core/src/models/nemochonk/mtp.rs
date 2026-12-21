@@ -36,10 +36,19 @@ pub struct NemoChonkMtpState {
 }
 
 impl NemoChonkMtpState {
-    /// Create an empty MTP state for `num_layers` MTP decoder layers.
+    /// Create an empty MTP state for `num_layers` MTP decoder layers (BF16 index mode).
     pub fn new(num_layers: usize) -> Self {
+        Self::new_with_index_mode(num_layers, false)
+    }
+
+    /// Create an empty MTP state for `num_layers` MTP decoder layers with explicit
+    /// FP8 E4M3FN+UE8M0 vs BF16 flat indexer storage mode.
+    pub fn new_with_index_mode(num_layers: usize, use_fp8_index: bool) -> Self {
         Self {
-            dsa_caches: vec![NemoChonkFlatDsaLayerCache::new(); num_layers.max(1)],
+            dsa_caches: vec![
+                NemoChonkFlatDsaLayerCache::new_with_index_mode(use_fp8_index);
+                num_layers.max(1)
+            ],
             committed_len: 0,
         }
     }
@@ -305,11 +314,18 @@ fn forward_mtp_lane_dsa_attn_q1(
             }
         };
         let idx_view = k_idx_base.reshape(&[1, base_i64, idx_dim])?;
+        let idx_scales_view = dsa_cache
+            .active_base_index_scales()?
+            .map(|s| s.reshape(&[1, base_i64, 1]))
+            .transpose()?;
+        let k_idx_ov_scales = dsa_cache.overlay_index_scales();
         let topk_indices = nc_kernels::dsa_indexer_topk_with_overlay(
             q_idx,
             idx_weights,
             &idx_view,
+            idx_scales_view.as_ref(),
             Some(k_idx_ov),
+            k_idx_ov_scales,
             block_tables,
             q_seq_ids,
             q_positions,
@@ -332,12 +348,13 @@ fn forward_mtp_lane_dsa_attn_q1(
     }
 
     // Fast path 2: Contiguous single-slab view (base-only or overlay-only).
-    let ((k_slab, v_slab), k_idx_cached) = if base_len > 0 {
+    let ((k_slab, v_slab), k_idx_cached, k_idx_scales_cached) = if base_len > 0 {
         (
             dsa_cache.active_base_kv()?.ok_or_else(|| {
                 Error::from_reason("forward_mtp_trunk_batched: missing base KV after append")
             })?,
             dsa_cache.active_base_index_keys()?,
+            dsa_cache.active_base_index_scales()?,
         )
     } else {
         (
@@ -345,6 +362,7 @@ fn forward_mtp_lane_dsa_attn_q1(
                 Error::from_reason("forward_mtp_trunk_batched: missing overlay KV after append")
             })?,
             dsa_cache.overlay_index_keys().cloned(),
+            dsa_cache.overlay_index_scales().cloned(),
         )
     };
 
@@ -374,10 +392,15 @@ fn forward_mtp_lane_dsa_attn_q1(
                 Error::from_reason("forward_mtp_trunk_batched: missing cached index_keys")
             })?;
             let idx_view = k_idx_all.reshape(&[1, total_i64, idx_dim])?;
+            let idx_scales_view = k_idx_scales_cached
+                .as_ref()
+                .map(|s| s.reshape(&[1, total_i64, 1]))
+                .transpose()?;
             Some(nc_kernels::dsa_indexer_topk(
                 q_idx,
                 idx_weights,
                 &idx_view,
+                idx_scales_view.as_ref(),
                 block_tables,
                 q_seq_ids,
                 q_positions,
@@ -566,17 +589,31 @@ fn forward_mtp_trunk_batched_with_meta(
         let k_all = qkv.slice(&[0, q_dim], &[b_i64, q_dim + hd])?;
         let v_all = qkv.slice(&[0, q_dim + hd], &[b_i64, q_dim + 2 * hd])?;
 
-        let (k_idx_all_opt, w_proj_all_opt) = if let Some(ref idx_w) = layer.dsa.indexer {
-            let (k_raw, w_proj) =
-                nc_kernels::bf16_linear_split2(&x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
-            let mut k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-            if fp8_indexer {
-                k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;
-            }
-            (Some(k_normed), Some(w_proj))
-        } else {
-            (None, None)
-        };
+        let all_fp8_index = states.iter().all(|st| st.dsa_caches[li].uses_fp8_index());
+        let any_fp8_index = states.iter().any(|st| st.dsa_caches[li].uses_fp8_index());
+        let (k_idx_bf16_all_opt, k_idx_fp8_all_opt, w_proj_all_opt) =
+            if let Some(ref idx_w) = layer.dsa.indexer {
+                let (k_raw, w_proj) =
+                    nc_kernels::bf16_linear_split2(&x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
+                let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+                let fp8_pair = if any_fp8_index {
+                    Some(nc_kernels::fp8_quantize_128(&k_normed)?)
+                } else {
+                    None
+                };
+                let bf16_k = if !all_fp8_index {
+                    Some(if fp8_indexer {
+                        nc_kernels::fp8_roundtrip_128(&k_normed)?
+                    } else {
+                        k_normed
+                    })
+                } else {
+                    None
+                };
+                (bf16_k, fp8_pair, Some(w_proj))
+            } else {
+                (None, None, None)
+            };
 
         // Batch `q_input_norm + wq_b` across all [B, D] once whenever ANY lane enters
         // the sparse DSA regime (`total_len > topk` after appending this step).
@@ -606,24 +643,49 @@ fn forward_mtp_trunk_batched_with_meta(
         let mut lane_attns: Vec<MxArray> = Vec::with_capacity(b);
         for (lane_idx, st) in states.iter_mut().enumerate() {
             let i_i64 = lane_idx as i64;
-            let (q_i, k_i, v_i, k_idx_i, w_proj_i, q_idx_i) = if b == 1 {
+            let lane_fp8_idx = st.dsa_caches[li].uses_fp8_index();
+            let (q_i, k_i, v_i, k_idx_i, k_idx_s_i, w_proj_i, q_idx_i) = if b == 1 {
+                let (ki_i, kis_i) = if lane_fp8_idx {
+                    match k_idx_fp8_all_opt.as_ref() {
+                        Some((kq, ks)) => (Some(kq.clone()), Some(ks.clone())),
+                        None => (None, None),
+                    }
+                } else {
+                    (k_idx_bf16_all_opt.clone(), None)
+                };
                 (
                     q_all.clone(),
                     k_all.clone(),
                     v_all.clone(),
-                    k_idx_all_opt.clone(),
+                    ki_i,
+                    kis_i,
                     w_proj_all_opt.clone(),
                     q_idx_all_opt.clone(),
                 )
             } else {
+                let (ki_i, kis_i) = if lane_fp8_idx {
+                    match k_idx_fp8_all_opt.as_ref() {
+                        Some((kq, ks)) => (
+                            Some(kq.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
+                            Some(ks.slice(&[i_i64, 0], &[i_i64 + 1, 1])?),
+                        ),
+                        None => (None, None),
+                    }
+                } else {
+                    (
+                        match k_idx_bf16_all_opt.as_ref() {
+                            Some(ki) => Some(ki.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
+                            None => None,
+                        },
+                        None,
+                    )
+                };
                 (
                     q_all.slice(&[i_i64, 0, 0], &[i_i64 + 1, h_q, hd])?,
                     k_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
                     v_all.slice(&[i_i64, 0], &[i_i64 + 1, hd])?,
-                    match k_idx_all_opt.as_ref() {
-                        Some(ki) => Some(ki.slice(&[i_i64, 0], &[i_i64 + 1, idx_dim])?),
-                        None => None,
-                    },
+                    ki_i,
+                    kis_i,
                     match w_proj_all_opt.as_ref() {
                         Some(wp) => Some(wp.slice(&[i_i64, 0], &[i_i64 + 1, idx_heads])?),
                         None => None,
@@ -639,7 +701,7 @@ fn forward_mtp_trunk_batched_with_meta(
 
             let dsa_cache = &mut st.dsa_caches[li];
             let start_pos = dsa_cache.len();
-            dsa_cache.append(&k_i, &v_i, k_idx_i.as_ref())?;
+            dsa_cache.append_with_scales(&k_i, &v_i, k_idx_i.as_ref(), k_idx_s_i.as_ref())?;
             let total_len = dsa_cache.len();
             let q_pos_i = prebuilt_q_positions
                 .and_then(|layers| layers.get(li))
@@ -871,19 +933,29 @@ pub fn forward_mtp_kv_only(
             let kv = layer.wkv.forward(&x_attn)?; // [T, 2 * hd] BF16
             let k = kv.slice(&[0, 0], &[t_i64, hd])?;
             let v = kv.slice(&[0, hd], &[t_i64, 2 * hd])?;
-            let k_idx_opt = if let (Some(idx_w), Some(wk)) = (&layer.dsa.indexer, &layer.indexer_wk)
+            let use_fp8_index = state.dsa_caches[li].uses_fp8_index();
+            let (k_idx_opt, k_idx_s_opt) = if let (Some(idx_w), Some(wk)) =
+                (&layer.dsa.indexer, &layer.indexer_wk)
             {
                 let k_raw = nc_kernels::bf16_linear(&x_attn, wk, 0.0)?;
-                let mut k_normed =
-                    fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-                if fp8_indexer {
-                    k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;
+                let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+                if use_fp8_index {
+                    let (kq, ks) = nc_kernels::fp8_quantize_128(&k_normed)?;
+                    (Some(kq), Some(ks))
+                } else if fp8_indexer {
+                    (Some(nc_kernels::fp8_roundtrip_128(&k_normed)?), None)
+                } else {
+                    (Some(k_normed), None)
                 }
-                Some(k_normed)
             } else {
-                None
+                (None, None)
             };
-            state.dsa_caches[li].append(&k, &v, k_idx_opt.as_ref())?;
+            state.dsa_caches[li].append_with_scales(
+                &k,
+                &v,
+                k_idx_opt.as_ref(),
+                k_idx_s_opt.as_ref(),
+            )?;
         }
     }
 
@@ -1065,39 +1137,70 @@ pub(crate) fn forward_mtp_kv_only_batched_segments(
     let k_all = kv.slice(&[0, 0], &[total_i64, hd])?;
     let v_all = kv.slice(&[0, hd], &[total_i64, 2 * hd])?;
 
-    let k_idx_all_opt = if let (Some(idx_w), Some(wk)) = (&layer.dsa.indexer, &layer.indexer_wk) {
-        let k_raw = nc_kernels::bf16_linear(&x_attn, wk, 0.0)?;
-        let mut k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-        if fp8_indexer {
-            k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;
-        }
-        Some(k_normed)
-    } else {
-        None
-    };
+    let all_fp8_index = states.iter().all(|st| st.dsa_caches[0].uses_fp8_index());
+    let any_fp8_index = states.iter().any(|st| st.dsa_caches[0].uses_fp8_index());
+    let (k_idx_bf16_all_opt, k_idx_fp8_all_opt) =
+        if let (Some(idx_w), Some(wk)) = (&layer.dsa.indexer, &layer.indexer_wk) {
+            let k_raw = nc_kernels::bf16_linear(&x_attn, wk, 0.0)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            let fp8_pair = if any_fp8_index {
+                Some(nc_kernels::fp8_quantize_128(&k_normed)?)
+            } else {
+                None
+            };
+            let bf16_k = if !all_fp8_index {
+                Some(if fp8_indexer {
+                    nc_kernels::fp8_roundtrip_128(&k_normed)?
+                } else {
+                    k_normed
+                })
+            } else {
+                None
+            };
+            (bf16_k, fp8_pair)
+        } else {
+            (None, None)
+        };
 
     // Pre-slice every lane before mutating any state so partial slicing errors cannot diverge lanes.
-    let mut lane_slices: Vec<(MxArray, MxArray, Option<MxArray>)> = Vec::with_capacity(n);
+    let mut lane_slices: Vec<(MxArray, MxArray, Option<MxArray>, Option<MxArray>)> =
+        Vec::with_capacity(n);
     let mut offset: i64 = 0;
-    for toks in lane_tokens {
+    for (toks, st) in lane_tokens.iter().zip(states.iter()) {
         let end = offset + toks.len() as i64;
         let k_i = k_all.slice_axis(0, offset, end)?;
         let v_i = v_all.slice_axis(0, offset, end)?;
-        let k_idx_i = match k_idx_all_opt.as_ref() {
-            Some(ki) => Some(ki.slice_axis(0, offset, end)?),
-            None => None,
+        let (k_idx_i, k_idx_s_i) = if st.dsa_caches[0].uses_fp8_index() {
+            match k_idx_fp8_all_opt.as_ref() {
+                Some((kq, ks)) => (
+                    Some(kq.slice_axis(0, offset, end)?),
+                    Some(ks.slice_axis(0, offset, end)?),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (
+                match k_idx_bf16_all_opt.as_ref() {
+                    Some(ki) => Some(ki.slice_axis(0, offset, end)?),
+                    None => None,
+                },
+                None,
+            )
         };
-        lane_slices.push((k_i, v_i, k_idx_i));
+        lane_slices.push((k_i, v_i, k_idx_i, k_idx_s_i));
         offset = end;
     }
 
     {
         let mut cache_refs: Vec<&mut NemoChonkFlatDsaLayerCache> =
             states.iter_mut().map(|st| &mut st.dsa_caches[0]).collect();
-        let append_items: Vec<(&MxArray, &MxArray, Option<&MxArray>)> = lane_slices
-            .iter()
-            .map(|(k_i, v_i, k_idx_i)| (k_i, v_i, k_idx_i.as_ref()))
-            .collect();
+        let append_items: Vec<(&MxArray, &MxArray, Option<&MxArray>, Option<&MxArray>)> =
+            lane_slices
+                .iter()
+                .map(|(k_i, v_i, k_idx_i, k_idx_s_i)| {
+                    (k_i, v_i, k_idx_i.as_ref(), k_idx_s_i.as_ref())
+                })
+                .collect();
         NemoChonkFlatDsaLayerCache::append_batch(&mut cache_refs, &append_items)?;
     }
     for st in states.iter_mut() {

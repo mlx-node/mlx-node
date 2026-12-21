@@ -6757,7 +6757,7 @@ export interface NemoChonkContextLimits {
   trainedWindowTokens: number;
   restOfWindowOutputBudget: boolean;
   omittedBudgetIsRestOfWindow: boolean;
-  kvFormat: 'int8' | 'bf16';
+  kvFormat: 'fp8' | 'int8' | 'bf16';
   hasMtp: boolean;
   hasVision: boolean;
   /**
@@ -6770,10 +6770,10 @@ export interface NemoChonkContextLimits {
 /** Load-time options for NemoChonk models (exposed via NAPI). */
 export interface NemoChonkLoadOptions {
   /**
-   * Element format of DSA attention K/V pages: `'int8'` or `'bf16'`
-   * (default: `'int8'` on Metal, `'bf16'` elsewhere).
+   * Element format of DSA attention K/V pages: `'fp8'`, `'int8'`, or `'bf16'`
+   * (default: `'fp8'` on CUDA when `dsa.fp8_kv_cache` is set, `'int8'` on Metal/CUDA otherwise, `'bf16'` elsewhere).
    */
-  kvFormat?: 'int8' | 'bf16' | undefined;
+  kvFormat?: 'fp8' | 'int8' | 'bf16' | undefined;
   /** Optional Metal memory budget (`--max-memory`) in bytes. */
   maxMemoryBytes?: number;
   /** Context token limit (`--max-context`). */

@@ -75,24 +75,38 @@ CUfunction dsa_kernel(cu::Device& device, std::string_view entry) {
       table = it->second;
     } else {
       static constexpr const char* kAllDsaEntries[] = {
-          // 1. FP8 E4M3FN + UE8M0 round-trip
+          // 1. FP8 E4M3FN + UE8M0 round-trip & quantize
           "nc_dsa_fp8_roundtrip_128_cuda",
-          // 2. Fused KV + Indexer Key store
-          "nc_dsa_kv_index_store_cuda<false, false>",
-          "nc_dsa_kv_index_store_cuda<false, true>",
-          "nc_dsa_kv_index_store_cuda<true, false>",
-          "nc_dsa_kv_index_store_cuda<true, true>",
-          // 3. Indexer SIMD scorer
-          "nc_dsa_indexer_score_simd_cuda<false, false>",
-          "nc_dsa_indexer_score_simd_cuda<false, true>",
-          "nc_dsa_indexer_score_simd_cuda<true, false>",
-          "nc_dsa_indexer_score_simd_cuda<true, true>",
-          // 4. Indexer Shared-K multi-query decode/verify scorer
-          "nc_dsa_indexer_score_decode_sharedk_cuda<false, false>",
-          "nc_dsa_indexer_score_decode_sharedk_cuda<false, true>",
-          "nc_dsa_indexer_score_decode_sharedk_cuda<true, false>",
-          "nc_dsa_indexer_score_decode_sharedk_cuda<true, true>",
-          // 5. Indexer Tensor Core m16n8k16 scorer
+          "nc_dsa_fp8_quantize_128_cuda",
+          // 2. Fused KV (0=BF16, 1=INT8, 2=FP8) + Indexer Key (0=BF16, 1=FP8RT, 2=FP8) store
+          "nc_dsa_kv_index_store_cuda<0, 0>",
+          "nc_dsa_kv_index_store_cuda<0, 1>",
+          "nc_dsa_kv_index_store_cuda<0, 2>",
+          "nc_dsa_kv_index_store_cuda<1, 0>",
+          "nc_dsa_kv_index_store_cuda<1, 1>",
+          "nc_dsa_kv_index_store_cuda<1, 2>",
+          "nc_dsa_kv_index_store_cuda<2, 0>",
+          "nc_dsa_kv_index_store_cuda<2, 1>",
+          "nc_dsa_kv_index_store_cuda<2, 2>",
+          // 3. Indexer SIMD scorer <W_F32, HAS_OVERLAY, IDX_FP8>
+          "nc_dsa_indexer_score_simd_cuda<false, false, false>",
+          "nc_dsa_indexer_score_simd_cuda<false, false, true>",
+          "nc_dsa_indexer_score_simd_cuda<false, true, false>",
+          "nc_dsa_indexer_score_simd_cuda<false, true, true>",
+          "nc_dsa_indexer_score_simd_cuda<true, false, false>",
+          "nc_dsa_indexer_score_simd_cuda<true, false, true>",
+          "nc_dsa_indexer_score_simd_cuda<true, true, false>",
+          "nc_dsa_indexer_score_simd_cuda<true, true, true>",
+          // 4. Indexer Shared-K multi-query decode/verify scorer <W_F32, HAS_OVERLAY, IDX_FP8>
+          "nc_dsa_indexer_score_decode_sharedk_cuda<false, false, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<false, false, true>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<false, true, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<false, true, true>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<true, false, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<true, false, true>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<true, true, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<true, true, true>",
+          // 5. Indexer Tensor Core m16n8k16 BF16 scorer
           "nc_dsa_indexer_score_tc_cuda<false, false, 1>",
           "nc_dsa_indexer_score_tc_cuda<false, false, 2>",
           "nc_dsa_indexer_score_tc_cuda<false, false, 4>",
@@ -113,27 +127,53 @@ CUfunction dsa_kernel(cu::Device& device, std::string_view entry) {
           "nc_dsa_indexer_score_tc_cuda<true, true, 4>",
           "nc_dsa_indexer_score_tc_cuda<true, true, 8>",
           "nc_dsa_indexer_score_tc_cuda<true, true, 16>",
+          // 5b. Indexer Tensor Core m16n8k32.e4m3 FP8 scorer
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 1>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 2>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 4>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 8>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 16>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 1>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 2>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 4>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 8>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 16>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 1>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 2>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 4>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 8>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 16>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 1>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 2>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 4>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 8>",
+          "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 16>",
           // 6-8. Signed-float 11-bit radix top-K (1-stage & 2-stage)
           "nc_dsa_indexer_select_radix11_cuda",
           "nc_dsa_indexer_select_radix11_part_cuda",
           "nc_dsa_indexer_select_radix11_merge_cuda",
-          // 9. Paged Split-K MQA
-          "nc_dsa_paged_mqa_splitk_cuda<false, false>",
-          "nc_dsa_paged_mqa_splitk_cuda<false, true>",
-          "nc_dsa_paged_mqa_splitk_cuda<true, false>",
-          "nc_dsa_paged_mqa_splitk_cuda<true, true>",
+          // 9. Paged Split-K MQA <KV_FMT, USE_SPARSE>
+          "nc_dsa_paged_mqa_splitk_cuda<0, false>",
+          "nc_dsa_paged_mqa_splitk_cuda<0, true>",
+          "nc_dsa_paged_mqa_splitk_cuda<1, false>",
+          "nc_dsa_paged_mqa_splitk_cuda<1, true>",
+          "nc_dsa_paged_mqa_splitk_cuda<2, false>",
+          "nc_dsa_paged_mqa_splitk_cuda<2, true>",
           // 10. Flat + Overlay Split-K MQA
           "nc_dsa_flat_overlay_mqa_splitk_cuda<false>",
           "nc_dsa_flat_overlay_mqa_splitk_cuda<true>",
           // 11. Split-K MQA Reduce
           "nc_dsa_mqa_reduce_cuda",
           // 12-13. Tensor Core MQA (16-head Split-K Sparse & Dense + 4Q Dense Prefill)
-          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, false>",
-          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, true>",
-          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, false>",
-          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, true>",
-          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<false>",
-          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<true>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<0, false>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<0, true>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<1, false>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<1, true>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<2, false>",
+          "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<2, true>",
+          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<0>",
+          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<1>",
+          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<2>",
       };
 
       const std::string_view src(
@@ -204,6 +244,10 @@ struct NemochonkDsaWorkspace {
   size_t cap_q_round = 0;
   std::optional<array> q_round;      // [cap_q_round, 128] bfloat16
 
+  size_t cap_q_fp8 = 0;
+  std::optional<array> q_fp8;        // [cap_q_fp8, 128] uint8
+  std::optional<array> q_fp8_scales; // [cap_q_fp8] uint8
+
   size_t cap_mqa_part = 0;
   std::optional<array> partial_o;    // [cap_mqa_part, 256] float32
   std::optional<array> partial_m;    // [cap_mqa_part] float32
@@ -222,6 +266,8 @@ struct NemochonkDsaWorkspace {
     if (cand_ids) total += cand_ids->nbytes();
     if (cand_scores) total += cand_scores->nbytes();
     if (q_round) total += q_round->nbytes();
+    if (q_fp8) total += q_fp8->nbytes();
+    if (q_fp8_scales) total += q_fp8_scales->nbytes();
     if (partial_o) total += partial_o->nbytes();
     if (partial_m) total += partial_m->nbytes();
     if (partial_l) total += partial_l->nbytes();
@@ -233,12 +279,15 @@ struct NemochonkDsaWorkspace {
     cand_ids.reset();
     cand_scores.reset();
     q_round.reset();
+    q_fp8.reset();
+    q_fp8_scales.reset();
     partial_o.reset();
     partial_m.reset();
     partial_l.reset();
     cap_scores = 0;
     cap_cand = 0;
     cap_q_round = 0;
+    cap_q_fp8 = 0;
     cap_mqa_part = 0;
   }
 
@@ -261,6 +310,11 @@ struct NemochonkDsaWorkspace {
       q_round.reset();
       cap_q_round = 0;
     }
+    if (q_fp8 && allocated_bytes_locked() > keep_bytes) {
+      q_fp8.reset();
+      q_fp8_scales.reset();
+      cap_q_fp8 = 0;
+    }
     if (partial_o && allocated_bytes_locked() > keep_bytes) {
       partial_o.reset();
       partial_m.reset();
@@ -274,29 +328,36 @@ struct NemochonkDsaWorkspace {
       size_t need_cand,
       size_t need_q_round_rows,
       size_t need_mqa_part,
-      cu::CommandEncoder& encoder) {
+      cu::CommandEncoder& encoder,
+      size_t need_q_fp8_rows = 0u) {
     const bool alloc_scores =
         (need_scores > 0 && (need_scores > cap_scores || !scores));
     const bool alloc_cand =
         (need_cand > 0 && (need_cand > cap_cand || !cand_ids || !cand_scores));
     const bool alloc_q_round =
         (need_q_round_rows > 0 && (need_q_round_rows > cap_q_round || !q_round));
+    const bool alloc_q_fp8 =
+        (need_q_fp8_rows > 0 &&
+         (need_q_fp8_rows > cap_q_fp8 || !q_fp8 || !q_fp8_scales));
     const bool alloc_part =
         (need_mqa_part > 0 &&
          (need_mqa_part > cap_mqa_part || !partial_o || !partial_m || !partial_l));
-    if (!alloc_scores && !alloc_cand && !alloc_q_round && !alloc_part) {
+    if (!alloc_scores && !alloc_cand && !alloc_q_round && !alloc_q_fp8 && !alloc_part) {
       return;
     }
 
     size_t new_cap_scores = cap_scores;
     size_t new_cap_cand = cap_cand;
     size_t new_cap_q_round = cap_q_round;
+    size_t new_cap_q_fp8 = cap_q_fp8;
     size_t new_cap_part = cap_mqa_part;
 
     std::optional<array> new_scores;
     std::optional<array> new_cand_ids;
     std::optional<array> new_cand_scores;
     std::optional<array> new_q_round;
+    std::optional<array> new_q_fp8;
+    std::optional<array> new_q_fp8_scales;
     std::optional<array> new_partial_o;
     std::optional<array> new_partial_m;
     std::optional<array> new_partial_l;
@@ -317,6 +378,13 @@ struct NemochonkDsaWorkspace {
       new_cap_q_round = bucket_elems(need_q_round_rows, 64u, 1024u);
       new_q_round.emplace(alloc_persistent(
           {static_cast<int>(new_cap_q_round), 128}, bfloat16, encoder));
+    }
+    if (alloc_q_fp8) {
+      new_cap_q_fp8 = bucket_elems(need_q_fp8_rows, 64u, 1024u);
+      new_q_fp8.emplace(alloc_persistent(
+          {static_cast<int>(new_cap_q_fp8), 128}, uint8, encoder));
+      new_q_fp8_scales.emplace(alloc_persistent(
+          {static_cast<int>(new_cap_q_fp8)}, uint8, encoder));
     }
     if (alloc_part) {
       new_cap_part = bucket_elems(need_mqa_part, 1024u, 512u);
@@ -350,6 +418,13 @@ struct NemochonkDsaWorkspace {
       retire(q_round);
       q_round = std::move(new_q_round);
       cap_q_round = new_cap_q_round;
+    }
+    if (alloc_q_fp8) {
+      retire(q_fp8);
+      retire(q_fp8_scales);
+      q_fp8 = std::move(new_q_fp8);
+      q_fp8_scales = std::move(new_q_fp8_scales);
+      cap_q_fp8 = new_cap_q_fp8;
     }
     if (alloc_part) {
       retire(partial_o);
@@ -603,31 +678,96 @@ class NemochonkFp8Roundtrip128Cuda final : public UnaryPrimitive {
 };
 
 // ============================================================================
-// 2. Fused In-Place Paged KV (BF16 / INT8) + Indexer Key Store Primitive
+// 1b. Per-128 FP8 E4M3FN + Upward-Pow2 UE8M0 Quantize Primitive
+// ============================================================================
+class NemochonkFp8Quantize128Cuda final : public Primitive {
+ public:
+  explicit NemochonkFp8Quantize128Cuda(Stream stream)
+      : Primitive(stream) {}
+
+  DEFINE_NAME(NemochonkFp8Quantize128Cuda)
+
+  bool is_equivalent(const Primitive& other) const override {
+    return typeid(*this) == typeid(other);
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    Shape sc_shape = inputs[0].shape();
+    sc_shape.back() = 1;
+    return {inputs[0].shape(), std::move(sc_shape)};
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("NemochonkFp8Quantize128Cuda requires CUDA");
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error(
+        "NemochonkFp8Quantize128Cuda is inference-only");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array x_b = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
+    outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
+
+    const uint32_t total_rows = static_cast<uint32_t>(x_b.size() / 128u);
+    if (total_rows == 0u) {
+      return;
+    }
+
+    encoder.set_input_array(x_b);
+    encoder.set_output_array(outputs[0]);
+    encoder.set_output_array(outputs[1]);
+    auto fn = dsa_kernel(encoder.device(), "nc_dsa_fp8_quantize_128_cuda");
+    cu::KernelArgs args;
+    args.append(x_b);
+    args.append(outputs[0]);
+    args.append(outputs[1]);
+    args.append<uint32_t>(total_rows);
+    encoder.add_kernel_node_raw(
+        fn, dim3((total_rows + 3u) / 4u, 1, 1), dim3(128, 1, 1), {}, 0,
+        args.args());
+  }
+};
+
+// ============================================================================
+// 2. Fused In-Place Paged KV (BF16 / INT8 / FP8) + Indexer Key Store Primitive
 // ============================================================================
 class NemochonkDsaKvIndexStoreCuda final : public Primitive {
  public:
-  NemochonkDsaKvIndexStoreCuda(Stream stream, bool is_int8, bool fp8_round_idx)
+  NemochonkDsaKvIndexStoreCuda(Stream stream, uint32_t kv_fmt, uint32_t idx_fmt)
       : Primitive(stream),
-        is_int8_(is_int8),
-        fp8_round_idx_(fp8_round_idx) {}
+        kv_fmt_(kv_fmt),
+        idx_fmt_(idx_fmt) {}
 
   DEFINE_NAME(NemochonkDsaKvIndexStoreCuda)
 
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const NemochonkDsaKvIndexStoreCuda*>(&other);
-    return rhs && is_int8_ == rhs->is_int8_ &&
-        fp8_round_idx_ == rhs->fp8_round_idx_;
+    return rhs && kv_fmt_ == rhs->kv_fmt_ && idx_fmt_ == rhs->idx_fmt_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     // inputs: [k, v, k_idx, slot_mapping, key_cache, value_cache, index_cache,
-    //          (k_scales, v_scales if is_int8_)]
+    //          (k_scales, v_scales if kv_fmt_ != 0),
+    //          (index_scales if idx_fmt_ == 2)]
     std::vector<Shape> shapes{
         inputs[4].shape(), inputs[5].shape(), inputs[6].shape()};
-    if (is_int8_) {
-      shapes.push_back(inputs[7].shape());
-      shapes.push_back(inputs[8].shape());
+    size_t idx = 7u;
+    if (kv_fmt_ != 0u) {
+      shapes.push_back(inputs[idx++].shape());
+      shapes.push_back(inputs[idx++].shape());
+    }
+    if (idx_fmt_ == 2u) {
+      shapes.push_back(inputs[idx++].shape());
     }
     return shapes;
   }
@@ -648,12 +788,26 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
   void eval_gpu(
       const std::vector<array>& inputs,
       std::vector<array>& outputs) override {
+    const bool has_kv_scales = (kv_fmt_ != 0u);
+    const bool has_idx_scales = (idx_fmt_ == 2u);
+    const size_t ks_in_idx = 7u;
+    const size_t vs_in_idx = 8u;
+    const size_t is_in_idx = has_kv_scales ? 9u : 7u;
+    const size_t num_dst =
+        3u + (has_kv_scales ? 2u : 0u) + (has_idx_scales ? 1u : 0u);
+
     // Validate ALL destination cache planes upfront BEFORE aliasing ANY plane
     // or encoding work so a mixed-layout cache never partially mutates shared planes.
-    const size_t num_dst = is_int8_ ? 5u : 3u;
     for (size_t i = 0u; i < num_dst; ++i) {
       const array& dst_in = inputs[4u + i];
-      const size_t align = (i < 3u) ? 16u : 4u;
+      size_t align = 16u;
+      if (i >= 3u) {
+        if (has_kv_scales && (i == 3u || i == 4u)) {
+          align = (kv_fmt_ == 1u) ? 4u : 2u;
+        } else {
+          align = 1u;
+        }
+      }
       if (!dst_in.flags().row_contiguous ||
           (dst_in.nbytes() > 0 &&
            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(dst_in)) &
@@ -688,14 +842,18 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
     const array& kc_in = inputs[4];
     const array& vc_in = inputs[5];
     const array& ic_in = inputs[6];
-    const array* ks_ptr = is_int8_ ? &inputs[7] : nullptr;
-    const array* vs_ptr = is_int8_ ? &inputs[8] : nullptr;
+    const array* ks_ptr = has_kv_scales ? &inputs[ks_in_idx] : nullptr;
+    const array* vs_ptr = has_kv_scales ? &inputs[vs_in_idx] : nullptr;
+    const array* is_ptr = has_idx_scales ? &inputs[is_in_idx] : nullptr;
 
     // WAR safety: flush any uncommitted CUDA graph that read KV/scale/index
     // pools before mutating them in-place.
     mlx_node::inkling2_cuda::commit_if_kv_pool_read(
         encoder, kc_in, vc_in, ks_ptr, vs_ptr);
     mlx_node::inkling2_cuda::commit_if_pool_ptr_read(encoder, ic_in);
+    if (is_ptr) {
+      mlx_node::inkling2_cuda::commit_if_pool_ptr_read(encoder, *is_ptr);
+    }
 
     uint64_t k_row_stride = 256ull;
     uint64_t v_row_stride = 256ull;
@@ -713,9 +871,13 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
     outputs[0].copy_shared_buffer(kc_in);
     outputs[1].copy_shared_buffer(vc_in);
     outputs[2].copy_shared_buffer(ic_in);
-    if (is_int8_) {
+    const size_t is_out_idx = has_kv_scales ? 5u : 3u;
+    if (has_kv_scales) {
       outputs[3].copy_shared_buffer(*ks_ptr);
       outputs[4].copy_shared_buffer(*vs_ptr);
+    }
+    if (has_idx_scales) {
+      outputs[is_out_idx].copy_shared_buffer(*is_ptr);
     }
 
     const uint32_t T = static_cast<uint32_t>(k_b.shape(0));
@@ -729,20 +891,26 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
     encoder.set_output_array(outputs[2]);
-    if (is_int8_) {
+    if (has_kv_scales) {
       encoder.set_output_array(outputs[3]);
       encoder.set_output_array(outputs[4]);
     }
+    if (has_idx_scales) {
+      encoder.set_output_array(outputs[is_out_idx]);
+    }
 
-    static constexpr const char* kEntries[2][2] = {
-        {"nc_dsa_kv_index_store_cuda<false, false>",
-         "nc_dsa_kv_index_store_cuda<false, true>"},
-        {"nc_dsa_kv_index_store_cuda<true, false>",
-         "nc_dsa_kv_index_store_cuda<true, true>"},
+    static constexpr const char* kEntries[3][3] = {
+        {"nc_dsa_kv_index_store_cuda<0, 0>",
+         "nc_dsa_kv_index_store_cuda<0, 1>",
+         "nc_dsa_kv_index_store_cuda<0, 2>"},
+        {"nc_dsa_kv_index_store_cuda<1, 0>",
+         "nc_dsa_kv_index_store_cuda<1, 1>",
+         "nc_dsa_kv_index_store_cuda<1, 2>"},
+        {"nc_dsa_kv_index_store_cuda<2, 0>",
+         "nc_dsa_kv_index_store_cuda<2, 1>",
+         "nc_dsa_kv_index_store_cuda<2, 2>"},
     };
-    auto fn = dsa_kernel(
-        encoder.device(),
-        kEntries[is_int8_ ? 1 : 0][fp8_round_idx_ ? 1 : 0]);
+    auto fn = dsa_kernel(encoder.device(), kEntries[kv_fmt_][idx_fmt_]);
 
     cu::KernelArgs args;
     args.append(k_b);
@@ -751,7 +919,7 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
     args.append(sm_b);
     args.append(outputs[0]);
     args.append(outputs[1]);
-    if (is_int8_) {
+    if (has_kv_scales) {
       args.append(outputs[3]);
       args.append(outputs[4]);
     } else {
@@ -759,6 +927,11 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
       args.append<CUdeviceptr>(0);
     }
     args.append(outputs[2]);
+    if (has_idx_scales) {
+      args.append(outputs[is_out_idx]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
     args.append<uint32_t>(T);
     args.append<uint32_t>(nb);
     args.append<uint32_t>(block_size);
@@ -770,8 +943,8 @@ class NemochonkDsaKvIndexStoreCuda final : public Primitive {
   }
 
  private:
-  bool is_int8_;
-  bool fp8_round_idx_;
+  uint32_t kv_fmt_;
+  uint32_t idx_fmt_;
 };
 
 static bool dsa_plane_is_aliasable_evaluated(const array& plane, size_t align) {
@@ -823,13 +996,15 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
       float scale,
       bool fp8_round_q,
       uint32_t max_seq_len_hint,
-      bool has_overlay)
+      bool has_overlay,
+      bool idx_is_fp8)
       : UnaryPrimitive(stream),
         topk_(topk),
         scale_(scale),
         fp8_round_q_(fp8_round_q),
         max_seq_len_hint_(max_seq_len_hint),
-        has_overlay_(has_overlay) {}
+        has_overlay_(has_overlay),
+        idx_is_fp8_(idx_is_fp8) {}
 
   DEFINE_NAME(NemochonkDsaIndexerTopkCuda)
 
@@ -838,7 +1013,8 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     return rhs && topk_ == rhs->topk_ && scale_ == rhs->scale_ &&
         fp8_round_q_ == rhs->fp8_round_q_ &&
         max_seq_len_hint_ == rhs->max_seq_len_hint_ &&
-        has_overlay_ == rhs->has_overlay_;
+        has_overlay_ == rhs->has_overlay_ &&
+        idx_is_fp8_ == rhs->idx_is_fp8_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -852,8 +1028,20 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
   void eval_gpu(const std::vector<array>& inputs, array& out) override {
     auto& encoder = cu::get_command_encoder(stream());
 
-    // WAR safety: record index_cache read before launching any reader kernels.
+    // inputs: [q_idx, weights, index_cache, block_tables, q_seq_ids, q_positions,
+    //          (overlay_index_keys if has_overlay_),
+    //          (index_scales if idx_is_fp8_),
+    //          (overlay_index_scales if has_overlay_ && idx_is_fp8_)]
+    size_t opt_idx = 6u;
+    const size_t ov_k_idx = has_overlay_ ? opt_idx++ : 0u;
+    const size_t is_idx = idx_is_fp8_ ? opt_idx++ : 0u;
+    const size_t ov_s_idx = (has_overlay_ && idx_is_fp8_) ? opt_idx++ : 0u;
+
+    // WAR safety: record index_cache (and index_scales) reads before launching readers.
     mlx_node::inkling2_cuda::record_pool_ptr_read(encoder, inputs[2]);
+    if (idx_is_fp8_) {
+      mlx_node::inkling2_cuda::record_pool_ptr_read(encoder, inputs[is_idx]);
+    }
 
     array q_idx =
         cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
@@ -875,7 +1063,17 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     std::optional<array> overlay_keys;
     if (has_overlay_) {
       overlay_keys.emplace(
-          cu::ensure_row_contiguous_aligned<16>(inputs[6], stream(), encoder));
+          cu::ensure_row_contiguous_aligned<16>(inputs[ov_k_idx], stream(), encoder));
+    }
+    std::optional<array> index_scales;
+    std::optional<array> overlay_scales;
+    if (idx_is_fp8_) {
+      index_scales.emplace(
+          cu::ensure_row_contiguous_aligned<1>(inputs[is_idx], stream(), encoder));
+      if (has_overlay_) {
+        overlay_scales.emplace(
+            cu::ensure_row_contiguous_aligned<1>(inputs[ov_s_idx], stream(), encoder));
+      }
     }
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
@@ -912,17 +1110,25 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
 
     const int cuda_dev = encoder.device().cuda_device();
     const int sm_count = device_sm_count(cuda_dev);
+    const int sm_major = encoder.device().compute_capability_major();
+    const int sm_minor = encoder.device().compute_capability_minor();
     const uint32_t sm_u = static_cast<uint32_t>(std::max(1, sm_count));
+
+    const bool use_fp8_tc =
+        idx_is_fp8_ && fp8_round_q_ &&
+        (sm_major > 8 || (sm_major == 8 && sm_minor >= 9));
+    const bool tc_arch_ok = (!idx_is_fp8_) || use_fp8_tc;
+    const uint32_t tc_bn = use_fp8_tc ? 128u : 64u;
 
     const bool h_divides_16 =
         (H_idx == 1u || H_idx == 2u || H_idx == 4u || H_idx == 8u || H_idx == 16u);
     const uint32_t score_grid_x_32 = (max_keys + 31u) / 32u;
-    const uint32_t score_grid_x_64 = (max_keys + 63u) / 64u;
+    const uint32_t score_grid_x_tc = (max_keys + tc_bn - 1u) / tc_bn;
 
     constexpr uint32_t kNcPass1RegCacheElemsHost = 20u;
     constexpr uint32_t kKPartSize = 16384u;
     const bool use_k_partitioned =
-        need_score && h_divides_16 && (max_keys > kKPartSize) &&
+        need_score && h_divides_16 && tc_arch_ok && (max_keys > kKPartSize) &&
         (Q >= 64u) && (topk_ <= 8192u);
     const uint32_t k_num_parts = use_k_partitioned
         ? ((max_keys + kKPartSize - 1u) / kKPartSize)
@@ -931,7 +1137,7 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     // Tile Q:
     // - In K-partitioned mode (`max_keys > 16384 && Q >= 64`): keep tile_q up
     //   to 256 so compact [tile_q, 16384] scores (<= 16 MiB) + 16,384 keys
-    //   (4 MiB) stay resident in 24 MiB L2 between score_tc and radix11_part!
+    //   stay resident in L2 between score_tc and radix11_part!
     // - Otherwise: bound temporary FP32 scores to <= 20 MiB.
     uint32_t max_tile_q = 1u;
     if (use_k_partitioned) {
@@ -951,12 +1157,12 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
               256u, kScoreBudgetBytes / std::max<size_t>(1u, bytes_per_row))));
     }
 
-    // Determine multi-wave super_bq for TC scoring (up to 4 waves reusing staged K[64,128]).
+    // Determine multi-wave super_bq for TC scoring (up to 4 waves reusing staged K).
     const uint32_t tc_wave_q = h_divides_16 ? (4u * (16u / H_idx)) : 0u;
     uint32_t tc_super_bq = tc_wave_q;
-    const bool prefill_tc_eligible = h_divides_16 && (Q >= 25u);
-    const uint32_t score_grid_x_64_eff =
-        use_k_partitioned ? (kKPartSize / 64u) : score_grid_x_64;
+    const bool prefill_tc_eligible = h_divides_16 && tc_arch_ok && (Q >= 25u);
+    const uint32_t score_grid_x_tc_eff =
+        use_k_partitioned ? (kKPartSize / tc_bn) : score_grid_x_tc;
     if (prefill_tc_eligible && std::min<uint32_t>(Q, max_tile_q) >= 8u) {
       uint32_t waves = 4u;
       while (waves > 1u) {
@@ -967,7 +1173,7 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
           const uint32_t eff_tile_q = std::min<uint32_t>(Q, aligned_max);
           const uint32_t grid_q = (eff_tile_q + sbq - 1u) / sbq;
           if (static_cast<uint64_t>(grid_q) *
-                  static_cast<uint64_t>(score_grid_x_64_eff) >=
+                  static_cast<uint64_t>(score_grid_x_tc_eff) >=
               static_cast<uint64_t>(sm_u) * 4ull) {
             break;
           }
@@ -1052,16 +1258,16 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
                ? (static_cast<size_t>(tile_q) * static_cast<size_t>(kKPartSize))
                : (static_cast<size_t>(tile_q) * static_cast<size_t>(score_stride)))
         : 0u;
-    // Fuse FP8 E4M3FN + UE8M0 query round-trip directly into `decode_sharedk`
-    // and `simd` scorers (eliminating the standalone 4-CTA launch + DRAM
-    // round-trip on all decode / verify / MTP draft steps where Q <= 24).
-    // Only allocate `q_round_ws` and run the 1-shot pre-round pass when at
-    // least one tile uses the cp.async Tensor Core scorer (`score_tc`).
     const bool any_tc_tile = use_k_partitioned ||
-        (need_score && h_divides_16 &&
+        (need_score && h_divides_16 && tc_arch_ok &&
          (prefill_tc_eligible ? (tile_q >= 8u) : (tile_q >= 25u)));
-    const bool need_q_round_pass = need_score && fp8_round_q_ && any_tc_tile;
+    const bool need_q_round_pass =
+        need_score && fp8_round_q_ && any_tc_tile && (!use_fp8_tc);
+    const bool need_q_fp8_pass = need_score && any_tc_tile && use_fp8_tc;
     const size_t need_q_round_rows = need_q_round_pass
+        ? (static_cast<size_t>(Q) * static_cast<size_t>(H_idx))
+        : 0u;
+    const size_t need_q_fp8_rows = need_q_fp8_pass
         ? (static_cast<size_t>(Q) * static_cast<size_t>(H_idx))
         : 0u;
 
@@ -1069,7 +1275,10 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
     std::optional<array> cand_ids_ws;
     std::optional<array> cand_scores_ws;
     std::optional<array> q_round_ws;
-    if (need_scores > 0 || max_cand_elems > 0 || need_q_round_rows > 0) {
+    std::optional<array> q_fp8_ws;
+    std::optional<array> q_fp8_scales_ws;
+    if (need_scores > 0 || max_cand_elems > 0 || need_q_round_rows > 0 ||
+        need_q_fp8_rows > 0) {
       auto& ws = get_dsa_workspace(cuda_dev, stream().index);
       uint64_t my_gen = 0;
       size_t alloc_bytes = 0;
@@ -1077,23 +1286,32 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
         std::lock_guard<std::mutex> lk(ws.mu);
         my_gen = ++ws.use_gen;
         ws.ensure_locked(
-            need_scores, max_cand_elems, need_q_round_rows, 0u, encoder);
+            need_scores, max_cand_elems, need_q_round_rows, 0u, encoder,
+            need_q_fp8_rows);
         if (need_scores > 0) scores_ws.emplace(*ws.scores);
         if (max_cand_elems > 0) {
           cand_ids_ws.emplace(*ws.cand_ids);
           cand_scores_ws.emplace(*ws.cand_scores);
         }
         if (need_q_round_rows > 0) q_round_ws.emplace(*ws.q_round);
+        if (need_q_fp8_rows > 0) {
+          q_fp8_ws.emplace(*ws.q_fp8);
+          q_fp8_scales_ws.emplace(*ws.q_fp8_scales);
+        }
         alloc_bytes = ws.allocated_bytes_locked();
       }
       if (scores_ws) encoder.add_temporary(*scores_ws);
       if (cand_ids_ws) encoder.add_temporary(*cand_ids_ws);
       if (cand_scores_ws) encoder.add_temporary(*cand_scores_ws);
       if (q_round_ws) encoder.add_temporary(*q_round_ws);
+      if (q_fp8_ws) {
+        encoder.add_temporary(*q_fp8_ws);
+        encoder.add_temporary(*q_fp8_scales_ws);
+      }
       schedule_dsa_idle_release(ws, my_gen, alloc_bytes, encoder);
     }
 
-    // 1-shot FP8 E4M3FN + UE8M0 query pre-round pass.
+    // 1-shot FP8 E4M3FN + UE8M0 query pre-round (BF16 TC) or pre-quantize (FP8 TC).
     if (q_round_ws) {
       const uint32_t total_q_rows = Q * H_idx;
       encoder.set_input_array(q_idx);
@@ -1106,6 +1324,21 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
       fargs.append<uint32_t>(total_q_rows);
       encoder.add_kernel_node_raw(
           fn_fp8, dim3((total_q_rows + 3u) / 4u, 1, 1), dim3(128, 1, 1), {}, 0,
+          fargs.args());
+    } else if (q_fp8_ws) {
+      const uint32_t total_q_rows = Q * H_idx;
+      encoder.set_input_array(q_idx);
+      encoder.set_output_array(*q_fp8_ws);
+      encoder.set_output_array(*q_fp8_scales_ws);
+      auto fn_qfp8 =
+          dsa_kernel(encoder.device(), "nc_dsa_fp8_quantize_128_cuda");
+      cu::KernelArgs fargs;
+      fargs.append(q_idx);
+      fargs.append(*q_fp8_ws);
+      fargs.append(*q_fp8_scales_ws);
+      fargs.append<uint32_t>(total_q_rows);
+      encoder.add_kernel_node_raw(
+          fn_qfp8, dim3((total_q_rows + 3u) / 4u, 1, 1), dim3(128, 1, 1), {}, 0,
           fargs.args());
     }
     const array& q_score_src = q_round_ws ? *q_round_ws : q_idx;
@@ -1130,8 +1363,8 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
       ensure_smem_carveout(fn_merge, 100);
     }
 
-    auto get_tc_entry = [&](uint32_t h) -> const char* {
-      static constexpr const char* kTc[2][2][5] = {
+    auto get_tc_entry = [&](uint32_t h, bool fp8_tc) -> const char* {
+      static constexpr const char* kTcBf16[2][2][5] = {
           {
               {"nc_dsa_indexer_score_tc_cuda<false, false, 1>",
                "nc_dsa_indexer_score_tc_cuda<false, false, 2>",
@@ -1157,33 +1390,168 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
                "nc_dsa_indexer_score_tc_cuda<true, true, 16>"},
           },
       };
+      static constexpr const char* kTcFp8[2][2][5] = {
+          {
+              {"nc_dsa_indexer_score_tc_fp8_cuda<false, false, 1>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 2>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 4>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 8>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, false, 16>"},
+              {"nc_dsa_indexer_score_tc_fp8_cuda<false, true, 1>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 2>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 4>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 8>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<false, true, 16>"},
+          },
+          {
+              {"nc_dsa_indexer_score_tc_fp8_cuda<true, false, 1>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 2>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 4>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 8>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, false, 16>"},
+              {"nc_dsa_indexer_score_tc_fp8_cuda<true, true, 1>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 2>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 4>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 8>",
+               "nc_dsa_indexer_score_tc_fp8_cuda<true, true, 16>"},
+          },
+      };
       int hi = 0;
       if (h == 2u) hi = 1;
       else if (h == 4u) hi = 2;
       else if (h == 8u) hi = 3;
       else if (h == 16u) hi = 4;
-      return kTc[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0][hi];
+      return fp8_tc
+          ? kTcFp8[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0][hi]
+          : kTcBf16[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0][hi];
     };
 
-    static constexpr const char* kSimdEntries[2][2] = {
-        {"nc_dsa_indexer_score_simd_cuda<false, false>",
-         "nc_dsa_indexer_score_simd_cuda<false, true>"},
-        {"nc_dsa_indexer_score_simd_cuda<true, false>",
-         "nc_dsa_indexer_score_simd_cuda<true, true>"},
+    static constexpr const char* kSimdEntries[2][2][2] = {
+        {{"nc_dsa_indexer_score_simd_cuda<false, false, false>",
+          "nc_dsa_indexer_score_simd_cuda<false, false, true>"},
+         {"nc_dsa_indexer_score_simd_cuda<false, true, false>",
+          "nc_dsa_indexer_score_simd_cuda<false, true, true>"}},
+        {{"nc_dsa_indexer_score_simd_cuda<true, false, false>",
+          "nc_dsa_indexer_score_simd_cuda<true, false, true>"},
+         {"nc_dsa_indexer_score_simd_cuda<true, true, false>",
+          "nc_dsa_indexer_score_simd_cuda<true, true, true>"}},
     };
-    static constexpr const char* kSharedKEntries[2][2] = {
-        {"nc_dsa_indexer_score_decode_sharedk_cuda<false, false>",
-         "nc_dsa_indexer_score_decode_sharedk_cuda<false, true>"},
-        {"nc_dsa_indexer_score_decode_sharedk_cuda<true, false>",
-         "nc_dsa_indexer_score_decode_sharedk_cuda<true, true>"},
+    static constexpr const char* kSharedKEntries[2][2][2] = {
+        {{"nc_dsa_indexer_score_decode_sharedk_cuda<false, false, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<false, false, true>"},
+         {"nc_dsa_indexer_score_decode_sharedk_cuda<false, true, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<false, true, true>"}},
+        {{"nc_dsa_indexer_score_decode_sharedk_cuda<true, false, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<true, false, true>"},
+         {"nc_dsa_indexer_score_decode_sharedk_cuda<true, true, false>",
+          "nc_dsa_indexer_score_decode_sharedk_cuda<true, true, true>"}},
+    };
+
+    auto launch_tc_score = [&](uint32_t q0, uint32_t nq, uint32_t k_lo,
+                               uint32_t k_hi, uint32_t stride,
+                               uint32_t grid_x, uint32_t grid_y) {
+      auto fn_tc = dsa_kernel(encoder.device(), get_tc_entry(H_idx, use_fp8_tc));
+      ensure_smem_carveout(fn_tc, 100);
+      if (use_fp8_tc) {
+        encoder.set_input_array(*q_fp8_ws);
+        encoder.set_input_array(*q_fp8_scales_ws);
+        encoder.set_input_array(q_idx);
+        encoder.set_input_array(weights);
+        encoder.set_input_array(index_cache);
+        encoder.set_input_array(*index_scales);
+        if (overlay_keys) encoder.set_input_array(*overlay_keys);
+        if (overlay_scales) encoder.set_input_array(*overlay_scales);
+        encoder.set_input_array(block_tables);
+        encoder.set_input_array(q_seq_ids);
+        encoder.set_input_array(q_positions);
+        encoder.set_output_array(*scores_ws);
+
+        cu::KernelArgs sargs;
+        sargs.append(*q_fp8_ws);
+        sargs.append(*q_fp8_scales_ws);
+        sargs.append(q_idx);
+        sargs.append(weights);
+        sargs.append(index_cache);
+        sargs.append(*index_scales);
+        if (overlay_keys) {
+          sargs.append(*overlay_keys);
+          sargs.append(*overlay_scales);
+        } else {
+          sargs.append<CUdeviceptr>(0);
+          sargs.append<CUdeviceptr>(0);
+        }
+        sargs.append(block_tables);
+        sargs.append(q_seq_ids);
+        sargs.append(q_positions);
+        sargs.append(*scores_ws);
+        sargs.append<uint32_t>(nq);
+        sargs.append<uint32_t>(q0);
+        sargs.append<uint32_t>(tc_super_bq);
+        sargs.append<uint32_t>(topk_);
+        sargs.append<uint32_t>(max_keys);
+        sargs.append<uint32_t>(k_lo);
+        sargs.append<uint32_t>(k_hi);
+        sargs.append<uint32_t>(stride);
+        sargs.append<uint32_t>(block_size);
+        sargs.append<uint32_t>(num_pages);
+        sargs.append<uint32_t>(max_blocks);
+        sargs.append<uint32_t>(num_seqs);
+        sargs.append<uint32_t>(base_len);
+        sargs.append<uint32_t>(overlay_len);
+        sargs.append<float>(scale_);
+        sargs.append<uint64_t>(w_row_stride);
+        encoder.add_kernel_node_raw(
+            fn_tc, dim3(grid_x, grid_y, 1), dim3(256, 1, 1), {}, 0,
+            sargs.args());
+      } else {
+        encoder.set_input_array(q_score_src);
+        encoder.set_input_array(weights);
+        encoder.set_input_array(index_cache);
+        if (overlay_keys) encoder.set_input_array(*overlay_keys);
+        encoder.set_input_array(block_tables);
+        encoder.set_input_array(q_seq_ids);
+        encoder.set_input_array(q_positions);
+        encoder.set_output_array(*scores_ws);
+
+        cu::KernelArgs sargs;
+        sargs.append(q_score_src);
+        sargs.append(weights);
+        sargs.append(index_cache);
+        if (overlay_keys) {
+          sargs.append(*overlay_keys);
+        } else {
+          sargs.append<CUdeviceptr>(0);
+        }
+        sargs.append(block_tables);
+        sargs.append(q_seq_ids);
+        sargs.append(q_positions);
+        sargs.append(*scores_ws);
+        sargs.append<uint32_t>(nq);
+        sargs.append<uint32_t>(q0);
+        sargs.append<uint32_t>(tc_super_bq);
+        sargs.append<uint32_t>(topk_);
+        sargs.append<uint32_t>(max_keys);
+        sargs.append<uint32_t>(k_lo);
+        sargs.append<uint32_t>(k_hi);
+        sargs.append<uint32_t>(stride);
+        sargs.append<uint32_t>(block_size);
+        sargs.append<uint32_t>(num_pages);
+        sargs.append<uint32_t>(max_blocks);
+        sargs.append<uint32_t>(num_seqs);
+        sargs.append<uint32_t>(base_len);
+        sargs.append<uint32_t>(overlay_len);
+        sargs.append<float>(scale_);
+        sargs.append<uint64_t>(w_row_stride);
+        encoder.add_kernel_node_raw(
+            fn_tc, dim3(grid_x, grid_y, 1), dim3(256, 1, 1), {}, 0,
+            sargs.args());
+      }
     };
 
     for (uint32_t q0 = 0u; q0 < Q; q0 += tile_q) {
       const uint32_t nq = std::min<uint32_t>(tile_q, Q - q0);
 
       if (use_k_partitioned) {
-        auto fn_tc = dsa_kernel(encoder.device(), get_tc_entry(H_idx));
-        ensure_smem_carveout(fn_tc, 100);
         const uint32_t tc_grid_x = (nq + tc_super_bq - 1u) / tc_super_bq;
 
         for (uint32_t p = 0u; p < k_num_parts; ++p) {
@@ -1192,51 +1560,11 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
           const uint32_t part_len = k_hi - k_lo;
           const uint32_t part_stride =
               std::max<uint32_t>(32u, round_up_32(part_len));
-          const uint32_t part_grid_y = (part_len + 63u) / 64u;
+          const uint32_t part_grid_y = (part_len + tc_bn - 1u) / tc_bn;
           const uint32_t tg_part =
               (part_len <= 4096u) ? 256u : ((part_len <= 8192u) ? 512u : 1024u);
 
-          encoder.set_input_array(q_score_src);
-          encoder.set_input_array(weights);
-          encoder.set_input_array(index_cache);
-          if (overlay_keys) encoder.set_input_array(*overlay_keys);
-          encoder.set_input_array(block_tables);
-          encoder.set_input_array(q_seq_ids);
-          encoder.set_input_array(q_positions);
-          encoder.set_output_array(*scores_ws);
-
-          cu::KernelArgs sargs;
-          sargs.append(q_score_src);
-          sargs.append(weights);
-          sargs.append(index_cache);
-          if (overlay_keys) {
-            sargs.append(*overlay_keys);
-          } else {
-            sargs.append<CUdeviceptr>(0);
-          }
-          sargs.append(block_tables);
-          sargs.append(q_seq_ids);
-          sargs.append(q_positions);
-          sargs.append(*scores_ws);
-          sargs.append<uint32_t>(nq);
-          sargs.append<uint32_t>(q0);
-          sargs.append<uint32_t>(tc_super_bq);
-          sargs.append<uint32_t>(topk_);
-          sargs.append<uint32_t>(max_keys);
-          sargs.append<uint32_t>(k_lo);
-          sargs.append<uint32_t>(k_hi);
-          sargs.append<uint32_t>(part_stride);
-          sargs.append<uint32_t>(block_size);
-          sargs.append<uint32_t>(num_pages);
-          sargs.append<uint32_t>(max_blocks);
-          sargs.append<uint32_t>(num_seqs);
-          sargs.append<uint32_t>(base_len);
-          sargs.append<uint32_t>(overlay_len);
-          sargs.append<float>(scale_);
-          sargs.append<uint64_t>(w_row_stride);
-          encoder.add_kernel_node_raw(
-              fn_tc, dim3(tc_grid_x, part_grid_y, 1), dim3(256, 1, 1), {}, 0,
-              sargs.args());
+          launch_tc_score(q0, nq, k_lo, k_hi, part_stride, tc_grid_x, part_grid_y);
 
           encoder.set_input_array(*scores_ws);
           encoder.set_input_array(q_positions);
@@ -1278,6 +1606,10 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
         encoder.set_output_array(*cand_ids_ws);
         encoder.set_output_array(*cand_scores_ws);
         if (q_round_ws) encoder.set_output_array(*q_round_ws);
+        if (q_fp8_ws) {
+          encoder.set_output_array(*q_fp8_ws);
+          encoder.set_output_array(*q_fp8_scales_ws);
+        }
 
         cu::KernelArgs margs;
         margs.append(*cand_ids_ws);
@@ -1297,107 +1629,104 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
 
       // Dispatch 1: Score
       if (need_score) {
-        encoder.set_input_array(q_score_src);
-        encoder.set_input_array(weights);
-        encoder.set_input_array(index_cache);
-        if (overlay_keys) encoder.set_input_array(*overlay_keys);
-        encoder.set_input_array(block_tables);
-        encoder.set_input_array(q_seq_ids);
-        encoder.set_input_array(q_positions);
-        encoder.set_output_array(*scores_ws);
-
-        const bool use_tc =
-            h_divides_16 && (prefill_tc_eligible ? (nq >= 8u) : (nq >= 25u));
+        const bool use_tc = h_divides_16 && tc_arch_ok &&
+            (prefill_tc_eligible ? (nq >= 8u) : (nq >= 25u));
         const bool use_sharedk = !use_tc && (nq >= 2u) && (nq <= 24u);
 
-        cu::KernelArgs sargs;
-        sargs.append(q_score_src);
-        sargs.append(weights);
-        sargs.append(index_cache);
-        if (overlay_keys) {
-          sargs.append(*overlay_keys);
-        } else {
-          sargs.append<CUdeviceptr>(0);
-        }
-        sargs.append(block_tables);
-        sargs.append(q_seq_ids);
-        sargs.append(q_positions);
-        sargs.append(*scores_ws);
-        sargs.append<uint32_t>(nq);
-        sargs.append<uint32_t>(q0);
         if (use_tc) {
-          auto fn_tc = dsa_kernel(encoder.device(), get_tc_entry(H_idx));
-          ensure_smem_carveout(fn_tc, 100);
-          sargs.append<uint32_t>(tc_super_bq);
-          sargs.append<uint32_t>(topk_);
-          sargs.append<uint32_t>(max_keys);
-          sargs.append<uint32_t>(0u);
-          sargs.append<uint32_t>(max_keys);
-          sargs.append<uint32_t>(score_stride);
-          sargs.append<uint32_t>(block_size);
-          sargs.append<uint32_t>(num_pages);
-          sargs.append<uint32_t>(max_blocks);
-          sargs.append<uint32_t>(num_seqs);
-          sargs.append<uint32_t>(base_len);
-          sargs.append<uint32_t>(overlay_len);
-          sargs.append<float>(scale_);
-          sargs.append<uint64_t>(w_row_stride);
-          encoder.add_kernel_node_raw(
-              fn_tc,
-              dim3((nq + tc_super_bq - 1u) / tc_super_bq, score_grid_x_64, 1),
-              dim3(256, 1, 1), {}, 0, sargs.args());
-        } else if (use_sharedk) {
-          auto fn_sk = dsa_kernel(
-              encoder.device(),
-              kSharedKEntries[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0]);
-          ensure_smem_carveout(fn_sk, 0);
-          const uint32_t q_group_size = std::max<uint32_t>(
-              1u,
-              (num_seqs == 1u && nq <= 8u)
-                  ? nq
-                  : ((nq % num_seqs == 0u && (nq / num_seqs) <= 8u)
-                         ? (nq / num_seqs)
-                         : 4u));
-          const uint32_t sk_grid_y =
-              (nq + q_group_size - 1u) / q_group_size;
-          sargs.append<uint32_t>(q_group_size);
-          sargs.append<uint32_t>(H_idx);
-          sargs.append<uint32_t>(topk_);
-          sargs.append<uint32_t>(max_keys);
-          sargs.append<uint32_t>(score_stride);
-          sargs.append<uint32_t>(block_size);
-          sargs.append<uint32_t>(num_pages);
-          sargs.append<uint32_t>(max_blocks);
-          sargs.append<uint32_t>(num_seqs);
-          sargs.append<uint32_t>(base_len);
-          sargs.append<uint32_t>(overlay_len);
-          sargs.append<float>(scale_);
-          sargs.append<uint64_t>(w_row_stride);
-          sargs.append<uint32_t>(fuse_fp8_round_q);
-          encoder.add_kernel_node_raw(
-              fn_sk, dim3(score_grid_x_32, sk_grid_y, 1), dim3(256, 1, 1), {},
-              0, sargs.args());
+          launch_tc_score(
+              q0, nq, 0u, max_keys, score_stride,
+              (nq + tc_super_bq - 1u) / tc_super_bq, score_grid_x_tc);
         } else {
-          auto fn_simd = dsa_kernel(
-              encoder.device(),
-              kSimdEntries[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0]);
-          ensure_smem_carveout(fn_simd, 0);
-          sargs.append<uint32_t>(H_idx);
-          sargs.append<uint32_t>(topk_);
-          sargs.append<uint32_t>(max_keys);
-          sargs.append<uint32_t>(score_stride);
-          sargs.append<uint32_t>(block_size);
-          sargs.append<uint32_t>(num_pages);
-          sargs.append<uint32_t>(max_blocks);
-          sargs.append<uint32_t>(num_seqs);
-          sargs.append<uint32_t>(base_len);
-          sargs.append<uint32_t>(overlay_len);
-          sargs.append<float>(scale_);
-          sargs.append<uint64_t>(w_row_stride);
-          sargs.append<uint32_t>(fuse_fp8_round_q);
-          encoder.add_kernel_node_raw(
-              fn_simd, dim3(score_grid_x_32, nq, 1), dim3(256, 1, 1), {}, 0,
-              sargs.args());
+          encoder.set_input_array(q_score_src);
+          encoder.set_input_array(weights);
+          encoder.set_input_array(index_cache);
+          if (index_scales) encoder.set_input_array(*index_scales);
+          if (overlay_keys) encoder.set_input_array(*overlay_keys);
+          if (overlay_scales) encoder.set_input_array(*overlay_scales);
+          encoder.set_input_array(block_tables);
+          encoder.set_input_array(q_seq_ids);
+          encoder.set_input_array(q_positions);
+          encoder.set_output_array(*scores_ws);
+
+          cu::KernelArgs sargs;
+          sargs.append(q_score_src);
+          sargs.append(weights);
+          sargs.append(index_cache);
+          if (index_scales) {
+            sargs.append(*index_scales);
+          } else {
+            sargs.append<CUdeviceptr>(0);
+          }
+          if (overlay_keys) {
+            sargs.append(*overlay_keys);
+          } else {
+            sargs.append<CUdeviceptr>(0);
+          }
+          if (overlay_scales) {
+            sargs.append(*overlay_scales);
+          } else {
+            sargs.append<CUdeviceptr>(0);
+          }
+          sargs.append(block_tables);
+          sargs.append(q_seq_ids);
+          sargs.append(q_positions);
+          sargs.append(*scores_ws);
+          sargs.append<uint32_t>(nq);
+          sargs.append<uint32_t>(q0);
+          if (use_sharedk) {
+            auto fn_sk = dsa_kernel(
+                encoder.device(),
+                kSharedKEntries[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0][idx_is_fp8_ ? 1 : 0]);
+            ensure_smem_carveout(fn_sk, 0);
+            const uint32_t q_group_size = std::max<uint32_t>(
+                1u,
+                (num_seqs == 1u && nq <= 8u)
+                    ? nq
+                    : ((nq % num_seqs == 0u && (nq / num_seqs) <= 8u)
+                           ? (nq / num_seqs)
+                           : 4u));
+            const uint32_t sk_grid_y =
+                (nq + q_group_size - 1u) / q_group_size;
+            sargs.append<uint32_t>(q_group_size);
+            sargs.append<uint32_t>(H_idx);
+            sargs.append<uint32_t>(topk_);
+            sargs.append<uint32_t>(max_keys);
+            sargs.append<uint32_t>(score_stride);
+            sargs.append<uint32_t>(block_size);
+            sargs.append<uint32_t>(num_pages);
+            sargs.append<uint32_t>(max_blocks);
+            sargs.append<uint32_t>(num_seqs);
+            sargs.append<uint32_t>(base_len);
+            sargs.append<uint32_t>(overlay_len);
+            sargs.append<float>(scale_);
+            sargs.append<uint64_t>(w_row_stride);
+            sargs.append<uint32_t>(fuse_fp8_round_q);
+            encoder.add_kernel_node_raw(
+                fn_sk, dim3(score_grid_x_32, sk_grid_y, 1), dim3(256, 1, 1), {},
+                0, sargs.args());
+          } else {
+            auto fn_simd = dsa_kernel(
+                encoder.device(),
+                kSimdEntries[w_f32 ? 1 : 0][has_overlay_ ? 1 : 0][idx_is_fp8_ ? 1 : 0]);
+            ensure_smem_carveout(fn_simd, 0);
+            sargs.append<uint32_t>(H_idx);
+            sargs.append<uint32_t>(topk_);
+            sargs.append<uint32_t>(max_keys);
+            sargs.append<uint32_t>(score_stride);
+            sargs.append<uint32_t>(block_size);
+            sargs.append<uint32_t>(num_pages);
+            sargs.append<uint32_t>(max_blocks);
+            sargs.append<uint32_t>(num_seqs);
+            sargs.append<uint32_t>(base_len);
+            sargs.append<uint32_t>(overlay_len);
+            sargs.append<float>(scale_);
+            sargs.append<uint64_t>(w_row_stride);
+            sargs.append<uint32_t>(fuse_fp8_round_q);
+            encoder.add_kernel_node_raw(
+                fn_simd, dim3(score_grid_x_32, nq, 1), dim3(256, 1, 1), {}, 0,
+                sargs.args());
+          }
         }
       }
 
@@ -1435,6 +1764,10 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
         encoder.set_output_array(*cand_ids_ws);
         encoder.set_output_array(*cand_scores_ws);
         if (q_round_ws) encoder.set_output_array(*q_round_ws);
+        if (q_fp8_ws) {
+          encoder.set_output_array(*q_fp8_ws);
+          encoder.set_output_array(*q_fp8_scales_ws);
+        }
         cu::KernelArgs margs;
         margs.append(*cand_ids_ws);
         margs.append(*cand_scores_ws);
@@ -1457,6 +1790,10 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
         if (cand_ids_ws) encoder.set_output_array(*cand_ids_ws);
         if (cand_scores_ws) encoder.set_output_array(*cand_scores_ws);
         if (q_round_ws) encoder.set_output_array(*q_round_ws);
+        if (q_fp8_ws) {
+          encoder.set_output_array(*q_fp8_ws);
+          encoder.set_output_array(*q_fp8_scales_ws);
+        }
         cu::KernelArgs targs;
         if (scores_ws) {
           targs.append(*scores_ws);
@@ -1483,22 +1820,23 @@ class NemochonkDsaIndexerTopkCuda final : public UnaryPrimitive {
   bool fp8_round_q_;
   uint32_t max_seq_len_hint_;
   bool has_overlay_;
+  bool idx_is_fp8_;
 };
 
 // ============================================================================
-// 4. Paged Sparse / Dense MQA Primitive (H_kv = 1, D = 256, BF16 & Int8)
+// 4. Paged Sparse / Dense MQA Primitive (H_kv = 1, D = 256, BF16 / Int8 / FP8)
 // ============================================================================
 class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
  public:
   NemochonkDsaPagedMqaCuda(
       Stream stream,
       float sm_scale,
-      bool is_int8,
+      uint32_t kv_fmt,
       bool use_sparse,
       uint32_t max_seq_len_hint)
       : UnaryPrimitive(stream),
         sm_scale_(sm_scale),
-        is_int8_(is_int8),
+        kv_fmt_(kv_fmt),
         use_sparse_(use_sparse),
         max_seq_len_hint_(max_seq_len_hint) {}
 
@@ -1506,7 +1844,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
 
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const NemochonkDsaPagedMqaCuda*>(&other);
-    return rhs && sm_scale_ == rhs->sm_scale_ && is_int8_ == rhs->is_int8_ &&
+    return rhs && sm_scale_ == rhs->sm_scale_ && kv_fmt_ == rhs->kv_fmt_ &&
         use_sparse_ == rhs->use_sparse_ &&
         max_seq_len_hint_ == rhs->max_seq_len_hint_;
   }
@@ -1523,14 +1861,15 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
     auto& encoder = cu::get_command_encoder(stream());
 
     // inputs: [q, key_cache, value_cache, block_tables, q_seq_ids, q_positions,
-    //          (k_scales, v_scales if is_int8_), (topk_indices if use_sparse_)]
+    //          (k_scales, v_scales if kv_fmt_ != 0), (topk_indices if use_sparse_)]
+    const bool has_scales = (kv_fmt_ != 0u);
     size_t idx = 6u;
-    const size_t ks_idx = is_int8_ ? idx++ : 0u;
-    const size_t vs_idx = is_int8_ ? idx++ : 0u;
+    const size_t ks_idx = has_scales ? idx++ : 0u;
+    const size_t vs_idx = has_scales ? idx++ : 0u;
     const size_t tk_idx = use_sparse_ ? idx++ : 0u;
 
-    const array* ks_in_ptr = is_int8_ ? &inputs[ks_idx] : nullptr;
-    const array* vs_in_ptr = is_int8_ ? &inputs[vs_idx] : nullptr;
+    const array* ks_in_ptr = has_scales ? &inputs[ks_idx] : nullptr;
+    const array* vs_in_ptr = has_scales ? &inputs[vs_idx] : nullptr;
 
     // WAR safety: record KV + scale pool reads before dispatching any reader.
     mlx_node::inkling2_cuda::record_kv_pool_read(
@@ -1549,11 +1888,16 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
     std::optional<array> ks_b;
     std::optional<array> vs_b;
     std::optional<array> tk_b;
-    if (is_int8_) {
+    if (kv_fmt_ == 1u) {
       ks_b.emplace(
           cu::ensure_row_contiguous_aligned<4>(inputs[ks_idx], stream(), encoder));
       vs_b.emplace(
           cu::ensure_row_contiguous_aligned<4>(inputs[vs_idx], stream(), encoder));
+    } else if (kv_fmt_ == 2u) {
+      ks_b.emplace(
+          cu::ensure_row_contiguous_aligned<2>(inputs[ks_idx], stream(), encoder));
+      vs_b.emplace(
+          cu::ensure_row_contiguous_aligned<2>(inputs[vs_idx], stream(), encoder));
     }
     if (use_sparse_) {
       tk_b.emplace(
@@ -1580,22 +1924,10 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
     if (max_seq_len_hint_ > 0u && max_seq_len_hint_ < raw_max_keys) {
       raw_max_keys = max_seq_len_hint_;
     }
-    // For decode/verify (`Q <= 24`), use coarse power-of-2 bucketing so CUDA
-    // Graph keys stay stable across growing contexts. For prefill (`Q >= 25`,
-    // where CUDA Graphs are disabled), round to 16,384-key steps above 32K so
-    // contexts like 154K don't over-allocate `score_stride` to 262K and lose
-    // 2x K-reuse / Tensor Core tiling.
     const uint32_t max_keys = (Q >= 25u && raw_max_keys > 32768u)
         ? std::min<uint32_t>(cap_keys, ((raw_max_keys + 16383u) / 16384u) * 16384u)
         : bucket_dsa_max_keys(raw_max_keys, cap_keys);
 
-    // Tensor Core MQA dispatch tiers (SM >= 80, D = 256, H_kv = 1):
-    //   1. Dense 4Q TC (`Kernel 13`, ceil(Q/4) CTAs): takes over at
-    //      `Q >= 192 && Q >= num_seqs * 16` where 48+ SMs are saturated.
-    //   2. 16-head Split-K TC (`Kernel 12`, Q * ceil(H_q/16) * k_splits CTAs):
-    //      handles `H_q >= 8` for BOTH sparse (all Q, Split-K for Q = 1..31,
-    //      k_splits = 1 for Q >= 32) AND dense (Q < 192 or small Q/seq).
-    //   3. Scalar/SIMD Split-K MQA (`Kernel 9`): fallback for H_q < 8 or sm < 80.
     const int cuda_dev = encoder.device().cuda_device();
     const int sm_count = device_sm_count(cuda_dev);
     const int sm_major = encoder.device().compute_capability_major();
@@ -1607,7 +1939,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       encoder.set_input_array(q_b);
       encoder.set_input_array(kc_b);
       encoder.set_input_array(vc_b);
-      if (is_int8_) {
+      if (has_scales) {
         encoder.set_input_array(*ks_b);
         encoder.set_input_array(*vs_b);
       }
@@ -1616,10 +1948,12 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       encoder.set_input_array(pos_b);
       encoder.set_output_array(out);
 
-      auto fn = dsa_kernel(
-          encoder.device(),
-          is_int8_ ? "nc_dsa_paged_mqa_prefill_dense_tc_cuda<true>"
-                   : "nc_dsa_paged_mqa_prefill_dense_tc_cuda<false>");
+      static constexpr const char* kDenseTcEntries[3] = {
+          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<0>",
+          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<1>",
+          "nc_dsa_paged_mqa_prefill_dense_tc_cuda<2>",
+      };
+      auto fn = dsa_kernel(encoder.device(), kDenseTcEntries[kv_fmt_]);
       constexpr int kDenseSmemBytes = 49664;
       ensure_dynamic_smem(fn, kDenseSmemBytes);
       ensure_smem_carveout(fn, 100);
@@ -1627,7 +1961,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       args.append(q_b);
       args.append(kc_b);
       args.append(vc_b);
-      if (is_int8_) {
+      if (has_scales) {
         args.append(*ks_b);
         args.append(*vs_b);
       } else {
@@ -1655,15 +1989,17 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
 
     const uint32_t work_keys = use_sparse_ ? topk : max_keys;
     if (sm_major >= 8 && H_q >= 8u) {
-      static constexpr const char* kTc16hEntries[2][2] = {
-          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, false>",
-           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<false, true>"},
-          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, false>",
-           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<true, true>"},
+      static constexpr const char* kTc16hEntries[3][2] = {
+          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<0, false>",
+           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<0, true>"},
+          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<1, false>",
+           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<1, true>"},
+          {"nc_dsa_paged_mqa_prefill_sparse_tc_cuda<2, false>",
+           "nc_dsa_paged_mqa_prefill_sparse_tc_cuda<2, true>"},
       };
       auto fn = dsa_kernel(
           encoder.device(),
-          kTc16hEntries[is_int8_ ? 1 : 0][use_sparse_ ? 1 : 0]);
+          kTc16hEntries[kv_fmt_][use_sparse_ ? 1 : 0]);
       ensure_smem_carveout(fn, 100);
 
       const uint32_t k_splits =
@@ -1673,7 +2009,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
         encoder.set_input_array(q_b);
         encoder.set_input_array(kc_b);
         encoder.set_input_array(vc_b);
-        if (is_int8_) {
+        if (has_scales) {
           encoder.set_input_array(*ks_b);
           encoder.set_input_array(*vs_b);
         }
@@ -1687,7 +2023,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
         args.append(q_b);
         args.append(kc_b);
         args.append(vc_b);
-        if (is_int8_) {
+        if (has_scales) {
           args.append(*ks_b);
           args.append(*vs_b);
         } else {
@@ -1747,7 +2083,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       encoder.set_input_array(q_b);
       encoder.set_input_array(kc_b);
       encoder.set_input_array(vc_b);
-      if (is_int8_) {
+      if (has_scales) {
         encoder.set_input_array(*ks_b);
         encoder.set_input_array(*vs_b);
       }
@@ -1763,7 +2099,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       s1args.append(q_b);
       s1args.append(kc_b);
       s1args.append(vc_b);
-      if (is_int8_) {
+      if (has_scales) {
         s1args.append(*ks_b);
         s1args.append(*vs_b);
       } else {
@@ -1823,22 +2159,24 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
     const uint32_t k_splits =
         choose_mqa_k_splits(Q, head_groups, work_keys, sm_count);
 
-    static constexpr const char* kSplitkEntries[2][2] = {
-        {"nc_dsa_paged_mqa_splitk_cuda<false, false>",
-         "nc_dsa_paged_mqa_splitk_cuda<false, true>"},
-        {"nc_dsa_paged_mqa_splitk_cuda<true, false>",
-         "nc_dsa_paged_mqa_splitk_cuda<true, true>"},
+    static constexpr const char* kSplitkEntries[3][2] = {
+        {"nc_dsa_paged_mqa_splitk_cuda<0, false>",
+         "nc_dsa_paged_mqa_splitk_cuda<0, true>"},
+        {"nc_dsa_paged_mqa_splitk_cuda<1, false>",
+         "nc_dsa_paged_mqa_splitk_cuda<1, true>"},
+        {"nc_dsa_paged_mqa_splitk_cuda<2, false>",
+         "nc_dsa_paged_mqa_splitk_cuda<2, true>"},
     };
     auto fn_s1 = dsa_kernel(
         encoder.device(),
-        kSplitkEntries[is_int8_ ? 1 : 0][use_sparse_ ? 1 : 0]);
+        kSplitkEntries[kv_fmt_][use_sparse_ ? 1 : 0]);
     ensure_smem_carveout(fn_s1, 0);
 
     if (k_splits == 1u) {
       encoder.set_input_array(q_b);
       encoder.set_input_array(kc_b);
       encoder.set_input_array(vc_b);
-      if (is_int8_) {
+      if (has_scales) {
         encoder.set_input_array(*ks_b);
         encoder.set_input_array(*vs_b);
       }
@@ -1852,7 +2190,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
       args.append(q_b);
       args.append(kc_b);
       args.append(vc_b);
-      if (is_int8_) {
+      if (has_scales) {
         args.append(*ks_b);
         args.append(*vs_b);
       } else {
@@ -1913,7 +2251,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
     encoder.set_input_array(q_b);
     encoder.set_input_array(kc_b);
     encoder.set_input_array(vc_b);
-    if (is_int8_) {
+    if (has_scales) {
       encoder.set_input_array(*ks_b);
       encoder.set_input_array(*vs_b);
     }
@@ -1929,7 +2267,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
     s1args.append(q_b);
     s1args.append(kc_b);
     s1args.append(vc_b);
-    if (is_int8_) {
+    if (has_scales) {
       s1args.append(*ks_b);
       s1args.append(*vs_b);
     } else {
@@ -1988,7 +2326,7 @@ class NemochonkDsaPagedMqaCuda final : public UnaryPrimitive {
 
  private:
   float sm_scale_;
-  bool is_int8_;
+  uint32_t kv_fmt_;
   bool use_sparse_;
   uint32_t max_seq_len_hint_;
 };
@@ -2249,26 +2587,30 @@ bool dsa_kv_index_store(
     mlx_array* k_scales,
     mlx_array* v_scales,
     mlx_array* index_cache,
-    bool is_int8,
+    mlx_array* index_scales,
+    uint32_t kv_fmt,
     bool fp8_round_idx,
     mlx_array** out_key_cache,
     mlx_array** out_value_cache,
     mlx_array** out_k_scales,
     mlx_array** out_v_scales,
-    mlx_array** out_index_cache) {
+    mlx_array** out_index_cache,
+    mlx_array** out_index_scales) {
   if (!out_key_cache || !out_value_cache || !out_index_cache) return false;
   *out_key_cache = nullptr;
   *out_value_cache = nullptr;
   *out_index_cache = nullptr;
   if (out_k_scales) *out_k_scales = nullptr;
   if (out_v_scales) *out_v_scales = nullptr;
+  if (out_index_scales) *out_index_scales = nullptr;
 
   try {
     if (!cuda_gpu_active() || !k || !v || !k_idx || !slot_mapping ||
-        !key_cache || !value_cache || !index_cache) {
+        !key_cache || !value_cache || !index_cache || kv_fmt > 2u) {
       return false;
     }
-    if (is_int8 && (!k_scales || !v_scales || !out_k_scales || !out_v_scales)) {
+    const bool has_kv_scales = (kv_fmt != 0u);
+    if (has_kv_scales && (!k_scales || !v_scales || !out_k_scales || !out_v_scales)) {
       return false;
     }
     auto k_a = *reinterpret_cast<array*>(k);
@@ -2280,11 +2622,26 @@ bool dsa_kv_index_store(
     const auto& ic_a = *reinterpret_cast<array*>(index_cache);
 
     if (k_a.dtype() != bfloat16 || v_a.dtype() != bfloat16 ||
-        ki_a.dtype() != bfloat16 || sm_a.dtype() != int32 ||
-        ic_a.dtype() != bfloat16) {
+        ki_a.dtype() != bfloat16 || sm_a.dtype() != int32) {
       return false;
     }
-    const Dtype expected_kv_dt = is_int8 ? int8 : bfloat16;
+    uint32_t idx_fmt = 0u;
+    if (ic_a.dtype() == uint8) {
+      if (!index_scales || !out_index_scales) {
+        return false;
+      }
+      idx_fmt = 2u;
+    } else if (ic_a.dtype() == bfloat16) {
+      if (index_scales != nullptr) {
+        return false;
+      }
+      idx_fmt = fp8_round_idx ? 1u : 0u;
+    } else {
+      return false;
+    }
+
+    const Dtype expected_kv_dt =
+        (kv_fmt == 0u) ? bfloat16 : ((kv_fmt == 1u) ? int8 : uint8);
     if (kc_a.dtype() != expected_kv_dt || vc_a.dtype() != expected_kv_dt) {
       return false;
     }
@@ -2320,7 +2677,7 @@ bool dsa_kv_index_store(
     std::vector<Shape> out_shapes{kc_a.shape(), vc_a.shape(), ic_a.shape()};
     std::vector<Dtype> out_dtypes{kc_a.dtype(), vc_a.dtype(), ic_a.dtype()};
 
-    if (is_int8) {
+    if (kv_fmt == 1u) {
       const auto& ks_a = *reinterpret_cast<array*>(k_scales);
       const auto& vs_a = *reinterpret_cast<array*>(v_scales);
       if (ks_a.dtype() != float32 || vs_a.dtype() != float32 ||
@@ -2337,11 +2694,46 @@ bool dsa_kv_index_store(
       out_shapes.push_back(vs_a.shape());
       out_dtypes.push_back(float32);
       out_dtypes.push_back(float32);
+    } else if (kv_fmt == 2u) {
+      const auto& ks_a = *reinterpret_cast<array*>(k_scales);
+      const auto& vs_a = *reinterpret_cast<array*>(v_scales);
+      const size_t expected_sc_elems =
+          static_cast<size_t>(kc_a.shape(0)) *
+          static_cast<size_t>(kc_a.shape(2)) * 2u;
+      if (ks_a.dtype() != uint8 || vs_a.dtype() != uint8 ||
+          ks_a.shape() != vs_a.shape() ||
+          ks_a.size() != expected_sc_elems ||
+          !dsa_plane_can_update_in_place_eager(ks_a, 2u) ||
+          !dsa_plane_can_update_in_place_eager(vs_a, 2u)) {
+        return false;
+      }
+      in.push_back(ks_a);
+      in.push_back(vs_a);
+      out_shapes.push_back(ks_a.shape());
+      out_shapes.push_back(vs_a.shape());
+      out_dtypes.push_back(uint8);
+      out_dtypes.push_back(uint8);
+    }
+
+    if (idx_fmt == 2u) {
+      const auto& is_a = *reinterpret_cast<array*>(index_scales);
+      const bool valid_is_shape =
+          (is_a.ndim() == 2 && is_a.shape(0) == ic_a.shape(0) &&
+           is_a.shape(1) == ic_a.shape(1)) ||
+          (is_a.ndim() == 3 && is_a.shape(0) == ic_a.shape(0) &&
+           is_a.shape(1) == ic_a.shape(1) && is_a.shape(2) == 1);
+      if (is_a.dtype() != uint8 || !valid_is_shape ||
+          !dsa_plane_can_update_in_place_eager(is_a, 1u)) {
+        return false;
+      }
+      in.push_back(is_a);
+      out_shapes.push_back(is_a.shape());
+      out_dtypes.push_back(uint8);
     }
 
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<NemochonkDsaKvIndexStoreCuda>(
-        stream, is_int8, fp8_round_idx);
+        stream, kv_fmt, idx_fmt);
     auto res = array::make_arrays(
         std::move(out_shapes), std::move(out_dtypes), prim, std::move(in));
     auto okc = std::make_unique<array>(std::move(res[0]));
@@ -2349,16 +2741,24 @@ bool dsa_kv_index_store(
     auto oic = std::make_unique<array>(std::move(res[2]));
     std::unique_ptr<array> oks;
     std::unique_ptr<array> ovs;
-    if (is_int8) {
-      oks = std::make_unique<array>(std::move(res[3]));
-      ovs = std::make_unique<array>(std::move(res[4]));
+    std::unique_ptr<array> ois;
+    size_t r_idx = 3u;
+    if (has_kv_scales) {
+      oks = std::make_unique<array>(std::move(res[r_idx++]));
+      ovs = std::make_unique<array>(std::move(res[r_idx++]));
+    }
+    if (idx_fmt == 2u) {
+      ois = std::make_unique<array>(std::move(res[r_idx++]));
     }
     *out_key_cache = reinterpret_cast<mlx_array*>(okc.release());
     *out_value_cache = reinterpret_cast<mlx_array*>(ovc.release());
     *out_index_cache = reinterpret_cast<mlx_array*>(oic.release());
-    if (is_int8) {
+    if (has_kv_scales) {
       *out_k_scales = reinterpret_cast<mlx_array*>(oks.release());
       *out_v_scales = reinterpret_cast<mlx_array*>(ovs.release());
+    }
+    if (idx_fmt == 2u) {
+      *out_index_scales = reinterpret_cast<mlx_array*>(ois.release());
     }
     return true;
   } catch (const std::exception& e) {
@@ -2373,7 +2773,9 @@ mlx_array* dsa_indexer_topk_overlay(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* overlay_index_keys,
+    mlx_array* overlay_index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -2394,34 +2796,79 @@ mlx_array* dsa_indexer_topk_overlay(
     const auto& sid_a = *reinterpret_cast<array*>(q_seq_ids);
     const auto& pos_a = *reinterpret_cast<array*>(q_positions);
 
+    const bool idx_is_fp8 = (ic_a.dtype() == uint8);
+    if (!idx_is_fp8 && ic_a.dtype() != bfloat16) {
+      return nullptr;
+    }
     if (qi_a.ndim() != 3 || qi_a.dtype() != bfloat16 || qi_a.shape(0) < 1 ||
         qi_a.shape(1) < 1 || qi_a.shape(2) != 128 || w_a.ndim() != 2 ||
         !is_bf16_or_f32(w_a.dtype()) || w_a.shape(0) != qi_a.shape(0) ||
         w_a.shape(1) != qi_a.shape(1) || ic_a.ndim() != 3 ||
-        ic_a.dtype() != bfloat16 || ic_a.shape(0) < 1 || ic_a.shape(1) < 1 ||
-        ic_a.shape(2) != 128 || bt_a.ndim() != 2 || bt_a.dtype() != int32 ||
-        bt_a.shape(0) < 1 || bt_a.shape(1) < 1 || sid_a.ndim() != 1 ||
-        sid_a.dtype() != int32 || sid_a.shape(0) != qi_a.shape(0) ||
-        pos_a.ndim() != 1 || pos_a.dtype() != int32 ||
-        pos_a.shape(0) != qi_a.shape(0)) {
+        ic_a.shape(0) < 1 || ic_a.shape(1) < 1 || ic_a.shape(2) != 128 ||
+        bt_a.ndim() != 2 || bt_a.dtype() != int32 || bt_a.shape(0) < 1 ||
+        bt_a.shape(1) < 1 || sid_a.ndim() != 1 || sid_a.dtype() != int32 ||
+        sid_a.shape(0) != qi_a.shape(0) || pos_a.ndim() != 1 ||
+        pos_a.dtype() != int32 || pos_a.shape(0) != qi_a.shape(0)) {
       return nullptr;
     }
 
     const bool has_overlay = (overlay_index_keys != nullptr);
+    if (!has_overlay && overlay_index_scales != nullptr) {
+      return nullptr;
+    }
+    if (idx_is_fp8 && !index_scales) {
+      return nullptr;
+    }
+    if (!idx_is_fp8 && (index_scales != nullptr || overlay_index_scales != nullptr)) {
+      return nullptr;
+    }
+
     std::vector<array> prim_inputs{qi_a, w_a, ic_a, bt_a, sid_a, pos_a};
     if (has_overlay) {
       const auto& ov_a = *reinterpret_cast<array*>(overlay_index_keys);
       if (ic_a.shape(0) != 1 || bt_a.shape(0) != 1 || bt_a.shape(1) != 1 ||
-          ov_a.ndim() != 2 || ov_a.dtype() != bfloat16 || ov_a.shape(0) < 1 ||
-          ov_a.shape(1) != 128) {
+          ov_a.ndim() != 2 || ov_a.dtype() != ic_a.dtype() ||
+          ov_a.shape(0) < 1 || ov_a.shape(1) != 128) {
         return nullptr;
       }
       prim_inputs.push_back(ov_a);
     }
+    if (idx_is_fp8) {
+      const auto& is_a = *reinterpret_cast<array*>(index_scales);
+      const bool valid_is_shape =
+          (is_a.ndim() == 2 && is_a.shape(0) == ic_a.shape(0) &&
+           is_a.shape(1) == ic_a.shape(1)) ||
+          (is_a.ndim() == 3 && is_a.shape(0) == ic_a.shape(0) &&
+           is_a.shape(1) == ic_a.shape(1) && is_a.shape(2) == 1) ||
+          (has_overlay &&
+           ((is_a.ndim() == 1 && is_a.shape(0) == ic_a.shape(1)) ||
+            (is_a.ndim() == 2 && is_a.shape(0) == ic_a.shape(1) &&
+             is_a.shape(1) == 1)));
+      if (is_a.dtype() != uint8 || !valid_is_shape) {
+        return nullptr;
+      }
+      prim_inputs.push_back(is_a);
+      if (has_overlay) {
+        if (!overlay_index_scales) {
+          return nullptr;
+        }
+        const auto& ov_a = *reinterpret_cast<array*>(overlay_index_keys);
+        const auto& ovs_a = *reinterpret_cast<array*>(overlay_index_scales);
+        const bool valid_ovs_shape =
+            (ovs_a.ndim() == 1 && ovs_a.shape(0) == ov_a.shape(0)) ||
+            (ovs_a.ndim() == 2 && ovs_a.shape(0) == ov_a.shape(0) &&
+             ovs_a.shape(1) == 1);
+        if (ovs_a.dtype() != uint8 || !valid_ovs_shape) {
+          return nullptr;
+        }
+        prim_inputs.push_back(ovs_a);
+      }
+    }
 
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<NemochonkDsaIndexerTopkCuda>(
-        stream, topk, scale, fp8_round_q, max_seq_len_hint, has_overlay);
+        stream, topk, scale, fp8_round_q, max_seq_len_hint, has_overlay,
+        idx_is_fp8);
     auto res = array::make_arrays(
         {Shape{qi_a.shape(0), static_cast<int>(topk)}},
         {int32},
@@ -2441,6 +2888,7 @@ mlx_array* dsa_indexer_topk(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -2449,8 +2897,8 @@ mlx_array* dsa_indexer_topk(
     bool fp8_round_q,
     uint32_t max_seq_len_hint) {
   return dsa_indexer_topk_overlay(
-      q_idx, weights, index_cache, nullptr, block_tables, q_seq_ids,
-      q_positions, topk, scale, fp8_round_q, max_seq_len_hint);
+      q_idx, weights, index_cache, index_scales, nullptr, nullptr, block_tables,
+      q_seq_ids, q_positions, topk, scale, fp8_round_q, max_seq_len_hint);
 }
 
 mlx_array* dsa_paged_mqa(
@@ -2464,16 +2912,17 @@ mlx_array* dsa_paged_mqa(
     mlx_array* q_positions,
     mlx_array* topk_indices,
     float sm_scale,
-    bool is_int8,
+    uint32_t kv_fmt,
     bool use_sparse,
     uint32_t max_seq_len_hint) {
   try {
     if (!cuda_gpu_active() || !q || !key_cache || !value_cache ||
         !block_tables || !q_seq_ids || !q_positions ||
-        !std::isfinite(sm_scale)) {
+        !std::isfinite(sm_scale) || kv_fmt > 2u) {
       return nullptr;
     }
-    if (is_int8 && (!k_scales || !v_scales)) return nullptr;
+    const bool has_scales = (kv_fmt != 0u);
+    if (has_scales && (!k_scales || !v_scales)) return nullptr;
     if (use_sparse && !topk_indices) return nullptr;
 
     const auto& q_a = *reinterpret_cast<array*>(q);
@@ -2483,7 +2932,8 @@ mlx_array* dsa_paged_mqa(
     const auto& sid_a = *reinterpret_cast<array*>(q_seq_ids);
     const auto& pos_a = *reinterpret_cast<array*>(q_positions);
 
-    const Dtype kv_dt = is_int8 ? int8 : bfloat16;
+    const Dtype kv_dt =
+        (kv_fmt == 0u) ? bfloat16 : ((kv_fmt == 1u) ? int8 : uint8);
     if (q_a.ndim() != 3 || q_a.dtype() != bfloat16 || q_a.shape(0) < 1 ||
         q_a.shape(1) < 1 || q_a.shape(2) != 256 || kc_a.ndim() != 4 ||
         kc_a.dtype() != kv_dt || vc_a.dtype() != kv_dt ||
@@ -2497,7 +2947,7 @@ mlx_array* dsa_paged_mqa(
     }
 
     std::vector<array> in{q_a, kc_a, vc_a, bt_a, sid_a, pos_a};
-    if (is_int8) {
+    if (kv_fmt == 1u) {
       const auto& ks_a = *reinterpret_cast<array*>(k_scales);
       const auto& vs_a = *reinterpret_cast<array*>(v_scales);
       if (ks_a.dtype() != float32 || vs_a.dtype() != float32 ||
@@ -2505,6 +2955,18 @@ mlx_array* dsa_paged_mqa(
           ks_a.size() !=
               static_cast<size_t>(kc_a.shape(0)) *
                   static_cast<size_t>(kc_a.shape(2))) {
+        return nullptr;
+      }
+      in.push_back(ks_a);
+      in.push_back(vs_a);
+    } else if (kv_fmt == 2u) {
+      const auto& ks_a = *reinterpret_cast<array*>(k_scales);
+      const auto& vs_a = *reinterpret_cast<array*>(v_scales);
+      if (ks_a.dtype() != uint8 || vs_a.dtype() != uint8 ||
+          ks_a.shape() != vs_a.shape() ||
+          ks_a.size() !=
+              static_cast<size_t>(kc_a.shape(0)) *
+                  static_cast<size_t>(kc_a.shape(2)) * 2u) {
         return nullptr;
       }
       in.push_back(ks_a);
@@ -2521,7 +2983,7 @@ mlx_array* dsa_paged_mqa(
 
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<NemochonkDsaPagedMqaCuda>(
-        stream, sm_scale, is_int8, use_sparse, max_seq_len_hint);
+        stream, sm_scale, kv_fmt, use_sparse, max_seq_len_hint);
     auto res = array::make_arrays(
         {q_a.shape()}, {bfloat16}, prim, std::move(in));
     return reinterpret_cast<mlx_array*>(new array(std::move(res[0])));
@@ -2624,6 +3086,45 @@ mlx_array* fp8_roundtrip_128(mlx_array* x) {
     return nullptr;
   } catch (...) {
     return nullptr;
+  }
+}
+
+bool fp8_quantize_128(
+    mlx_array* x,
+    mlx_array** out_q,
+    mlx_array** out_scales) {
+  if (!out_q || !out_scales) return false;
+  *out_q = nullptr;
+  *out_scales = nullptr;
+  try {
+    if (!cuda_gpu_active() || !x) {
+      return false;
+    }
+    const auto& x_a = *reinterpret_cast<array*>(x);
+    if (x_a.ndim() < 1 || x_a.dtype() != bfloat16 || x_a.shape(-1) != 128 ||
+        x_a.size() == 0) {
+      return false;
+    }
+    const uint64_t total_rows = static_cast<uint64_t>(x_a.size()) / 128ull;
+    if (total_rows > 0xFFFFFFFFull) {
+      return false;
+    }
+    Shape sc_shape = x_a.shape();
+    sc_shape.back() = 1;
+    auto stream = default_stream(Device::gpu);
+    auto prim = std::make_shared<NemochonkFp8Quantize128Cuda>(stream);
+    auto res = array::make_arrays(
+        {x_a.shape(), std::move(sc_shape)}, {uint8, uint8}, prim, {x_a});
+    auto oq = std::make_unique<array>(std::move(res[0]));
+    auto os = std::make_unique<array>(std::move(res[1]));
+    *out_q = reinterpret_cast<mlx_array*>(oq.release());
+    *out_scales = reinterpret_cast<mlx_array*>(os.release());
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "nemochonk_cuda::fp8_quantize_128: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    return false;
   }
 }
 

@@ -4571,3 +4571,453 @@ fn test_mtp_verify_batched_b4_k4_zero_copy_lanes_and_boundary_parity() {
         );
     }
 }
+
+// ============================================================================
+// End-to-End Paged FP8 KV + FP8 Index Prefill, Decode, Verify/Rollback & MTP
+// ============================================================================
+
+#[test]
+fn test_paged_fp8_kv_and_fp8_index_prefill_decode_mtp_parity() {
+    let topk = 16usize;
+    let mut cfg = make_synthetic_config(topk, false);
+    if let Some(ref mut dsa) = cfg.dsa {
+        dsa.fp8_kv_cache = true;
+        dsa.fp8_indexer = true;
+    }
+    if let Some(ref mut mtp) = cfg.mtp
+        && let Some(ref mut dsa) = mtp.dsa
+    {
+        dsa.fp8_kv_cache = true;
+        dsa.fp8_indexer = true;
+    }
+    let weights = make_synthetic_weights(&cfg, 7777);
+
+    // 1 & 2. Paged FP8 KV + FP8 Index prefill, decode, and multi-row [B=2, K=4] verify/rollback
+    //        (gated on CUDA where `LayerKVPool` supports 6-plane `Fp8E4M3Ue8m0` pools).
+    if mlx_core::kernels::nemochonk::cuda_kernels_available() {
+        let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 5) % 128).collect();
+        let decode_tokens: Vec<u32> = (0..12).map(|i| (i * 11 + 3) % 128).collect();
+
+        let mut paged_bf16 =
+            create_nemochonk_paged_adapter(&cfg, 32, 32, 8, KvFormat::Bf16).unwrap();
+        paged_bf16.begin_request(1).unwrap();
+        paged_bf16
+            .allocate_suffix_blocks_for(1, (prompt.len() + decode_tokens.len()) as u32)
+            .unwrap();
+        paged_bf16.record_tokens_for(1, &prompt).unwrap();
+        let mut gdp_bf16 = NemoChonkRecurrentState::zeros(&cfg).unwrap();
+        let bf16_pre = forward_prefill_paged(
+            &weights,
+            &prompt,
+            None,
+            1,
+            0,
+            &mut paged_bf16,
+            &mut gdp_bf16,
+        )
+        .unwrap();
+        let bf16_pre_logits = eval_f32(&bf16_pre.last_logits_f32);
+
+        let mut paged_fp8 = create_nemochonk_paged_adapter(&cfg, 32, 32, 8, KvFormat::Fp8).unwrap();
+        assert_eq!(
+            paged_fp8.layer_kv_pool().cache_dtype(),
+            mlx_paged_attn::metal::MetalDtype::Fp8E4M3Ue8m0
+        );
+        assert_eq!(
+            paged_fp8.layer_kv_pool().index_dtype(),
+            mlx_paged_attn::metal::MetalDtype::Fp8E4M3Ue8m0
+        );
+        paged_fp8.begin_request(1).unwrap();
+        paged_fp8
+            .allocate_suffix_blocks_for(1, (prompt.len() + decode_tokens.len()) as u32)
+            .unwrap();
+        paged_fp8.record_tokens_for(1, &prompt).unwrap();
+        let mut gdp_fp8 = NemoChonkRecurrentState::zeros(&cfg).unwrap();
+        let fp8_pre =
+            forward_prefill_paged(&weights, &prompt, None, 1, 0, &mut paged_fp8, &mut gdp_fp8)
+                .unwrap();
+        let fp8_pre_logits = eval_f32(&fp8_pre.last_logits_f32);
+        let cos_pre = cosine_sim(&bf16_pre_logits, &fp8_pre_logits);
+        assert!(
+            cos_pre > 0.998,
+            "Paged FP8 vs BF16 prefill cosine={cos_pre}"
+        );
+        assert_eq!(argmax_idx(&bf16_pre_logits), argmax_idx(&fp8_pre_logits));
+
+        for (step, &tok) in decode_tokens.iter().enumerate() {
+            let pos = prompt.len() + step;
+            paged_bf16.record_tokens_for(1, &[tok]).unwrap();
+            paged_fp8.record_tokens_for(1, &[tok]).unwrap();
+
+            let bf_out = forward_decode_paged_batched(
+                &weights,
+                &[&[tok]],
+                &[1],
+                &[pos],
+                &mut paged_bf16,
+                &mut [&mut gdp_bf16],
+                false,
+            )
+            .unwrap();
+            let fp_out = forward_decode_paged_batched(
+                &weights,
+                &[&[tok]],
+                &[1],
+                &[pos],
+                &mut paged_fp8,
+                &mut [&mut gdp_fp8],
+                false,
+            )
+            .unwrap();
+            let cos = cosine_sim(&eval_f32(&bf_out.logits_f32), &eval_f32(&fp_out.logits_f32));
+            assert!(
+                cos > 0.995,
+                "Paged FP8 vs BF16 decode step {step} (pos={pos}, topk={topk}) cosine={cos}"
+            );
+        }
+
+        // Legacy no-scale `commit_native_index_write` must fail atomically on an FP8
+        // index pool without clobbering the live index or scale dependency handles.
+        {
+            let prev_idx = paged_fp8.index_pool_array(0).unwrap();
+            let prev_scale = paged_fp8.index_scale_pool_array(0).unwrap().unwrap();
+            let bogus_idx =
+                MxArray::zeros(prev_idx.shape().unwrap().as_ref(), Some(DType::Uint8)).unwrap();
+            let err = paged_fp8
+                .commit_native_index_write(0, bogus_idx)
+                .expect_err("legacy no-scale index commit must fail on Fp8E4M3Ue8m0 pool");
+            assert!(err.contains("index scale"), "unexpected error: {err}");
+            assert_eq!(
+                paged_fp8.index_pool_array(0).unwrap().as_raw_ptr(),
+                prev_idx.as_raw_ptr()
+            );
+            assert_eq!(
+                paged_fp8
+                    .index_scale_pool_array(0)
+                    .unwrap()
+                    .unwrap()
+                    .as_raw_ptr(),
+                prev_scale.as_raw_ptr()
+            );
+        }
+
+        // 2. Multi-row [B=2, K=4] verify + GDP tape rollback + followup decode on Paged FP8 KV!
+        let verify_cands: [[u32; 4]; 2] = [[15, 25, 35, 45], [55, 65, 75, 85]];
+        let accepted = [2usize, 3usize];
+        let followup: [[u32; 2]; 2] = [[91, 92], [101, 102]];
+        let lane_prompts: [Vec<u32>; 2] = [
+            (0..10).map(|i| (i * 5 + 1) % 128).collect(),
+            (0..18).map(|i| (i * 3 + 2) % 128).collect(),
+        ];
+
+        let mut adp_ver = create_nemochonk_paged_adapter(&cfg, 64, 64, 8, KvFormat::Fp8).unwrap();
+        let seq_ids = [10u32, 20u32];
+        let mut gdp_ver = [
+            NemoChonkRecurrentState::zeros(&cfg).unwrap(),
+            NemoChonkRecurrentState::zeros(&cfg).unwrap(),
+        ];
+        for lane in 0..2 {
+            let sid = seq_ids[lane];
+            adp_ver.begin_request(sid).unwrap();
+            adp_ver
+                .allocate_suffix_blocks_for(sid, (lane_prompts[lane].len() + 8) as u32)
+                .unwrap();
+            adp_ver.record_tokens_for(sid, &lane_prompts[lane]).unwrap();
+            let _ = forward_prefill_paged(
+                &weights,
+                &lane_prompts[lane],
+                None,
+                sid,
+                0,
+                &mut adp_ver,
+                &mut gdp_ver[lane],
+            )
+            .unwrap();
+        }
+
+        // Reference: sequential paged FP8 decode of accepted prefix + followup tokens.
+        let mut ref_followup: [Vec<Vec<f32>>; 2] = [Vec::new(), Vec::new()];
+        for lane in 0..2 {
+            let mut adp_ref =
+                create_nemochonk_paged_adapter(&cfg, 32, 32, 8, KvFormat::Fp8).unwrap();
+            adp_ref.begin_request(1).unwrap();
+            adp_ref
+                .allocate_suffix_blocks_for(1, (lane_prompts[lane].len() + 8) as u32)
+                .unwrap();
+            adp_ref.record_tokens_for(1, &lane_prompts[lane]).unwrap();
+            let mut g_ref = NemoChonkRecurrentState::zeros(&cfg).unwrap();
+            let _ = forward_prefill_paged(
+                &weights,
+                &lane_prompts[lane],
+                None,
+                1,
+                0,
+                &mut adp_ref,
+                &mut g_ref,
+            )
+            .unwrap();
+            let mut cur_pos = lane_prompts[lane].len();
+            for &tok in &verify_cands[lane][..accepted[lane]] {
+                adp_ref.record_tokens_for(1, &[tok]).unwrap();
+                let _ = forward_decode_paged_batched(
+                    &weights,
+                    &[&[tok]],
+                    &[1],
+                    &[cur_pos],
+                    &mut adp_ref,
+                    &mut [&mut g_ref],
+                    false,
+                )
+                .unwrap();
+                cur_pos += 1;
+            }
+            for &tok in &followup[lane] {
+                adp_ref.record_tokens_for(1, &[tok]).unwrap();
+                let out = forward_decode_paged_batched(
+                    &weights,
+                    &[&[tok]],
+                    &[1],
+                    &[cur_pos],
+                    &mut adp_ref,
+                    &mut [&mut g_ref],
+                    false,
+                )
+                .unwrap();
+                ref_followup[lane].push(eval_f32(&out.logits_f32));
+                cur_pos += 1;
+            }
+        }
+
+        let start_pos = [lane_prompts[0].len(), lane_prompts[1].len()];
+        for lane in 0..2 {
+            adp_ver
+                .record_tokens_for(seq_ids[lane], &verify_cands[lane])
+                .unwrap();
+        }
+        let ver = {
+            let [g0, g1] = &mut gdp_ver;
+            forward_decode_paged_batched(
+                &weights,
+                &[&verify_cands[0], &verify_cands[1]],
+                &seq_ids,
+                &start_pos,
+                &mut adp_ver,
+                &mut [g0, g1],
+                true,
+            )
+            .unwrap()
+        };
+        let tape = ver.gdp_tape.expect("save_tape=true must return gdp_tape");
+        for lane in 0..2 {
+            let rejected = (4 - accepted[lane]) as u32;
+            adp_ver
+                .rollback_last_tokens_for(seq_ids[lane], rejected)
+                .unwrap();
+            tape.commit_lane_step(
+                lane,
+                accepted[lane],
+                &mut gdp_ver[lane],
+                lane_prompts[lane].len() + accepted[lane],
+            )
+            .unwrap();
+        }
+        let v = cfg.vocab_size;
+        for step in 0..2 {
+            let t0 = [followup[0][step]];
+            let t1 = [followup[1][step]];
+            let fpos = [
+                lane_prompts[0].len() + accepted[0] + step,
+                lane_prompts[1].len() + accepted[1] + step,
+            ];
+            for lane in 0..2 {
+                adp_ver
+                    .record_tokens_for(seq_ids[lane], &[followup[lane][step]])
+                    .unwrap();
+            }
+            let [g0, g1] = &mut gdp_ver;
+            let out = forward_decode_paged_batched(
+                &weights,
+                &[&t0, &t1],
+                &seq_ids,
+                &fpos,
+                &mut adp_ver,
+                &mut [g0, g1],
+                false,
+            )
+            .unwrap();
+            let got_all = eval_f32(&out.logits_f32);
+            for lane in 0..2 {
+                let got = &got_all[lane * v..(lane + 1) * v];
+                let diff = max_abs_diff(&ref_followup[lane][step], got);
+                assert!(
+                    diff < 5e-3,
+                    "Paged FP8 post-rollback followup mismatch lane={lane} step={step}: max_diff={diff}"
+                );
+                assert_eq!(argmax_idx(&ref_followup[lane][step]), argmax_idx(got));
+            }
+        }
+    }
+
+    // 3. Flat MTP FP8-index parity vs BF16-index (`forward_mtp_kv_only`, `forward_mtp_kv_only_batched`,
+    //    `propose_draft_tokens`, and `propose_mtp_batch_lazy` in BOTH dense and sparse overlay regimes!).
+    let mtp_len = 24usize; // > topk = 16 -> exercises sparse MTP indexer + overlay!
+    let mtp_toks: Vec<u32> = (0..mtp_len).map(|i| ((i * 13 + 7) % 128) as u32).collect();
+    let mut flat_cache = NemoChonkFlatCache::new(&cfg).unwrap();
+    let pre_h = forward_flat(&weights, &mtp_toks, None, &mut flat_cache)
+        .unwrap()
+        .hidden_h_final;
+    let anchor_tok = 42u32;
+    let mut shifted_ids = mtp_toks[1..].to_vec();
+    shifted_ids.push(anchor_tok);
+
+    let mut mtp_bf16 = NemoChonkMtpState::new_with_index_mode(1, false);
+    let mut mtp_fp8 = NemoChonkMtpState::new_with_index_mode(1, true);
+    assert!(!mtp_bf16.dsa_caches[0].uses_fp8_index());
+    assert!(mtp_fp8.dsa_caches[0].uses_fp8_index());
+
+    // Seed via `forward_mtp_kv_only` and verify FP8 index cache holds Uint8 keys + scales.
+    forward_mtp_kv_only(&weights, &shifted_ids, &pre_h, &mut mtp_bf16).unwrap();
+    forward_mtp_kv_only(&weights, &shifted_ids, &pre_h, &mut mtp_fp8).unwrap();
+    assert_eq!(
+        mtp_fp8.dsa_caches[0]
+            .active_base_index_keys()
+            .unwrap()
+            .unwrap()
+            .dtype()
+            .unwrap(),
+        DType::Uint8
+    );
+    assert_eq!(
+        mtp_fp8.dsa_caches[0]
+            .active_base_index_scales()
+            .unwrap()
+            .unwrap()
+            .dtype()
+            .unwrap(),
+        DType::Uint8
+    );
+
+    let seed_h = pre_h
+        .slice(
+            &[(mtp_len - 1) as i64, 0],
+            &[mtp_len as i64, cfg.dim as i64],
+        )
+        .unwrap();
+    let drafts_bf16 = propose_draft_tokens(&weights, anchor_tok, &seed_h, &mtp_bf16, 3).unwrap();
+    let drafts_fp8 = propose_draft_tokens(&weights, anchor_tok, &seed_h, &mtp_fp8, 3).unwrap();
+    assert_eq!(
+        drafts_bf16, drafts_fp8,
+        "MTP flat FP8-index draft tokens must match BF16 FP8-roundtrip reference in sparse overlay mode"
+    );
+
+    // Batched multi-lane `forward_mtp_kv_only_batched` + `propose_mtp_batch_lazy` with FP8 index
+    // compared apples-to-apples against BF16 FP8-roundtrip index (both using the same MXFP4 draft LM head)!
+    let mut mtp_bf16_b0 = NemoChonkMtpState::new_with_index_mode(1, false);
+    let mut mtp_bf16_b1 = NemoChonkMtpState::new_with_index_mode(1, false);
+    let mut mtp_fp8_b0 = NemoChonkMtpState::new_with_index_mode(1, true);
+    let mut mtp_fp8_b1 = NemoChonkMtpState::new_with_index_mode(1, true);
+    let h_short = pre_h.slice_axis(0, 0, 10).unwrap();
+    forward_mtp_kv_only_batched(
+        &weights,
+        &[&shifted_ids, &shifted_ids[..10]],
+        &[&pre_h, &h_short],
+        &mut [&mut mtp_bf16_b0, &mut mtp_bf16_b1],
+    )
+    .unwrap();
+    forward_mtp_kv_only_batched(
+        &weights,
+        &[&shifted_ids, &shifted_ids[..10]],
+        &[&pre_h, &h_short],
+        &mut [&mut mtp_fp8_b0, &mut mtp_fp8_b1],
+    )
+    .unwrap();
+    assert_eq!(mtp_fp8_b0.committed_len(), mtp_len);
+    assert_eq!(mtp_fp8_b1.committed_len(), 10);
+
+    let greedy_cfg = SamplingConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    let h_short_last = h_short.slice_axis(0, 9, 10).unwrap();
+    let mut rng_bf0 = rand::rngs::StdRng::seed_from_u64(101);
+    let mut rng_bf1 = rand::rngs::StdRng::seed_from_u64(202);
+    let mut bf16_batch_lanes = [
+        MtpBatchProposalLane {
+            anchor: anchor_tok,
+            seed_hidden: &seed_h,
+            state: &mtp_bf16_b0,
+            max_drafts: 3,
+            sampling_config: greedy_cfg,
+            rng: &mut rng_bf0,
+        },
+        MtpBatchProposalLane {
+            anchor: shifted_ids[9],
+            seed_hidden: &h_short_last,
+            state: &mtp_bf16_b1,
+            max_drafts: 3,
+            sampling_config: greedy_cfg,
+            rng: &mut rng_bf1,
+        },
+    ];
+    let bf16_batch_props = propose_mtp_batch_lazy(&weights, &mut bf16_batch_lanes).unwrap();
+
+    let mut rng0 = rand::rngs::StdRng::seed_from_u64(101);
+    let mut rng1 = rand::rngs::StdRng::seed_from_u64(202);
+    let mut batch_lanes = [
+        MtpBatchProposalLane {
+            anchor: anchor_tok,
+            seed_hidden: &seed_h,
+            state: &mtp_fp8_b0,
+            max_drafts: 3,
+            sampling_config: greedy_cfg,
+            rng: &mut rng0,
+        },
+        MtpBatchProposalLane {
+            anchor: shifted_ids[9],
+            seed_hidden: &h_short_last,
+            state: &mtp_fp8_b1,
+            max_drafts: 3,
+            sampling_config: greedy_cfg,
+            rng: &mut rng1,
+        },
+    ];
+    let batch_props = propose_mtp_batch_lazy(&weights, &mut batch_lanes).unwrap();
+    for lane in 0..2 {
+        let got_ids: Vec<u32> = batch_props[lane]
+            .device_draft_ids
+            .as_ref()
+            .unwrap()
+            .to_int32()
+            .unwrap()
+            .iter()
+            .map(|&x| x as u32)
+            .collect();
+        let ref_ids: Vec<u32> = bf16_batch_props[lane]
+            .device_draft_ids
+            .as_ref()
+            .unwrap()
+            .to_int32()
+            .unwrap()
+            .iter()
+            .map(|&x| x as u32)
+            .collect();
+        assert_eq!(
+            got_ids, ref_ids,
+            "Batched lazy FP8-index MTP proposal lane {lane} must match BF16 FP8-roundtrip reference"
+        );
+    }
+
+    // Rollback (truncate) preserves FP8 index mode and exact prefix length.
+    mtp_fp8_b0.truncate(12).unwrap();
+    assert!(mtp_fp8_b0.dsa_caches[0].uses_fp8_index());
+    assert_eq!(mtp_fp8_b0.committed_len(), 12);
+    assert_eq!(
+        mtp_fp8_b0.dsa_caches[0]
+            .active_base_index_scales()
+            .unwrap()
+            .unwrap()
+            .shape_at(0)
+            .unwrap(),
+        12
+    );
+}

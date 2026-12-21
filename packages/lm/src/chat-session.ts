@@ -852,7 +852,7 @@ export interface SessionContextLimits {
   /** An omitted budget on `effectiveWindowTokens` is the rest of that window. */
   omittedBudgetIsRestOfWindow?: boolean;
   /** Format of the K/V a turn on `effectiveWindowTokens` writes. */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /** The model's `modelId` in `memoryGovernorStatus().scheduler`. */
   governorModelId?: number;
 }
@@ -860,7 +860,7 @@ export interface SessionContextLimits {
 /** The window, K/V format and omitted-budget rule every turn takes. */
 export interface ContextLane {
   windowTokens: number;
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   omittedBudgetIsRestOfWindow: boolean;
 }
 

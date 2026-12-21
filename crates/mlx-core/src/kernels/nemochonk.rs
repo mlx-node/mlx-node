@@ -1520,15 +1520,18 @@ pub struct DsaKvIndexStoreOutputs {
     pub k_scales: Option<MxArray>,
     pub v_scales: Option<MxArray>,
     pub index_cache: MxArray,
+    pub index_scales: Option<MxArray>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ValidatedDsaStore {
     t_dim: usize,
     nb: i64,
     bs: i64,
     total_slots: usize,
-    is_int8: bool,
+    kv_fmt: u32,
+    index_is_fp8: bool,
+    index_scale_shape: Vec<i64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1542,6 +1545,7 @@ fn validate_dsa_kv_index_store(
     k_scales: Option<&MxArray>,
     v_scales: Option<&MxArray>,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
 ) -> Result<ValidatedDsaStore> {
     if slot_mapping.ndim()? != 1 || slot_mapping.dtype()? != DType::Int32 {
         return Err(Error::from_reason(
@@ -1579,12 +1583,13 @@ fn validate_dsa_kv_index_store(
     valid_src(k_idx, 128, "k_idx")?;
 
     let kc_dt = key_cache.dtype()?;
-    let is_int8 = match kc_dt {
-        DType::Int8 => true,
-        DType::BFloat16 => false,
+    let kv_fmt: u32 = match kc_dt {
+        DType::BFloat16 => 0,
+        DType::Int8 => 1,
+        DType::Uint8 => 2,
         other => {
             return Err(Error::from_reason(format!(
-                "nemochonk::dsa_kv_index_store: key_cache must be BFloat16 or Int8, got {other:?}"
+                "nemochonk::dsa_kv_index_store: key_cache must be BFloat16, Int8, or Uint8 (FP8), got {other:?}"
             )));
         }
     };
@@ -1613,16 +1618,55 @@ fn validate_dsa_kv_index_store(
             "nemochonk::dsa_kv_index_store: key_cache and value_cache must share shape [nb >= 1, 1, bs >= 1, 256]",
         ));
     }
+    let ic_dt = index_cache.dtype()?;
+    let index_is_fp8 = match ic_dt {
+        DType::BFloat16 => false,
+        DType::Uint8 => true,
+        other => {
+            return Err(Error::from_reason(format!(
+                "nemochonk::dsa_kv_index_store: index_cache must be BFloat16 or Uint8 (FP8), got {other:?}"
+            )));
+        }
+    };
     if index_cache.ndim()? != 3
-        || index_cache.dtype()? != DType::BFloat16
         || index_cache.shape_at(0)? != nb
         || index_cache.shape_at(1)? != bs
         || index_cache.shape_at(2)? != 128
     {
         return Err(Error::from_reason(
-            "nemochonk::dsa_kv_index_store: index_cache must be 3D BFloat16 [nb, bs, 128]",
+            "nemochonk::dsa_kv_index_store: index_cache must be 3D [nb, bs, 128]",
         ));
     }
+    let index_scale_shape = if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| {
+            Error::from_reason(
+                "nemochonk::dsa_kv_index_store: FP8 index_cache requires index_scales",
+            )
+        })?;
+        if is.dtype()? != DType::Uint8 {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: FP8 index_scales must be Uint8",
+            ));
+        }
+        let ok = match is.ndim()? {
+            2 => is.shape_at(0)? == nb && is.shape_at(1)? == bs,
+            3 => is.shape_at(0)? == nb && is.shape_at(1)? == bs && is.shape_at(2)? == 1,
+            _ => false,
+        };
+        if !ok {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: FP8 index_scales must have shape [nb, bs] or [nb, bs, 1]",
+            ));
+        }
+        is.shape()?.to_vec()
+    } else {
+        if index_scales.is_some() {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: BF16 index_cache must not pass index_scales",
+            ));
+        }
+        Vec::new()
+    };
     let total_slots = (nb as usize).checked_mul(bs as usize).ok_or_else(|| {
         Error::from_reason("nemochonk::dsa_kv_index_store: cache slot count overflow")
     })?;
@@ -1631,7 +1675,7 @@ fn validate_dsa_kv_index_store(
             "nemochonk::dsa_kv_index_store: element count overflow",
         ));
     }
-    if is_int8 {
+    if kv_fmt == 1 {
         let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
             return Err(Error::from_reason(
                 "nemochonk::dsa_kv_index_store: INT8 cache requires k_scales and v_scales",
@@ -1652,17 +1696,42 @@ fn validate_dsa_kv_index_store(
                 "nemochonk::dsa_kv_index_store: INT8 k_scales and v_scales must be 3D Float32 [nb, 1, bs]",
             ));
         }
+    } else if kv_fmt == 2 {
+        let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: FP8 cache requires k_scales and v_scales",
+            ));
+        };
+        if ks.dtype()? != DType::Uint8
+            || vs.dtype()? != DType::Uint8
+            || ks.ndim()? != 4
+            || vs.ndim()? != 4
+            || ks.shape_at(0)? != nb
+            || ks.shape_at(1)? != 1
+            || ks.shape_at(2)? != bs
+            || ks.shape_at(3)? != 2
+            || vs.shape_at(0)? != nb
+            || vs.shape_at(1)? != 1
+            || vs.shape_at(2)? != bs
+            || vs.shape_at(3)? != 2
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: FP8 k_scales and v_scales must be 4D Uint8 [nb, 1, bs, 2]",
+            ));
+        }
     }
     Ok(ValidatedDsaStore {
         t_dim,
         nb,
         bs,
         total_slots,
-        is_int8,
+        kv_fmt,
+        index_is_fp8,
+        index_scale_shape,
     })
 }
 
-/// Single-dispatch fused DSA paged KV (BF16 or INT8) + indexer key store.
+/// Single-dispatch fused DSA paged KV (BF16, INT8, or FP8 E4M3FN+UE8M0) + indexer key store.
 #[allow(clippy::too_many_arguments)]
 pub fn dsa_kv_index_store(
     k: &MxArray,
@@ -1674,6 +1743,7 @@ pub fn dsa_kv_index_store(
     k_scales: Option<&MxArray>,
     v_scales: Option<&MxArray>,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
     fp8_round_idx: bool,
 ) -> Result<DsaKvIndexStoreOutputs> {
     let validated = validate_dsa_kv_index_store(
@@ -1686,14 +1756,20 @@ pub fn dsa_kv_index_store(
         k_scales,
         v_scales,
         index_cache,
+        index_scales,
     )?;
-    let is_int8 = validated.is_int8;
-    if native_gpu_active() {
+    let kv_fmt = validated.kv_fmt;
+    let has_kv_scales = kv_fmt != 0;
+    let index_is_fp8 = validated.index_is_fp8;
+    let use_native =
+        native_gpu_active() && ((kv_fmt != 2 && !index_is_fp8) || cuda_kernels_available());
+    if use_native {
         let mut out_kc = std::ptr::null_mut();
         let mut out_vc = std::ptr::null_mut();
         let mut out_ks = std::ptr::null_mut();
         let mut out_vs = std::ptr::null_mut();
         let mut out_ic = std::ptr::null_mut();
+        let mut out_is = std::ptr::null_mut();
         let ok = unsafe {
             sys::mlx_nemochonk_dsa_kv_index_store(
                 k.as_raw_ptr(),
@@ -1705,20 +1781,23 @@ pub fn dsa_kv_index_store(
                 k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
                 v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
                 index_cache.as_raw_ptr(),
-                is_int8,
+                index_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+                kv_fmt,
                 fp8_round_idx,
                 &mut out_kc,
                 &mut out_vc,
                 &mut out_ks,
                 &mut out_vs,
                 &mut out_ic,
+                &mut out_is,
             )
         };
         if !ok
             || out_kc.is_null()
             || out_vc.is_null()
             || out_ic.is_null()
-            || (is_int8 && (out_ks.is_null() || out_vs.is_null()))
+            || (has_kv_scales && (out_ks.is_null() || out_vs.is_null()))
+            || (index_is_fp8 && out_is.is_null())
         {
             let backend_name = if active_backend() == ActiveBackend::MetalGpu {
                 "Metal"
@@ -1732,7 +1811,7 @@ pub fn dsa_kv_index_store(
         return Ok(DsaKvIndexStoreOutputs {
             key_cache: MxArray::from_handle(out_kc, "nemochonk::dsa_kv_index_store:k")?,
             value_cache: MxArray::from_handle(out_vc, "nemochonk::dsa_kv_index_store:v")?,
-            k_scales: if is_int8 {
+            k_scales: if has_kv_scales {
                 Some(MxArray::from_handle(
                     out_ks,
                     "nemochonk::dsa_kv_index_store:ks",
@@ -1740,7 +1819,7 @@ pub fn dsa_kv_index_store(
             } else {
                 None
             },
-            v_scales: if is_int8 {
+            v_scales: if has_kv_scales {
                 Some(MxArray::from_handle(
                     out_vs,
                     "nemochonk::dsa_kv_index_store:vs",
@@ -1749,6 +1828,14 @@ pub fn dsa_kv_index_store(
                 None
             },
             index_cache: MxArray::from_handle(out_ic, "nemochonk::dsa_kv_index_store:idx")?,
+            index_scales: if index_is_fp8 {
+                Some(MxArray::from_handle(
+                    out_is,
+                    "nemochonk::dsa_kv_index_store:idx_scales",
+                )?)
+            } else {
+                None
+            },
         });
     }
     dsa_kv_index_store_fallback(
@@ -1761,6 +1848,7 @@ pub fn dsa_kv_index_store(
         k_scales,
         v_scales,
         index_cache,
+        index_scales,
         validated,
         fp8_round_idx,
     )
@@ -1780,6 +1868,7 @@ pub fn dsa_kv_index_store_host_fallback(
     k_scales: Option<&MxArray>,
     v_scales: Option<&MxArray>,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
     fp8_round_idx: bool,
 ) -> Result<DsaKvIndexStoreOutputs> {
     let validated = validate_dsa_kv_index_store(
@@ -1792,6 +1881,7 @@ pub fn dsa_kv_index_store_host_fallback(
         k_scales,
         v_scales,
         index_cache,
+        index_scales,
     )?;
     dsa_kv_index_store_fallback(
         k,
@@ -1803,6 +1893,7 @@ pub fn dsa_kv_index_store_host_fallback(
         k_scales,
         v_scales,
         index_cache,
+        index_scales,
         validated,
         fp8_round_idx,
     )
@@ -1871,6 +1962,36 @@ fn ue8m0_ceil_host(r: f32) -> f32 {
     f32::from_bits(exp_bits)
 }
 
+fn fp8_quantize_128_row_host(src: &[f32], dst_q: &mut [u8]) -> u8 {
+    debug_assert_eq!(src.len(), 128);
+    debug_assert_eq!(dst_q.len(), 128);
+    let mut amax = 0.0f32;
+    for &v in src {
+        amax = amax.max(v.abs());
+    }
+    if amax <= 0.0 || amax.is_nan() {
+        dst_q.fill(0);
+        return 0u8;
+    }
+    let scale = ue8m0_ceil_host(amax / 448.0);
+    let min_scale = f32::from_bits(0x0040_0000);
+    let sb = if scale <= min_scale {
+        0u8
+    } else {
+        ((scale.to_bits() >> 23) & 0xFF).min(254) as u8
+    };
+    let inv_s = 1.0 / scale;
+    for (d, &v) in dst_q.iter_mut().zip(src.iter()) {
+        let c = if v.is_nan() {
+            0.0
+        } else {
+            (v * inv_s).clamp(-448.0, 448.0)
+        };
+        *d = e4m3_encode_host(c);
+    }
+    sb
+}
+
 fn fp8_roundtrip_128_host(row: &mut [f32]) {
     let mut amax = 0.0f32;
     for &v in row.iter() {
@@ -1899,6 +2020,7 @@ fn dsa_kv_index_store_fallback(
     k_scales: Option<&MxArray>,
     v_scales: Option<&MxArray>,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
     validated: ValidatedDsaStore,
     fp8_round_idx: bool,
 ) -> Result<DsaKvIndexStoreOutputs> {
@@ -1907,39 +2029,74 @@ fn dsa_kv_index_store_fallback(
         nb,
         bs,
         total_slots,
-        is_int8,
+        kv_fmt,
+        index_is_fp8,
+        index_scale_shape,
     } = validated;
     let slots = slot_mapping.to_int32()?;
     let k_f32 = k.astype(DType::Float32)?.to_float32_vec()?;
     let v_f32 = v.astype(DType::Float32)?.to_float32_vec()?;
     let mut ki_f32 = k_idx.astype(DType::Float32)?.to_float32_vec()?;
-    let mut ic_f32 = index_cache.astype(DType::Float32)?.to_float32_vec()?;
 
     if slots.len() != t_dim
         || k_f32.len() != t_dim * 256
         || v_f32.len() != t_dim * 256
         || ki_f32.len() != t_dim * 128
-        || ic_f32.len() != total_slots * 128
     {
         return Err(Error::from_reason(
             "nemochonk::dsa_kv_index_store: materialized buffer length mismatch",
         ));
     }
 
-    for (t, &slot_i) in slots.iter().enumerate() {
-        if slot_i < 0 || (slot_i as usize) >= total_slots {
-            continue;
+    let (ic_out, is_out) = if index_is_fp8 {
+        let is_in = index_scales.ok_or_else(|| Error::from_reason("missing index_scales"))?;
+        let mut ic_u8 = index_cache.to_uint8()?;
+        let mut is_u8 = is_in.to_uint8()?;
+        if ic_u8.len() != total_slots * 128 || is_u8.len() != total_slots {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: materialized FP8 index buffer length mismatch",
+            ));
         }
-        let slot = slot_i as usize;
-        let idx_src = &mut ki_f32[t * 128..(t + 1) * 128];
-        if fp8_round_idx {
-            fp8_roundtrip_128_host(idx_src);
+        for (t, &slot_i) in slots.iter().enumerate() {
+            if slot_i < 0 || (slot_i as usize) >= total_slots {
+                continue;
+            }
+            let slot = slot_i as usize;
+            let sb = fp8_quantize_128_row_host(
+                &ki_f32[t * 128..(t + 1) * 128],
+                &mut ic_u8[slot * 128..(slot + 1) * 128],
+            );
+            is_u8[slot] = sb;
         }
-        ic_f32[slot * 128..(slot + 1) * 128].copy_from_slice(idx_src);
-    }
-    let ic_out = MxArray::from_float32(&ic_f32, &[nb, bs, 128])?.astype(DType::BFloat16)?;
+        (
+            MxArray::from_uint8(&ic_u8, &[nb, bs, 128])?,
+            Some(MxArray::from_uint8(&is_u8, &index_scale_shape)?),
+        )
+    } else {
+        let mut ic_f32 = index_cache.astype(DType::Float32)?.to_float32_vec()?;
+        if ic_f32.len() != total_slots * 128 {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: materialized BF16 index buffer length mismatch",
+            ));
+        }
+        for (t, &slot_i) in slots.iter().enumerate() {
+            if slot_i < 0 || (slot_i as usize) >= total_slots {
+                continue;
+            }
+            let slot = slot_i as usize;
+            let idx_src = &mut ki_f32[t * 128..(t + 1) * 128];
+            if fp8_round_idx {
+                fp8_roundtrip_128_host(idx_src);
+            }
+            ic_f32[slot * 128..(slot + 1) * 128].copy_from_slice(idx_src);
+        }
+        (
+            MxArray::from_float32(&ic_f32, &[nb, bs, 128])?.astype(DType::BFloat16)?,
+            None,
+        )
+    };
 
-    if !is_int8 {
+    if kv_fmt == 0 {
         let mut kc_f32 = key_cache.astype(DType::Float32)?.to_float32_vec()?;
         let mut vc_f32 = value_cache.astype(DType::Float32)?.to_float32_vec()?;
         if kc_f32.len() != total_slots * 256 || vc_f32.len() != total_slots * 256 {
@@ -1963,6 +2120,55 @@ fn dsa_kv_index_store_fallback(
             k_scales: None,
             v_scales: None,
             index_cache: ic_out,
+            index_scales: is_out,
+        });
+    }
+
+    if kv_fmt == 2 {
+        let ks_in = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
+        let vs_in = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
+        let mut kc_u8 = key_cache.to_uint8()?;
+        let mut vc_u8 = value_cache.to_uint8()?;
+        let mut ks_u8 = ks_in.to_uint8()?;
+        let mut vs_u8 = vs_in.to_uint8()?;
+        if kc_u8.len() != total_slots * 256
+            || vc_u8.len() != total_slots * 256
+            || ks_u8.len() != total_slots * 2
+            || vs_u8.len() != total_slots * 2
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_kv_index_store: materialized FP8 cache/scale length mismatch",
+            ));
+        }
+        for (t, &slot_i) in slots.iter().enumerate() {
+            if slot_i < 0 || (slot_i as usize) >= total_slots {
+                continue;
+            }
+            let slot = slot_i as usize;
+            ks_u8[slot * 2] = fp8_quantize_128_row_host(
+                &k_f32[t * 256..t * 256 + 128],
+                &mut kc_u8[slot * 256..slot * 256 + 128],
+            );
+            ks_u8[slot * 2 + 1] = fp8_quantize_128_row_host(
+                &k_f32[t * 256 + 128..(t + 1) * 256],
+                &mut kc_u8[slot * 256 + 128..(slot + 1) * 256],
+            );
+            vs_u8[slot * 2] = fp8_quantize_128_row_host(
+                &v_f32[t * 256..t * 256 + 128],
+                &mut vc_u8[slot * 256..slot * 256 + 128],
+            );
+            vs_u8[slot * 2 + 1] = fp8_quantize_128_row_host(
+                &v_f32[t * 256 + 128..(t + 1) * 256],
+                &mut vc_u8[slot * 256 + 128..(slot + 1) * 256],
+            );
+        }
+        return Ok(DsaKvIndexStoreOutputs {
+            key_cache: MxArray::from_uint8(&kc_u8, &[nb, 1, bs, 256])?,
+            value_cache: MxArray::from_uint8(&vc_u8, &[nb, 1, bs, 256])?,
+            k_scales: Some(MxArray::from_uint8(&ks_u8, &[nb, 1, bs, 2])?),
+            v_scales: Some(MxArray::from_uint8(&vs_u8, &[nb, 1, bs, 2])?),
+            index_cache: ic_out,
+            index_scales: is_out,
         });
     }
 
@@ -2019,6 +2225,7 @@ fn dsa_kv_index_store_fallback(
         k_scales: Some(MxArray::from_float32(&ks_f32, &[nb, 1, bs])?),
         v_scales: Some(MxArray::from_float32(&vs_f32, &[nb, 1, bs])?),
         index_cache: ic_out,
+        index_scales: is_out,
     })
 }
 
@@ -2029,6 +2236,7 @@ pub fn dsa_indexer_topk(
     q_idx: &MxArray,
     weights: &MxArray,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
     block_tables: &MxArray,
     q_seq_ids: &MxArray,
     q_positions: &MxArray,
@@ -2041,6 +2249,8 @@ pub fn dsa_indexer_topk(
         q_idx,
         weights,
         index_cache,
+        index_scales,
+        None,
         None,
         block_tables,
         q_seq_ids,
@@ -2053,7 +2263,7 @@ pub fn dsa_indexer_topk(
 }
 
 /// Fused DSA Lightning Indexer score + GPU 11-bit radix top-k selection with optional
-/// flat speculative overlay index keys (`[ov_len, 128]` BF16, `ov_len >= 1`).
+/// flat speculative overlay index keys (`[ov_len, 128]` BF16 or FP8 E4M3FN UInt8 + UE8M0 scales).
 ///
 /// When `overlay_index_keys` is `Some`, `index_cache` must be flat single-page
 /// `[1, base_len, 128]` and `block_tables` must be `[1, 1]` Int32; logical keys
@@ -2065,7 +2275,9 @@ pub fn dsa_indexer_topk_with_overlay(
     q_idx: &MxArray,
     weights: &MxArray,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
     overlay_index_keys: Option<&MxArray>,
+    overlay_index_scales: Option<&MxArray>,
     block_tables: &MxArray,
     q_seq_ids: &MxArray,
     q_positions: &MxArray,
@@ -2105,6 +2317,35 @@ pub fn dsa_indexer_topk_with_overlay(
             "nemochonk::dsa_indexer_topk: index_cache must be 3D [num_pages >= 1, block_size >= 1, 128]",
         ));
     }
+    let ic_nb = index_cache.shape_at(0)?;
+    let ic_bs = index_cache.shape_at(1)?;
+    let index_is_fp8 = index_cache.dtype()? == DType::Uint8;
+    if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| {
+            Error::from_reason(
+                "nemochonk::dsa_indexer_topk: FP8 Uint8 index_cache requires index_scales",
+            )
+        })?;
+        if is.dtype()? != DType::Uint8 {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_topk: FP8 index_scales must be Uint8",
+            ));
+        }
+        let ok = match is.ndim()? {
+            2 => is.shape_at(0)? == ic_nb && is.shape_at(1)? == ic_bs,
+            3 => is.shape_at(0)? == ic_nb && is.shape_at(1)? == ic_bs && is.shape_at(2)? == 1,
+            _ => false,
+        };
+        if !ok {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_topk: FP8 index_scales must have shape [num_pages, block_size] or [num_pages, block_size, 1]",
+            ));
+        }
+    } else if index_scales.is_some() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk: non-FP8 index_cache must not pass index_scales",
+        ));
+    }
     if block_tables.ndim()? != 2
         || block_tables.dtype()? != DType::Int32
         || block_tables.shape_at(0)? < 1
@@ -2115,10 +2356,7 @@ pub fn dsa_indexer_topk_with_overlay(
         ));
     }
     if let Some(ov) = overlay_index_keys {
-        if index_cache.shape_at(0)? != 1
-            || block_tables.shape_at(0)? != 1
-            || block_tables.shape_at(1)? != 1
-        {
+        if ic_nb != 1 || block_tables.shape_at(0)? != 1 || block_tables.shape_at(1)? != 1 {
             return Err(Error::from_reason(
                 "nemochonk::dsa_indexer_topk_with_overlay: overlay mode requires index_cache [1, base_len, 128] and block_tables [1, 1]",
             ));
@@ -2128,6 +2366,49 @@ pub fn dsa_indexer_topk_with_overlay(
                 "nemochonk::dsa_indexer_topk_with_overlay: overlay_index_keys must be 2D [ov_len >= 1, 128]",
             ));
         }
+        let ov_len = ov.shape_at(0)?;
+        if index_is_fp8 {
+            if ov.dtype()? != DType::Uint8 {
+                return Err(Error::from_reason(
+                    "nemochonk::dsa_indexer_topk_with_overlay: FP8 overlay_index_keys must be Uint8",
+                ));
+            }
+            let ovs = overlay_index_scales.ok_or_else(|| {
+                Error::from_reason(
+                    "nemochonk::dsa_indexer_topk_with_overlay: FP8 overlay_index_keys requires overlay_index_scales",
+                )
+            })?;
+            if ovs.dtype()? != DType::Uint8 {
+                return Err(Error::from_reason(
+                    "nemochonk::dsa_indexer_topk_with_overlay: FP8 overlay_index_scales must be Uint8",
+                ));
+            }
+            let ok = match ovs.ndim()? {
+                1 => ovs.shape_at(0)? == ov_len,
+                2 => ovs.shape_at(0)? == ov_len && ovs.shape_at(1)? == 1,
+                _ => false,
+            };
+            if !ok {
+                return Err(Error::from_reason(
+                    "nemochonk::dsa_indexer_topk_with_overlay: FP8 overlay_index_scales must have shape [ov_len] or [ov_len, 1]",
+                ));
+            }
+        } else {
+            if ov.dtype()? == DType::Uint8 {
+                return Err(Error::from_reason(
+                    "nemochonk::dsa_indexer_topk_with_overlay: non-FP8 index_cache cannot pair with Uint8 overlay_index_keys",
+                ));
+            }
+            if overlay_index_scales.is_some() {
+                return Err(Error::from_reason(
+                    "nemochonk::dsa_indexer_topk_with_overlay: non-FP8 overlay_index_keys must not pass overlay_index_scales",
+                ));
+            }
+        }
+    } else if overlay_index_scales.is_some() {
+        return Err(Error::from_reason(
+            "nemochonk::dsa_indexer_topk_with_overlay: overlay_index_scales provided without overlay_index_keys",
+        ));
     }
     if q_seq_ids.ndim()? != 1
         || q_seq_ids.dtype()? != DType::Int32
@@ -2145,14 +2426,18 @@ pub fn dsa_indexer_topk_with_overlay(
             "nemochonk::dsa_indexer_topk: q_positions must be 1D Int32 [Q]",
         ));
     }
-    if native_gpu_active() {
+    if native_gpu_active() && (!index_is_fp8 || cuda_kernels_available()) {
+        let is_ptr = index_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
         let ov_ptr = overlay_index_keys.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+        let ovs_ptr = overlay_index_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
         let raw = unsafe {
             sys::mlx_nemochonk_dsa_indexer_topk_overlay(
                 q_idx.as_raw_ptr(),
                 weights.as_raw_ptr(),
                 index_cache.as_raw_ptr(),
+                is_ptr,
                 ov_ptr,
+                ovs_ptr,
                 block_tables.as_raw_ptr(),
                 q_seq_ids.as_raw_ptr(),
                 q_positions.as_raw_ptr(),
@@ -2170,7 +2455,9 @@ pub fn dsa_indexer_topk_with_overlay(
         q_idx,
         weights,
         index_cache,
+        index_scales,
         overlay_index_keys,
+        overlay_index_scales,
         block_tables,
         q_seq_ids,
         q_positions,
@@ -2186,7 +2473,9 @@ fn dsa_indexer_topk_fallback(
     q_idx: &MxArray,
     weights: &MxArray,
     index_cache: &MxArray,
+    index_scales: Option<&MxArray>,
     overlay_index_keys: Option<&MxArray>,
+    overlay_index_scales: Option<&MxArray>,
     block_tables: &MxArray,
     q_seq_ids: &MxArray,
     q_positions: &MxArray,
@@ -2202,11 +2491,39 @@ fn dsa_indexer_topk_fallback(
     let num_seqs = block_tables.shape_at(0)? as usize;
     let max_blocks = block_tables.shape_at(1)? as usize;
     let topk_u = topk as usize;
+    let index_is_fp8 = index_cache.dtype()? == DType::Uint8;
+
+    let dequant_fp8_rows = |q_arr: &MxArray, s_arr: &MxArray, rows: usize| -> Result<Vec<f32>> {
+        let q_u8 = q_arr.to_uint8()?;
+        let s_u8 = s_arr.to_uint8()?;
+        if q_u8.len() != rows * 128 || s_u8.len() != rows {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_indexer_topk: FP8 index/scale buffer length mismatch",
+            ));
+        }
+        let mut out = vec![0.0f32; rows * 128];
+        for (r, &sb) in s_u8.iter().enumerate().take(rows) {
+            let sc = e8m0_decode_host(sb);
+            let base = r * 128;
+            for d in 0..128 {
+                out[base + d] = e4m3_decode_host(q_u8[base + d]) * sc;
+            }
+        }
+        Ok(out)
+    };
+
     let (ov_f32, ov_len) = match overlay_index_keys {
-        Some(ov) => (
-            Some(ov.astype(DType::Float32)?.to_float32_vec()?),
-            ov.shape_at(0)? as usize,
-        ),
+        Some(ov) => {
+            let len = ov.shape_at(0)? as usize;
+            let vals = if index_is_fp8 {
+                let ovs = overlay_index_scales
+                    .ok_or_else(|| Error::from_reason("missing overlay_index_scales"))?;
+                dequant_fp8_rows(ov, ovs, len)?
+            } else {
+                ov.astype(DType::Float32)?.to_float32_vec()?
+            };
+            (Some(vals), len)
+        }
         None => (None, 0usize),
     };
     let cap_keys = if ov_len > 0 {
@@ -2221,7 +2538,12 @@ fn dsa_indexer_topk_fallback(
 
     let mut q_f32 = q_idx.astype(DType::Float32)?.to_float32_vec()?;
     let w_f32 = weights.astype(DType::Float32)?.to_float32_vec()?;
-    let ic_f32 = index_cache.astype(DType::Float32)?.to_float32_vec()?;
+    let ic_f32 = if index_is_fp8 {
+        let is = index_scales.ok_or_else(|| Error::from_reason("missing index_scales"))?;
+        dequant_fp8_rows(index_cache, is, nb * bs)?
+    } else {
+        index_cache.astype(DType::Float32)?.to_float32_vec()?
+    };
     let bt = block_tables.to_int32()?;
     let sids = q_seq_ids.to_int32()?;
     let qpos = q_positions.to_int32()?;
@@ -2300,7 +2622,7 @@ fn dsa_indexer_topk_fallback(
     MxArray::from_int32(&out, &[q_count as i64, topk_u as i64])
 }
 
-/// Fused DSA paged sparse/dense MQA (`H_kv = 1, D = 256`, BF16 or INT8).
+/// Fused DSA paged sparse/dense MQA (`H_kv = 1, D = 256`, BF16, INT8, or FP8 E4M3FN+UE8M0).
 /// Returns `[Q, H_q, 256]` BF16.
 #[allow(clippy::too_many_arguments)]
 pub fn dsa_paged_mqa(
@@ -2354,9 +2676,18 @@ pub fn dsa_paged_mqa(
             "nemochonk::dsa_paged_mqa: key_cache and value_cache must share shape [nb >= 1, 1, bs >= 1, 256] and dtype",
         ));
     }
-    let is_int8 = key_cache.dtype()? == DType::Int8;
+    let kv_fmt: u32 = match key_cache.dtype()? {
+        DType::BFloat16 => 0,
+        DType::Int8 => 1,
+        DType::Uint8 => 2,
+        other => {
+            return Err(Error::from_reason(format!(
+                "nemochonk::dsa_paged_mqa: key_cache must be BFloat16, Int8, or Uint8 (FP8), got {other:?}"
+            )));
+        }
+    };
     let use_sparse = topk_indices.is_some();
-    if is_int8 {
+    if kv_fmt == 1 {
         let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
             return Err(Error::from_reason(
                 "nemochonk::dsa_paged_mqa: INT8 cache requires k_scales and v_scales",
@@ -2370,6 +2701,22 @@ pub fn dsa_paged_mqa(
         {
             return Err(Error::from_reason(
                 "nemochonk::dsa_paged_mqa: INT8 k_scales and v_scales must be Float32 with nb * bs elements",
+            ));
+        }
+    } else if kv_fmt == 2 {
+        let (Some(ks), Some(vs)) = (k_scales, v_scales) else {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_paged_mqa: FP8 cache requires k_scales and v_scales",
+            ));
+        };
+        let expected_scales = (nb as u64).saturating_mul(bs as u64).saturating_mul(2);
+        if ks.dtype()? != DType::Uint8
+            || vs.dtype()? != DType::Uint8
+            || ks.size()? != expected_scales
+            || vs.size()? != expected_scales
+        {
+            return Err(Error::from_reason(
+                "nemochonk::dsa_paged_mqa: FP8 k_scales and v_scales must be Uint8 with nb * bs * 2 elements",
             ));
         }
     }
@@ -2408,7 +2755,7 @@ pub fn dsa_paged_mqa(
             "nemochonk::dsa_paged_mqa: topk_indices must be 2D Int32 [Q, topk >= 1]",
         ));
     }
-    if native_gpu_active() {
+    if native_gpu_active() && (kv_fmt != 2 || cuda_kernels_available()) {
         let raw = unsafe {
             sys::mlx_nemochonk_dsa_paged_mqa(
                 q.as_raw_ptr(),
@@ -2421,7 +2768,7 @@ pub fn dsa_paged_mqa(
                 q_positions.as_raw_ptr(),
                 topk_indices.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
                 sm_scale,
-                is_int8,
+                kv_fmt,
                 use_sparse,
                 max_seq_len_hint.unwrap_or(0),
             )
@@ -2441,7 +2788,7 @@ pub fn dsa_paged_mqa(
         q_positions,
         topk_indices,
         sm_scale,
-        is_int8,
+        kv_fmt,
         max_seq_len_hint,
     )
 }
@@ -2458,7 +2805,7 @@ fn dsa_paged_mqa_fallback(
     q_positions: &MxArray,
     topk_indices: Option<&MxArray>,
     sm_scale: f32,
-    is_int8: bool,
+    kv_fmt: u32,
     max_seq_len_hint: Option<u32>,
 ) -> Result<MxArray> {
     let q_count = q.shape_at(0)? as usize;
@@ -2474,7 +2821,7 @@ fn dsa_paged_mqa_fallback(
     };
 
     let q_f32 = q.astype(DType::Float32)?.to_float32_vec()?;
-    let (k_f32, v_f32) = if is_int8 {
+    let (k_f32, v_f32) = if kv_fmt == 1 {
         let ks = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
         let vs = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
         let ks_4d = ks.reshape(&[nb as i64, 1, bs as i64, 1])?;
@@ -2491,6 +2838,30 @@ fn dsa_paged_mqa_fallback(
             .astype(DType::BFloat16)?
             .astype(DType::Float32)?
             .to_float32_vec()?;
+        (kf, vf)
+    } else if kv_fmt == 2 {
+        let ks = k_scales.ok_or_else(|| Error::from_reason("missing k_scales"))?;
+        let vs = v_scales.ok_or_else(|| Error::from_reason("missing v_scales"))?;
+        let kc_u8 = key_cache.to_uint8()?;
+        let vc_u8 = value_cache.to_uint8()?;
+        let ks_u8 = ks.to_uint8()?;
+        let vs_u8 = vs.to_uint8()?;
+        let total_slots = nb * bs;
+        let mut kf = vec![0.0f32; total_slots * 256];
+        let mut vf = vec![0.0f32; total_slots * 256];
+        for slot in 0..total_slots {
+            let ks0 = e8m0_decode_host(ks_u8[slot * 2]);
+            let ks1 = e8m0_decode_host(ks_u8[slot * 2 + 1]);
+            let vs0 = e8m0_decode_host(vs_u8[slot * 2]);
+            let vs1 = e8m0_decode_host(vs_u8[slot * 2 + 1]);
+            let base = slot * 256;
+            for d in 0..128 {
+                kf[base + d] = e4m3_decode_host(kc_u8[base + d]) * ks0;
+                kf[base + 128 + d] = e4m3_decode_host(kc_u8[base + 128 + d]) * ks1;
+                vf[base + d] = e4m3_decode_host(vc_u8[base + d]) * vs0;
+                vf[base + 128 + d] = e4m3_decode_host(vc_u8[base + 128 + d]) * vs1;
+            }
+        }
         (kf, vf)
     } else {
         (
@@ -3691,6 +4062,53 @@ pub fn fp8_roundtrip_128(x: &MxArray) -> Result<MxArray> {
         fp8_roundtrip_128_host(row);
     }
     MxArray::from_float32(&vals, &shape)?.astype(DType::BFloat16)
+}
+
+/// Single-dispatch per-128 E4M3FN + upward-pow2 UE8M0 quantization:
+/// `x [..., 128]` -> `(q [..., 128] UInt8, scales [..., 1] UInt8)`.
+#[inline]
+pub fn fp8_quantize_128(x: &MxArray) -> Result<(MxArray, MxArray)> {
+    let shape = x.shape()?.to_vec();
+    let ndim = shape.len();
+    if ndim < 1 || shape[ndim - 1] != 128 {
+        return Err(Error::from_reason(format!(
+            "nemochonk::fp8_quantize_128: expected last dim 128, got shape {shape:?}"
+        )));
+    }
+    let mut scale_shape = shape.clone();
+    scale_shape[ndim - 1] = 1;
+    if x.size()? == 0 {
+        return Ok((
+            MxArray::zeros(&shape, Some(DType::Uint8))?,
+            MxArray::zeros(&scale_shape, Some(DType::Uint8))?,
+        ));
+    }
+    if cuda_kernels_available() {
+        let mut out_q = std::ptr::null_mut();
+        let mut out_s = std::ptr::null_mut();
+        let ok =
+            unsafe { sys::mlx_nemochonk_fp8_quantize_128(x.as_raw_ptr(), &mut out_q, &mut out_s) };
+        if ok && !out_q.is_null() && !out_s.is_null() {
+            return Ok((
+                MxArray::from_handle(out_q, "nemochonk::fp8_quantize_128:q")?,
+                MxArray::from_handle(out_s, "nemochonk::fp8_quantize_128:scales")?,
+            ));
+        }
+    }
+    let vals = x.astype(DType::Float32)?.to_float32_vec()?;
+    let n_rows = vals.len() / 128;
+    let mut q_u8 = vec![0u8; vals.len()];
+    let mut s_u8 = vec![0u8; n_rows];
+    for r in 0..n_rows {
+        s_u8[r] = fp8_quantize_128_row_host(
+            &vals[r * 128..(r + 1) * 128],
+            &mut q_u8[r * 128..(r + 1) * 128],
+        );
+    }
+    Ok((
+        MxArray::from_uint8(&q_u8, &shape)?,
+        MxArray::from_uint8(&s_u8, &scale_shape)?,
+    ))
 }
 
 #[inline]

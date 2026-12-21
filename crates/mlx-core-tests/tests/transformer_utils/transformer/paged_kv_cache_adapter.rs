@@ -13817,7 +13817,10 @@ mod gpu_paged_parity_tests {
             MetalDtype::Float16 => 2.5e-3,
             MetalDtype::BFloat16 => 4.0e-3,
             MetalDtype::Int8 => 8.0e-3,
-            MetalDtype::Float32 | MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => unreachable!(),
+            MetalDtype::Float32
+            | MetalDtype::Nvfp4
+            | MetalDtype::Fp8E4M3
+            | MetalDtype::Fp8E4M3Ue8m0 => unreachable!(),
         };
         assert_close(label, &got, &expected, tol);
         if dtype == MetalDtype::Int8 {

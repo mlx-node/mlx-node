@@ -5861,8 +5861,14 @@ fn max_encoded_len_for_pool(pool: &LayerKVPool) -> u64 {
         .layout()
         .index_bytes_for(pool.index_dtype())
         .saturating_mul(pool.num_layers() as u64);
+    let index_scale_bytes = pool
+        .layout()
+        .index_scale_bytes_for(pool.index_dtype())
+        .unwrap_or(0)
+        .saturating_mul(pool.num_layers() as u64);
     kv_bytes
         .saturating_add(index_bytes)
+        .saturating_add(index_scale_bytes)
         .saturating_add(token_bytes)
         .saturating_add(header_overhead(pool.num_layers() as u64))
 }

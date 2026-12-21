@@ -379,18 +379,21 @@ bool dsa_kv_index_store(
     mlx_array* k_scales,
     mlx_array* v_scales,
     mlx_array* index_cache,
-    bool is_int8,
+    mlx_array* index_scales,
+    uint32_t kv_fmt,
     bool fp8_round_idx,
     mlx_array** out_key_cache,
     mlx_array** out_value_cache,
     mlx_array** out_k_scales,
     mlx_array** out_v_scales,
-    mlx_array** out_index_cache);
+    mlx_array** out_index_cache,
+    mlx_array** out_index_scales);
 
 mlx_array* dsa_indexer_topk(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -403,7 +406,9 @@ mlx_array* dsa_indexer_topk_overlay(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* overlay_index_keys,
+    mlx_array* overlay_index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -423,7 +428,7 @@ mlx_array* dsa_paged_mqa(
     mlx_array* q_positions,
     mlx_array* topk_indices,
     float sm_scale,
-    bool is_int8,
+    uint32_t kv_fmt,
     bool use_sparse,
     uint32_t max_seq_len_hint);
 
@@ -439,6 +444,11 @@ mlx_array* dsa_flat_overlay_mqa(
     bool use_sparse);
 
 mlx_array* fp8_roundtrip_128(mlx_array* x);
+
+bool fp8_quantize_128(
+    mlx_array* x,
+    mlx_array** out_q,
+    mlx_array** out_scales);
 
 // ============================================================================
 // 4. MXFP4 LatentMoE & Router (moe.cpp)

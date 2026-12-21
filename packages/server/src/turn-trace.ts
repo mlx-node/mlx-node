@@ -510,7 +510,7 @@ export interface TurnTraceDeps {
   /** Process identity key (`<startedAt>-<pid>`) joining turn traces to runtime `proc` records. */
   procKey?: string;
   /** Served KV cache format from load-time context limits (`'int8'` | `'bf16'`). */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /** Configured concurrent dispatch capacity for this model binding. */
   maxConcurrent?: number;
   /** OS process memory reader (read at every turn begin and end). */
@@ -1538,9 +1538,9 @@ export class TurnTraceModel implements SessionCapableModel {
     const out: TurnConfigRecord = {};
     let hasAny = false;
     const kvFormat = this.deps.kvFormat;
-    if (kvFormat === 'int8' || kvFormat === 'bf16') {
+    if (kvFormat === 'fp8' || kvFormat === 'int8' || kvFormat === 'bf16') {
       out.kvFormat = kvFormat;
-      out.kvQuant = kvFormat === 'int8' ? 'symmetric_int8' : 'none';
+      out.kvQuant = kvFormat === 'fp8' ? 'fp8_e4m3_ue8m0' : kvFormat === 'int8' ? 'symmetric_int8' : 'none';
       hasAny = true;
     }
     let paged: boolean | undefined;

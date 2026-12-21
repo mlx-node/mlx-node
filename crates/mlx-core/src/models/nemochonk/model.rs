@@ -391,21 +391,46 @@ pub fn default_nemochonk_kv_format() -> KvFormat {
 }
 
 /// Parse `kv_format` option string (`None` or empty -> [`default_nemochonk_kv_format()`],
-/// `"int8"` -> `Int8`, `"bf16"` -> `Bf16`, case-insensitive).
+/// `"fp8"` -> `Fp8` on CUDA, `"int8"` -> `Int8`, `"bf16"` -> `Bf16`, case-insensitive).
 pub fn resolve_kv_format(raw: Option<&str>) -> Result<KvFormat> {
-    resolve_kv_format_for_mode(raw, false)
+    resolve_kv_format_for_mode(raw, false, None)
 }
 
-/// Resolve `kv_format` for a load, honoring `force_serial`: serial mode disables
-/// paged attention and grows flat BF16 slabs (`NemoChonkFlatCache`), so omitted
-/// `kv_format` defaults to `Bf16` and explicit `"int8"` is rejected.
-fn resolve_kv_format_for_mode(raw: Option<&str>, force_serial: bool) -> Result<KvFormat> {
+/// Resolve `kv_format` for a load, honoring `force_serial` and `config.dsa.fp8_kv_cache`:
+/// - Serial mode disables paged attention and grows flat BF16 slabs (`NemoChonkFlatCache`),
+///   so omitted `kv_format` defaults to `Bf16` and explicit `"int8"`/`"fp8"` are rejected.
+/// - On SM>=8 CUDA when `config.dsa.fp8_kv_cache` is true and `kv_format` is omitted,
+///   automatically selects native per-128 pow2 `KvFormat::Fp8`.
+fn resolve_kv_format_for_mode(
+    raw: Option<&str>,
+    force_serial: bool,
+    config: Option<&NemoChonkConfig>,
+) -> Result<KvFormat> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(if force_serial {
-            KvFormat::Bf16
-        } else {
-            default_nemochonk_kv_format()
-        }),
+        None | Some("") => {
+            if force_serial {
+                Ok(KvFormat::Bf16)
+            } else if crate::kernels::nemochonk::cuda_kernels_available()
+                && config.is_some_and(|c| c.dsa.as_ref().is_some_and(|d| d.fp8_kv_cache))
+            {
+                Ok(KvFormat::Fp8)
+            } else {
+                Ok(default_nemochonk_kv_format())
+            }
+        }
+        Some(s) if s.eq_ignore_ascii_case("fp8") => {
+            if force_serial {
+                Err(Error::from_reason(
+                    "NemoChonk serial mode (MLX_SERVE_FORCE_SERIAL=1) uses flat BF16 cache and does not support kvFormat='fp8'",
+                ))
+            } else if !crate::kernels::nemochonk::cuda_kernels_available() {
+                Err(Error::from_reason(
+                    "NemoChonk kvFormat='fp8' requires SM>=8 CUDA GPU with NemoChonk CUDA kernels",
+                ))
+            } else {
+                Ok(KvFormat::Fp8)
+            }
+        }
         Some(s) if s.eq_ignore_ascii_case("int8") => {
             if force_serial {
                 Err(Error::from_reason(
@@ -417,7 +442,7 @@ fn resolve_kv_format_for_mode(raw: Option<&str>, force_serial: bool) -> Result<K
         }
         Some(s) if s.eq_ignore_ascii_case("bf16") => Ok(KvFormat::Bf16),
         Some(other) => Err(Error::from_reason(format!(
-            "NemoChonk unsupported kvFormat {other:?} (expected 'int8' or 'bf16')"
+            "NemoChonk unsupported kvFormat {other:?} (expected 'fp8', 'int8', or 'bf16')"
         ))),
     }
 }
@@ -473,9 +498,10 @@ impl NemoChonkInner {
         let default_opts = NemoChonkLoadOptions::default();
         let opts = options.unwrap_or(&default_opts);
         let force_serial = HybridSchedulerState::<NemoChonkInner>::force_serial();
-        let kv_format = resolve_kv_format_for_mode(opts.kv_format.as_deref(), force_serial)?;
 
         let (config, _cfg_path) = load_config_from_dir(model_path)?;
+        let kv_format =
+            resolve_kv_format_for_mode(opts.kv_format.as_deref(), force_serial, Some(&config))?;
         let tokenizer = load_nemochonk_tokenizer(model_path)?;
 
         let weight_opts = NemoChonkWeightLoadOptions {
@@ -512,11 +538,23 @@ impl NemoChonkInner {
             .clamp(block_size as usize, u32::MAX as usize) as u32;
         let gdp_state_bytes = NemoChonkRecurrentState::byte_size(&config) as u64;
         let mtp_loaded = weights.mtp.is_some();
-        // Lightweight per-token 1-layer flat DSA MTP cache (~1.28 KB/tok).
+        let mtp_fp8_index = crate::kernels::nemochonk::cuda_kernels_available()
+            && config
+                .mtp
+                .as_ref()
+                .and_then(|m| m.dsa.as_ref())
+                .or(config.dsa.as_ref())
+                .is_some_and(|d| d.fp8_indexer);
+        // Lightweight per-token 1-layer flat DSA MTP cache (~1.15-1.28 KB/tok).
         let mtp_bytes_per_token: u64 = if mtp_loaded {
             let head_dim = config.head_dim as u64;
             let index_dim = config.dsa_index_dim() as u64;
-            (head_dim * 2 * 2).saturating_add(index_dim * 2)
+            let idx_bytes = if mtp_fp8_index {
+                index_dim.saturating_add(1)
+            } else {
+                index_dim.saturating_mul(2)
+            };
+            (head_dim * 2 * 2).saturating_add(idx_bytes)
         } else {
             0
         };
@@ -540,6 +578,8 @@ impl NemoChonkInner {
             paged_block_capacity,
             wired_limit_bytes_val,
         ) = if num_dsa > 0 {
+            let use_fp8_index = crate::kernels::nemochonk::cuda_kernels_available()
+                && config.dsa.as_ref().is_some_and(|d| d.fp8_indexer);
             let kv_layout = KvLayout::of(
                 num_dsa,
                 config.n_kv_heads as i32,
@@ -547,7 +587,8 @@ impl NemoChonkInner {
                 DType::BFloat16,
                 kv_format,
             )
-            .with_index_rows(config.dsa_index_dim() as u64, u64::from(block_size));
+            .with_index_rows(config.dsa_index_dim() as u64, u64::from(block_size))
+            .with_fp8_ue8m0_index(use_fp8_index);
 
             let bytes_per_block = kv_layout.page_bytes();
             let state_staging_bytes = if force_serial || opts.cache_disk.as_deref() == Some("0") {
@@ -666,7 +707,7 @@ impl NemoChonkInner {
                     .min(max_blocks)
                     .max(1);
 
-                let (pa_cfg, cache_dtype, page_layout) =
+                let (pa_cfg, cache_dtype, page_layout, index_dtype) =
                     nemochonk_paged_pool_spec(&config, block_size, kv_format)?;
                 let gov = crate::engine::governor::governor();
                 let model_id = next_nemochonk_model_id();
@@ -685,7 +726,7 @@ impl NemoChonkInner {
                             max_blocks,
                             cache_dtype,
                             page_layout,
-                            mlx_paged_attn::metal::MetalDtype::BFloat16,
+                            index_dtype,
                         )
                         .unwrap_or_else(|_| u64::from(blocks).saturating_mul(bytes_per_block));
                         start_under_growth_lock(gov, || {
@@ -1225,6 +1266,7 @@ impl NemoChonkInner {
         let kv_str = match self.kv_format {
             KvFormat::Bf16 => "bf16",
             KvFormat::Int8 => "int8",
+            KvFormat::Fp8 => "fp8",
             _ => "bf16",
         };
         NemoChonkContextLimits {
@@ -5187,6 +5229,19 @@ impl NemoChonkInner {
         }
     }
 
+    #[inline]
+    fn mtp_uses_fp8_index(&self) -> bool {
+        let mtp_dsa = self
+            .weights
+            .config
+            .mtp
+            .as_ref()
+            .and_then(|m| m.dsa.as_ref())
+            .or(self.weights.config.dsa.as_ref());
+        crate::kernels::nemochonk::cuda_kernels_available()
+            && mtp_dsa.is_some_and(|d| d.fp8_indexer)
+    }
+
     fn seed_mtp_state_over_prompt(
         &self,
         tokens: &[u32],
@@ -5198,7 +5253,8 @@ impl NemoChonkInner {
             .mtp
             .as_ref()
             .ok_or_else(|| Error::from_reason("nemochonk: MTP weights not loaded"))?;
-        let mut mtp_state = NemoChonkMtpState::new(mtp.layers.len());
+        let mut mtp_state =
+            NemoChonkMtpState::new_with_index_mode(mtp.layers.len(), self.mtp_uses_fp8_index());
         let t = tokens.len();
         if t == 0 {
             return Ok(mtp_state);
@@ -6472,11 +6528,12 @@ impl PagedBackend for NemoChonkInner {
             .mtp
             .as_ref()
             .map_or(1, |m| m.layers.len().max(1));
+        let use_fp8_index = self.mtp_uses_fp8_index();
         let mtp_state = self
             .seq_mtp
             .remove(&seq)
             .map(|l| l.mtp_state)
-            .unwrap_or_else(|| NemoChonkMtpState::new(mtp_layers));
+            .unwrap_or_else(|| NemoChonkMtpState::new_with_index_mode(mtp_layers, use_fp8_index));
         let committed_len = mtp_state.committed_len();
 
         self.pending_mtp_seed = Some(ExclusiveMtpSeed {
@@ -6899,12 +6956,13 @@ impl HybridSchedulerBackend for NemoChonkInner {
             .mtp
             .as_ref()
             .map_or(1, |m| m.layers.len().max(1));
+        let use_fp8_index = self.mtp_uses_fp8_index();
         self.seq_mtp.insert(
             seq_id,
             NemoChonkMtpLane {
                 frontier: position,
                 seed_hidden: None,
-                mtp_state: NemoChonkMtpState::new(n_layers),
+                mtp_state: NemoChonkMtpState::new_with_index_mode(n_layers, use_fp8_index),
             },
         );
         Ok(true)

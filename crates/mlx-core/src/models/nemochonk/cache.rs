@@ -691,21 +691,38 @@ pub struct NemoChonkFlatDsaLayerCache {
     base_keys: Option<MxArray>,
     /// Preallocated `[base_cap, head_dim]` BFloat16 slab.
     base_values: Option<MxArray>,
-    /// Optional preallocated `[base_cap, index_dim]` BFloat16 slab.
+    /// Optional preallocated `[base_cap, index_dim]` BFloat16 or FP8 E4M3FN UInt8 slab.
     base_index_keys: Option<MxArray>,
+    /// Optional preallocated `[base_cap, 1]` UE8M0 UInt8 scale slab when `use_fp8_index` is true.
+    base_index_scales: Option<MxArray>,
     base_len: usize,
     base_cap: usize,
+    /// When `true`, indexer keys are stored natively as FP8 E4M3FN (`UInt8`) + UE8M0 (`UInt8`).
+    use_fp8_index: bool,
     /// When `true`, `base_*` is immutable (read-only snapshot) and appends land in `overlay_*`.
     is_overlay: bool,
     overlay_keys: Option<MxArray>,
     overlay_values: Option<MxArray>,
     overlay_index_keys: Option<MxArray>,
+    overlay_index_scales: Option<MxArray>,
     overlay_len: usize,
 }
 
 impl NemoChonkFlatDsaLayerCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn new_with_index_mode(use_fp8_index: bool) -> Self {
+        Self {
+            use_fp8_index,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn uses_fp8_index(&self) -> bool {
+        self.use_fp8_index
     }
 
     #[inline]
@@ -764,6 +781,17 @@ impl NemoChonkFlatDsaLayerCache {
         }
     }
 
+    /// Active committed base FP8 index scales `[base_len, 1]` UInt8 (zero-copy view).
+    pub fn active_base_index_scales(&self) -> Result<Option<MxArray>> {
+        if self.base_len == 0 {
+            return Ok(None);
+        }
+        match self.base_index_scales.as_ref() {
+            Some(ks) => Ok(Some(ks.slice_axis(0, 0, self.base_len as i64)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Speculative overlay `(keys, values)` `[overlay_len, head_dim]` when `overlay_len > 0`.
     pub fn overlay_kv(&self) -> Result<Option<(MxArray, MxArray)>> {
         if self.overlay_len == 0 {
@@ -791,6 +819,15 @@ impl NemoChonkFlatDsaLayerCache {
         }
     }
 
+    /// Speculative overlay FP8 index scales `[overlay_len, 1]` UInt8 when `overlay_len > 0`.
+    pub fn overlay_index_scales(&self) -> Option<&MxArray> {
+        if self.overlay_len == 0 {
+            None
+        } else {
+            self.overlay_index_scales.as_ref()
+        }
+    }
+
     /// Collect all live backing arrays for asynchronous graph evaluation.
     pub fn collect_arrays_for_eval<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
         if let Some(ref k) = self.base_keys {
@@ -802,6 +839,9 @@ impl NemoChonkFlatDsaLayerCache {
         if let Some(ref ki) = self.base_index_keys {
             out.push(ki);
         }
+        if let Some(ref kis) = self.base_index_scales {
+            out.push(kis);
+        }
         if let Some(ref k) = self.overlay_keys {
             out.push(k);
         }
@@ -811,15 +851,30 @@ impl NemoChonkFlatDsaLayerCache {
         if let Some(ref ki) = self.overlay_index_keys {
             out.push(ki);
         }
+        if let Some(ref kis) = self.overlay_index_scales {
+            out.push(kis);
+        }
     }
 
     /// Append `k [N, head_dim]`, `v [N, head_dim]`, and optional `k_idx [N, index_dim]`.
+    pub fn append(&mut self, k: &MxArray, v: &MxArray, k_idx: Option<&MxArray>) -> Result<()> {
+        self.append_with_scales(k, v, k_idx, None)
+    }
+
+    /// Append `k [N, head_dim]`, `v [N, head_dim]`, optional `k_idx [N, index_dim]`,
+    /// and optional `k_idx_scales [N, 1]` UInt8 (for native FP8 index storage).
     ///
     /// - On committed caches (`!is_overlay`), writes into step-256 preallocated slabs
-    ///   in-place via `slice_assign_axis_inplace` (O(1) amortized, zero per-token full copy).
+    ///   in-place via `store_rows_2d_batch` / `slice_assign_axis_inplace` (O(1) amortized).
     /// - On speculative overlay snapshots (`is_overlay`), appends only to tiny `overlay_*`
     ///   buffers so the committed `[N, head_dim]` base slab is never copied or mutated.
-    pub fn append(&mut self, k: &MxArray, v: &MxArray, k_idx: Option<&MxArray>) -> Result<()> {
+    pub fn append_with_scales(
+        &mut self,
+        k: &MxArray,
+        v: &MxArray,
+        k_idx: Option<&MxArray>,
+        k_idx_scales: Option<&MxArray>,
+    ) -> Result<()> {
         let n = k.shape_at(0)? as usize;
         if n == 0 {
             return Ok(());
@@ -839,6 +894,12 @@ impl NemoChonkFlatDsaLayerCache {
                     None => ki.clone(),
                 });
             }
+            if let Some(kis) = k_idx_scales {
+                self.overlay_index_scales = Some(match &self.overlay_index_scales {
+                    Some(prev) => MxArray::concatenate(prev, kis, 0)?,
+                    None => kis.clone(),
+                });
+            }
             self.overlay_len += n;
             return Ok(());
         }
@@ -855,16 +916,22 @@ impl NemoChonkFlatDsaLayerCache {
         if let Some(ki) = k_idx {
             ensure_slab_capacity(&mut self.base_index_keys, start, target_cap, ki)?;
         }
+        if let Some(kis) = k_idx_scales {
+            ensure_slab_capacity(&mut self.base_index_scales, start, target_cap, kis)?;
+        }
         self.base_cap = target_cap;
 
         let batched_ok = if let Ok(offset) = i32::try_from(start)
             && let (Some(kb), Some(vb)) = (self.base_keys.as_ref(), self.base_values.as_ref())
         {
-            let mut entries: Vec<(&MxArray, &MxArray, i32)> = Vec::with_capacity(3);
+            let mut entries: Vec<(&MxArray, &MxArray, i32)> = Vec::with_capacity(4);
             entries.push((kb, k, offset));
             entries.push((vb, v, offset));
             if let (Some(kib), Some(ki)) = (self.base_index_keys.as_ref(), k_idx) {
                 entries.push((kib, ki, offset));
+            }
+            if let (Some(kisb), Some(kis)) = (self.base_index_scales.as_ref(), k_idx_scales) {
+                entries.push((kisb, kis, offset));
             }
             if let Some(updated) = crate::kernels::kv::store_rows_2d_batch(&entries)? {
                 let mut iter = updated.into_iter();
@@ -878,6 +945,11 @@ impl NemoChonkFlatDsaLayerCache {
                     && let Some(uki) = iter.next()
                 {
                     self.base_index_keys = Some(uki);
+                }
+                if k_idx_scales.is_some()
+                    && let Some(ukis) = iter.next()
+                {
+                    self.base_index_scales = Some(ukis);
                 }
                 true
             } else {
@@ -893,13 +965,16 @@ impl NemoChonkFlatDsaLayerCache {
             if let Some(ki) = k_idx {
                 write_rows_into_grown_slab(&mut self.base_index_keys, start, end, ki)?;
             }
+            if let Some(kis) = k_idx_scales {
+                write_rows_into_grown_slab(&mut self.base_index_scales, start, end, kis)?;
+            }
         }
         self.base_len = end;
         Ok(())
     }
 
     /// Batched append across `B` flat DSA caches in ONE `mlx_kv_store_rows`
-    /// GPU primitive dispatch (`3 * B` slabs -> 1 primitive).
+    /// GPU primitive dispatch (`3 * B` or `4 * B` slabs -> 1 primitive).
     ///
     /// Overlay caches and empty appends are handled inline; committed caches
     /// have their slabs grown if needed and then written together via
@@ -907,7 +982,7 @@ impl NemoChonkFlatDsaLayerCache {
     /// per-slab writes on CPU or unsupported geometries.
     pub fn append_batch(
         caches: &mut [&mut Self],
-        items: &[(&MxArray, &MxArray, Option<&MxArray>)],
+        items: &[(&MxArray, &MxArray, Option<&MxArray>, Option<&MxArray>)],
     ) -> Result<()> {
         if caches.len() != items.len() {
             return Err(Error::from_reason(format!(
@@ -920,8 +995,8 @@ impl NemoChonkFlatDsaLayerCache {
             return Ok(());
         }
         if caches.len() == 1 {
-            let (k, v, ki) = items[0];
-            return caches[0].append(k, v, ki);
+            let (k, v, ki, kis) = items[0];
+            return caches[0].append_with_scales(k, v, ki, kis);
         }
 
         #[derive(Clone, Copy)]
@@ -929,6 +1004,7 @@ impl NemoChonkFlatDsaLayerCache {
             Keys,
             Values,
             IndexKeys,
+            IndexScales,
         }
 
         struct CommittedPlan {
@@ -937,19 +1013,20 @@ impl NemoChonkFlatDsaLayerCache {
             end: usize,
             offset_i32: Option<i32>,
             has_idx: bool,
+            has_idx_scales: bool,
         }
 
         let mut committed: Vec<CommittedPlan> = Vec::with_capacity(caches.len());
         let mut all_offsets_i32 = true;
         let mut total_slabs = 0usize;
 
-        for (idx, (&(k, v, ki), cache)) in items.iter().zip(caches.iter_mut()).enumerate() {
+        for (idx, (&(k, v, ki, kis), cache)) in items.iter().zip(caches.iter_mut()).enumerate() {
             let n = k.shape_at(0)? as usize;
             if n == 0 {
                 continue;
             }
             if cache.is_overlay {
-                cache.append(k, v, ki)?;
+                cache.append_with_scales(k, v, ki, kis)?;
                 continue;
             }
             let start = cache.base_len;
@@ -964,18 +1041,22 @@ impl NemoChonkFlatDsaLayerCache {
             if let Some(k_idx) = ki {
                 ensure_slab_capacity(&mut cache.base_index_keys, start, target_cap, k_idx)?;
             }
+            if let Some(k_idx_s) = kis {
+                ensure_slab_capacity(&mut cache.base_index_scales, start, target_cap, k_idx_s)?;
+            }
             cache.base_cap = target_cap;
             let offset_i32 = i32::try_from(start).ok();
             if offset_i32.is_none() {
                 all_offsets_i32 = false;
             }
-            total_slabs += if ki.is_some() { 3 } else { 2 };
+            total_slabs += 2 + usize::from(ki.is_some()) + usize::from(kis.is_some());
             committed.push(CommittedPlan {
                 cache_idx: idx,
                 start,
                 end,
                 offset_i32,
                 has_idx: ki.is_some(),
+                has_idx_scales: kis.is_some(),
             });
         }
 
@@ -992,7 +1073,7 @@ impl NemoChonkFlatDsaLayerCache {
                     None => continue,
                 };
                 let cache = &caches[plan.cache_idx];
-                let (k, v, ki) = items[plan.cache_idx];
+                let (k, v, ki, kis) = items[plan.cache_idx];
                 let kb = cache.base_keys.as_ref().ok_or_else(|| {
                     Error::from_reason("NemoChonkFlatDsaLayerCache: base_keys missing after grow")
                 })?;
@@ -1014,6 +1095,17 @@ impl NemoChonkFlatDsaLayerCache {
                     entries.push((kib, k_idx, offset));
                     targets.push((plan.cache_idx, SlabKind::IndexKeys));
                 }
+                if plan.has_idx_scales
+                    && let Some(k_idx_s) = kis
+                {
+                    let kisb = cache.base_index_scales.as_ref().ok_or_else(|| {
+                        Error::from_reason(
+                            "NemoChonkFlatDsaLayerCache: base_index_scales missing after grow",
+                        )
+                    })?;
+                    entries.push((kisb, k_idx_s, offset));
+                    targets.push((plan.cache_idx, SlabKind::IndexScales));
+                }
             }
             crate::kernels::kv::store_rows_2d_batch(&entries)?.map(|updated| (targets, updated))
         } else {
@@ -1026,6 +1118,7 @@ impl NemoChonkFlatDsaLayerCache {
                     SlabKind::Keys => caches[cache_idx].base_keys = Some(arr),
                     SlabKind::Values => caches[cache_idx].base_values = Some(arr),
                     SlabKind::IndexKeys => caches[cache_idx].base_index_keys = Some(arr),
+                    SlabKind::IndexScales => caches[cache_idx].base_index_scales = Some(arr),
                 }
             }
             for plan in committed {
@@ -1036,7 +1129,7 @@ impl NemoChonkFlatDsaLayerCache {
 
         for plan in committed {
             let cache = &mut caches[plan.cache_idx];
-            let (k, v, ki) = items[plan.cache_idx];
+            let (k, v, ki, kis) = items[plan.cache_idx];
             write_rows_into_grown_slab(&mut cache.base_keys, plan.start, plan.end, k)?;
             write_rows_into_grown_slab(&mut cache.base_values, plan.start, plan.end, v)?;
             if let Some(k_idx) = ki {
@@ -1045,6 +1138,14 @@ impl NemoChonkFlatDsaLayerCache {
                     plan.start,
                     plan.end,
                     k_idx,
+                )?;
+            }
+            if let Some(k_idx_s) = kis {
+                write_rows_into_grown_slab(
+                    &mut cache.base_index_scales,
+                    plan.start,
+                    plan.end,
+                    k_idx_s,
                 )?;
             }
             cache.base_len = plan.end;
@@ -1067,6 +1168,7 @@ impl NemoChonkFlatDsaLayerCache {
             self.overlay_keys = None;
             self.overlay_values = None;
             self.overlay_index_keys = None;
+            self.overlay_index_scales = None;
             self.overlay_len = 0;
             self.base_len = new_len;
             return Ok(());
@@ -1081,6 +1183,9 @@ impl NemoChonkFlatDsaLayerCache {
         if let Some(ref ki) = self.overlay_index_keys {
             self.overlay_index_keys = Some(ki.slice_axis(0, 0, ov_keep)?);
         }
+        if let Some(ref kis) = self.overlay_index_scales {
+            self.overlay_index_scales = Some(kis.slice_axis(0, 0, ov_keep)?);
+        }
         self.overlay_len = ov_keep as usize;
         Ok(())
     }
@@ -1089,12 +1194,14 @@ impl NemoChonkFlatDsaLayerCache {
         self.base_keys = None;
         self.base_values = None;
         self.base_index_keys = None;
+        self.base_index_scales = None;
         self.base_len = 0;
         self.base_cap = 0;
         self.is_overlay = false;
         self.overlay_keys = None;
         self.overlay_values = None;
         self.overlay_index_keys = None;
+        self.overlay_index_scales = None;
         self.overlay_len = 0;
     }
 
@@ -1104,7 +1211,7 @@ impl NemoChonkFlatDsaLayerCache {
         let bl = self.base_len as i64;
         // Slice `[0..base_len]` creates fresh `MxArray` views (zero data copy, distinct
         // `MxHandle` descriptors) so future committed appends never alias snapshot handles.
-        let (base_keys, base_values, base_index_keys) = if self.base_len > 0 {
+        let (base_keys, base_values, base_index_keys, base_index_scales) = if self.base_len > 0 {
             (
                 self.base_keys
                     .as_ref()
@@ -1115,20 +1222,26 @@ impl NemoChonkFlatDsaLayerCache {
                 self.base_index_keys
                     .as_ref()
                     .and_then(|a| a.slice_axis(0, 0, bl).ok()),
+                self.base_index_scales
+                    .as_ref()
+                    .and_then(|a| a.slice_axis(0, 0, bl).ok()),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         Self {
             base_keys,
             base_values,
             base_index_keys,
+            base_index_scales,
             base_len: self.base_len,
             base_cap: self.base_len,
+            use_fp8_index: self.use_fp8_index,
             is_overlay: true,
             overlay_keys: self.overlay_keys.clone(),
             overlay_values: self.overlay_values.clone(),
             overlay_index_keys: self.overlay_index_keys.clone(),
+            overlay_index_scales: self.overlay_index_scales.clone(),
             overlay_len: self.overlay_len,
         }
     }
@@ -1180,21 +1293,30 @@ impl NemoChonkFlatCache {
     }
 }
 
-/// Build NemoChonk's exact [`PagedAttentionConfig`], KV [`MetalDtype`], and
-/// token-major KV + per-token BF16 indexer [`PageLayout`] specification.
+/// Build NemoChonk's exact [`PagedAttentionConfig`], KV [`MetalDtype`],
+/// token-major KV + per-token indexer [`PageLayout`], and indexer [`MetalDtype`]
+/// specification.
 pub fn nemochonk_paged_pool_spec(
     config: &NemoChonkConfig,
     block_size: u32,
     kv_format: KvFormat,
-) -> Result<(PagedAttentionConfig, MetalDtype, PageLayout)> {
+) -> Result<(PagedAttentionConfig, MetalDtype, PageLayout, MetalDtype)> {
     let cache_dtype = match kv_format {
         KvFormat::Bf16 => MetalDtype::BFloat16,
         KvFormat::Int8 => MetalDtype::Int8,
+        KvFormat::Fp8 => MetalDtype::Fp8E4M3Ue8m0,
         other => {
             return Err(Error::from_reason(format!(
-                "NemoChonk paged DSA cache supports Bf16 and Int8, got {other:?}"
+                "NemoChonk paged DSA cache supports Bf16, Int8, and Fp8, got {other:?}"
             )));
         }
+    };
+    let index_dtype = if nc_kernels::cuda_kernels_available()
+        && config.dsa.as_ref().is_some_and(|d| d.fp8_indexer)
+    {
+        MetalDtype::Fp8E4M3Ue8m0
+    } else {
+        MetalDtype::BFloat16
     };
     let num_dsa = config.num_dsa_layers() as u32;
     if num_dsa == 0 {
@@ -1217,13 +1339,13 @@ pub fn nemochonk_paged_pool_spec(
         index_rows: block_size,
         index_dimension: config.dsa_index_dim() as u32,
     };
-    Ok((pa_cfg, cache_dtype, layout))
+    Ok((pa_cfg, cache_dtype, layout, index_dtype))
 }
 
 /// Construct a [`PagedKVCacheAdapter`] configured with NemoChonk's exact
-/// token-major KV + per-token BF16 indexer plane layout (`[nb, 1, block_size, 256]`
-/// K/V in BF16 or INT8 + `[nb, block_size, 128]` BF16 index plane), sharing
-/// `recency` with the hybrid state store for unified LRU eviction order.
+/// token-major KV + per-token indexer plane layout (`[nb, 1, block_size, 256]`
+/// K/V in BF16, INT8, or FP8 E4M3FN+UE8M0 + `[nb, block_size, 128]` BF16 or FP8
+/// index plane), sharing `recency` with the hybrid state store for unified LRU eviction order.
 pub fn create_nemochonk_paged_adapter_with_recency(
     config: &NemoChonkConfig,
     num_blocks: u32,
@@ -1232,14 +1354,15 @@ pub fn create_nemochonk_paged_adapter_with_recency(
     kv_format: KvFormat,
     recency: Arc<CacheRecency>,
 ) -> Result<PagedKVCacheAdapter> {
-    let (pa_cfg, cache_dtype, layout) = nemochonk_paged_pool_spec(config, block_size, kv_format)?;
+    let (pa_cfg, cache_dtype, layout, index_dtype) =
+        nemochonk_paged_pool_spec(config, block_size, kv_format)?;
     let pool = LayerKVPool::new_with_index_dtype(
         pa_cfg,
         num_blocks,
         max_num_blocks,
         cache_dtype,
         layout,
-        MetalDtype::BFloat16,
+        index_dtype,
     )
     .map_err(Error::from_reason)?;
     // Skip WDDM `cudaMemsetAsync` tail zeroing on VMM grows: every NemoChonk

@@ -272,6 +272,7 @@ pub fn build_persistent_identity(
     let kv_tag = match kv_format {
         KvFormat::Bf16 => "bf16",
         KvFormat::Int8 => "int8",
+        KvFormat::Fp8 => "fp8",
         other => {
             return Err(bad(format!("unsupported kv_format {other:?}")));
         }
@@ -282,7 +283,7 @@ pub fn build_persistent_identity(
          weights {weight_hex}\n\
          config {cfg_digest}\n\
          kv_format {kv_tag}\n\
-         page block={} layers={} kv_heads={} head_dim={} dtype={} vt=true index_rows={} index_dim={} index_dtype=BFloat16 key_bytes={} value_bytes={}\n\
+         page block={} layers={} kv_heads={} head_dim={} dtype={} vt=true index_rows={} index_dim={} index_dtype={:?} key_bytes={} value_bytes={}\n\
          mtp {}\n\
          gpu arch={gpu_arch} cores={gpu_cores}\n",
         layout.block_size,
@@ -292,6 +293,7 @@ pub fn build_persistent_identity(
         layout.cache_dtype,
         layout.block_size,
         index_dim,
+        pool.index_dtype(),
         layout.key_bytes_per_layer,
         layout.value_bytes_per_layer,
         if mtp_loaded { "on" } else { "off" },

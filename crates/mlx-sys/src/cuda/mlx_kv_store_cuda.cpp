@@ -1020,8 +1020,10 @@ class KvStoreRowsCuda final : public Primitive {
       const int64_t ss0_b = s.strides(0) * itemsize;
       const int64_t ss1_b = s.strides(1) * itemsize;
       const int64_t ss2_b = s.strides(2) * itemsize;
+      const size_t row_bytes = static_cast<size_t>(D) * static_cast<size_t>(itemsize);
       const bool use_vec16 =
-          nd == 4 && itemsize == 2 && (D & 7) == 0 && (D >> 3) <= 1024 &&
+          nd == 4 && (row_bytes >= 16u) && ((row_bytes & 15u) == 0u) &&
+          (row_bytes >> 4u) <= 1024u &&
           d.strides(3) == 1 && s.strides(3) == 1 &&
           ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(o)) |
             reinterpret_cast<uintptr_t>(gpu_ptr<void>(s)) |
@@ -1040,7 +1042,8 @@ class KvStoreRowsCuda final : public Primitive {
         args.append<int64_t>(ss1_b);
         args.append<int64_t>(ss2_b);
         encoder.add_kernel_node_raw(
-            vec16_kernel, dim3(rows, H, B), dim3(D >> 3, 1, 1), {}, 0,
+            vec16_kernel, dim3(rows, H, B),
+            dim3(static_cast<uint32_t>(row_bytes >> 4u), 1, 1), {}, 0,
             args.args());
       } else {
         cu::KernelArgs args;

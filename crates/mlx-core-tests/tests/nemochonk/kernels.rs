@@ -9,8 +9,8 @@ use mlx_core::engine::memory_plan::{KV_PAGE_TOKENS, KvLayout};
 use mlx_core::kernels::nemochonk::{
     bf16_linear, bf16_linear_split2, clamped_relu2, cuda_kernels_available, dsa_flat_overlay_mqa,
     dsa_indexer_topk, dsa_indexer_topk_with_overlay, dsa_kv_index_store,
-    dsa_kv_index_store_host_fallback, dsa_paged_mqa, fp8_roundtrip_128, gdp_decode_batch,
-    gdp_decode_lanes, gdp_prefill, gdp_replay_commit, gdp_replay_commit_lane,
+    dsa_kv_index_store_host_fallback, dsa_paged_mqa, fp8_quantize_128, fp8_roundtrip_128,
+    gdp_decode_batch, gdp_decode_lanes, gdp_prefill, gdp_replay_commit, gdp_replay_commit_lane,
     gdp_replay_commit_lanes, gdp_verify_deferred, gdp_verify_deferred_lanes, lm_head_argmax,
     lm_head_f32, metal_kernels_available, moe_router, mxfp4_lm_head_argmax, mxfp4_lm_head_topk16,
     mxfp4_moe_decode, mxfp4_moe_grouped, mxfp4_moe_prefill, mxfp8_linear,
@@ -841,6 +841,7 @@ fn dsa_kv_index_store_bf16_and_int8_parity() {
             ks_in.as_ref(),
             vs_in.as_ref(),
             &ic_in,
+            None,
             fp8_round_idx,
         )
         .unwrap();
@@ -973,6 +974,7 @@ fn dsa_indexer_topk_all_lengths_and_signed_weights() {
             &qi_arr,
             &w_arr,
             &ic_arr,
+            None,
             &bt_arr,
             &sid_arr,
             &pos_arr,
@@ -1151,6 +1153,7 @@ fn dsa_paged_mqa_bf16_and_int8_dense_and_sparse() {
             ks_init.as_ref(),
             vs_init.as_ref(),
             &ic_init,
+            None,
             false,
         )
         .unwrap();
@@ -1209,6 +1212,7 @@ fn dsa_paged_mqa_bf16_and_int8_dense_and_sparse() {
                     &qi_q,
                     &w_q,
                     &stored.index_cache,
+                    None,
                     &bt_arr,
                     &sid_arr,
                     &pos_arr,
@@ -2872,7 +2876,7 @@ fn dsa_nax_prefill_mqa_indexer_and_flat_overlay_parity() {
     )
     .unwrap();
     let st_bf16 = dsa_kv_index_store(
-        &k_all, &v_all, &ki_all, &slots_arr, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+        &k_all, &v_all, &ki_all, &slots_arr, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None, false,
     )
     .unwrap();
 
@@ -2906,6 +2910,7 @@ fn dsa_nax_prefill_mqa_indexer_and_flat_overlay_parity() {
         Some(&ks_i8),
         Some(&vs_i8),
         &ic_bf16,
+        None,
         false,
     )
     .unwrap();
@@ -2953,6 +2958,7 @@ fn dsa_nax_prefill_mqa_indexer_and_flat_overlay_parity() {
             &qi_arr,
             &w_arr,
             &st_bf16.index_cache,
+            None,
             &bt_arr,
             &sids_arr,
             &pos_arr,
@@ -3242,6 +3248,7 @@ fn dsa_nax_prefill_mqa_indexer_and_flat_overlay_parity() {
             &qi_arr,
             &w_arr,
             &st_bf16.index_cache,
+            None,
             &bt_arr,
             &sids_arr,
             &pos_arr,
@@ -3267,6 +3274,7 @@ fn dsa_nax_prefill_mqa_indexer_and_flat_overlay_parity() {
                 &qi_1,
                 &w_1,
                 &st_bf16.index_cache,
+                None,
                 &bt_arr,
                 &s_1,
                 &p_1,
@@ -4445,7 +4453,7 @@ fn dsa_kv_index_store_rejects_invalid_args_on_metal() {
     // 1. Float32 `k` (previously silently fell back to an out-of-place copy on Metal!)
     let k_f32 = MxArray::ones(&[t_dim, 256], Some(DType::Float32)).unwrap();
     let err_dtype = dsa_kv_index_store(
-        &k_f32, &v_bf16, &ki_bf16, &slots, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+        &k_f32, &v_bf16, &ki_bf16, &slots, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None, false,
     );
     assert!(
         err_dtype.is_err(),
@@ -4461,7 +4469,8 @@ fn dsa_kv_index_store_rejects_invalid_args_on_metal() {
     let k_bad_dim = MxArray::zeros(&[t_dim, 128], Some(DType::BFloat16)).unwrap();
     assert!(
         dsa_kv_index_store(
-            &k_bad_dim, &v_bf16, &ki_bf16, &slots, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+            &k_bad_dim, &v_bf16, &ki_bf16, &slots, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None,
+            false,
         )
         .is_err()
     );
@@ -4470,7 +4479,7 @@ fn dsa_kv_index_store_rejects_invalid_args_on_metal() {
     let bad_slots = MxArray::from_int32(&[0, 1, 2], &[3]).unwrap();
     assert!(
         dsa_kv_index_store(
-            &k_bf16, &v_bf16, &ki_bf16, &bad_slots, &kc_bf16, &vc_bf16, None, None, &ic_bf16,
+            &k_bf16, &v_bf16, &ki_bf16, &bad_slots, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None,
             false,
         )
         .is_err()
@@ -4480,7 +4489,8 @@ fn dsa_kv_index_store_rejects_invalid_args_on_metal() {
     let bad_ic = MxArray::zeros(&[nb, bs, 64], Some(DType::BFloat16)).unwrap();
     assert!(
         dsa_kv_index_store(
-            &k_bf16, &v_bf16, &ki_bf16, &slots, &kc_bf16, &vc_bf16, None, None, &bad_ic, false,
+            &k_bf16, &v_bf16, &ki_bf16, &slots, &kc_bf16, &vc_bf16, None, None, &bad_ic, None,
+            false,
         )
         .is_err()
     );
@@ -4501,6 +4511,7 @@ fn dsa_kv_index_store_rejects_invalid_args_on_metal() {
             Some(&bad_ks),
             Some(&bad_vs),
             &ic_bf16,
+            None,
             false,
         )
         .is_err()
@@ -4583,6 +4594,7 @@ fn dsa_kv_index_store_duplicate_slots_deterministic_last_row_wins() {
                 ks_in.as_ref(),
                 vs_in.as_ref(),
                 &ic_in,
+                None,
                 fp8_round_idx,
             )
             .unwrap();
@@ -4684,6 +4696,7 @@ fn dsa_kv_index_store_duplicate_slots_deterministic_last_row_wins() {
             None,
             None,
             &ic_in,
+            None,
             false,
         )
         .unwrap();
@@ -4745,7 +4758,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
     let vc_init = MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::BFloat16)).unwrap();
     let ic_init = MxArray::zeros(&[nb as i64, bs as i64, 128], Some(DType::BFloat16)).unwrap();
     let stored = dsa_kv_index_store(
-        &k_src, &v_src, &ki_src, &slots_arr, &kc_init, &vc_init, None, None, &ic_init, false,
+        &k_src, &v_src, &ki_src, &slots_arr, &kc_init, &vc_init, None, None, &ic_init, None, false,
     )
     .unwrap();
 
@@ -4871,6 +4884,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
         &qi8_bf16,
         &w8_arr,
         &stored.index_cache,
+        None,
         &bt_arr,
         &sid8_arr,
         &pos8_arr,
@@ -4886,6 +4900,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
         &qi8_f32,
         &w8_arr,
         &stored.index_cache,
+        None,
         &bt_arr,
         &sid8_arr,
         &pos8_arr,
@@ -4995,6 +5010,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
             &qi1_bf16,
             &w1_arr,
             &stored.index_cache,
+            None,
             &bt_1d,
             &sid1_oob,
             &pos1,
@@ -5010,6 +5026,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
             &qi1_bf16,
             &w1_arr,
             &stored.index_cache,
+            None,
             &bt_arr,
             &bad_sids,
             &pos1,
@@ -5025,6 +5042,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
             &qi1_bf16,
             &w1_arr,
             &stored.index_cache,
+            None,
             &bt_arr,
             &sid1_oob,
             &bad_pos,
@@ -5040,6 +5058,7 @@ fn dsa_paged_mqa_and_indexer_out_of_range_seq_id_and_malformed_metadata() {
             &qi1_bf16,
             &w1_arr,
             &stored.index_cache,
+            None,
             &bt_arr,
             &sid1_oob,
             &pos1,
@@ -5946,6 +5965,7 @@ fn dsa_kv_index_store_mixed_layout_cache_rejects_atomically() {
             None,
             None,
             &ic,
+            None,
             false,
         );
         assert!(
@@ -6000,6 +6020,7 @@ fn dsa_kv_index_store_mixed_layout_cache_rejects_atomically() {
                 None,
                 None,
                 &ic,
+                None,
                 false,
             )
             .is_err(),
@@ -6042,6 +6063,7 @@ fn dsa_kv_index_store_mixed_layout_cache_rejects_atomically() {
                 Some(&ks),
                 Some(&vs_noncontig),
                 &ic,
+                None,
                 false,
             )
             .is_err(),
@@ -6077,7 +6099,7 @@ fn dsa_kv_index_store_fallback_rejects_mismatched_metadata_without_panic() {
     let ki1 = MxArray::zeros(&[1, 128], Some(DType::BFloat16)).unwrap();
     assert!(
         dsa_kv_index_store_host_fallback(
-            &k2, &v2, &ki1, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+            &k2, &v2, &ki1, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None, false,
         )
         .is_err()
     );
@@ -6086,13 +6108,13 @@ fn dsa_kv_index_store_fallback_rejects_mismatched_metadata_without_panic() {
     let k1 = MxArray::zeros(&[1, 256], Some(DType::BFloat16)).unwrap();
     assert!(
         dsa_kv_index_store_host_fallback(
-            &k1, &v2, &ki2, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+            &k1, &v2, &ki2, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None, false,
         )
         .is_err()
     );
     assert!(
         dsa_kv_index_store_host_fallback(
-            &k2, &k1, &ki2, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+            &k2, &k1, &ki2, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None, false,
         )
         .is_err()
     );
@@ -6101,14 +6123,14 @@ fn dsa_kv_index_store_fallback_rejects_mismatched_metadata_without_panic() {
     let vc_bad = MxArray::zeros(&[nb, 1, bs / 2, 256], Some(DType::BFloat16)).unwrap();
     assert!(
         dsa_kv_index_store_host_fallback(
-            &k2, &v2, &ki2, &slots2, &kc_bf16, &vc_bad, None, None, &ic_bf16, false,
+            &k2, &v2, &ki2, &slots2, &kc_bf16, &vc_bad, None, None, &ic_bf16, None, false,
         )
         .is_err()
     );
     let ic_bad = MxArray::zeros(&[nb, bs / 2, 128], Some(DType::BFloat16)).unwrap();
     assert!(
         dsa_kv_index_store_host_fallback(
-            &k2, &v2, &ki2, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bad, false,
+            &k2, &v2, &ki2, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bad, None, false,
         )
         .is_err()
     );
@@ -6130,7 +6152,7 @@ fn dsa_kv_index_store_fallback_rejects_mismatched_metadata_without_panic() {
     ] {
         assert!(
             dsa_kv_index_store_host_fallback(
-                &k2, &v2, &ki2, &slots2, &kc_i8, &vc_i8, ks_opt, vs_opt, &ic_bf16, false,
+                &k2, &v2, &ki2, &slots2, &kc_i8, &vc_i8, ks_opt, vs_opt, &ic_bf16, None, false,
             )
             .is_err()
         );
@@ -6141,7 +6163,7 @@ fn dsa_kv_index_store_fallback_rejects_mismatched_metadata_without_panic() {
     let (v_val, v_v) = bf16_array(&vec![-0.75f32; 2 * 256], &[2, 256]);
     let (ki_val, ki_v) = bf16_array(&vec![2.5f32; 2 * 128], &[2, 128]);
     let fb_bf16 = dsa_kv_index_store_host_fallback(
-        &k_val, &v_val, &ki_val, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, false,
+        &k_val, &v_val, &ki_val, &slots2, &kc_bf16, &vc_bf16, None, None, &ic_bf16, None, false,
     )
     .unwrap();
     assert_eq!(&eval_f32(&fb_bf16.key_cache)[0..256], &k_v[0..256]);
@@ -6159,6 +6181,7 @@ fn dsa_kv_index_store_fallback_rejects_mismatched_metadata_without_panic() {
         Some(&ks_ok),
         Some(&vs_ok),
         &ic_bf16,
+        None,
         false,
     )
     .unwrap();
@@ -6537,6 +6560,7 @@ fn dsa_indexer_topk_nax_q4_multi_seq_and_mixed_k_parity() {
                 &qi_arr,
                 &w_arr,
                 &ic_arr,
+                None,
                 &bt_arr,
                 &sids_arr,
                 &pos_arr,
@@ -6621,6 +6645,7 @@ fn dsa_indexer_topk_2stage_radix11_long_context_and_ties_parity() {
             &qi_arr,
             &w_arr,
             &ic_arr,
+            None,
             &bt_arr,
             &sids_arr,
             &pos_arr,
@@ -6700,6 +6725,7 @@ fn dsa_indexer_topk_2stage_radix11_long_context_and_ties_parity() {
             &qi_tie_arr,
             &w_tie_arr,
             &ic_tie_arr,
+            None,
             &bt_arr,
             &sids_arr,
             &pos_tie_arr,
@@ -6821,6 +6847,7 @@ fn dsa_indexer_topk_2stage_radix11_long_context_and_ties_parity() {
                 &q2_arr,
                 &w2_arr,
                 &ic_135k_arr,
+                None,
                 &bt_arr,
                 &sids2,
                 &pos2,
@@ -6872,6 +6899,7 @@ fn dsa_indexer_topk_2stage_radix11_long_context_and_ties_parity() {
                 &q48_arr,
                 &w48_arr,
                 &ic_135k_arr,
+                None,
                 &bt_arr,
                 &sids48,
                 &pos48,
@@ -6928,6 +6956,7 @@ fn dsa_indexer_topk_2stage_radix11_long_context_and_ties_parity() {
                 &q259_arr,
                 &w259_arr,
                 &ic_135k_arr,
+                None,
                 &bt_arr,
                 &sids259,
                 &pos259_arr,
@@ -7019,7 +7048,9 @@ fn dsa_indexer_topk_with_overlay_parity() {
             &qi_arr,
             &w_arr,
             &k_base_3d,
+            None,
             Some(&k_ov_2d),
+            None,
             &bt_1,
             &sids_arr,
             &pos_arr,
@@ -7036,6 +7067,7 @@ fn dsa_indexer_topk_with_overlay_parity() {
             &qi_arr,
             &w_arr,
             &k_concat_3d,
+            None,
             &bt_1,
             &sids_arr,
             &pos_arr,
@@ -7061,7 +7093,9 @@ fn dsa_indexer_topk_with_overlay_parity() {
                 &qi_f32,
                 &w_arr,
                 &k_base_3d,
+                None,
                 Some(&k_ov_2d),
+                None,
                 &bt_1,
                 &sids_arr,
                 &pos_arr,
@@ -7095,7 +7129,9 @@ fn dsa_indexer_topk_with_overlay_parity() {
             &qi_1,
             &w_1,
             &ic_2p,
+            None,
             Some(&ov_ok),
+            None,
             &bt_1,
             &s1,
             &p1,
@@ -7111,7 +7147,9 @@ fn dsa_indexer_topk_with_overlay_parity() {
             &qi_1,
             &w_1,
             &ic_1p,
+            None,
             Some(&ov_bad_dim),
+            None,
             &bt_1,
             &s1,
             &p1,
@@ -7195,6 +7233,7 @@ fn bench_dsa_indexer_topk_m5_max() {
                 &q,
                 &w,
                 &ic,
+                None,
                 bt,
                 &sids_a,
                 &pos_a,
@@ -7213,6 +7252,7 @@ fn bench_dsa_indexer_topk_m5_max() {
                 &q,
                 &w,
                 &ic,
+                None,
                 bt,
                 &sids_a,
                 &pos_a,
@@ -7236,6 +7276,7 @@ fn bench_dsa_indexer_topk_m5_max() {
                     &q,
                     &w,
                     &ic,
+                    None,
                     bt,
                     &sids_a,
                     &pos_a,
@@ -7360,7 +7401,9 @@ fn bench_dsa_indexer_topk_m5_max() {
                 &q1,
                 &w1,
                 &k_base_flat,
+                None,
                 Some(&k_ov),
+                None,
                 &bt1,
                 &sid1,
                 &pos1,
@@ -7379,7 +7422,9 @@ fn bench_dsa_indexer_topk_m5_max() {
                 &q1,
                 &w1,
                 &k_base_flat,
+                None,
                 Some(&k_ov),
+                None,
                 &bt1,
                 &sid1,
                 &pos1,
@@ -7745,6 +7790,7 @@ fn bench_wave1_optimizations_m5_max() {
                     &q,
                     &w,
                     &ic,
+                    None,
                     &bt,
                     &sids,
                     &pos,
@@ -8006,6 +8052,7 @@ fn wave1_opt3_dsa_indexer_topk_40k_and_49k_parity() {
             &q,
             &w,
             &ic,
+            None,
             &bt,
             &sids,
             &pos,
@@ -9470,5 +9517,691 @@ fn bench_wave2_optimizations_m5_max() {
                 before_us / after_us
             );
         }
+    }
+}
+
+// ============================================================================
+// Native Per-128 Pow2 FP8 (E4M3FN + UE8M0) KV + Index Parity Tests
+// ============================================================================
+
+#[inline]
+fn e8m0_decode_ref(sb: u8) -> f32 {
+    if sb == 0 {
+        f32::from_bits(0x0040_0000)
+    } else if sb == 0xFF {
+        f32::NAN
+    } else {
+        f32::from_bits(u32::from(sb) << 23)
+    }
+}
+
+fn fp8_quantize_128_ref(row: &[f32]) -> (Vec<u8>, u8) {
+    assert_eq!(row.len(), 128);
+    let amax = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    if !(amax > 0.0) {
+        return (vec![0u8; 128], 0u8);
+    }
+    let scale = ue8m0_ceil_ref(amax / 448.0);
+    let min_scale = f32::from_bits(0x0040_0000);
+    let sb = if scale <= min_scale {
+        0u8
+    } else {
+        ((scale.to_bits() >> 23) & 0xFF).min(254) as u8
+    };
+    let inv_s = 1.0 / scale;
+    let q: Vec<u8> = row
+        .iter()
+        .map(|&v| e4m3_encode_ref((v * inv_s).max(-448.0).min(448.0)))
+        .collect();
+    (q, sb)
+}
+
+#[test]
+fn fp8_quantize_128_and_dsa_fp8_kv_index_store_parity() {
+    let mut rng = Lcg::new(8801);
+
+    // 1. Direct `fp8_quantize_128` edge cases:
+    //    row 0: all zeros
+    //    row 1: tiny subnormal (1e-38 -> e=0, scale = 2^-127)
+    //    row 2: exact e=0 max boundary (448 * 2^-127)
+    //    row 3: exact e=1 boundary (448 * 2^-126)
+    //    row 4: exact e=127 boundary (448.0) + mixed signs
+    //    row 5: huge BF16 max (~3.3895e38 -> e <= 254, never 255 NaN!)
+    //    row 6: random normal values
+    //    row 7: all-NaN row (must NOT produce UE8M0 255 or E4M3 NaN 0x7F/0xFF)
+    let n_rows = 8usize;
+    let mut rows = vec![0.0f32; n_rows * 128];
+    // row 1: subnormals
+    for d in 0..128 {
+        rows[128 + d] = if d % 2 == 0 { 1e-38 } else { -2e-38 };
+    }
+    // row 2: 448 * 2^-127 (e=0)
+    rows[2 * 128] = 448.0 * f32::from_bits(0x0040_0000);
+    rows[2 * 128 + 1] = -224.0 * f32::from_bits(0x0040_0000);
+    // row 3: 448 * 2^-126 (e=1)
+    rows[3 * 128] = 448.0 * f32::from_bits(0x0080_0000);
+    rows[3 * 128 + 1] = -112.0 * f32::from_bits(0x0080_0000);
+    // row 4: 448.0
+    rows[4 * 128] = 448.0;
+    rows[4 * 128 + 1] = -448.0;
+    rows[4 * 128 + 2] = 0.015625;
+    // row 5: BF16 max (~3.3895314e38)
+    rows[5 * 128] = bf16::MAX.to_f32();
+    rows[5 * 128 + 1] = -bf16::MAX.to_f32();
+    // row 6: random
+    for d in 0..128 {
+        rows[6 * 128 + d] = rng.next_f32(-12.0, 12.0);
+    }
+    // row 7: NaNs
+    for d in 0..128 {
+        rows[7 * 128 + d] = f32::NAN;
+    }
+
+    let (x_bf16, x_bf16_v) = bf16_array(&rows, &[n_rows as i64, 128]);
+    let (q_arr, s_arr) = fp8_quantize_128(&x_bf16).unwrap();
+    assert_eq!(q_arr.dtype().unwrap(), DType::Uint8);
+    assert_eq!(s_arr.dtype().unwrap(), DType::Uint8);
+    assert_eq!(q_arr.shape().unwrap().as_ref(), &[n_rows as i64, 128]);
+    assert_eq!(s_arr.shape().unwrap().as_ref(), &[n_rows as i64, 1]);
+
+    let q_got = q_arr.to_uint8().unwrap();
+    let s_got = s_arr.to_uint8().unwrap();
+    for r in 0..n_rows {
+        let row_slice = &x_bf16_v[r * 128..(r + 1) * 128];
+        let (exp_q, exp_s) = fp8_quantize_128_ref(row_slice);
+        assert!(
+            s_got[r] <= 254,
+            "row {r}: UE8M0 scale must never be 255 (NaN)"
+        );
+        for d in 0..128 {
+            assert_ne!(
+                q_got[r * 128 + d] & 0x7F,
+                0x7F,
+                "row {r} col {d}: E4M3FN byte must never be NaN (0x7F/0xFF)"
+            );
+        }
+        assert_eq!(
+            s_got[r], exp_s,
+            "fp8_quantize_128 scale mismatch on row {r}"
+        );
+        assert_eq!(
+            &q_got[r * 128..(r + 1) * 128],
+            &exp_q[..],
+            "fp8_quantize_128 quantized bytes mismatch on row {r}"
+        );
+    }
+    // Verify e=0 on zero & subnormal rows, and e=254 saturation on +inf FP32 input.
+    assert_eq!(s_got[0], 0);
+    assert_eq!(s_got[1], 0);
+    assert_eq!(s_got[2], 0);
+    assert_eq!(s_got[3], 1);
+    assert_eq!(s_got[4], 127);
+
+    let mut inf_row = vec![0.0f32; 128];
+    inf_row[0] = f32::INFINITY;
+    inf_row[1] = -f32::INFINITY;
+    let inf_arr = MxArray::from_float32(&inf_row, &[1, 128]).unwrap();
+    let (inf_q, inf_s) = fp8_quantize_128(&inf_arr).unwrap();
+    assert_eq!(inf_s.to_uint8().unwrap()[0], 254);
+    assert_eq!(inf_q.to_uint8().unwrap()[0], 0x7E);
+    assert_eq!(inf_q.to_uint8().unwrap()[1], 0xFE);
+
+    // Verify 3D rank + bit-exact roundtrip vs `fp8_roundtrip_128` on finite BF16 inputs.
+    let (x3d, _) = bf16_array(&rng.vec_f32(2 * 3 * 128, -5.0, 5.0), &[2, 3, 128]);
+    let (q3, s3) = fp8_quantize_128(&x3d).unwrap();
+    assert_eq!(q3.shape().unwrap().as_ref(), &[2, 3, 128]);
+    assert_eq!(s3.shape().unwrap().as_ref(), &[2, 3, 1]);
+    let rt3 = eval_f32(&fp8_roundtrip_128(&x3d).unwrap());
+    let q3_u8 = q3.to_uint8().unwrap();
+    let s3_u8 = s3.to_uint8().unwrap();
+    for r in 0..6 {
+        let sc = e8m0_decode_ref(s3_u8[r]);
+        for d in 0..128 {
+            let deq = round_bf16(e4m3_decode_ref(q3_u8[r * 128 + d]) * sc);
+            assert_eq!(
+                deq,
+                rt3[r * 128 + d],
+                "fp8_quantize_128 dequant must be bit-exact with fp8_roundtrip_128 at row={r} d={d}"
+            );
+        }
+    }
+
+    // 2. `dsa_kv_index_store` with FP8 KV (`Uint8 [nb, 1, bs, 256]`, scales `Uint8 [nb, 1, bs, 2]`)
+    //    AND FP8 Index (`Uint8 [nb, bs, 128]`, scales `Uint8 [nb, bs, 1]` and `[nb, bs]`).
+    let nb = 4usize;
+    let bs = 32usize;
+    let t_dim = 12usize;
+    let (k_arr, k_v) = bf16_array(&rng.vec_f32(t_dim * 256, -3.0, 3.0), &[t_dim as i64, 256]);
+    let (v_arr, v_v) = bf16_array(&rng.vec_f32(t_dim * 256, -3.0, 3.0), &[t_dim as i64, 256]);
+    let (ki_arr, ki_v) = bf16_array(&rng.vec_f32(t_dim * 128, -4.0, 4.0), &[t_dim as i64, 128]);
+    // Includes masked `-1` slots AND duplicate slot 5 (last writer row 11 wins).
+    let slots = vec![0i32, 33, -1, 64, 127, 5, 31, 95, -1, 42, 70, 5];
+    let slots_arr = MxArray::from_int32(&slots, &[t_dim as i64]).unwrap();
+
+    for &idx_scale_3d in &[true, false] {
+        let kc_in = MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::Uint8)).unwrap();
+        let vc_in = MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::Uint8)).unwrap();
+        let ks_in = MxArray::zeros(&[nb as i64, 1, bs as i64, 2], Some(DType::Uint8)).unwrap();
+        let vs_in = MxArray::zeros(&[nb as i64, 1, bs as i64, 2], Some(DType::Uint8)).unwrap();
+        let ic_in = MxArray::zeros(&[nb as i64, bs as i64, 128], Some(DType::Uint8)).unwrap();
+        let is_shape: Vec<i64> = if idx_scale_3d {
+            vec![nb as i64, bs as i64, 1]
+        } else {
+            vec![nb as i64, bs as i64]
+        };
+        let is_in = MxArray::zeros(&is_shape, Some(DType::Uint8)).unwrap();
+
+        let out = dsa_kv_index_store(
+            &k_arr,
+            &v_arr,
+            &ki_arr,
+            &slots_arr,
+            &kc_in,
+            &vc_in,
+            Some(&ks_in),
+            Some(&vs_in),
+            &ic_in,
+            Some(&is_in),
+            true,
+        )
+        .unwrap();
+
+        let fb = dsa_kv_index_store_host_fallback(
+            &k_arr,
+            &v_arr,
+            &ki_arr,
+            &slots_arr,
+            &MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::Uint8)).unwrap(),
+            &MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::Uint8)).unwrap(),
+            Some(&MxArray::zeros(&[nb as i64, 1, bs as i64, 2], Some(DType::Uint8)).unwrap()),
+            Some(&MxArray::zeros(&[nb as i64, 1, bs as i64, 2], Some(DType::Uint8)).unwrap()),
+            &MxArray::zeros(&[nb as i64, bs as i64, 128], Some(DType::Uint8)).unwrap(),
+            Some(&MxArray::zeros(&is_shape, Some(DType::Uint8)).unwrap()),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.key_cache.to_uint8().unwrap(),
+            fb.key_cache.to_uint8().unwrap()
+        );
+        assert_eq!(
+            out.value_cache.to_uint8().unwrap(),
+            fb.value_cache.to_uint8().unwrap()
+        );
+        assert_eq!(
+            out.k_scales.as_ref().unwrap().to_uint8().unwrap(),
+            fb.k_scales.as_ref().unwrap().to_uint8().unwrap()
+        );
+        assert_eq!(
+            out.v_scales.as_ref().unwrap().to_uint8().unwrap(),
+            fb.v_scales.as_ref().unwrap().to_uint8().unwrap()
+        );
+        assert_eq!(
+            out.index_cache.to_uint8().unwrap(),
+            fb.index_cache.to_uint8().unwrap()
+        );
+        assert_eq!(
+            out.index_scales.as_ref().unwrap().to_uint8().unwrap(),
+            fb.index_scales.as_ref().unwrap().to_uint8().unwrap()
+        );
+
+        // Verify exact last-writer values for every written slot!
+        let kc_u8 = out.key_cache.to_uint8().unwrap();
+        let vc_u8 = out.value_cache.to_uint8().unwrap();
+        let ks_u8 = out.k_scales.as_ref().unwrap().to_uint8().unwrap();
+        let vs_u8 = out.v_scales.as_ref().unwrap().to_uint8().unwrap();
+        let ic_u8 = out.index_cache.to_uint8().unwrap();
+        let is_u8 = out.index_scales.as_ref().unwrap().to_uint8().unwrap();
+
+        let mut last_writer = std::collections::HashMap::new();
+        for (t, &sl) in slots.iter().enumerate() {
+            if sl >= 0 {
+                last_writer.insert(sl as usize, t);
+            }
+        }
+        for (slot, t) in last_writer {
+            let (ek0, eks0) = fp8_quantize_128_ref(&k_v[t * 256..t * 256 + 128]);
+            let (ek1, eks1) = fp8_quantize_128_ref(&k_v[t * 256 + 128..(t + 1) * 256]);
+            let (ev0, evs0) = fp8_quantize_128_ref(&v_v[t * 256..t * 256 + 128]);
+            let (ev1, evs1) = fp8_quantize_128_ref(&v_v[t * 256 + 128..(t + 1) * 256]);
+            let (ei, eis) = fp8_quantize_128_ref(&ki_v[t * 128..(t + 1) * 128]);
+
+            assert_eq!(&kc_u8[slot * 256..slot * 256 + 128], &ek0[..]);
+            assert_eq!(&kc_u8[slot * 256 + 128..(slot + 1) * 256], &ek1[..]);
+            assert_eq!(ks_u8[slot * 2], eks0);
+            assert_eq!(ks_u8[slot * 2 + 1], eks1);
+            assert_eq!(&vc_u8[slot * 256..slot * 256 + 128], &ev0[..]);
+            assert_eq!(&vc_u8[slot * 256 + 128..(slot + 1) * 256], &ev1[..]);
+            assert_eq!(vs_u8[slot * 2], evs0);
+            assert_eq!(vs_u8[slot * 2 + 1], evs1);
+            assert_eq!(&ic_u8[slot * 128..(slot + 1) * 128], &ei[..]);
+            assert_eq!(is_u8[slot], eis);
+        }
+    }
+}
+
+#[test]
+fn dsa_fp8_indexer_topk_and_paged_mqa_parity() {
+    let mut rng = Lcg::new(8802);
+    let bs = 32usize;
+    let h_q = 16usize;
+    let sm_scale = 1.0f32 / 16.0f32;
+
+    // 1. Multi-regime `dsa_indexer_topk` & `dsa_paged_mqa` on FP8 KV + FP8 Index
+    //    vs exact BF16+FP8-roundtrip reference:
+    //    - Q = 1 (simd / decode_sharedk + split-K MQA)
+    //    - Q = 4 (batched decode/verify)
+    //    - Q = 24 & Q = 48 (score_tc_fp8 m16n8k32.e4m3 + sparse_tc / dense_tc MQA)
+    let seq_lens = [96usize, 620usize];
+    let num_seqs = seq_lens.len();
+    let max_blocks = seq_lens.iter().map(|&l| l.div_ceil(bs)).max().unwrap();
+    let total_pages: usize = seq_lens.iter().map(|&l| l.div_ceil(bs)).sum();
+    let nb = total_pages + 3;
+
+    let mut perm: Vec<i32> = (0..nb as i32).collect();
+    for i in (1..nb).rev() {
+        let j = (rng.next_u32() as usize) % (i + 1);
+        perm.swap(i, j);
+    }
+    let mut bt = vec![-1i32; num_seqs * max_blocks];
+    let mut slot_mapping = Vec::new();
+    let mut seq_k_raw = Vec::new();
+    let mut seq_v_raw = Vec::new();
+    let mut seq_ki_raw = Vec::new();
+    let mut cursor = 0usize;
+    for (si, &slen) in seq_lens.iter().enumerate() {
+        let np = slen.div_ceil(bs);
+        for p in 0..np {
+            bt[si * max_blocks + p] = perm[cursor];
+            cursor += 1;
+        }
+        for pos in 0..slen {
+            let phys = bt[si * max_blocks + (pos / bs)];
+            slot_mapping.push(phys * (bs as i32) + (pos % bs) as i32);
+        }
+        seq_k_raw.extend(rng.vec_f32(slen * 256, -0.9, 0.9));
+        seq_v_raw.extend(rng.vec_f32(slen * 256, -0.9, 0.9));
+        seq_ki_raw.extend(rng.vec_f32(slen * 128, -1.0, 1.0));
+    }
+
+    let total_toks = slot_mapping.len();
+    let (k_arr, k_v) = bf16_array(&seq_k_raw, &[total_toks as i64, 256]);
+    let (v_arr, v_v) = bf16_array(&seq_v_raw, &[total_toks as i64, 256]);
+    let (ki_arr, _) = bf16_array(&seq_ki_raw, &[total_toks as i64, 128]);
+    let sm_arr = MxArray::from_int32(&slot_mapping, &[total_toks as i64]).unwrap();
+    let bt_arr = MxArray::from_int32(&bt, &[num_seqs as i64, max_blocks as i64]).unwrap();
+
+    // Build exact BF16+FP8-roundtrip K/V reference pool (per-128 roundtrip on both halves).
+    let mut k_rt_v = vec![0.0f32; total_toks * 256];
+    let mut v_rt_v = vec![0.0f32; total_toks * 256];
+    for t in 0..total_toks {
+        k_rt_v[t * 256..t * 256 + 128]
+            .copy_from_slice(&fp8_roundtrip_128_ref(&k_v[t * 256..t * 256 + 128]));
+        k_rt_v[t * 256 + 128..(t + 1) * 256]
+            .copy_from_slice(&fp8_roundtrip_128_ref(&k_v[t * 256 + 128..(t + 1) * 256]));
+        v_rt_v[t * 256..t * 256 + 128]
+            .copy_from_slice(&fp8_roundtrip_128_ref(&v_v[t * 256..t * 256 + 128]));
+        v_rt_v[t * 256 + 128..(t + 1) * 256]
+            .copy_from_slice(&fp8_roundtrip_128_ref(&v_v[t * 256 + 128..(t + 1) * 256]));
+    }
+    let (k_rt_arr, _) = bf16_array(&k_rt_v, &[total_toks as i64, 256]);
+    let (v_rt_arr, _) = bf16_array(&v_rt_v, &[total_toks as i64, 256]);
+
+    let st_ref = dsa_kv_index_store(
+        &k_rt_arr,
+        &v_rt_arr,
+        &ki_arr,
+        &sm_arr,
+        &MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::BFloat16)).unwrap(),
+        &MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::BFloat16)).unwrap(),
+        None,
+        None,
+        &MxArray::zeros(&[nb as i64, bs as i64, 128], Some(DType::BFloat16)).unwrap(),
+        None,
+        true,
+    )
+    .unwrap();
+
+    let st_fp8 = dsa_kv_index_store(
+        &k_arr,
+        &v_arr,
+        &ki_arr,
+        &sm_arr,
+        &MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::Uint8)).unwrap(),
+        &MxArray::zeros(&[nb as i64, 1, bs as i64, 256], Some(DType::Uint8)).unwrap(),
+        Some(&MxArray::zeros(&[nb as i64, 1, bs as i64, 2], Some(DType::Uint8)).unwrap()),
+        Some(&MxArray::zeros(&[nb as i64, 1, bs as i64, 2], Some(DType::Uint8)).unwrap()),
+        &MxArray::zeros(&[nb as i64, bs as i64, 128], Some(DType::Uint8)).unwrap(),
+        Some(&MxArray::zeros(&[nb as i64, bs as i64, 1], Some(DType::Uint8)).unwrap()),
+        true,
+    )
+    .unwrap();
+
+    // 1a. Indexer top-k parity across Q=1, 4, 24, 48 and H_idx=4, 16 (fp8_round_q = false & true)
+    let ic_ref_v = eval_f32(&st_ref.index_cache);
+    for &(q_count, h_idx, topk, fp8_q) in &[
+        (1usize, 4usize, 64usize, false),
+        (1, 4, 64, true),
+        (4, 4, 64, true),
+        (24, 4, 64, true),
+        (48, 4, 64, true),
+        (48, 16, 64, true),
+    ] {
+        let (qi_arr, qi_v) = bf16_array(
+            &rng.vec_f32(q_count * h_idx * 128, -0.7, 0.7),
+            &[q_count as i64, h_idx as i64, 128],
+        );
+        let w_v = rng.vec_f32(q_count * h_idx, -1.0, 1.0);
+        let w_arr = MxArray::from_float32(&w_v, &[q_count as i64, h_idx as i64]).unwrap();
+        let sids_v: Vec<i32> = (0..q_count)
+            .map(|i| if i % 3 == 0 { 0 } else { 1 })
+            .collect();
+        let pos_v: Vec<i32> = (0..q_count)
+            .map(|i| {
+                if sids_v[i] == 0 {
+                    (seq_lens[0] - 1 - (i % 16)) as i32
+                } else {
+                    (seq_lens[1] - 1 - (i % 48)) as i32
+                }
+            })
+            .collect();
+        let sids_arr = MxArray::from_int32(&sids_v, &[q_count as i64]).unwrap();
+        let pos_arr = MxArray::from_int32(&pos_v, &[q_count as i64]).unwrap();
+        let scale = ((128 * h_idx) as f32).sqrt().recip();
+
+        let got_fp8 = dsa_indexer_topk(
+            &qi_arr,
+            &w_arr,
+            &st_fp8.index_cache,
+            st_fp8.index_scales.as_ref(),
+            &bt_arr,
+            &sids_arr,
+            &pos_arr,
+            topk as u32,
+            scale,
+            fp8_q,
+            Some(seq_lens[1] as u32),
+        )
+        .unwrap()
+        .to_int32()
+        .unwrap();
+
+        for q in 0..q_count {
+            let nk = (pos_v[q] + 1) as usize;
+            let ref_scores = brute_force_indexer_scores_paged(
+                &qi_v[q * h_idx * 128..(q + 1) * h_idx * 128],
+                &w_v[q * h_idx..(q + 1) * h_idx],
+                &ic_ref_v,
+                &bt,
+                max_blocks,
+                bs,
+                sids_v[q] as usize,
+                h_idx,
+                nk,
+                scale,
+                fp8_q,
+            );
+            assert_topk_matches_scores(
+                &format!("fp8_indexer Q={q_count} H={h_idx} fp8_q={fp8_q} q={q}"),
+                &got_fp8[q * topk..(q + 1) * topk],
+                &ref_scores,
+                topk,
+                5e-4,
+            );
+        }
+    }
+
+    // 1b. Paged MQA parity across Q=1 (splitk), Q=4 (batched), Q=48 (dense_tc & sparse_tc)
+    for &(q_count, use_sparse) in &[
+        (1usize, false),
+        (1, true),
+        (4, false),
+        (4, true),
+        (48, false),
+        (48, true),
+    ] {
+        let (q_arr, _) = bf16_array(
+            &rng.vec_f32(q_count * h_q * 256, -0.7, 0.7),
+            &[q_count as i64, h_q as i64, 256],
+        );
+        let (sids_v, pos_v): (Vec<i32>, Vec<i32>) = if q_count == 1 {
+            (vec![1], vec![(seq_lens[1] - 1) as i32])
+        } else if q_count == 4 {
+            (vec![0, 1, 0, 1], vec![95, 619, 31, 400])
+        } else {
+            (
+                vec![1i32; q_count],
+                (0..q_count)
+                    .map(|i| (seq_lens[1] - q_count + i) as i32)
+                    .collect(),
+            )
+        };
+        let sids_arr = MxArray::from_int32(&sids_v, &[q_count as i64]).unwrap();
+        let pos_arr = MxArray::from_int32(&pos_v, &[q_count as i64]).unwrap();
+
+        let tk_opt = if use_sparse {
+            let (qi_q, _) = bf16_array(
+                &rng.vec_f32(q_count * 4 * 128, -0.8, 0.8),
+                &[q_count as i64, 4, 128],
+            );
+            let w_q =
+                MxArray::from_float32(&rng.vec_f32(q_count * 4, -1.0, 1.0), &[q_count as i64, 4])
+                    .unwrap();
+            let tk = dsa_indexer_topk(
+                &qi_q,
+                &w_q,
+                &st_fp8.index_cache,
+                st_fp8.index_scales.as_ref(),
+                &bt_arr,
+                &sids_arr,
+                &pos_arr,
+                64,
+                ((128 * 4) as f32).sqrt().recip(),
+                true,
+                Some(seq_lens[1] as u32),
+            )
+            .unwrap();
+            Some(tk)
+        } else {
+            None
+        };
+
+        let ref_mqa = eval_f32(
+            &dsa_paged_mqa(
+                &q_arr,
+                &st_ref.key_cache,
+                &st_ref.value_cache,
+                None,
+                None,
+                &bt_arr,
+                &sids_arr,
+                &pos_arr,
+                tk_opt.as_ref(),
+                sm_scale,
+                Some(seq_lens[1] as u32),
+            )
+            .unwrap(),
+        );
+        let fp8_mqa = eval_f32(
+            &dsa_paged_mqa(
+                &q_arr,
+                &st_fp8.key_cache,
+                &st_fp8.value_cache,
+                st_fp8.k_scales.as_ref(),
+                st_fp8.v_scales.as_ref(),
+                &bt_arr,
+                &sids_arr,
+                &pos_arr,
+                tk_opt.as_ref(),
+                sm_scale,
+                Some(seq_lens[1] as u32),
+            )
+            .unwrap(),
+        );
+        let err = max_abs_err(&fp8_mqa, &ref_mqa);
+        assert!(
+            err <= 2e-2,
+            "dsa_paged_mqa FP8 vs BF16-roundtrip ref (Q={q_count}, sparse={use_sparse}) err={err}"
+        );
+    }
+
+    // 2. Long-context 2-stage / K-partitioned FP8 indexer (`S = 20_000`, `Q = 4` & `Q = 48`)
+    {
+        let seq_len = 20_000usize;
+        let num_pages = seq_len.div_ceil(bs);
+        let h_idx = 4usize;
+        let topk = 2048usize;
+        let scale = ((128 * h_idx) as f32).sqrt().recip();
+        let bt_v: Vec<i32> = (0..num_pages as i32).collect();
+        let bt_20k = MxArray::from_int32(&bt_v, &[1, num_pages as i64]).unwrap();
+
+        let (ic_bf_raw, _) = bf16_array(
+            &rng.vec_f32(num_pages * bs * 128, -0.6, 0.6),
+            &[num_pages as i64, bs as i64, 128],
+        );
+        let (ic_fp8_q, ic_fp8_s) = fp8_quantize_128(&ic_bf_raw).unwrap();
+        let ic_bf_rt = fp8_roundtrip_128(&ic_bf_raw).unwrap();
+
+        for &q_count in &[4usize, 48usize] {
+            let (qi_arr, _) = bf16_array(
+                &rng.vec_f32(q_count * h_idx * 128, -0.6, 0.6),
+                &[q_count as i64, h_idx as i64, 128],
+            );
+            let w_arr = MxArray::from_float32(
+                &rng.vec_f32(q_count * h_idx, -1.0, 1.0),
+                &[q_count as i64, h_idx as i64],
+            )
+            .unwrap();
+            let sids = MxArray::from_int32(&vec![0i32; q_count], &[q_count as i64]).unwrap();
+            let pos_v: Vec<i32> = (0..q_count)
+                .map(|i| (seq_len - q_count + i) as i32)
+                .collect();
+            let pos = MxArray::from_int32(&pos_v, &[q_count as i64]).unwrap();
+
+            let got_fp8 = dsa_indexer_topk(
+                &qi_arr,
+                &w_arr,
+                &ic_fp8_q,
+                Some(&ic_fp8_s),
+                &bt_20k,
+                &sids,
+                &pos,
+                topk as u32,
+                scale,
+                true,
+                Some(seq_len as u32),
+            )
+            .unwrap()
+            .to_int32()
+            .unwrap();
+            let ref_bf16 = dsa_indexer_topk(
+                &qi_arr,
+                &w_arr,
+                &ic_bf_rt,
+                None,
+                &bt_20k,
+                &sids,
+                &pos,
+                topk as u32,
+                scale,
+                true,
+                Some(seq_len as u32),
+            )
+            .unwrap()
+            .to_int32()
+            .unwrap();
+            // Verify high overlap (>= 99.5%) between FP8 TC and BF16 reference on 20K context.
+            for q in 0..q_count {
+                let s_fp8: std::collections::HashSet<i32> =
+                    got_fp8[q * topk..(q + 1) * topk].iter().copied().collect();
+                let s_ref: std::collections::HashSet<i32> =
+                    ref_bf16[q * topk..(q + 1) * topk].iter().copied().collect();
+                let overlap = s_fp8.intersection(&s_ref).count();
+                assert!(
+                    overlap >= (topk * 995) / 1000,
+                    "20K FP8 indexer overlap too low (Q={q_count}, q={q}): {overlap}/{topk}"
+                );
+            }
+        }
+    }
+
+    // 3. Flat overlay FP8 indexer (`dsa_indexer_topk_with_overlay`) parity vs concatenated FP8!
+    {
+        let base_len = 2500usize;
+        let ov_len = 3usize;
+        let total_len = base_len + ov_len;
+        let h_idx = 4usize;
+        let topk = 2048usize;
+        let scale = ((128 * h_idx) as f32).sqrt().recip();
+        let bt_1 = MxArray::from_int32(&[0], &[1, 1]).unwrap();
+
+        let (k_base_bf, _) = bf16_array(
+            &rng.vec_f32(base_len * 128, -0.7, 0.7),
+            &[base_len as i64, 128],
+        );
+        let (k_ov_bf, _) = bf16_array(&rng.vec_f32(ov_len * 128, -1.2, 1.2), &[ov_len as i64, 128]);
+        let (k_base_q, k_base_s) = fp8_quantize_128(&k_base_bf).unwrap();
+        let (k_ov_q, k_ov_s) = fp8_quantize_128(&k_ov_bf).unwrap();
+
+        let k_concat_q = MxArray::concatenate(&k_base_q, &k_ov_q, 0)
+            .unwrap()
+            .reshape(&[1, total_len as i64, 128])
+            .unwrap();
+        let k_concat_s = MxArray::concatenate(&k_base_s, &k_ov_s, 0)
+            .unwrap()
+            .reshape(&[1, total_len as i64, 1])
+            .unwrap();
+        let k_base_q_3d = k_base_q.reshape(&[1, base_len as i64, 128]).unwrap();
+        let k_base_s_3d = k_base_s.reshape(&[1, base_len as i64, 1]).unwrap();
+
+        let (qi_arr, _) = bf16_array(
+            &rng.vec_f32(h_idx * 128, -0.7, 0.7),
+            &[1, h_idx as i64, 128],
+        );
+        let w_arr =
+            MxArray::from_float32(&rng.vec_f32(h_idx, -1.0, 1.0), &[1, h_idx as i64]).unwrap();
+        let sids = MxArray::from_int32(&[0], &[1]).unwrap();
+        let pos = MxArray::from_int32(&[(total_len - 1) as i32], &[1]).unwrap();
+
+        let got_ov = dsa_indexer_topk_with_overlay(
+            &qi_arr,
+            &w_arr,
+            &k_base_q_3d,
+            Some(&k_base_s_3d),
+            Some(&k_ov_q),
+            Some(&k_ov_s),
+            &bt_1,
+            &sids,
+            &pos,
+            topk as u32,
+            scale,
+            true,
+            Some(total_len as u32),
+        )
+        .unwrap()
+        .to_int32()
+        .unwrap();
+        let ref_concat = dsa_indexer_topk(
+            &qi_arr,
+            &w_arr,
+            &k_concat_q,
+            Some(&k_concat_s),
+            &bt_1,
+            &sids,
+            &pos,
+            topk as u32,
+            scale,
+            true,
+            Some(total_len as u32),
+        )
+        .unwrap()
+        .to_int32()
+        .unwrap();
+        assert_eq!(
+            got_ov.as_ref(),
+            ref_concat.as_ref(),
+            "FP8 dsa_indexer_topk_with_overlay mismatch vs concatenated FP8"
+        );
     }
 }

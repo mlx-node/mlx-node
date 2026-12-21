@@ -236,7 +236,7 @@ export interface InferenceHostOptions {
    * families never see it.
    * Omitted ⇒ the load default.
    */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /**
    * Metal memory budget in bytes (`--max-memory`) for the families whose load
    * plans its memory (qwen3_5 / qwen3_5_moe / qwen4_exp / hy_v4_flash); it can only lower the automatic
@@ -1138,8 +1138,10 @@ export function nativeContextEstimate(
     if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe') return qwen35(path, modelType, options);
     if (modelType === 'nemochonk') return null;
     if (modelType !== 'qwen4_exp') return null;
+    const { kvFormat: qwen4Kv, ...qwen4Base } = filterFamilyLoadOptions('qwen4_exp', options);
     const qwen4Options: Qwen4ExpLoadOptions = {
-      ...filterFamilyLoadOptions('qwen4_exp', options),
+      ...qwen4Base,
+      ...(qwen4Kv === 'int8' || qwen4Kv === 'bf16' ? { kvFormat: qwen4Kv } : {}),
       ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
       ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
     };
@@ -1168,7 +1170,9 @@ function startContextEstimates(
   modelsDir: string,
   estimate: NonNullable<InferenceHostOptions['estimateContextWindow']>,
   resolvePath: (entry: DiscoveredModel) => Promise<string>,
-  options: Pick<Qwen35LoadOptions, 'kvFormat' | 'maxMemoryBytes' | 'maxContextTokens' | 'cacheDisk'>,
+  options: Pick<Qwen35LoadOptions, 'maxMemoryBytes' | 'maxContextTokens' | 'cacheDisk'> & {
+    kvFormat?: 'fp8' | 'int8' | 'bf16';
+  },
   canPrice: (entry: DiscoveredModel) => boolean,
 ): ContextEstimates {
   const windows = new Map<string, number>();
@@ -1198,8 +1202,10 @@ function startContextEstimates(
         (entry.modelType === 'qwen4_exp' && autoDraftSupported && path !== entry.path
           ? findDFlash2Draft(entry.path, 'qwen4_exp', modelsDir)
           : undefined);
+      const { kvFormat: optKv, ...restOptions } = options;
       const result = await estimate(path, entry.modelType, {
-        ...options,
+        ...restOptions,
+        ...(optKv === 'int8' || optKv === 'bf16' ? { kvFormat: optKv } : {}),
         ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
         ...(draftModelPath !== undefined ? { draftModelPath } : {}),
         ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),

@@ -5299,25 +5299,32 @@ extern "C" bool mlx_nemochonk_dsa_kv_index_store(
     mlx_array* k_scales,
     mlx_array* v_scales,
     mlx_array* index_cache,
-    bool is_int8,
+    mlx_array* index_scales,
+    uint32_t kv_fmt,
     bool fp8_round_idx,
     mlx_array** out_key_cache,
     mlx_array** out_value_cache,
     mlx_array** out_k_scales,
     mlx_array** out_v_scales,
-    mlx_array** out_index_cache) {
+    mlx_array** out_index_cache,
+    mlx_array** out_index_scales) {
   if (!out_key_cache || !out_value_cache || !out_index_cache) return false;
   *out_key_cache = nullptr;
   *out_value_cache = nullptr;
   *out_index_cache = nullptr;
   if (out_k_scales) *out_k_scales = nullptr;
   if (out_v_scales) *out_v_scales = nullptr;
+  if (out_index_scales) *out_index_scales = nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!metal_gpu_active() || !k || !v || !k_idx || !slot_mapping ||
         !key_cache || !value_cache || !index_cache) {
       return false;
     }
+    if (kv_fmt > 1u || index_scales != nullptr) {
+      return false;
+    }
+    const bool is_int8 = (kv_fmt == 1u);
     if (is_int8 && (!k_scales || !v_scales || !out_k_scales || !out_v_scales)) {
       return false;
     }
@@ -5424,12 +5431,13 @@ extern "C" bool mlx_nemochonk_dsa_kv_index_store(
 #elif defined(MLX_NODE_CUDA_ENABLED)
   return mlx_node::nemochonk_cuda::dsa_kv_index_store(
       k, v, k_idx, slot_mapping, key_cache, value_cache, k_scales, v_scales,
-      index_cache, is_int8, fp8_round_idx, out_key_cache, out_value_cache,
-      out_k_scales, out_v_scales, out_index_cache);
+      index_cache, index_scales, kv_fmt, fp8_round_idx, out_key_cache,
+      out_value_cache, out_k_scales, out_v_scales, out_index_cache,
+      out_index_scales);
 #else
   (void)k; (void)v; (void)k_idx; (void)slot_mapping;
   (void)key_cache; (void)value_cache; (void)k_scales; (void)v_scales;
-  (void)index_cache; (void)is_int8; (void)fp8_round_idx;
+  (void)index_cache; (void)index_scales; (void)kv_fmt; (void)fp8_round_idx;
   return false;
 #endif
 }
@@ -5438,7 +5446,9 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk_overlay(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* overlay_index_keys,
+    mlx_array* overlay_index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -5450,6 +5460,9 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk_overlay(
   try {
     if (!metal_gpu_active() || !q_idx || !weights || !index_cache || !block_tables ||
         !q_seq_ids || !q_positions || topk < 1u || !std::isfinite(scale)) {
+      return nullptr;
+    }
+    if (index_scales != nullptr || overlay_index_scales != nullptr) {
       return nullptr;
     }
     const auto& qi_a = *reinterpret_cast<array*>(q_idx);
@@ -5509,10 +5522,12 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk_overlay(
   }
 #elif defined(MLX_NODE_CUDA_ENABLED)
   return mlx_node::nemochonk_cuda::dsa_indexer_topk_overlay(
-      q_idx, weights, index_cache, overlay_index_keys, block_tables, q_seq_ids,
-      q_positions, topk, scale, fp8_round_q, max_seq_len_hint);
+      q_idx, weights, index_cache, index_scales, overlay_index_keys,
+      overlay_index_scales, block_tables, q_seq_ids, q_positions, topk, scale,
+      fp8_round_q, max_seq_len_hint);
 #else
-  (void)q_idx; (void)weights; (void)index_cache; (void)overlay_index_keys;
+  (void)q_idx; (void)weights; (void)index_cache; (void)index_scales;
+  (void)overlay_index_keys; (void)overlay_index_scales;
   (void)block_tables; (void)q_seq_ids; (void)q_positions; (void)topk;
   (void)scale; (void)fp8_round_q; (void)max_seq_len_hint;
   return nullptr;
@@ -5523,6 +5538,7 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -5532,12 +5548,13 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk(
     uint32_t max_seq_len_hint) {
 #ifdef MLX_NODE_CUDA_ENABLED
   return mlx_node::nemochonk_cuda::dsa_indexer_topk(
-      q_idx, weights, index_cache, block_tables, q_seq_ids, q_positions, topk,
-      scale, fp8_round_q, max_seq_len_hint);
+      q_idx, weights, index_cache, index_scales, block_tables, q_seq_ids,
+      q_positions, topk, scale, fp8_round_q, max_seq_len_hint);
 #else
   return mlx_nemochonk_dsa_indexer_topk_overlay(
-      q_idx, weights, index_cache, nullptr, block_tables, q_seq_ids,
-      q_positions, topk, scale, fp8_round_q, max_seq_len_hint);
+      q_idx, weights, index_cache, index_scales, nullptr, nullptr,
+      block_tables, q_seq_ids, q_positions, topk, scale, fp8_round_q,
+      max_seq_len_hint);
 #endif
 }
 
@@ -5552,7 +5569,7 @@ extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
     mlx_array* q_positions,
     mlx_array* topk_indices,
     float sm_scale,
-    bool is_int8,
+    uint32_t kv_fmt,
     bool use_sparse,
     uint32_t max_seq_len_hint) {
 #ifdef MLX_NODE_METAL_ENABLED
@@ -5561,6 +5578,10 @@ extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
         !q_seq_ids || !q_positions || !std::isfinite(sm_scale)) {
       return nullptr;
     }
+    if (kv_fmt > 1u) {
+      return nullptr;
+    }
+    const bool is_int8 = (kv_fmt == 1u);
     if (is_int8 && (!k_scales || !v_scales)) return nullptr;
     if (use_sparse && !topk_indices) return nullptr;
 
@@ -5628,12 +5649,12 @@ extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
 #elif defined(MLX_NODE_CUDA_ENABLED)
   return mlx_node::nemochonk_cuda::dsa_paged_mqa(
       q, key_cache, value_cache, k_scales, v_scales, block_tables, q_seq_ids,
-      q_positions, topk_indices, sm_scale, is_int8, use_sparse,
+      q_positions, topk_indices, sm_scale, kv_fmt, use_sparse,
       max_seq_len_hint);
 #else
   (void)q; (void)key_cache; (void)value_cache; (void)k_scales; (void)v_scales;
   (void)block_tables; (void)q_seq_ids; (void)q_positions; (void)topk_indices;
-  (void)sm_scale; (void)is_int8; (void)use_sparse; (void)max_seq_len_hint;
+  (void)sm_scale; (void)kv_fmt; (void)use_sparse; (void)max_seq_len_hint;
   return nullptr;
 #endif
 }
@@ -6852,6 +6873,21 @@ extern "C" mlx_array* mlx_nemochonk_fp8_roundtrip_128(mlx_array* x) {
 #else
   (void)x;
   return nullptr;
+#endif
+}
+
+extern "C" bool mlx_nemochonk_fp8_quantize_128(
+    mlx_array* x,
+    mlx_array** out_q,
+    mlx_array** out_scales) {
+  if (!out_q || !out_scales) return false;
+  *out_q = nullptr;
+  *out_scales = nullptr;
+#if !defined(MLX_NODE_METAL_ENABLED) && defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::fp8_quantize_128(x, out_q, out_scales);
+#else
+  (void)x;
+  return false;
 #endif
 }
 

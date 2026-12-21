@@ -369,9 +369,9 @@ export function toMemoryGovernorHealth(status: MemoryGovernorStatus): MemoryGove
 /** Splash's `/status` KV fields for one resident model. */
 export interface ResidentKvStatus {
   maximum_context_tokens: number;
-  format?: 'int8' | 'bf16';
-  quantization?: 'symmetric_int8' | 'none';
-  scale_type?: 'float32' | 'none';
+  format?: 'fp8' | 'int8' | 'bf16';
+  quantization?: 'fp8_e4m3_ue8m0' | 'symmetric_int8' | 'none';
+  scale_type?: 'ue8m0' | 'float32' | 'none';
 }
 
 /**
@@ -488,7 +488,9 @@ export function createHealthReporter(deps: HealthReporterDeps): () => ServerHeal
       const served = deps.registry.servedContext(id);
       if (served === undefined) continue;
       const maximum_context_tokens = served.windowTokens;
-      if (served.kvFormat === 'int8') {
+      if (served.kvFormat === 'fp8') {
+        kv[id] = { maximum_context_tokens, format: 'fp8', quantization: 'fp8_e4m3_ue8m0', scale_type: 'ue8m0' };
+      } else if (served.kvFormat === 'int8') {
         kv[id] = { maximum_context_tokens, format: 'int8', quantization: 'symmetric_int8', scale_type: 'float32' };
       } else if (served.kvFormat === 'bf16') {
         kv[id] = { maximum_context_tokens, format: 'bf16', quantization: 'none', scale_type: 'none' };

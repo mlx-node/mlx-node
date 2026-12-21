@@ -722,14 +722,16 @@ fn int8_quantizer_matches_its_mlx_op_reference() {
 }
 
 #[test]
-fn kv_format_parses_its_two_names() {
+fn kv_format_parses_its_names() {
     assert_eq!(KvFormat::parse(None), Ok(KvFormat::Bf16));
     assert_eq!(KvFormat::parse(Some("")), Ok(KvFormat::Bf16));
     assert_eq!(KvFormat::parse(Some("bf16")), Ok(KvFormat::Bf16));
     assert_eq!(KvFormat::parse(Some(" INT8 ")), Ok(KvFormat::Int8));
-    assert!(KvFormat::parse(Some("fp8")).is_err());
+    assert_eq!(KvFormat::parse(Some("fp8")), Ok(KvFormat::Fp8));
+    assert!(KvFormat::parse(Some("fp4")).is_err());
     assert_eq!(KvFormat::Bf16.row_bytes(256, 2), 512);
     assert_eq!(KvFormat::Int8.row_bytes(256, 2), 260);
+    assert_eq!(KvFormat::Fp8.row_bytes(256, 2), 258);
 }
 
 #[test]

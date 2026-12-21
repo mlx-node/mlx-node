@@ -10,7 +10,6 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use mlx_paged_attn::metal::MetalDtype;
 use mlx_sys as sys;
 use napi::{Error, Result};
 
@@ -707,8 +706,11 @@ fn forward_dsa_paged_layer(
     let idx_pool = adapter
         .index_pool_array(layer_u32)
         .map_err(Error::from_reason)?;
-    let is_int8 = adapter.layer_kv_pool().cache_dtype() == MetalDtype::Int8;
-    let (ks_in, vs_in) = if is_int8 {
+    let idx_scale_pool = adapter
+        .index_scale_pool_array(layer_u32)
+        .map_err(Error::from_reason)?;
+    let has_kv_scales = adapter.layer_kv_pool().cache_dtype().has_scales();
+    let (ks_in, vs_in) = if has_kv_scales {
         let (ks, vs) = adapter
             .scale_pool_arrays(layer_u32)
             .map_err(Error::from_reason)?;
@@ -717,7 +719,7 @@ fn forward_dsa_paged_layer(
         (None, None)
     };
 
-    // Single-dispatch fused K/V (BF16 or INT8) + indexer key scatter write.
+    // Single-dispatch fused K/V (BF16, INT8, or FP8) + indexer key scatter write.
     let stored = nc_kernels::dsa_kv_index_store(
         &k,
         &v,
@@ -728,19 +730,18 @@ fn forward_dsa_paged_layer(
         ks_in.as_ref(),
         vs_in.as_ref(),
         &idx_pool,
+        idx_scale_pool.as_ref(),
         fp8_indexer,
     )?;
 
     // Commit dependency-carrying pool handles back to PagedKVCacheAdapter.
-    if is_int8 {
-        let ks_out = stored
-            .k_scales
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("dsa_kv_index_store missing k_scales for INT8"))?;
-        let vs_out = stored
-            .v_scales
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("dsa_kv_index_store missing v_scales for INT8"))?;
+    if has_kv_scales {
+        let ks_out = stored.k_scales.as_ref().ok_or_else(|| {
+            Error::from_reason("dsa_kv_index_store missing k_scales for quantized KV cache")
+        })?;
+        let vs_out = stored.v_scales.as_ref().ok_or_else(|| {
+            Error::from_reason("dsa_kv_index_store missing v_scales for quantized KV cache")
+        })?;
         adapter
             .commit_native_fused_write(
                 layer_u32,
@@ -760,7 +761,11 @@ fn forward_dsa_paged_layer(
             .map_err(Error::from_reason)?;
     }
     adapter
-        .commit_native_index_write(layer_u32, stored.index_cache.clone())
+        .commit_native_index_write_with_scale(
+            layer_u32,
+            stored.index_cache.clone(),
+            stored.index_scales.clone(),
+        )
         .map_err(Error::from_reason)?;
 
     let topk_indices: Option<MxArray> = if !need_sparse {
@@ -795,6 +800,7 @@ fn forward_dsa_paged_layer(
                     &q_idx,
                     idx_weights,
                     &stored.index_cache,
+                    stored.index_scales.as_ref(),
                     block_tables,
                     q_seq_ids,
                     q_positions,
@@ -881,29 +887,42 @@ pub(crate) fn forward_dsa_flat_layer(
     let need_sparse_flat =
         head_dim == 256 && total_len_after > topk && matches!(dsa_mode, DsaMode::Full);
 
-    let (k_idx_opt, idx_weights_opt) = if let Some(ref idx_w) = dsa.indexer {
+    let use_fp8_index = dsa_cache.uses_fp8_index();
+    let (k_idx_opt, k_idx_scales_opt, idx_weights_opt) = if let Some(ref idx_w) = dsa.indexer {
         if q_count >= 25 && !need_sparse_flat {
             let wk = idx_w.wk_wproj.slice_axis(0, 0, idx_dim)?;
             let k_raw = nc_kernels::bf16_linear(x_attn, &wk, 0.0)?;
-            let mut k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-            if fp8_indexer {
-                k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            if use_fp8_index {
+                let (kq, ks) = nc_kernels::fp8_quantize_128(&k_normed)?;
+                (Some(kq), Some(ks), None)
+            } else if fp8_indexer {
+                (Some(nc_kernels::fp8_roundtrip_128(&k_normed)?), None, None)
+            } else {
+                (Some(k_normed), None, None)
             }
-            (Some(k_normed), None)
         } else {
             let (k_raw, w_proj) =
                 nc_kernels::bf16_linear_split2(x_attn, &idx_w.wk_wproj, idx_dim as usize)?;
-            let mut k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
-            if fp8_indexer {
-                k_normed = nc_kernels::fp8_roundtrip_128(&k_normed)?;
+            let k_normed = fast_layer_norm(&k_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, idx_eps)?;
+            if use_fp8_index {
+                let (kq, ks) = nc_kernels::fp8_quantize_128(&k_normed)?;
+                (Some(kq), Some(ks), Some(w_proj))
+            } else if fp8_indexer {
+                (
+                    Some(nc_kernels::fp8_roundtrip_128(&k_normed)?),
+                    None,
+                    Some(w_proj),
+                )
+            } else {
+                (Some(k_normed), None, Some(w_proj))
             }
-            (Some(k_normed), Some(w_proj))
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
-    dsa_cache.append(&k, &v, k_idx_opt.as_ref())?;
+    dsa_cache.append_with_scales(&k, &v, k_idx_opt.as_ref(), k_idx_scales_opt.as_ref())?;
     let total_len = dsa_cache.len();
     let total_i64 = total_len as i64;
     let sm_scale = (head_dim as f32).sqrt().recip();
@@ -939,12 +958,13 @@ pub(crate) fn forward_dsa_flat_layer(
     }
 
     // Fast path 2: Contiguous single-slab view (committed base `[0..base_len]` or overlay-only).
-    let ((k_all, v_all), k_idx_cached) = if dsa_cache.base_len() > 0 {
+    let ((k_all, v_all), k_idx_cached, k_idx_scales_cached) = if dsa_cache.base_len() > 0 {
         (
             dsa_cache.active_base_kv()?.ok_or_else(|| {
                 Error::from_reason("forward_dsa_flat_layer: missing base keys after append")
             })?,
             dsa_cache.active_base_index_keys()?,
+            dsa_cache.active_base_index_scales()?,
         )
     } else {
         (
@@ -952,6 +972,7 @@ pub(crate) fn forward_dsa_flat_layer(
                 Error::from_reason("forward_dsa_flat_layer: missing overlay keys after append")
             })?,
             dsa_cache.overlay_index_keys().cloned(),
+            dsa_cache.overlay_index_scales().cloned(),
         )
     };
 
@@ -992,10 +1013,15 @@ pub(crate) fn forward_dsa_flat_layer(
                         DsaConfig::indexer_weight_scale,
                     );
                     let idx_view = k_idx_all.reshape(&[1, total_i64, idx_dim])?;
+                    let idx_scales_view = k_idx_scales_cached
+                        .as_ref()
+                        .map(|s| s.reshape(&[1, total_i64, 1]))
+                        .transpose()?;
                     let tk = nc_kernels::dsa_indexer_topk(
                         &q_idx,
                         idx_weights,
                         &idx_view,
+                        idx_scales_view.as_ref(),
                         &block_tables,
                         &q_seq_ids,
                         &q_positions,
@@ -1201,11 +1227,18 @@ fn forward_dsa_flat_split_overlay(
                 .collect();
             let q_positions = MxArray::from_int32(&q_pos_vec, &[q_count])?;
             let idx_view = k_idx_base.reshape(&[1, base_i64, idx_dim])?;
+            let idx_scales_view = dsa_cache
+                .active_base_index_scales()?
+                .map(|s| s.reshape(&[1, base_i64, 1]))
+                .transpose()?;
+            let k_idx_ov_scales = dsa_cache.overlay_index_scales();
             let tk = nc_kernels::dsa_indexer_topk_with_overlay(
                 &q_idx,
                 idx_weights,
                 &idx_view,
+                idx_scales_view.as_ref(),
                 Some(k_idx_ov),
+                k_idx_ov_scales,
                 &block_tables,
                 &q_seq_ids,
                 &q_positions,

@@ -121,7 +121,7 @@ export type ServableModel = SessionCapableModel;
 /** The window and K/V format a default text turn on a loaded model gets. */
 export interface ServedContext {
   windowTokens: number;
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /** The model's `model_id` in the memory governor's `scheduler` status. */
   governorModelId?: number;
 }

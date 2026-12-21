@@ -5,18 +5,20 @@ R"cuda(
 // ============================================================================
 // NemoChonk CUDA DeepSeek Sparse Attention (DSA) Suite
 //   1. nc_dsa_fp8_roundtrip_128_cuda
-//   2. nc_dsa_kv_index_store_cuda<IS_INT8, FP8_ROUND_IDX>
-//   3. nc_dsa_indexer_score_simd_cuda<W_F32, HAS_OVERLAY>
-//   4. nc_dsa_indexer_score_decode_sharedk_cuda<W_F32, HAS_OVERLAY>
+//  1b. nc_dsa_fp8_quantize_128_cuda
+//   2. nc_dsa_kv_index_store_cuda<KV_FMT, IDX_FMT>
+//   3. nc_dsa_indexer_score_simd_cuda<W_F32, HAS_OVERLAY, IDX_FP8>
+//   4. nc_dsa_indexer_score_decode_sharedk_cuda<W_F32, HAS_OVERLAY, IDX_FP8>
 //   5. nc_dsa_indexer_score_tc_cuda<W_F32, HAS_OVERLAY, H_IDX>
+//  5b. nc_dsa_indexer_score_tc_fp8_cuda<W_F32, HAS_OVERLAY, H_IDX>
 //   6. nc_dsa_indexer_select_radix11_cuda
 //   7. nc_dsa_indexer_select_radix11_part_cuda
 //   8. nc_dsa_indexer_select_radix11_merge_cuda
-//   9. nc_dsa_paged_mqa_splitk_cuda<IS_INT8, USE_SPARSE>
+//   9. nc_dsa_paged_mqa_splitk_cuda<KV_FMT, USE_SPARSE>
 //  10. nc_dsa_flat_overlay_mqa_splitk_cuda<USE_SPARSE>
 //  11. nc_dsa_mqa_reduce_cuda
-//  12. nc_dsa_paged_mqa_prefill_sparse_tc_cuda<IS_INT8, USE_SPARSE>
-//  13. nc_dsa_paged_mqa_prefill_dense_tc_cuda<IS_INT8>
+//  12. nc_dsa_paged_mqa_prefill_sparse_tc_cuda<KV_FMT, USE_SPARSE>
+//  13. nc_dsa_paged_mqa_prefill_dense_tc_cuda<KV_FMT>
 // ============================================================================
 
 #ifndef INFINITY
@@ -71,8 +73,40 @@ __device__ __forceinline__ int nc_swiz128(int row, int c8) {
   return row * 128 + ((c8 ^ (row & 7)) << 3);
 }
 
+__device__ __forceinline__ int nc_swiz128b(int row, int c16) {
+  return row * 128 + ((c16 ^ (row & 7)) << 4);
+}
+
 __device__ __forceinline__ int nc_swiz32(int row, int c8) {
   return row * 32 + ((c8 ^ (row & 3)) << 3);
+}
+
+// Exact UE8M0 decode to packed BF16x2 (handles e == 0 as exact 2^-127 = 0x0040,
+// NEVER +0.0, so mul.rn.bf16x2 is 0-ULP exact across all e in [0, 254]).
+__device__ __forceinline__ unsigned int nc_decode_ue8m0_bf16x2(unsigned int e) {
+  e &= 0xFFu;
+  const unsigned int bf = (e == 0u) ? 0x0040u : ((e == 255u) ? 0x7FC0u : (e << 7u));
+  return bf | (bf << 16u);
+}
+
+__device__ __forceinline__ float nc_decode_ue8m0_f32(unsigned int e) {
+  e &= 0xFFu;
+  const unsigned int bits =
+      (e == 0u) ? 0x00400000u : ((e == 255u) ? 0x7FC00000u : (e << 23u));
+  return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ unsigned int nc_mul_bf16x2_u32(
+    unsigned int a, unsigned int b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  unsigned int out;
+  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
+  return out;
+#else
+  const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a));
+  const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b));
+  return nc_pack_bf16x2(fa.x * fb.x, fa.y * fb.y);
+#endif
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
@@ -147,27 +181,55 @@ __device__ __forceinline__ float nc_fp8_e4m3_decode(unsigned char bits) {
 #endif
 }
 
-// Paired bit-exact E4M3FN encode+decode for finite values clamped to [-448, 448].
-// Every finite E4M3FN value (incl. subnormals, -0.0, +-448) has <= 3 mantissa
-// bits and exponent in [-9, +8], so BF16/FP16 hardware decode is 100% lossless.
-__device__ __forceinline__ float2 nc_fp8_e4m3x2_roundtrip_finite(float a, float b) {
-#if NC_DSA_HAS_HW_BF16_E4M3_CVT
+// Paired finite E4M3FN encode -> uint16 (low byte = a, high byte = b).
+__device__ __forceinline__ unsigned short nc_fp8_e4m3x2_encode_finite(
+    float a, float b) {
+#if NC_DSA_HAS_HW_FP8_CVT
   unsigned short p16;
   asm("{ cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1; }" : "=h"(p16) : "f"(a), "f"(b));
+  return p16;
+#else
+  return static_cast<unsigned short>(nc_fp8_e4m3_encode(a)) |
+         (static_cast<unsigned short>(nc_fp8_e4m3_encode(b)) << 8u);
+#endif
+}
+
+// Paired E4M3FN decode -> float2 (x = low byte, y = high byte).
+__device__ __forceinline__ float2 nc_e4m3x2_to_f2(unsigned short p16) {
+#if NC_DSA_HAS_HW_BF16_E4M3_CVT
   unsigned int bf2;
   asm("{ cvt.rn.bf16x2.e4m3x2 %0, %1; }" : "=r"(bf2) : "h"(p16));
   return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf2));
 #elif NC_DSA_HAS_HW_FP8_CVT
-  unsigned short p16;
-  asm("{ cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1; }" : "=h"(p16) : "f"(a), "f"(b));
   unsigned int h2;
   asm("{ cvt.rn.f16x2.e4m3x2 %0, %1; }" : "=r"(h2) : "h"(p16));
   return __half22float2(*reinterpret_cast<const __half2*>(&h2));
 #else
   return make_float2(
-      nc_fp8_e4m3_decode(nc_fp8_e4m3_encode(a)),
-      nc_fp8_e4m3_decode(nc_fp8_e4m3_encode(b)));
+      nc_fp8_e4m3_decode(static_cast<unsigned char>(p16 & 0xFFu)),
+      nc_fp8_e4m3_decode(static_cast<unsigned char>(p16 >> 8u)));
 #endif
+}
+
+// Paired E4M3FN decode * packed UE8M0 BF16x2 scale -> packed BF16x2 (0-ULP exact).
+__device__ __forceinline__ unsigned int nc_e4m3x2_to_bf16x2_scaled(
+    unsigned short p16, unsigned int sc_bf2) {
+#if NC_DSA_HAS_HW_BF16_E4M3_CVT
+  unsigned int bf2;
+  asm("{ cvt.rn.bf16x2.e4m3x2 %0, %1; }" : "=r"(bf2) : "h"(p16));
+  return nc_mul_bf16x2_u32(bf2, sc_bf2);
+#else
+  const float2 f = nc_e4m3x2_to_f2(p16);
+  const float sc = __uint_as_float(sc_bf2 << 16u);
+  return nc_pack_bf16x2(f.x * sc, f.y * sc);
+#endif
+}
+
+// Paired bit-exact E4M3FN encode+decode for finite values clamped to [-448, 448].
+// Every finite E4M3FN value (incl. subnormals, -0.0, +-448) has <= 3 mantissa
+// bits and exponent in [-9, +8], so BF16/FP16 hardware decode is 100% lossless.
+__device__ __forceinline__ float2 nc_fp8_e4m3x2_roundtrip_finite(float a, float b) {
+  return nc_e4m3x2_to_f2(nc_fp8_e4m3x2_encode_finite(a, b));
 }
 
 // Exact upward-pow2 UE8M0 ceiling for positive finite `r` (in [2^-127, 2^127]).
@@ -193,6 +255,79 @@ __device__ __forceinline__ float nc_ue8m0_ceil(float r) {
       : (bits & 0x7F800000u);
   return __uint_as_float(exp_bits);
 }
+
+// Per-128-element exact E4M3FN + upward-pow2 UE8M0 quantizer across 1 warp
+// (32 lanes x 4 floats = 128 elements). Guards NaN -> 0.0f before clamping so
+// E4M3 NaN (0x7F/0xFF) is never emitted.
+__device__ __forceinline__ void nc_fp8_quant_128_warp(
+    float v0, float v1, float v2, float v3,
+    unsigned int& out_u32,
+    unsigned char& out_e) {
+  const float a0 = isnan(v0) ? 0.0f : v0;
+  const float a1 = isnan(v1) ? 0.0f : v1;
+  const float a2 = isnan(v2) ? 0.0f : v2;
+  const float a3 = isnan(v3) ? 0.0f : v3;
+  const float lane_max =
+      fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3)));
+  const float amax = nc_warp_max(lane_max);
+  if (!(amax > 0.0f)) {
+    out_e = 0u;
+    out_u32 = 0u;
+    return;
+  }
+  const float scale = nc_ue8m0_ceil(__fdiv_rn(amax, 448.0f));
+  out_e = static_cast<unsigned char>(__float_as_uint(scale) >> 23u);
+  const float inv_scale = __fdiv_rn(1.0f, scale);
+  const float c0 = fminf(fmaxf(a0 * inv_scale, -448.0f), 448.0f);
+  const float c1 = fminf(fmaxf(a1 * inv_scale, -448.0f), 448.0f);
+  const float c2 = fminf(fmaxf(a2 * inv_scale, -448.0f), 448.0f);
+  const float c3 = fminf(fmaxf(a3 * inv_scale, -448.0f), 448.0f);
+  const unsigned short p01 = nc_fp8_e4m3x2_encode_finite(c0, c1);
+  const unsigned short p23 = nc_fp8_e4m3x2_encode_finite(c2, c3);
+  out_u32 = static_cast<unsigned int>(p01) | (static_cast<unsigned int>(p23) << 16u);
+}
+
+// Per-128-element exact E4M3FN + upward-pow2 UE8M0 quantizer across 1 half-warp
+// (16 lanes x 8 floats = 128 elements) for parallel K/V half-vector quantization.
+__device__ __forceinline__ void nc_fp8_quant_128_hw16(
+    float2 f0, float2 f1, float2 f2, float2 f3,
+    unsigned int hw_mask,
+    uint2& out_u2,
+    unsigned char& out_e) {
+  const float a0 = isnan(f0.x) ? 0.0f : f0.x;
+  const float a1 = isnan(f0.y) ? 0.0f : f0.y;
+  const float a2 = isnan(f1.x) ? 0.0f : f1.x;
+  const float a3 = isnan(f1.y) ? 0.0f : f1.y;
+  const float a4 = isnan(f2.x) ? 0.0f : f2.x;
+  const float a5 = isnan(f2.y) ? 0.0f : f2.y;
+  const float a6 = isnan(f3.x) ? 0.0f : f3.x;
+  const float a7 = isnan(f3.y) ? 0.0f : f3.y;
+  const float lane_max = fmaxf(
+      fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(a2), fabsf(a3))),
+      fmaxf(fmaxf(fabsf(a4), fabsf(a5)), fmaxf(fabsf(a6), fabsf(a7))));
+  const float amax = nc_hw16_max(lane_max, hw_mask);
+  if (!(amax > 0.0f)) {
+    out_e = 0u;
+    out_u2 = make_uint2(0u, 0u);
+    return;
+  }
+  const float scale = nc_ue8m0_ceil(__fdiv_rn(amax, 448.0f));
+  out_e = static_cast<unsigned char>(__float_as_uint(scale) >> 23u);
+  const float inv_scale = __fdiv_rn(1.0f, scale);
+  auto enc2 = [&](float x, float y) -> unsigned short {
+    const float cx = fminf(fmaxf(x * inv_scale, -448.0f), 448.0f);
+    const float cy = fminf(fmaxf(y * inv_scale, -448.0f), 448.0f);
+    return nc_fp8_e4m3x2_encode_finite(cx, cy);
+  };
+  const unsigned short p01 = enc2(a0, a1);
+  const unsigned short p23 = enc2(a2, a3);
+  const unsigned short p45 = enc2(a4, a5);
+  const unsigned short p67 = enc2(a6, a7);
+  out_u2.x = static_cast<unsigned int>(p01) | (static_cast<unsigned int>(p23) << 16u);
+  out_u2.y = static_cast<unsigned int>(p45) | (static_cast<unsigned int>(p67) << 16u);
+}
+)cuda"
+R"cuda(
 
 // Per-128-element exact E4M3FN + upward-pow2 UE8M0 round-trip across 1 warp
 // (32 lanes x 4 floats = 128 elements).
@@ -398,6 +533,67 @@ __device__ __forceinline__ long long nc_dsa_resolve_kv_slot(
          static_cast<long long>(page_off));
 }
 
+template <bool HAS_OVERLAY, bool IDX_FP8>
+__device__ __forceinline__ const void* nc_dsa_idx_key_and_scale(
+    unsigned int s,
+    int seq_id,
+    const void* __restrict__ index_cache,
+    const unsigned char* __restrict__ index_scales,
+    const void* __restrict__ overlay_index_keys,
+    const unsigned char* __restrict__ overlay_index_scales,
+    const int* __restrict__ block_tables,
+    unsigned int block_size,
+    int b_shift,
+    unsigned int b_mask,
+    unsigned int num_pages,
+    unsigned int max_blocks,
+    unsigned int num_seqs,
+    unsigned int base_len,
+    unsigned int overlay_len,
+    unsigned char& out_scale) {
+  out_scale = 0u;
+  if constexpr (HAS_OVERLAY) {
+    if (seq_id < 0 || static_cast<unsigned int>(seq_id) >= num_seqs) {
+      return nullptr;
+    }
+    if (s < base_len) {
+      if constexpr (IDX_FP8) {
+        out_scale = __ldg(index_scales + s);
+        return reinterpret_cast<const unsigned char*>(index_cache) +
+               static_cast<size_t>(s) * 128u;
+      } else {
+        return reinterpret_cast<const nv_bfloat16*>(index_cache) +
+               static_cast<size_t>(s) * 128u;
+      }
+    }
+    const unsigned int ov_idx = s - base_len;
+    if (ov_idx < overlay_len) {
+      if constexpr (IDX_FP8) {
+        out_scale = __ldg(overlay_index_scales + ov_idx);
+        return reinterpret_cast<const unsigned char*>(overlay_index_keys) +
+               static_cast<size_t>(ov_idx) * 128u;
+      } else {
+        return reinterpret_cast<const nv_bfloat16*>(overlay_index_keys) +
+               static_cast<size_t>(ov_idx) * 128u;
+      }
+    }
+    return nullptr;
+  } else {
+    const long long slot = nc_dsa_resolve_kv_slot(
+        static_cast<int>(s), seq_id, block_tables, block_size, b_shift, b_mask,
+        num_pages, max_blocks, num_seqs);
+    if (slot < 0LL) {
+      return nullptr;
+    }
+    if constexpr (IDX_FP8) {
+      out_scale = __ldg(index_scales + slot);
+      return reinterpret_cast<const unsigned char*>(index_cache) + slot * 128LL;
+    } else {
+      return reinterpret_cast<const nv_bfloat16*>(index_cache) + slot * 128LL;
+    }
+  }
+}
+
 )cuda"
 R"cuda(
 // ============================================================================
@@ -427,22 +623,54 @@ __global__ __launch_bounds__(128, 4) void nc_dsa_fp8_roundtrip_128_cuda(
 }
 
 // ============================================================================
-// Kernel 2: Fused In-Place Paged KV (BF16 / INT8) + Indexer Key Store
+// Kernel 1b: Per-128 E4M3FN + Upward-Pow2 UE8M0 Quantize
+//   [..., 128] BF16 -> (q_out [..., 128] U8, scales_out [..., 1] U8)
+// Grid: (ceil(total_rows / 4), 1, 1), Block: (128, 1, 1) (4 warps = 4 rows/CTA)
+// ============================================================================
+__global__ __launch_bounds__(128, 4) void nc_dsa_fp8_quantize_128_cuda(
+    const nv_bfloat16* __restrict__ x_in,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ scales_out,
+    unsigned int total_rows) {
+  const unsigned int warp = threadIdx.x >> 5;
+  const unsigned int lane = threadIdx.x & 31u;
+  const unsigned int row = blockIdx.x * 4u + warp;
+  if (row >= total_rows) {
+    return;
+  }
+  const size_t off = static_cast<size_t>(row) * 128u + static_cast<size_t>(lane) * 4u;
+  const uint2 raw = __ldg(reinterpret_cast<const uint2*>(x_in + off));
+  const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+  const float2 f0 = __bfloat1622float2(bp[0]);
+  const float2 f1 = __bfloat1622float2(bp[1]);
+  unsigned int out_u32 = 0u;
+  unsigned char e = 0u;
+  nc_fp8_quant_128_warp(f0.x, f0.y, f1.x, f1.y, out_u32, e);
+  *reinterpret_cast<unsigned int*>(q_out + off) = out_u32;
+  if (lane == 0u) {
+    scales_out[row] = e;
+  }
+}
+
+// ============================================================================
+// Kernel 2: Fused In-Place Paged KV (BF16 / INT8 / FP8_UE8M0) + Indexer Key Store
+//   KV_FMT:  0 = BF16, 1 = INT8, 2 = FP8_UE8M0 (per-128 -> 2 U8 scales/slot)
+//   IDX_FMT: 0 = BF16, 1 = BF16_FP8RT, 2 = FP8_UE8M0 (native U8 + U8 scale)
 // Grid: (T, 1, 1), Block: (96, 1, 1) (Warp 0=K, Warp 1=V, Warp 2=k_idx)
 // ============================================================================
-template <bool IS_INT8>
+template <int KV_FMT>
 __device__ __forceinline__ void nc_dsa_store_kv_row(
     const nv_bfloat16* __restrict__ src_row,
     void* __restrict__ dst_pool,
-    float* __restrict__ dst_scales,
+    void* __restrict__ dst_scales,
     unsigned long long slot,
     unsigned int lane) {
   const uint4 u = __ldg(reinterpret_cast<const uint4*>(src_row + lane * 8u));
-  if constexpr (!IS_INT8) {
+  if constexpr (KV_FMT == 0) {
     nv_bfloat16* dst =
         reinterpret_cast<nv_bfloat16*>(dst_pool) + slot * 256ull + lane * 8u;
     *reinterpret_cast<uint4*>(dst) = u;
-  } else {
+  } else if constexpr (KV_FMT == 1) {
     const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&u);
     const float2 f0 = __bfloat1622float2(bp[0]);
     const float2 f1 = __bfloat1622float2(bp[1]);
@@ -468,12 +696,33 @@ __device__ __forceinline__ void nc_dsa_store_kv_row(
       *reinterpret_cast<char4*>(dst + 4) = c1;
     }
     if (lane == 0u) {
-      dst_scales[slot] = scale;
+      reinterpret_cast<float*>(dst_scales)[slot] = scale;
+    }
+  } else {
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&u);
+    const float2 f0 = __bfloat1622float2(bp[0]);
+    const float2 f1 = __bfloat1622float2(bp[1]);
+    const float2 f2 = __bfloat1622float2(bp[2]);
+    const float2 f3 = __bfloat1622float2(bp[3]);
+    const unsigned int hw_mask = (lane >= 16u) ? 0xFFFF0000u : 0x0000FFFFu;
+    uint2 out_u2;
+    unsigned char e = 0u;
+    nc_fp8_quant_128_hw16(f0, f1, f2, f3, hw_mask, out_u2, e);
+    unsigned char* dst =
+        reinterpret_cast<unsigned char*>(dst_pool) + slot * 256ull + lane * 8u;
+    *reinterpret_cast<uint2*>(dst) = out_u2;
+    const unsigned int e_other =
+        __shfl_xor_sync(0xFFFFFFFFu, static_cast<unsigned int>(e), 16);
+    if (lane == 0u) {
+      unsigned short* sc_dst = reinterpret_cast<unsigned short*>(
+          reinterpret_cast<unsigned char*>(dst_scales) + slot * 2ull);
+      *sc_dst = static_cast<unsigned short>(
+          static_cast<unsigned int>(e) | (e_other << 8u));
     }
   }
 }
 
-template <bool IS_INT8, bool FP8_ROUND_IDX>
+template <int KV_FMT, int IDX_FMT>
 __global__ __launch_bounds__(96, 4) void nc_dsa_kv_index_store_cuda(
     const nv_bfloat16* __restrict__ k,
     const nv_bfloat16* __restrict__ v,
@@ -481,9 +730,10 @@ __global__ __launch_bounds__(96, 4) void nc_dsa_kv_index_store_cuda(
     const int* __restrict__ slot_mapping,
     void* __restrict__ key_cache,
     void* __restrict__ value_cache,
-    float* __restrict__ k_scales,
-    float* __restrict__ v_scales,
-    nv_bfloat16* __restrict__ index_cache,
+    void* __restrict__ k_scales,
+    void* __restrict__ v_scales,
+    void* __restrict__ index_cache,
+    unsigned char* __restrict__ index_scales,
     unsigned int T,
     unsigned int nb,
     unsigned int block_size,
@@ -529,37 +779,53 @@ __global__ __launch_bounds__(96, 4) void nc_dsa_kv_index_store_cuda(
   }
 
   if (warp == 0u) {
-    nc_dsa_store_kv_row<IS_INT8>(
+    nc_dsa_store_kv_row<KV_FMT>(
         k + static_cast<size_t>(t) * static_cast<size_t>(k_row_stride),
         key_cache, k_scales, slot, lane);
   } else if (warp == 1u) {
-    nc_dsa_store_kv_row<IS_INT8>(
+    nc_dsa_store_kv_row<KV_FMT>(
         v + static_cast<size_t>(t) * static_cast<size_t>(v_row_stride),
         value_cache, v_scales, slot, lane);
   } else if (warp == 2u) {
     const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
         k_idx + static_cast<size_t>(t) * static_cast<size_t>(k_idx_row_stride) +
         lane * 4u));
-    uint2 out_u2 = raw;
-    if constexpr (FP8_ROUND_IDX) {
+    if constexpr (IDX_FMT == 2) {
       const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
       const float2 f0 = __bfloat1622float2(bp[0]);
       const float2 f1 = __bfloat1622float2(bp[1]);
-      const float4 rt = nc_fp8_roundtrip_128_warp(make_float4(f0.x, f0.y, f1.x, f1.y));
-      out_u2.x = nc_pack_bf16x2(rt.x, rt.y);
-      out_u2.y = nc_pack_bf16x2(rt.z, rt.w);
+      unsigned int out_u32 = 0u;
+      unsigned char e = 0u;
+      nc_fp8_quant_128_warp(f0.x, f0.y, f1.x, f1.y, out_u32, e);
+      *reinterpret_cast<unsigned int*>(
+          reinterpret_cast<unsigned char*>(index_cache) + slot * 128ull + lane * 4u) = out_u32;
+      if (lane == 0u) {
+        index_scales[slot] = e;
+      }
+    } else {
+      uint2 out_u2 = raw;
+      if constexpr (IDX_FMT == 1) {
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(bp[0]);
+        const float2 f1 = __bfloat1622float2(bp[1]);
+        const float4 rt = nc_fp8_roundtrip_128_warp(make_float4(f0.x, f0.y, f1.x, f1.y));
+        out_u2.x = nc_pack_bf16x2(rt.x, rt.y);
+        out_u2.y = nc_pack_bf16x2(rt.z, rt.w);
+      }
+      *reinterpret_cast<uint2*>(
+          reinterpret_cast<nv_bfloat16*>(index_cache) + slot * 128ull + lane * 4u) = out_u2;
     }
-    *reinterpret_cast<uint2*>(index_cache + slot * 128ull + lane * 4u) = out_u2;
   }
 }
 )cuda"
 R"cuda(
 // ============================================================================
 // Kernel 3: Coalesced Half-Warp 128-bit Vectorized Indexer Scorer (SIMD/Decode)
-//   16 half-warps/CTA x 2 steps = 32 keys/CTA; 16 lanes x 8 BF16 (uint4) = 128!
+//   16 half-warps/CTA x 2 steps = 32 keys/CTA; 16 lanes x 8 elems = 128!
+//   IDX_FP8=true reads 8B E4M3FN/lane (128B/key) + 1B UE8M0 scale/key.
 // Grid: (ceil(max_keys / 32), total_q, 1), Block: (256, 1, 1)
 // ============================================================================
-template <bool W_F32, bool HAS_OVERLAY>
+template <bool W_F32, bool HAS_OVERLAY, bool IDX_FP8>
 __device__ __forceinline__ void nc_dsa_score_row_hw16(
     unsigned int r_local,
     unsigned int q,
@@ -568,8 +834,10 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
     nv_bfloat16* __restrict__ sQ,
     float* __restrict__ sOut,
     const void* __restrict__ weights,
-    const nv_bfloat16* __restrict__ index_cache,
-    const nv_bfloat16* __restrict__ overlay_index_keys,
+    const void* __restrict__ index_cache,
+    const unsigned char* __restrict__ index_scales,
+    const void* __restrict__ overlay_index_keys,
+    const unsigned char* __restrict__ overlay_index_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_seq_ids,
     const int* __restrict__ q_positions,
@@ -633,22 +901,34 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
       if (k_pos >= num_keys) {
         continue;
       }
-      const nv_bfloat16* kp = nc_dsa_idx_key_ptr<HAS_OVERLAY>(
-          k_pos, seq_id, index_cache, overlay_index_keys, block_tables,
-          block_size, b_shift, b_mask, num_pages, max_blocks, num_seqs,
-          base_len, overlay_len);
+      unsigned char k_scale_e = 0u;
+      const void* kp = nc_dsa_idx_key_and_scale<HAS_OVERLAY, IDX_FP8>(
+          k_pos, seq_id, index_cache, index_scales, overlay_index_keys,
+          overlay_index_scales, block_tables, block_size, b_shift, b_mask,
+          num_pages, max_blocks, num_seqs, base_len, overlay_len, k_scale_e);
       if (kp == nullptr) {
         if (lane16 == 0) {
           sOut[local_k] = 0.0f;
         }
         continue;
       }
-      const uint4 ku = __ldg(reinterpret_cast<const uint4*>(kp) + lane16);
-      const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
-      const float2 k0 = __bfloat1622float2(kb[0]);
-      const float2 k1 = __bfloat1622float2(kb[1]);
-      const float2 k2 = __bfloat1622float2(kb[2]);
-      const float2 k3 = __bfloat1622float2(kb[3]);
+      float2 k0, k1, k2, k3;
+      float k_sc = 1.0f;
+      if constexpr (IDX_FP8) {
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(kp) + lane16);
+        k0 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.x & 0xFFFFu));
+        k1 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.x >> 16u));
+        k2 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.y & 0xFFFFu));
+        k3 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.y >> 16u));
+        k_sc = nc_decode_ue8m0_f32(k_scale_e);
+      } else {
+        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(kp) + lane16);
+        const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
+        k0 = __bfloat1622float2(kb[0]);
+        k1 = __bfloat1622float2(kb[1]);
+        k2 = __bfloat1622float2(kb[2]);
+        k3 = __bfloat1622float2(kb[3]);
+      }
 
       float total = 0.0f;
 #pragma unroll
@@ -658,6 +938,9 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
         d = fmaf(rq2[h].x, k2.x, fmaf(rq2[h].y, k2.y, d));
         d = fmaf(rq3[h].x, k3.x, fmaf(rq3[h].y, k3.y, d));
         d = nc_hw16_sum(d, hw_mask);
+        if constexpr (IDX_FP8) {
+          d *= k_sc;
+        }
         total = fmaf(rwh[h], fmaxf(d, 0.0f), total);
       }
       if (lane16 == 0) {
@@ -688,22 +971,34 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
     if (k_pos >= num_keys) {
       continue;
     }
-    const nv_bfloat16* kp = nc_dsa_idx_key_ptr<HAS_OVERLAY>(
-        k_pos, seq_id, index_cache, overlay_index_keys, block_tables,
-        block_size, b_shift, b_mask, num_pages, max_blocks, num_seqs,
-        base_len, overlay_len);
+    unsigned char k_scale_e = 0u;
+    const void* kp = nc_dsa_idx_key_and_scale<HAS_OVERLAY, IDX_FP8>(
+        k_pos, seq_id, index_cache, index_scales, overlay_index_keys,
+        overlay_index_scales, block_tables, block_size, b_shift, b_mask,
+        num_pages, max_blocks, num_seqs, base_len, overlay_len, k_scale_e);
     if (kp == nullptr) {
       if (lane16 == 0) {
         sOut[local_k] = 0.0f;
       }
       continue;
     }
-    const uint4 ku = __ldg(reinterpret_cast<const uint4*>(kp) + lane16);
-    const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
-    const float2 k0 = __bfloat1622float2(kb[0]);
-    const float2 k1 = __bfloat1622float2(kb[1]);
-    const float2 k2 = __bfloat1622float2(kb[2]);
-    const float2 k3 = __bfloat1622float2(kb[3]);
+    float2 k0, k1, k2, k3;
+    float k_sc = 1.0f;
+    if constexpr (IDX_FP8) {
+      const uint2 ku = __ldg(reinterpret_cast<const uint2*>(kp) + lane16);
+      k0 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.x & 0xFFFFu));
+      k1 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.x >> 16u));
+      k2 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.y & 0xFFFFu));
+      k3 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.y >> 16u));
+      k_sc = nc_decode_ue8m0_f32(k_scale_e);
+    } else {
+      const uint4 ku = __ldg(reinterpret_cast<const uint4*>(kp) + lane16);
+      const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
+      k0 = __bfloat1622float2(kb[0]);
+      k1 = __bfloat1622float2(kb[1]);
+      k2 = __bfloat1622float2(kb[2]);
+      k3 = __bfloat1622float2(kb[3]);
+    }
 
     float total = 0.0f;
     for (unsigned int h = 0u; h < H_idx; ++h) {
@@ -723,6 +1018,9 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
       d = fmaf(q2.x, k2.x, fmaf(q2.y, k2.y, d));
       d = fmaf(q3.x, k3.x, fmaf(q3.y, k3.y, d));
       d = nc_hw16_sum(d, hw_mask);
+      if constexpr (IDX_FP8) {
+        d *= k_sc;
+      }
       const float wh = nc_dsa_read_weight<W_F32>(weights, w_row_base + h) * scale;
       total = fmaf(wh, fmaxf(d, 0.0f), total);
     }
@@ -739,12 +1037,14 @@ __device__ __forceinline__ void nc_dsa_score_row_hw16(
   }
 }
 
-template <bool W_F32, bool HAS_OVERLAY>
+template <bool W_F32, bool HAS_OVERLAY, bool IDX_FP8>
 __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_simd_cuda(
     const nv_bfloat16* __restrict__ q_idx,
     const void* __restrict__ weights,
-    const nv_bfloat16* __restrict__ index_cache,
-    const nv_bfloat16* __restrict__ overlay_index_keys,
+    const void* __restrict__ index_cache,
+    const unsigned char* __restrict__ index_scales,
+    const void* __restrict__ overlay_index_keys,
+    const unsigned char* __restrict__ overlay_index_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_seq_ids,
     const int* __restrict__ q_positions,
@@ -772,11 +1072,12 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_simd_cuda(
   }
   const unsigned int q = q_offset + r_local;
   const unsigned int s_base = blockIdx.x * 32u;
-  nc_dsa_score_row_hw16<W_F32, HAS_OVERLAY>(
-      r_local, q, s_base, q_idx, sQ, sOut, weights, index_cache, overlay_index_keys,
-      block_tables, q_seq_ids, q_positions, scores, H_idx, topk, max_keys,
-      score_stride, block_size, num_pages, max_blocks, num_seqs, base_len,
-      overlay_len, scale, w_row_stride, fp8_round_q, static_cast<int>(threadIdx.x));
+  nc_dsa_score_row_hw16<W_F32, HAS_OVERLAY, IDX_FP8>(
+      r_local, q, s_base, q_idx, sQ, sOut, weights, index_cache, index_scales,
+      overlay_index_keys, overlay_index_scales, block_tables, q_seq_ids,
+      q_positions, scores, H_idx, topk, max_keys, score_stride, block_size,
+      num_pages, max_blocks, num_seqs, base_len, overlay_len, scale,
+      w_row_stride, fp8_round_q, static_cast<int>(threadIdx.x));
 }
 )cuda"
 R"cuda(
@@ -785,12 +1086,11 @@ R"cuda(
 //   Partitions `total_q` into `q_group_size`-query groups along `blockIdx.y`
 //   (up to 8 queries/group with 32-row sQ SMEM so K=5..6 and uniform multi-lane
 //   verify never double-read `index_cache`). Inside each group, contiguous runs
-//   sharing `seq_id` load each key vector ONCE via 128-bit uint4 load, score
-//   all queries in the run, and coalesce stores via `sOut[8 * 32]` (128-byte
-//   warp writes!).
+//   sharing `seq_id` load each key vector ONCE, score all queries in the run,
+//   and coalesce stores via `sOut[8 * 32]` (128-byte warp writes!).
 // Grid: (ceil(max_keys / 32), ceil(total_q / q_group_size), 1), Block: (256, 1, 1)
 // ============================================================================
-template <bool W_F32, bool HAS_OVERLAY>
+template <bool W_F32, bool HAS_OVERLAY, bool IDX_FP8>
 __device__ __forceinline__ void nc_dsa_score_run_sharedk_32(
     unsigned int r_local_start,
     unsigned int run_len,
@@ -803,8 +1103,10 @@ __device__ __forceinline__ void nc_dsa_score_run_sharedk_32(
     unsigned int sq_r_local0,
     float* __restrict__ sOut,
     const void* __restrict__ weights,
-    const nv_bfloat16* __restrict__ index_cache,
-    const nv_bfloat16* __restrict__ overlay_index_keys,
+    const void* __restrict__ index_cache,
+    const unsigned char* __restrict__ index_scales,
+    const void* __restrict__ overlay_index_keys,
+    const unsigned char* __restrict__ overlay_index_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_positions,
     float* __restrict__ scores,
@@ -845,21 +1147,32 @@ __device__ __forceinline__ void nc_dsa_score_run_sharedk_32(
       if (k_pos >= run_max_sparse_keys) {
         continue;
       }
-      const nv_bfloat16* kp = nc_dsa_idx_key_ptr<HAS_OVERLAY>(
-          k_pos, seq_id, index_cache, overlay_index_keys, block_tables,
-          block_size, b_shift, b_mask, num_pages, max_blocks, num_seqs,
-          base_len, overlay_len);
+      unsigned char k_scale_e = 0u;
+      const void* kp = nc_dsa_idx_key_and_scale<HAS_OVERLAY, IDX_FP8>(
+          k_pos, seq_id, index_cache, index_scales, overlay_index_keys,
+          overlay_index_scales, block_tables, block_size, b_shift, b_mask,
+          num_pages, max_blocks, num_seqs, base_len, overlay_len, k_scale_e);
       float2 k0 = make_float2(0.0f, 0.0f);
       float2 k1 = make_float2(0.0f, 0.0f);
       float2 k2 = make_float2(0.0f, 0.0f);
       float2 k3 = make_float2(0.0f, 0.0f);
+      float k_sc = 1.0f;
       if (kp != nullptr) {
-        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(kp) + lane16);
-        const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
-        k0 = __bfloat1622float2(kb[0]);
-        k1 = __bfloat1622float2(kb[1]);
-        k2 = __bfloat1622float2(kb[2]);
-        k3 = __bfloat1622float2(kb[3]);
+        if constexpr (IDX_FP8) {
+          const uint2 ku = __ldg(reinterpret_cast<const uint2*>(kp) + lane16);
+          k0 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.x & 0xFFFFu));
+          k1 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.x >> 16u));
+          k2 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.y & 0xFFFFu));
+          k3 = nc_e4m3x2_to_f2(static_cast<unsigned short>(ku.y >> 16u));
+          k_sc = nc_decode_ue8m0_f32(k_scale_e);
+        } else {
+          const uint4 ku = __ldg(reinterpret_cast<const uint4*>(kp) + lane16);
+          const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
+          k0 = __bfloat1622float2(kb[0]);
+          k1 = __bfloat1622float2(kb[1]);
+          k2 = __bfloat1622float2(kb[2]);
+          k3 = __bfloat1622float2(kb[3]);
+        }
       }
       for (unsigned int ci = 0u; ci < chunk_len; ++ci) {
         const unsigned int r_local = r_local_start + i0 + ci;
@@ -900,6 +1213,9 @@ __device__ __forceinline__ void nc_dsa_score_run_sharedk_32(
           d = fmaf(q2.x, k2.x, fmaf(q2.y, k2.y, d));
           d = fmaf(q3.x, k3.x, fmaf(q3.y, k3.y, d));
           d = nc_hw16_sum(d, hw_mask);
+          if constexpr (IDX_FP8) {
+            d *= k_sc;
+          }
           const float wh = nc_dsa_read_weight<W_F32>(weights, w_row_base + h) * scale;
           total = fmaf(wh, fmaxf(d, 0.0f), total);
         }
@@ -928,12 +1244,14 @@ __device__ __forceinline__ void nc_dsa_score_run_sharedk_32(
   }
 }
 
-template <bool W_F32, bool HAS_OVERLAY>
+template <bool W_F32, bool HAS_OVERLAY, bool IDX_FP8>
 __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_decode_sharedk_cuda(
     const nv_bfloat16* __restrict__ q_idx,
     const void* __restrict__ weights,
-    const nv_bfloat16* __restrict__ index_cache,
-    const nv_bfloat16* __restrict__ overlay_index_keys,
+    const void* __restrict__ index_cache,
+    const unsigned char* __restrict__ index_scales,
+    const void* __restrict__ overlay_index_keys,
+    const unsigned char* __restrict__ overlay_index_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_seq_ids,
     const int* __restrict__ q_positions,
@@ -1016,12 +1334,13 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_decode_sharedk_cu
       }
       ++run_end;
     }
-    nc_dsa_score_run_sharedk_32<W_F32, HAS_OVERLAY>(
+    nc_dsa_score_run_sharedk_32<W_F32, HAS_OVERLAY, IDX_FP8>(
         r_local0 + r, run_end - r, q_offset, run_seq, s_base, run_max_k,
-        q_idx, q_sq, r_local0, sOut, weights, index_cache, overlay_index_keys,
-        block_tables, q_positions, scores, H_idx, topk, max_keys, 0u, score_stride,
-        block_size, num_pages, max_blocks, num_seqs, base_len, overlay_len,
-        scale, w_row_stride, fp8_round_q, tid);
+        q_idx, q_sq, r_local0, sOut, weights, index_cache, index_scales,
+        overlay_index_keys, overlay_index_scales, block_tables, q_positions,
+        scores, H_idx, topk, max_keys, 0u, score_stride, block_size, num_pages,
+        max_blocks, num_seqs, base_len, overlay_len, scale, w_row_stride,
+        fp8_round_q, tid);
     if (run_end < n_rows) {
       __syncthreads();
     }
@@ -1160,13 +1479,13 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_cuda(
       for (unsigned int half = 0u; half < 2u; ++half) {
         const unsigned int sb = s_base + half * 32u;
         if (sb < run_max_k) {
-          nc_dsa_score_run_sharedk_32<W_F32, HAS_OVERLAY>(
+          nc_dsa_score_run_sharedk_32<W_F32, HAS_OVERLAY, false>(
               r_local0 + r, run_end - r, q_offset, run_seq, sb, run_max_k,
-              q_idx, nullptr, 0u, s_out_fb, weights, index_cache, overlay_index_keys,
-              block_tables, q_positions, scores, static_cast<unsigned int>(H_IDX),
-              topk, max_keys, k_offset, score_stride, block_size, num_pages,
-              max_blocks, num_seqs, base_len, overlay_len, scale, w_row_stride,
-              0u, tid);
+              q_idx, nullptr, 0u, s_out_fb, weights, index_cache, nullptr,
+              overlay_index_keys, nullptr, block_tables, q_positions, scores,
+              static_cast<unsigned int>(H_IDX), topk, max_keys, k_offset,
+              score_stride, block_size, num_pages, max_blocks, num_seqs,
+              base_len, overlay_len, scale, w_row_stride, 0u, tid);
           __syncthreads();
         }
       }
@@ -1371,6 +1690,395 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_cuda(
       __syncthreads();
     }
   }
+}
+)cuda"
+R"cuda(
+// ============================================================================
+// Kernel 5b: Native FP8 Tensor Core `m16n8k32.e4m3` Pipelined Indexer Scorer
+//   Stages K_fp8[128, 128] (16 KiB) + sKs[128] (512 B) ONCE and reuses across
+//   up to 4 waves of double-buffered Q_fp8[2][64, 128] (16 KiB) + sQs[2][64]
+//   (512 B) = ~33 KiB SMEM!
+//   BN = 128 keys/CTA (2x Q reuse vs BF16 TC), K_STEPS = 4 (k = 32/MMA!).
+//   Factors s_Q * s_K outside fmaxf(acc, 0.0f), preserving signed weights.
+// Grid: (ceil(total_q / super_bq), ceil((k_end - k_offset) / 128), 1), Block: (256, 1, 1)
+// ============================================================================
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890) && \
+    (!defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ > 12 || \
+     (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+#define NC_DSA_HAS_MMA_E4M3 1
+__device__ __forceinline__ void nc_mma_m16n8k32_e4m3_v(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#else
+#define NC_DSA_HAS_MMA_E4M3 0
+#endif
+
+template <bool W_F32, bool HAS_OVERLAY, int H_IDX>
+__global__ __launch_bounds__(256, 2) void nc_dsa_indexer_score_tc_fp8_cuda(
+    const unsigned char* __restrict__ q_fp8,
+    const unsigned char* __restrict__ q_fp8_scales,
+    const nv_bfloat16* __restrict__ q_bf16,
+    const void* __restrict__ weights,
+    const unsigned char* __restrict__ index_cache,
+    const unsigned char* __restrict__ index_scales,
+    const unsigned char* __restrict__ overlay_index_keys,
+    const unsigned char* __restrict__ overlay_index_scales,
+    const int* __restrict__ block_tables,
+    const int* __restrict__ q_seq_ids,
+    const int* __restrict__ q_positions,
+    float* __restrict__ scores,
+    unsigned int total_q,
+    unsigned int q_offset,
+    unsigned int super_bq,
+    unsigned int topk,
+    unsigned int max_keys,
+    unsigned int k_offset,
+    unsigned int k_end,
+    unsigned int score_stride,
+    unsigned int block_size,
+    unsigned int num_pages,
+    unsigned int max_blocks,
+    unsigned int num_seqs,
+    unsigned int base_len,
+    unsigned int overlay_len,
+    float scale,
+    unsigned long long w_row_stride) {
+  constexpr int Q_PER_WARP = 16 / H_IDX;
+  constexpr int Q_PER_WAVE = 4 * Q_PER_WARP;
+  constexpr int BN = 128;
+  constexpr int ID = 128;
+
+  __shared__ __align__(128) unsigned char sK[BN * ID];       // 16 KiB
+  __shared__ __align__(128) unsigned char sQ[2][64 * ID];    // 16 KiB
+  __shared__ float sKs[BN];                                  // 512 B
+  __shared__ float sQs[2][64];                               // 512 B
+
+  const unsigned int r_local0 = blockIdx.x * super_bq;
+  const unsigned int s_local = blockIdx.y * BN;
+  const unsigned int s_base = k_offset + s_local;
+  if (r_local0 >= total_q || s_base >= k_end) {
+    return;
+  }
+  const unsigned int n_rows = min(super_bq, total_q - r_local0);
+  const unsigned int q0 = q_offset + r_local0;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int seq0 = __ldg(q_seq_ids + q0);
+  bool local_same = (seq0 >= 0 && static_cast<unsigned int>(seq0) < num_seqs);
+  unsigned int local_max_k = 0u;
+  for (unsigned int r = static_cast<unsigned int>(tid); r < n_rows; r += 256u) {
+    if (__ldg(q_seq_ids + q0 + r) != seq0) {
+      local_same = false;
+    }
+    const int qp = __ldg(q_positions + q0 + r);
+    if (qp >= 0) {
+      const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
+      if (nk > topk) {
+        local_max_k = max(local_max_k, min(nk, k_end));
+      }
+    }
+  }
+  const unsigned int w_same = __all_sync(0xFFFFFFFFu, local_same) ? 1u : 0u;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max_k = max(local_max_k, __shfl_xor_sync(0xFFFFFFFFu, local_max_k, off));
+  }
+  unsigned int* s_setup = reinterpret_cast<unsigned int*>(sK);
+  if (lane == 0) {
+    s_setup[warp] = local_max_k;
+    s_setup[8 + warp] = w_same;
+  }
+  __syncthreads();
+
+  unsigned int max_sparse_keys = 0u;
+  unsigned int same_all = 1u;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    max_sparse_keys = max(max_sparse_keys, s_setup[w]);
+    same_all &= s_setup[8 + w];
+  }
+  const bool all_same_seq = (NC_DSA_HAS_MMA_E4M3 != 0) && (same_all != 0u);
+  if (max_sparse_keys <= topk || s_base >= max_sparse_keys) {
+    return;
+  }
+  __syncthreads();
+
+  if (!all_same_seq) {
+    float* s_out_fb = reinterpret_cast<float*>(sK);
+    unsigned int r = 0u;
+    while (r < n_rows) {
+      const int run_seq = __ldg(q_seq_ids + q0 + r);
+      unsigned int run_end = r + 1u;
+      unsigned int run_max_k = 0u;
+      {
+        const int qp = __ldg(q_positions + q0 + r);
+        if (qp >= 0) {
+          const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
+          if (nk > topk) {
+            run_max_k = min(nk, k_end);
+          }
+        }
+      }
+      while (run_end < n_rows && __ldg(q_seq_ids + q0 + run_end) == run_seq) {
+        const int qp = __ldg(q_positions + q0 + run_end);
+        if (qp >= 0) {
+          const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
+          if (nk > topk) {
+            run_max_k = max(run_max_k, min(nk, k_end));
+          }
+        }
+        ++run_end;
+      }
+      for (unsigned int half = 0u; half < 4u; ++half) {
+        const unsigned int sb = s_base + half * 32u;
+        if (sb < run_max_k) {
+          nc_dsa_score_run_sharedk_32<W_F32, HAS_OVERLAY, true>(
+              r_local0 + r, run_end - r, q_offset, run_seq, sb, run_max_k,
+              q_bf16, nullptr, 0u, s_out_fb, weights, index_cache, index_scales,
+              overlay_index_keys, overlay_index_scales, block_tables,
+              q_positions, scores, static_cast<unsigned int>(H_IDX), topk,
+              max_keys, k_offset, score_stride, block_size, num_pages,
+              max_blocks, num_seqs, base_len, overlay_len, scale, w_row_stride,
+              1u, tid);
+          __syncthreads();
+        }
+      }
+      r = run_end;
+    }
+    return;
+  }
+
+#if NC_DSA_HAS_MMA_E4M3
+  const int b_shift = nc_dsa_pow2_shift(block_size);
+  const unsigned int b_mask = block_size - 1u;
+  const int c16 = tid & 7;
+  const int r0 = tid >> 3;
+
+  // Stage K_fp8[128, 128] + sKs[128] ONCE for `seq0`.
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r0 + i * 32;
+    const unsigned int key_idx = s_base + static_cast<unsigned int>(r);
+    unsigned char ke = 0u;
+    const void* kp = (key_idx < max_sparse_keys)
+        ? nc_dsa_idx_key_and_scale<HAS_OVERLAY, true>(
+              key_idx, seq0, index_cache, index_scales, overlay_index_keys,
+              overlay_index_scales, block_tables, block_size, b_shift, b_mask,
+              num_pages, max_blocks, num_seqs, base_len, overlay_len, ke)
+        : nullptr;
+    const bool ok = (kp != nullptr);
+    const unsigned char* gp =
+        ok ? (reinterpret_cast<const unsigned char*>(kp) + c16 * 16) : index_cache;
+    ptx_cp_async16_cg_zfill(&sK[nc_swiz128b(r, c16)], gp, ok);
+    if (c16 == 0) {
+      sKs[r] = ok ? nc_decode_ue8m0_f32(ke) : 0.0f;
+    }
+  }
+
+  auto issue_q_wave = [&](unsigned int w_off, int buf) {
+    const unsigned int w_rows = min(static_cast<unsigned int>(Q_PER_WAVE), n_rows - w_off);
+    const unsigned int total_m = w_rows * static_cast<unsigned int>(H_IDX);
+    const size_t q_row0 =
+        static_cast<size_t>(q0 + w_off) * static_cast<size_t>(H_IDX);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int r = r0 + i * 32;
+      const bool ok = (static_cast<unsigned int>(r) < total_m);
+      const unsigned char* gp =
+          ok ? (q_fp8 + (q_row0 + r) * ID + c16 * 16) : q_fp8;
+      ptx_cp_async16_cg_zfill(&sQ[buf][nc_swiz128b(r, c16)], gp, ok);
+    }
+    if (tid < 64) {
+      const bool ok = (static_cast<unsigned int>(tid) < total_m);
+      sQs[buf][tid] = ok ? nc_decode_ue8m0_f32(__ldg(q_fp8_scales + q_row0 + tid)) : 0.0f;
+    }
+    ptx_cp_commit();
+  };
+
+  issue_q_wave(0u, 0);
+  ptx_cp_wait<0>();
+  __syncthreads();
+
+  const int warp_m = warp >> 1;
+  const int warp_n = warp & 1;
+  const int q_ld_r = warp_m * 16 + (lane & 15);
+  const int q_ld_c16_base = (lane >> 4) & 1;
+  const int k_ld_r0 = ((lane >> 4) * 8) + (lane & 7);
+  const int k_ld_c16_base = (lane >> 3) & 1;
+  const int k_n_base = warp_n * 64;
+  const int group_id = lane >> 2;
+  const int tid_in_grp = lane & 3;
+  const unsigned int col_local_base =
+      s_local + static_cast<unsigned int>(k_n_base + 2 * tid_in_grp);
+
+  const int row0_in_wave = warp_m * 16 + group_id;
+  const int row1_in_wave = row0_in_wave + 8;
+  const unsigned int q_in_w0 = static_cast<unsigned int>(row0_in_wave / H_IDX);
+  const unsigned int h0 = static_cast<unsigned int>(row0_in_wave % H_IDX);
+  const unsigned int q_in_w1 = static_cast<unsigned int>(row1_in_wave / H_IDX);
+  const unsigned int h1 = static_cast<unsigned int>(row1_in_wave % H_IDX);
+
+  const unsigned int n_waves =
+      (n_rows + static_cast<unsigned int>(Q_PER_WAVE) - 1u) /
+      static_cast<unsigned int>(Q_PER_WAVE);
+
+  for (unsigned int w = 0u; w < n_waves; ++w) {
+    const int cur_buf = static_cast<int>(w & 1u);
+    const unsigned int w_off = w * static_cast<unsigned int>(Q_PER_WAVE);
+    const unsigned int w_rows = min(static_cast<unsigned int>(Q_PER_WAVE), n_rows - w_off);
+    const bool has_next = (w + 1u) < n_waves;
+    if (has_next) {
+      issue_q_wave((w + 1u) * static_cast<unsigned int>(Q_PER_WAVE), cur_buf ^ 1);
+    }
+
+    float acc[8][4] = {};
+#pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {
+      unsigned int a0, a1, a2, a3;
+      ptx_ldmatrix_x4(
+          a0, a1, a2, a3,
+          &sQ[cur_buf][nc_swiz128b(q_ld_r, q_ld_c16_base + kt * 2)]);
+      const int kc16 = k_ld_c16_base + kt * 2;
+#pragma unroll
+      for (int kb = 0; kb < 4; ++kb) {
+        unsigned int b0, b1, b2, b3;
+        ptx_ldmatrix_x4(
+            b0, b1, b2, b3,
+            &sK[nc_swiz128b(k_n_base + kb * 16 + k_ld_r0, kc16)]);
+        nc_mma_m16n8k32_e4m3_v(
+            acc[kb * 2][0], acc[kb * 2][1], acc[kb * 2][2], acc[kb * 2][3],
+            a0, a1, a2, a3, b0, b1);
+        nc_mma_m16n8k32_e4m3_v(
+            acc[kb * 2 + 1][0], acc[kb * 2 + 1][1], acc[kb * 2 + 1][2], acc[kb * 2 + 1][3],
+            a0, a1, a2, a3, b2, b3);
+      }
+    }
+
+    const unsigned int gq0 = q0 + w_off + q_in_w0;
+    const unsigned int gq1 = q0 + w_off + q_in_w1;
+    const bool ok_q0 = (q_in_w0 < w_rows);
+    const bool ok_q1 = (q_in_w1 < w_rows);
+    const float wt0 = ok_q0
+        ? (nc_dsa_read_weight<W_F32>(
+               weights, static_cast<size_t>(gq0) * static_cast<size_t>(w_row_stride) + h0) *
+           scale)
+        : 0.0f;
+    const float wt1 = ok_q1
+        ? (nc_dsa_read_weight<W_F32>(
+               weights, static_cast<size_t>(gq1) * static_cast<size_t>(w_row_stride) + h1) *
+           scale)
+        : 0.0f;
+    const float sq0 = sQs[cur_buf][row0_in_wave];
+    const float sq1 = sQs[cur_buf][row1_in_wave];
+
+    unsigned int nk0 = 0u;
+    if (ok_q0) {
+      const int qp = __ldg(q_positions + gq0);
+      if (qp >= 0) {
+        const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
+        if (nk > topk) nk0 = min(nk, k_end);
+      }
+    }
+    unsigned int nk1 = 0u;
+    if (ok_q1) {
+      const int qp = __ldg(q_positions + gq1);
+      if (qp >= 0) {
+        const unsigned int nk = min(static_cast<unsigned int>(qp) + 1u, max_keys);
+        if (nk > topk) nk1 = min(nk, k_end);
+      }
+    }
+
+    float* dst0 = scores +
+        static_cast<size_t>(r_local0 + w_off + q_in_w0) *
+            static_cast<size_t>(score_stride);
+    float* dst1 = scores +
+        static_cast<size_t>(r_local0 + w_off + q_in_w1) *
+            static_cast<size_t>(score_stride);
+
+    const bool is_leader = (group_id & (H_IDX - 1)) == 0;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int k_col0 = k_n_base + nt * 8 + 2 * tid_in_grp;
+      const float sk0 = sKs[k_col0];
+      const float sk1 = sKs[k_col0 + 1];
+      float v00 = wt0 * (fmaxf(acc[nt][0], 0.0f) * sq0 * sk0);
+      float v01 = wt0 * (fmaxf(acc[nt][1], 0.0f) * sq0 * sk1);
+      float v10 = wt1 * (fmaxf(acc[nt][2], 0.0f) * sq1 * sk0);
+      float v11 = wt1 * (fmaxf(acc[nt][3], 0.0f) * sq1 * sk1);
+      if constexpr (H_IDX == 16) {
+        v00 += v10;
+        v01 += v11;
+        v00 += __shfl_xor_sync(0xFFFFFFFFu, v00, 4);
+        v01 += __shfl_xor_sync(0xFFFFFFFFu, v01, 4);
+        v00 += __shfl_xor_sync(0xFFFFFFFFu, v00, 8);
+        v01 += __shfl_xor_sync(0xFFFFFFFFu, v01, 8);
+        v00 += __shfl_xor_sync(0xFFFFFFFFu, v00, 16);
+        v01 += __shfl_xor_sync(0xFFFFFFFFu, v01, 16);
+      } else {
+        if constexpr (H_IDX >= 2) {
+          v00 += __shfl_xor_sync(0xFFFFFFFFu, v00, 4);
+          v01 += __shfl_xor_sync(0xFFFFFFFFu, v01, 4);
+          v10 += __shfl_xor_sync(0xFFFFFFFFu, v10, 4);
+          v11 += __shfl_xor_sync(0xFFFFFFFFu, v11, 4);
+        }
+        if constexpr (H_IDX >= 4) {
+          v00 += __shfl_xor_sync(0xFFFFFFFFu, v00, 8);
+          v01 += __shfl_xor_sync(0xFFFFFFFFu, v01, 8);
+          v10 += __shfl_xor_sync(0xFFFFFFFFu, v10, 8);
+          v11 += __shfl_xor_sync(0xFFFFFFFFu, v11, 8);
+        }
+        if constexpr (H_IDX >= 8) {
+          v00 += __shfl_xor_sync(0xFFFFFFFFu, v00, 16);
+          v01 += __shfl_xor_sync(0xFFFFFFFFu, v01, 16);
+          v10 += __shfl_xor_sync(0xFFFFFFFFu, v10, 16);
+          v11 += __shfl_xor_sync(0xFFFFFFFFu, v11, 16);
+        }
+      }
+      if (is_leader) {
+        const unsigned int c_local = col_local_base + static_cast<unsigned int>(nt * 8);
+        const unsigned int c_global = k_offset + c_local;
+        if (nk0 > 0u) {
+          if (c_global + 1u < nk0) {
+            *reinterpret_cast<float2*>(dst0 + c_local) = make_float2(v00, v01);
+          } else if (c_global < nk0) {
+            dst0[c_local] = v00;
+          }
+        }
+        if constexpr (H_IDX < 16) {
+          if (nk1 > 0u) {
+            if (c_global + 1u < nk1) {
+              *reinterpret_cast<float2*>(dst1 + c_local) = make_float2(v10, v11);
+            } else if (c_global < nk1) {
+              dst1[c_local] = v10;
+            }
+          }
+        }
+      }
+    }
+
+    if (has_next) {
+      ptx_cp_wait<0>();
+      __syncthreads();
+    }
+  }
+#else
+  (void)q_fp8;
+  (void)q_fp8_scales;
+  (void)sQ;
+  (void)sKs;
+  (void)sQs;
+  (void)Q_PER_WARP;
+  (void)Q_PER_WAVE;
+#endif
 }
 )cuda"
 R"cuda(
@@ -2250,18 +2958,18 @@ __global__ __launch_bounds__(1024, 1) void nc_dsa_indexer_select_radix11_merge_c
 R"cuda(
 // ============================================================================
 // Kernels 9, 10, 11: Split-K Paged MQA, Flat+Overlay MQA, and Reduce
-//   H_kv = 1, D = 256, BF16 & Int8, 2 Q-heads/CTA, vectorized 128-bit loads!
+//   H_kv = 1, D = 256, BF16 / Int8 / FP8_UE8M0, 2 Q-heads/CTA, vectorized loads!
 // ============================================================================
-template <bool IS_INT8>
+template <int KV_FMT>
 __device__ __forceinline__ void nc_dsa_load_kv8(
     const void* __restrict__ pool,
-    const float* __restrict__ scales,
+    const void* __restrict__ scales,
     unsigned long long slot,
     unsigned int lane,
     float (&reg)[8]) {
   const unsigned long long elem_off = slot * 256ull + static_cast<unsigned long long>(lane * 8u);
-  if constexpr (IS_INT8) {
-    const float sc = __ldg(scales + slot);
+  if constexpr (KV_FMT == 1) {
+    const float sc = __ldg(reinterpret_cast<const float*>(scales) + slot);
     const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
         reinterpret_cast<const signed char*>(pool) + elem_off));
     const char4 c0 = *reinterpret_cast<const char4*>(&raw.x);
@@ -2271,6 +2979,23 @@ __device__ __forceinline__ void nc_dsa_load_kv8(
     };
     reg[0] = dq(c0.x); reg[1] = dq(c0.y); reg[2] = dq(c0.z); reg[3] = dq(c0.w);
     reg[4] = dq(c1.x); reg[5] = dq(c1.y); reg[6] = dq(c1.z); reg[7] = dq(c1.w);
+  } else if constexpr (KV_FMT == 2) {
+    const unsigned int half = lane >> 4u;
+    const unsigned char e = __ldg(
+        reinterpret_cast<const unsigned char*>(scales) + slot * 2ull + half);
+    const unsigned int sc_bf2 = nc_decode_ue8m0_bf16x2(static_cast<unsigned int>(e));
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+        reinterpret_cast<const unsigned char*>(pool) + elem_off));
+    auto dq2 = [&](unsigned short p16, float& r0, float& r1) {
+      const unsigned int bf2 = nc_e4m3x2_to_bf16x2_scaled(p16, sc_bf2);
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf2));
+      r0 = f.x;
+      r1 = f.y;
+    };
+    dq2(static_cast<unsigned short>(raw.x & 0xFFFFu), reg[0], reg[1]);
+    dq2(static_cast<unsigned short>(raw.x >> 16u),    reg[2], reg[3]);
+    dq2(static_cast<unsigned short>(raw.y & 0xFFFFu), reg[4], reg[5]);
+    dq2(static_cast<unsigned short>(raw.y >> 16u),    reg[6], reg[7]);
   } else {
     const uint4 u = __ldg(reinterpret_cast<const uint4*>(
         reinterpret_cast<const nv_bfloat16*>(pool) + elem_off));
@@ -2284,13 +3009,13 @@ __device__ __forceinline__ void nc_dsa_load_kv8(
   }
 }
 
-template <bool IS_INT8>
+template <int KV_FMT>
 __device__ __forceinline__ void nc_dsa_mqa_accum_key_2h(
     unsigned long long slot,
     const void* __restrict__ key_cache,
     const void* __restrict__ value_cache,
-    const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales,
+    const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales,
     float sm_scale,
     unsigned int n_heads,
     const float (&q)[2][8],
@@ -2299,7 +3024,7 @@ __device__ __forceinline__ void nc_dsa_mqa_accum_key_2h(
     float (&max_score)[2],
     float (&sum_exp)[2],
     unsigned int lane) {
-  nc_dsa_load_kv8<IS_INT8>(key_cache, k_scales, slot, lane, kvreg);
+  nc_dsa_load_kv8<KV_FMT>(key_cache, k_scales, slot, lane, kvreg);
   float scores[2];
 #pragma unroll
   for (unsigned int h = 0u; h < 2u; ++h) {
@@ -2315,7 +3040,7 @@ __device__ __forceinline__ void nc_dsa_mqa_accum_key_2h(
       scores[h] = nc_warp_sum(dot_v) * sm_scale;
     }
   }
-  nc_dsa_load_kv8<IS_INT8>(value_cache, v_scales, slot, lane, kvreg);
+  nc_dsa_load_kv8<KV_FMT>(value_cache, v_scales, slot, lane, kvreg);
 #pragma unroll
   for (unsigned int h = 0u; h < 2u; ++h) {
     if (h < n_heads) {
@@ -2333,13 +3058,13 @@ __device__ __forceinline__ void nc_dsa_mqa_accum_key_2h(
   }
 }
 
-template <bool IS_INT8, bool USE_SPARSE>
+template <int KV_FMT, bool USE_SPARSE>
 __global__ __launch_bounds__(256, 2) void nc_dsa_paged_mqa_splitk_cuda(
     const nv_bfloat16* __restrict__ q_in,
     const void* __restrict__ key_cache,
     const void* __restrict__ value_cache,
-    const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales,
+    const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_seq_ids,
     const int* __restrict__ q_positions,
@@ -2430,7 +3155,7 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_paged_mqa_splitk_cuda(
             key_pos, seq_id, block_tables, block_size, b_shift, b_mask,
             num_pages, max_blocks, num_seqs);
         if (slot >= 0LL) {
-          nc_dsa_mqa_accum_key_2h<IS_INT8>(
+          nc_dsa_mqa_accum_key_2h<KV_FMT>(
               static_cast<unsigned long long>(slot), key_cache, value_cache,
               k_scales, v_scales, sm_scale, n_heads, q_reg, kvreg,
               o_acc, max_sc, sum_ex, lane);
@@ -2447,7 +3172,7 @@ __global__ __launch_bounds__(256, 2) void nc_dsa_paged_mqa_splitk_cuda(
             static_cast<int>(key_pos), seq_id, block_tables,
             block_size, b_shift, b_mask, num_pages, max_blocks, num_seqs);
         if (slot >= 0LL) {
-          nc_dsa_mqa_accum_key_2h<IS_INT8>(
+          nc_dsa_mqa_accum_key_2h<KV_FMT>(
               static_cast<unsigned long long>(slot), key_cache, value_cache,
               k_scales, v_scales, sm_scale, n_heads, q_reg, kvreg,
               o_acc, max_sc, sum_ex, lane);
@@ -2820,22 +3545,22 @@ __global__ __launch_bounds__(256, 4) void nc_dsa_mqa_reduce_cuda(
 )cuda"
 R"cuda(
 // ============================================================================
-// Kernel 12: Prefill Sparse Top-K Tensor Core MQA (`m16n8k16`, BF16 & Int8)
+// Kernel 12: Prefill Sparse Top-K Tensor Core MQA (`m16n8k16`, BF16/Int8/FP8)
 //   2-stage cp.async double-buffered sK[32,256] + sV[32,256] + sQ[16,256]
 //   (43.5 KiB SMEM -> 2 CTAs/SM with 100% SMEM carveout).
 //   Handles arbitrary H_q >= 1 via 16-head slices (optimal 1 CTA/query for H_q=16).
 //   4 warps split D=256 (64 cols/warp -> 32 accO regs/thread, 0 spills!).
-// Grid: (Q, ceil(H_q / 16), 1), Block: (128, 1, 1)
+// Grid: (Q, ceil(H_q / 16), k_splits), Block: (128, 1, 1)
 // ============================================================================
 // Async cp.async issue for 32 x 256 KV tile (BF16: 16 KiB direct swizzled;
-// Int8: 8 KiB staged into upper half `dst + 8192 B` to overlap with MMA!).
-template <bool IS_INT8>
+// Int8 & FP8: 8 KiB staged into upper half `dst + 8192 B` to overlap with MMA!).
+template <int KV_FMT>
 __device__ __forceinline__ void nc_dsa_tc_gather_kv_128t_issue(
     nv_bfloat16* dst,
     const long long* slots,
     const void* __restrict__ pool,
     int tid) {
-  if constexpr (!IS_INT8) {
+  if constexpr (KV_FMT == 0) {
     const int r0 = tid >> 5;
     const int c8 = tid & 31;
     const nv_bfloat16* p_bf = reinterpret_cast<const nv_bfloat16*>(pool);
@@ -2852,36 +3577,38 @@ __device__ __forceinline__ void nc_dsa_tc_gather_kv_128t_issue(
     // 32 rows x 256 B = 8,192 B = 512 x 16 B -> 4 cp.async16 per thread (128t).
     const int r0 = tid >> 4;
     const int c16 = tid & 15;
-    const signed char* p_i8 = reinterpret_cast<const signed char*>(pool);
-    signed char* s_i8 = reinterpret_cast<signed char*>(dst) + 8192;
+    const signed char* p_b = reinterpret_cast<const signed char*>(pool);
+    signed char* s_b = reinterpret_cast<signed char*>(dst) + 8192;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int r = r0 + i * 8;
       const long long slot = slots[r];
       const bool ok = (slot >= 0LL);
-      const signed char* gp = ok ? (p_i8 + slot * 256LL + c16 * 16) : p_i8;
-      ptx_cp_async16_cg_zfill(s_i8 + r * 256 + c16 * 16, gp, ok);
+      const signed char* gp = ok ? (p_b + slot * 256LL + c16 * 16) : p_b;
+      ptx_cp_async16_cg_zfill(s_b + r * 256 + c16 * 16, gp, ok);
     }
     ptx_cp_commit();
   }
 }
 
-// Wait for staged KV tile; for Int8, preload sScale[32] once per tile and
+// Wait for staged KV tile; for Int8/FP8, preload scales once per tile and
 // unpack upper-half SMEM -> swizzled BF16 without aliasing corruption.
-template <bool IS_INT8>
+template <int KV_FMT>
 __device__ __forceinline__ void nc_dsa_tc_finish_kv_128t(
     nv_bfloat16* dst,
     const long long* slots,
-    const float* __restrict__ scales,
+    const void* __restrict__ scales,
     int tid) {
-  if constexpr (!IS_INT8) {
+  if constexpr (KV_FMT == 0) {
     ptx_cp_wait<0>();
     __syncthreads();
-  } else {
+  } else if constexpr (KV_FMT == 1) {
     __shared__ float sScale[32];
     if (tid < 32) {
       const long long slot = slots[tid];
-      sScale[tid] = (slot >= 0LL) ? __ldg(scales + slot) : 0.0f;
+      sScale[tid] = (slot >= 0LL)
+          ? __ldg(reinterpret_cast<const float*>(scales) + slot)
+          : 0.0f;
     }
     ptx_cp_wait<0>();
     __syncthreads();
@@ -2922,17 +3649,69 @@ __device__ __forceinline__ void nc_dsa_tc_finish_kv_128t(
       *reinterpret_cast<uint4*>(&dst[nc_swiz256(r, c8)]) = unpack_u4(hi_raw[i], sc);
     }
     __syncthreads();
+  } else {
+    __shared__ unsigned int sScaleBf2[32][2];
+    if (tid < 32) {
+      const long long slot = slots[tid];
+      if (slot >= 0LL) {
+        const unsigned short e01 = __ldg(reinterpret_cast<const unsigned short*>(
+            reinterpret_cast<const unsigned char*>(scales) + slot * 2LL));
+        sScaleBf2[tid][0] = nc_decode_ue8m0_bf16x2(static_cast<unsigned int>(e01 & 0xFFu));
+        sScaleBf2[tid][1] = nc_decode_ue8m0_bf16x2(static_cast<unsigned int>(e01 >> 8u));
+      } else {
+        sScaleBf2[tid][0] = 0u;
+        sScaleBf2[tid][1] = 0u;
+      }
+    }
+    ptx_cp_wait<0>();
+    __syncthreads();
+
+    const int r0 = tid >> 5;
+    const int c8 = tid & 31;
+    const int half = c8 >> 4;
+    const unsigned char* s_fp8 = reinterpret_cast<const unsigned char*>(dst) + 8192;
+    auto unpack_fp8_u4 = [](uint2 raw, unsigned int sc_bf2) -> uint4 {
+      uint4 u;
+      u.x = nc_e4m3x2_to_bf16x2_scaled(static_cast<unsigned short>(raw.x & 0xFFFFu), sc_bf2);
+      u.y = nc_e4m3x2_to_bf16x2_scaled(static_cast<unsigned short>(raw.x >> 16u),    sc_bf2);
+      u.z = nc_e4m3x2_to_bf16x2_scaled(static_cast<unsigned short>(raw.y & 0xFFFFu), sc_bf2);
+      u.w = nc_e4m3x2_to_bf16x2_scaled(static_cast<unsigned short>(raw.y >> 16u),    sc_bf2);
+      return u;
+    };
+    // Phase 1: unpack rows 0..15 into lower half [0..8191 B] (disjoint from s_fp8).
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = r0 + i * 4;
+      const unsigned int sc_bf2 = sScaleBf2[r][half];
+      const uint2 raw = *reinterpret_cast<const uint2*>(s_fp8 + r * 256 + c8 * 8);
+      *reinterpret_cast<uint4*>(&dst[nc_swiz256(r, c8)]) = unpack_fp8_u4(raw, sc_bf2);
+    }
+    // Phase 2: buffer rows 16..31 from s_fp8 into 8 regs before overwriting upper half.
+    uint2 hi_raw[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = 16 + r0 + i * 4;
+      hi_raw[i] = *reinterpret_cast<const uint2*>(s_fp8 + r * 256 + c8 * 8);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = 16 + r0 + i * 4;
+      const unsigned int sc_bf2 = sScaleBf2[r][half];
+      *reinterpret_cast<uint4*>(&dst[nc_swiz256(r, c8)]) = unpack_fp8_u4(hi_raw[i], sc_bf2);
+    }
+    __syncthreads();
   }
 }
 )cuda"
 R"cuda(
-template <bool IS_INT8, bool USE_SPARSE>
+template <int KV_FMT, bool USE_SPARSE>
 __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cuda(
     const nv_bfloat16* __restrict__ q_in,
     const void* __restrict__ key_cache,
     const void* __restrict__ value_cache,
-    const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales,
+    const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_seq_ids,
     const int* __restrict__ q_positions,
@@ -3106,14 +3885,14 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cud
   const int sm_col0 = sm_t * 4;
 
   if (k_base < s_end) {
-    nc_dsa_tc_gather_kv_128t_issue<IS_INT8>(sK, sSlots[cur], key_cache, tid);
+    nc_dsa_tc_gather_kv_128t_issue<KV_FMT>(sK, sSlots[cur], key_cache, tid);
   }
 
   while (k_base < s_end) {
-    nc_dsa_tc_finish_kv_128t<IS_INT8>(sK, sSlots[cur], k_scales, tid);
+    nc_dsa_tc_finish_kv_128t<KV_FMT>(sK, sSlots[cur], k_scales, tid);
 
     // Start V gather into sV (overlapped with QK MMA + Softmax).
-    nc_dsa_tc_gather_kv_128t_issue<IS_INT8>(sV, sSlots[cur], value_cache, tid);
+    nc_dsa_tc_gather_kv_128t_issue<KV_FMT>(sV, sSlots[cur], value_cache, tid);
 
     // QK MMA: warp w computes 16 x 8 slice [0..15, w*8 .. w*8+7].
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -3191,7 +3970,7 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cud
     p_u2.y = nc_pack_bf16x2(prob[2], prob[3]);
     *reinterpret_cast<uint2*>(&sP[p_idx]) = p_u2;
 
-    nc_dsa_tc_finish_kv_128t<IS_INT8>(sV, sSlots[cur], v_scales, tid);
+    nc_dsa_tc_finish_kv_128t<KV_FMT>(sV, sSlots[cur], v_scales, tid);
 
     // Rare hole-skip loop if next tile had no valid slots.
     while (next_kb < s_end && sAnyValid[nxt] == 0u) {
@@ -3205,7 +3984,7 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cud
 
     // Start next K gather into sK (overlapped with PV MMA!).
     if (next_kb < s_end) {
-      nc_dsa_tc_gather_kv_128t_issue<IS_INT8>(sK, sSlots[nxt], key_cache, tid);
+      nc_dsa_tc_gather_kv_128t_issue<KV_FMT>(sK, sSlots[nxt], key_cache, tid);
     }
 
     // Rescale accO and compute PV MMA: warp w computes 16 x 64 cols [w*64 .. w*64+63].
@@ -3315,7 +4094,7 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_sparse_tc_cud
 )cuda"
 R"cuda(
 // ============================================================================
-// Kernel 13: Prefill Dense Causal Tensor Core MQA (`m16n8k16`, BF16 & Int8)
+// Kernel 13: Prefill Dense Causal Tensor Core MQA (`m16n8k16`, BF16/Int8/FP8)
 //   BR = 64 (4 query tokens x 16-head slice), BC = 32, D = 256, 4 warps (128t).
 //   2-stage cp.async double-buffered sK + sV + sQ_hi + sSlots[2][32]
 //   (49,664 B dynamic SMEM -> 2 CTAs/SM on Ampere/Ada/Blackwell with 100% carveout).
@@ -3323,13 +4102,13 @@ R"cuda(
 //   Handles arbitrary H_q >= 1, arbitrary block_size >= 1, and mixed-seq fallback.
 // Grid: (ceil(Q / 4), ceil(H_q / 16), 1), Block: (128, 1, 1)
 // ============================================================================
-template <bool IS_INT8>
+template <int KV_FMT>
 __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_dense_tc_cuda(
     const nv_bfloat16* __restrict__ q_in,
     const void* __restrict__ key_cache,
     const void* __restrict__ value_cache,
-    const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales,
+    const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales,
     const int* __restrict__ block_tables,
     const int* __restrict__ q_seq_ids,
     const int* __restrict__ q_positions,
@@ -3426,7 +4205,7 @@ __global__ __launch_bounds__(128, 2) void nc_dsa_paged_mqa_prefill_dense_tc_cuda
             static_cast<int>(kp), sid, block_tables,
             block_size, b_shift, b_mask, num_pages, max_blocks, num_seqs);
         if (slot >= 0LL) {
-          nc_dsa_mqa_accum_key_2h<IS_INT8>(
+          nc_dsa_mqa_accum_key_2h<KV_FMT>(
               static_cast<unsigned long long>(slot), key_cache, value_cache,
               k_scales, v_scales, sm_scale, nh2, q_reg, kvreg,
               o_acc, max_sc, sum_ex, static_cast<unsigned int>(lane));
@@ -3514,7 +4293,7 @@ R"cuda(
   const unsigned int num_tiles = (max_num_keys + 31u) / 32u;
   resolve_dense_slots(0u, sSlots0);
   __syncthreads();
-  nc_dsa_tc_gather_kv_128t_issue<IS_INT8>(sK, sSlots0, key_cache, tid);
+  nc_dsa_tc_gather_kv_128t_issue<KV_FMT>(sK, sSlots0, key_cache, tid);
 
   float accO[32][4];
 #pragma unroll
@@ -3539,10 +4318,10 @@ R"cuda(
     long long* s_cur = ((tile & 1u) == 0u) ? sSlots0 : sSlots1;
     long long* s_nxt = ((tile & 1u) == 0u) ? sSlots1 : sSlots0;
 
-    nc_dsa_tc_finish_kv_128t<IS_INT8>(sK, s_cur, k_scales, tid);
+    nc_dsa_tc_finish_kv_128t<KV_FMT>(sK, s_cur, k_scales, tid);
 
     // Start V gather into sV (overlapped with QK MMA + Softmax).
-    nc_dsa_tc_gather_kv_128t_issue<IS_INT8>(sV, s_cur, value_cache, tid);
+    nc_dsa_tc_gather_kv_128t_issue<KV_FMT>(sV, s_cur, value_cache, tid);
 
     // Pre-resolve next tile's slots into s_nxt (published by V wait __syncthreads!).
     if (tile + 1u < num_tiles) {
@@ -3672,11 +4451,11 @@ R"cuda(
     m_row0 = new_m0;
     m_row1 = new_m1;
 
-    nc_dsa_tc_finish_kv_128t<IS_INT8>(sV, s_cur, v_scales, tid);
+    nc_dsa_tc_finish_kv_128t<KV_FMT>(sV, s_cur, v_scales, tid);
 
     // Start next K gather into sK (overlapped with PV MMA!).
     if (tile + 1u < num_tiles) {
-      nc_dsa_tc_gather_kv_128t_issue<IS_INT8>(sK, s_nxt, key_cache, tid);
+      nc_dsa_tc_gather_kv_128t_issue<KV_FMT>(sK, s_nxt, key_cache, tid);
     }
 
 #pragma unroll

@@ -1534,7 +1534,7 @@ export interface LoadModelOptions {
    * (qwen3_5 / MoE off Metal), fails the load; other model families reject
    * it.
    */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /**
    * Metal memory budget in bytes for `qwen3_5`, `qwen3_5_moe` and `qwen4_exp`
    * targets (`--max-memory`). It can only lower the automatic budget the

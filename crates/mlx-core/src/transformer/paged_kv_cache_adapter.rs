@@ -1459,6 +1459,9 @@ struct NativePoolArrays {
     /// The index plane of a pool that has one, as the last index store
     /// returned it.
     index: Option<MxArray>,
+    /// The UE8M0 index scale plane of an `Fp8E4M3Ue8m0` index pool, as the
+    /// last index store returned it.
+    index_scale: Option<MxArray>,
     dirty: bool,
     /// [`LayerKVPool::generation`] the views were built against. A grow
     /// swaps the pool's GPU buffers, so any consumer must rebuild when
@@ -6542,6 +6545,20 @@ impl PagedKVCacheAdapter {
             .map_err(|e| format!("index_pool_array: {e}"))
     }
 
+    /// The index scale plane of `layer_idx` as a fresh `uint8` view, `None` for
+    /// a pool without an index scale plane.
+    fn raw_index_scale_array(&self, layer_idx: u32) -> Result<Option<MxArray>, String> {
+        if self.layer_kv_pool.layout().index_rows == 0
+            || self.layer_kv_pool.index_dtype() != mlx_paged_attn::metal::MetalDtype::Fp8E4M3Ue8m0
+        {
+            return Ok(None);
+        }
+        let raw = self.layer_kv_pool.index_scale_array_raw(layer_idx)?;
+        MxArray::from_handle(raw, "index_scale_pool_array")
+            .map(Some)
+            .map_err(|e| format!("index_scale_pool_array: {e}"))
+    }
+
     fn native_pool_arrays_for_layer(&mut self, layer_idx: u32) -> Result<PoolLayerArrays, String> {
         let idx = layer_idx as usize;
         if idx >= self.layer_kv_pool.num_layers() {
@@ -6562,12 +6579,14 @@ impl PagedKVCacheAdapter {
             let value = self.raw_value_pool_array(layer_idx)?;
             let (k_scale, v_scale) = self.raw_scale_arrays(layer_idx)?;
             let index = self.raw_index_array(layer_idx)?;
+            let index_scale = self.raw_index_scale_array(layer_idx)?;
             self.native_pool_arrays[idx] = Some(NativePoolArrays {
                 key,
                 value,
                 k_scale,
                 v_scale,
                 index,
+                index_scale,
                 dirty: false,
                 generation: pool_generation,
             });
@@ -6599,9 +6618,12 @@ impl PagedKVCacheAdapter {
             ));
         }
         let generation = self.layer_kv_pool.generation();
-        let index = match self.native_pool_arrays[idx].take() {
-            Some(state) if state.generation == generation => state.index,
-            _ => self.raw_index_array(layer_idx)?,
+        let (index, index_scale) = match self.native_pool_arrays[idx].take() {
+            Some(state) if state.generation == generation => (state.index, state.index_scale),
+            _ => (
+                self.raw_index_array(layer_idx)?,
+                self.raw_index_scale_array(layer_idx)?,
+            ),
         };
         self.native_pool_arrays[idx] = Some(NativePoolArrays {
             key: arrays.key,
@@ -6609,6 +6631,7 @@ impl PagedKVCacheAdapter {
             k_scale: arrays.k_scale,
             v_scale: arrays.v_scale,
             index,
+            index_scale,
             dirty: true,
             generation,
         });
@@ -6738,6 +6761,9 @@ impl PagedKVCacheAdapter {
                 if let Some(idx_arr) = &state.index {
                     push_pending(idx_arr);
                 }
+                if let Some(idx_scale_arr) = &state.index_scale {
+                    push_pending(idx_scale_arr);
+                }
             }
         }
         (dirty_layers, arrays)
@@ -6843,6 +6869,7 @@ impl PagedKVCacheAdapter {
                 for arr in [&state.key, &state.value, &state.k_scale, &state.v_scale]
                     .into_iter()
                     .chain(state.index.iter())
+                    .chain(state.index_scale.iter())
                 {
                     if !arr.is_available() {
                         arrays.push(arr.clone());
@@ -6908,6 +6935,7 @@ impl PagedKVCacheAdapter {
                 && [&state.key, &state.value, &state.k_scale, &state.v_scale]
                     .into_iter()
                     .chain(state.index.iter())
+                    .chain(state.index_scale.iter())
                     .all(MxArray::is_available)
             {
                 state.dirty = false;
@@ -6951,10 +6979,13 @@ impl PagedKVCacheAdapter {
         if !state.dirty {
             return Ok(());
         }
-        let mut pending: Vec<MxArray> = Vec::with_capacity(4 + usize::from(state.index.is_some()));
+        let mut pending: Vec<MxArray> = Vec::with_capacity(
+            4 + usize::from(state.index.is_some()) + usize::from(state.index_scale.is_some()),
+        );
         for arr in [&state.key, &state.value, &state.k_scale, &state.v_scale]
             .into_iter()
             .chain(state.index.iter())
+            .chain(state.index_scale.iter())
         {
             if !arr.is_available() {
                 pending.push(arr.clone());
@@ -7013,6 +7044,7 @@ impl PagedKVCacheAdapter {
                     state.v_scale.clone(),
                 ];
                 arrays.extend(state.index.clone());
+                arrays.extend(state.index_scale.clone());
                 arrays
             }
             _ => Vec::new(),
@@ -7031,6 +7063,8 @@ impl PagedKVCacheAdapter {
                     && ready(&state.value)
                     && ready(&state.k_scale)
                     && ready(&state.v_scale)
+                    && state.index.as_ref().is_none_or(ready)
+                    && state.index_scale.as_ref().is_none_or(ready)
             }
             _ => true,
         }
@@ -7941,8 +7975,51 @@ impl PagedKVCacheAdapter {
         layer_idx: u32,
         written_index: MxArray,
     ) -> Result<(), String> {
-        if self.layer_kv_pool.layout().index_rows == 0 {
+        self.commit_native_index_write_with_scale(layer_idx, written_index, None)
+    }
+
+    /// Adopt the dependency-carrying index-plane array (and required UE8M0
+    /// index scale plane array for `Fp8E4M3Ue8m0` index pools) produced by a
+    /// fused native index write kernel.
+    pub fn commit_native_index_write_with_scale(
+        &mut self,
+        layer_idx: u32,
+        written_index: MxArray,
+        written_index_scale: Option<MxArray>,
+    ) -> Result<(), String> {
+        let layout = self.layer_kv_pool.layout();
+        if layout.index_rows == 0 {
             return Err("the pool has no index plane".to_string());
+        }
+        let has_index_scale =
+            self.layer_kv_pool.index_dtype() == mlx_paged_attn::metal::MetalDtype::Fp8E4M3Ue8m0;
+        if written_index_scale.is_some() && !has_index_scale {
+            return Err("the pool has no index scale plane".to_string());
+        }
+        if has_index_scale {
+            let scale = written_index_scale.as_ref().ok_or_else(|| {
+                "commit_native_index_write_with_scale requires an index scale array for Fp8E4M3Ue8m0 index pools"
+                    .to_string()
+            })?;
+            let dtype = scale.dtype().map_err(|e| e.to_string())?;
+            if dtype != DType::Uint8 {
+                return Err(format!(
+                    "commit_native_index_write_with_scale: expected Uint8 index scale array, got {dtype:?}"
+                ));
+            }
+            let expected_shape = [
+                self.layer_kv_pool.num_blocks() as i64,
+                i64::from(layout.index_rows),
+                i64::from(layout.index_dimension / 128),
+            ];
+            let got_shape = scale.shape().map_err(|e| e.to_string())?;
+            if got_shape.as_ref() != expected_shape.as_slice() {
+                return Err(format!(
+                    "commit_native_index_write_with_scale: index scale shape {:?} does not match pool {:?}",
+                    got_shape.as_ref(),
+                    expected_shape
+                ));
+            }
         }
         self.native_pool_arrays_for_layer(layer_idx)?;
         let idx = layer_idx as usize;
@@ -7950,6 +8027,9 @@ impl PagedKVCacheAdapter {
             .as_mut()
             .ok_or_else(|| "native pool arrays initialized above".to_string())?;
         state.index = Some(written_index);
+        if let Some(scale) = written_index_scale {
+            state.index_scale = Some(scale);
+        }
         state.dirty = true;
         Ok(())
     }
@@ -11850,7 +11930,8 @@ impl PagedKVCacheAdapter {
             mlx_paged_attn::metal::MetalDtype::Float32 => Some(DType::Float32),
             mlx_paged_attn::metal::MetalDtype::Int8
             | mlx_paged_attn::metal::MetalDtype::Nvfp4
-            | mlx_paged_attn::metal::MetalDtype::Fp8E4M3 => None,
+            | mlx_paged_attn::metal::MetalDtype::Fp8E4M3
+            | mlx_paged_attn::metal::MetalDtype::Fp8E4M3Ue8m0 => None,
         }
     }
 
@@ -12100,6 +12181,25 @@ impl PagedKVCacheAdapter {
         }
         self.raw_index_array(layer_idx)?
             .ok_or_else(|| "the pool has no index plane".to_string())
+    }
+
+    /// Wrap the index scale plane buffer for `layer_idx` (`[num_blocks,
+    /// index_rows, index_dim / 128]` `uint8`) as a zero-copy `MxArray` view,
+    /// returning the last native write's output while the pool generation
+    /// matches. Returns `Ok(None)` when the pool has no index scale plane.
+    pub fn index_scale_pool_array(&self, layer_idx: u32) -> Result<Option<MxArray>, String> {
+        if self.layer_kv_pool.layout().index_rows == 0
+            || self.layer_kv_pool.index_dtype() != mlx_paged_attn::metal::MetalDtype::Fp8E4M3Ue8m0
+        {
+            return Ok(None);
+        }
+        if let Some(Some(state)) = self.native_pool_arrays.get(layer_idx as usize)
+            && state.generation == self.layer_kv_pool.generation()
+            && let Some(index_scale) = state.index_scale.as_ref()
+        {
+            return Ok(Some(index_scale.clone()));
+        }
+        self.raw_index_scale_array(layer_idx)
     }
 
     /// The K and V scale planes of `layer_idx` for a `&self` reader, like
@@ -12466,6 +12566,7 @@ impl PagedKVCacheAdapter {
             k_scale,
             v_scale,
             index: None,
+            index_scale: None,
             dirty,
             generation,
         }));

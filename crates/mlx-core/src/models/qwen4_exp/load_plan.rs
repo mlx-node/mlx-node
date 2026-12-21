@@ -991,6 +991,7 @@ pub fn projected_initial_pool_resident_bytes(
             mlx_paged_attn::metal::MetalDtype::Nvfp4,
             mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
         ),
+        KvFormat::Fp8 => return 0,
     };
     let layout = mlx_paged_attn::PageLayout {
         values_token_major: true,

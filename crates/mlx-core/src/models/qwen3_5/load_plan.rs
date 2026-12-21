@@ -74,8 +74,9 @@ pub fn qwen35_pool_cache_dtype(
             "{label}: int8 pages need BF16 rows; this load computes in {compute:?}; load with \
              kvFormat 'bf16'"
         ))),
-        KvFormat::Nvfp4 => Err(Error::from_reason(format!(
-            "{label}: nvfp4 kvFormat is not supported for Qwen3.5; load with kvFormat 'int8' or 'bf16'"
+        KvFormat::Nvfp4 | KvFormat::Fp8 => Err(Error::from_reason(format!(
+            "{label}: {} kvFormat is not supported for Qwen3.5; load with kvFormat 'int8' or 'bf16'",
+            format.as_str()
         ))),
     }
 }
@@ -143,8 +144,9 @@ pub fn qwen35_no_pool_format(label: &str, format: KvFormat) -> Result<()> {
             "{label}: int8 K/V lives in the block-paged pool, which this load has none of (it \
              needs Metal or CUDA); load with kvFormat 'bf16'"
         ))),
-        KvFormat::Nvfp4 => Err(Error::from_reason(format!(
-            "{label}: nvfp4 kvFormat is not supported for Qwen3.5; load with kvFormat 'bf16'"
+        KvFormat::Nvfp4 | KvFormat::Fp8 => Err(Error::from_reason(format!(
+            "{label}: {} kvFormat is not supported for Qwen3.5; load with kvFormat 'bf16'",
+            format.as_str()
         ))),
     }
 }
