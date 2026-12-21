@@ -1142,8 +1142,15 @@ struct BlobReadDone {
     entry_id: EntryId,
     staging: Vec<u8>,
     anchor: Option<MuseStateAnchor>,
+    cancel: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-hooks"))]
     worker_thread: std::thread::ThreadId,
+}
+
+struct CompletedBlobRead {
+    entry_id: EntryId,
+    anchor: Option<MuseStateAnchor>,
+    cancel: Arc<AtomicBool>,
 }
 
 struct InFlightBlobRead {
@@ -1159,7 +1166,7 @@ struct AsyncBlobReader {
     worker: Option<std::thread::JoinHandle<()>>,
     next_read_id: u64,
     in_flight: Option<InFlightBlobRead>,
-    completed: Option<(u64, EntryId, Option<MuseStateAnchor>)>,
+    completed: HashMap<u64, CompletedBlobRead>,
     #[cfg(any(test, feature = "test-hooks"))]
     last_worker_thread: Option<std::thread::ThreadId>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1167,6 +1174,31 @@ struct AsyncBlobReader {
 }
 
 impl AsyncBlobReader {
+    fn prune_cancelled(&mut self) {
+        self.completed
+            .retain(|_, entry| !entry.cancel.load(Ordering::Acquire));
+    }
+
+    fn record_done(&mut self, done: BlobReadDone) -> Vec<u8> {
+        self.in_flight = None;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.last_worker_thread = Some(done.worker_thread);
+        }
+        self.prune_cancelled();
+        if !done.cancel.load(Ordering::Acquire) {
+            self.completed.insert(
+                done.read_id,
+                CompletedBlobRead {
+                    entry_id: done.entry_id,
+                    anchor: done.anchor,
+                    cancel: done.cancel,
+                },
+            );
+        }
+        done.staging
+    }
+
     fn spawn(tier: Arc<DiskTier>, geometry: MuseStateGeometry) -> std::io::Result<Self> {
         let (req_tx, req_rx) = mpsc::channel::<BlobReadRequest>();
         let (done_tx, done_rx) = mpsc::channel::<BlobReadDone>();
@@ -1214,6 +1246,7 @@ impl AsyncBlobReader {
                         entry_id: req.entry_id,
                         staging: req.staging,
                         anchor,
+                        cancel: req.cancel,
                         #[cfg(any(test, feature = "test-hooks"))]
                         worker_thread: std::thread::current().id(),
                     });
@@ -1228,7 +1261,7 @@ impl AsyncBlobReader {
             worker: Some(worker),
             next_read_id: 1,
             in_flight: None,
-            completed: None,
+            completed: HashMap::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             last_worker_thread: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1250,6 +1283,9 @@ impl Drop for AsyncBlobReader {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        while self.done_rx.try_recv().is_ok() {}
+        self.in_flight = None;
+        self.completed.clear();
     }
 }
 
@@ -1337,16 +1373,11 @@ impl MuseStateDisk {
         let Some(reader) = self.blob_reader.as_mut() else {
             return false;
         };
+        reader.prune_cancelled();
         let Ok(done) = reader.done_rx.try_recv() else {
             return false;
         };
-        self.engine.staging = Some(done.staging);
-        reader.in_flight = None;
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            reader.last_worker_thread = Some(done.worker_thread);
-        }
-        reader.completed = Some((done.read_id, done.entry_id, done.anchor));
+        self.engine.staging = Some(reader.record_done(done));
         true
     }
 
@@ -1437,7 +1468,9 @@ impl MuseStateDisk {
         let sent = reader.req_tx.as_ref().map(|tx| tx.send(req));
         match sent {
             Some(Ok(())) => {
-                reader.completed = None;
+                // Retain any uncollected completed results from earlier tickets
+                // until their owning tickets consume or cancel them; `decode_from`
+                // already copied them out of `staging`.
                 reader.in_flight = Some(InFlightBlobRead {
                     read_id,
                     cancel: Arc::clone(&cancel),
@@ -1466,29 +1499,37 @@ impl MuseStateDisk {
         {
             return None;
         }
-        if reader
-            .completed
-            .as_ref()
-            .is_some_and(|(completed_id, _, _)| *completed_id == read_id)
-        {
-            return reader.completed.take().map(|(_, _, anchor)| anchor);
+        if let Some(done) = reader.completed.remove(&read_id) {
+            return Some(done.anchor);
         }
-        // Read is neither in-flight nor stored as completed (already consumed or superseded).
+        // Read is neither in-flight nor stored as completed (already consumed or cancelled).
         Some(None)
     }
 
-    /// Take a completed off-thread anchor matching `entry_id` if one just landed.
-    fn take_completed_blob_read_for_entry(&mut self, entry_id: EntryId) -> Option<MuseStateAnchor> {
-        let reader = self.blob_reader.as_mut()?;
-        if reader
-            .completed
-            .as_ref()
-            .is_some_and(|(_, id, _)| *id == entry_id)
-        {
-            reader.completed.take().and_then(|(_, _, anchor)| anchor)
-        } else {
-            None
+    /// Cancel an in-flight read or drop any uncollected completed anchor for `read_id`.
+    pub fn cancel_blob_read(&mut self, read_id: u64) {
+        let _ = self.poll_async_blob_read();
+        if let Some(reader) = self.blob_reader.as_mut() {
+            if let Some(in_flight) = reader.in_flight.as_ref()
+                && in_flight.read_id == read_id
+            {
+                in_flight.cancel.store(true, Ordering::Release);
+            }
+            reader.completed.remove(&read_id);
+            reader.prune_cancelled();
         }
+    }
+
+    /// Clone a completed off-thread anchor matching `entry_id` without removing
+    /// the owning async ticket's uncollected entry.
+    fn clone_completed_blob_read_for_entry(&mut self, entry_id: EntryId) -> Option<MuseStateAnchor> {
+        let reader = self.blob_reader.as_mut()?;
+        reader.prune_cancelled();
+        reader.completed.values().find_map(|done| {
+            (done.entry_id == entry_id)
+                .then(|| done.anchor.as_ref().cloned())
+                .flatten()
+        })
     }
 
     /// Wait up to one bounded slice (<= 50ms, never past `deadline`) for an in-flight
@@ -1507,13 +1548,7 @@ impl MuseStateDisk {
         let timeout = (deadline - now).min(Duration::from_millis(50));
         match reader.done_rx.recv_timeout(timeout) {
             Ok(done) => {
-                self.engine.staging = Some(done.staging);
-                reader.in_flight = None;
-                #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    reader.last_worker_thread = Some(done.worker_thread);
-                }
-                reader.completed = Some((done.read_id, done.entry_id, done.anchor));
+                self.engine.staging = Some(reader.record_done(done));
                 true
             }
             Err(mpsc::RecvTimeoutError::Timeout) => true,
@@ -1524,15 +1559,16 @@ impl MuseStateDisk {
         }
     }
 
-    /// Cancel and drain any in-flight off-thread blob read up to `deadline` so `staging`
-    /// is returned to `self.engine.staging` before flushing or closing the tier.
+    /// Cancel and drain any in-flight off-thread blob read up to `deadline`, and clear
+    /// any uncollected completed results so `staging` and decoded anchors are reclaimed
+    /// before flushing or closing the tier.
     pub fn cancel_and_drain_blob_read(&mut self, deadline: Instant) -> bool {
         let _ = self.poll_async_blob_read();
         if let Some(reader) = self.blob_reader.as_mut() {
             if let Some(in_flight) = reader.in_flight.as_ref() {
                 in_flight.cancel.store(true, Ordering::Release);
             }
-            reader.completed = None;
+            reader.completed.clear();
         }
         while self.has_in_flight_blob_read() {
             if !self.wait_blob_read_slice(deadline) {
@@ -1540,9 +1576,14 @@ impl MuseStateDisk {
             }
         }
         if let Some(reader) = self.blob_reader.as_mut() {
-            reader.completed = None;
+            reader.completed.clear();
         }
         true
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn completed_blob_read_count(&self) -> usize {
+        self.blob_reader.as_ref().map_or(0, |r| r.completed.len())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -3125,9 +3166,7 @@ impl MuseStateStore {
         coordinator: &HybridKVCacheCoordinator,
         deadline: Instant,
     ) -> bool {
-        if let Some(disk) = self.disk.as_mut()
-            && disk.has_in_flight_blob_read()
-        {
+        if let Some(disk) = self.disk.as_mut() {
             let _ = disk.cancel_and_drain_blob_read(deadline);
         }
         let has_work = |this: &Self| {
@@ -3218,9 +3257,7 @@ impl MuseStateStore {
         coordinator: &HybridKVCacheCoordinator,
         deadline: Instant,
     ) -> bool {
-        if let Some(disk) = self.disk.as_mut()
-            && disk.has_in_flight_blob_read()
-        {
+        if let Some(disk) = self.disk.as_mut() {
             let _ = disk.cancel_and_drain_blob_read(deadline);
         }
         let persistent = self.disk.as_ref().is_some_and(|d| d.tier.persistent);
@@ -3347,7 +3384,7 @@ impl MuseStateStore {
                 if let Some(anchor) = self
                     .disk
                     .as_mut()
-                    .and_then(|d| d.take_completed_blob_read_for_entry(id))
+                    .and_then(|d| d.clone_completed_blob_read_for_entry(id))
                 {
                     return Some((self.finalize_loaded_ssd_anchor(id, anchor, true), true));
                 }
@@ -3509,7 +3546,7 @@ pub struct MuseRestore {
 
 impl Drop for MuseRestore {
     fn drop(&mut self) {
-        self.cancel_blob_read();
+        let _ = self.cancel_blob_read();
     }
 }
 
@@ -3549,11 +3586,18 @@ impl MuseRestore {
         kv_ready && blob_ready
     }
 
-    pub(crate) fn cancel_blob_read(&mut self) {
-        if let MuseBlobRestore::Reading { cancel, .. } = &self.blob {
+    pub(crate) fn cancel_blob_read(&mut self) -> Option<u64> {
+        let read_id = if let MuseBlobRestore::Reading {
+            read_id, cancel, ..
+        } = &self.blob
+        {
             cancel.store(true, Ordering::Release);
-        }
+            Some(*read_id)
+        } else {
+            None
+        };
         self.blob = MuseBlobRestore::NotNeeded;
+        read_id
     }
 
     pub(crate) fn take_ready_blob(&mut self) -> Option<(EntryId, usize, MuseStateAnchor)> {

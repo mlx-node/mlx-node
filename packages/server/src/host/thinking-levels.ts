@@ -24,6 +24,12 @@ export interface FamilyLevels {
 /** What a level sets on a Messages request; empty for the default level. */
 export type LevelSetting = Pick<ChatConfig, 'reasoningEffort' | 'thinkingTokenBudget'>;
 
+/** Minimal shape of a checkpoint's advertised `reasoning_efforts` entry (`ReasoningEffortOption`). */
+export interface CheckpointEffortOption {
+  readonly value: string;
+  readonly default?: boolean;
+}
+
 const LABELS: Record<ThinkingLevel, string> = { none: 'Off', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' };
 
 function isLevel(value: string): value is ThinkingLevel {
@@ -35,7 +41,7 @@ function isLevel(value: string): value is ThinkingLevel {
  * reasoning-effort protocol (`low` / `medium` / `high` / `xhigh` default, no
  * `none`), distinguishing it from Muse-Glimmer 1.0's always-on budget mode.
  */
-function isMuseGlimmer15Efforts(family: string, checkpointEfforts?: readonly { value: string }[]): boolean {
+function isMuseGlimmer15Efforts(family: string, checkpointEfforts?: readonly CheckpointEffortOption[]): boolean {
   return (
     family === 'muse_glimmer' &&
     checkpointEfforts !== undefined &&
@@ -51,7 +57,7 @@ function isMuseGlimmer15Efforts(family: string, checkpointEfforts?: readonly { v
  * `muse_glimmer`: 1.0 always-on budget vs 1.5 native 4-level without `none`), levels match that
  * checkpoint's protocol while keeping every advertised value within {@link THINKING_LEVELS}.
  */
-export function levelsFor(family: string, checkpointEfforts?: readonly { value: string }[]): FamilyLevels | null {
+export function levelsFor(family: string, checkpointEfforts?: readonly CheckpointEffortOption[]): FamilyLevels | null {
   if (isMuseGlimmer15Efforts(family, checkpointEfforts)) {
     return { levels: ['low', 'medium', 'high', 'max'], default: 'max' };
   }
@@ -77,7 +83,7 @@ export function levelsFor(family: string, checkpointEfforts?: readonly { value: 
  */
 export function reasoningEffortsFor(
   family: string,
-  checkpointEfforts?: readonly { value: string }[],
+  checkpointEfforts?: readonly CheckpointEffortOption[],
 ): ReasoningEffortRow[] | undefined {
   const levels = levelsFor(family, checkpointEfforts);
   if (levels === null) return undefined;
@@ -88,23 +94,40 @@ export function reasoningEffortsFor(
   }));
 }
 
-/** What `effort` sets on a Messages request of the family; `null` when the family does not list it. */
+/**
+ * What `effort` sets on a Messages request of the family; `null` when the family does not list it.
+ *
+ * When `thinkingLevels` is active for a family, both its `'default'` wire alias (e.g. `max` for
+ * Muse-Glimmer 1.5, `high` for Muse-Glimmer 1.0) and the checkpoint's native default effort
+ * (e.g. `xhigh` for Muse-Glimmer 1.5) return `{}` so omitted, wire-alias default, and
+ * native-default requests canonicalize identically before crash-quarantine fingerprinting and dispatch.
+ */
 export function thinkingFor(
   family: string,
   effort: string,
-  checkpointEfforts?: readonly { value: string }[],
+  checkpointEfforts?: readonly CheckpointEffortOption[],
 ): LevelSetting | null {
   if (isMuseGlimmer15Efforts(family, checkpointEfforts)) {
+    if (effort === 'max' || effort === 'xhigh') return {};
     if (!isLevel(effort) || effort === 'none') return null;
-    if (effort === 'max') return {};
     return { reasoningEffort: effort };
   }
   const row = familyTraitsFor(family)?.thinkingLevels;
-  const level = row !== undefined && isLevel(effort) ? row[effort] : undefined;
-  if (level === undefined) return null;
-  if (level === 'default') return {};
-  return {
-    ...(level.reasoningEffort !== undefined ? { reasoningEffort: level.reasoningEffort } : {}),
-    ...(level.thinkingTokenBudget !== undefined ? { thinkingTokenBudget: level.thinkingTokenBudget } : {}),
-  };
+  if (row === undefined) return null;
+  if (isLevel(effort)) {
+    const level = row[effort];
+    if (level === undefined) return null;
+    if (level === 'default') return {};
+    return {
+      ...(level.reasoningEffort !== undefined ? { reasoningEffort: level.reasoningEffort } : {}),
+      ...(level.thinkingTokenBudget !== undefined ? { thinkingTokenBudget: level.thinkingTokenBudget } : {}),
+    };
+  }
+  if (
+    Object.keys(row).length > 0 &&
+    checkpointEfforts?.some((option) => option.default === true && option.value === effort) === true
+  ) {
+    return {};
+  }
+  return null;
 }

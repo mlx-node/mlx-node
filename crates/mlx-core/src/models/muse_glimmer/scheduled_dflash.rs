@@ -14,6 +14,7 @@ use crate::models::muse_glimmer::dflash::DFlashContextCache;
 use crate::models::muse_glimmer::dflash2::{
     BatchedMuseDflash2Lane, MuseDflash2Context, MuseGlimmerTargetView, empty_proposal,
 };
+use crate::models::qwen3_5::dflash2::{DFlash2AppendRollback, DFlash2ContextCache};
 use crate::models::muse_glimmer::kv_cache::PagedWindowSlot;
 use crate::nn::rms_norm_unscaled;
 use crate::transformer::paged_kv_cache_adapter::{PagedRaggedRow, SeqId};
@@ -180,16 +181,19 @@ fn flush_commit_draft_arrays(
             res?;
         }
     }
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let _ = target;
 
     if arrays.is_empty() {
         return Ok(());
     }
+    let context = match target {
+        CommitDraftEvalTarget::Batch => "muse_scheduled_commit_batch",
+        CommitDraftEvalTarget::DraftWindow(_) => "muse_scheduled_commit_dw",
+        CommitDraftEvalTarget::DraftContext(_) => "muse_scheduled_commit_ctx",
+    };
     if async_overlap {
-        MxArray::async_eval_arrays_with_context(arrays, "muse_scheduled_commit")
+        MxArray::async_eval_arrays_with_context(arrays, context)
     } else {
-        MxArray::eval_arrays_with_context(arrays, "muse_scheduled_commit")
+        MxArray::eval_arrays_with_context(arrays, context)
     }
 }
 
@@ -892,7 +896,9 @@ impl MuseGlimmerInner {
         &mut self,
         rows: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
-        let mut results = self.commit_scheduled_rows(rows)?;
+        self.commit_flushed_dflash_seqs.clear();
+        let results = self.commit_scheduled_rows(rows)?;
+        let flushed_ctx = std::mem::take(&mut self.commit_flushed_dflash_seqs);
         if self.dflash2.is_some() {
             let async_overlap = scheduled_async_overlap_available();
             let active_spec = rows
@@ -911,7 +917,6 @@ impl MuseGlimmerInner {
             let defer_solo = async_overlap && active_spec == 1 && !any_err;
 
             struct EvalLane {
-                idx: usize,
                 seq_id: SeqId,
                 has_pending_dw: bool,
                 has_pending_ctx: bool,
@@ -919,7 +924,7 @@ impl MuseGlimmerInner {
 
             let mut candidate_lanes: Vec<EvalLane> = Vec::new();
             let mut arrays: Vec<&MxArray> = Vec::new();
-            for (idx, (row, res)) in rows.iter().zip(&results).enumerate() {
+            for (row, res) in rows.iter().zip(&results) {
                 if res.is_err() || row.keep == 0 {
                     continue;
                 }
@@ -935,13 +940,14 @@ impl MuseGlimmerInner {
                 }
                 let has_pending_dw = arrays[dw_start..].iter().any(|arr| !arr.is_available());
                 let ctx_start = arrays.len();
-                if let Some(state) = state {
+                if !flushed_ctx.contains(&row.seq_id)
+                    && let Some(state) = state
+                {
                     state.context.collect_arrays(&mut arrays);
                 }
                 let has_pending_ctx = arrays[ctx_start..].iter().any(|arr| !arr.is_available());
                 if has_pending_dw || has_pending_ctx {
                     candidate_lanes.push(EvalLane {
-                        idx,
                         seq_id: row.seq_id,
                         has_pending_dw,
                         has_pending_ctx,
@@ -956,9 +962,10 @@ impl MuseGlimmerInner {
                     CommitDraftEvalTarget::Batch,
                 )
             {
-                // Keep the single fast batched eval on the happy path; on failure, isolate
-                // per lane synchronously so a broken draft ring/window on one lane NEVER
-                // discards healthy peers' already-committed target KV results.
+                // Target KV commits ALREADY succeeded before draft state eval! Keep the
+                // single fast batched eval on the happy path; on failure, isolate per lane
+                // synchronously and invalidate ONLY failing draft state while preserving
+                // every lane's already-committed target KV `Ok(())` result.
                 tracing::warn!(
                     error = %batch_err,
                     lanes = candidate_lanes.len(),
@@ -1010,15 +1017,15 @@ impl MuseGlimmerInner {
                             tracing::warn!(
                                 seq_id = lane.seq_id,
                                 error = %err,
-                                "Muse-Glimmer draft-context commit eval failed; \
-                                 invalidating only failing lane's draft state"
+                                "Muse-Glimmer draft-context commit eval failed after target KV \
+                                 commit; invalidating only failing lane's draft state while \
+                                 preserving target commit"
                             );
                             self.scheduled_dflash_states.remove(&lane.seq_id);
                             self.dflash2_turn_contexts.remove(&lane.seq_id);
                             if let Some(rt) = self.paged.as_mut() {
                                 rt.invalidate_draft_window(lane.seq_id);
                             }
-                            results[lane.idx] = Err(err);
                         }
                     }
                 }
@@ -1313,57 +1320,212 @@ impl ScheduledDraftVerify for MuseGlimmerInner {
         }
 
         if !extracted.is_empty() {
-            let mut per_res: Vec<Result<Option<MxArray>>> = Vec::with_capacity(extracted.len());
+            let async_overlap = scheduled_async_overlap_available();
+            let mut captured_lanes: Vec<(SeqId, u32, Option<MxArray>)> =
+                Vec::with_capacity(extracted.len());
+            let mut discarded_seqs: Vec<SeqId> = Vec::new();
+
             if let Some(ref draft) = self.dflash2 {
-                for chunk in extracted.chunks_mut(MUSE_WAVE_LANES) {
+                let mut remaining = extracted;
+                while !remaining.is_empty() {
+                    let take = remaining.len().min(MUSE_WAVE_LANES);
+                    let tail = remaining.split_off(take);
+                    let chunk = std::mem::replace(&mut remaining, tail);
+
+                    let mut batch_chunk: Vec<ExtractedDflash2<'_>> =
+                        Vec::with_capacity(chunk.len());
+                    let mut rollbacks: Vec<DFlash2AppendRollback> =
+                        Vec::with_capacity(chunk.len());
+                    let mut solo_chunk: Vec<ExtractedDflash2<'_>> = Vec::new();
+
                     if chunk.len() == 1 {
-                        let e = &mut chunk[0];
-                        let res = match &mut e.state.context {
-                            ScheduledDraftContext::Dflash2(ctx) => {
-                                ctx.append_taps(draft, e.taps, &e.verify_tokens[..e.keep])
-                            }
-                            ScheduledDraftContext::Legacy(_) => Err(Error::from_reason(
-                                "Muse-Glimmer DFlash2 batch encountered legacy DFlash lane",
-                            )),
-                        };
-                        per_res.push(res);
+                        solo_chunk = chunk;
                     } else {
+                        for e in chunk {
+                            let snap = match &e.state.context {
+                                ScheduledDraftContext::Dflash2(ctx) => {
+                                    ctx.snapshot_for_append_lazy(e.keep)
+                                }
+                                ScheduledDraftContext::Legacy(_) => Err(Error::from_reason(
+                                    "Muse-Glimmer DFlash2 batch encountered legacy DFlash lane",
+                                )),
+                            };
+                            match snap {
+                                Ok(rb) => {
+                                    batch_chunk.push(e);
+                                    rollbacks.push(rb);
+                                }
+                                Err(_) => solo_chunk.push(e),
+                            }
+                        }
+                        if batch_chunk.len() == 1 {
+                            rollbacks.clear();
+                            solo_chunk.append(&mut batch_chunk);
+                        } else if batch_chunk.len() >= 2 {
+                            let rb_refs: Vec<&DFlash2AppendRollback> = rollbacks.iter().collect();
+                            if DFlash2ContextCache::materialize_append_rollbacks(
+                                &rb_refs,
+                                "dflash2::snapshot_for_append_batch",
+                            )
+                            .is_err()
+                            {
+                                rollbacks.clear();
+                                solo_chunk.append(&mut batch_chunk);
+                            }
+                        }
+                    }
+
+                    let run_solo_append = |e: &mut ExtractedDflash2<'_>| -> Result<Option<MxArray>> {
+                        let fused_opt = match &mut e.state.context {
+                            ScheduledDraftContext::Dflash2(ctx) => {
+                                ctx.append_taps(draft, e.taps, &e.verify_tokens[..e.keep])?
+                            }
+                            ScheduledDraftContext::Legacy(_) => {
+                                return Err(Error::from_reason(
+                                    "Muse-Glimmer DFlash2 batch encountered legacy DFlash lane",
+                                ));
+                            }
+                        };
+                        let mut solo_arrays: Vec<&MxArray> = Vec::new();
+                        e.state.context.collect_arrays(&mut solo_arrays);
+                        solo_arrays.retain(|arr| !arr.is_available());
+                        if !solo_arrays.is_empty() {
+                            flush_commit_draft_arrays(
+                                &solo_arrays,
+                                false,
+                                CommitDraftEvalTarget::DraftContext(e.seq),
+                            )?;
+                        }
+                        Ok(fused_opt)
+                    };
+
+                    for mut e in solo_chunk {
+                        match run_solo_append(&mut e) {
+                            Ok(fused_opt) => {
+                                self.scheduled_dflash_states.insert(e.seq, e.state);
+                                self.commit_flushed_dflash_seqs.insert(e.seq);
+                                results[e.orig_idx] = Some(Ok(()));
+                                captured_lanes.push((e.seq, e.prev_pos, fused_opt));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    seq_id = e.seq,
+                                    error = %err,
+                                    "Muse-Glimmer solo draft-context append/eval failed after \
+                                     target KV commit; invalidating draft state while preserving \
+                                     target commit"
+                                );
+                                self.dflash2_turn_contexts.remove(&e.seq);
+                                discarded_seqs.push(e.seq);
+                                results[e.orig_idx] = Some(Ok(()));
+                            }
+                        }
+                    }
+
+                    if batch_chunk.is_empty() {
+                        continue;
+                    }
+
+                    let per_res = {
                         let mut call_args: Vec<(&mut MuseDflash2Context, &[MxArray], &[u32])> =
-                            Vec::with_capacity(chunk.len());
-                        for e in chunk.iter_mut() {
+                            Vec::with_capacity(batch_chunk.len());
+                        for e in batch_chunk.iter_mut() {
                             if let ScheduledDraftContext::Dflash2(ctx) = &mut e.state.context {
                                 call_args.push((ctx, e.taps, &e.verify_tokens[..e.keep]));
                             }
                         }
-                        per_res.extend(MuseDflash2Context::append_taps_batched(
-                            draft,
-                            &mut call_args,
-                        ));
+                        MuseDflash2Context::append_taps_batched(draft, &mut call_args)
+                    };
+
+                    let all_built_ok = per_res.len() == batch_chunk.len()
+                        && per_res.iter().all(Result::is_ok);
+                    let batch_flush_res = if all_built_ok {
+                        let mut batch_arrays: Vec<&MxArray> = Vec::new();
+                        for e in &batch_chunk {
+                            e.state.context.collect_arrays(&mut batch_arrays);
+                        }
+                        batch_arrays.retain(|arr| !arr.is_available());
+                        if batch_arrays.is_empty() {
+                            Ok(())
+                        } else {
+                            flush_commit_draft_arrays(
+                                &batch_arrays,
+                                async_overlap,
+                                CommitDraftEvalTarget::Batch,
+                            )
+                        }
+                    } else {
+                        Err(Error::from_reason(
+                            "Muse-Glimmer batched DFlash2 append had per-lane build failure",
+                        ))
+                    };
+
+                    match batch_flush_res {
+                        Ok(()) => {
+                            drop(rollbacks);
+                            for (e, res) in batch_chunk.into_iter().zip(per_res) {
+                                if let Ok(fused_opt) = res {
+                                    self.scheduled_dflash_states.insert(e.seq, e.state);
+                                    self.commit_flushed_dflash_seqs.insert(e.seq);
+                                    results[e.orig_idx] = Some(Ok(()));
+                                    captured_lanes.push((e.seq, e.prev_pos, fused_opt));
+                                }
+                            }
+                        }
+                        Err(batch_err) => {
+                            // Never re-evaluate ring arrays produced by the failed shared
+                            // batched `fuse_context` / `project_context_batched` graph:
+                            // roll every lane back to its pre-append handles/slots and
+                            // rebuild each lane with a completely independent solo graph.
+                            tracing::warn!(
+                                error = %batch_err,
+                                lanes = batch_chunk.len(),
+                                "Muse-Glimmer batched draft append/eval failed; rolling back \
+                                 shared graph and rebuilding per lane independently"
+                            );
+                            drop(per_res);
+                            for (mut e, rollback) in batch_chunk.into_iter().zip(rollbacks) {
+                                let rb_res = match &mut e.state.context {
+                                    ScheduledDraftContext::Dflash2(ctx) => {
+                                        ctx.restore_append_rollback(rollback)
+                                    }
+                                    ScheduledDraftContext::Legacy(_) => Err(Error::from_reason(
+                                        "Muse-Glimmer DFlash2 batch encountered legacy DFlash lane",
+                                    )),
+                                };
+                                let lane_res = rb_res.and_then(|()| run_solo_append(&mut e));
+                                match lane_res {
+                                    Ok(fused_opt) => {
+                                        self.scheduled_dflash_states.insert(e.seq, e.state);
+                                        self.commit_flushed_dflash_seqs.insert(e.seq);
+                                        results[e.orig_idx] = Some(Ok(()));
+                                        captured_lanes.push((e.seq, e.prev_pos, fused_opt));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            seq_id = e.seq,
+                                            error = %err,
+                                            "Muse-Glimmer draft rollback/solo rebuild failed after \
+                                             target KV commit; invalidating draft state while \
+                                             preserving target commit"
+                                        );
+                                        self.dflash2_turn_contexts.remove(&e.seq);
+                                        discarded_seqs.push(e.seq);
+                                        results[e.orig_idx] = Some(Ok(()));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } else {
-                for _ in 0..extracted.len() {
-                    per_res.push(Err(Error::from_reason("DFlash2 is not loaded")));
+                for e in extracted {
+                    self.dflash2_turn_contexts.remove(&e.seq);
+                    discarded_seqs.push(e.seq);
+                    results[e.orig_idx] = Some(Err(Error::from_reason("DFlash2 is not loaded")));
                 }
             }
 
-            let mut captured_lanes: Vec<(SeqId, u32, Option<MxArray>)> =
-                Vec::with_capacity(extracted.len());
-            let mut discarded_seqs = Vec::new();
-            for (e, res) in extracted.into_iter().zip(per_res) {
-                match res {
-                    Ok(fused_opt) => {
-                        self.scheduled_dflash_states.insert(e.seq, e.state);
-                        results[e.orig_idx] = Some(Ok(()));
-                        captured_lanes.push((e.seq, e.prev_pos, fused_opt));
-                    }
-                    Err(err) => {
-                        self.dflash2_turn_contexts.remove(&e.seq);
-                        discarded_seqs.push(e.seq);
-                        results[e.orig_idx] = Some(Err(err));
-                    }
-                }
-            }
             if !discarded_seqs.is_empty()
                 && let Some(rt) = self.paged.as_mut()
             {

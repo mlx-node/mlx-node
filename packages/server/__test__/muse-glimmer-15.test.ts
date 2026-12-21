@@ -355,11 +355,14 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     expect(thinkingFor('muse_glimmer', 'medium', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({ reasoningEffort: 'medium' });
     expect(thinkingFor('muse_glimmer', 'high', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({ reasoningEffort: 'high' });
     expect(thinkingFor('muse_glimmer', 'max', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({});
+    expect(thinkingFor('muse_glimmer', 'xhigh', MUSE_15_CHECKPOINT_EFFORTS)).toEqual({});
     expect(thinkingFor('muse_glimmer', 'none', MUSE_15_CHECKPOINT_EFFORTS)).toBeNull();
 
     // Muse-Glimmer 1.0 (absent or 1.0 checkpoint efforts) keeps 256-token low budget and default high.
     expect(levelsFor('muse_glimmer')).toEqual({ levels: ['low', 'high'], default: 'high' });
     expect(levelsFor('muse_glimmer', MUSE_10_CHECKPOINT_EFFORTS)).toEqual({ levels: ['low', 'high'], default: 'high' });
+    expect(thinkingFor('muse_glimmer', 'high', MUSE_10_CHECKPOINT_EFFORTS)).toEqual({});
+    expect(thinkingFor('muse_glimmer', 'xhigh', MUSE_10_CHECKPOINT_EFFORTS)).toBeNull();
     expect(thinkingFor('muse_glimmer', 'low', MUSE_10_CHECKPOINT_EFFORTS)).toEqual({
       reasoningEffort: 'low',
       thinkingTokenBudget: 256,
@@ -474,6 +477,24 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     );
     expect(configs15.at(-1)?.reasoningEffort).toBeUndefined();
 
+    const xhighRes = createMockRes();
+    await handleCreateMessage(
+      xhighRes.res,
+      {
+        model: 'muse-15',
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 32,
+        extra_body: { reasoning_effort: 'xhigh' },
+      },
+      registry,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      hostWithLevels,
+    );
+    expect(configs15.at(-1)?.reasoningEffort).toBeUndefined();
+
     // Muse-Glimmer 1.0 keeps its 256-token cap on low under both host and hostWithLevels.
     for (const server of [host, hostWithLevels]) {
       const { res } = createMockRes();
@@ -577,22 +598,32 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
       return seenFingerprints[0]!;
     };
 
-    // Muse-Glimmer 1.5: `max` and omitted share one fingerprint; `high` is distinct!
+    // Muse-Glimmer 1.5: omitted, `max` (wire alias), and `xhigh` (native default) share one fingerprint;
+    // `high`, `medium`, `low`, and explicit thinking budgets stay distinct.
     const fp15Omitted = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4');
     const fp15Max = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'max' });
+    const fp15Xhigh = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'xhigh' });
     const fp15High = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'high' });
+    const fp15Medium = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'medium' });
     const fp15Low = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'low' });
     const fp15LowBudget256 = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', {
       reasoning_effort: 'low',
       thinking_budget: 256,
     });
+    const fp15XhighBudget256 = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', {
+      reasoning_effort: 'xhigh',
+      thinking_budget: 256,
+    });
     expect(fp15Max).toBe(fp15Omitted);
+    expect(fp15Xhigh).toBe(fp15Omitted);
     expect(fp15High).not.toBe(fp15Omitted);
+    expect(fp15Medium).not.toBe(fp15Omitted);
     expect(fp15Low).not.toBe(fp15Omitted);
     expect(fp15Low).not.toBe(fp15LowBudget256);
+    expect(fp15XhighBudget256).not.toBe(fp15Omitted);
 
     // Verify pre-load quarantine refusal BEFORE resolveModel runs (unloaded registry after crash restart):
-    // Quarantining omitted refuses `max` (before load) while allowing `high` to reach resolveModel.
+    // Quarantining omitted refuses BOTH `max` and native `xhigh` (before load) while allowing `high` to reach resolveModel.
     const emptyRegistry = new ModelRegistry();
     const resolveCalls: string[] = [];
     const unloadedHandler = createHandler(emptyRegistry, {
@@ -620,6 +651,48 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     expect(maxRefused.getBody()).toContain(QUARANTINE_MESSAGE);
     expect(resolveCalls).toEqual([]);
 
+    const xhighRefused = createMockRes();
+    await unloadedHandler(
+      makePostReq({
+        model: 'Muse-Glimmer-1.5-30B-INT4',
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 32,
+        extra_body: { reasoning_effort: 'xhigh' },
+      }),
+      xhighRefused.res,
+    );
+    expect(xhighRefused.getStatus()).toBe(400);
+    expect(xhighRefused.getBody()).toContain(QUARANTINE_MESSAGE);
+    expect(resolveCalls).toEqual([]);
+
+    // Symmetric cross-quarantine: quarantining native `xhigh` refuses omitted and `max` before load.
+    const xhighQuarantineResolveCalls: string[] = [];
+    const xhighQuarantinedHandler = createHandler(emptyRegistry, {
+      store: null,
+      listModels: () => listedModels,
+      thinkingLevels: true,
+      thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
+      turnJournal: new TurnJournal({ dir: journalDir, quarantined: new Set([fp15Xhigh]) }),
+      resolveModel: async (name) => {
+        xhighQuarantineResolveCalls.push(name);
+      },
+    });
+    for (const extraBody of [undefined, { reasoning_effort: 'max' }]) {
+      const refused = createMockRes();
+      await xhighQuarantinedHandler(
+        makePostReq({
+          model: 'Muse-Glimmer-1.5-30B-INT4',
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 32,
+          ...(extraBody !== undefined ? { extra_body: extraBody } : {}),
+        }),
+        refused.res,
+      );
+      expect(refused.getStatus()).toBe(400);
+      expect(refused.getBody()).toContain(QUARANTINE_MESSAGE);
+    }
+    expect(xhighQuarantineResolveCalls).toEqual([]);
+
     const highAllowed = createMockRes();
     await unloadedHandler(
       makePostReq({
@@ -633,12 +706,14 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
     expect(highAllowed.getStatus()).toBe(404); // Passed quarantine preflight, called resolveModel, then 404 (stub).
     expect(resolveCalls).toEqual(['Muse-Glimmer-1.5-30B-INT4']);
 
-    // Muse-Glimmer 1.0 behavior stays preserved: `high` and omitted share one fingerprint; `max` is distinct.
+    // Muse-Glimmer 1.0 behavior stays preserved: `high` and omitted share one fingerprint; `max` and `xhigh` are distinct.
     const fp10Omitted = await captureFingerprint('Muse-Glimmer-30B');
     const fp10High = await captureFingerprint('Muse-Glimmer-30B', { reasoning_effort: 'high' });
     const fp10Max = await captureFingerprint('Muse-Glimmer-30B', { reasoning_effort: 'max' });
+    const fp10Xhigh = await captureFingerprint('Muse-Glimmer-30B', { reasoning_effort: 'xhigh' });
     expect(fp10High).toBe(fp10Omitted);
     expect(fp10Max).not.toBe(fp10Omitted);
+    expect(fp10Xhigh).not.toBe(fp10Omitted);
   });
 
   it('routes auto-discovered Muse-Glimmer 1.5 -assistant companions through autoDraftModelPath in createInferenceHost', async () => {

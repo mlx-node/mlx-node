@@ -286,6 +286,8 @@ bool mlx_paged_prefill_attention_forward_with_window(
 
 bool mlx_paged_prefill_mpp_builds() { return false; }
 
+bool mlx_paged_prefill_swa_supported() { return false; }
+
 bool mlx_inkling2_paged_attention_forward(
     mlx_array*,
     mlx_array*,

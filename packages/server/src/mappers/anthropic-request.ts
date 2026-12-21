@@ -3,7 +3,7 @@
 import type { ChatConfig, ChatMessage, PrefixBreakpointHint, ToolDefinition } from '@mlx-node/core';
 
 import { decodeBase64Strict, isAllowedImageMediaType, MAX_REQUEST_IMAGES } from '../base64.js';
-import { thinkingFor } from '../host/thinking-levels.js';
+import { thinkingFor, type CheckpointEffortOption } from '../host/thinking-levels.js';
 import { MAX_STOP_SEQUENCE_CHARACTERS, MAX_STOP_SEQUENCES } from '../stop-sequence-buffer.js';
 import type {
   AnthropicContentBlock,
@@ -184,7 +184,7 @@ function mapTool(tool: AnthropicToolDefinition): ToolDefinition {
 export function mapAnthropicRequest(
   req: AnthropicMessagesRequest | AnthropicCountTokensRequest,
   levelsFamily?: string,
-  checkpointEfforts?: readonly { value: string }[],
+  checkpointEfforts?: readonly CheckpointEffortOption[],
 ): MappedAnthropicRequest {
   // Enforce the 64-image request cap before decoding any base64 payload, naming
   // the oldest image block path (Splash `dialects/anthropic.py` parity).

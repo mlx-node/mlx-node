@@ -2816,21 +2816,23 @@ MTL::ComputePipelineState* paged_prefill_pipeline(
 }
 
 int64_t build_paged_prefill_attention_pipelines(mlx::core::metal::Device& device) {
-  if (!metallib_has_prefill_swa_abi(device)) {
-    throw PrebuiltKernelMissing(
-        "[paged_prefill] Loaded paged_attn.metallib lacks the sliding-window "
-        "prefill ABI (missing paged_prefill_attention_swa_abi_v1); rebuild it "
-        "with `yarn build:native`.");
-  }
   // Splash KernelCalibration: only Apple10 and later score INT8 queries
   // (Apple9's matrix operations share the FP32 pipe), so no other family
   // builds the q8q entries or the decode's query codes.
+  // Do NOT fail the base full-attention pipeline probe on a stale metallib
+  // lacking `paged_prefill_attention_swa_abi_v1`: sliding-window support is
+  // probed separately via `mlx_paged_prefill_swa_supported()` and validated
+  // per call when `sliding_window > 0`.
   const bool int8_queries = paged_prefill_int8_queries_supported(device);
+  const bool has_swa_abi = metallib_has_prefill_swa_abi(device);
   int64_t built = 0;
   for (const auto& name : paged_prefill_attention_kernel_names()) {
     if (!int8_queries &&
         (name.find("_q8q_") != std::string::npos ||
          name.find("_query_codes_") != std::string::npos)) {
+      continue;
+    }
+    if (!has_swa_abi && name == "paged_prefill_attention_swa_abi_v1") {
       continue;
     }
     paged_prefill_pipeline(device, name);
@@ -4096,6 +4098,18 @@ extern "C" bool mlx_paged_prefill_mpp_builds() {
     }
     fast::paged::build_paged_prefill_attention_pipelines(metal::device(Device::gpu));
     return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+extern "C" bool mlx_paged_prefill_swa_supported() {
+  using namespace mlx::core;
+  try {
+    if (!metal::is_available()) {
+      return false;
+    }
+    return fast::paged::metallib_has_prefill_swa_abi(metal::device(Device::gpu));
   } catch (const std::exception&) {
     return false;
   }

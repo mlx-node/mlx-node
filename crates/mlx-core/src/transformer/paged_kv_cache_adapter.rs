@@ -9131,12 +9131,33 @@ impl PagedKVCacheAdapter {
         self.portable_prefill_forced = true;
     }
 
-    fn portable_prefill(&self) -> bool {
+    /// Whether this adapter's in-place GPU paged-prefill path is supported on
+    /// the active device/metallib (`sliding_window == 0` requires only the base
+    /// full-attention pipelines; `sliding_window > 0` also requires the SWA
+    /// prefill ABI).
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn paged_prefill_attention_supported(&self) -> bool {
+        self.paged_prefill_attention_supported_inner()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn paged_prefill_attention_supported(&self) -> bool {
+        self.paged_prefill_attention_supported_inner()
+    }
+
+    fn paged_prefill_attention_supported_inner(&self) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.portable_prefill_forced {
-            return true;
+            return false;
         }
-        !device_prefill_mpp_builds()
+        device_prefill_mpp_builds()
+            && (self.sliding_window == 0
+                || unsafe { mlx_sys::mlx_paged_prefill_swa_supported() })
+    }
+
+    fn portable_prefill(&self) -> bool {
+        !self.paged_prefill_attention_supported_inner()
     }
 
     /// The varlen dispatch tiles only an int8 pool's rows; a bf16 pool's rows

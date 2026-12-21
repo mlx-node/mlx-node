@@ -81,6 +81,7 @@ import {
   sendAnthropicOverloaded,
   sendAnthropicRateLimit,
 } from '../errors.js';
+import type { CheckpointEffortOption } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import {
   acquireChatModelUse,
@@ -234,7 +235,7 @@ export interface ServerThinking {
   cycleGuard?: boolean;
   endText?: string;
   levelsFamily?: (model: string) => string | undefined;
-  levelsCheckpointEfforts?: (model: string) => readonly { value: string }[] | undefined;
+  levelsCheckpointEfforts?: (model: string) => readonly CheckpointEffortOption[] | undefined;
 }
 
 /**
@@ -1416,8 +1417,8 @@ export async function handleCreateMessage(
   // Pre-load quarantine fingerprint stays independent of whether the target
   // model is already loaded (retries after a crash must match before load),
   // using the same checkpoint-aware thinking-level normalization as dispatch
-  // (e.g. Muse-Glimmer 1.5 `max` → default while `high` remains distinct) while
-  // distinguishing client-supplied budgets from host-injected defaults so
+  // (e.g. Muse-Glimmer 1.5 `max` and native `xhigh` → default while `high` remains
+  // distinct) while distinguishing client-supplied budgets from host-injected defaults so
   // `low` (no explicit budget → 256 on LFM2 / Muse 1.0) and explicit
   // `budget_tokens: 12000` do not collide in quarantine.
   const preflightThinking = applyServerThinking(baseMappedConfig, serverThinking);

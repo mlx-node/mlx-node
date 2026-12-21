@@ -1417,4 +1417,228 @@ mod state_disk_breakpoint_tests {
         drop(restarted);
         let _ = std::fs::remove_dir_all(&work);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn async_blob_reader_preserves_uncollected_result_when_second_ticket_starts() {
+        use std::sync::{Arc, Barrier};
+        use mlx_core::models::muse_glimmer::model::MuseGlimmerInner;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::transformer::paged_kv_cache_adapter::RestoreUploadBudget;
+
+        let Some(mut inner) = seeded_inner(2034) else {
+            return;
+        };
+        let _guard = CheckpointIntervalGuard::set(Some(24));
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-async-blob-two-ticket-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&work);
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        // Seed two distinct prompts A and B to persistent StateDisk so both have
+        // distinct cold SWA+Global KV anchors after restart.
+        let prompt_a: Vec<u32> = (1..=43).map(|t| (t % 60) as u32 + 1).collect();
+        let prompt_b: Vec<u32> = (1..=43).map(|t| ((t * 3 + 7) % 60) as u32 + 1).collect();
+        let mut cold_vecs = Vec::with_capacity(2);
+        for (seq, prompt) in [(10u32, &prompt_a), (11u32, &prompt_b)] {
+            inner.set_seq_prefix_breakpoints(seq, prompt.len() as u32, &[19]);
+            let prefix = match inner
+                .prepare_scheduled_prefix(seq, prompt, &[], true, 0, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(p) => p,
+                ScheduledPrefixAdmission::Waiting { .. } => {
+                    panic!("cold prompt seq {seq} must admit Ready")
+                }
+            };
+            inner.activate_paged_seq(seq).unwrap();
+            let logits = inner
+                .run_scheduled_prefill_slice(
+                    seq,
+                    prompt,
+                    &prefix,
+                    0,
+                    prompt.len(),
+                    Stream::default(DeviceType::Gpu),
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+            logits.eval();
+            cold_vecs.push(logits.to_float32().unwrap());
+            inner.scheduled_turn_closed(seq);
+        }
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        // Restart fresh: both prompts' anchors are disk-only on SSD.
+        let mut restarted = seeded_inner(2034).unwrap();
+        let adopted = restarted
+            .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+            .unwrap();
+        assert!(adopted >= 2);
+
+        // Start ticket A gated on `gate_a`, then park ticket B behind staging contention.
+        let gate_a = Arc::new(Barrier::new(2));
+        restarted.set_next_async_blob_read_gate_for_test(Arc::clone(&gate_a));
+        let mut restore_a = match restarted
+            .prepare_contended_prefix(30, &prompt_a, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("ticket A must park in Waiting"),
+        };
+        let mut restore_b = match restarted
+            .prepare_contended_prefix(31, &prompt_b, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("ticket B must park in Waiting"),
+        };
+        assert!(!restarted.state_disk_staging_free_for_test());
+
+        // Release read A on the worker, then poll ONLY ticket B (NEVER polling ticket A yet!)
+        // so ticket B reclaims staging, starts read B while A's decoded result is still
+        // uncollected, and completes + lands ticket B first.
+        gate_a.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_b) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ticket B to start and land before ticket A was polled"
+            );
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(31, &mut restore_b, &mut budget, &prompt_b, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            restarted.completed_async_blob_read_count_for_test(),
+            1,
+            "ticket A's decoded anchor must remain retained after ticket B started and landed"
+        );
+        let landed_b = restarted
+            .land_scheduled_restore(31, &mut restore_b, &prompt_b, &[], false)
+            .unwrap()
+            .expect("ticket B must land cleanly");
+        assert_eq!(landed_b.prefix.effective_cached_prefix_len(), 40);
+        restarted.activate_paged_seq(31).unwrap();
+        let logits_b = restarted
+            .run_scheduled_prefill_slice(
+                31,
+                &prompt_b,
+                &landed_b.prefix,
+                40,
+                prompt_b.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        logits_b.eval();
+        let err_b = cold_vecs[1]
+            .iter()
+            .zip(logits_b.to_float32().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            err_b < 5e-2,
+            "ticket B restored logits diverged from cold prompt B: max_err={err_b}"
+        );
+        restarted.scheduled_turn_closed(31);
+
+        // Now poll and land ticket A: its previously completed anchor must NOT have been
+        // discarded when ticket B reclaimed staging and started read B!
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_a) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ticket A to collect its retained anchor"
+            );
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(30, &mut restore_a, &mut budget, &prompt_a, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let landed_a = restarted
+            .land_scheduled_restore(30, &mut restore_a, &prompt_a, &[], false)
+            .unwrap()
+            .expect("ticket A must land cleanly using its retained anchor");
+        assert_eq!(landed_a.prefix.effective_cached_prefix_len(), 40);
+        assert_eq!(restarted.completed_async_blob_read_count_for_test(), 0);
+        let counters = restarted.state_disk_counters_for_test();
+        assert_eq!(
+            counters.sync_blob_reads, 0,
+            "neither ticket A nor ticket B may fall back to synchronous model-thread blob reads"
+        );
+        assert_eq!(counters.async_blob_reads, 2);
+
+        restarted.activate_paged_seq(30).unwrap();
+        let logits_a = restarted
+            .run_scheduled_prefill_slice(
+                30,
+                &prompt_a,
+                &landed_a.prefix,
+                40,
+                prompt_a.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        logits_a.eval();
+        let err_a = cold_vecs[0]
+            .iter()
+            .zip(logits_a.to_float32().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            err_a < 5e-2,
+            "ticket A restored logits diverged from cold prompt A: max_err={err_a}"
+        );
+        restarted.scheduled_turn_closed(30);
+
+        // Dropping an uncollected completed ticket must prune its retained anchor on the next poll.
+        let restore_c = match restarted
+            .prepare_contended_prefix(32, &prompt_a, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("ticket C must park in Waiting"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !restarted.state_disk_staging_free_for_test() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ticket C blob read to finish"
+            );
+            let _ = restarted.poll_state_disk_offload_for_test();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(restarted.completed_async_blob_read_count_for_test(), 1);
+        drop(restore_c);
+        let _ = restarted.poll_state_disk_offload_for_test();
+        assert_eq!(
+            restarted.completed_async_blob_read_count_for_test(),
+            0,
+            "dropping an uncollected completed ticket must prune its retained decoded anchor"
+        );
+
+        assert!(restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }

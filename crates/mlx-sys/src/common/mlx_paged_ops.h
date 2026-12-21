@@ -1033,6 +1033,12 @@ extern "C" bool mlx_paged_prefill_attention_forward_with_window(
     mlx_array** out_attention,
     mlx_array** out_workspace);
 
+// Lightweight probe for sliding-window (`sliding_window > 0`) support in
+// `mlx_paged_prefill_attention_forward_with_window` (separated from the base
+// full-attention pipeline probe so stale Metal libraries keep full-attention
+// paged prefill enabled).
+extern "C" bool mlx_paged_prefill_swa_supported();
+
 // Inkling-2-Mini relative-bias + LSE varlen paged attention (KTM INT8 & BF16),
 // with optional on-the-fly `rel_bias_w [rel_extent, 16]` and optional fused `gate`/`sink`.
 // `out_lse` may be null when `gate` & `sink` are provided (skips LSE allocation & write).

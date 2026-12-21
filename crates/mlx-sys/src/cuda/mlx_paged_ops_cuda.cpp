@@ -3506,6 +3506,10 @@ bool mlx_paged_prefill_mpp_builds() {
   return mlx::core::cu::is_available();
 }
 
+bool mlx_paged_prefill_swa_supported() {
+  return mlx::core::cu::is_available();
+}
+
 bool mlx_paged_prefill_gate_scope_arm_cuda(
     mlx_array* gate_ptr,
     int base_committed,

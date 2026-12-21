@@ -38,7 +38,7 @@ use crate::models::quantized_linear::{LinearProj, MixerResidual, PreparedInt8Pre
 use crate::nn::{RMSNorm, RoPE};
 use crate::transformer::KVCache;
 use crate::transformer::paged_kv_cache_adapter::{
-    PagedDecodeRouteHint, PagedKVCacheAdapter, SeqId, device_prefill_mpp_builds,
+    PagedDecodeRouteHint, PagedKVCacheAdapter, SeqId,
 };
 use crate::transformer::paged_policy::{
     gather_kv_for_decode_with_route_and_fallback, warn_once_on_sync_fallback, write_kv_chunk,
@@ -808,7 +808,7 @@ impl PagedAttentionCore<'_> {
                     && matches!(adapter.block_size(), 16 | 32)
                     && x.dtype()? == DType::BFloat16
                     && (scale_f32 * (self.head_dim as f32).sqrt() - 1.0).abs() <= 1e-6
-                    && device_prefill_mpp_builds();
+                    && adapter.paged_prefill_attention_supported();
                 if mpp_eligible {
                     // [1, H, T, D] -> [H, T, D] -> [T, H, D], matching `paged_prefill_attention`.
                     let queries_thd = queries_bhtd

@@ -1387,6 +1387,15 @@ impl MuseGlimmerInner {
             .map(ScheduledPrefixAdmission::Ready)
     }
 
+    fn cancel_restore_blob_read(&mut self, restore: &mut MuseRestore) {
+        if let Some(read_id) = restore.cancel_blob_read()
+            && let Some(rt) = self.paged.as_mut()
+            && let Some(disk) = rt.state_store.disk.as_mut()
+        {
+            disk.cancel_blob_read(read_id);
+        }
+    }
+
     fn poll_blob_restore(
         &mut self,
         restore: &mut MuseRestore,
@@ -1398,12 +1407,12 @@ impl MuseGlimmerInner {
             let _ = disk.poll_async_blob_read();
         }
         if matches!(restore.phase, MuseRestorePhase::Lost | MuseRestorePhase::Cold) {
-            restore.cancel_blob_read();
+            self.cancel_restore_blob_read(restore);
             restore.read_wait = None;
             return Ok(());
         }
         if self.is_critical_pressure() {
-            restore.cancel_blob_read();
+            self.cancel_restore_blob_read(restore);
             restore.read_wait = None;
             restore.phase = MuseRestorePhase::Cold;
             return Ok(());
@@ -1506,7 +1515,7 @@ impl MuseGlimmerInner {
         );
         let since = *restore.read_wait_since.get_or_insert(now);
         if now - since >= crate::engine::governor::wait::RESOURCE_WAIT_SECONDS {
-            restore.cancel_blob_read();
+            self.cancel_restore_blob_read(restore);
             restore.read_wait = None;
             restore.phase = MuseRestorePhase::Cold;
         } else if restore.read_wait.is_none() {
@@ -1887,7 +1896,7 @@ impl MuseGlimmerInner {
             prompt_u32,
             cached_u32,
         );
-        restore.cancel_blob_read();
+        self.cancel_restore_blob_read(restore);
         restore.phase = MuseRestorePhase::Cold;
         Ok(Some(ScheduledRestoreResult {
             prefix,

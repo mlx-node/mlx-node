@@ -160,6 +160,14 @@ pub mod test_hooks {
         super::draft_params(path, preloaded)
     }
 
+    pub async fn resolve_muse_checkpoint_source_in(
+        path: &Path,
+        cache_root: Option<&Path>,
+        options: &crate::models::muse_glimmer::MuseGlimmerLoadOptions,
+    ) -> Result<crate::engine::checkpoint_source::CheckpointSource> {
+        super::resolve_muse_checkpoint_source_in(path, cache_root, options).await
+    }
+
     pub fn load_dflash_is_some(
         config: &MuseGlimmerConfig,
         params: Option<HashMap<String, MxArray>>,
@@ -1159,24 +1167,63 @@ pub(crate) async fn load_with_thread(model_path: &str) -> Result<MuseGlimmerMode
     .await
 }
 
-pub(crate) async fn load_with_thread_and_options(
-    model_path: &str,
-    options: MuseGlimmerLoadOptions,
-    progress: Arc<crate::engine::load_progress::LoadProgressCell>,
-) -> Result<MuseGlimmerModel> {
-    let path = Path::new(model_path);
+async fn resolve_muse_checkpoint_source_in(
+    path: &Path,
+    cache_root: Option<&Path>,
+    options: &MuseGlimmerLoadOptions,
+) -> Result<CheckpointSource> {
     // Skip colocated GGUF companion discovery/validation whenever the caller
     // opted out (`autoLoadDraft: false`) or supplied an explicit `draftModelPath`
     // (including `"none"`/`"off"`/`""`), so a malformed sibling `dflash-*.gguf`
     // cannot block loading a valid target.
     let load_companion_draft =
         options.draft_model_path.is_none() && options.auto_load_draft != Some(false);
-    let lease = CheckpointLeaseGuard::resolve_with_companion_draft(
+    match CheckpointSource::resolve_in_with_companion_draft(
         path,
         NativeGgufFamily::MuseGlimmer,
+        cache_root,
         load_companion_draft,
     )
-    .await?;
+    .await
+    {
+        Ok(source) => Ok(source),
+        Err(companion_err) if load_companion_draft => {
+            // Soft auto-draft: if a colocated sibling `dflash-*.gguf` is malformed
+            // or ambiguous, retry target-only resolution so `load_muse_draft_into`
+            // can still try `autoDraftModelPath`, SafeTensors candidates, or clean
+            // autoregressive fallback. If the main checkpoint itself is unreadable,
+            // the target-only retry fails too and we propagate the error.
+            match CheckpointSource::resolve_in_with_companion_draft(
+                path,
+                NativeGgufFamily::MuseGlimmer,
+                cache_root,
+                false,
+            )
+            .await
+            {
+                Ok(target_only) => {
+                    tracing::warn!(
+                        "Skipping unreadable Muse-Glimmer GGUF companion draft ({companion_err}); \
+                         continuing with target-only load"
+                    );
+                    Ok(target_only)
+                }
+                Err(target_err) => Err(target_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn load_with_thread_and_options(
+    model_path: &str,
+    options: MuseGlimmerLoadOptions,
+    progress: Arc<crate::engine::load_progress::LoadProgressCell>,
+) -> Result<MuseGlimmerModel> {
+    let path = Path::new(model_path);
+    let lease = CheckpointLeaseGuard::from_source(
+        resolve_muse_checkpoint_source_in(path, None, &options).await?,
+    );
     let source_dir = if path.is_file() {
         path.parent()
             .unwrap_or_else(|| lease.source().asset_dir())

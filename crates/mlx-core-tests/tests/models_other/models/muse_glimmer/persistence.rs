@@ -608,4 +608,103 @@ mod tests {
             .expect("read draft biases");
         assert_eq!(draft_biases.as_ref(), &[-64.0, -256.0]);
     }
+
+    #[tokio::test]
+    async fn soft_auto_draft_falls_back_to_target_only_on_malformed_or_ambiguous_gguf_companion() {
+        use mlx_core::engine::checkpoint_source::CheckpointSource;
+        use mlx_core::models::muse_glimmer::MuseGlimmerLoadOptions;
+        use mlx_core::models::muse_glimmer::persistence::test_hooks::resolve_muse_checkpoint_source_in;
+        use mlx_core::utils::gguf_test_fixtures::write_import_fixture;
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-soft-companion-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let src = work.join("src");
+        let cache = work.join("cache");
+        let fx = write_import_fixture("muse-draft", &src);
+        let companion_path = fx.companion.as_ref().expect("fixture companion").clone();
+        let valid_companion_bytes = std::fs::read(&companion_path).unwrap();
+
+        // 1. Corrupt sibling `dflash-*.gguf` with soft auto-draft enabled (including an
+        //    `auto_draft_model_path` fallback candidate): resolution MUST fall back to a
+        //    target-only GGUF checkpoint instead of aborting startup.
+        std::fs::write(&companion_path, b"corrupt non-gguf sibling bytes").unwrap();
+        let soft_opts = MuseGlimmerLoadOptions {
+            auto_draft_model_path: Some(work.join("fallback-dflash2").display().to_string()),
+            ..Default::default()
+        };
+        for target_input in [src.as_path(), fx.main.as_path()] {
+            let source = resolve_muse_checkpoint_source_in(target_input, Some(&cache), &soft_opts)
+                .await
+                .expect("soft auto-draft must fall back to target-only on corrupt sibling");
+            match &source {
+                CheckpointSource::Gguf(ckpt) => {
+                    assert!(
+                        ckpt.companion.is_none(),
+                        "corrupt sibling must not attach companion for {}",
+                        target_input.display()
+                    );
+                    assert!(ckpt.plans.1.is_none());
+                }
+                CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+            }
+            source.release_lease();
+        }
+
+        // 2. Ambiguous `dflash-*.gguf` siblings (without the exact/shared canonical
+        //    filename) with soft auto-draft enabled: also falls back cleanly to
+        //    target-only resolution.
+        std::fs::remove_file(&companion_path).unwrap();
+        let ambig_a = src.join("dflash-ambiguous-a.gguf");
+        let ambig_b = src.join("dflash-ambiguous-b.gguf");
+        std::fs::write(&ambig_a, &valid_companion_bytes).unwrap();
+        std::fs::write(&ambig_b, &valid_companion_bytes).unwrap();
+        let ambig_source =
+            resolve_muse_checkpoint_source_in(&fx.main, Some(&cache), &MuseGlimmerLoadOptions::default())
+                .await
+                .expect("soft auto-draft must fall back to target-only on ambiguous siblings");
+        match &ambig_source {
+            CheckpointSource::Gguf(ckpt) => {
+                assert!(ckpt.companion.is_none());
+                assert!(ckpt.plans.1.is_none());
+            }
+            CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+        }
+        ambig_source.release_lease();
+        std::fs::remove_file(&ambig_a).unwrap();
+        std::fs::remove_file(&ambig_b).unwrap();
+
+        // 3. Valid single companion with soft auto-draft enabled still attaches companion.
+        std::fs::write(&companion_path, &valid_companion_bytes).unwrap();
+        let good_source =
+            resolve_muse_checkpoint_source_in(&fx.main, Some(&cache), &MuseGlimmerLoadOptions::default())
+                .await
+                .expect("valid companion must still resolve with soft auto-draft");
+        match &good_source {
+            CheckpointSource::Gguf(ckpt) => {
+                assert!(ckpt.companion.is_some());
+                assert!(ckpt.plans.1.is_some());
+            }
+            CheckpointSource::Dir(_) => panic!("expected GGUF checkpoint source"),
+        }
+        good_source.release_lease();
+
+        // 4. Corrupt main GGUF itself MUST still fail (target-only retry also fails).
+        let bad_main = work.join("bad-main.gguf");
+        std::fs::write(&bad_main, b"not a valid main gguf").unwrap();
+        assert!(
+            resolve_muse_checkpoint_source_in(
+                &bad_main,
+                Some(&cache),
+                &MuseGlimmerLoadOptions::default(),
+            )
+            .await
+            .is_err(),
+            "corrupt main GGUF must still fail resolution"
+        );
+
+        std::fs::remove_dir_all(&work).ok();
+    }
 }

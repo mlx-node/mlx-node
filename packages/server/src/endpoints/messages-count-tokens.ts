@@ -10,6 +10,7 @@ import {
   sendAnthropicNotFound,
   sendAnthropicNotImplemented,
 } from '../errors.js';
+import type { CheckpointEffortOption } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import { acquireChatModelUse, residentSessionRegistry } from '../inference-admission.js';
 import { mapAnthropicRequest } from '../mappers/anthropic-request.js';
@@ -33,7 +34,7 @@ export async function handleCountMessageTokens(
   modelWorkCoordinator?: ModelWorkCoordinator,
   bindLoadedModel?: (name: string) => boolean,
   levelsFamily?: (model: string) => string | undefined,
-  levelsCheckpointEfforts?: (model: string) => readonly { value: string }[] | undefined,
+  levelsCheckpointEfforts?: (model: string) => readonly CheckpointEffortOption[] | undefined,
 ): Promise<void> {
   if (body == null || typeof body !== 'object') {
     sendAnthropicBadRequest(res, 'Request body must be a JSON object');

@@ -133,10 +133,20 @@ export class PagedConfigOverrideManager {
       // `prepare` protects the assets from stale/debris cleanup with a lease;
       // a resolve failure must release this attempt's reference — the loader is
       // never reached, so the lease would protect them for the process lifetime.
-      const prepared =
-        loadCompanionDraft === false
-          ? await prepareMuseGlimmerGguf(sourcePath, false)
-          : await prepareMuseGlimmerGguf(sourcePath);
+      let prepared: string;
+      if (loadCompanionDraft === false) {
+        prepared = await prepareMuseGlimmerGguf(sourcePath, false);
+      } else {
+        try {
+          prepared = await prepareMuseGlimmerGguf(sourcePath);
+        } catch {
+          // A malformed/ambiguous optional sibling `dflash-*.gguf` must not abort
+          // host startup before `autoDraftModelPath` or AR fallback can run.
+          // Retry target-only preparation; if the main GGUF itself is broken,
+          // this retry throws and propagates the error.
+          prepared = await prepareMuseGlimmerGguf(sourcePath, false);
+        }
+      }
       let resolved: string;
       try {
         resolved = await this.resolveInternal(prepared, modelType, persistPagedCache, loadCompanionDraft);

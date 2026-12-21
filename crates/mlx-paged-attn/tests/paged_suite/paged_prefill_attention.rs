@@ -647,7 +647,15 @@ fn sliding_window_prefill_honors_window_and_refuses_stale_metallib() {
         Owned(unsafe { mlx_sys::mlx_array_zeros([floats_needed as i64].as_ptr(), 1, 0) });
 
     // 1. Fresh metallib exports `paged_prefill_attention_swa_abi_v1`: SWA prefill
-    //    succeeds and matches the f64 windowed reference.
+    //    succeeds, matches the f64 windowed reference, and both capability probes pass.
+    assert!(
+        unsafe { mlx_sys::mlx_paged_prefill_mpp_builds() },
+        "base paged prefill pipelines must build on fresh metallib"
+    );
+    assert!(
+        unsafe { mlx_sys::mlx_paged_prefill_swa_supported() },
+        "SWA prefill probe must be true on fresh metallib"
+    );
     let mut attention = std::ptr::null_mut();
     let mut workspace_out = std::ptr::null_mut();
     let ok = unsafe {
@@ -724,11 +732,20 @@ fn sliding_window_prefill_honors_window_and_refuses_stale_metallib() {
     }
 
     // 2. Simulate a stale `paged_attn.metallib` lacking `paged_prefill_attention_swa_abi_v1`:
-    //    `sliding_window > 0` MUST be refused (`false` + null outputs), while
-    //    `sliding_window == 0` stays permitted.
+    //    `mlx_paged_prefill_swa_supported()` MUST report false and `sliding_window > 0` MUST
+    //    be refused (`false` + null outputs), while `mlx_paged_prefill_mpp_builds()` stays true
+    //    and `sliding_window == 0` stays permitted.
     {
         let _reset = ResetPagedPrefillNoSwaGuard;
         unsafe { mlx_paged_prefill_test_set_force_no_swa(true) };
+        assert!(
+            unsafe { mlx_sys::mlx_paged_prefill_mpp_builds() },
+            "base full-attention paged prefill pipeline probe must stay true without SWA ABI"
+        );
+        assert!(
+            !unsafe { mlx_sys::mlx_paged_prefill_swa_supported() },
+            "SWA prefill probe must return false when SWA ABI is unavailable"
+        );
 
         let mut stale_attn = std::ptr::null_mut();
         let mut stale_ws = std::ptr::null_mut();

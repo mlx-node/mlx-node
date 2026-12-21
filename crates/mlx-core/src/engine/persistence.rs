@@ -1234,6 +1234,13 @@ pub(crate) struct CheckpointLeaseGuard {
 }
 
 impl CheckpointLeaseGuard {
+    pub(crate) fn from_source(source: crate::engine::checkpoint_source::CheckpointSource) -> Self {
+        Self {
+            source,
+            committed: false,
+        }
+    }
+
     pub(crate) async fn resolve(
         path: &Path,
         family: crate::utils::gguf::NativeGgufFamily,

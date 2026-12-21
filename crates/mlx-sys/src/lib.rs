@@ -1962,6 +1962,10 @@ unsafe extern "C-unwind" {
     /// builds (the q8q entries only on Apple10 and later).
     pub fn mlx_paged_prefill_mpp_builds() -> bool;
 
+    /// True when the active GPU paged-prefill backend supports `sliding_window > 0`
+    /// (on Metal, verifies `paged_prefill_attention_swa_abi_v1` in `paged_attn.metallib`).
+    pub fn mlx_paged_prefill_swa_supported() -> bool;
+
     /// Arm a thread-local CUDA gate scope for the next
     /// `mlx_paged_prefill_attention_forward` call(s) covering `total_rows`.
     /// Returns false on non-CUDA builds or validation failure.

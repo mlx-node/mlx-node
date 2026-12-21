@@ -360,8 +360,9 @@ mod tests {
             per_lane[0]
         );
         assert!(
-            per_lane[1].is_err(),
-            "failing lane 62 must report its isolated draft eval error"
+            per_lane[1].is_ok(),
+            "lane 62's already-committed target KV turn must stay Ok when draft eval fails: {:?}",
+            per_lane[1]
         );
         // Healthy lane 61 keeps BOTH its target KV frontier and its live DFlash2 context.
         assert!(inner.has_scheduled_dflash_state(61));
@@ -448,5 +449,188 @@ mod tests {
         assert!(wave2_res[1].is_ok());
         assert!(inner.has_scheduled_dflash_state(61));
         assert!(inner.has_scheduled_dflash_state(63));
+    }
+
+    #[test]
+    fn commit_scheduled_dflash_rebuilds_independently_on_shared_batched_failure_and_preserves_target_commits()
+    {
+        use mlx_core::models::muse_glimmer::dflash2::load_muse_dflash2_from_dir;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::{
+            CommitDraftEvalTarget, set_commit_draft_eval_hook_for_test,
+            tests::seeded_dflash2_inner,
+        };
+        use mlx_core::models::qwen3_5::dflash2::write_test_checkpoint;
+        use napi::bindgen_prelude::Error;
+
+        struct HookReset;
+        impl Drop for HookReset {
+            fn drop(&mut self) {
+                set_commit_draft_eval_hook_for_test(None);
+            }
+        }
+        let _hook_reset = HookReset;
+
+        let Some(mut inner) = seeded_dflash2_inner(1909) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-muse-dflash2-r2-2-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 63,
+                "selector_rank": 64,
+                "selector_top_k": 4,
+                "target_layer_ids": [0, 2]
+            },
+            "head_dim": 64,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 256,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "num_target_layers": 4,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+            "sliding_window": 16,
+            "vocab_size": 64
+        });
+        write_test_checkpoint(&dir, &json).unwrap();
+        let (draft, _) = load_muse_dflash2_from_dir(&dir, &inner.config).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        inner.attach_dflash2_for_test(draft);
+
+        // Seed two speculative DFlash2 lanes (`seq 71` and `seq 72`) past the sliding
+        // window so batched append also exercises rollback restoration cleanly.
+        for (seq, tokens) in [
+            (71u32, (1..=18).map(|t| (t % 60) as u32 + 1).collect::<Vec<_>>()),
+            (72u32, (5..=24).map(|t| (t % 60) as u32 + 1).collect::<Vec<_>>()),
+        ] {
+            let prefix = match inner
+                .prepare_scheduled_prefix(seq, &tokens, &[], true, 0, 8)
+                .unwrap()
+            {
+                ScheduledPrefixAdmission::Ready(prefix) => prefix,
+                ScheduledPrefixAdmission::Waiting { .. } => unreachable!(),
+            };
+            inner.activate_paged_seq(seq).unwrap();
+            assert!(inner.begin_scheduled_dflash(seq, 0).unwrap());
+            inner
+                .run_scheduled_prefill_slice(
+                    seq,
+                    &tokens,
+                    &prefix,
+                    0,
+                    tokens.len(),
+                    Stream::default(DeviceType::Gpu),
+                    true,
+                )
+                .unwrap()
+                .unwrap()
+                .eval();
+        }
+
+        // Part 1: Real native MLX eval failure on the shared batched projection/flush
+        // (`"muse_scheduled_commit_batch"`). Neither lane may re-evaluate the failed
+        // shared batched graph: both must roll back off the shared graph, rebuild
+        // independently via solo `append_taps`, return `Ok(())`, and keep live DFlash2
+        // contexts AND committed target KV frontiers!
+        let wave1 = [
+            ScheduledVerifyRow {
+                seq_id: 71,
+                first_position: 18,
+                tokens: vec![19, 20, 21],
+                speculative: true,
+            },
+            ScheduledVerifyRow {
+                seq_id: 72,
+                first_position: 20,
+                tokens: vec![25, 26],
+                speculative: true,
+            },
+        ];
+        inner.verify_scheduled_dflash(&wave1).unwrap().eval();
+        let wave1_res = {
+            let _fail_batch = mlx_core::array::fail_native_call_at(
+                "muse_scheduled_commit_batch",
+                "simulated shared batched projection allocation failure",
+            );
+            inner
+                .commit_scheduled_dflash(&[
+                    ScheduledVerifyCommit {
+                        seq_id: 71,
+                        keep: 2,
+                    },
+                    ScheduledVerifyCommit {
+                        seq_id: 72,
+                        keep: 1,
+                    },
+                ])
+                .expect("shared batched draft failure must never abort commit_scheduled_dflash")
+        };
+        assert_eq!(wave1_res.len(), 2);
+        assert!(wave1_res[0].is_ok(), "lane 71 must recover via solo rebuild: {:?}", wave1_res[0]);
+        assert!(wave1_res[1].is_ok(), "lane 72 must recover via solo rebuild: {:?}", wave1_res[1]);
+        assert!(inner.has_scheduled_dflash_state(71));
+        assert!(inner.has_scheduled_dflash_state(72));
+        assert_eq!(inner.scheduled_dflash_context_len(71), Some(20));
+        assert_eq!(inner.scheduled_dflash_context_len(72), Some(21));
+        assert_eq!(inner.scheduled_dflash_frontier(71).unwrap().attn_tokens, 20);
+        assert_eq!(inner.scheduled_dflash_frontier(72).unwrap().attn_tokens, 21);
+
+        // Part 2: Shared batched draft failure FOLLOWED by solo draft eval failures on
+        // EVERY lane (e.g., GPU OOM during draft eval after target KV already committed).
+        // Every lane's target KV commit MUST STILL reach callers as `Ok(())`, while every
+        // failing lane's draft state is cleanly invalidated!
+        let wave2 = [
+            ScheduledVerifyRow {
+                seq_id: 71,
+                first_position: 20,
+                tokens: vec![31, 32],
+                speculative: true,
+            },
+            ScheduledVerifyRow {
+                seq_id: 72,
+                first_position: 21,
+                tokens: vec![33, 34, 35],
+                speculative: true,
+            },
+        ];
+        inner.verify_scheduled_dflash(&wave2).unwrap().eval();
+        set_commit_draft_eval_hook_for_test(Some(Box::new(|target| match target {
+            CommitDraftEvalTarget::Batch | CommitDraftEvalTarget::DraftContext(_) => {
+                Err(Error::from_reason("simulated shared + solo draft OOM"))
+            }
+            CommitDraftEvalTarget::DraftWindow(_) => Ok(()),
+        })));
+        let wave2_res = inner
+            .commit_scheduled_dflash(&[
+                ScheduledVerifyCommit {
+                    seq_id: 71,
+                    keep: 1,
+                },
+                ScheduledVerifyCommit {
+                    seq_id: 72,
+                    keep: 2,
+                },
+            ])
+            .expect("draft eval OOM after target KV commit must preserve Ok results");
+        assert_eq!(wave2_res.len(), 2);
+        assert!(wave2_res[0].is_ok(), "lane 71 target commit must stay Ok: {:?}", wave2_res[0]);
+        assert!(wave2_res[1].is_ok(), "lane 72 target commit must stay Ok: {:?}", wave2_res[1]);
+        assert!(!inner.has_scheduled_dflash_state(71));
+        assert!(!inner.has_scheduled_dflash_state(72));
+        assert_eq!(inner.scheduled_dflash_frontier(71).unwrap().attn_tokens, 21);
+        assert_eq!(inner.scheduled_dflash_frontier(72).unwrap().attn_tokens, 23);
     }
 }

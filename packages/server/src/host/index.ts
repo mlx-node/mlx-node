@@ -1276,6 +1276,7 @@ export {
   levelsFor,
   reasoningEffortsFor,
   thinkingFor,
+  type CheckpointEffortOption,
   type FamilyLevels,
   type LevelSetting,
   type ReasoningEffortRow,

@@ -522,6 +522,10 @@ mod inner_vis {
         pub(crate) active_paged_seq: u32,
         pub(crate) active_flat_session: bool,
         pub(super) sliding_cold_checkpoints: HashMap<SeqId, VecDeque<GroupedSlidingColdCheckpoint>>,
+        /// Sequences whose DFlash2 draft context ring was already flushed inside
+        /// `append_committed_taps_batch` during the active `commit_scheduled_dflash`
+        /// call (prevents double-flushing in `commit_scheduled_dflash_inner`).
+        pub(crate) commit_flushed_dflash_seqs: HashSet<SeqId>,
     }
 
     /// Muse paged decode state; wrapped by [`PagedStepper`] for `DecodeStep`.
@@ -768,6 +772,7 @@ impl MuseGlimmerInner {
             active_paged_seq: 0,
             active_flat_session: false,
             sliding_cold_checkpoints: HashMap::new(),
+            commit_flushed_dflash_seqs: HashSet::new(),
         }
     }
 
@@ -3553,6 +3558,13 @@ impl MuseGlimmerInner {
             .is_some_and(|d| d.staging_free())
     }
 
+    pub fn completed_async_blob_read_count_for_test(&self) -> usize {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.state_store.disk.as_ref())
+            .map_or(0, super::state_disk::MuseStateDisk::completed_blob_read_count)
+    }
+
     pub fn poll_state_disk_offload_for_test(&mut self) -> bool {
         self.paged
             .as_mut()
@@ -3868,6 +3880,7 @@ mod spec_paged_settle_tests_inner {
             active_paged_seq: 0,
             active_flat_session: false,
             sliding_cold_checkpoints: HashMap::new(),
+            commit_flushed_dflash_seqs: HashSet::new(),
         })
     }
 }
