@@ -31,6 +31,9 @@ struct WebSearchPage: View {
   @State private var problem: String?
   @State private var changes = 0
   @State private var saves = 0
+  @State private var warnings = 0
+  /// The provider whose key is being checked. The page takes no other change meanwhile, as on the desktop.
+  @State private var saving: String?
   /// The provider whose key form is open.
   @State private var entering: String?
   /// The form came from a choice row: a saved key also picks its provider.
@@ -70,11 +73,17 @@ struct WebSearchPage: View {
     .navigationBarTitleDisplayMode(.inline)
     .sensoryFeedback(.selection, trigger: changes)
     .sensoryFeedback(.success, trigger: saves)
+    .sensoryFeedback(.warning, trigger: warnings)
     .sensoryFeedback(.error, trigger: problem) { _, problem in problem != nil }
-    .task { await act { () throws(RemoteError) in try await session.webProviders() } }
+    .task(id: session.link.isOnline) { await load() }
   }
 
   @ViewBuilder private func content(_ providers: WebProviders) -> some View {
+    Group { choices(providers) }.disabled(saving != nil)
+    if !providers.keyed.isEmpty { keys(providers) }
+  }
+
+  @ViewBuilder private func choices(_ providers: WebProviders) -> some View {
     group("Search with") {
       ForEach(providers.searches) { provider in
         pick(provider, in: providers, isPicked: providers.picked == provider.id) { () throws(RemoteError) in
@@ -97,7 +106,6 @@ struct WebSearchPage: View {
         choose { () throws(RemoteError) in try await session.setFirecrawl(false) }
       }
     }
-    if !providers.keyed.isEmpty { keys(providers) }
   }
 
   private func keys(_ providers: WebProviders) -> some View {
@@ -114,13 +122,17 @@ struct WebSearchPage: View {
         if provider.id != providers.keyed.first?.id { Divider().overlay(Theme.border) }
         KeyRow(
           session: session, provider: provider, host: host, isOpen: entering == provider.id,
-          isLocked: providers.isKeyStoreDown
+          isLocked: providers.isKeyStoreDown || (saving != nil && saving != provider.id)
         ) {
           if entering == provider.id { close() } else { open(provider.id, picks: false) }
         } saved: { reply in
           await saved(reply, for: provider)
         } refused: { reply in
           self.providers = reply
+        } busy: { isBusy in
+          saving = isBusy ? provider.id : nil
+        } uncertain: {
+          await load()
         }
         .id(KeyRow.scrollID(provider.id))
       }
@@ -170,13 +182,17 @@ struct WebSearchPage: View {
   private func saved(_ reply: KeySave, for provider: WebProviders.Provider) async {
     providers = reply.providers
     problem = nil
-    saves += 1
+    if reply.check == .ok { saves += 1 } else { warnings += 1 }
     close()
     // The computer picks a search provider for a new key only when search was off.
     if picksOnSave, provider.isSearch, reply.providers.picked != provider.id {
       await act { () throws(RemoteError) in try await session.setSearch(provider.id) }
     }
     picksOnSave = false
+  }
+
+  private func load() async {
+    await act { () throws(RemoteError) in try await session.webProviders() }
   }
 
   private func act(_ read: () async throws(RemoteError) -> WebProviders) async {
@@ -200,6 +216,10 @@ private struct KeyRow: View {
   let saved: (KeySave) async -> Void
   /// The key was not saved. The computer's state comes with the answer.
   let refused: (WebProviders) -> Void
+  /// A save starts or ends.
+  let busy: (Bool) -> Void
+  /// The link dropped before the answer, so the key may be saved.
+  let uncertain: () async -> Void
 
   @State private var draft = ""
   @State private var isShown = false
@@ -306,7 +326,7 @@ private struct KeyRow: View {
   }
 
   private var help: String {
-    if provider.isConfigured { return "The current key stays until the new one is valid." }
+    if provider.isConfigured { return "The current key stays if \(name) rejects the new one." }
     if provider.id == "brave" { return "Saving checks the key with one billed search request, about $0.005." }
     return "Saving checks the key with \(name)."
   }
@@ -382,7 +402,7 @@ private struct KeyRow: View {
       .submitLabel(.done)
       .focused($isFocused)
       .onSubmit { Task { await save() } }
-      .onChange(of: draft) { if error != nil { error = nil } }
+      .onChange(of: draft) { _, text in if !text.isEmpty, error != nil { error = nil } }
       .disabled(isSaving)
       .accessibilityLabel("\(name) API key")
       IconButton(isShown ? "Hide key" : "Show key", icon: isShown ? "eye.slash" : "eye") { isShown.toggle() }
@@ -401,7 +421,11 @@ private struct KeyRow: View {
   private func save() async {
     guard !key.isEmpty, !isSaving else { return }
     isSaving = true
-    defer { isSaving = false }
+    busy(true)
+    defer {
+      isSaving = false
+      busy(false)
+    }
     do throws(RemoteError) {
       let reply = try await session.saveKey(key, for: provider)
       if reply.isSaved {
@@ -414,7 +438,15 @@ private struct KeyRow: View {
             : "\(name) rejected this key. It was not saved.")
       }
     } catch {
-      fail(error.message)
+      switch error {
+      case .unknownOutcome, .timeout:
+        // The computer can have kept it. A second Save would check it again, and Brave bills each check.
+        draft = ""
+        fail("The link dropped during the check, so the key may be saved. The list shows it when the link is back.")
+        await uncertain()
+      default:
+        fail(error.message)
+      }
     }
   }
 

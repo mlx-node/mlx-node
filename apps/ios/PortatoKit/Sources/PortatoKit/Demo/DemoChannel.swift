@@ -229,8 +229,7 @@ actor DemoChannel: HostChannel {
 
   /// Any key of the host's format is valid here. The demo sends it nowhere and forgets it.
   private func saveKey(_ id: String, _ body: JSON) async throws(RemoteError) -> JSON {
-    let rows = providers.providers.array
-    guard rows.contains(where: { $0.id.string == id && $0.auth.string == "key" }) else {
+    guard providers.providers.array.contains(where: { $0.id.string == id && $0.auth.string == "key" }) else {
       throw Self.refuse(status: 404)
     }
     let key = (body.key.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars
@@ -238,9 +237,10 @@ actor DemoChannel: HostChannel {
       throw Self.refuse("That does not look like an API key.")
     }
     await wait(0.8)
+    // Read again after the wait: another save can have changed the rows meanwhile.
     var state = providers.object ?? [:]
     state["providers"] = .array(
-      rows.map { row in
+      providers.providers.array.map { row in
         guard row.id.string == id, var fields = row.object else { return row }
         fields["configured"] = true
         fields["check"] = "ok"
