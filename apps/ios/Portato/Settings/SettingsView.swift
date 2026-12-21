@@ -26,6 +26,22 @@ struct SettingsView: View {
               "The most one reply on \(session.host.name) can use in Chat and Work, with every model. Thinking can use more on top. A reply that is running keeps the old limit."
             )
           }
+          section("Web search") {
+            NavigationLink {
+              WebSearchPage(session: session)
+            } label: {
+              HStack(spacing: 12) {
+                Text("Search with")
+                Spacer(minLength: 0)
+                Text(session.state?.web?.picked.map(WebWords.name) ?? "Off").foregroundStyle(Theme.secondary)
+                Image(systemName: "chevron.right").font(.ui(.footnote, .medium)).foregroundStyle(Theme.tertiary)
+              }
+              .settingsRow()
+            }
+            .buttonStyle(.row)
+          } note: {
+            Text("The search provider and the API keys of Chat and Work on \(session.host.name).")
+          }
           if !session.isDemo { computers }
           section("About") {
             LabeledContent("Version", value: version).settingsRow()

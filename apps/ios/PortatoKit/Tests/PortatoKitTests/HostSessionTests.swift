@@ -307,6 +307,37 @@ private final class FakeChannel: HostChannel {
     #expect(try await old.maxOutputTokens() == nil)
   }
 
+  /// The key is the whole body. A rejected key comes back unsaved, with the computer's state.
+  @Test func aKeyGoesToItsProvider() async throws {
+    let reply: JSON = [
+      "saved": false, "check": "rejected",
+      "providers": [
+        "search": "duckduckgo", "firecrawl": false, "keychain": "ok",
+        "providers": [
+          ["id": "duckduckgo", "role": "search", "auth": "none", "configured": true],
+          [
+            "id": "exa", "role": "search", "auth": "key", "configured": true, "linked": false, "check": "ok",
+            "checkedAt": 1_766_300_000_000,
+          ],
+          ["id": "firecrawl", "role": "crawl", "auth": "key", "configured": true, "linked": true],
+        ],
+      ],
+    ]
+    let channel = FakeChannel(["/api/providers/exa/key": reply])
+    let session = HostSession(host: Self.host, channel: channel)
+    let exa = try #require(WebProviders(reply.providers).provider("exa"))
+    let save = try await session.saveKey("exa-new-key", for: exa)
+    #expect(channel.calls.map(\.path) == ["/api/providers/exa/key"])
+    #expect(channel.calls[0].body?.encodedText() == #"{"key":"exa-new-key"}"#)
+    #expect(!save.isSaved && save.check == .rejected)
+    #expect(save.providers.keyed.map(\.id) == ["exa", "firecrawl"])
+    #expect(save.providers.searches.map(\.id) == ["duckduckgo", "exa"])
+    #expect(save.providers.provider("exa")?.check == .ok)
+    #expect(save.providers.provider("exa")?.checkedAt == Date(timeIntervalSince1970: 1_766_300_000))
+    #expect(save.providers.provider("firecrawl")?.isLinked == true && save.providers.canFirecrawl)
+    #expect(!save.providers.isKeyStoreDown)
+  }
+
   /// Send again must not drop the files or "Plan first".
   @Test func aSentMessageIsKept() async throws {
     let channel = FakeChannel([

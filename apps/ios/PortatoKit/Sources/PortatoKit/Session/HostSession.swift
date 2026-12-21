@@ -323,6 +323,11 @@ public final class HostSession: Identifiable {
     WebProviders(try await channel.call("PUT", "/api/providers/selection", ["firecrawl": .bool(isOn)]))
   }
 
+  /// The host checks the key with the provider before it keeps it. A key linked from 1Password is refused.
+  public func saveKey(_ key: String, for provider: WebProviders.Provider) async throws(RemoteError) -> KeySave {
+    KeySave(try await channel.call("PUT", "/api/providers/\(provider.id)/key", ["key": .string(key)]))
+  }
+
   /// Turns Gmail on or off in one mode, for every account.
   public func setGmail(_ isOn: Bool, in mode: ChatMode) async throws(RemoteError) {
     _ = try await channel.call(
