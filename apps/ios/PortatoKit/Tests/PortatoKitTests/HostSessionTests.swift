@@ -16,6 +16,8 @@ private final class FakeChannel: HostChannel {
   let isOffline = Mutex(false)
   /// A call waits while this is true.
   let isSlow = Mutex(false)
+  /// The next call fails with this.
+  let fails = Mutex<RemoteError?>(nil)
 
   private let links: AsyncStream<LinkState>
   let link: AsyncStream<LinkState>.Continuation
@@ -41,6 +43,7 @@ private final class FakeChannel: HostChannel {
   func call(_ method: String, _ path: String, _ body: JSON?) async throws(RemoteError) -> JSON {
     while isSlow.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(1)) }
     if isOffline.withLock({ $0 }) { throw .disconnected }
+    if let error = fails.withLock({ error in defer { error = nil }; return error }) { throw error }
     sent.withLock { $0.append((path, body)) }
     for (suffix, answer) in answers where path.hasSuffix(suffix) { return answer }
     throw .refused(message: "No such route.", code: "E_NOT_FOUND", reason: nil, status: 404)
@@ -336,6 +339,51 @@ private final class FakeChannel: HostChannel {
     #expect(save.providers.provider("exa")?.checkedAt == Date(timeIntervalSince1970: 1_766_300_000))
     #expect(save.providers.provider("firecrawl")?.isLinked == true && save.providers.canFirecrawl)
     #expect(!save.providers.isKeyStoreDown)
+  }
+
+  private static func keyed(_ picked: String) -> JSON {
+    [
+      "search": .string(picked), "firecrawl": false, "keychain": "ok",
+      "providers": [
+        ["id": "duckduckgo", "role": "search", "auth": "none", "configured": true],
+        ["id": "exa", "role": "search", "auth": "key", "configured": true, "linked": false, "check": "ok"],
+      ],
+    ]
+  }
+
+  /// A key saved from a choice row picks its provider before the check ends: no other choice can come between.
+  @Test func aKeyFromAChoicePicksItsProvider() async throws {
+    let channel = FakeChannel([
+      "/api/providers/exa/key": ["saved": true, "check": "ok", "providers": Self.keyed("duckduckgo")],
+      "/api/providers/selection": Self.keyed("exa"),
+    ])
+    let session = HostSession(host: Self.host, channel: channel)
+    let exa = try #require(WebProviders(Self.keyed("duckduckgo")).provider("exa"))
+    channel.isSlow.withLock { $0 = true }
+    let save = Task { try await session.saveKey("exa-new-key", for: exa, picks: true) }
+    try await eventually("the check") { await session.keyChecks == ["exa"] }
+    channel.isSlow.withLock { $0 = false }
+    #expect(try await save.value.providers.picked == "exa")
+    #expect(channel.calls.map(\.path) == ["/api/providers/exa/key", "/api/providers/selection"])
+    #expect(channel.calls[1].body == ["search": "exa"])
+    #expect(session.keyChecks.isEmpty)
+    #expect(try await session.saveKey("exa-new-key", for: exa).providers.picked == "duckduckgo")
+    #expect(channel.calls.count == 3)
+  }
+
+  /// A lost answer keeps the provider in its check until the host has surely ended; a refusal ends it at once.
+  @Test func aLostKeyAnswerWaitsForTheHost() async throws {
+    let clock = ManualClock(), channel = FakeChannel([:])
+    let session = HostSession(host: Self.host, channel: channel, clock: clock)
+    let exa = try #require(WebProviders(Self.keyed("duckduckgo")).provider("exa"))
+    channel.fails.withLock { $0 = .unknownOutcome }
+    await #expect(throws: RemoteError.unknownOutcome) { try await session.saveKey("exa-new-key", for: exa) }
+    #expect(session.keyChecks == ["exa"])
+    try await clock.pass(HostSession.keySaveBound)
+    try await eventually("the end") { await session.keyChecks.isEmpty }
+    channel.fails.withLock { $0 = .timeout }
+    await #expect(throws: RemoteError.timeout) { try await session.saveKey("exa-new-key", for: exa) }
+    #expect(session.keyChecks.isEmpty && clock.waits.isEmpty)
   }
 
   /// Send again must not drop the files or "Plan first".

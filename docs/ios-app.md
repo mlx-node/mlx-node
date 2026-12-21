@@ -141,8 +141,11 @@ Sidebar (drag right, or the menu button)     Page
 - Web search is the computer's own setting (`GET /api/providers`, `PUT /api/providers/selection`), on one page
   (`Settings/WebSearchPage.swift`) that the "+" sheet and Settings both open. A new key goes in the body of
   `PUT /api/providers/:id/key` over the pinned TLS link. The computer checks it with the provider before it keeps it,
-  and a rejected key is not saved. A provider row with no key opens the key form, and a saved key then picks that
-  provider. Remove and Check stay on the computer. A key linked from 1Password has no form: the host refuses to change
+  and a rejected key is not saved. A key that the provider could not check, or one of an account with no credit, is
+  still saved over the old key, as on the desktop. A provider row with no key opens the key form, and a saved key then
+  picks that provider in the same check. While a key is checked the page takes no other change, also after the sheet
+  closes and opens again (`HostSession.keyChecks`). A lost answer keeps the provider in its check for 20 s, the longest
+  a save takes on the host, and the list loads again after it. Remove and Check stay on the computer. A key linked from 1Password has no form: the host refuses to change
   it from a phone.
 - An action that the host would refuse now stays visible, is off, and says why. The rules are in
   `History/HistoryRules.swift`.
