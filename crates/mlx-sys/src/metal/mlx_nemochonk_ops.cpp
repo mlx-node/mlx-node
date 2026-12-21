@@ -12,6 +12,9 @@
 #include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "nemochonk/nemochonk_abi.h"
+#elif defined(MLX_NODE_CUDA_ENABLED)
+#include "cuda/nemochonk/common.h"
+#include <thread>
 #endif
 
 #include <algorithm>
@@ -4656,6 +4659,14 @@ extern "C" bool mlx_nemochonk_metal_available() {
 #endif
 }
 
+extern "C" bool mlx_nemochonk_cuda_available() {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return mlx_node::nemochonk_cuda::nemochonk_cuda_available();
+#else
+  return false;
+#endif
+}
+
 extern "C" mlx_array* mlx_nemochonk_wide_read_norm(
     mlx_array* r,
     mlx_array* read_logit,
@@ -4695,6 +4706,8 @@ extern "C" mlx_array* mlx_nemochonk_wide_read_norm(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::wide_read_norm(r, read_logit, norm_w, eps);
 #else
   (void)r;
   (void)read_logit;
@@ -4760,6 +4773,9 @@ extern "C" bool mlx_nemochonk_wide_dual_read_norm(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::wide_dual_read_norm(
+      r, read_logit_a, norm_w_a, read_logit_b, norm_w_b, eps, out_a, out_b);
 #else
   (void)r;
   (void)read_logit_a;
@@ -4820,6 +4836,9 @@ extern "C" mlx_array* mlx_nemochonk_wide_write(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::wide_write(
+      r, u_a, u_b, write_logit, retention_logit, max_forget);
 #else
   (void)r;
   (void)u_a;
@@ -4960,6 +4979,11 @@ extern "C" bool mlx_nemochonk_gdp_decode_batch(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_decode_batch(
+      qkv_gate, decay_beta, conv_w, a_log, dt_bias, o_norm_w, conv_state_in,
+      rec_state_in, num_householder, decay_lower_bound, norm_eps, save_tape,
+      out_y, out_conv_state, out_rec_state, out_rec_tape, out_conv_tape);
 #else
   (void)qkv_gate; (void)decay_beta; (void)conv_w; (void)a_log; (void)dt_bias;
   (void)o_norm_w; (void)conv_state_in; (void)rec_state_in;
@@ -5111,6 +5135,11 @@ extern "C" bool mlx_nemochonk_gdp_decode_lanes(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_decode_lanes(
+      qkv_gate, decay_beta, conv_w, a_log, dt_bias, o_norm_w, conv_states_in,
+      rec_states_in, b, num_householder, decay_lower_bound, norm_eps, out_y,
+      out_conv_states, out_rec_states);
 #else
   (void)qkv_gate; (void)decay_beta; (void)conv_w; (void)a_log; (void)dt_bias;
   (void)o_norm_w; (void)conv_states_in; (void)rec_states_in; (void)b;
@@ -5247,6 +5276,11 @@ extern "C" bool mlx_nemochonk_gdp_prefill(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_prefill(
+      qkv_gate, decay_beta, conv_w, a_log, dt_bias, o_norm_w, conv_state_in,
+      rec_state_in, num_householder, decay_lower_bound, norm_eps, out_y,
+      out_conv_state, out_rec_state);
 #else
   (void)qkv_gate; (void)decay_beta; (void)conv_w; (void)a_log; (void)dt_bias;
   (void)o_norm_w; (void)conv_state_in; (void)rec_state_in;
@@ -5265,25 +5299,32 @@ extern "C" bool mlx_nemochonk_dsa_kv_index_store(
     mlx_array* k_scales,
     mlx_array* v_scales,
     mlx_array* index_cache,
-    bool is_int8,
+    mlx_array* index_scales,
+    uint32_t kv_fmt,
     bool fp8_round_idx,
     mlx_array** out_key_cache,
     mlx_array** out_value_cache,
     mlx_array** out_k_scales,
     mlx_array** out_v_scales,
-    mlx_array** out_index_cache) {
+    mlx_array** out_index_cache,
+    mlx_array** out_index_scales) {
   if (!out_key_cache || !out_value_cache || !out_index_cache) return false;
   *out_key_cache = nullptr;
   *out_value_cache = nullptr;
   *out_index_cache = nullptr;
   if (out_k_scales) *out_k_scales = nullptr;
   if (out_v_scales) *out_v_scales = nullptr;
+  if (out_index_scales) *out_index_scales = nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     if (!metal_gpu_active() || !k || !v || !k_idx || !slot_mapping ||
         !key_cache || !value_cache || !index_cache) {
       return false;
     }
+    if (kv_fmt > 1u || index_scales != nullptr) {
+      return false;
+    }
+    const bool is_int8 = (kv_fmt == 1u);
     if (is_int8 && (!k_scales || !v_scales || !out_k_scales || !out_v_scales)) {
       return false;
     }
@@ -5387,10 +5428,16 @@ extern "C" bool mlx_nemochonk_dsa_kv_index_store(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::dsa_kv_index_store(
+      k, v, k_idx, slot_mapping, key_cache, value_cache, k_scales, v_scales,
+      index_cache, index_scales, kv_fmt, fp8_round_idx, out_key_cache,
+      out_value_cache, out_k_scales, out_v_scales, out_index_cache,
+      out_index_scales);
 #else
   (void)k; (void)v; (void)k_idx; (void)slot_mapping;
   (void)key_cache; (void)value_cache; (void)k_scales; (void)v_scales;
-  (void)index_cache; (void)is_int8; (void)fp8_round_idx;
+  (void)index_cache; (void)index_scales; (void)kv_fmt; (void)fp8_round_idx;
   return false;
 #endif
 }
@@ -5399,7 +5446,9 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk_overlay(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* overlay_index_keys,
+    mlx_array* overlay_index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -5411,6 +5460,9 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk_overlay(
   try {
     if (!metal_gpu_active() || !q_idx || !weights || !index_cache || !block_tables ||
         !q_seq_ids || !q_positions || topk < 1u || !std::isfinite(scale)) {
+      return nullptr;
+    }
+    if (index_scales != nullptr || overlay_index_scales != nullptr) {
       return nullptr;
     }
     const auto& qi_a = *reinterpret_cast<array*>(q_idx);
@@ -5468,8 +5520,14 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk_overlay(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::dsa_indexer_topk_overlay(
+      q_idx, weights, index_cache, index_scales, overlay_index_keys,
+      overlay_index_scales, block_tables, q_seq_ids, q_positions, topk, scale,
+      fp8_round_q, max_seq_len_hint);
 #else
-  (void)q_idx; (void)weights; (void)index_cache; (void)overlay_index_keys;
+  (void)q_idx; (void)weights; (void)index_cache; (void)index_scales;
+  (void)overlay_index_keys; (void)overlay_index_scales;
   (void)block_tables; (void)q_seq_ids; (void)q_positions; (void)topk;
   (void)scale; (void)fp8_round_q; (void)max_seq_len_hint;
   return nullptr;
@@ -5480,6 +5538,7 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk(
     mlx_array* q_idx,
     mlx_array* weights,
     mlx_array* index_cache,
+    mlx_array* index_scales,
     mlx_array* block_tables,
     mlx_array* q_seq_ids,
     mlx_array* q_positions,
@@ -5487,9 +5546,16 @@ extern "C" mlx_array* mlx_nemochonk_dsa_indexer_topk(
     float scale,
     bool fp8_round_q,
     uint32_t max_seq_len_hint) {
-  return mlx_nemochonk_dsa_indexer_topk_overlay(
-      q_idx, weights, index_cache, nullptr, block_tables, q_seq_ids,
+#ifdef MLX_NODE_CUDA_ENABLED
+  return mlx_node::nemochonk_cuda::dsa_indexer_topk(
+      q_idx, weights, index_cache, index_scales, block_tables, q_seq_ids,
       q_positions, topk, scale, fp8_round_q, max_seq_len_hint);
+#else
+  return mlx_nemochonk_dsa_indexer_topk_overlay(
+      q_idx, weights, index_cache, index_scales, nullptr, nullptr,
+      block_tables, q_seq_ids, q_positions, topk, scale, fp8_round_q,
+      max_seq_len_hint);
+#endif
 }
 
 extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
@@ -5503,7 +5569,7 @@ extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
     mlx_array* q_positions,
     mlx_array* topk_indices,
     float sm_scale,
-    bool is_int8,
+    uint32_t kv_fmt,
     bool use_sparse,
     uint32_t max_seq_len_hint) {
 #ifdef MLX_NODE_METAL_ENABLED
@@ -5512,6 +5578,10 @@ extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
         !q_seq_ids || !q_positions || !std::isfinite(sm_scale)) {
       return nullptr;
     }
+    if (kv_fmt > 1u) {
+      return nullptr;
+    }
+    const bool is_int8 = (kv_fmt == 1u);
     if (is_int8 && (!k_scales || !v_scales)) return nullptr;
     if (use_sparse && !topk_indices) return nullptr;
 
@@ -5576,10 +5646,15 @@ extern "C" mlx_array* mlx_nemochonk_dsa_paged_mqa(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::dsa_paged_mqa(
+      q, key_cache, value_cache, k_scales, v_scales, block_tables, q_seq_ids,
+      q_positions, topk_indices, sm_scale, kv_fmt, use_sparse,
+      max_seq_len_hint);
 #else
   (void)q; (void)key_cache; (void)value_cache; (void)k_scales; (void)v_scales;
   (void)block_tables; (void)q_seq_ids; (void)q_positions; (void)topk_indices;
-  (void)sm_scale; (void)is_int8; (void)use_sparse; (void)max_seq_len_hint;
+  (void)sm_scale; (void)kv_fmt; (void)use_sparse; (void)max_seq_len_hint;
   return nullptr;
 #endif
 }
@@ -5611,6 +5686,8 @@ extern "C" mlx_array* mlx_nemochonk_clamped_relu2(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::clamped_relu2(x, scale, round_tanh_bf16);
 #else
   (void)x; (void)scale; (void)round_tanh_bf16;
   return nullptr;
@@ -5670,6 +5747,10 @@ extern "C" bool mlx_nemochonk_moe_router(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::moe_router(
+      logits, bias, top_k, routed_scale, bias_in_logit_space, out_indices,
+      out_weights);
 #else
   (void)logits; (void)bias; (void)top_k; (void)routed_scale; (void)bias_in_logit_space;
   return false;
@@ -5757,6 +5838,10 @@ extern "C" mlx_array* mlx_nemochonk_mxfp4_moe_decode(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp4_moe_decode(
+      z_in, w1_q, w1_s, w2_q, w2_s, indices, weights, norm_w, clamp_scale,
+      norm_eps, round_tanh_bf16);
 #else
   (void)z_in; (void)w1_q; (void)w1_s; (void)w2_q; (void)w2_s;
   (void)indices; (void)weights; (void)norm_w;
@@ -5822,6 +5907,9 @@ extern "C" bool mlx_nemochonk_mxfp8_pack_with_scale(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp8_pack_with_scale(
+      w, qscale_weight, out_packed, out_scales);
 #else
   (void)w; (void)qscale_weight;
   return false;
@@ -5864,6 +5952,8 @@ extern "C" mlx_array* mlx_nemochonk_lm_head_f32(mlx_array* x, mlx_array* w) {
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::lm_head_f32(x, w);
 #else
   (void)x; (void)w;
   return nullptr;
@@ -5944,6 +6034,10 @@ extern "C" bool mlx_nemochonk_wide_write_read_norm(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::wide_write_read_norm(
+      r, u_a, u_b, write_logit, retention_logit, max_forget, next_read_logit,
+      next_norm_w, eps, out_r, out_x);
 #else
   (void)r; (void)u_a; (void)u_b; (void)write_logit; (void)retention_logit;
   (void)max_forget; (void)next_read_logit; (void)next_norm_w; (void)eps;
@@ -6033,6 +6127,10 @@ extern "C" bool mlx_nemochonk_wide_write_dual_read_norm(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::wide_write_dual_read_norm(
+      r, u_a, u_b, write_logit, retention_logit, max_forget, read_logit_a,
+      norm_w_a, read_logit_b, norm_w_b, eps, out_r, out_a, out_b);
 #else
   (void)r; (void)u_a; (void)u_b; (void)write_logit; (void)retention_logit;
   (void)max_forget; (void)read_logit_a; (void)norm_w_a; (void)read_logit_b;
@@ -6154,6 +6252,11 @@ extern "C" bool mlx_nemochonk_gdp_verify_deferred(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_verify_deferred(
+      qkv_gate, decay_beta, conv_w, a_log, dt_bias, o_norm_w, conv_state_in,
+      rec_state_in, num_householder, decay_lower_bound, norm_eps, out_y,
+      out_k_hat_tape, out_v_tape, out_g_beta_tape, out_conv_tape);
 #else
   (void)qkv_gate; (void)decay_beta; (void)conv_w; (void)a_log; (void)dt_bias;
   (void)o_norm_w; (void)conv_state_in; (void)rec_state_in;
@@ -6215,6 +6318,9 @@ extern "C" mlx_array* mlx_nemochonk_gdp_replay_commit(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_replay_commit(
+      rec_state_in, k_hat_tape, v_tape, g_beta_tape, keep_steps);
 #else
   (void)rec_state_in; (void)k_hat_tape; (void)v_tape; (void)g_beta_tape; (void)keep_steps;
   return nullptr;
@@ -6273,6 +6379,9 @@ extern "C" mlx_array* mlx_nemochonk_gdp_replay_commit_lane(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_replay_commit_lane(
+      rec_state_in, k_hat_tape, v_tape, g_beta_tape, lane_idx, keep_steps);
 #else
   (void)rec_state_in; (void)k_hat_tape; (void)v_tape; (void)g_beta_tape;
   (void)lane_idx; (void)keep_steps;
@@ -6351,6 +6460,10 @@ extern "C" mlx_array* mlx_nemochonk_dsa_flat_overlay_mqa(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::dsa_flat_overlay_mqa(
+      q, k_base, v_base, k_ov, v_ov, topk_indices, start_pos, sm_scale,
+      use_sparse);
 #else
   (void)q; (void)k_base; (void)v_base; (void)k_ov; (void)v_ov;
   (void)topk_indices; (void)start_pos; (void)sm_scale; (void)use_sparse;
@@ -6370,9 +6483,15 @@ extern "C" mlx_array* mlx_nemochonk_mxfp4_moe_grouped(
     float clamp_scale,
     float norm_eps,
     bool round_tanh_bf16) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return mlx_node::nemochonk_cuda::mxfp4_moe_grouped(
+      z_in, w1_q, w1_s, w2_q, w2_s, indices, weights, norm_w, clamp_scale,
+      norm_eps, round_tanh_bf16);
+#else
   return mlx_nemochonk_mxfp4_moe_decode(
       z_in, w1_q, w1_s, w2_q, w2_s, indices, weights, norm_w,
       clamp_scale, norm_eps, round_tanh_bf16);
+#endif
 }
 
 extern "C" mlx_array* mlx_nemochonk_mxfp4_moe_prefill(
@@ -6466,6 +6585,10 @@ extern "C" mlx_array* mlx_nemochonk_mxfp4_moe_prefill(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp4_moe_prefill(
+      z_in, w1_q, w1_s, w2_q, w2_s, indices, weights, norm_w, clamp_scale,
+      norm_eps, round_tanh_bf16);
 #else
   (void)z_in; (void)w1_q; (void)w1_s; (void)w2_q; (void)w2_s;
   (void)indices; (void)weights; (void)norm_w;
@@ -6519,6 +6642,8 @@ extern "C" bool mlx_nemochonk_mxfp8_quantize(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp8_quantize(w, out_packed, out_scales);
 #else
   (void)w;
   return false;
@@ -6563,6 +6688,8 @@ extern "C" mlx_array* mlx_nemochonk_bf16_linear(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::bf16_linear(x, w, clamp_relu2_scale);
 #else
   (void)x; (void)w; (void)clamp_relu2_scale;
   return nullptr;
@@ -6604,6 +6731,8 @@ extern "C" mlx_array* mlx_nemochonk_lm_head_argmax(mlx_array* x, mlx_array* w) {
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::lm_head_argmax(x, w);
 #else
   (void)x; (void)w;
   return nullptr;
@@ -6650,6 +6779,8 @@ extern "C" mlx_array* mlx_nemochonk_mxfp8_lm_head_argmax(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp8_lm_head_argmax(x, w_u32, s_u8);
 #else
   (void)x; (void)w_u32; (void)s_u8;
   return nullptr;
@@ -6699,6 +6830,9 @@ extern "C" mlx_array* mlx_nemochonk_mxfp8_linear(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp8_linear(
+      x, w_u32, s_u8, clamp_relu2_scale);
 #else
   (void)x; (void)w_u32; (void)s_u8; (void)clamp_relu2_scale;
   return nullptr;
@@ -6734,9 +6868,26 @@ extern "C" mlx_array* mlx_nemochonk_fp8_roundtrip_128(mlx_array* x) {
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::fp8_roundtrip_128(x);
 #else
   (void)x;
   return nullptr;
+#endif
+}
+
+extern "C" bool mlx_nemochonk_fp8_quantize_128(
+    mlx_array* x,
+    mlx_array** out_q,
+    mlx_array** out_scales) {
+  if (!out_q || !out_scales) return false;
+  *out_q = nullptr;
+  *out_scales = nullptr;
+#if !defined(MLX_NODE_METAL_ENABLED) && defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::fp8_quantize_128(x, out_q, out_scales);
+#else
+  (void)x;
+  return false;
 #endif
 }
 
@@ -6789,6 +6940,8 @@ extern "C" bool mlx_nemochonk_mxfp4_quantize(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp4_quantize(w, out_packed, out_scales);
 #else
   (void)w;
   return false;
@@ -6839,6 +6992,8 @@ extern "C" mlx_array* mlx_nemochonk_mxfp4_lm_head_argmax(
   } catch (...) {
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp4_lm_head_argmax(x, w_q, w_s);
 #else
   (void)x; (void)w_q; (void)w_s;
   return nullptr;
@@ -6908,6 +7063,9 @@ extern "C" bool mlx_nemochonk_mxfp4_lm_head_topk16(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::mxfp4_lm_head_topk16(
+      x, w_q, w_s, out_ids, out_vals, out_no_nan);
 #else
   (void)x; (void)w_q; (void)w_s;
   return false;
@@ -6987,6 +7145,11 @@ extern "C" bool mlx_nemochonk_sparse_topk16_sample(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::sparse_topk16_sample(
+      top16_ids, top16_vals, no_nan, uniforms, temperature, top_k, top_p,
+      min_p, vocab_size, temperature_first, out_sampled, out_sparse_ids,
+      out_sparse_probs);
 #else
   (void)top16_ids; (void)top16_vals; (void)no_nan; (void)uniforms;
   (void)temperature; (void)top_k; (void)top_p; (void)min_p;
@@ -7139,6 +7302,11 @@ extern "C" bool mlx_nemochonk_gdp_verify_deferred_lanes(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_verify_deferred_lanes(
+      qkv_gate, decay_beta, conv_w, a_log, dt_bias, o_norm_w, conv_states_in,
+      rec_states_in, b, num_householder, decay_lower_bound, norm_eps, out_y,
+      out_k_hat_tape, out_v_tape, out_g_beta_tape, out_conv_tape);
 #else
   (void)qkv_gate; (void)decay_beta; (void)conv_w; (void)a_log; (void)dt_bias;
   (void)o_norm_w; (void)conv_states_in; (void)rec_states_in; (void)b;
@@ -7271,6 +7439,10 @@ extern "C" bool mlx_nemochonk_gdp_replay_commit_lanes(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::gdp_replay_commit_lanes(
+      rec_states_in, conv_states_in, k_hat_tape, v_tape, g_beta_tape,
+      conv_state_tape, keep_steps, b, out_conv_states, out_rec_states);
 #else
   (void)rec_states_in; (void)conv_states_in; (void)k_hat_tape; (void)v_tape;
   (void)g_beta_tape; (void)conv_state_tape; (void)keep_steps; (void)b;
@@ -7330,8 +7502,70 @@ extern "C" bool mlx_nemochonk_bf16_linear_split2(
   } catch (...) {
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::nemochonk_cuda::bf16_linear_split2(
+      x, w, split_n, out0, out1);
 #else
   (void)x; (void)w; (void)split_n;
   return false;
+#endif
+}
+
+extern "C" void mlx_nemochonk_cuda_precompile() {
+#if !defined(MLX_NODE_METAL_ENABLED) && defined(MLX_NODE_CUDA_ENABLED)
+  try {
+    if (!mlx::core::cu::is_available() || mlx::core::gpu::device_count() <= 0 ||
+        mlx::core::default_device() != mlx::core::Device::gpu) {
+      return;
+    }
+    auto& dev = mlx::core::cu::device(mlx::core::Device::gpu);
+    if (dev.compute_capability_major() < 8) {
+      return;
+    }
+    // Ensure primary CUDA context is initialized on the calling thread before
+    // spawning parallel NVRTC compilation workers.
+    dev.make_current();
+
+    using PrecompileFn = void (*)(mlx::core::cu::Device&);
+    constexpr PrecompileFn kFns[] = {
+        &mlx_node::nemochonk_cuda::precompile_dsa_module,
+        &mlx_node::nemochonk_cuda::precompile_lm_head_module,
+        &mlx_node::nemochonk_cuda::precompile_moe_module,
+        &mlx_node::nemochonk_cuda::precompile_gdp_module,
+        &mlx_node::nemochonk_cuda::precompile_wide_residual_module,
+    };
+
+    struct ThreadJoiner {
+      std::vector<std::thread> threads;
+      ~ThreadJoiner() noexcept {
+        for (auto& t : threads) {
+          if (t.joinable()) {
+            t.join();
+          }
+        }
+      }
+    };
+
+    ThreadJoiner joiner;
+    joiner.threads.reserve(sizeof(kFns) / sizeof(kFns[0]));
+    for (PrecompileFn fn : kFns) {
+      joiner.threads.emplace_back([&dev, fn]() {
+        try {
+          dev.make_current();
+          fn(dev);
+        } catch (const std::exception& e) {
+          std::cerr << "[nemochonk] CUDA module precompile warning: "
+                    << e.what() << std::endl;
+        } catch (...) {
+          std::cerr << "[nemochonk] CUDA module precompile unknown error"
+                    << std::endl;
+        }
+      });
+    }
+  } catch (const std::exception& e) {
+    std::cerr << "[nemochonk] mlx_nemochonk_cuda_precompile: " << e.what()
+              << std::endl;
+  } catch (...) {
+  }
 #endif
 }

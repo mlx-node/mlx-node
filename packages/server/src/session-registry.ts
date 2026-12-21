@@ -364,8 +364,8 @@ export interface SessionRegistryOptions {
   identity?: ModelIdentity;
   /** The served window the model registry read once for this binding; stamped on its traces. */
   servedWindowTokens?: number;
-  /** Served KV cache format from load-time context limits (`'int8'` | `'bf16'`). */
-  kvFormat?: 'int8' | 'bf16';
+  /** Served KV cache format from load-time context limits (`'fp8'` | `'int8'` | `'bf16'`). */
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /** Per-session registry toggling opt-in `/perf-metrics on` profiling. */
   perfMetrics?: PerfMetricsRegistry;
   /** Process identity key (`<startedAt>-<pid>`) stamped on turn traces. */

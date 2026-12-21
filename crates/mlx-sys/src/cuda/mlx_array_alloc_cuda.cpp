@@ -56,6 +56,24 @@ constexpr size_t kKvStageAlignBytes = size_t{1} << 20;  // 1 MiB growth granular
 constexpr size_t kKvMaxDescsPerChunk = 8192;            // 192 KiB pinned + 192 KiB dev descs
 constexpr size_t kKvCoalesceThreshold = 4;
 
+constexpr size_t kUploadRingSlots = 4;
+constexpr size_t kUploadSlotMaxBytes = size_t{16} << 20;    // 16 MiB per slot (64 MiB max ring)
+constexpr size_t kUploadSlotAlignBytes = size_t{64} << 10;  // 64 KiB growth granularity
+
+inline size_t align_up_upload(size_t n) noexcept {
+  if (n == 0) {
+    return kUploadSlotAlignBytes;
+  }
+  const size_t rem = n % kUploadSlotAlignBytes;
+  if (rem == 0) {
+    return n;
+  }
+  if (n > std::numeric_limits<size_t>::max() - (kUploadSlotAlignBytes - rem)) {
+    return kUploadSlotMaxBytes;
+  }
+  return n + (kUploadSlotAlignBytes - rem);
+}
+
 inline size_t align_up_stage(size_t n) noexcept {
   if (n == 0) {
     return kKvStageAlignBytes;
@@ -182,11 +200,108 @@ struct CudaAllocStream {
   KvStageDesc* dev_descs{nullptr};
   size_t dev_descs_cap{0};
 
+  // Reusable 4-slot pinned host ring for fast H2D weight & block-table uploads
+  // without per-tensor `cudaMallocHost`/`cudaFreeHost` or `encoder.synchronize()`.
+  struct UploadRingSlot {
+    void* ptr{nullptr};
+    size_t cap{0};
+    cudaEvent_t done_event{nullptr};
+    bool in_flight{false};
+  };
+  UploadRingSlot upload_ring[kUploadRingSlots]{};
+  size_t upload_ring_cursor{0};
+  bool upload_pending{false};
+
+  bool has_upload_staging_locked() const noexcept {
+    for (size_t i = 0; i < kUploadRingSlots; ++i) {
+      if (upload_ring[i].ptr != nullptr || upload_ring[i].done_event != nullptr) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void clear_upload_in_flight_locked() noexcept {
+    upload_pending = false;
+    for (size_t i = 0; i < kUploadRingSlots; ++i) {
+      upload_ring[i].in_flight = false;
+    }
+  }
+
+  void release_upload_staging_locked() noexcept {
+    if (stream != nullptr && (upload_pending || kv_alloc_pending)) {
+      cudaStreamSynchronize(stream);
+      kv_alloc_pending = false;
+    }
+    clear_upload_in_flight_locked();
+    for (size_t i = 0; i < kUploadRingSlots; ++i) {
+      if (upload_ring[i].done_event != nullptr) {
+        cudaEventDestroy(upload_ring[i].done_event);
+        upload_ring[i].done_event = nullptr;
+      }
+      if (upload_ring[i].ptr != nullptr) {
+        cudaFreeHost(upload_ring[i].ptr);
+        upload_ring[i].ptr = nullptr;
+        upload_ring[i].cap = 0;
+      }
+    }
+    upload_ring_cursor = 0;
+  }
+
+  size_t ensure_upload_slot_locked(size_t slot_idx, size_t needed) {
+    auto& slot = upload_ring[slot_idx];
+    if (slot.done_event == nullptr) {
+      if (cudaEventCreateWithFlags(&slot.done_event, cudaEventDisableTiming) !=
+          cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+      }
+    }
+    const size_t target = std::min(
+        kUploadSlotMaxBytes,
+        align_up_upload(std::max(needed, kUploadSlotAlignBytes)));
+    if (slot.ptr != nullptr && slot.cap >= target) {
+      return slot.cap;
+    }
+    if (slot.in_flight) {
+      if (cudaEventSynchronize(slot.done_event) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+      }
+      slot.in_flight = false;
+    }
+    void* next = nullptr;
+    if (cudaHostAlloc(&next, target, cudaHostAllocPortable) == cudaSuccess) {
+      if (slot.ptr != nullptr) {
+        cudaFreeHost(slot.ptr);
+      }
+      slot.ptr = next;
+      slot.cap = target;
+      return slot.cap;
+    }
+    cudaGetLastError();
+    if (slot.ptr != nullptr && slot.cap > 0) {
+      return slot.cap;
+    }
+    for (size_t try_cap = target / 2; try_cap >= kUploadSlotAlignBytes;
+         try_cap /= 2) {
+      const size_t aligned = align_up_upload(try_cap);
+      if (cudaHostAlloc(&next, aligned, cudaHostAllocPortable) == cudaSuccess) {
+        slot.ptr = next;
+        slot.cap = aligned;
+        return slot.cap;
+      }
+      cudaGetLastError();
+    }
+    return 0;
+  }
+
   void release_staging_locked() noexcept {
     if (stream != nullptr) {
       cudaStreamSynchronize(stream);
       kv_alloc_pending = false;
     }
+    release_upload_staging_locked();
     if (dev_stage != nullptr) {
       cudaFree(dev_stage);
       dev_stage = nullptr;
@@ -2578,8 +2693,233 @@ bool mlx_cuda_kv_copy_h2d_batch(mlx_array* const* dsts,
 #endif
 }
 
+// Allocate a CUDA device-resident leaf array (`device >= 0`) directly from raw
+// host bytes using the persistent 4-slot pinned staging ring on
+// `cuda_alloc_stream()`, avoiding per-tensor `cudaMallocHost`/`cudaFreeHost`
+// and MLX's 16 KiB `move_to_device_memory` `encoder.synchronize()` cliff.
+//
+// - When `sync_after_copy == true`, drains only `cuda_alloc_stream()` (never
+//   MLX's default compute stream or active CUDA Graph!) before returning so
+//   the array is immediately readable on `default_stream(Device::gpu)`.
+// - When `sync_after_copy == false`, leaves the H2D DMA overlapped on
+//   `cuda_alloc_stream()`; caller MUST call `mlx_cuda_flush_upload_stream()`
+//   before any GPU kernel on `default_stream(Device::gpu)` reads the array.
+//
+// Returns nullptr on non-CUDA builds, CPU default device, `nbytes <= 8`,
+// invalid shape/dtype, or allocation failure (caller falls back cleanly).
+mlx_array* mlx_array_from_host_bytes_cuda_pooled(const void* data,
+                                                 size_t nbytes,
+                                                 const int64_t* shape,
+                                                 size_t ndim,
+                                                 int32_t dtype_code,
+                                                 bool sync_after_copy) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (!mlx::core::cu::is_available() ||
+        mlx::core::default_device() != mlx::core::Device::gpu ||
+        data == nullptr || nbytes <= 8 || (ndim > 0 && shape == nullptr) ||
+        !known_dtype_code(dtype_code)) {
+      return nullptr;
+    }
+    const auto dtype = to_mlx_dtype(dtype_code);
+    mlx::core::Shape target;
+    target.reserve(ndim);
+    size_t numel = 1;
+    for (size_t i = 0; i < ndim; ++i) {
+      if (shape[i] <= 0 ||
+          shape[i] > std::numeric_limits<mlx::core::ShapeElem>::max()) {
+        return nullptr;
+      }
+      const size_t d = static_cast<size_t>(shape[i]);
+      if (numel > std::numeric_limits<size_t>::max() / d) {
+        return nullptr;
+      }
+      numel *= d;
+      target.push_back(static_cast<mlx::core::ShapeElem>(shape[i]));
+    }
+    if (numel > std::numeric_limits<size_t>::max() / dtype.size() ||
+        numel * dtype.size() != nbytes) {
+      return nullptr;
+    }
+
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    cudaStream_t stream = s.ensure(dev_idx);
+
+    auto buf = mlx::core::cu::allocator().malloc_async(nbytes, dev_idx, stream);
+    if (buf.ptr() == nullptr) {
+      cudaGetLastError();
+      return nullptr;
+    }
+    mlx::core::allocator::Data data_owner(
+        buf, [](mlx::core::allocator::Buffer b) {
+          mlx::core::allocator::allocator().free(b);
+        });
+    auto* dst_cbuf = static_cast<mlx::core::cu::CudaBuffer*>(buf.ptr());
+    if (dst_cbuf == nullptr || dst_cbuf->device < 0 ||
+        dst_cbuf->data == nullptr) {
+      return nullptr;
+    }
+
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    auto* dst_bytes = static_cast<uint8_t*>(dst_cbuf->data);
+    size_t off = 0;
+    cudaEvent_t last_done_event = nullptr;
+    while (off < nbytes) {
+      const size_t slot_idx = s.upload_ring_cursor++ % kUploadRingSlots;
+      const size_t remaining = nbytes - off;
+      const size_t slot_cap = s.ensure_upload_slot_locked(slot_idx, remaining);
+      if (slot_cap == 0) {
+        if (off > 0) {
+          cudaStreamSynchronize(stream);
+          s.clear_upload_in_flight_locked();
+          s.kv_alloc_pending = false;
+        }
+        return nullptr;
+      }
+      auto& slot = s.upload_ring[slot_idx];
+      if (slot.in_flight) {
+        cudaError_t wait_err = cudaEventSynchronize(slot.done_event);
+        if (wait_err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          s.clear_upload_in_flight_locked();
+          s.kv_alloc_pending = false;
+          return nullptr;
+        }
+        slot.in_flight = false;
+      }
+      const size_t chunk = std::min(remaining, slot_cap);
+      std::memcpy(slot.ptr, src_bytes + off, chunk);
+      cudaError_t err = cudaMemcpyAsync(
+          dst_bytes + off, slot.ptr, chunk, cudaMemcpyHostToDevice, stream);
+      if (err != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        s.clear_upload_in_flight_locked();
+        s.kv_alloc_pending = false;
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_array_from_host_bytes_cuda_pooled: cudaMemcpyAsync H2D failed: %s\n",
+            cudaGetErrorString(err));
+        return nullptr;
+      }
+      err = cudaEventRecord(slot.done_event, stream);
+      if (err != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        s.clear_upload_in_flight_locked();
+        s.kv_alloc_pending = false;
+        return nullptr;
+      }
+      slot.in_flight = true;
+      last_done_event = slot.done_event;
+      s.upload_pending = true;
+      off += chunk;
+    }
+
+    if (sync_after_copy && last_done_event != nullptr) {
+      // Wait only for this upload's completion event on the isolated copy
+      // stream (not MLX's compute stream), ensuring the device buffer is
+      // visible to any subsequent compute kernel without cross-thread
+      // `cudaStreamWaitEvent` during CUDA Graph capture.
+      cudaError_t err = cudaEventSynchronize(last_done_event);
+      if (err != cudaSuccess) {
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_array_from_host_bytes_cuda_pooled: cudaEventSynchronize failed: %s\n",
+            cudaGetErrorString(err));
+        return nullptr;
+      }
+      s.clear_upload_in_flight_locked();
+      s.kv_alloc_pending = false;
+    }
+
+    try {
+      array a(std::move(data_owner), std::move(target), dtype);
+      return wrap(std::move(a));
+    } catch (...) {
+      if (!sync_after_copy) {
+        cudaStreamSynchronize(stream);
+        s.clear_upload_in_flight_locked();
+        s.kv_alloc_pending = false;
+      }
+      throw;
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] mlx_array_from_host_bytes_cuda_pooled: %s\n",
+                 e.what());
+    return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+#else
+  (void)data;
+  (void)nbytes;
+  (void)shape;
+  (void)ndim;
+  (void)dtype_code;
+  (void)sync_after_copy;
+  return nullptr;
+#endif
+}
+
+// Drain any queued async pooled H2D uploads on `cuda_alloc_stream()` so all
+// uploaded device buffers are visible to MLX's default GPU stream.
+// Fast-paths out with zero CUDA calls when no upload is pending.
+bool mlx_cuda_flush_upload_stream() {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.upload_pending || s.stream == nullptr) {
+      return true;
+    }
+    if (s.dev >= 0) {
+      mlx::core::cu::device(s.dev).make_current();
+    }
+    cudaError_t err = cudaStreamSynchronize(s.stream);
+    if (err != cudaSuccess) {
+      std::fprintf(
+          stderr,
+          "[MLX] mlx_cuda_flush_upload_stream: cudaStreamSynchronize failed: %s\n",
+          cudaGetErrorString(err));
+      return false;
+    }
+    s.clear_upload_in_flight_locked();
+    s.kv_alloc_pending = false;
+    return true;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] mlx_cuda_flush_upload_stream: %s\n", e.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+#else
+  return true;
+#endif
+}
+
+// Drain pending pooled H2D uploads and free the pinned upload staging ring.
+// Fast-paths out with zero CUDA calls when nothing is allocated/pending.
+void mlx_cuda_release_upload_staging() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.upload_pending && !s.has_upload_staging_locked()) {
+      return;
+    }
+    if (s.dev >= 0) {
+      mlx::core::cu::device(s.dev).make_current();
+    }
+    s.release_upload_staging_locked();
+  } catch (...) {
+  }
+#endif
+}
+
 // Release reusable CUDA pinned/device KV transfer staging buffers.
-// Fast-paths out with zero CUDA calls when all four staging pointers are null
+// Fast-paths out with zero CUDA calls when all staging pointers are null
 // so CPU-only hosts or processes that never ran KV transfers never initialize
 // a CUDA context.
 void mlx_cuda_release_kv_staging() noexcept {
@@ -2587,7 +2927,8 @@ void mlx_cuda_release_kv_staging() noexcept {
   try {
     auto& s = cuda_alloc_stream();
     std::lock_guard<std::mutex> lock(s.mu);
-    if (!s.kv_alloc_pending && s.pinned_stage == nullptr &&
+    if (!s.kv_alloc_pending && !s.upload_pending &&
+        !s.has_upload_staging_locked() && s.pinned_stage == nullptr &&
         s.dev_stage == nullptr && s.pinned_descs == nullptr &&
         s.dev_descs == nullptr) {
       return;

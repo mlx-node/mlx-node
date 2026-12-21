@@ -12,6 +12,7 @@ use mlx_sys as sys;
 use napi::{Error, Result};
 use sha2::{Digest, Sha256};
 
+use crate::accelerator::{ActiveBackend, active_backend};
 use crate::array::{DType, MxArray};
 use crate::kernels::nemochonk as nc_kernels;
 use crate::utils::safetensors::{SafeTensorDType, SafeTensorsFile, TensorInfo};
@@ -26,6 +27,14 @@ pub enum NemoChonkLinear {
     /// - `w_u32`: `[out_features, in_features / 4]` UInt32
     /// - `s_u8`: `[out_features, in_features / 32]` UInt8 (UE8M0 exponents)
     Mxfp8 { w_u32: MxArray, s_u8: MxArray },
+    /// MXFP8 quantized weight with pre-swizzled 128×4 cuBLASLt UE8M0 scales
+    /// (constructed on Blackwell+ CUDA for `N % 128 == 0, K % 128 == 0` weights;
+    /// zero overhead on Metal/CPU).
+    Mxfp8Swizzled {
+        w_u32: MxArray,
+        s_u8: MxArray,
+        swizzled_scales: MxArray,
+    },
 }
 
 impl NemoChonkLinear {
@@ -47,47 +56,135 @@ impl NemoChonkLinear {
         Ok((1..=Self::MXFP8_AOT_MAX_M).contains(&m))
     }
 
+    /// Build a lazy 128×4 cuBLASLt-swizzled UE8M0 scale array on Blackwell+ CUDA
+    /// (`sm >= 10`) when `(N, K)` meets `mlx_mxfp8_prefill_cuda(mode=0)`'s cuBLASLt
+    /// contract (`N >= 128, N % 128 == 0, K >= 128, K % 128 == 0`). Zero overhead on
+    /// Metal/CPU or off-contract shapes.
+    fn maybe_prepare_cuda_swizzled_scales(s_u8: &MxArray) -> Option<MxArray> {
+        if active_backend() != ActiveBackend::CudaGpu {
+            return None;
+        }
+        let sm_major = crate::accelerator::caps().cuda_sm.map_or(0, |(maj, _)| maj);
+        if sm_major < 10 {
+            return None;
+        }
+        if s_u8.ndim().ok() != Some(2) || s_u8.dtype().ok() != Some(DType::Uint8) {
+            return None;
+        }
+        let n = s_u8.shape_at(0).ok()?;
+        let k_groups = s_u8.shape_at(1).ok()?;
+        let k = k_groups.checked_mul(32)?;
+        if n < 128 || n % 128 != 0 || k < 128 || k % 128 != 0 {
+            return None;
+        }
+        crate::kernels::hy4::nvfp4_swizzle_scales(s_u8)
+            .ok()
+            .flatten()
+    }
+
+    fn build_mxfp8(w_u32: MxArray, s_u8: MxArray) -> Result<Self> {
+        if let Some(sw) = Self::maybe_prepare_cuda_swizzled_scales(&s_u8) {
+            MxArray::eval_arrays(&[&w_u32, &s_u8, &sw])?;
+            Ok(Self::Mxfp8Swizzled {
+                w_u32,
+                s_u8,
+                swizzled_scales: sw,
+            })
+        } else {
+            MxArray::eval_arrays(&[&w_u32, &s_u8])?;
+            Ok(Self::Mxfp8 { w_u32, s_u8 })
+        }
+    }
+
+    fn build_mxfp8_deferred(
+        w_u32: MxArray,
+        s_u8: MxArray,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Self> {
+        if let Some(sw) = Self::maybe_prepare_cuda_swizzled_scales(&s_u8) {
+            batch.push(&w_u32);
+            batch.push(&s_u8);
+            batch.push(&sw);
+            Ok(Self::Mxfp8Swizzled {
+                w_u32,
+                s_u8,
+                swizzled_scales: sw,
+            })
+        } else {
+            batch.push(&w_u32);
+            batch.push(&s_u8);
+            Ok(Self::Mxfp8 { w_u32, s_u8 })
+        }
+    }
+
+    #[inline]
+    fn forward_mxfp8(
+        x: &MxArray,
+        w_u32: &MxArray,
+        s_u8: &MxArray,
+        swizzled_scales: Option<&MxArray>,
+        clamp_scale: f32,
+    ) -> Result<MxArray> {
+        if active_backend() == ActiveBackend::CudaGpu {
+            return nc_kernels::mxfp8_linear_with_swizzled_scales(
+                x,
+                w_u32,
+                s_u8,
+                swizzled_scales,
+                clamp_scale,
+            );
+        }
+        if Self::mxfp8_use_aot(x)? {
+            return nc_kernels::mxfp8_linear(x, w_u32, s_u8, clamp_scale);
+        }
+        let mode = c"mxfp8";
+        let raw = unsafe {
+            sys::mlx_quantized_matmul(
+                x.as_raw_ptr(),
+                w_u32.as_raw_ptr(),
+                s_u8.as_raw_ptr(),
+                std::ptr::null_mut(),
+                true,
+                32,
+                8,
+                mode.as_ptr(),
+            )
+        };
+        let y = MxArray::from_handle(raw, "nemochonk::linear_mxfp8")?;
+        if clamp_scale > 0.0 {
+            nc_kernels::clamped_relu2(&y, clamp_scale, false)
+        } else {
+            Ok(y)
+        }
+    }
+
     /// Apply this linear projection to `x [..., in_features]` -> `[..., out_features]` BF16.
     #[inline]
     pub fn forward(&self, x: &MxArray) -> Result<MxArray> {
         match self {
             Self::Bf16(w) => nc_kernels::bf16_linear(x, w, 0.0),
-            Self::Mxfp8 { w_u32, s_u8 } => {
-                if Self::mxfp8_use_aot(x)? {
-                    return nc_kernels::mxfp8_linear(x, w_u32, s_u8, 0.0);
-                }
-                let mode = c"mxfp8";
-                let raw = unsafe {
-                    sys::mlx_quantized_matmul(
-                        x.as_raw_ptr(),
-                        w_u32.as_raw_ptr(),
-                        s_u8.as_raw_ptr(),
-                        std::ptr::null_mut(),
-                        true,
-                        32,
-                        8,
-                        mode.as_ptr(),
-                    )
-                };
-                MxArray::from_handle(raw, "nemochonk::linear_mxfp8")
-            }
+            Self::Mxfp8 { w_u32, s_u8 } => Self::forward_mxfp8(x, w_u32, s_u8, None, 0.0),
+            Self::Mxfp8Swizzled {
+                w_u32,
+                s_u8,
+                swizzled_scales,
+            } => Self::forward_mxfp8(x, w_u32, s_u8, Some(swizzled_scales), 0.0),
         }
     }
 
     /// Apply this linear projection followed by `ClampedReLU2(clamp_scale, round_bf16=false)`.
-    /// For BF16 weights (M == 1) and small-`M` (`M <= 5`) MXFP8 weights, fuses the activation
-    /// directly in the AOT linear kernel epilogue (1 dispatch, 0 CB budget).
+    /// For BF16 weights and small-`M` MXFP8 weights (`M <= 5` Metal, `M <= 8` CUDA), fuses
+    /// the activation directly in the linear kernel epilogue (1 dispatch).
     #[inline]
     pub fn forward_clamped_relu2(&self, x: &MxArray, clamp_scale: f32) -> Result<MxArray> {
         match self {
             Self::Bf16(w) => nc_kernels::bf16_linear(x, w, clamp_scale),
-            Self::Mxfp8 { w_u32, s_u8 } => {
-                if Self::mxfp8_use_aot(x)? {
-                    return nc_kernels::mxfp8_linear(x, w_u32, s_u8, clamp_scale);
-                }
-                let h1 = self.forward(x)?;
-                nc_kernels::clamped_relu2(&h1, clamp_scale, false)
-            }
+            Self::Mxfp8 { w_u32, s_u8 } => Self::forward_mxfp8(x, w_u32, s_u8, None, clamp_scale),
+            Self::Mxfp8Swizzled {
+                w_u32,
+                s_u8,
+                swizzled_scales,
+            } => Self::forward_mxfp8(x, w_u32, s_u8, Some(swizzled_scales), clamp_scale),
         }
     }
 
@@ -99,14 +196,30 @@ impl NemoChonkLinear {
                 MxArray::eval_arrays(&[&v])?;
                 Ok(Self::Bf16(v))
             }
-            Self::Mxfp8 { w_u32, s_u8 } => {
+            Self::Mxfp8 { w_u32, s_u8 } | Self::Mxfp8Swizzled { w_u32, s_u8, .. } => {
                 let wu = w_u32.slice_axis(0, start, end)?;
                 let su = s_u8.slice_axis(0, start, end)?;
-                MxArray::eval_arrays(&[&wu, &su])?;
-                Ok(Self::Mxfp8 {
-                    w_u32: wu,
-                    s_u8: su,
-                })
+                Self::build_mxfp8(wu, su)
+            }
+        }
+    }
+
+    fn slice_rows_deferred(
+        &self,
+        start: i64,
+        end: i64,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Self> {
+        match self {
+            Self::Bf16(w) => {
+                let v = w.slice_axis(0, start, end)?;
+                batch.push(&v);
+                Ok(Self::Bf16(v))
+            }
+            Self::Mxfp8 { w_u32, s_u8 } | Self::Mxfp8Swizzled { w_u32, s_u8, .. } => {
+                let wu = w_u32.slice_axis(0, start, end)?;
+                let su = s_u8.slice_axis(0, start, end)?;
+                Self::build_mxfp8_deferred(wu, su, batch)
             }
         }
     }
@@ -115,8 +228,19 @@ impl NemoChonkLinear {
     pub fn from_bf16_and_optional_scale(w: MxArray, qscale: Option<MxArray>) -> Result<Self> {
         if let Some(qs) = qscale {
             let (w_u32, s_u8) = nc_kernels::mxfp8_pack_with_scale(&w, &qs)?;
-            MxArray::eval_arrays(&[&w_u32, &s_u8])?;
-            return Ok(Self::Mxfp8 { w_u32, s_u8 });
+            return Self::build_mxfp8(w_u32, s_u8);
+        }
+        Ok(Self::Bf16(w))
+    }
+
+    fn from_bf16_and_optional_scale_deferred(
+        w: MxArray,
+        qscale: Option<MxArray>,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Self> {
+        if let Some(qs) = qscale {
+            let (w_u32, s_u8) = nc_kernels::mxfp8_pack_with_scale(&w, &qs)?;
+            return Self::build_mxfp8_deferred(w_u32, s_u8, batch);
         }
         Ok(Self::Bf16(w))
     }
@@ -134,10 +258,28 @@ impl NemoChonkLinear {
             let qs_refs: Vec<&MxArray> = qs_vec.iter().collect();
             let qs_cat = MxArray::concatenate_many(qs_refs, Some(0))?;
             let (w_u32, s_u8) = nc_kernels::mxfp8_pack_with_scale(&w_cat, &qs_cat)?;
-            MxArray::eval_arrays(&[&w_u32, &s_u8])?;
-            return Ok(Self::Mxfp8 { w_u32, s_u8 });
+            return Self::build_mxfp8(w_u32, s_u8);
         }
         MxArray::eval_arrays(&[&w_cat])?;
+        Ok(Self::Bf16(w_cat))
+    }
+
+    fn from_concat_bf16_and_optional_scales_deferred(
+        ws: Vec<MxArray>,
+        qscales: Vec<Option<MxArray>>,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Self> {
+        let w_refs: Vec<&MxArray> = ws.iter().collect();
+        let w_cat = MxArray::concatenate_many(w_refs, Some(0))?;
+        let all_scaled = qscales.iter().all(Option::is_some);
+        if all_scaled {
+            let qs_vec: Vec<MxArray> = qscales.into_iter().flatten().collect();
+            let qs_refs: Vec<&MxArray> = qs_vec.iter().collect();
+            let qs_cat = MxArray::concatenate_many(qs_refs, Some(0))?;
+            let (w_u32, s_u8) = nc_kernels::mxfp8_pack_with_scale(&w_cat, &qs_cat)?;
+            return Self::build_mxfp8_deferred(w_u32, s_u8, batch);
+        }
+        batch.push(&w_cat);
         Ok(Self::Bf16(w_cat))
     }
 
@@ -147,12 +289,17 @@ impl NemoChonkLinear {
         match self {
             Self::Bf16(w) => w.nbytes(),
             Self::Mxfp8 { w_u32, s_u8 } => w_u32.nbytes() + s_u8.nbytes(),
+            Self::Mxfp8Swizzled {
+                w_u32,
+                s_u8,
+                swizzled_scales,
+            } => w_u32.nbytes() + s_u8.nbytes() + swizzled_scales.nbytes(),
         }
     }
 
     #[inline]
     pub fn is_mxfp8(&self) -> bool {
-        matches!(self, Self::Mxfp8 { .. })
+        matches!(self, Self::Mxfp8 { .. } | Self::Mxfp8Swizzled { .. })
     }
 }
 
@@ -217,6 +364,43 @@ impl NemoChonkGdpWeights {
         let wqkv_gate = wqkv_gate_db.slice_axis(0, 0, c_all)?;
         let w_decay_beta = wqkv_gate_db.slice_axis(0, c_all, total)?;
         MxArray::eval_arrays(&[&wqkv_gate_db, &wqkv_gate, &w_decay_beta])?;
+        Ok(Self {
+            wqkv_gate_db,
+            wqkv_gate,
+            w_decay_beta,
+            c_all,
+            c_db,
+            conv_w,
+            a_log,
+            dt_bias,
+            o_norm_w,
+            wo,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_fused_deferred(
+        wqkv_gate_db: MxArray,
+        c_all: i64,
+        c_db: i64,
+        conv_w: MxArray,
+        a_log: MxArray,
+        dt_bias: MxArray,
+        o_norm_w: MxArray,
+        wo: MxArray,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Self> {
+        let total = wqkv_gate_db.shape_at(0)?;
+        if total != c_all + c_db {
+            return Err(Error::from_reason(format!(
+                "NemoChonkGdpWeights::from_fused: weight rows {total} != c_all ({c_all}) + c_db ({c_db})"
+            )));
+        }
+        let wqkv_gate = wqkv_gate_db.slice_axis(0, 0, c_all)?;
+        let w_decay_beta = wqkv_gate_db.slice_axis(0, c_all, total)?;
+        batch.push(&wqkv_gate_db);
+        batch.push(&wqkv_gate);
+        batch.push(&w_decay_beta);
         Ok(Self {
             wqkv_gate_db,
             wqkv_gate,
@@ -517,6 +701,38 @@ impl NemoChonkMtpLayerWeights {
         })
     }
 
+    fn new_deferred(
+        attention_norm_w: MxArray,
+        dsa: NemoChonkDsaWeights,
+        ffn: NemoChonkMtpFfn,
+        config: &NemoChonkConfig,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Self> {
+        let q_dim = (config.n_heads * config.head_dim) as i64;
+        let kv_dim = (2 * config.head_dim) as i64;
+        let wkv = dsa.wqkv.slice_rows_deferred(q_dim, q_dim + kv_dim, batch)?;
+        let indexer_wk = if let Some(ref idx_w) = dsa.indexer {
+            let idx_dim = config
+                .mtp
+                .as_ref()
+                .and_then(|m| m.dsa.as_ref())
+                .or(config.dsa.as_ref())
+                .map_or(128, |d| d.head_dim) as i64;
+            let wk = idx_w.wk_wproj.slice_axis(0, 0, idx_dim)?;
+            batch.push(&wk);
+            Some(wk)
+        } else {
+            None
+        };
+        Ok(Self {
+            attention_norm_w,
+            dsa,
+            wkv,
+            indexer_wk,
+            ffn,
+        })
+    }
+
     pub fn nbytes(&self) -> usize {
         self.attention_norm_w.nbytes() + self.dsa.nbytes() + self.ffn.nbytes()
     }
@@ -678,6 +894,8 @@ struct TensorLocation {
 
 struct SafetensorsIndexReader {
     files: Vec<File>,
+    #[cfg(windows)]
+    shard_paths: Vec<PathBuf>,
     locations: HashMap<String, TensorLocation>,
     fingerprint: [u8; 32],
 }
@@ -688,6 +906,92 @@ struct SafetensorsIndexReader {
 struct RoutedExpertScratch {
     u32_buf: Vec<u32>,
     u8_buf: Vec<u8>,
+    /// Per-worker shard `File` handles on Windows so concurrent `seek_read` calls
+    /// never serialize on a single synchronous kernel file-object lock.
+    #[cfg(windows)]
+    worker_files: Vec<Vec<Option<File>>>,
+}
+
+/// Upload raw host bytes directly into a CUDA device-resident leaf `MxArray`
+/// via the persistent 4-slot pinned staging ring. Uses `sync_after_copy = true`
+/// (`cudaEventSynchronize` on the isolated copy stream) so every returned leaf
+/// tensor is immediately visible to MLX's compute stream and any eager/fallback
+/// consumer without risking a cross-stream H2D race. Returns `Ok(None)` off
+/// CUDA, for scalar/tiny `<= 8 B` tensors, or on fallback.
+#[inline]
+fn try_upload_cuda_pooled_bytes(
+    bytes: &[u8],
+    shape: &[i64],
+    dtype: DType,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu || bytes.len() <= 8 {
+        return Ok(None);
+    }
+    let handle = unsafe {
+        sys::mlx_array_from_host_bytes_cuda_pooled(
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            shape.as_ptr(),
+            shape.len(),
+            dtype as i32,
+            true,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "nemochonk::upload_cuda_pooled",
+    )?))
+}
+
+#[inline]
+fn flush_cuda_upload_stream() -> Result<()> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(());
+    }
+    if !unsafe { sys::mlx_cuda_flush_upload_stream() } {
+        return Err(Error::from_reason(
+            "nemochonk::weights: CUDA pooled upload stream flush failed",
+        ));
+    }
+    Ok(())
+}
+
+/// RAII guard that drains any pending async CUDA H2D uploads and frees the
+/// pinned upload staging ring when weight loading finishes or exits on error.
+struct CudaUploadStagingGuard;
+
+impl Drop for CudaUploadStagingGuard {
+    fn drop(&mut self) {
+        unsafe { sys::mlx_cuda_release_upload_staging() };
+    }
+}
+
+/// Deferred per-block GPU evaluation batch for weight packing, concatenation,
+/// and swizzling so we execute ONE `MxArray::eval_arrays` per decoder block
+/// instead of syncing every projection.
+#[derive(Default)]
+struct WeightEvalBatch {
+    arrays: Vec<MxArray>,
+}
+
+impl WeightEvalBatch {
+    #[inline]
+    fn push(&mut self, arr: &MxArray) {
+        self.arrays.push(arr.clone());
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        flush_cuda_upload_stream()?;
+        if !self.arrays.is_empty() {
+            let refs: Vec<&MxArray> = self.arrays.iter().collect();
+            MxArray::eval_arrays(&refs)?;
+            self.arrays.clear();
+        }
+        Ok(())
+    }
 }
 
 fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
@@ -782,7 +1086,7 @@ fn validate_shard_relative_path(shard: &str, index_path: &Path) -> Result<()> {
         )));
     }
     let rel = Path::new(shard);
-    if rel.is_absolute() {
+    if rel.is_absolute() || shard.starts_with('/') || shard.starts_with('\\') {
         return Err(Error::from_reason(format!(
             "Safetensors index {} contains absolute shard path '{shard}'",
             index_path.display()
@@ -963,6 +1267,8 @@ impl SafetensorsIndexReader {
 
         Ok(Self {
             files,
+            #[cfg(windows)]
+            shard_paths,
             locations,
             fingerprint,
         })
@@ -990,18 +1296,48 @@ impl SafetensorsIndexReader {
                 let numel = loc.info.numel();
                 let mut buf = vec![0u16; numel];
                 read_u16_slice_at(file, &mut buf, loc.abs_offset, name)?;
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(buf.as_slice()),
+                    )
+                };
+                if let Some(arr) = try_upload_cuda_pooled_bytes(raw_bytes, &shape, DType::BFloat16)?
+                {
+                    return Ok(arr);
+                }
                 MxArray::from_bfloat16(&buf, &shape)
             }
             SafeTensorDType::F16 => {
                 let numel = loc.info.numel();
                 let mut buf = vec![0u16; numel];
                 read_u16_slice_at(file, &mut buf, loc.abs_offset, name)?;
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(buf.as_slice()),
+                    )
+                };
+                if let Some(arr) = try_upload_cuda_pooled_bytes(raw_bytes, &shape, DType::Float16)?
+                {
+                    return Ok(arr);
+                }
                 MxArray::from_float16(&buf, &shape)
             }
             SafeTensorDType::F32 => {
                 let numel = loc.info.numel();
                 let mut buf = vec![0f32; numel];
                 read_f32_slice_at(file, &mut buf, loc.abs_offset, name)?;
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(buf.as_slice()),
+                    )
+                };
+                if let Some(arr) = try_upload_cuda_pooled_bytes(raw_bytes, &shape, DType::Float32)?
+                {
+                    return Ok(arr);
+                }
                 MxArray::from_float32(&buf, &shape)
             }
             SafeTensorDType::U8 | SafeTensorDType::F8_E4M3 => {
@@ -1009,18 +1345,39 @@ impl SafetensorsIndexReader {
                 read_exact_at_file(file, &mut buf, loc.abs_offset).map_err(|e| {
                     Error::from_reason(format!("Failed to read tensor {name}: {e}"))
                 })?;
+                if let Some(arr) = try_upload_cuda_pooled_bytes(&buf, &shape, DType::Uint8)? {
+                    return Ok(arr);
+                }
                 MxArray::from_uint8(&buf, &shape)
             }
             SafeTensorDType::U32 => {
                 let numel = loc.info.numel();
                 let mut buf = vec![0u32; numel];
                 read_u32_slice_at(file, &mut buf, loc.abs_offset, name)?;
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(buf.as_slice()),
+                    )
+                };
+                if let Some(arr) = try_upload_cuda_pooled_bytes(raw_bytes, &shape, DType::Uint32)? {
+                    return Ok(arr);
+                }
                 MxArray::from_uint32(&buf, &shape)
             }
             SafeTensorDType::I32 => {
                 let numel = loc.info.numel();
                 let mut buf = vec![0i32; numel];
                 read_i32_slice_at(file, &mut buf, loc.abs_offset, name)?;
+                let raw_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(buf.as_slice()),
+                    )
+                };
+                if let Some(arr) = try_upload_cuda_pooled_bytes(raw_bytes, &shape, DType::Int32)? {
+                    return Ok(arr);
+                }
                 MxArray::from_int32(&buf, &shape)
             }
             SafeTensorDType::I8 => {
@@ -1028,6 +1385,9 @@ impl SafetensorsIndexReader {
                 read_exact_at_file(file, &mut buf, loc.abs_offset).map_err(|e| {
                     Error::from_reason(format!("Failed to read tensor {name}: {e}"))
                 })?;
+                if let Some(arr) = try_upload_cuda_pooled_bytes(&buf, &shape, DType::Int8)? {
+                    return Ok(arr);
+                }
                 let i8_slice: &[i8] =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<i8>(), buf.len()) };
                 MxArray::from_int8(i8_slice, &shape)
@@ -1038,70 +1398,94 @@ impl SafetensorsIndexReader {
         }
     }
 
-    fn load_bf16(&self, name: &str) -> Result<MxArray> {
+    fn load_bf16(&self, name: &str, batch: &mut WeightEvalBatch) -> Result<MxArray> {
         let arr = self.load_tensor(name)?;
         if arr.dtype()? == DType::BFloat16 {
             Ok(arr)
         } else {
             let cast = arr.astype(DType::BFloat16)?;
-            MxArray::eval_arrays(&[&cast])?;
+            batch.push(&cast);
             Ok(cast)
         }
     }
 
-    fn load_f32(&self, name: &str) -> Result<MxArray> {
+    fn load_f32(&self, name: &str, batch: &mut WeightEvalBatch) -> Result<MxArray> {
         let arr = self.load_tensor(name)?;
         if arr.dtype()? == DType::Float32 {
             Ok(arr)
         } else {
             let cast = arr.astype(DType::Float32)?;
-            MxArray::eval_arrays(&[&cast])?;
+            batch.push(&cast);
             Ok(cast)
         }
     }
 
-    fn load_optional_f32(&self, name: &str) -> Result<Option<MxArray>> {
+    fn load_optional_f32(
+        &self,
+        name: &str,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<Option<MxArray>> {
         if self.has(name) {
-            Ok(Some(self.load_f32(name)?))
+            Ok(Some(self.load_f32(name, batch)?))
         } else {
             Ok(None)
         }
     }
 
-    fn load_linear(&self, base: &str) -> Result<NemoChonkLinear> {
-        let w = self.load_bf16(&format!("{base}.weight"))?;
-        let qs = self.load_optional_f32(&format!("{base}.qscale_weight"))?;
-        NemoChonkLinear::from_bf16_and_optional_scale(w, qs)
+    fn load_linear(&self, base: &str, batch: &mut WeightEvalBatch) -> Result<NemoChonkLinear> {
+        let w = self.load_bf16(&format!("{base}.weight"), batch)?;
+        let qs = self.load_optional_f32(&format!("{base}.qscale_weight"), batch)?;
+        NemoChonkLinear::from_bf16_and_optional_scale_deferred(w, qs, batch)
     }
 
-    fn load_concat_linear(&self, bases: &[String]) -> Result<NemoChonkLinear> {
+    fn load_concat_linear(
+        &self,
+        bases: &[String],
+        batch: &mut WeightEvalBatch,
+    ) -> Result<NemoChonkLinear> {
         let mut ws = Vec::with_capacity(bases.len());
         let mut qscales = Vec::with_capacity(bases.len());
         for b in bases {
-            ws.push(self.load_bf16(&format!("{b}.weight"))?);
-            qscales.push(self.load_optional_f32(&format!("{b}.qscale_weight"))?);
+            ws.push(self.load_bf16(&format!("{b}.weight"), batch)?);
+            qscales.push(self.load_optional_f32(&format!("{b}.qscale_weight"), batch)?);
         }
-        NemoChonkLinear::from_concat_bf16_and_optional_scales(ws, qscales)
+        NemoChonkLinear::from_concat_bf16_and_optional_scales_deferred(ws, qscales, batch)
     }
 
-    fn load_concat_bf16(&self, names: &[String], axis: i32) -> Result<MxArray> {
+    fn load_concat_bf16(
+        &self,
+        names: &[String],
+        axis: i32,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<MxArray> {
         let mut tensors = Vec::with_capacity(names.len());
         for n in names {
-            tensors.push(self.load_bf16(n)?);
+            tensors.push(self.load_bf16(n, batch)?);
         }
         let refs: Vec<&MxArray> = tensors.iter().collect();
         let out = MxArray::concatenate_many(refs, Some(axis))?;
-        MxArray::eval_arrays(&[&out])?;
+        batch.push(&out);
         Ok(out)
     }
 
-    fn load_wide_conn(&self, prefix: &str, kind: &str) -> Result<NemoChonkWideConnWeights> {
-        let read_logit = self.load_f32(&format!("{prefix}.{kind}_connection.reader.read_logit"))?;
-        let write_logit =
-            self.load_f32(&format!("{prefix}.{kind}_connection.writer.write_logit"))?;
-        let retention_logit = self.load_f32(&format!(
-            "{prefix}.{kind}_connection.writer.discount.retention_logit"
-        ))?;
+    fn load_wide_conn(
+        &self,
+        prefix: &str,
+        kind: &str,
+        batch: &mut WeightEvalBatch,
+    ) -> Result<NemoChonkWideConnWeights> {
+        let read_logit = self.load_f32(
+            &format!("{prefix}.{kind}_connection.reader.read_logit"),
+            batch,
+        )?;
+        let write_logit = self.load_f32(
+            &format!("{prefix}.{kind}_connection.writer.write_logit"),
+            batch,
+        )?;
+        let retention_logit = self.load_f32(
+            &format!("{prefix}.{kind}_connection.writer.discount.retention_logit"),
+            batch,
+        )?;
         Ok(NemoChonkWideConnWeights {
             read_logit,
             write_logit,
@@ -1134,7 +1518,7 @@ impl SafetensorsIndexReader {
             "w1.weight",
             &[e as i64, i_exp as i64, (d_lat / 8) as i64],
             i_exp * (d_lat / 2),
-            &mut scratch.u32_buf,
+            scratch,
         )?;
         let w1_s = self.stream_experts_u8(
             prefix,
@@ -1142,7 +1526,7 @@ impl SafetensorsIndexReader {
             "w1.weight_scale",
             &[e as i64, i_exp as i64, (d_lat / 32) as i64],
             i_exp * (d_lat / 32),
-            &mut scratch.u8_buf,
+            scratch,
         )?;
         let w2_q = self.stream_experts_u32(
             prefix,
@@ -1150,7 +1534,7 @@ impl SafetensorsIndexReader {
             "w2.weight",
             &[e as i64, d_lat as i64, (i_exp / 8) as i64],
             d_lat * (i_exp / 2),
-            &mut scratch.u32_buf,
+            scratch,
         )?;
         let w2_s = self.stream_experts_u8(
             prefix,
@@ -1158,7 +1542,7 @@ impl SafetensorsIndexReader {
             "w2.weight_scale",
             &[e as i64, d_lat as i64, (i_exp / 32) as i64],
             d_lat * (i_exp / 32),
-            &mut scratch.u8_buf,
+            scratch,
         )?;
         Ok((w1_q, w1_s, w2_q, w2_s))
     }
@@ -1170,13 +1554,13 @@ impl SafetensorsIndexReader {
         suffix: &str,
         shape: &[i64],
         expert_bytes: usize,
-        buf: &mut Vec<u32>,
+        scratch: &mut RoutedExpertScratch,
     ) -> Result<MxArray> {
         let expert_u32s = expert_bytes / 4;
         let total_u32s = num_experts
             .checked_mul(expert_u32s)
             .ok_or_else(|| Error::from_reason("MXFP4 expert u32 buffer overflow"))?;
-        buf.resize(total_u32s, 0u32);
+        scratch.u32_buf.resize(total_u32s, 0u32);
 
         // Plan and sort reads by (shard_idx, abs_offset) for sequential SSD I/O,
         // then dispatch across up to 8 worker threads for high NVMe queue depth.
@@ -1199,6 +1583,7 @@ impl SafetensorsIndexReader {
             plan.push((e, loc.shard_idx, loc.abs_offset));
         }
 
+        let buf = &mut scratch.u32_buf;
         let mut jobs: Vec<((usize, u64), usize, &mut [u32])> = plan
             .into_iter()
             .zip(buf[..total_u32s].chunks_exact_mut(expert_u32s))
@@ -1210,8 +1595,8 @@ impl SafetensorsIndexReader {
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(4)
             .min(jobs.len().max(1));
-        let files = &self.files;
         if workers <= 1 || jobs.len() < 16 {
+            let files = &self.files;
             for ((shard_idx, offset), e, dst) in jobs {
                 read_u32_slice_at(
                     &files[shard_idx],
@@ -1222,30 +1607,92 @@ impl SafetensorsIndexReader {
             }
         } else {
             let chunk_size = jobs.len().div_ceil(workers);
-            std::thread::scope(|scope| -> Result<()> {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk in jobs.chunks_mut(chunk_size) {
-                    handles.push(scope.spawn(move || -> Result<()> {
-                        for &mut ((shard_idx, offset), e, ref mut dst) in chunk.iter_mut() {
-                            read_u32_slice_at(
-                                &files[shard_idx],
-                                dst,
-                                offset,
-                                &format!("{prefix}.experts.{e}.{suffix}"),
-                            )?;
-                        }
-                        Ok(())
-                    }));
+            #[cfg(windows)]
+            {
+                let num_shards = self.shard_paths.len();
+                let worker_files = &mut scratch.worker_files;
+                if worker_files.len() < workers {
+                    worker_files.resize_with(workers, || (0..num_shards).map(|_| None).collect());
                 }
-                for h in handles {
-                    h.join()
-                        .map_err(|_| Error::from_reason("MXFP4 expert reader thread panicked"))??;
+                for wf in worker_files.iter_mut().take(workers) {
+                    if wf.len() < num_shards {
+                        wf.resize_with(num_shards, || None);
+                    }
                 }
-                Ok(())
-            })?;
+                let shard_paths = &self.shard_paths;
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(workers);
+                    for (chunk, my_files) in
+                        jobs.chunks_mut(chunk_size).zip(worker_files.iter_mut())
+                    {
+                        handles.push(scope.spawn(move || -> Result<()> {
+                            for &mut ((shard_idx, offset), e, ref mut dst) in chunk.iter_mut() {
+                                let file: &File = match &mut my_files[shard_idx] {
+                                    Some(f) => f,
+                                    slot @ None => {
+                                        let (opened, _) = open_regular_file(
+                                            &shard_paths[shard_idx],
+                                            "safetensors shard",
+                                        )?;
+                                        slot.insert(opened)
+                                    }
+                                };
+                                read_u32_slice_at(
+                                    file,
+                                    dst,
+                                    offset,
+                                    &format!("{prefix}.experts.{e}.{suffix}"),
+                                )?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| {
+                            Error::from_reason("MXFP4 expert reader thread panicked")
+                        })??;
+                    }
+                    Ok(())
+                })?;
+            }
+            #[cfg(not(windows))]
+            {
+                let files = &self.files;
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in jobs.chunks_mut(chunk_size) {
+                        handles.push(scope.spawn(move || -> Result<()> {
+                            for &mut ((shard_idx, offset), e, ref mut dst) in chunk.iter_mut() {
+                                read_u32_slice_at(
+                                    &files[shard_idx],
+                                    dst,
+                                    offset,
+                                    &format!("{prefix}.experts.{e}.{suffix}"),
+                                )?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| {
+                            Error::from_reason("MXFP4 expert reader thread panicked")
+                        })??;
+                    }
+                    Ok(())
+                })?;
+            }
         }
 
-        MxArray::from_uint32(&buf[..total_u32s], shape)
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(
+                scratch.u32_buf.as_ptr().cast::<u8>(),
+                total_u32s * std::mem::size_of::<u32>(),
+            )
+        };
+        if let Some(arr) = try_upload_cuda_pooled_bytes(raw_bytes, shape, DType::Uint32)? {
+            return Ok(arr);
+        }
+        MxArray::from_uint32(&scratch.u32_buf[..total_u32s], shape)
     }
 
     fn stream_experts_u8(
@@ -1255,12 +1702,12 @@ impl SafetensorsIndexReader {
         suffix: &str,
         shape: &[i64],
         expert_bytes: usize,
-        buf: &mut Vec<u8>,
+        scratch: &mut RoutedExpertScratch,
     ) -> Result<MxArray> {
         let total_bytes = num_experts
             .checked_mul(expert_bytes)
             .ok_or_else(|| Error::from_reason("MXFP4 expert scale buffer overflow"))?;
-        buf.resize(total_bytes, 0u8);
+        scratch.u8_buf.resize(total_bytes, 0u8);
 
         let mut plan: Vec<(usize, usize, u64)> = Vec::with_capacity(num_experts);
         for e in 0..num_experts {
@@ -1281,6 +1728,7 @@ impl SafetensorsIndexReader {
             plan.push((e, loc.shard_idx, loc.abs_offset));
         }
 
+        let buf = &mut scratch.u8_buf;
         let mut jobs: Vec<((usize, u64), usize, &mut [u8])> = plan
             .into_iter()
             .zip(buf[..total_bytes].chunks_exact_mut(expert_bytes))
@@ -1292,8 +1740,8 @@ impl SafetensorsIndexReader {
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(4)
             .min(jobs.len().max(1));
-        let files = &self.files;
         if workers <= 1 || jobs.len() < 16 {
+            let files = &self.files;
             for ((shard_idx, offset), e, dst) in jobs {
                 read_exact_at_file(&files[shard_idx], dst, offset).map_err(|err| {
                     Error::from_reason(format!(
@@ -1303,29 +1751,88 @@ impl SafetensorsIndexReader {
             }
         } else {
             let chunk_size = jobs.len().div_ceil(workers);
-            std::thread::scope(|scope| -> Result<()> {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk in jobs.chunks_mut(chunk_size) {
-                    handles.push(scope.spawn(move || -> Result<()> {
-                        for &mut ((shard_idx, offset), e, ref mut dst) in chunk.iter_mut() {
-                            read_exact_at_file(&files[shard_idx], dst, offset).map_err(|err| {
-                                Error::from_reason(format!(
-                                    "Failed to read {prefix}.experts.{e}.{suffix}: {err}"
-                                ))
-                            })?;
-                        }
-                        Ok(())
-                    }));
+            #[cfg(windows)]
+            {
+                let num_shards = self.shard_paths.len();
+                let worker_files = &mut scratch.worker_files;
+                if worker_files.len() < workers {
+                    worker_files.resize_with(workers, || (0..num_shards).map(|_| None).collect());
                 }
-                for h in handles {
-                    h.join()
-                        .map_err(|_| Error::from_reason("MXFP4 scale reader thread panicked"))??;
+                for wf in worker_files.iter_mut().take(workers) {
+                    if wf.len() < num_shards {
+                        wf.resize_with(num_shards, || None);
+                    }
                 }
-                Ok(())
-            })?;
+                let shard_paths = &self.shard_paths;
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(workers);
+                    for (chunk, my_files) in
+                        jobs.chunks_mut(chunk_size).zip(worker_files.iter_mut())
+                    {
+                        handles.push(scope.spawn(move || -> Result<()> {
+                            for &mut ((shard_idx, offset), e, ref mut dst) in chunk.iter_mut() {
+                                let file: &File = match &mut my_files[shard_idx] {
+                                    Some(f) => f,
+                                    slot @ None => {
+                                        let (opened, _) = open_regular_file(
+                                            &shard_paths[shard_idx],
+                                            "safetensors shard",
+                                        )?;
+                                        slot.insert(opened)
+                                    }
+                                };
+                                read_exact_at_file(file, dst, offset).map_err(|err| {
+                                    Error::from_reason(format!(
+                                        "Failed to read {prefix}.experts.{e}.{suffix}: {err}"
+                                    ))
+                                })?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| {
+                            Error::from_reason("MXFP4 scale reader thread panicked")
+                        })??;
+                    }
+                    Ok(())
+                })?;
+            }
+            #[cfg(not(windows))]
+            {
+                let files = &self.files;
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(workers);
+                    for chunk in jobs.chunks_mut(chunk_size) {
+                        handles.push(scope.spawn(move || -> Result<()> {
+                            for &mut ((shard_idx, offset), e, ref mut dst) in chunk.iter_mut() {
+                                read_exact_at_file(&files[shard_idx], dst, offset).map_err(
+                                    |err| {
+                                        Error::from_reason(format!(
+                                            "Failed to read {prefix}.experts.{e}.{suffix}: {err}"
+                                        ))
+                                    },
+                                )?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| {
+                            Error::from_reason("MXFP4 scale reader thread panicked")
+                        })??;
+                    }
+                    Ok(())
+                })?;
+            }
         }
 
-        MxArray::from_uint8(&buf[..total_bytes], shape)
+        if let Some(arr) =
+            try_upload_cuda_pooled_bytes(&scratch.u8_buf[..total_bytes], shape, DType::Uint8)?
+        {
+            return Ok(arr);
+        }
+        MxArray::from_uint8(&scratch.u8_buf[..total_bytes], shape)
     }
 }
 
@@ -1548,8 +2055,10 @@ impl NemoChonkWeights {
             .or_else(|_| std::fs::read(model_dir.join("config.json")))
             .unwrap_or_default();
         let reader = SafetensorsIndexReader::open(model_dir, &config_bytes)?;
+        let _upload_staging_guard = CudaUploadStagingGuard;
 
         let mut scratch = RoutedExpertScratch::default();
+        let mut eval_batch = WeightEvalBatch::default();
         let mut any_mxfp8 = false;
 
         // 1. Embeddings
@@ -1558,20 +2067,30 @@ impl NemoChonkWeights {
         } else {
             "mm_embeddings.tok_embeddings.weight"
         };
-        let tok_embeddings = reader.load_bf16(emb_name)?;
+        let tok_embeddings = reader.load_bf16(emb_name, &mut eval_batch)?;
+        eval_batch.flush()?;
 
-        // 2. Decoder trunk blocks (streamed block-by-block)
+        // 2. Decoder trunk blocks (streamed block-by-block, 1 batched GPU eval per block)
         let mut blocks = Vec::with_capacity(config.blocks.len());
         for &spec in &config.blocks {
-            let block = load_decoder_block(&reader, config, spec, &mut scratch, &mut any_mxfp8)?;
+            let block = load_decoder_block(
+                &reader,
+                config,
+                spec,
+                &mut scratch,
+                &mut eval_batch,
+                &mut any_mxfp8,
+            )?;
+            eval_batch.flush()?;
             blocks.push(block);
         }
 
         // 3. Final wide-residual readout, norm, and LM head
-        let wide_readout_logit = reader.load_f32("wide_residual_readout.read_logit")?;
-        let norm_w = reader.load_bf16("norm.weight")?;
+        let wide_readout_logit =
+            reader.load_f32("wide_residual_readout.read_logit", &mut eval_batch)?;
+        let norm_w = reader.load_bf16("norm.weight", &mut eval_batch)?;
         let lm_head_w = if reader.has("output.weight") {
-            reader.load_bf16("output.weight")?
+            reader.load_bf16("output.weight", &mut eval_batch)?
         } else if config.tied_embeddings {
             tok_embeddings.clone()
         } else {
@@ -1579,15 +2098,19 @@ impl NemoChonkWeights {
                 "Missing output.weight and tied_embeddings is false",
             ));
         };
+        eval_batch.flush()?;
 
         // 4. Optional built-in MTP drafter (reuses `scratch` for its MXFP4 experts)
         let mtp = if opts.load_mtp && config.mtp.is_some() && reader.has("mtp_linear.weight") {
-            Some(load_mtp_weights(
+            let loaded = load_mtp_weights(
                 &reader,
                 config,
                 &mut scratch,
+                &mut eval_batch,
                 &mut any_mxfp8,
-            )?)
+            )?;
+            eval_batch.flush()?;
+            Some(loaded)
         } else {
             None
         };
@@ -1599,7 +2122,9 @@ impl NemoChonkWeights {
         let draft_lm_head_mxfp4 =
             if mtp.is_some() && lm_head_k >= 32 && lm_head_k.is_multiple_of(32) {
                 let (w_q, w_s) = nc_kernels::quantize_mxfp4_lm_head(&lm_head_w)?;
-                MxArray::eval_arrays(&[&w_q, &w_s])?;
+                eval_batch.push(&w_q);
+                eval_batch.push(&w_s);
+                eval_batch.flush()?;
                 Some((w_q, w_s))
             } else {
                 None
@@ -1613,10 +2138,17 @@ impl NemoChonkWeights {
             && let Some(ref vc) = config.vision_encoder
             && reader.has("vision_encoder.patch_conv.weight")
         {
-            Some(load_vision_weights(&reader, vc)?)
+            let loaded = load_vision_weights(&reader, vc, &mut eval_batch)?;
+            eval_batch.flush()?;
+            Some(loaded)
         } else {
             None
         };
+
+        // Ensure all remaining leaf H2D uploads are complete and release the pinned
+        // upload staging ring before clearing MLX's allocator cache.
+        eval_batch.flush()?;
+        drop(_upload_staging_guard);
 
         // Release any MLX allocator cache left over from temporary BF16/qscale_weight buffers.
         crate::array::memory::clear_cache();
@@ -1659,16 +2191,19 @@ fn load_decoder_block(
     config: &NemoChonkConfig,
     spec: BlockSpec,
     scratch: &mut RoutedExpertScratch,
+    eval_batch: &mut WeightEvalBatch,
     any_mxfp8: &mut bool,
 ) -> Result<NemoChonkBlockWeights> {
     let mp = format!("layers.{}", spec.mixer_sublayer);
-    let attn_conn = reader.load_wide_conn(&mp, "attention")?;
-    let attention_norm_w = reader.load_bf16(&format!("{mp}.attention_norm.weight"))?;
+    let attn_conn = reader.load_wide_conn(&mp, "attention", eval_batch)?;
+    let attention_norm_w = reader.load_bf16(&format!("{mp}.attention_norm.weight"), eval_batch)?;
 
     let mixer = match spec.mixer {
-        MixerKind::Gdp => NemoChonkBlockMixer::Gdp(load_gdp_weights(reader, &mp, config)?),
+        MixerKind::Gdp => {
+            NemoChonkBlockMixer::Gdp(load_gdp_weights(reader, &mp, config, eval_batch)?)
+        }
         MixerKind::Dsa => {
-            let dsa = load_dsa_weights(reader, &mp, spec.has_indexer(), any_mxfp8)?;
+            let dsa = load_dsa_weights(reader, &mp, spec.has_indexer(), eval_batch, any_mxfp8)?;
             NemoChonkBlockMixer::Dsa(dsa)
         }
     };
@@ -1682,7 +2217,7 @@ fn load_decoder_block(
             } else {
                 mp.clone()
             };
-            let dense = load_dense_ffn_weights(reader, &fp, any_mxfp8)?;
+            let dense = load_dense_ffn_weights(reader, &fp, eval_batch, any_mxfp8)?;
             NemoChonkBlockFfn::Dense(dense)
         }
         FfnKind::Moe => {
@@ -1705,6 +2240,7 @@ fn load_decoder_block(
                 true,
                 moe_cfg.shortcut_moe_pos1,
                 scratch,
+                eval_batch,
                 any_mxfp8,
             )?;
             NemoChonkBlockFfn::Moe(moe)
@@ -1724,6 +2260,7 @@ fn load_gdp_weights(
     reader: &SafetensorsIndexReader,
     mp: &str,
     config: &NemoChonkConfig,
+    eval_batch: &mut WeightEvalBatch,
 ) -> Result<NemoChonkGdpWeights> {
     let wqkv_gate_db = reader.load_concat_bf16(
         &[
@@ -1735,6 +2272,7 @@ fn load_gdp_weights(
             format!("{mp}.attention.w_beta.weight"),
         ],
         0,
+        eval_batch,
     )?;
     let conv_w = reader.load_concat_bf16(
         &[
@@ -1743,13 +2281,14 @@ fn load_gdp_weights(
             format!("{mp}.attention.v_conv1d.weight"),
         ],
         0,
+        eval_batch,
     )?;
-    let a_log = reader.load_f32(&format!("{mp}.attention.decay.A_log"))?;
-    let dt_bias = reader.load_f32(&format!("{mp}.attention.decay.dt_bias"))?;
-    let o_norm_w = reader.load_bf16(&format!("{mp}.attention.o_norm.weight"))?;
-    let wo = reader.load_bf16(&format!("{mp}.attention.wo.weight"))?;
+    let a_log = reader.load_f32(&format!("{mp}.attention.decay.A_log"), eval_batch)?;
+    let dt_bias = reader.load_f32(&format!("{mp}.attention.decay.dt_bias"), eval_batch)?;
+    let o_norm_w = reader.load_bf16(&format!("{mp}.attention.o_norm.weight"), eval_batch)?;
+    let wo = reader.load_bf16(&format!("{mp}.attention.wo.weight"), eval_batch)?;
 
-    NemoChonkGdpWeights::from_fused(
+    NemoChonkGdpWeights::from_fused_deferred(
         wqkv_gate_db,
         config.gdp.qkv_gate_dim() as i64,
         config.gdp.decay_beta_dim() as i64,
@@ -1758,6 +2297,7 @@ fn load_gdp_weights(
         dt_bias,
         o_norm_w,
         wo,
+        eval_batch,
     )
 }
 
@@ -1765,23 +2305,27 @@ fn load_dsa_weights(
     reader: &SafetensorsIndexReader,
     mp: &str,
     has_indexer: bool,
+    eval_batch: &mut WeightEvalBatch,
     any_mxfp8: &mut bool,
 ) -> Result<NemoChonkDsaWeights> {
-    let wqkv = reader.load_concat_linear(&[
-        format!("{mp}.attention.wq"),
-        format!("{mp}.attention.wk"),
-        format!("{mp}.attention.wv"),
-    ])?;
-    let wo = reader.load_linear(&format!("{mp}.attention.wo"))?;
+    let wqkv = reader.load_concat_linear(
+        &[
+            format!("{mp}.attention.wq"),
+            format!("{mp}.attention.wk"),
+            format!("{mp}.attention.wv"),
+        ],
+        eval_batch,
+    )?;
+    let wo = reader.load_linear(&format!("{mp}.attention.wo"), eval_batch)?;
     if wqkv.is_mxfp8() || wo.is_mxfp8() {
         *any_mxfp8 = true;
     }
 
     let indexer = if has_indexer && reader.has(&format!("{mp}.attention.indexer.wq_b.weight")) {
         let ip = format!("{mp}.attention.indexer");
-        let q_input_norm_w = reader.load_bf16(&format!("{ip}.q_input_norm.weight"))?;
-        let q_input_norm_b = reader.load_bf16(&format!("{ip}.q_input_norm.bias"))?;
-        let wq_b = reader.load_linear(&format!("{ip}.wq_b"))?;
+        let q_input_norm_w = reader.load_bf16(&format!("{ip}.q_input_norm.weight"), eval_batch)?;
+        let q_input_norm_b = reader.load_bf16(&format!("{ip}.q_input_norm.bias"), eval_batch)?;
+        let wq_b = reader.load_linear(&format!("{ip}.wq_b"), eval_batch)?;
         if wq_b.is_mxfp8() {
             *any_mxfp8 = true;
         }
@@ -1791,9 +2335,10 @@ fn load_dsa_weights(
                 format!("{ip}.weights_proj.weight"),
             ],
             0,
+            eval_batch,
         )?;
-        let k_norm_w = reader.load_bf16(&format!("{ip}.k_norm.weight"))?;
-        let k_norm_b = reader.load_bf16(&format!("{ip}.k_norm.bias"))?;
+        let k_norm_w = reader.load_bf16(&format!("{ip}.k_norm.weight"), eval_batch)?;
+        let k_norm_b = reader.load_bf16(&format!("{ip}.k_norm.bias"), eval_batch)?;
         Some(NemoChonkDsaIndexerWeights {
             q_input_norm_w,
             q_input_norm_b,
@@ -1812,10 +2357,11 @@ fn load_dsa_weights(
 fn load_dense_ffn_weights(
     reader: &SafetensorsIndexReader,
     fp: &str,
+    eval_batch: &mut WeightEvalBatch,
     any_mxfp8: &mut bool,
 ) -> Result<NemoChonkDenseFfnWeights> {
-    let ffn_conn = reader.load_wide_conn(fp, "ffn")?;
-    let ffn_norm_w = reader.load_bf16(&format!("{fp}.ffn_norm.weight"))?;
+    let ffn_conn = reader.load_wide_conn(fp, "ffn", eval_batch)?;
+    let ffn_norm_w = reader.load_bf16(&format!("{fp}.ffn_norm.weight"), eval_batch)?;
     let w1_base = if reader.has(&format!("{fp}.ffn.ffn.w1.weight")) {
         format!("{fp}.ffn.ffn.w1")
     } else {
@@ -1826,8 +2372,8 @@ fn load_dense_ffn_weights(
     } else {
         format!("{fp}.feed_forward.w2")
     };
-    let w1 = reader.load_linear(&w1_base)?;
-    let w2 = reader.load_linear(&w2_base)?;
+    let w1 = reader.load_linear(&w1_base, eval_batch)?;
+    let w2 = reader.load_linear(&w2_base, eval_batch)?;
     if w1.is_mxfp8() || w2.is_mxfp8() {
         *any_mxfp8 = true;
     }
@@ -1847,36 +2393,50 @@ fn load_moe_weights(
     has_wide_conn: bool,
     has_shortcut: bool,
     scratch: &mut RoutedExpertScratch,
+    eval_batch: &mut WeightEvalBatch,
     any_mxfp8: &mut bool,
 ) -> Result<NemoChonkMoeWeights> {
     let ffn_conn = if has_wide_conn {
-        Some(reader.load_wide_conn(prefix, "ffn")?)
+        Some(reader.load_wide_conn(prefix, "ffn", eval_batch)?)
     } else {
         None
     };
-    let ffn_norm_w = reader.load_bf16(&format!("{prefix}.ffn_norm.weight"))?;
+    let ffn_norm_w = reader.load_bf16(&format!("{prefix}.ffn_norm.weight"), eval_batch)?;
     let shortcut_read_logit = if has_wide_conn && has_shortcut {
-        Some(reader.load_f32(&format!("{prefix}.shortcut_moe_reader.read_logit"))?)
+        Some(reader.load_f32(
+            &format!("{prefix}.shortcut_moe_reader.read_logit"),
+            eval_batch,
+        )?)
     } else {
         None
     };
     let shortcut_pre_norm_w =
         if has_shortcut && reader.has(&format!("{prefix}.shortcut_moe_pre_norm.weight")) {
-            Some(reader.load_bf16(&format!("{prefix}.shortcut_moe_pre_norm.weight"))?)
+            Some(reader.load_bf16(
+                &format!("{prefix}.shortcut_moe_pre_norm.weight"),
+                eval_batch,
+            )?)
         } else {
             None
         };
 
-    let gate_w = reader.load_bf16(&format!("{prefix}.gate.weight"))?;
-    let router_biases = reader.load_optional_f32(&format!("{prefix}.router_biases"))?;
-    let down_proj_w = reader.load_bf16(&format!("{prefix}.routed_expert_down_proj.weight"))?;
-    let latent_norm_w = reader.load_bf16(&format!("{prefix}.routed_expert_norm.weight"))?;
-    let up_proj_w = reader.load_bf16(&format!("{prefix}.routed_expert_up_proj.weight"))?;
+    let gate_w = reader.load_bf16(&format!("{prefix}.gate.weight"), eval_batch)?;
+    let router_biases = reader.load_optional_f32(&format!("{prefix}.router_biases"), eval_batch)?;
+    let down_proj_w = reader.load_bf16(
+        &format!("{prefix}.routed_expert_down_proj.weight"),
+        eval_batch,
+    )?;
+    let latent_norm_w =
+        reader.load_bf16(&format!("{prefix}.routed_expert_norm.weight"), eval_batch)?;
+    let up_proj_w = reader.load_bf16(
+        &format!("{prefix}.routed_expert_up_proj.weight"),
+        eval_batch,
+    )?;
 
     let (w1_q, w1_s, w2_q, w2_s) = reader.load_mxfp4_experts(prefix, moe_cfg, scratch)?;
 
-    let shared_w1 = reader.load_linear(&format!("{prefix}.shared_experts.w1"))?;
-    let shared_w2 = reader.load_linear(&format!("{prefix}.shared_experts.w2"))?;
+    let shared_w1 = reader.load_linear(&format!("{prefix}.shared_experts.w1"), eval_batch)?;
+    let shared_w2 = reader.load_linear(&format!("{prefix}.shared_experts.w2"), eval_batch)?;
     if shared_w1.is_mxfp8() || shared_w2.is_mxfp8() {
         *any_mxfp8 = true;
     }
@@ -1904,6 +2464,7 @@ fn load_mtp_weights(
     reader: &SafetensorsIndexReader,
     config: &NemoChonkConfig,
     scratch: &mut RoutedExpertScratch,
+    eval_batch: &mut WeightEvalBatch,
     any_mxfp8: &mut bool,
 ) -> Result<NemoChonkMtpWeights> {
     let mtp_cfg = config
@@ -1912,26 +2473,27 @@ fn load_mtp_weights(
         .ok_or_else(|| Error::from_reason("Missing mtp config during MTP weight load"))?;
 
     let norm_e_w = if reader.has("mtp_norm_e.weight") {
-        Some(reader.load_bf16("mtp_norm_e.weight")?)
+        Some(reader.load_bf16("mtp_norm_e.weight", eval_batch)?)
     } else {
         None
     };
     let norm_h_w = if reader.has("mtp_norm_h.weight") {
-        Some(reader.load_bf16("mtp_norm_h.weight")?)
+        Some(reader.load_bf16("mtp_norm_h.weight", eval_batch)?)
     } else {
         None
     };
-    let mtp_linear = reader.load_linear("mtp_linear")?;
+    let mtp_linear = reader.load_linear("mtp_linear", eval_batch)?;
     if mtp_linear.is_mxfp8() {
         *any_mxfp8 = true;
     }
-    let norm_w = reader.load_bf16("mtp_norm.weight")?;
+    let norm_w = reader.load_bf16("mtp_norm.weight", eval_batch)?;
 
     let mut layers = Vec::with_capacity(mtp_cfg.n_layers);
     for li in 0..mtp_cfg.n_layers {
         let lp = format!("mtp_layers.{li}");
-        let attention_norm_w = reader.load_bf16(&format!("{lp}.attention_norm.weight"))?;
-        let dsa = load_dsa_weights(reader, &lp, mtp_cfg.dsa.is_some(), any_mxfp8)?;
+        let attention_norm_w =
+            reader.load_bf16(&format!("{lp}.attention_norm.weight"), eval_batch)?;
+        let dsa = load_dsa_weights(reader, &lp, mtp_cfg.dsa.is_some(), eval_batch, any_mxfp8)?;
         let ffn = if mtp_cfg.is_moe {
             let moe_cfg = config.moe.as_ref().ok_or_else(|| {
                 Error::from_reason("MTP is_moe=true requires top-level moe config")
@@ -1943,11 +2505,12 @@ fn load_mtp_weights(
                 false,
                 mtp_cfg.shortcut_moe,
                 scratch,
+                eval_batch,
                 any_mxfp8,
             )?;
             NemoChonkMtpFfn::Moe(moe)
         } else {
-            let ffn_norm_w = reader.load_bf16(&format!("{lp}.ffn_norm.weight"))?;
+            let ffn_norm_w = reader.load_bf16(&format!("{lp}.ffn_norm.weight"), eval_batch)?;
             let w1_base = if reader.has(&format!("{lp}.ffn.ffn.w1.weight")) {
                 format!("{lp}.ffn.ffn.w1")
             } else {
@@ -1958,16 +2521,18 @@ fn load_mtp_weights(
             } else {
                 format!("{lp}.feed_forward.w2")
             };
-            let w1 = reader.load_linear(&w1_base)?;
-            let w2 = reader.load_linear(&w2_base)?;
+            let w1 = reader.load_linear(&w1_base, eval_batch)?;
+            let w2 = reader.load_linear(&w2_base, eval_batch)?;
             NemoChonkMtpFfn::Dense { ffn_norm_w, w1, w2 }
         };
-        layers.push(NemoChonkMtpLayerWeights::new(
+        layers.push(NemoChonkMtpLayerWeights::new_deferred(
             attention_norm_w,
             dsa,
             ffn,
             config,
+            eval_batch,
         )?);
+        eval_batch.flush()?;
     }
 
     Ok(NemoChonkMtpWeights {
@@ -1982,10 +2547,11 @@ fn load_mtp_weights(
 fn load_vision_weights(
     reader: &SafetensorsIndexReader,
     vc: &super::config::VisionEncoderConfig,
+    eval_batch: &mut WeightEvalBatch,
 ) -> Result<NemoChonkVisionWeights> {
     // Checkpoint layout: [out_c, in_c, kH, kW] -> transpose to [out_c, kH, kW, in_c]
     // and flatten to [out_c, kH * kW * in_c] for exact non-overlapping patch matmul.
-    let patch_conv_raw = reader.load_bf16("vision_encoder.patch_conv.weight")?;
+    let patch_conv_raw = reader.load_bf16("vision_encoder.patch_conv.weight", eval_batch)?;
     let ps = patch_conv_raw.shape()?;
     if ps.len() != 4 {
         return Err(Error::from_reason(format!(
@@ -2000,14 +2566,15 @@ fn load_vision_weights(
     let patch_conv_w_flat = patch_conv_raw
         .transpose(Some(&[0, 2, 3, 1]))?
         .reshape(&[out_c, kh * kw * in_c])?;
-    MxArray::eval_arrays(&[&patch_conv_w_flat])?;
+    eval_batch.push(&patch_conv_w_flat);
 
-    let ln_pre_w = reader.load_bf16("vision_encoder.ln_pre.weight")?;
+    let ln_pre_w = reader.load_bf16("vision_encoder.ln_pre.weight", eval_batch)?;
 
     let mut layers = Vec::with_capacity(vc.num_hidden_layers);
     for li in 0..vc.num_hidden_layers {
         let lp = format!("vision_encoder.transformer.layers.{li}");
-        let attention_norm_w = reader.load_bf16(&format!("{lp}.attention_norm.weight"))?;
+        let attention_norm_w =
+            reader.load_bf16(&format!("{lp}.attention_norm.weight"), eval_batch)?;
         let wqkv = reader.load_concat_bf16(
             &[
                 format!("{lp}.attention.wq.weight"),
@@ -2015,17 +2582,19 @@ fn load_vision_weights(
                 format!("{lp}.attention.wv.weight"),
             ],
             0,
+            eval_batch,
         )?;
-        let wo = reader.load_bf16(&format!("{lp}.attention.wo.weight"))?;
-        let ffn_norm_w = reader.load_bf16(&format!("{lp}.ffn_norm.weight"))?;
+        let wo = reader.load_bf16(&format!("{lp}.attention.wo.weight"), eval_batch)?;
+        let ffn_norm_w = reader.load_bf16(&format!("{lp}.ffn_norm.weight"), eval_batch)?;
         let w13 = reader.load_concat_bf16(
             &[
                 format!("{lp}.feed_forward.w1.weight"),
                 format!("{lp}.feed_forward.w3.weight"),
             ],
             0,
+            eval_batch,
         )?;
-        let w2 = reader.load_bf16(&format!("{lp}.feed_forward.w2.weight"))?;
+        let w2 = reader.load_bf16(&format!("{lp}.feed_forward.w2.weight"), eval_batch)?;
         layers.push(NemoChonkVisionLayerWeights {
             attention_norm_w,
             wqkv,
@@ -2034,23 +2603,27 @@ fn load_vision_weights(
             w13,
             w2,
         });
+        // Flush every 6 ViT layers (~130 MB transient) to keep peak RAM tiny.
+        if (li + 1) % 6 == 0 {
+            eval_batch.flush()?;
+        }
     }
 
     let pre_mm_projector_norm_w = if reader.has("pre_mm_projector_norm.weight") {
-        Some(reader.load_bf16("pre_mm_projector_norm.weight")?)
+        Some(reader.load_bf16("pre_mm_projector_norm.weight", eval_batch)?)
     } else {
         None
     };
-    let patch_merger_w = reader.load_bf16("patch_merger.merging_layer.weight")?;
-    let adapter_w_in = reader.load_bf16("vision_language_adapter.w_in.weight")?;
+    let patch_merger_w = reader.load_bf16("patch_merger.merging_layer.weight", eval_batch)?;
+    let adapter_w_in = reader.load_bf16("vision_language_adapter.w_in.weight", eval_batch)?;
     let adapter_w_in_b = if reader.has("vision_language_adapter.w_in.bias") {
-        Some(reader.load_bf16("vision_language_adapter.w_in.bias")?)
+        Some(reader.load_bf16("vision_language_adapter.w_in.bias", eval_batch)?)
     } else {
         None
     };
-    let adapter_w_out = reader.load_bf16("vision_language_adapter.w_out.weight")?;
+    let adapter_w_out = reader.load_bf16("vision_language_adapter.w_out.weight", eval_batch)?;
     let adapter_w_out_b = if reader.has("vision_language_adapter.w_out.bias") {
-        Some(reader.load_bf16("vision_language_adapter.w_out.bias")?)
+        Some(reader.load_bf16("vision_language_adapter.w_out.bias", eval_batch)?)
     } else {
         None
     };

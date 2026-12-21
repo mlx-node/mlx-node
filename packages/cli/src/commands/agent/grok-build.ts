@@ -100,7 +100,7 @@ interface GrokAgentLaunchBase {
   /** Discovered model the spawned `mlx serve` starts loading at boot (`--preload`). */
   preloadModel?: string;
   /** K/V cache format the spawned `mlx serve` loads with (`--kv-format`). */
-  kvFormat?: 'int8' | 'bf16';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
   /** Metal memory budget in bytes the spawned `mlx serve` plans with (`--max-memory`). */
   maxMemoryBytes?: number;
   /** Context token limit the spawned `mlx serve` loads with (`--max-context`). */

@@ -205,6 +205,11 @@ fn pool_block(config: &super::config::Config) -> Result<(mlx_paged_attn::metal::
             mlx_paged_attn::metal::MetalDtype::Nvfp4,
             mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
         ),
+        crate::transformer::KvFormat::Fp8 => {
+            return Err(Error::from_reason(
+                "Qwen4 paged KV pool does not support fp8 kvFormat; load with 'bf16', 'int8', or 'nvfp4'",
+            ));
+        }
     };
     let layers = super::load_plan::full_attention_layers(config) as u32;
     let bytes = mlx_paged_attn::profile::bytes_per_block(
@@ -263,6 +268,11 @@ fn build(
         crate::transformer::KvFormat::Nvfp4 => mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
         crate::transformer::KvFormat::Int8 | crate::transformer::KvFormat::Bf16 => {
             mlx_paged_attn::metal::MetalDtype::BFloat16
+        }
+        crate::transformer::KvFormat::Fp8 => {
+            return Err(Error::from_reason(
+                "Qwen4 paged KV pool does not support fp8 kvFormat; load with 'bf16', 'int8', or 'nvfp4'",
+            ));
         }
     };
     let allocator = Arc::new(Mutex::new(mlx_paged_attn::BlockAllocator::new(

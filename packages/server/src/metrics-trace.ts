@@ -263,8 +263,8 @@ export const ITL_TOP_STALLS_MAX = 8;
 
 /** Compact allowlisted inference settings effective for a turn (never paths or secrets). */
 export interface TurnConfigRecord {
-  kvFormat?: 'int8' | 'bf16';
-  kvQuant?: 'symmetric_int8' | 'none';
+  kvFormat?: 'fp8' | 'int8' | 'bf16';
+  kvQuant?: 'fp8_e4m3_ue8m0' | 'symmetric_int8' | 'none';
   paged?: boolean;
   pagedPrefillChunk?: number;
   pagedPrefillEvalInterval?: number;
@@ -832,8 +832,8 @@ function safeIdentifier(value: unknown, maxLen = SAFE_IDENT_MAX): string | undef
   return value;
 }
 
-const KV_FORMATS = ['int8', 'bf16'] as const;
-const KV_QUANTS = ['symmetric_int8', 'none'] as const;
+const KV_FORMATS = ['fp8', 'int8', 'bf16'] as const;
+const KV_QUANTS = ['fp8_e4m3_ue8m0', 'symmetric_int8', 'none'] as const;
 const MODEL_FORMATS = ['gguf', 'mlx'] as const;
 const REASONING_EFFORTS = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 

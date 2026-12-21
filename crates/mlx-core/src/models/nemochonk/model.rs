@@ -28,15 +28,15 @@ use super::config::{
     NemoChonkLoadOptions, load_config_from_dir,
 };
 use super::forward::{
-    LmHeadMode, NemoChonkPrefillPassState, begin_prefill_paged_pass, compute_lm_logits,
-    forward_decode_paged_batched, forward_decode_paged_batched_device,
-    forward_decode_paged_batched_greedy, forward_flat, forward_prefill_paged_opt,
-    step_prefill_paged_pass,
+    LmHeadMode, NemoChonkBlockTableCache, NemoChonkPrefillPassState,
+    begin_prefill_paged_pass_cached, compute_lm_logits, forward_decode_paged_batched_cached,
+    forward_decode_paged_batched_device_cached, forward_decode_paged_batched_greedy_cached,
+    forward_flat, forward_prefill_paged_opt, step_prefill_paged_pass,
 };
 use super::memory::{NemoChonkAllocateUnits, NemoChonkStateCounters, next_nemochonk_model_id};
 use super::mtp::{
-    MtpBatchProposalLane, NemoChonkMtpState, forward_mtp_kv_only, forward_mtp_kv_only_batched,
-    forward_mtp_step_with_embeds, propose_mtp_batch_lazy,
+    MtpBatchProposalLane, NemoChonkMtpState, forward_mtp_kv_only,
+    forward_mtp_kv_only_batched_segments, forward_mtp_step_with_embeds, propose_mtp_batch_lazy,
 };
 use super::persist::{
     BLOCK_ROWS, DEFAULT_STATE_RAM_CAP_BYTES, MIN_DISK_PERSIST_ROWS, NemoChonkDisk,
@@ -138,6 +138,7 @@ pub const MAX_MTP_DEPTH: usize = 3;
 const DEFERRED_DISK_STALE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Per-sequence scheduled MTP drafting state.
+#[derive(Clone)]
 pub struct NemoChonkMtpLane {
     /// Target token frontier (number of tokens committed in target KV + GDP).
     pub frontier: u32,
@@ -208,6 +209,7 @@ pub struct NemoChonkInner {
     pub(crate) kv_format: KvFormat,
     pub(crate) generation_defaults: ModelGenerationDefaults,
     pub(crate) paged_adapter: Option<PagedKVCacheAdapter>,
+    block_table_cache: NemoChonkBlockTableCache,
     pub(crate) _cache_limit_guard: CacheLimitGuard,
     pub(crate) _pool_cache_limit_guard: Option<PoolCacheLimitGuard>,
     pub(crate) wired_residency: Option<Arc<WiredResidency>>,
@@ -377,11 +379,11 @@ pub enum NemoChonkEngine {
     Flat(Box<NemoChonkInner>),
 }
 
-/// Default DSA K/V cache format for NemoChonk: `Int8` on Metal hosts (halving
-/// paged K/V memory with native Metal int8 attention kernels), `Bf16` elsewhere.
+/// Default DSA K/V cache format for NemoChonk: `Int8` on Metal and SM>=8 CUDA GPUs
+/// (halving paged K/V memory with native int8 attention kernels), `Bf16` otherwise.
 #[inline]
 pub fn default_nemochonk_kv_format() -> KvFormat {
-    if crate::accelerator::host_has_metal() {
+    if crate::accelerator::host_has_metal() || crate::kernels::nemochonk::cuda_kernels_available() {
         KvFormat::Int8
     } else {
         KvFormat::Bf16
@@ -389,21 +391,46 @@ pub fn default_nemochonk_kv_format() -> KvFormat {
 }
 
 /// Parse `kv_format` option string (`None` or empty -> [`default_nemochonk_kv_format()`],
-/// `"int8"` -> `Int8`, `"bf16"` -> `Bf16`, case-insensitive).
+/// `"fp8"` -> `Fp8` on CUDA, `"int8"` -> `Int8`, `"bf16"` -> `Bf16`, case-insensitive).
 pub fn resolve_kv_format(raw: Option<&str>) -> Result<KvFormat> {
-    resolve_kv_format_for_mode(raw, false)
+    resolve_kv_format_for_mode(raw, false, None)
 }
 
-/// Resolve `kv_format` for a load, honoring `force_serial`: serial mode disables
-/// paged attention and grows flat BF16 slabs (`NemoChonkFlatCache`), so omitted
-/// `kv_format` defaults to `Bf16` and explicit `"int8"` is rejected.
-fn resolve_kv_format_for_mode(raw: Option<&str>, force_serial: bool) -> Result<KvFormat> {
+/// Resolve `kv_format` for a load, honoring `force_serial` and `config.dsa.fp8_kv_cache`:
+/// - Serial mode disables paged attention and grows flat BF16 slabs (`NemoChonkFlatCache`),
+///   so omitted `kv_format` defaults to `Bf16` and explicit `"int8"`/`"fp8"` are rejected.
+/// - On SM>=8 CUDA when `config.dsa.fp8_kv_cache` is true and `kv_format` is omitted,
+///   automatically selects native per-128 pow2 `KvFormat::Fp8`.
+fn resolve_kv_format_for_mode(
+    raw: Option<&str>,
+    force_serial: bool,
+    config: Option<&NemoChonkConfig>,
+) -> Result<KvFormat> {
     match raw.map(str::trim) {
-        None | Some("") => Ok(if force_serial {
-            KvFormat::Bf16
-        } else {
-            default_nemochonk_kv_format()
-        }),
+        None | Some("") => {
+            if force_serial {
+                Ok(KvFormat::Bf16)
+            } else if crate::kernels::nemochonk::cuda_kernels_available()
+                && config.is_some_and(|c| c.dsa.as_ref().is_some_and(|d| d.fp8_kv_cache))
+            {
+                Ok(KvFormat::Fp8)
+            } else {
+                Ok(default_nemochonk_kv_format())
+            }
+        }
+        Some(s) if s.eq_ignore_ascii_case("fp8") => {
+            if force_serial {
+                Err(Error::from_reason(
+                    "NemoChonk serial mode (MLX_SERVE_FORCE_SERIAL=1) uses flat BF16 cache and does not support kvFormat='fp8'",
+                ))
+            } else if !crate::kernels::nemochonk::cuda_kernels_available() {
+                Err(Error::from_reason(
+                    "NemoChonk kvFormat='fp8' requires SM>=8 CUDA GPU with NemoChonk CUDA kernels",
+                ))
+            } else {
+                Ok(KvFormat::Fp8)
+            }
+        }
         Some(s) if s.eq_ignore_ascii_case("int8") => {
             if force_serial {
                 Err(Error::from_reason(
@@ -415,7 +442,7 @@ fn resolve_kv_format_for_mode(raw: Option<&str>, force_serial: bool) -> Result<K
         }
         Some(s) if s.eq_ignore_ascii_case("bf16") => Ok(KvFormat::Bf16),
         Some(other) => Err(Error::from_reason(format!(
-            "NemoChonk unsupported kvFormat {other:?} (expected 'int8' or 'bf16')"
+            "NemoChonk unsupported kvFormat {other:?} (expected 'fp8', 'int8', or 'bf16')"
         ))),
     }
 }
@@ -443,12 +470,38 @@ impl NemoChonkInner {
         model_path: &Path,
         options: Option<&NemoChonkLoadOptions>,
     ) -> Result<Self> {
+        struct PrecompileJoinGuard(Option<std::thread::JoinHandle<()>>);
+        impl PrecompileJoinGuard {
+            fn join(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        impl Drop for PrecompileJoinGuard {
+            fn drop(&mut self) {
+                self.join();
+            }
+        }
+
+        // Overlap parallel cold NVRTC module precompilation 100% with SSD
+        // weight loading on CUDA SM >= 80 (no-op on Metal/CPU; ~5 ms when warm).
+        let mut precompile_guard = PrecompileJoinGuard(
+            (crate::accelerator::active_backend() == crate::accelerator::ActiveBackend::CudaGpu)
+                .then(|| {
+                    std::thread::spawn(|| unsafe {
+                        mlx_sys::mlx_nemochonk_cuda_precompile();
+                    })
+                }),
+        );
+
         let default_opts = NemoChonkLoadOptions::default();
         let opts = options.unwrap_or(&default_opts);
         let force_serial = HybridSchedulerState::<NemoChonkInner>::force_serial();
-        let kv_format = resolve_kv_format_for_mode(opts.kv_format.as_deref(), force_serial)?;
 
         let (config, _cfg_path) = load_config_from_dir(model_path)?;
+        let kv_format =
+            resolve_kv_format_for_mode(opts.kv_format.as_deref(), force_serial, Some(&config))?;
         let tokenizer = load_nemochonk_tokenizer(model_path)?;
 
         let weight_opts = NemoChonkWeightLoadOptions {
@@ -485,11 +538,23 @@ impl NemoChonkInner {
             .clamp(block_size as usize, u32::MAX as usize) as u32;
         let gdp_state_bytes = NemoChonkRecurrentState::byte_size(&config) as u64;
         let mtp_loaded = weights.mtp.is_some();
-        // Lightweight per-token 1-layer flat DSA MTP cache (~1.28 KB/tok).
+        let mtp_fp8_index = crate::kernels::nemochonk::cuda_kernels_available()
+            && config
+                .mtp
+                .as_ref()
+                .and_then(|m| m.dsa.as_ref())
+                .or(config.dsa.as_ref())
+                .is_some_and(|d| d.fp8_indexer);
+        // Lightweight per-token 1-layer flat DSA MTP cache (~1.15-1.28 KB/tok).
         let mtp_bytes_per_token: u64 = if mtp_loaded {
             let head_dim = config.head_dim as u64;
             let index_dim = config.dsa_index_dim() as u64;
-            (head_dim * 2 * 2).saturating_add(index_dim * 2)
+            let idx_bytes = if mtp_fp8_index {
+                index_dim.saturating_add(1)
+            } else {
+                index_dim.saturating_mul(2)
+            };
+            (head_dim * 2 * 2).saturating_add(idx_bytes)
         } else {
             0
         };
@@ -513,6 +578,8 @@ impl NemoChonkInner {
             paged_block_capacity,
             wired_limit_bytes_val,
         ) = if num_dsa > 0 {
+            let use_fp8_index = crate::kernels::nemochonk::cuda_kernels_available()
+                && config.dsa.as_ref().is_some_and(|d| d.fp8_indexer);
             let kv_layout = KvLayout::of(
                 num_dsa,
                 config.n_kv_heads as i32,
@@ -520,7 +587,8 @@ impl NemoChonkInner {
                 DType::BFloat16,
                 kv_format,
             )
-            .with_index_rows(config.dsa_index_dim() as u64, u64::from(block_size));
+            .with_index_rows(config.dsa_index_dim() as u64, u64::from(block_size))
+            .with_fp8_ue8m0_index(use_fp8_index);
 
             let bytes_per_block = kv_layout.page_bytes();
             let state_staging_bytes = if force_serial || opts.cache_disk.as_deref() == Some("0") {
@@ -639,7 +707,7 @@ impl NemoChonkInner {
                     .min(max_blocks)
                     .max(1);
 
-                let (pa_cfg, cache_dtype, page_layout) =
+                let (pa_cfg, cache_dtype, page_layout, index_dtype) =
                     nemochonk_paged_pool_spec(&config, block_size, kv_format)?;
                 let gov = crate::engine::governor::governor();
                 let model_id = next_nemochonk_model_id();
@@ -658,7 +726,7 @@ impl NemoChonkInner {
                             max_blocks,
                             cache_dtype,
                             page_layout,
-                            mlx_paged_attn::metal::MetalDtype::BFloat16,
+                            index_dtype,
                         )
                         .unwrap_or_else(|_| u64::from(blocks).saturating_mul(bytes_per_block));
                         start_under_growth_lock(gov, || {
@@ -762,6 +830,10 @@ impl NemoChonkInner {
         };
         let state_ram_cap = base_ram_cap.max(gdp_state_bytes.saturating_mul(4));
 
+        // Ensure background CUDA NVRTC precompilation has finished before
+        // returning the loaded model.
+        precompile_guard.join();
+
         Ok(Self {
             weights,
             tokenizer,
@@ -769,6 +841,7 @@ impl NemoChonkInner {
             kv_format,
             generation_defaults,
             paged_adapter,
+            block_table_cache: NemoChonkBlockTableCache::default(),
             _cache_limit_guard: cache_limit_guard,
             _pool_cache_limit_guard: pool_guard,
             wired_residency,
@@ -1009,7 +1082,7 @@ impl NemoChonkInner {
         if self.force_live_metal_disk_deferral {
             return true;
         }
-        crate::accelerator::host_has_metal()
+        crate::accelerator::host_has_metal() || crate::accelerator::host_has_cuda()
     }
 
     #[inline]
@@ -1193,6 +1266,7 @@ impl NemoChonkInner {
         let kv_str = match self.kv_format {
             KvFormat::Bf16 => "bf16",
             KvFormat::Int8 => "int8",
+            KvFormat::Fp8 => "fp8",
             _ => "bf16",
         };
         NemoChonkContextLimits {
@@ -2428,12 +2502,16 @@ impl NemoChonkInner {
         eval_refs
     }
 
-    fn async_eval_prefill_frontier(&self, seq_id: SeqId) {
+    fn async_eval_prefill_frontier(&self, seq_id: SeqId) -> Result<()> {
         let eval_refs = self.collect_prefill_frontier(seq_id);
         if !eval_refs.is_empty() {
             let ref_slice: Vec<&MxArray> = eval_refs.iter().collect();
-            MxArray::async_eval_arrays(&ref_slice);
+            MxArray::flush_single_stream_gpu_barrier_with_context(
+                &ref_slice,
+                "nemochonk_prefill_frontier_async",
+            )?;
         }
+        Ok(())
     }
 
     /// Evaluate the slice's final outputs + pending pool writes + queued boundary
@@ -2584,6 +2662,7 @@ impl NemoChonkInner {
         cache_salt: u64,
         stream: Stream,
         need_logits_at_end: bool,
+        async_final_tail_logits: bool,
     ) -> Result<Option<MxArray>> {
         self.last_prefill_slice_synced = false;
         if start >= end || end > full_tokens.len() {
@@ -2592,6 +2671,8 @@ impl NemoChonkInner {
                 full_tokens.len()
             )));
         }
+        let _cuda_graphs_guard =
+            (end - start >= 256).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
 
         // Reserve all blocks covering `[start..end)` upfront so no later sub-chunk
         // can fail with `allocation_blocked` after an earlier sub-chunk committed.
@@ -2670,6 +2751,7 @@ impl NemoChonkInner {
                         weights,
                         paged_adapter,
                         seq_recurrent,
+                        block_table_cache,
                         ..
                     } = self;
                     let adapter = paged_adapter.as_mut().ok_or_else(|| {
@@ -2689,6 +2771,7 @@ impl NemoChonkInner {
                         adapter,
                         gdp_state,
                         compute_logits,
+                        Some(block_table_cache),
                     )?
                 };
                 let (chunk_hidden, chunk_logits) = chunk_out;
@@ -2731,7 +2814,7 @@ impl NemoChonkInner {
                         if !cur_frontier.is_empty() {
                             any_async_launched = true;
                             let ref_slice: Vec<&MxArray> = cur_frontier.iter().collect();
-                            MxArray::flush_graph_barrier_with_context(
+                            MxArray::flush_single_stream_gpu_barrier_with_context(
                                 &ref_slice,
                                 "nemochonk_prefill_window_async_submit",
                             )?;
@@ -2761,22 +2844,82 @@ impl NemoChonkInner {
             }
 
             // At slice completion, publish any crossed boundaries into RAM immediately
-            // (deferring SSD `top_up`) in ONE fused eval so concurrent peers and
-            // `scheduled_prefix_probe` wake on the very next scheduler tick.
+            // (deferring SSD `top_up`) so concurrent peers and `scheduled_prefix_probe`
+            // wake on the very next scheduler tick.
+            //
+            // On final logit-producing slices (`async_final_tail_logits && need_logits_at_end
+            // && end == full_tokens.len()`) where every queued publish boundary is strictly
+            // earlier (`row < end`), submit the final tail chunk + LM head asynchronously
+            // FIRST, then materialize & publish ONLY `prev_in_flight` + queued earlier
+            // boundary snapshots while the tail chunk + LM head executes on GPU! This
+            // eliminates the double blocking GPU sync (once on `last_logits`, then again on
+            // `sampled`) while guaranteeing every published boundary tensor is 100% evaluated
+            // before entering RAM/disk.
             if self
                 .pending_prefill_publishes
                 .iter()
                 .any(|p| p.seq_id == seq_id)
             {
-                let prev = prev_in_flight.take().unwrap_or_default();
-                let synced = self.materialize_and_publish_pending_for_seq(
-                    seq_id,
-                    last_logits.as_ref(),
-                    &prev,
-                    stream,
-                    true,
-                )?;
-                self.last_prefill_slice_synced = synced;
+                let all_publishes_before_end = self
+                    .pending_prefill_publishes
+                    .iter()
+                    .filter(|p| p.seq_id == seq_id)
+                    .all(|p| p.row < end);
+                if async_final_tail_logits
+                    && need_logits_at_end
+                    && end == full_tokens.len()
+                    && all_publishes_before_end
+                {
+                    let mut cur_frontier = self.collect_prefill_frontier(seq_id);
+                    if let Some(logits) = last_logits.as_ref() {
+                        cur_frontier.push(logits.clone());
+                    }
+                    let mut publish_eval_refs: Vec<MxArray> =
+                        prev_in_flight.take().unwrap_or_default();
+                    for item in &self.pending_prefill_publishes {
+                        if item.seq_id == seq_id {
+                            for l in &item.state.layers {
+                                publish_eval_refs.push(l.rec_state.clone());
+                                publish_eval_refs.push(l.conv_state.clone());
+                            }
+                        }
+                    }
+                    {
+                        let _stream_ctx = StreamContext::new(stream);
+                        if !cur_frontier.is_empty() {
+                            any_async_launched = true;
+                            let ref_slice: Vec<&MxArray> = cur_frontier.iter().collect();
+                            MxArray::flush_single_stream_gpu_barrier_with_context(
+                                &ref_slice,
+                                "nemochonk_prefill_window_async_submit",
+                            )?;
+                            if let Some(adapter) = self.paged_adapter.as_mut() {
+                                adapter.mark_pending_pool_writes_submitted();
+                                saved_pool_writes = Some(adapter.snapshot_pending_pool_writes());
+                            }
+                        }
+                        if !publish_eval_refs.is_empty() {
+                            let ref_slice: Vec<&MxArray> = publish_eval_refs.iter().collect();
+                            MxArray::eval_arrays_with_context(
+                                &ref_slice,
+                                "nemochonk_prefill_slice_publish",
+                            )?;
+                            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                        }
+                    }
+                    self.drain_pending_prefill_publishes_mode(Some(seq_id), true);
+                    self.last_prefill_slice_synced = false;
+                } else {
+                    let prev = prev_in_flight.take().unwrap_or_default();
+                    let synced = self.materialize_and_publish_pending_for_seq(
+                        seq_id,
+                        last_logits.as_ref(),
+                        &prev,
+                        stream,
+                        true,
+                    )?;
+                    self.last_prefill_slice_synced = synced;
+                }
             } else if end < full_tokens.len() || prev_in_flight.is_some() {
                 let mut cur_frontier = self.collect_prefill_frontier(seq_id);
                 if let Some(logits) = last_logits.as_ref() {
@@ -2786,7 +2929,7 @@ impl NemoChonkInner {
                 if !cur_frontier.is_empty() {
                     any_async_launched = true;
                     let ref_slice: Vec<&MxArray> = cur_frontier.iter().collect();
-                    MxArray::flush_graph_barrier_with_context(
+                    MxArray::flush_single_stream_gpu_barrier_with_context(
                         &ref_slice,
                         "nemochonk_prefill_window_async_submit",
                     )?;
@@ -2866,14 +3009,17 @@ impl NemoChonkInner {
                 source.len()
             )));
         }
+        let slice_len = end - start;
+        let _cuda_graphs_guard =
+            (slice_len >= 256).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
 
         self.active_paged_seq = seq_id;
         let has_paused = self.prefill_runs.contains_key(&seq_id);
-        let slice_len = end - start;
         let need_logits_at_end = end == source.len();
 
-        // Uncontended single-shot slices and tiny tail slices run directly with 0% pass overhead.
-        if !has_paused && (budget_ms.is_none() || slice_len <= 128) {
+        // Uncontended single-shot slices and tiny tail slices (`<= 32` under
+        // contention) run directly with 0% pass overhead.
+        if !has_paused && (budget_ms.is_none() || slice_len <= 32) {
             return self
                 .paged_prefill_range(
                     seq_id,
@@ -2883,6 +3029,7 @@ impl NemoChonkInner {
                     base.cache_salt,
                     generation_stream,
                     need_logits_at_end,
+                    true,
                 )
                 .map(ScheduledPrefillPass::Done);
         }
@@ -2931,6 +3078,15 @@ impl NemoChonkInner {
         let effective_budget = budget_ms.filter(|b| b.is_finite() && *b > 0.0);
         let replay_boundary = ((source.len().saturating_sub(1)) / BLOCK_ROWS) * BLOCK_ROWS;
         let mut last_logits: Option<MxArray> = None;
+
+        // Snapshot dirty pool writes before running this pass so an error
+        // cleanly restores the pre-pass pending-write set after GPU drain.
+        let mut saved_pool_writes = self
+            .paged_adapter
+            .as_ref()
+            .map(PagedKVCacheAdapter::snapshot_pending_pool_writes);
+        let mut saved_mtp_pre_subchunk: Option<Option<NemoChonkMtpLane>> = None;
+        let mut prev_subchunk_frontier: Vec<MxArray> = Vec::new();
 
         let loop_res: Result<ScheduledPrefillPass> = (|| {
             loop {
@@ -2983,7 +3139,7 @@ impl NemoChonkInner {
                                 "nemochonk: missing GDP state for seq {seq_id}"
                             ))
                         })?;
-                        begin_prefill_paged_pass(
+                        begin_prefill_paged_pass_cached(
                             &self.weights,
                             chunk_ids,
                             None,
@@ -2992,6 +3148,7 @@ impl NemoChonkInner {
                             adapter,
                             gdp_state,
                             compute_logits,
+                            Some(&mut self.block_table_cache),
                         )?
                     };
                     run.active_chunk = Some(pass_state);
@@ -3069,8 +3226,8 @@ impl NemoChonkInner {
                             let est_next_ms = ms_per_unit * next_weight;
                             let rem_ms = budget - elapsed_ms;
                             // Keep each pass to 1 clean GPU submission unless window 1
-                            // used < 55% of budget (e.g. cold 2-block calibration).
-                            if elapsed_ms >= budget * 0.55 || rem_ms < est_next_ms * 0.8 {
+                            // used < 40% of budget (e.g. cold 2-block calibration).
+                            if elapsed_ms >= budget * 0.4 || rem_ms < est_next_ms * 0.8 {
                                 return Ok(ScheduledPrefillPass::Paused);
                             }
                         }
@@ -3090,6 +3247,9 @@ impl NemoChonkInner {
                         let sub_end = finished.sub_end();
                         let chunk_ids = &source[sub_start..sub_end];
 
+                        // Snapshot MTP lane before advancing so an async frontier flush
+                        // error restores MTP frontier + caches alongside GDP and KV slots.
+                        saved_mtp_pre_subchunk = Some(self.seq_mtp.get(&seq_id).cloned());
                         // Advance scheduled MTP BEFORE clearing `recorded_in_chunk` so an
                         // MTP error cleanly restores `pre_unit_gdp` and rewinds KV tokens.
                         if self.seq_mtp.contains_key(&seq_id) {
@@ -3108,6 +3268,9 @@ impl NemoChonkInner {
                             }
                         }
 
+                        let prev_recorded_in_chunk = run.recorded_in_chunk;
+                        let prev_next_subchunk_start = run.next_subchunk_start;
+                        let mut queued_publish_row: Option<usize> = None;
                         run.recorded_in_chunk = 0;
                         run.next_subchunk_start = sub_end;
 
@@ -3131,6 +3294,7 @@ impl NemoChonkInner {
                                 replay_boundary,
                                 gdp_clone,
                             );
+                            queued_publish_row = Some(sub_end);
                         }
 
                         if chunk_logits.is_some() {
@@ -3142,18 +3306,91 @@ impl NemoChonkInner {
                                 .pending_prefill_publishes
                                 .iter()
                                 .any(|p| p.seq_id == seq_id);
-                            let should_eval_final = has_pending_publishes
-                                || (effective_budget.is_some() && t_len >= 1024 && ran_blocks >= 2);
-                            if should_eval_final {
+                            let need_ema_sync =
+                                effective_budget.is_some() && t_len >= 1024 && ran_blocks >= 2;
+                            let all_publishes_before_end = self
+                                .pending_prefill_publishes
+                                .iter()
+                                .filter(|p| p.seq_id == seq_id)
+                                .all(|p| p.row < end);
+                            if has_pending_publishes
+                                && need_logits_at_end
+                                && end == source.len()
+                                && !need_ema_sync
+                                && all_publishes_before_end
+                            {
+                                let mut cur_frontier = self.collect_prefill_frontier(seq_id);
+                                if let Some(logits) = last_logits.as_ref() {
+                                    cur_frontier.push(logits.clone());
+                                }
+                                let mut publish_eval_refs =
+                                    std::mem::take(&mut prev_subchunk_frontier);
+                                for item in &self.pending_prefill_publishes {
+                                    if item.seq_id == seq_id {
+                                        for l in &item.state.layers {
+                                            publish_eval_refs.push(l.rec_state.clone());
+                                            publish_eval_refs.push(l.conv_state.clone());
+                                        }
+                                    }
+                                }
+                                {
+                                    let _stream_ctx = StreamContext::new(generation_stream);
+                                    if !cur_frontier.is_empty() {
+                                        let ref_slice: Vec<&MxArray> =
+                                            cur_frontier.iter().collect();
+                                        if let Err(err) =
+                                            MxArray::flush_single_stream_gpu_barrier_with_context(
+                                                &ref_slice,
+                                                "nemochonk_prefill_window_async_submit",
+                                            )
+                                        {
+                                            run.active_chunk = Some(finished);
+                                            run.recorded_in_chunk = prev_recorded_in_chunk;
+                                            run.next_subchunk_start = prev_next_subchunk_start;
+                                            if let Some(row) = queued_publish_row {
+                                                self.pending_prefill_publishes.retain(|p| {
+                                                    !(p.seq_id == seq_id && p.row == row)
+                                                });
+                                            }
+                                            return Err(err);
+                                        }
+                                        saved_mtp_pre_subchunk = None;
+                                        if let Some(adapter) = self.paged_adapter.as_mut() {
+                                            adapter.mark_pending_pool_writes_submitted();
+                                            saved_pool_writes =
+                                                Some(adapter.snapshot_pending_pool_writes());
+                                        }
+                                    }
+                                    if !publish_eval_refs.is_empty() {
+                                        let ref_slice: Vec<&MxArray> =
+                                            publish_eval_refs.iter().collect();
+                                        MxArray::eval_arrays_with_context(
+                                            &ref_slice,
+                                            "nemochonk_prefill_slice_publish",
+                                        )?;
+                                        crate::array::soft_trim_cache(
+                                            crate::array::SoftTrimPhase::Prefill,
+                                        );
+                                    }
+                                }
+                                self.drain_pending_prefill_publishes_mode(Some(seq_id), true);
+                                self.last_prefill_slice_synced = false;
+                            } else if has_pending_publishes || need_ema_sync {
+                                let extra_eval = std::mem::take(&mut prev_subchunk_frontier);
                                 let synced = self.materialize_and_publish_pending_for_seq(
                                     seq_id,
                                     last_logits.as_ref(),
-                                    &[],
+                                    &extra_eval,
                                     generation_stream,
                                     true,
                                 )?;
                                 self.last_prefill_slice_synced = synced;
+                                saved_mtp_pre_subchunk = None;
                                 if synced {
+                                    saved_pool_writes = self
+                                        .paged_adapter
+                                        .as_ref()
+                                        .map(PagedKVCacheAdapter::snapshot_pending_pool_writes);
                                     let window_ms = window_started.elapsed().as_secs_f64() * 1000.0;
                                     self.prefill_ms_per_block_tok =
                                         update_prefill_rate_ema_weighted(
@@ -3165,17 +3402,42 @@ impl NemoChonkInner {
                                         );
                                 }
                             } else if sub_end < source.len() {
-                                self.async_eval_prefill_frontier(seq_id);
+                                let flush_res = {
+                                    let _stream_ctx = StreamContext::new(generation_stream);
+                                    self.async_eval_prefill_frontier(seq_id)
+                                };
+                                if let Err(err) = flush_res {
+                                    run.active_chunk = Some(finished);
+                                    run.recorded_in_chunk = prev_recorded_in_chunk;
+                                    run.next_subchunk_start = prev_next_subchunk_start;
+                                    if let Some(row) = queued_publish_row {
+                                        self.pending_prefill_publishes
+                                            .retain(|p| !(p.seq_id == seq_id && p.row == row));
+                                    }
+                                    return Err(err);
+                                }
+                                saved_mtp_pre_subchunk = None;
+                                if let Some(adapter) = self.paged_adapter.as_mut() {
+                                    adapter.mark_pending_pool_writes_submitted();
+                                    saved_pool_writes =
+                                        Some(adapter.snapshot_pending_pool_writes());
+                                }
                             }
                             return Ok(ScheduledPrefillPass::Done(last_logits.take()));
                         }
 
                         if let Some(budget) = effective_budget {
                             let elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
-                            if elapsed_ms >= budget * 0.55
-                                && (end.saturating_sub(sub_end) > 128 || is_dynamic_break)
+                            if elapsed_ms >= budget * 0.4
+                                && (end.saturating_sub(sub_end) > 32 || is_dynamic_break)
                             {
                                 self.materialize_between_subchunks(seq_id, generation_stream)?;
+                                prev_subchunk_frontier.clear();
+                                saved_mtp_pre_subchunk = None;
+                                saved_pool_writes = self
+                                    .paged_adapter
+                                    .as_ref()
+                                    .map(PagedKVCacheAdapter::snapshot_pending_pool_writes);
                                 let window_ms = window_started.elapsed().as_secs_f64() * 1000.0;
                                 self.prefill_ms_per_block_tok = update_prefill_rate_ema_weighted(
                                     self.prefill_ms_per_block_tok,
@@ -3187,7 +3449,36 @@ impl NemoChonkInner {
                                 return Ok(ScheduledPrefillPass::Paused);
                             }
                         }
-                        self.async_eval_prefill_frontier(seq_id);
+                        let cur_subchunk_frontier = self.collect_prefill_frontier(seq_id);
+                        let flush_res = {
+                            let _stream_ctx = StreamContext::new(generation_stream);
+                            if cur_subchunk_frontier.is_empty() {
+                                Ok(())
+                            } else {
+                                let ref_slice: Vec<&MxArray> =
+                                    cur_subchunk_frontier.iter().collect();
+                                MxArray::flush_single_stream_gpu_barrier_with_context(
+                                    &ref_slice,
+                                    "nemochonk_prefill_frontier_async",
+                                )
+                            }
+                        };
+                        if let Err(err) = flush_res {
+                            run.active_chunk = Some(finished);
+                            run.recorded_in_chunk = prev_recorded_in_chunk;
+                            run.next_subchunk_start = prev_next_subchunk_start;
+                            if let Some(row) = queued_publish_row {
+                                self.pending_prefill_publishes
+                                    .retain(|p| !(p.seq_id == seq_id && p.row == row));
+                            }
+                            return Err(err);
+                        }
+                        prev_subchunk_frontier = cur_subchunk_frontier;
+                        saved_mtp_pre_subchunk = None;
+                        if let Some(adapter) = self.paged_adapter.as_mut() {
+                            adapter.mark_pending_pool_writes_submitted();
+                            saved_pool_writes = Some(adapter.snapshot_pending_pool_writes());
+                        }
                     }
                 }
             }
@@ -3200,8 +3491,23 @@ impl NemoChonkInner {
             }
             Ok(ScheduledPrefillPass::Done(logits)) => Ok(ScheduledPrefillPass::Done(logits)),
             Err(err) => {
-                // Drain in-flight GPU work before rewinding KV slots and restoring pre-chunk GDP.
+                // Drain in-flight GPU work before rewinding KV slots and restoring pre-chunk GDP/MTP/pool state.
                 generation_stream.synchronize();
+                if let Some(prev_mtp) = saved_mtp_pre_subchunk {
+                    match prev_mtp {
+                        Some(lane) => {
+                            self.seq_mtp.insert(seq_id, lane);
+                        }
+                        None => {
+                            self.seq_mtp.remove(&seq_id);
+                        }
+                    }
+                }
+                if let (Some(saved), Some(adapter)) =
+                    (saved_pool_writes, self.paged_adapter.as_mut())
+                {
+                    adapter.restore_pending_pool_writes(saved);
+                }
                 self.prefill_runs.insert(seq_id, run);
                 self.rollback_paused_prefill(seq_id);
                 Err(err)
@@ -3341,7 +3647,7 @@ impl NemoChonkInner {
                 Error::from_reason("nemochonk: paged adapter unavailable in batched decode")
             })?;
             match mode {
-                LmHeadMode::LogitsF32 => forward_decode_paged_batched(
+                LmHeadMode::LogitsF32 => forward_decode_paged_batched_cached(
                     &self.weights,
                     &tok_slices,
                     &seq_ids,
@@ -3349,9 +3655,10 @@ impl NemoChonkInner {
                     adapter,
                     &mut state_refs,
                     false,
+                    Some(&mut self.block_table_cache),
                 )
                 .map(|o| o.logits_f32),
-                LmHeadMode::GreedyArgmax => forward_decode_paged_batched_greedy(
+                LmHeadMode::GreedyArgmax => forward_decode_paged_batched_greedy_cached(
                     &self.weights,
                     &tok_slices,
                     &seq_ids,
@@ -3359,6 +3666,7 @@ impl NemoChonkInner {
                     adapter,
                     &mut state_refs,
                     false,
+                    Some(&mut self.block_table_cache),
                 )
                 .and_then(|o| o.token_ids_i32.reshape(&[b as i64])),
             }
@@ -3759,12 +4067,26 @@ impl NemoChonkInner {
         }
 
         // Bucket row indices by verify width `K`.
-        let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (idx, r) in rows.iter().enumerate() {
-            buckets.entry(r.tokens.len()).or_default().push(idx);
-        }
+        // Fast-path when all lanes share the same width (the common MTP steady state):
+        // skips BTreeMap allocation, per-lane head_output slicing/transpose, and the
+        // final `[B*K, 1, V]` logits concatenate_many GPU copy.
+        let first_k = rows[0].tokens.len();
+        let single_bucket = rows.iter().all(|r| r.tokens.len() == first_k);
+        let bucket_list: Vec<(usize, Vec<usize>)> = if single_bucket {
+            vec![(first_k, (0..rows.len()).collect())]
+        } else {
+            let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (idx, r) in rows.iter().enumerate() {
+                buckets.entry(r.tokens.len()).or_default().push(idx);
+            }
+            buckets.into_iter().collect()
+        };
 
-        let mut outputs: Vec<Option<MxArray>> = (0..rows.len()).map(|_| None).collect();
+        let mut outputs: Vec<Option<MxArray>> = if single_bucket {
+            Vec::new()
+        } else {
+            (0..rows.len()).map(|_| None).collect()
+        };
         let mut recorded_in_wave: Vec<(SeqId, u32)> = Vec::with_capacity(rows.len());
         let mut gpu_work_launched = false;
         let saved_pool_writes = self
@@ -3778,14 +4100,24 @@ impl NemoChonkInner {
         };
 
         let wave_res = (|| -> Result<MxArray> {
-            for (&k_steps, indices) in &buckets {
+            enum TokPiece<'a> {
+                HostRange(i64, i64),
+                Dev(&'a MxArray),
+            }
+            let placeholders = [u32::MAX; MAX_MTP_DEPTH + 1];
+
+            for (k_steps, indices) in &bucket_list {
+                let k_steps = *k_steps;
                 let b = indices.len();
                 let k_i64 = k_steps as i64;
                 let save_tape = k_steps > 1;
                 let mut seq_ids: Vec<SeqId> = Vec::with_capacity(b);
                 let mut start_positions: Vec<usize> = Vec::with_capacity(b);
-                let mut lane_tok_arrays: Vec<MxArray> = Vec::with_capacity(b);
                 let mut lane_needs_patch: Vec<bool> = Vec::with_capacity(b);
+                // Batch all host-side token IDs (per-lane anchors + any full host rows)
+                // into ONE `MxArray::from_int32` upload and at most ONE `concatenate_many`.
+                let mut host_i32: Vec<i32> = Vec::with_capacity(b * k_steps);
+                let mut pieces: Vec<TokPiece<'_>> = Vec::with_capacity(b * 2);
                 // Clone lightweight handle-backed pre-verify GDP states so
                 // `self.seq_recurrent` stays untouched until `commit_scheduled_verify`.
                 let mut scratch_states: Vec<NemoChonkRecurrentState> = Vec::with_capacity(b);
@@ -3800,9 +4132,8 @@ impl NemoChonkInner {
                         let dev_ids = device_draft_ids[orig_idx];
                         let needs_patch = dev_ids.is_some();
                         if needs_patch {
-                            let placeholders = vec![u32::MAX; k_steps];
                             adapter
-                                .record_tokens_for(r.seq_id, &placeholders)
+                                .record_tokens_for(r.seq_id, &placeholders[..k_steps])
                                 .map_err(Error::from_reason)?;
                         } else {
                             adapter
@@ -3814,18 +4145,28 @@ impl NemoChonkInner {
                         start_positions.push(r.first_position as usize);
                         lane_needs_patch.push(needs_patch);
 
-                        let lane_toks = if let Some(dev_ids) = dev_ids {
-                            let anchor_arr = MxArray::from_int32(&[r.tokens[0] as i32], &[1])?;
-                            if dev_ids.shape_at(0)? == 0 {
-                                anchor_arr
+                        if let Some(dev_ids) = dev_ids {
+                            let start = host_i32.len() as i64;
+                            host_i32.push(r.tokens[0] as i32);
+                            let end = start + 1;
+                            if let Some(TokPiece::HostRange(_, prev_end)) = pieces.last_mut() {
+                                *prev_end = end;
                             } else {
-                                MxArray::concatenate(&anchor_arr, dev_ids, 0)?
+                                pieces.push(TokPiece::HostRange(start, end));
+                            }
+                            if dev_ids.shape_at(0)? > 0 {
+                                pieces.push(TokPiece::Dev(dev_ids));
                             }
                         } else {
-                            let ids_i32: Vec<i32> = r.tokens.iter().map(|&t| t as i32).collect();
-                            MxArray::from_int32(&ids_i32, &[k_i64])?
-                        };
-                        lane_tok_arrays.push(lane_toks);
+                            let start = host_i32.len() as i64;
+                            host_i32.extend(r.tokens.iter().map(|&t| t as i32));
+                            let end = host_i32.len() as i64;
+                            if let Some(TokPiece::HostRange(_, prev_end)) = pieces.last_mut() {
+                                *prev_end = end;
+                            } else {
+                                pieces.push(TokPiece::HostRange(start, end));
+                            }
+                        }
                     }
                 }
                 for &seq_id in &seq_ids {
@@ -3837,12 +4178,20 @@ impl NemoChonkInner {
                     scratch_states.push(st.clone());
                 }
 
-                let bucket_toks_flat = if lane_tok_arrays.len() == 1 {
-                    lane_tok_arrays.into_iter().next().ok_or_else(|| {
-                        Error::from_reason("nemochonk verify bucket: empty token batch")
-                    })?
+                let host_arr = MxArray::from_int32(&host_i32, &[host_i32.len() as i64])?;
+                let bucket_toks_flat = if pieces.len() == 1 {
+                    host_arr
                 } else {
-                    let refs: Vec<&MxArray> = lane_tok_arrays.iter().collect();
+                    let mut concat_parts: Vec<MxArray> = Vec::with_capacity(pieces.len());
+                    for piece in pieces {
+                        match piece {
+                            TokPiece::HostRange(s, e) => {
+                                concat_parts.push(host_arr.slice_axis(0, s, e)?);
+                            }
+                            TokPiece::Dev(dev) => concat_parts.push(dev.clone()),
+                        }
+                    }
+                    let refs: Vec<&MxArray> = concat_parts.iter().collect();
                     MxArray::concatenate_many(refs, Some(0))?
                 };
 
@@ -3853,7 +4202,7 @@ impl NemoChonkInner {
                         Error::from_reason("nemochonk: paged adapter unavailable in verify bucket")
                     })?;
                     gpu_work_launched = true;
-                    forward_decode_paged_batched_device(
+                    forward_decode_paged_batched_device_cached(
                         &self.weights,
                         &bucket_toks_flat,
                         b,
@@ -3864,6 +4213,7 @@ impl NemoChonkInner {
                         &mut state_refs,
                         save_tape,
                         lm_head_mode,
+                        Some(&mut self.block_table_cache),
                     )?
                 };
 
@@ -3880,21 +4230,23 @@ impl NemoChonkInner {
                 for (lane_idx, &orig_idx) in indices.iter().enumerate() {
                     let r = &rows[orig_idx];
                     let li = lane_idx as i64;
-                    let lane_out = if greedy_argmax {
-                        if b == 1 {
-                            out.head_output.reshape(&[k_i64])?
+                    if !single_bucket {
+                        let lane_out = if greedy_argmax {
+                            if b == 1 {
+                                out.head_output.reshape(&[k_i64])?
+                            } else {
+                                out.head_output
+                                    .slice_axis(0, li, li + 1)?
+                                    .reshape(&[k_i64])?
+                            }
                         } else {
+                            // [1, K, V] -> transpose [1, 0, 2] -> [K, 1, V]
                             out.head_output
                                 .slice_axis(0, li, li + 1)?
-                                .reshape(&[k_i64])?
-                        }
-                    } else {
-                        // [1, K, V] -> transpose [1, 0, 2] -> [K, 1, V]
-                        out.head_output
-                            .slice_axis(0, li, li + 1)?
-                            .transpose(Some(&[1, 0, 2]))?
-                    };
-                    outputs[orig_idx] = Some(lane_out);
+                                .transpose(Some(&[1, 0, 2]))?
+                        };
+                        outputs[orig_idx] = Some(lane_out);
+                    }
 
                     // [1, K, D] -> [K, D]
                     let lane_hidden = if b == 1 {
@@ -3931,6 +4283,19 @@ impl NemoChonkInner {
                             verify_hiddens: lane_hidden,
                         },
                     );
+                }
+
+                if single_bucket {
+                    // `indices == 0..b` and `out.head_output` is already contiguous
+                    // `[B, K]` (greedy) or `[B, K, V]` (logits), whose row-major layout
+                    // is bit-identical to `[B*K]` or `[B*K, 1, V]`: zero-copy reshape!
+                    let total_rows = (b * k_steps) as i64;
+                    return if greedy_argmax {
+                        out.head_output.reshape(&[total_rows])
+                    } else {
+                        let v_i64 = out.head_output.shape_at(2)?;
+                        out.head_output.reshape(&[total_rows, 1, v_i64])
+                    };
                 }
             }
 
@@ -4068,7 +4433,8 @@ impl NemoChonkInner {
             commit_idx: usize,
             seq_id: SeqId,
             tokens: Vec<u32>,
-            commit_h: MxArray,
+            prev_h: MxArray,
+            prefix_h: Option<MxArray>,
             new_seed_hidden: MxArray,
             new_frontier: u32,
             scratch_mtp_state: NemoChonkMtpState,
@@ -4251,18 +4617,21 @@ impl NemoChonkInner {
                             c.seq_id
                         ))
                     })?;
-                    let commit_h = if c.keep == 1 {
-                        prev_h.clone()
+                    let prefix_h = if c.keep == 1 {
+                        None
                     } else {
-                        let prefix_h = pending
-                            .verify_hiddens
-                            .slice(&[0, 0], &[(c.keep - 1) as i64, d_i64])?;
-                        MxArray::concatenate(prev_h, &prefix_h, 0)?
+                        Some(
+                            pending
+                                .verify_hiddens
+                                .slice(&[0, 0], &[(c.keep - 1) as i64, d_i64])?,
+                        )
                     };
+                    // `seed_hidden` is replaced every cycle and never persisted to
+                    // RAM/SSD, so a zero-copy slice avoids `B` `IndependentCopy`
+                    // launches per cycle.
                     let new_seed_hidden = pending
                         .verify_hiddens
-                        .slice(&[(c.keep - 1) as i64, 0], &[c.keep as i64, d_i64])?
-                        .deep_copy()?;
+                        .slice(&[(c.keep - 1) as i64, 0], &[c.keep as i64, d_i64])?;
                     let new_frontier_u32 = u32::try_from(new_frontier).map_err(|_| {
                         Error::from_reason(format!(
                             "nemochonk commit: seq {} frontier overflow",
@@ -4273,7 +4642,8 @@ impl NemoChonkInner {
                         commit_idx,
                         seq_id: c.seq_id,
                         tokens: pending.tokens[..c.keep].to_vec(),
-                        commit_h,
+                        prev_h: prev_h.clone(),
+                        prefix_h,
                         new_seed_hidden,
                         new_frontier: new_frontier_u32,
                         scratch_mtp_state: lane.mtp_state.clone(),
@@ -4437,17 +4807,30 @@ impl NemoChonkInner {
         pending_mtp.retain(|upd| matches!(staged[upd.commit_idx].outcome, Ok(Some(_))));
 
         // Phase 1B: advance all speculative lanes' 1-layer MTP caches in ONE batched
-        // `forward_mtp_kv_only_batched` pass when >= 2 lanes commit together (direct
-        // `forward_mtp_kv_only` when 1 lane). On a rare batched failure, fall back per
-        // lane from the untouched `self.seq_mtp` so a single bad lane never poisons peers.
+        // `forward_mtp_kv_only_batched_segments` pass when >= 2 lanes commit together
+        // (flattening all `(prev_h, prefix_h?)` into ONE `concatenate_many` and batching
+        // all `3 * B` `(K, V, K_idx)` slab writes into ONE `mlx_kv_store_rows` primitive).
+        // On a rare batched failure, fall back per lane from the untouched `self.seq_mtp`
+        // so a single bad lane never poisons peers.
         if pending_mtp.len() == 1 {
             if let Some(mut upd) = pending_mtp.into_iter().next() {
-                match forward_mtp_kv_only(
-                    &self.weights,
-                    &upd.tokens,
-                    &upd.commit_h,
-                    &mut upd.scratch_mtp_state,
-                ) {
+                let single_res = (|| -> Result<()> {
+                    let h_owned;
+                    let h_ref = match upd.prefix_h.as_ref() {
+                        Some(pref) => {
+                            h_owned = MxArray::concatenate(&upd.prev_h, pref, 0)?;
+                            &h_owned
+                        }
+                        None => &upd.prev_h,
+                    };
+                    forward_mtp_kv_only(
+                        &self.weights,
+                        &upd.tokens,
+                        h_ref,
+                        &mut upd.scratch_mtp_state,
+                    )
+                })();
+                match single_res {
                     Ok(()) => {
                         if let Ok(Some(ready)) = &mut staged[upd.commit_idx].outcome {
                             ready.next_mtp = Some(NemoChonkMtpLane {
@@ -4465,15 +4848,21 @@ impl NemoChonkInner {
         } else if pending_mtp.len() >= 2 {
             let batched_res = {
                 let mut tok_slices: Vec<&[u32]> = Vec::with_capacity(pending_mtp.len());
-                let mut h_refs: Vec<&MxArray> = Vec::with_capacity(pending_mtp.len());
+                let mut h_pairs: Vec<(&MxArray, Option<&MxArray>)> =
+                    Vec::with_capacity(pending_mtp.len());
                 let mut state_refs: Vec<&mut NemoChonkMtpState> =
                     Vec::with_capacity(pending_mtp.len());
                 for upd in &mut pending_mtp {
                     tok_slices.push(upd.tokens.as_slice());
-                    h_refs.push(&upd.commit_h);
+                    h_pairs.push((&upd.prev_h, upd.prefix_h.as_ref()));
                     state_refs.push(&mut upd.scratch_mtp_state);
                 }
-                forward_mtp_kv_only_batched(&self.weights, &tok_slices, &h_refs, &mut state_refs)
+                forward_mtp_kv_only_batched_segments(
+                    &self.weights,
+                    &tok_slices,
+                    &h_pairs,
+                    &mut state_refs,
+                )
             };
             match batched_res {
                 Ok(()) => {
@@ -4497,12 +4886,15 @@ impl NemoChonkInner {
                                 ))
                             })?;
                             let mut scratch = orig.mtp_state.clone();
-                            forward_mtp_kv_only(
-                                &self.weights,
-                                &upd.tokens,
-                                &upd.commit_h,
-                                &mut scratch,
-                            )?;
+                            let h_owned;
+                            let h_ref = match upd.prefix_h.as_ref() {
+                                Some(pref) => {
+                                    h_owned = MxArray::concatenate(&upd.prev_h, pref, 0)?;
+                                    &h_owned
+                                }
+                                None => &upd.prev_h,
+                            };
+                            forward_mtp_kv_only(&self.weights, &upd.tokens, h_ref, &mut scratch)?;
                             Ok(NemoChonkMtpLane {
                                 frontier: upd.new_frontier,
                                 seed_hidden: Some(upd.new_seed_hidden),
@@ -4586,6 +4978,50 @@ impl NemoChonkInner {
             } else if let Some(adapter) = self.paged_adapter.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
             }
+        } else {
+            // Phase 1.5 (transactional async flush BEFORE mutating live state):
+            // Flush ONLY parked 32-tok boundary snapshots and pending pool writes
+            // non-blockingly when at least one lane is committing verified tokens.
+            // Deliberately do NOT flush `ready.next_rec` / `ready.next_mtp` here:
+            // keeping `ready.next_rec` lazy until after Phase 2 overwrites
+            // `self.seq_recurrent` drops the prior `rec_state_in` refcount to 1 so
+            // `GdpReplayCommitLanesCuda::can_donate_inplace` updates state in place on
+            // the next step while preserving 100% transactional rollback on any failure.
+            let any_ready_commit = staged.iter().any(|s| matches!(s.outcome, Ok(Some(_))));
+            let mut async_flush: Vec<MxArray> = Vec::new();
+            if any_ready_commit {
+                for (idx, stage) in staged.iter().enumerate() {
+                    if let Ok(Some(ready)) = &stage.outcome
+                        && due_rolling_checkpoints[idx].is_none()
+                        && let Some((_, ref snap, true)) = ready.next_boundary
+                    {
+                        async_flush.reserve(snap.layers.len() * 2);
+                        for layer in &snap.layers {
+                            async_flush.push(layer.rec_state.clone());
+                            async_flush.push(layer.conv_state.clone());
+                        }
+                    }
+                }
+                if let Some(adapter) = self.paged_adapter.as_ref() {
+                    async_flush.extend(adapter.pending_pool_write_arrays_for_eval());
+                }
+            }
+            if !async_flush.is_empty() {
+                let flush_refs: Vec<&MxArray> = async_flush.iter().collect();
+                if let Err(err) = MxArray::flush_single_stream_gpu_barrier_with_context(
+                    &flush_refs,
+                    "nemochonk_verify_commit_async",
+                ) {
+                    any_eval_failed = true;
+                    for stage in &mut staged {
+                        if matches!(stage.outcome, Ok(Some(_))) {
+                            stage.outcome = Err(Error::from_reason(err.reason.clone()));
+                        }
+                    }
+                } else if let Some(adapter) = self.paged_adapter.as_mut() {
+                    adapter.mark_pending_pool_writes_submitted();
+                }
+            }
         }
 
         // Phase 2 & 3: reconcile rejected KV slots and atomically commit GDP, boundary
@@ -4622,8 +5058,13 @@ impl NemoChonkInner {
                     kv_reconciled = true;
                     any_committed_keep = true;
 
+                    // Overwriting `self.seq_recurrent` drops the previous `rec_state`
+                    // handle so its MLX refcount drops to 1 whenever no parked 32-token
+                    // `seq_boundary_candidate` holds a ref, allowing CUDA's
+                    // `GdpReplayCommitLanesCuda::can_donate_inplace` to update state in
+                    // place when evaluated on the next step.
                     self.seq_recurrent.insert(stage.seq_id, ready.next_rec);
-                    if let Some((row, snap, need_async_eval)) = ready.next_boundary {
+                    if let Some((row, snap, _need_async_eval)) = ready.next_boundary {
                         if let Some(tokens) = rolling_checkpoint {
                             let salt = self
                                 .seq_cache_salts
@@ -4641,16 +5082,6 @@ impl NemoChonkInner {
                                 false,
                                 true,
                             );
-                        } else if need_async_eval {
-                            // Schedule async GPU evaluation of the parked snapshot so MLX
-                            // releases its input reference to the deferred tape without CPU stall.
-                            let mut snap_arrs: Vec<&MxArray> =
-                                Vec::with_capacity(snap.layers.len() * 2);
-                            for layer in &snap.layers {
-                                snap_arrs.push(&layer.rec_state);
-                                snap_arrs.push(&layer.conv_state);
-                            }
-                            MxArray::async_eval_arrays(&snap_arrs);
                         }
                         if self
                             .seq_published_rows
@@ -4681,17 +5112,8 @@ impl NemoChonkInner {
             results.push(res);
         }
 
-        // If a rolling checkpoint eval failed and no lane committed verified tokens,
-        // restore the pre-wave pool write snapshot so failed lazy pool writes do
-        // not outlive rolled-back slots; otherwise consume the snapshot.
-        let saved_verify_pool = self.pending_verify_pool_snapshot.take();
-        if any_eval_failed && !any_committed_keep {
-            crate::array::synchronize();
-            if let (Some(saved), Some(adapter)) = (saved_verify_pool, self.paged_adapter.as_mut()) {
-                adapter.restore_pending_pool_writes(saved);
-            }
-        }
-        // Defensively retract any stray unmentioned entries.
+        // Defensively retract any stray unmentioned entries so nothing holds stale
+        // verify references.
         if !self.pending_verify.is_empty() {
             let leftover: Vec<(SeqId, PendingVerifyLane)> = self.pending_verify.drain().collect();
             if let Some(adapter) = self.paged_adapter.as_mut() {
@@ -4700,6 +5122,21 @@ impl NemoChonkInner {
                 }
             }
         }
+
+        let saved_verify_pool = self.pending_verify_pool_snapshot.take();
+        if !any_committed_keep {
+            // No lane committed verified tokens (all lanes had keep == 0, failed Phase 1,
+            // or failed Phase 1C/1.5 eval), so all speculative KV slots were rolled back.
+            // Drain any failed GPU eval and restore the pre-wave pool write snapshot so
+            // rolled-back pool writes do not outlive reusable pages.
+            if any_eval_failed {
+                crate::array::synchronize();
+            }
+            if let (Some(saved), Some(adapter)) = (saved_verify_pool, self.paged_adapter.as_mut()) {
+                adapter.restore_pending_pool_writes(saved);
+            }
+        }
+
         Ok(results)
     }
 
@@ -4720,6 +5157,8 @@ impl NemoChonkInner {
         if total == 0 {
             return Err(Error::from_reason("nemochonk flat_prefill: empty input"));
         }
+        let _cuda_graphs_guard =
+            (total > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let d_i64 = self.weights.config.dim as i64;
         let mut start = 0usize;
         let mut last_logits: Option<MxArray> = None;
@@ -4790,6 +5229,19 @@ impl NemoChonkInner {
         }
     }
 
+    #[inline]
+    fn mtp_uses_fp8_index(&self) -> bool {
+        let mtp_dsa = self
+            .weights
+            .config
+            .mtp
+            .as_ref()
+            .and_then(|m| m.dsa.as_ref())
+            .or(self.weights.config.dsa.as_ref());
+        crate::kernels::nemochonk::cuda_kernels_available()
+            && mtp_dsa.is_some_and(|d| d.fp8_indexer)
+    }
+
     fn seed_mtp_state_over_prompt(
         &self,
         tokens: &[u32],
@@ -4801,7 +5253,8 @@ impl NemoChonkInner {
             .mtp
             .as_ref()
             .ok_or_else(|| Error::from_reason("nemochonk: MTP weights not loaded"))?;
-        let mut mtp_state = NemoChonkMtpState::new(mtp.layers.len());
+        let mut mtp_state =
+            NemoChonkMtpState::new_with_index_mode(mtp.layers.len(), self.mtp_uses_fp8_index());
         let t = tokens.len();
         if t == 0 {
             return Ok(mtp_state);
@@ -4954,7 +5407,7 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                     self.inner.paged_adapter.as_mut().ok_or_else(|| {
                         Error::from_reason("nemochonk paged MTP: adapter missing")
                     })?;
-                forward_decode_paged_batched(
+                forward_decode_paged_batched_cached(
                     &self.inner.weights,
                     &[&[tid]],
                     &[seq],
@@ -4962,6 +5415,7 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                     adapter,
                     &mut [&mut gdp],
                     false,
+                    Some(&mut self.inner.block_table_cache),
                 )
             };
             self.inner.seq_recurrent.insert(seq, gdp);
@@ -5030,7 +5484,7 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                 let adapter = self.inner.paged_adapter.as_mut().ok_or_else(|| {
                     Error::from_reason("nemochonk paged MTP verify: adapter missing")
                 })?;
-                forward_decode_paged_batched(
+                forward_decode_paged_batched_cached(
                     &self.inner.weights,
                     &[ids],
                     &[seq],
@@ -5038,6 +5492,7 @@ impl MtpStepper for NemoChonkMtpStepper<'_> {
                     adapter,
                     &mut [&mut gdp],
                     true,
+                    Some(&mut self.inner.block_table_cache),
                 )
             };
             self.inner.seq_recurrent.insert(seq, gdp);
@@ -5755,19 +6210,22 @@ impl ChatBackend for NemoChonkInner {
             let (pixels, _w_tok, _h_tok) = preprocess_mistral_image(img_bytes, vcfg)?;
             pixel_tensors.push(pixels);
         }
-        let vision_embeds =
-            encode_images(vision_w, vcfg, self.weights.config.norm_eps, &pixel_tensors)?;
+        let merged_embeds = {
+            let _cuda_graphs_guard = crate::accelerator::CudaGraphsGuard::disable_for_prefill();
+            let vision_embeds =
+                encode_images(vision_w, vcfg, self.weights.config.norm_eps, &pixel_tensors)?;
 
-        // Embed prompt token IDs and scatter vision embeddings onto `[IMG]` positions.
-        let ids_i32: Vec<i32> = args.tokens.iter().map(|&t| t as i32).collect();
-        let ids_arr = MxArray::from_int32(&ids_i32, &[ids_i32.len() as i64])?;
-        let text_embeds = self.weights.tok_embeddings.take(&ids_arr, 0)?;
-        let merged_embeds = merge_image_embeddings(
-            args.tokens,
-            &text_embeds,
-            &vision_embeds,
-            vcfg.image_token_id,
-        )?;
+            // Embed prompt token IDs and scatter vision embeddings onto `[IMG]` positions.
+            let ids_i32: Vec<i32> = args.tokens.iter().map(|&t| t as i32).collect();
+            let ids_arr = MxArray::from_int32(&ids_i32, &[ids_i32.len() as i64])?;
+            let text_embeds = self.weights.tok_embeddings.take(&ids_arr, 0)?;
+            merge_image_embeddings(
+                args.tokens,
+                &text_embeds,
+                &vision_embeds,
+                vcfg.image_token_id,
+            )?
+        };
 
         // Re-check cancellation before touching `flat_cache`. Preserve prior
         // `cached_token_history` and any warm paged owner state until commit so a
@@ -6031,6 +6489,7 @@ impl PagedBackend for NemoChonkInner {
             prefix.cache_salt,
             stream,
             true,
+            true,
         )?
         .ok_or_else(|| Error::from_reason("nemochonk paged_prefill produced no logits"))
     }
@@ -6069,11 +6528,12 @@ impl PagedBackend for NemoChonkInner {
             .mtp
             .as_ref()
             .map_or(1, |m| m.layers.len().max(1));
+        let use_fp8_index = self.mtp_uses_fp8_index();
         let mtp_state = self
             .seq_mtp
             .remove(&seq)
             .map(|l| l.mtp_state)
-            .unwrap_or_else(|| NemoChonkMtpState::new(mtp_layers));
+            .unwrap_or_else(|| NemoChonkMtpState::new_with_index_mode(mtp_layers, use_fp8_index));
         let committed_len = mtp_state.committed_len();
 
         self.pending_mtp_seed = Some(ExclusiveMtpSeed {
@@ -6249,6 +6709,10 @@ impl HybridSchedulerBackend for NemoChonkInner {
         self.paged_adapter.as_mut()
     }
 
+    fn ownerless_session_in_owner_tables(&self) -> bool {
+        true
+    }
+
     fn scheduler_capacity(&self) -> usize {
         self.max_lanes.max(1) as usize
     }
@@ -6290,7 +6754,7 @@ impl HybridSchedulerBackend for NemoChonkInner {
     }
 
     fn measured_prefill_pass_ms(&self) -> u32 {
-        90
+        55
     }
 
     fn measured_decode_share_per_extra_lane(&self) -> f64 {
@@ -6492,12 +6956,13 @@ impl HybridSchedulerBackend for NemoChonkInner {
             .mtp
             .as_ref()
             .map_or(1, |m| m.layers.len().max(1));
+        let use_fp8_index = self.mtp_uses_fp8_index();
         self.seq_mtp.insert(
             seq_id,
             NemoChonkMtpLane {
                 frontier: position,
                 seed_hidden: None,
-                mtp_state: NemoChonkMtpState::new(n_layers),
+                mtp_state: NemoChonkMtpState::new_with_index_mode(n_layers, use_fp8_index),
             },
         );
         Ok(true)
@@ -6764,6 +7229,7 @@ impl HybridSchedulerBackend for NemoChonkInner {
             base.cache_salt,
             generation_stream,
             need_logits,
+            false,
         )
     }
 
@@ -7198,13 +7664,16 @@ pub fn prefill_block_weight(spec: &BlockSpec, ctx_tokens: usize) -> f64 {
 
 fn prefill_block_weight_impl(spec: &BlockSpec, ctx_tokens: usize) -> f64 {
     let ctx_k = (ctx_tokens as f64) / 1000.0;
+    // Reflect steeper DSA indexer + sparse attention cost past 16K context
+    // while preserving exact <= 16K relative weights.
+    let dsa_ctx_term = 0.02 * ctx_k + 0.04 * (ctx_k - 16.0).max(0.0);
     match (spec.mixer, spec.ffn) {
         (MixerKind::Gdp, FfnKind::None) => 0.4,
         (MixerKind::Gdp, FfnKind::Dense) => 0.7,
         (MixerKind::Gdp, FfnKind::Moe) => 1.0,
-        (MixerKind::Dsa, FfnKind::None) => 0.7 + 0.02 * ctx_k,
-        (MixerKind::Dsa, FfnKind::Dense) => 1.0 + 0.02 * ctx_k,
-        (MixerKind::Dsa, FfnKind::Moe) => 1.3 + 0.02 * ctx_k,
+        (MixerKind::Dsa, FfnKind::None) => 0.7 + dsa_ctx_term,
+        (MixerKind::Dsa, FfnKind::Dense) => 1.0 + dsa_ctx_term,
+        (MixerKind::Dsa, FfnKind::Moe) => 1.3 + dsa_ctx_term,
     }
 }
 

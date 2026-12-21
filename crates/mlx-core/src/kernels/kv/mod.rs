@@ -84,6 +84,85 @@ pub(crate) fn store_rows_2d(dst: &MxArray, src: &MxArray, offset: i32) -> Result
     }
 }
 
+/// Write multiple 2D `[cap_i, D_i]` table slices `[add_i, D_i]` at `offsets[i]`
+/// in place in ONE batched `sys::mlx_kv_store_rows` primitive dispatch across
+/// all slabs (e.g. `3 * B` `(K, V, K_idx)` slabs in batched MTP commit).
+///
+/// Returns `Ok(Some(updated_2d_slabs))` when the batched GPU primitive ran,
+/// or `Ok(None)` on CPU / unsupported backend / empty / `> 256` slabs so the
+/// caller falls back cleanly to per-slab writes.
+#[inline]
+pub(crate) fn store_rows_2d_batch(
+    entries: &[(&MxArray, &MxArray, i32)],
+) -> Result<Option<Vec<MxArray>>> {
+    if entries.is_empty() || entries.len() > 256 {
+        return Ok(None);
+    }
+    match active_backend() {
+        ActiveBackend::MetalGpu | ActiveBackend::CudaGpu => {
+            let n = entries.len();
+            let mut dims = Vec::with_capacity(n);
+            let mut dst4s = Vec::with_capacity(n);
+            let mut src4s = Vec::with_capacity(n);
+            let mut offsets = Vec::with_capacity(n);
+            for &(dst, src, offset) in entries {
+                let cap = dst.shape_at(0)?;
+                let dim = dst.shape_at(1)?;
+                let add = src.shape_at(0)?;
+                dims.push((cap, dim));
+                dst4s.push(dst.reshape(&[1, 1, cap, dim])?);
+                src4s.push(src.reshape(&[1, 1, add, dim])?);
+                offsets.push(offset);
+            }
+            let dst_ptrs: Vec<*mut sys::mlx_array> =
+                dst4s.iter().map(MxArray::as_raw_ptr).collect();
+            let src_ptrs: Vec<*mut sys::mlx_array> =
+                src4s.iter().map(MxArray::as_raw_ptr).collect();
+            let mut out_ptrs = vec![std::ptr::null_mut(); n];
+            let ok = unsafe {
+                sys::mlx_kv_store_rows(
+                    n as i32,
+                    dst_ptrs.as_ptr(),
+                    src_ptrs.as_ptr(),
+                    offsets.as_ptr(),
+                    out_ptrs.as_mut_ptr(),
+                )
+            };
+            if ok && out_ptrs.iter().all(|p| !p.is_null()) {
+                // Wrap every owned C++ handle before reshaping so an error
+                // midway through never leaks subsequent raw handles.
+                let mut wrapped = Vec::with_capacity(n);
+                for (idx, ptr) in out_ptrs.iter().copied().enumerate() {
+                    match MxArray::from_handle(ptr, "kv_store_rows:batch_2d") {
+                        Ok(arr) => wrapped.push(arr),
+                        Err(err) => {
+                            for &rem in &out_ptrs[idx + 1..] {
+                                if !rem.is_null() {
+                                    unsafe { sys::mlx_array_delete(rem) };
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                let mut results = Vec::with_capacity(n);
+                for (arr, (cap, dim)) in wrapped.into_iter().zip(dims) {
+                    results.push(arr.reshape(&[cap, dim])?);
+                }
+                Ok(Some(results))
+            } else {
+                for ptr in out_ptrs {
+                    if !ptr.is_null() {
+                        unsafe { sys::mlx_array_delete(ptr) };
+                    }
+                }
+                Ok(None)
+            }
+        }
+        ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Write new K/V rows into the compiled draft ring-window tail in place.
 /// `window` holds `[full_k, full_v, view_k, view_v]`.
 #[inline]

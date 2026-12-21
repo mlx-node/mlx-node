@@ -66,7 +66,7 @@ fn bridge_dtype_code(dtype: MetalDtype) -> Result<i32, String> {
     Ok(match dtype {
         MetalDtype::Float16 => 2,
         MetalDtype::BFloat16 => 3,
-        MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => 5,
+        MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 | MetalDtype::Fp8E4M3Ue8m0 => 5,
         MetalDtype::Int8 => 6,
         MetalDtype::Float32 => {
             return Err(
@@ -114,13 +114,33 @@ pub struct PageLayout {
 
 impl PageLayout {
     /// Bytes of one block's index slot in one layer for a specific `index_dtype`
-    /// (1 byte/elem for `Fp8E4M3`, 2 bytes/elem for `BFloat16` / `Float16`).
+    /// (1 byte/elem for `Fp8E4M3` / `Fp8E4M3Ue8m0`, 2 bytes/elem for
+    /// `BFloat16` / `Float16`).
     pub fn index_bytes_for(&self, index_dtype: MetalDtype) -> u64 {
         let elem_bytes = match index_dtype {
-            MetalDtype::Fp8E4M3 => 1u64,
+            MetalDtype::Fp8E4M3 | MetalDtype::Fp8E4M3Ue8m0 => 1u64,
             _ => 2u64,
         };
         u64::from(self.index_rows) * u64::from(self.index_dimension) * elem_bytes
+    }
+
+    /// Bytes of one block's index scale slot in one layer (`0` unless
+    /// `index_dtype == MetalDtype::Fp8E4M3Ue8m0 && self.index_rows > 0`, where
+    /// each index row holds `index_dimension / 128` UE8M0 scale bytes).
+    pub fn index_scale_bytes_for(&self, index_dtype: MetalDtype) -> Result<u64, String> {
+        if index_dtype == MetalDtype::Fp8E4M3Ue8m0 && self.index_rows > 0 {
+            let row_scales = index_dtype.row_scale_bytes(self.index_dimension)?;
+            u64::from(self.index_rows)
+                .checked_mul(row_scales)
+                .ok_or_else(|| {
+                    format!(
+                        "PageLayout::index_scale_bytes_for: {} x {row_scales} overflows u64",
+                        self.index_rows
+                    )
+                })
+        } else {
+            Ok(0)
+        }
     }
 
     /// Bytes of one block's index slot in one layer (default 2-byte BF16/F16).
@@ -142,13 +162,17 @@ pub struct PlaneBytes {
     pub value: u64,
     pub scale: u64,
     pub index: u64,
+    pub index_scale: u64,
 }
 
 impl PlaneBytes {
-    /// Host-transfer bytes per side: K then K scales; V, V scales, then the
-    /// index slot (Splash `PageStorage::layerSpans` order).
+    /// Host-transfer bytes per side: K then K scales; V, V scales, the index
+    /// slot, then the index scale slot (Splash `PageStorage::layerSpans` order).
     pub fn blob(&self) -> (u64, u64) {
-        (self.key + self.scale, self.value + self.scale + self.index)
+        (
+            self.key + self.scale,
+            self.value + self.scale + self.index + self.index_scale,
+        )
     }
 
     fn of(&self, plane: Plane) -> u64 {
@@ -157,12 +181,13 @@ impl PlaneBytes {
             Plane::Value => self.value,
             Plane::KeyScale | Plane::ValueScale => self.scale,
             Plane::Index => self.index,
+            Plane::IndexScale => self.index_scale,
         }
     }
 
     /// Bytes of one block in one layer, every plane included.
     pub fn total(&self) -> u64 {
-        self.key + self.value + 2 * self.scale + self.index
+        self.key + self.value + 2 * self.scale + self.index + self.index_scale
     }
 
     /// Where `plane`'s slot sits inside its side's blob.
@@ -172,6 +197,7 @@ impl PlaneBytes {
             Plane::KeyScale => self.key,
             Plane::ValueScale => self.value,
             Plane::Index => self.value + self.scale,
+            Plane::IndexScale => self.value + self.scale + self.index,
         }
     }
 }
@@ -183,6 +209,7 @@ enum Plane {
     Value,
     ValueScale,
     Index,
+    IndexScale,
 }
 
 impl Plane {
@@ -204,6 +231,9 @@ struct LayerPlanes {
     /// `[num_blocks, index_rows, index_dimension]` pooled index keys of a
     /// [`PageLayout`] with an index plane, in the pool's index dtype.
     index: Option<TrackedMetalBuffer>,
+    /// `[num_blocks, index_rows, index_dimension / 128]` UE8M0 index scale
+    /// plane when `index_dtype == MetalDtype::Fp8E4M3Ue8m0`.
+    index_scales: Option<TrackedMetalBuffer>,
 }
 
 #[cfg(target_os = "macos")]
@@ -220,6 +250,7 @@ impl LayerPlanes {
             (Plane::Value, Some(&self.value)),
             (Plane::ValueScale, value_scale),
             (Plane::Index, self.index.as_ref()),
+            (Plane::IndexScale, self.index_scales.as_ref()),
         ]
         .into_iter()
         .filter_map(|(plane, buffer)| buffer.map(|buffer| (plane, buffer)))
@@ -308,11 +339,17 @@ impl LayerPlanes {
         } else {
             None
         };
+        let index_scales = if bytes.index_scale > 0 {
+            Some(allocate(Plane::IndexScale, bytes.index_scale)?)
+        } else {
+            None
+        };
         Ok(Self {
             key: allocate(Plane::Key, bytes.key)?,
             value: allocate(Plane::Value, bytes.value)?,
             scales,
             index,
+            index_scales,
         })
     }
 }
@@ -656,6 +693,7 @@ struct CudaLayerPlanes {
     value: CudaPlaneArray,
     scales: Option<(CudaPlaneArray, CudaPlaneArray)>,
     index: Option<CudaPlaneArray>,
+    index_scales: Option<CudaPlaneArray>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -672,6 +710,7 @@ impl CudaLayerPlanes {
             (Plane::Value, Some(&self.value)),
             (Plane::ValueScale, value_scale),
             (Plane::Index, self.index.as_ref()),
+            (Plane::IndexScale, self.index_scales.as_ref()),
         ]
         .into_iter()
         .filter_map(|(plane, arr)| arr.map(|arr| (plane, arr)))
@@ -703,6 +742,7 @@ impl CudaLayerPlanes {
             Plane::KeyScale => self.scales.as_ref().map(|(k, _)| k),
             Plane::ValueScale => self.scales.as_ref().map(|(_, v)| v),
             Plane::Index => self.index.as_ref(),
+            Plane::IndexScale => self.index_scales.as_ref(),
         }
     }
 
@@ -713,11 +753,12 @@ impl CudaLayerPlanes {
             Plane::KeyScale => self.scales.as_mut().map(|(k, _)| k),
             Plane::ValueScale => self.scales.as_mut().map(|(_, v)| v),
             Plane::Index => self.index.as_mut(),
+            Plane::IndexScale => self.index_scales.as_mut(),
         }
     }
 
     fn present_planes(&self) -> Vec<Plane> {
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::with_capacity(6);
         out.push(Plane::Key);
         if self.scales.is_some() {
             out.push(Plane::KeyScale);
@@ -728,6 +769,9 @@ impl CudaLayerPlanes {
         }
         if self.index.is_some() {
             out.push(Plane::Index);
+        }
+        if self.index_scales.is_some() {
+            out.push(Plane::IndexScale);
         }
         out
     }
@@ -777,6 +821,9 @@ impl CudaLayerPlanes {
                 if cache_dtype == MetalDtype::Nvfp4 {
                     // Code 5 is `BridgeDType::UINT8` (one UE4M3 scale byte per 16 elems).
                     Ok((vec![nb, h, bs, d / 16], 5, expected_bytes))
+                } else if cache_dtype == MetalDtype::Fp8E4M3Ue8m0 {
+                    // Code 5 is `BridgeDType::UINT8` (one UE8M0 scale byte per 128 elems).
+                    Ok((vec![nb, h, bs, d / 128], 5, expected_bytes))
                 } else {
                     // Code 0 is `BridgeDType::FLOAT32`.
                     Ok((vec![nb, h, bs], 0, expected_bytes))
@@ -789,6 +836,15 @@ impl CudaLayerPlanes {
                     i64::from(layout.index_dimension),
                 ];
                 Ok((shape, bridge_dtype_code(index_dtype)?, expected_bytes))
+            }
+            Plane::IndexScale => {
+                let shape = vec![
+                    nb,
+                    i64::from(layout.index_rows),
+                    i64::from(layout.index_dimension / 128),
+                ];
+                // Code 5 is `BridgeDType::UINT8` (one UE8M0 scale byte per 128 elems).
+                Ok((shape, 5, expected_bytes))
             }
         }
     }
@@ -857,11 +913,17 @@ impl CudaLayerPlanes {
         } else {
             None
         };
+        let index_scales = if bytes.index_scale > 0 {
+            Some(alloc_plane(Plane::IndexScale)?)
+        } else {
+            None
+        };
         Ok(Self {
             key,
             value,
             scales,
             index,
+            index_scales,
         })
     }
 
@@ -938,12 +1000,18 @@ impl CudaLayerPlanes {
         } else {
             None
         };
+        let index_scales = if bytes.index_scale > 0 {
+            Some(alloc_plane(Plane::IndexScale)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             key,
             value,
             scales,
             index,
+            index_scales,
         })
     }
 }
@@ -1479,14 +1547,16 @@ impl LayerKVPool {
         match cache_dtype {
             MetalDtype::Float16 | MetalDtype::BFloat16 => Ok((2u64, 8u32)),
             MetalDtype::Int8 => Ok((1u64, 16u32)),
-            MetalDtype::Nvfp4 => {
+            MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3Ue8m0 => {
                 #[cfg(not(target_os = "macos"))]
                 {
                     Ok((1u64, 16u32))
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    Err("LayerKVPool: Nvfp4 cache_dtype is only supported on CUDA".to_string())
+                    Err(format!(
+                        "LayerKVPool: {cache_dtype:?} cache_dtype is only supported on CUDA"
+                    ))
                 }
             }
             MetalDtype::Fp8E4M3 => Err(
@@ -1576,19 +1646,19 @@ impl LayerKVPool {
         self.index_dtype
     }
 
-    /// An index plane holds bf16, f16, or (on CUDA) fp8_e4m3 elements
-    /// ([`PageLayout::index_bytes_for`]).
+    /// An index plane holds bf16, f16, or (on CUDA) fp8_e4m3 / fp8_e4m3_ue8m0
+    /// elements ([`PageLayout::index_bytes_for`]).
     fn check_index_dtype(index_dtype: MetalDtype) -> Result<(), String> {
         match index_dtype {
             MetalDtype::BFloat16 | MetalDtype::Float16 => Ok(()),
             #[cfg(not(target_os = "macos"))]
-            MetalDtype::Fp8E4M3 => Ok(()),
+            MetalDtype::Fp8E4M3 | MetalDtype::Fp8E4M3Ue8m0 => Ok(()),
             other => Err(format!(
                 "LayerKVPool::new: a {other:?} index plane is not supported (bf16 or f16{})",
                 if cfg!(target_os = "macos") {
                     ""
                 } else {
-                    " or fp8_e4m3"
+                    ", fp8_e4m3, or fp8_e4m3_ue8m0"
                 }
             )),
         }
@@ -1630,14 +1700,17 @@ impl LayerKVPool {
                  {element_size})"
             )
         };
-        if cache_dtype == MetalDtype::Nvfp4 {
+        let index_scale = layout.index_scale_bytes_for(index_dtype)?;
+        if matches!(cache_dtype, MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3Ue8m0) {
             if cfg!(target_os = "macos") {
-                return Err("LayerKVPool: Nvfp4 cache_dtype is only supported on CUDA".to_string());
+                return Err(format!(
+                    "LayerKVPool: {cache_dtype:?} cache_dtype is only supported on CUDA"
+                ));
             }
             if !layout.values_token_major {
-                return Err(
-                    "LayerKVPool: Nvfp4 cache_dtype requires values_token_major layout".to_string(),
-                );
+                return Err(format!(
+                    "LayerKVPool: {cache_dtype:?} cache_dtype requires values_token_major layout"
+                ));
             }
             let row_data = cache_dtype.row_data_bytes(config.head_size)?;
             let row_scale = cache_dtype.row_scale_bytes(config.head_size)?;
@@ -1655,6 +1728,7 @@ impl LayerKVPool {
                 value,
                 scale,
                 index: layout.index_bytes_for(index_dtype),
+                index_scale,
             });
         }
         let key = num_kv_heads
@@ -1678,6 +1752,7 @@ impl LayerKVPool {
             value,
             scale,
             index: layout.index_bytes_for(index_dtype),
+            index_scale,
         })
     }
 
@@ -2446,6 +2521,7 @@ impl LayerKVPool {
         let value_copy = copy_len_for(Plane::Value)?;
         let scale_copy = copy_len_for(Plane::KeyScale)?;
         let index_copy = copy_len_for(Plane::Index)?;
+        let index_scale_copy = copy_len_for(Plane::IndexScale)?;
 
         let flush_staged = |inner: &mut PoolInner,
                             staged: &mut Vec<(usize, LayerPlanes)>,
@@ -2489,6 +2565,7 @@ impl LayerKVPool {
                         Plane::Value => value_copy,
                         Plane::KeyScale | Plane::ValueScale => scale_copy,
                         Plane::Index => index_copy,
+                        Plane::IndexScale => index_scale_copy,
                     };
                     if len > 0 {
                         blit.copy_from_buffer(from, 0, to, 0, len);
@@ -3063,7 +3140,7 @@ impl LayerKVPool {
                     log.push((existing_bytes.saturating_add(staged_bytes), staged.len()));
                 }
             });
-            let est_ops = staged.len().saturating_mul(5);
+            let est_ops = staged.len().saturating_mul(6);
             let mut dsts = Vec::with_capacity(est_ops);
             let mut dst_offsets = Vec::with_capacity(est_ops);
             let mut srcs = Vec::with_capacity(est_ops);
@@ -3441,6 +3518,7 @@ impl LayerKVPool {
                 Plane::KeyScale => sc.scales.as_ref().map(|(k, _)| k.as_ptr()),
                 Plane::ValueScale => sc.scales.as_ref().map(|(_, v)| v.as_ptr()),
                 Plane::Index => sc.index.as_ref().map(|idx| idx.as_ptr()),
+                Plane::IndexScale => sc.index_scales.as_ref().map(|s| s.as_ptr()),
             };
             ptr.ok_or_else(|| format!("LayerKVPool::move_blocks: missing scratch plane {plane:?}"))
         };
@@ -3448,7 +3526,7 @@ impl LayerKVPool {
         let est_ops = inner
             .layers
             .len()
-            .saturating_mul(5)
+            .saturating_mul(6)
             .saturating_mul(steps.len());
         let mut dsts = Vec::with_capacity(est_ops);
         let mut dst_offsets = Vec::with_capacity(est_ops);
@@ -3994,6 +4072,9 @@ impl LayerKVPool {
         if bytes.index > 0 {
             per_layer = per_layer.saturating_add(plane_resident(bytes.index)?);
         }
+        if bytes.index_scale > 0 {
+            per_layer = per_layer.saturating_add(plane_resident(bytes.index_scale)?);
+        }
         per_layer
             .checked_mul(u64::from(config.num_layers))
             .ok_or_else(|| {
@@ -4383,6 +4464,39 @@ impl LayerKVPool {
         buffer.wrap_mlx_array_view(&dims, dtype_code, "LayerKVPool::index_array_raw")
     }
 
+    /// Wrap the index scale plane of `layer_idx` as a zero-copy view
+    /// `[num_blocks, index_rows, index_dimension / 128]` (`UINT8`). `Err` for
+    /// a pool without an index scale plane. Ownership as
+    /// [`Self::key_cache_array_raw`].
+    #[cfg(target_os = "macos")]
+    pub fn index_scale_array_raw(&self, layer_idx: u32) -> Result<*mut mlx_sys::mlx_array, String> {
+        use crate::metal::is_metal_extraction_supported;
+
+        if !is_metal_extraction_supported() {
+            return Err("Metal GPU not available".to_string());
+        }
+        let buffer = {
+            let inner = self.inner_read();
+            let layer = inner.layers.get(layer_idx as usize).ok_or_else(|| {
+                format!(
+                    "LayerKVPool::index_scale_array_raw: layer_idx {layer_idx} out of range \
+                     (num_layers = {})",
+                    inner.layers.len()
+                )
+            })?;
+            layer.index_scales.clone().ok_or_else(|| {
+                "LayerKVPool::index_scale_array_raw: the pool has no index scale plane".to_string()
+            })?
+        };
+        let dims = [
+            self.num_blocks() as i64,
+            self.layout.index_rows as i64,
+            (self.layout.index_dimension / 128) as i64,
+        ];
+        // Code 5 is `BridgeDType::UINT8` (one UE8M0 scale byte per 128 elems).
+        buffer.wrap_mlx_array_view(&dims, 5, "LayerKVPool::index_scale_array_raw")
+    }
+
     /// Clone an owning MLX `array` handle referencing the CUDA K cache plane
     /// for `layer_idx`. The returned handle shares the underlying refcounted
     /// `ArrayDesc` / `allocator::Data` and must be freed via `mlx_array_delete`.
@@ -4475,6 +4589,26 @@ impl LayerKVPool {
             "LayerKVPool::index_array_raw: the pool has no index plane".to_string()
         })?;
         index.clone_raw("LayerKVPool::index_array_raw")
+    }
+
+    /// Clone an owning MLX `array` handle referencing the CUDA index scale
+    /// plane for `layer_idx`. Returns `Err` for a pool without an index scale
+    /// plane.
+    #[cfg(not(target_os = "macos"))]
+    pub fn index_scale_array_raw(&self, layer_idx: u32) -> Result<*mut mlx_sys::mlx_array, String> {
+        Self::ensure_cuda_available()?;
+        let inner = self.inner_read();
+        let layer = inner.layers.get(layer_idx as usize).ok_or_else(|| {
+            format!(
+                "LayerKVPool::index_scale_array_raw: layer_idx {layer_idx} out of range \
+                 (num_layers = {})",
+                inner.layers.len()
+            )
+        })?;
+        let index_scales = layer.index_scales.as_ref().ok_or_else(|| {
+            "LayerKVPool::index_scale_array_raw: the pool has no index scale plane".to_string()
+        })?;
+        index_scales.clone_raw("LayerKVPool::index_scale_array_raw")
     }
 
     /// The K view shape: [`Self::key_cache_shape`], or `[num_blocks,
@@ -4765,7 +4899,7 @@ impl LayerKVPool {
         let mut values_bytes = vec![0u8; total_values];
 
         let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let est_ops = block_ids.len().saturating_mul(5);
+        let est_ops = block_ids.len().saturating_mul(6);
         let mut srcs = Vec::with_capacity(est_ops);
         let mut src_offsets = Vec::with_capacity(est_ops);
         let mut host_dsts = Vec::with_capacity(est_ops);
@@ -5043,7 +5177,7 @@ impl LayerKVPool {
             .collect();
 
         let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let est_ops = num_layers.saturating_mul(5);
+        let est_ops = num_layers.saturating_mul(6);
         let mut srcs = Vec::with_capacity(est_ops);
         let mut src_offsets = Vec::with_capacity(est_ops);
         let mut host_dsts = Vec::with_capacity(est_ops);
@@ -5307,7 +5441,7 @@ impl LayerKVPool {
         })?;
 
         let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let est_ops = num_layers.saturating_mul(5);
+        let est_ops = num_layers.saturating_mul(6);
         let mut srcs = Vec::with_capacity(est_ops);
         let mut src_offsets = Vec::with_capacity(est_ops);
         let mut host_dsts = Vec::with_capacity(est_ops);
@@ -5587,7 +5721,7 @@ impl LayerKVPool {
 
         let ok = {
             let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let est_ops = block_ids.len().saturating_mul(num_layers).saturating_mul(5);
+            let est_ops = block_ids.len().saturating_mul(num_layers).saturating_mul(6);
             let mut srcs = Vec::with_capacity(est_ops);
             let mut src_offsets = Vec::with_capacity(est_ops);
             let mut host_dsts = Vec::with_capacity(est_ops);
@@ -5852,7 +5986,7 @@ impl LayerKVPool {
         }
 
         let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let est_ops = block_ids.len().saturating_mul(5);
+        let est_ops = block_ids.len().saturating_mul(6);
         let mut dsts = Vec::with_capacity(est_ops);
         let mut dst_offsets = Vec::with_capacity(est_ops);
         let mut host_srcs = Vec::with_capacity(est_ops);
@@ -6177,7 +6311,7 @@ impl LayerKVPool {
         }
 
         let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let est_ops = blocks.len().saturating_mul(layers.len()).saturating_mul(5);
+        let est_ops = blocks.len().saturating_mul(layers.len()).saturating_mul(6);
         let mut dsts = Vec::with_capacity(est_ops);
         let mut dst_offsets = Vec::with_capacity(est_ops);
         let mut host_srcs = Vec::with_capacity(est_ops);
@@ -12815,6 +12949,263 @@ mod cuda_tests {
         assert_eq!(&pool.read_block_all_layers(10).unwrap(), &seeds[3]);
 
         // Shrink back to 16 blocks and verify blocks 0..16 survive bit-exact.
+        assert!(pool.shrink_to(16).unwrap());
+        assert_eq!(pool.num_blocks(), 16);
+        assert_eq!(&pool.read_block_all_layers(1).unwrap(), &seeds[0]);
+        assert_eq!(&pool.read_block_all_layers(2).unwrap(), &seeds[1]);
+        assert_eq!(&pool.read_block_all_layers(0).unwrap(), &seeds[2]);
+        assert_eq!(&pool.read_block_all_layers(10).unwrap(), &seeds[3]);
+    }
+
+    #[test]
+    fn fp8_ue8m0_plane_bytes_profile_and_projected_vmm_math() {
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.type_string(), "uchar");
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.size(), 1);
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.scale_bytes(), 0);
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.row_data_bytes(256), Ok(256));
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.row_scale_bytes(256), Ok(2));
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.row_data_bytes(128), Ok(128));
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.row_scale_bytes(128), Ok(1));
+        assert!(MetalDtype::Fp8E4M3Ue8m0.has_scales());
+        assert_eq!(MetalDtype::Fp8E4M3Ue8m0.io_dtype(), MetalDtype::BFloat16);
+        assert!(MetalDtype::Fp8E4M3Ue8m0.row_data_bytes(192).is_err());
+        assert!(MetalDtype::Fp8E4M3Ue8m0.row_scale_bytes(0).is_err());
+        assert_eq!(bridge_dtype_code(MetalDtype::Fp8E4M3Ue8m0), Ok(5));
+        assert_eq!(crate::profile::dtype_size_for(MetalDtype::Fp8E4M3Ue8m0), 1);
+
+        // Unscaled Fp8E4M3 (Qwen4) remains untouched.
+        assert_eq!(MetalDtype::Fp8E4M3.row_scale_bytes(128), Ok(0));
+        assert!(!MetalDtype::Fp8E4M3.has_scales());
+
+        // NemoChonk trunk geometry: L=16, Hkv=1, D=256, bs=32 ->
+        // 2 * 16 * 1 * 32 * (256 + 2) = 264,192 B (16,512 B/layer).
+        assert_eq!(
+            crate::profile::bytes_per_block(1, 1, 256, 32, MetalDtype::Fp8E4M3Ue8m0).unwrap(),
+            16_512
+        );
+        assert_eq!(
+            crate::profile::bytes_per_block(16, 1, 256, 32, MetalDtype::Fp8E4M3Ue8m0).unwrap(),
+            264_192
+        );
+
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 1,
+            head_size: 256,
+            num_layers: 16,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 32,
+            index_dimension: 128,
+        };
+        assert_eq!(layout.index_bytes_for(MetalDtype::Fp8E4M3Ue8m0), 4_096);
+        assert_eq!(
+            layout.index_scale_bytes_for(MetalDtype::Fp8E4M3Ue8m0),
+            Ok(32)
+        );
+        assert_eq!(layout.index_scale_bytes_for(MetalDtype::Fp8E4M3), Ok(0));
+        assert_eq!(
+            PageLayout::default().index_scale_bytes_for(MetalDtype::Fp8E4M3Ue8m0),
+            Ok(0)
+        );
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let pb = LayerKVPool::plane_bytes_for(
+                &cfg,
+                MetalDtype::Fp8E4M3Ue8m0,
+                layout,
+                MetalDtype::Fp8E4M3Ue8m0,
+            )
+            .unwrap();
+            assert_eq!(pb.key, 8_192);
+            assert_eq!(pb.value, 8_192);
+            assert_eq!(pb.scale, 64);
+            assert_eq!(pb.index, 4_096);
+            assert_eq!(pb.index_scale, 32);
+            assert_eq!(pb.total(), 20_640);
+            assert_eq!(pb.blob(), (8_256, 12_384));
+            assert_eq!(pb.blob_offset(Plane::IndexScale), 8_192 + 64 + 4_096);
+
+            // Non-VT layout must be rejected for Fp8E4M3Ue8m0.
+            assert!(
+                LayerKVPool::plane_bytes_for(
+                    &cfg,
+                    MetalDtype::Fp8E4M3Ue8m0,
+                    PageLayout::default(),
+                    MetalDtype::Fp8E4M3Ue8m0,
+                )
+                .is_err()
+            );
+
+            // VMM projection math with gran = 2 MiB at max_blocks = 512, init = 64:
+            //   K/V max = 512 * 8 KiB = 4 MiB >= 2 MiB -> VMM-rounded (64 * 8 KiB -> 2 MiB)
+            //   Ks/Vs max = 512 * 64 B = 32 KiB < 2 MiB -> legacy (64 * 64 B = 4 KiB)
+            //   Index max = 512 * 4 KiB = 2 MiB >= 2 MiB -> VMM-rounded (64 * 4 KiB -> 2 MiB)
+            //   IndexScale max = 512 * 32 B = 16 KiB < 2 MiB -> legacy (64 * 32 B = 2 KiB)
+            let gran = 2u64 << 20;
+            let proj = LayerKVPool::projected_initial_resident_bytes_inner(
+                &cfg,
+                64,
+                512,
+                MetalDtype::Fp8E4M3Ue8m0,
+                layout,
+                MetalDtype::Fp8E4M3Ue8m0,
+                true,
+                gran,
+            )
+            .unwrap();
+            assert_eq!(proj, 16 * (gran + gran + 2 * (64 * 64) + gran + 64 * 32));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                LayerKVPool::plane_bytes_for(
+                    &cfg,
+                    MetalDtype::Fp8E4M3Ue8m0,
+                    layout,
+                    MetalDtype::BFloat16,
+                )
+                .is_err()
+            );
+            assert!(LayerKVPool::check_index_dtype(MetalDtype::Fp8E4M3Ue8m0).is_err());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_fp8_ue8m0_six_plane_pool_lifecycle_and_roundtrip() {
+        let _guard = cuda_test_guard();
+        if !cuda() {
+            eprintln!(
+                "skipping cuda_fp8_ue8m0_six_plane_pool_lifecycle_and_roundtrip: CUDA unavailable"
+            );
+            return;
+        }
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 1,
+            head_size: 256,
+            num_layers: 16,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 32,
+            index_dimension: 128,
+        };
+        let init_blocks = 8u32;
+        let max_blocks = 512u32;
+        let projected = LayerKVPool::projected_initial_resident_bytes_with_index_dtype(
+            &cfg,
+            init_blocks,
+            max_blocks,
+            MetalDtype::Fp8E4M3Ue8m0,
+            layout,
+            MetalDtype::Fp8E4M3Ue8m0,
+        )
+        .unwrap();
+        let pool = LayerKVPool::new_with_index_dtype(
+            cfg.clone(),
+            init_blocks,
+            max_blocks,
+            MetalDtype::Fp8E4M3Ue8m0,
+            layout,
+            MetalDtype::Fp8E4M3Ue8m0,
+        )
+        .unwrap();
+
+        assert_eq!(pool.cache_dtype(), MetalDtype::Fp8E4M3Ue8m0);
+        assert_eq!(pool.index_dtype(), MetalDtype::Fp8E4M3Ue8m0);
+        assert_eq!(pool.bytes_per_block().unwrap(), 16 * 20_640);
+        assert_eq!(pool.block_blob_bytes().unwrap(), (8_256, 12_384));
+        assert_eq!(
+            pool.resident_bytes(),
+            projected,
+            "projected_initial_resident_bytes_with_index_dtype must match live 6-plane FP8 UE8M0 pool 1-to-1"
+        );
+
+        // Verify all 6 plane shapes and UINT8 (5) dtype codes.
+        for layer in [0u32, 15u32] {
+            assert_eq!(
+                shape_and_code(pool.key_cache_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 1, 32, 256], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.value_cache_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 1, 32, 256], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.key_scale_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 1, 32, 2], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.value_scale_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 1, 32, 2], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.index_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 32, 128], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.index_scale_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 32, 1], 5)
+            );
+        }
+
+        // Write distinct bytes across all 6 planes for blocks 0..8 and verify round-trip.
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let seeds: Vec<_> = (0..init_blocks as usize)
+            .map(|b| distinct_block(b, 16, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+
+        let stride = 16 * (k_len + v_len) as usize;
+        let mut flat = vec![0u8; stride];
+        for (b, seed) in seeds.iter().enumerate() {
+            pool.read_block_all_layers_into(b as u32, &mut flat)
+                .unwrap();
+            let mut off = 0usize;
+            for (k_exp, v_exp) in seed {
+                assert_eq!(&flat[off..off + k_exp.len()], k_exp.as_slice());
+                off += k_exp.len();
+                assert_eq!(&flat[off..off + v_exp.len()], v_exp.as_slice());
+                off += v_exp.len();
+            }
+            assert_eq!(off, stride);
+        }
+
+        // Grow to 32 blocks: verify seeded blocks survive bit-exact and tail is zeroed.
+        assert!(pool.grow_to(32).unwrap());
+        assert_eq!(pool.num_blocks(), 32);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(all_zero_pool(&pool, 8..32));
+
+        // Move blocks with a 3-cycle (0->1, 1->2, 2->0) + direct move (3->10).
+        pool.move_blocks(&[(0, 1), (1, 2), (2, 0), (3, 10)])
+            .unwrap();
+        assert_eq!(&pool.read_block_all_layers(1).unwrap(), &seeds[0]);
+        assert_eq!(&pool.read_block_all_layers(2).unwrap(), &seeds[1]);
+        assert_eq!(&pool.read_block_all_layers(0).unwrap(), &seeds[2]);
+        assert_eq!(&pool.read_block_all_layers(10).unwrap(), &seeds[3]);
+
+        // Shrink back to 16 blocks and verify blocks 0..16 survive bit-exact across all 6 planes.
         assert!(pool.shrink_to(16).unwrap());
         assert_eq!(pool.num_blocks(), 16);
         assert_eq!(&pool.read_block_all_layers(1).unwrap(), &seeds[0]);

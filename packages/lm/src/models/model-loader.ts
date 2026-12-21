@@ -97,6 +97,17 @@ interface LoaderBinding {
  * ways — a data row without a binding, or a binding without a row, fails to
  * compile.
  */
+function narrowNonFp8KvFormat<T extends { kvFormat?: 'fp8' | 'int8' | 'bf16' }>(
+  family: string,
+  opts: T | null,
+): (Omit<T, 'kvFormat'> & { kvFormat?: 'int8' | 'bf16' }) | null {
+  if (opts == null) return null;
+  if (opts.kvFormat === 'fp8') {
+    throw new Error(`${family} does not support kvFormat="fp8"; expected "int8" or "bf16"`);
+  }
+  return opts as Omit<T, 'kvFormat'> & { kvFormat?: 'int8' | 'bf16' };
+}
+
 const LOADER_BINDINGS = {
   xlm_roberta_reranker: {
     load: (path: string) => XlmRobertaRerankerModel.load(path),
@@ -128,18 +139,19 @@ const LOADER_BINDINGS = {
   },
   qwen3_5: {
     load: (modelPath: string, options?: LoadModelOptions) =>
-      Qwen35Model.load(modelPath, nativeLoadOptions('qwen3_5', options)),
+      Qwen35Model.load(modelPath, narrowNonFp8KvFormat('qwen3_5', nativeLoadOptions('qwen3_5', options))),
     nativeModelClass: NativeQwen35Model,
   },
   qwen3_5_moe: {
     load: (modelPath: string, options?: LoadModelOptions) =>
-      Qwen35MoeModel.load(modelPath, nativeLoadOptions('qwen3_5_moe', options)),
+      Qwen35MoeModel.load(modelPath, narrowNonFp8KvFormat('qwen3_5_moe', nativeLoadOptions('qwen3_5_moe', options))),
     nativeModelClass: NativeQwen35MoeModel,
   },
   qwen4_exp: {
     load: (modelPath: string, options?: LoadModelOptions) => {
+      const base = narrowNonFp8KvFormat('qwen4_exp', filterFamilyLoadOptions('qwen4_exp', options)) ?? {};
       const filtered: Qwen4ExpLoadOptions = {
-        ...filterFamilyLoadOptions('qwen4_exp', options),
+        ...base,
         ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
         ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
       };
@@ -164,8 +176,9 @@ const LOADER_BINDINGS = {
   },
   inkling2: {
     load: (modelPath: string, options?: LoadModelOptions) => {
+      const base = narrowNonFp8KvFormat('inkling2', filterFamilyLoadOptions('inkling2', options)) ?? {};
       const filtered: Inkling2LoadOptions = {
-        ...filterFamilyLoadOptions('inkling2', options),
+        ...base,
         ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
         ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
       };

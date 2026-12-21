@@ -15,17 +15,21 @@ pub enum KvFormat {
     /// Native CUDA NVFP4 KV cache: packed 4-bit E2M1 nibbles (`D/2` bytes/row)
     /// with per-16 UE4M3 scales (`D/16` bytes/row) and FP8 E4M3 index plane.
     Nvfp4,
+    /// Native CUDA per-128 power-of-two FP8 E4M3FN KV cache (`D` bytes data +
+    /// `D/128` UE8M0 scale bytes per row).
+    Fp8,
 }
 
 impl KvFormat {
-    /// `"nvfp4"` / `"int8"` / `"bf16"` (case-insensitive); `None` is BF16.
+    /// `"fp8"` / `"nvfp4"` / `"int8"` / `"bf16"` (case-insensitive); `None` is BF16.
     pub fn parse(value: Option<&str>) -> std::result::Result<Self, String> {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("bf16") => Ok(Self::Bf16),
             Some("int8") => Ok(Self::Int8),
             Some("nvfp4") => Ok(Self::Nvfp4),
+            Some("fp8") => Ok(Self::Fp8),
             Some(other) => Err(format!(
-                "unknown kv_format {other:?}: expected \"nvfp4\", \"int8\", or \"bf16\""
+                "unknown kv_format {other:?}: expected \"fp8\", \"nvfp4\", \"int8\", or \"bf16\""
             )),
         }
     }
@@ -58,6 +62,7 @@ impl KvFormat {
             Self::Bf16 => "bf16",
             Self::Int8 => "int8",
             Self::Nvfp4 => "nvfp4",
+            Self::Fp8 => "fp8",
         }
     }
 
@@ -69,6 +74,7 @@ impl KvFormat {
             Self::Bf16 => d * activation_bytes,
             Self::Int8 => d + 4,
             Self::Nvfp4 => d / 2 + d / 16,
+            Self::Fp8 => d + d / 128,
         }
     }
 }

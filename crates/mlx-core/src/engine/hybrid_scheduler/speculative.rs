@@ -3,9 +3,10 @@ use super::*;
 use engine::backend::DsparkProposal;
 use engine::dspark_timeline::{self as timeline, Mark};
 use engine::dspark_turn::{
-    CycleStop, DenseSampledLane, GreedyLane, SampledRows, clamp_dspark_cycle,
-    reasoning_tracker_cuts_after_prefix, sampled_rows_take, submit_dense_sampled_lane,
-    submit_greedy_lane, submit_sampled_rows, submit_sampled_rows_batched,
+    BatchedSampledRows, BatchedSampledRowsHost, CycleStop, DenseSampledLane, GreedyLane,
+    SampledRows, clamp_dspark_cycle, reasoning_tracker_cuts_after_prefix, sampled_rows_take,
+    submit_dense_sampled_lane, submit_greedy_lane, submit_sampled_rows,
+    submit_sampled_rows_batched_group,
 };
 use engine::penalties::ThinkingCut;
 use engine::scheduler::SpeculativeRowResult;
@@ -58,6 +59,34 @@ enum PreparedAccept {
     Greedy(GreedyLane),
     SampledRows(SampledRows),
     DenseSampled(DenseSampledLane),
+}
+
+/// Host-resident draft IDs unpacked from ONE batched `to_int32()` D2H transfer
+/// across all device-draft lanes in a verify wave (replaces `B` per-lane D2H
+/// reads inside `DsparkProposal::materialize_draft_ids_only`).
+struct BatchedDraftIdsHost {
+    all_ids: Vec<i32>,
+    ranges: Vec<Option<(usize, usize)>>,
+}
+
+fn materialize_lane_draft_ids(
+    proposal: &mut DsparkProposal,
+    batched: Option<&BatchedDraftIdsHost>,
+    lane_idx: usize,
+) -> Result<()> {
+    if let Some(batch) = batched
+        && let Some((off, len)) = batch.ranges.get(lane_idx).copied().flatten()
+    {
+        proposal.device_draft_ids = None;
+        proposal.draft_ids = batch.all_ids[off..off + len].to_vec();
+        if proposal.draft_ids.iter().any(|&id| id < 0) {
+            return Err(Error::from_reason(
+                "device draft has no positive probability mass",
+            ));
+        }
+        return Ok(());
+    }
+    proposal.materialize_draft_ids_only()
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -1613,6 +1642,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         // command's error once, so a per-row fallback would read what it wrote.
         let mut verify_eval_elapsed = std::time::Duration::ZERO;
         let mut accept_build_elapsed = std::time::Duration::ZERO;
+        let mut batched_draft_ids: Option<BatchedDraftIdsHost> = None;
         let greedy_tokens: Option<Result<Vec<i32>>> = if all_unpenalized_greedy {
             let build_t0 = wave_prof_enabled.then(Instant::now);
             let tokens_res = if use_greedy_argmax {
@@ -1626,12 +1656,51 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     .argmax(-1, None)
                     .and_then(|t| t.astype(crate::array::DType::Int32))
             };
-            let res = match tokens_res {
-                Ok(tokens) => {
+            // Pack verify argmax tokens + all lanes' 1D `device_draft_ids` into
+            // ONE contiguous Int32 vector so eval + D2H readback crosses the GPU
+            // boundary ONCE instead of `1 + B` times.
+            let packed_res = tokens_res.and_then(|tokens| {
+                let mut draft_ranges: Vec<Option<(usize, usize)>> = vec![None; active_work.len()];
+                let mut total_draft_elems = 0usize;
+                let mut parts: Vec<MxArray> = Vec::with_capacity(1 + active_work.len());
+                for (lane_idx, item) in active_work.iter().enumerate() {
+                    if let Some(ref ids) = item.proposal.device_draft_ids
+                        && ids.ndim().ok() == Some(1)
+                        && let Ok(n) = ids.shape_at(0)
+                        && n > 0
+                    {
+                        if parts.is_empty() {
+                            parts.push(tokens.reshape(&[-1])?);
+                        }
+                        let ids_i32 = if ids.dtype()? == crate::array::DType::Int32 {
+                            ids.clone()
+                        } else {
+                            ids.astype(crate::array::DType::Int32)?
+                        };
+                        let n_usize = n as usize;
+                        draft_ranges[lane_idx] = Some((total_draft_elems, n_usize));
+                        total_draft_elems += n_usize;
+                        parts.push(ids_i32);
+                    }
+                }
+                if total_draft_elems > 0 {
+                    let refs: Vec<&MxArray> = parts.iter().collect();
+                    let packed = MxArray::concatenate_many(refs, Some(0))?;
+                    Ok((packed, Some((draft_ranges, total_draft_elems))))
+                } else {
+                    Ok((tokens, None))
+                }
+            });
+            let res = match packed_res {
+                Ok((readback_arr, packed_draft_meta)) => {
                     let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(1 + active_work.len());
-                    eval_refs.push(&tokens);
-                    for item in &active_work {
-                        if let Some(ref ids) = item.proposal.device_draft_ids
+                    eval_refs.push(&readback_arr);
+                    for (lane_idx, item) in active_work.iter().enumerate() {
+                        let in_packed = packed_draft_meta
+                            .as_ref()
+                            .is_some_and(|(ranges, _)| ranges[lane_idx].is_some());
+                        if !in_packed
+                            && let Some(ref ids) = item.proposal.device_draft_ids
                             && !ids.is_available()
                         {
                             eval_refs.push(ids);
@@ -1651,16 +1720,24 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             for row in &verify_rows {
                                 timeline::lane_mark(row.seq_id, Mark::VerifyWait);
                             }
-                            match tokens.to_int32() {
+                            match readback_arr.to_int32() {
                                 Ok(arr) => {
                                     let slice = arr.as_ref();
-                                    if slice.len() != total_rows {
+                                    let expected_total = total_rows
+                                        + packed_draft_meta.as_ref().map_or(0, |(_, n)| *n);
+                                    if slice.len() != expected_total {
                                         Err(Error::from_reason(format!(
-                                            "scheduled greedy verify token count {} != expected {total_rows}",
+                                            "scheduled greedy verify token count {} != expected {expected_total}",
                                             slice.len()
                                         )))
                                     } else {
-                                        Ok(slice.to_vec())
+                                        if let Some((ranges, _)) = packed_draft_meta {
+                                            batched_draft_ids = Some(BatchedDraftIdsHost {
+                                                all_ids: slice[total_rows..].to_vec(),
+                                                ranges,
+                                            });
+                                        }
+                                        Ok(slice[..total_rows].to_vec())
                                     }
                                 }
                                 Err(err) => {
@@ -1705,10 +1782,12 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         // lane lazily (Greedy, SampledRows, or DenseSampled), collect all roots,
         // and execute ONE GPU eval across the entire wave.
         let mut prepared: Vec<Result<PreparedAccept>> = Vec::with_capacity(active_work.len());
+        let mut batched_sampled_host: Option<BatchedSampledRowsHost> = None;
         if greedy_tokens.is_none() {
             let build_t0 = wave_prof_enabled.then(Instant::now);
             let rows_route = self.inner.scheduled_sampled_rows();
             let mut batched_done = false;
+            let mut batched_sampled: Option<BatchedSampledRows> = None;
             if rows_route && active_work.len() >= 2 && total_rows <= 64 {
                 let first_turn = &running[active_work[0].turn_index];
                 let first_params = &first_turn.payload.params;
@@ -1738,14 +1817,14 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         active_work.iter().map(|item| &item.proposal).collect();
                     let expected_rows: Vec<usize> =
                         verify_rows.iter().map(|row| row.tokens.len()).collect();
-                    let batched_res: Result<Option<Vec<SampledRows>>> = (|| {
+                    let batched_res: Result<Option<BatchedSampledRows>> = (|| {
                         let batched_logits = match first_suppressed {
                             Some(open_id) => {
                                 engine::penalties::mask_suppressed_token(&logits, open_id)?
                             }
                             None => logits.clone(),
                         };
-                        submit_sampled_rows_batched(
+                        submit_sampled_rows_batched_group(
                             &batched_logits,
                             &proposals,
                             &expected_rows,
@@ -1769,9 +1848,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     })();
                     match batched_res {
                         Ok(Some(batched)) => {
-                            for rows in batched {
-                                prepared.push(Ok(PreparedAccept::SampledRows(rows)));
-                            }
+                            batched_sampled = Some(batched);
                             batched_done = true;
                         }
                         Ok(None) => {}
@@ -1850,10 +1927,58 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     offset = end;
                 }
             }
+            // Pack `>= 2` lanes' 1D `device_draft_ids` into ONE contiguous Int32
+            // array so eval + D2H readback does ONE `to_int32()` instead of `B`.
+            let mut packed_dev_ids: Option<(MxArray, Vec<Option<(usize, usize)>>, usize)> = {
+                let mut dev_ranges: Vec<Option<(usize, usize)>> = vec![None; active_work.len()];
+                let mut parts: Vec<MxArray> = Vec::with_capacity(active_work.len());
+                let mut total_dev_elems = 0usize;
+                let mut ok_to_pack = true;
+                for (lane_idx, item) in active_work.iter().enumerate() {
+                    let lane_ok = batched_sampled.is_some()
+                        || prepared.get(lane_idx).is_some_and(Result::is_ok);
+                    if !lane_ok {
+                        continue;
+                    }
+                    if let Some(ref ids) = item.proposal.device_draft_ids
+                        && ids.ndim().ok() == Some(1)
+                        && let Ok(n) = ids.shape_at(0)
+                        && n > 0
+                    {
+                        match if ids.dtype().ok() == Some(crate::array::DType::Int32) {
+                            Ok(ids.clone())
+                        } else {
+                            ids.astype(crate::array::DType::Int32)
+                        } {
+                            Ok(ids_i32) => {
+                                let n_usize = n as usize;
+                                dev_ranges[lane_idx] = Some((total_dev_elems, n_usize));
+                                total_dev_elems += n_usize;
+                                parts.push(ids_i32);
+                            }
+                            Err(_) => {
+                                ok_to_pack = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok_to_pack && parts.len() >= 2 {
+                    let refs: Vec<&MxArray> = parts.iter().collect();
+                    MxArray::concatenate_many(refs, Some(0))
+                        .ok()
+                        .map(|arr| (arr, dev_ranges, total_dev_elems))
+                } else {
+                    None
+                }
+            };
             let mut eval_refs: Vec<&MxArray> = Vec::new();
             let mut has_sampled_rows = false;
-            for (item, prep_res) in active_work.iter().zip(&prepared) {
-                if let Ok(prep) = prep_res {
+            if let Some(ref batched) = batched_sampled {
+                has_sampled_rows = true;
+                eval_refs.push(batched.records());
+            } else {
+                for prep in prepared.iter().flatten() {
                     match prep {
                         PreparedAccept::Greedy(lane) => lane.push_eval_arrays(&mut eval_refs),
                         PreparedAccept::SampledRows(rows) => {
@@ -1862,7 +1987,27 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         }
                         PreparedAccept::DenseSampled(lane) => lane.push_eval_arrays(&mut eval_refs),
                     }
-                    if let Some(ref ids) = item.proposal.device_draft_ids
+                }
+            }
+            if let Some((ref packed_arr, ref dev_ranges, _)) = packed_dev_ids {
+                eval_refs.push(packed_arr);
+                for (lane_idx, item) in active_work.iter().enumerate() {
+                    let lane_ok = batched_sampled.is_some()
+                        || prepared.get(lane_idx).is_some_and(Result::is_ok);
+                    if lane_ok
+                        && dev_ranges[lane_idx].is_none()
+                        && let Some(ref ids) = item.proposal.device_draft_ids
+                        && !ids.is_available()
+                    {
+                        eval_refs.push(ids);
+                    }
+                }
+            } else {
+                for (lane_idx, item) in active_work.iter().enumerate() {
+                    let lane_ok = batched_sampled.is_some()
+                        || prepared.get(lane_idx).is_some_and(Result::is_ok);
+                    if lane_ok
+                        && let Some(ref ids) = item.proposal.device_draft_ids
                         && !ids.is_available()
                     {
                         eval_refs.push(ids);
@@ -1882,27 +2027,66 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 accept_build_elapsed = t0.elapsed();
             }
             let eval_t0 = wave_prof_enabled.then(Instant::now);
-            if eval_refs.is_empty() {
+            let eval_ok = if eval_refs.is_empty() {
                 crate::array::synchronize();
                 let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
                 self.inner.note_scheduled_verify_failed(
                     &failed_seqs,
                     "scheduled verify accept graph build failed before eval",
                 );
+                false
             } else if let Err(error) = eval_scheduled_verify_arrays(&eval_refs, eval_context) {
                 crate::array::synchronize();
                 let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
                 self.inner
                     .note_scheduled_verify_failed(&failed_seqs, &error.reason);
-                for slot in &mut prepared {
-                    *slot = Err(Error::from_reason(error.reason.clone()));
+                if batched_sampled.take().is_some() {
+                    for _ in 0..active_work.len() {
+                        prepared.push(Err(Error::from_reason(error.reason.clone())));
+                    }
+                } else {
+                    for slot in &mut prepared {
+                        *slot = Err(Error::from_reason(error.reason.clone()));
+                    }
                 }
-            }
+                false
+            } else {
+                true
+            };
             if let Some(t0) = eval_t0 {
                 verify_eval_elapsed = t0.elapsed();
             }
             for verify in &verify_rows {
                 timeline::lane_mark(verify.seq_id, Mark::VerifyWait);
+            }
+            if eval_ok {
+                let readback_t0 = wave_prof_enabled.then(Instant::now);
+                if let Some(batched) = batched_sampled.take() {
+                    match batched.read_host() {
+                        Ok(host) => batched_sampled_host = Some(host),
+                        Err(error) => {
+                            let failed_seqs: Vec<SeqId> =
+                                verify_rows.iter().map(|r| r.seq_id).collect();
+                            self.inner
+                                .note_scheduled_verify_failed(&failed_seqs, &error.reason);
+                            for _ in 0..active_work.len() {
+                                prepared.push(Err(Error::from_reason(error.reason.clone())));
+                            }
+                        }
+                    }
+                }
+                if let Some((arr, ranges, expected_len)) = packed_dev_ids.take()
+                    && let Ok(host_ids) = arr.to_int32()
+                    && host_ids.as_ref().len() == expected_len
+                {
+                    batched_draft_ids = Some(BatchedDraftIdsHost {
+                        all_ids: host_ids.as_ref().to_vec(),
+                        ranges,
+                    });
+                }
+                if let Some(t0) = readback_t0 {
+                    accept_build_elapsed = accept_build_elapsed.saturating_add(t0.elapsed());
+                }
             }
         }
         if wave_prof_enabled {
@@ -1918,7 +2102,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         let mut commits = Vec::with_capacity(active_work.len());
         let mut offset = 0i64;
         let mut prepared_iter = prepared.into_iter();
-        for (item, verify) in active_work.iter_mut().zip(&verify_rows) {
+        for (lane_idx, (item, verify)) in active_work.iter_mut().zip(&verify_rows).enumerate() {
             let turn = &mut running[item.turn_index];
             let end = offset + verify.tokens.len() as i64;
             let was_device_row = item.proposal.device_draft_ids.is_some();
@@ -1928,7 +2112,11 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     .as_ref()
                     .map_err(|error| Error::from_reason(error.reason.clone()))
                     .and_then(|tokens| {
-                        item.proposal.materialize_draft_ids_only()?;
+                        materialize_lane_draft_ids(
+                            &mut item.proposal,
+                            batched_draft_ids.as_ref(),
+                            lane_idx,
+                        )?;
                         if item.proposal.draft_ids.len() + 1 != verify.tokens.len() {
                             return Err(Error::from_reason(
                                 "device draft proposal width mismatch after verify",
@@ -1954,6 +2142,16 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         }
                         Ok((count, target[count] as u32))
                     })
+            } else if let Some(ref batched_host) = batched_sampled_host {
+                materialize_lane_draft_ids(&mut item.proposal, batched_draft_ids.as_ref(), lane_idx)
+                    .and_then(|()| {
+                        if item.proposal.draft_ids.len() + 1 != verify.tokens.len() {
+                            return Err(Error::from_reason(
+                                "device draft proposal width mismatch after verify",
+                            ));
+                        }
+                        batched_host.accept_lane(lane_idx, &mut item.proposal, item.cut.as_ref())
+                    })
             } else {
                 prepared_iter
                     .next()
@@ -1961,7 +2159,11 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         Err(Error::from_reason("prepared lane missing for work item"))
                     })
                     .and_then(|prep| {
-                        item.proposal.materialize_draft_ids_only()?;
+                        materialize_lane_draft_ids(
+                            &mut item.proposal,
+                            batched_draft_ids.as_ref(),
+                            lane_idx,
+                        )?;
                         if item.proposal.draft_ids.len() + 1 != verify.tokens.len() {
                             return Err(Error::from_reason(
                                 "device draft proposal width mismatch after verify",

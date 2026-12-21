@@ -178,8 +178,13 @@ pub struct PreemptionReplay {
 }
 
 /// Rewind scheduler-visible progress after a victim releases its live cache.
-/// The final known decode token remains pending in `token_history`; replay only
-/// rebuilds the tokens that were already computed and never emits them again.
+/// Once any output token has been generated (`turn.num_tokens > original_prompt.len()`),
+/// the final known decode token remains pending in `token_history` and replay
+/// always rebuilds `turn.num_tokens - 1` tokens with `suppress_sample = true`
+/// (even if the turn is preempted again mid-replay while `num_computed_tokens`
+/// is below `original_prompt.len()` or `turn.num_tokens - 1`). Before any token
+/// has been sampled, replay rebuilds `original_prompt` and still samples its
+/// first output token.
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) fn install_preemption_replay<P>(
     turn: &mut TurnState<P>,
@@ -209,10 +214,10 @@ fn install_preemption_replay_impl<P>(
     }
     let original_prompt_len = u32::try_from(original_prompt.len())
         .map_err(|_| "preemption prompt length exceeds u32::MAX".to_string())?;
-    let (tokens, target, suppress_sample) = if turn.num_computed_tokens < original_prompt_len {
+    let (tokens, target, suppress_sample) = if turn.num_tokens <= original_prompt_len {
         (original_prompt.to_vec(), original_prompt_len, false)
     } else {
-        let target = turn.num_computed_tokens;
+        let target = turn.num_tokens - 1;
         let target_usize = usize::try_from(target)
             .map_err(|_| "preemption replay target exceeds usize::MAX".to_string())?;
         if target_usize > turn.token_history.len() {
@@ -1580,6 +1585,18 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
 
     pub fn pending_barriers(&self) -> impl Iterator<Item = &Barrier> {
         self.barriers.iter().map(|item| &item.value)
+    }
+
+    /// Drain all queued exclusive and barrier control commands so fatal
+    /// scheduler shutdown can fail every waiting caller cleanly.
+    pub fn drain_controls(&mut self) -> (Vec<Exclusive>, Vec<Barrier>) {
+        let exclusives = self
+            .exclusive_lane
+            .drain(..)
+            .map(|item| item.value)
+            .collect();
+        let barriers = self.barriers.drain(..).map(|item| item.value).collect();
+        (exclusives, barriers)
     }
 
     pub fn waiting_len(&self) -> usize {
@@ -3488,5 +3505,153 @@ mod tests {
         assert_eq!(js.prefill_tokens, 12_345.0);
         assert_eq!(js.prefill_micros, 678_900.0);
         assert_eq!(js.replans, 7.0);
+    }
+
+    #[test]
+    fn double_preemption_mid_replay_after_one_generated_token_keeps_suppress_sample() {
+        let prompt = [10u32, 20, 30, 40];
+        let mut turn = TurnState::new(1, prompt.to_vec(), 4, vec![4], None, ()).expect("turn");
+        // Prefill finished and sampled G = 1 token (`99`), leaving it pending.
+        turn.token_history.push(99);
+        turn.num_tokens = 5;
+
+        // First preemption in decode rewinds num_computed_tokens to 0.
+        let replay1 = install_preemption_replay_impl(&mut turn, &prompt, 2).expect("replay 1");
+        assert!(replay1.suppress_sample);
+        assert_eq!(replay1.tokens, prompt);
+        assert_eq!(turn.prompt_tokens, 4);
+        assert_eq!(turn.num_computed_tokens, 0);
+        assert_eq!(turn.num_tokens, 5);
+
+        // Preempted again immediately at num_computed_tokens == 0 before any replay slice runs.
+        let replay2 = install_preemption_replay_impl(&mut turn, &prompt, 2).expect("replay 2");
+        assert!(replay2.suppress_sample);
+        assert_eq!(replay2.tokens, prompt);
+        assert_eq!(turn.prompt_tokens, 4);
+        assert_eq!(turn.num_computed_tokens, 0);
+        assert_eq!(turn.num_tokens, 5);
+
+        // Resumes partial replay (num_computed_tokens < prompt.len()), then preempted again.
+        turn.num_computed_tokens = 2;
+        let replay3 = install_preemption_replay_impl(&mut turn, &prompt, 2).expect("replay 3");
+        assert!(
+            replay3.suppress_sample,
+            "second preemption mid-replay must keep suppress_sample=true so prefill does not sample a duplicate token"
+        );
+        assert_eq!(replay3.tokens, prompt);
+        assert_eq!(turn.prompt_tokens, 4);
+        assert_eq!(turn.num_computed_tokens, 0);
+        assert_eq!(turn.num_tokens, 5);
+        assert_eq!(turn.token_history, [10, 20, 30, 40, 99]);
+    }
+
+    #[test]
+    fn double_preemption_mid_replay_after_five_generated_tokens_preserves_full_history() {
+        let prompt = [1u32, 2, 3, 4];
+        let mut turn = TurnState::new(2, prompt.to_vec(), 4, vec![4], None, ()).expect("turn");
+        // G = 5 generated tokens; 101..=104 were computed in decode, 105 is pending.
+        turn.token_history.extend([101, 102, 103, 104, 105]);
+        turn.num_tokens = 9;
+        turn.num_computed_tokens = 8;
+
+        let expected_replay = [1u32, 2, 3, 4, 101, 102, 103, 104];
+
+        // First preemption in decode.
+        let replay1 = install_preemption_replay_impl(&mut turn, &prompt, 3).expect("replay 1");
+        assert!(replay1.suppress_sample);
+        assert_eq!(replay1.tokens, expected_replay);
+        assert_eq!(turn.prompt_tokens, 8);
+        assert_eq!(turn.num_computed_tokens, 0);
+
+        // Second preemption while mid-replay below original_prompt_len (`num_computed < prompt`).
+        turn.num_computed_tokens = 2;
+        let replay2 = install_preemption_replay_impl(&mut turn, &prompt, 3).expect("replay 2");
+        assert!(replay2.suppress_sample);
+        assert_eq!(replay2.tokens, expected_replay);
+        assert_eq!(turn.prompt_tokens, 8);
+        assert_eq!(turn.num_computed_tokens, 0);
+        assert_eq!(turn.num_tokens, 9);
+
+        // Third preemption while mid-replay between prompt and target (`prompt <= num_computed < prompt + 4`).
+        turn.num_computed_tokens = 6;
+        let replay3 = install_preemption_replay_impl(&mut turn, &prompt, 3).expect("replay 3");
+        assert!(replay3.suppress_sample);
+        assert_eq!(replay3.tokens, expected_replay);
+        assert_eq!(turn.prompt_tokens, 8);
+        assert_eq!(turn.num_computed_tokens, 0);
+        assert_eq!(turn.num_tokens, 9);
+        assert_eq!(turn.token_history, [1, 2, 3, 4, 101, 102, 103, 104, 105]);
+
+        // Verify completing all chunked replay slices (`[3, 6, 8]`) and resuming
+        // decode passes `apply_result` cleanly.
+        assert_eq!(turn.pinned_prefill_breaks, [3, 6, 8]);
+        let mut scheduler = Scheduler::<(), (), ()>::new(1, 8).expect("scheduler");
+        scheduler.enqueue_turn(turn).expect("enqueue");
+        for expected_slice in [3u32, 3, 2] {
+            let Prepared::Plan(replay_plan) = scheduler.prepare_step(None).expect("replay plan")
+            else {
+                panic!("expected replay prefill plan");
+            };
+            assert_eq!(replay_plan.rows.len(), 1);
+            assert_eq!(replay_plan.rows[0].kind, StepKind::Prefill);
+            assert_eq!(replay_plan.rows[0].num_tokens, expected_slice);
+            scheduler
+                .apply_result(
+                    &replay_plan,
+                    StepResult {
+                        rows: vec![RowStepResult {
+                            seq_id: 2,
+                            num_computed_tokens: expected_slice,
+                            generated_token: None,
+                            speculative: None,
+                            finished: false,
+                            allocation_blocked: false,
+                            prefill_micros: 100,
+                            prefill_in_flight: false,
+                        }],
+                        executed_decode_batch: 0,
+                        executed_greedy_epilogue_batch: 0,
+                        rows_alloc_evicted: 0,
+                        prefill_wall_micros: 100,
+                        prefill_io_wait_micros: 0,
+                        decode_wall_micros: 0,
+                    },
+                )
+                .expect("replay slice should satisfy apply_result");
+        }
+
+        let Prepared::Plan(decode_plan) = scheduler.prepare_step(None).expect("decode plan") else {
+            panic!("expected decode plan after replay");
+        };
+        assert_eq!(decode_plan.rows.len(), 1);
+        assert_eq!(decode_plan.rows[0].kind, StepKind::Decode);
+        assert_eq!(decode_plan.rows[0].token_start, 8);
+        assert_eq!(decode_plan.rows[0].num_tokens, 1);
+        scheduler
+            .apply_result(
+                &decode_plan,
+                StepResult {
+                    rows: vec![RowStepResult {
+                        seq_id: 2,
+                        num_computed_tokens: 1,
+                        generated_token: Some(106),
+                        speculative: None,
+                        finished: false,
+                        allocation_blocked: false,
+                        prefill_micros: 0,
+                        prefill_in_flight: false,
+                    }],
+                    executed_decode_batch: 1,
+                    executed_greedy_epilogue_batch: 0,
+                    rows_alloc_evicted: 0,
+                    prefill_wall_micros: 0,
+                    prefill_io_wait_micros: 0,
+                    decode_wall_micros: 50,
+                },
+            )
+            .expect("post-replay decode should satisfy apply_result");
+        assert_eq!(scheduler.running()[0].num_computed_tokens, 9);
+        assert_eq!(scheduler.running()[0].num_tokens, 10);
+        assert_eq!(scheduler.running()[0].token_history.last(), Some(&106));
     }
 }

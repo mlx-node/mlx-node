@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use napi::bindgen_prelude::*;
 
-use crate::array::{DType, MxArray};
+use crate::array::{DType, MxArray, PackedU32Builder};
 use crate::decode_profiler::DecodeProfiler;
 use crate::engine::backend::{
     DecodeStep, DsparkBackend, DsparkProposal, DsparkStepper, FinalizeArgs, PagedBackend,
@@ -586,6 +586,77 @@ pub(crate) use sampled_rows_vis::SampledRows;
 #[doc(hidden)]
 pub use sampled_rows_vis::SampledRows;
 
+/// Un-sliced multi-lane result from [`submit_sampled_rows_batched_group`]:
+/// holds ONE `[total_rows, 4]` F32 GPU records tensor so the caller can eval
+/// and D2H-read all `L` lanes in ONE `to_float32()` transfer instead of `L`.
+pub(crate) struct BatchedSampledRows {
+    records: MxArray,
+    lane_rows: Vec<usize>,
+    lane_coins: Vec<Vec<f64>>,
+}
+
+impl BatchedSampledRows {
+    pub(crate) fn records(&self) -> &MxArray {
+        &self.records
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn into_parts(self) -> (MxArray, Vec<usize>, Vec<Vec<f64>>) {
+        (self.records, self.lane_rows, self.lane_coins)
+    }
+
+    /// Perform ONE batched D2H `to_float32()` transfer for all lanes in this
+    /// wave so per-lane acceptance runs purely on host memory.
+    pub(crate) fn read_host(self) -> Result<BatchedSampledRowsHost> {
+        let records = self.records.to_float32()?.as_ref().to_vec();
+        let total_rows: usize = self.lane_rows.iter().sum();
+        if records.len() != total_rows * SAMPLED_ROWS_RECORD {
+            return Err(Error::from_reason(
+                "batched sampled DFlash2 records length mismatch",
+            ));
+        }
+        let mut lane_offsets = Vec::with_capacity(self.lane_rows.len());
+        let mut offset = 0usize;
+        for &rows in &self.lane_rows {
+            let start = offset * SAMPLED_ROWS_RECORD;
+            let end = (offset + rows) * SAMPLED_ROWS_RECORD;
+            lane_offsets.push((start, end));
+            offset += rows;
+        }
+        Ok(BatchedSampledRowsHost {
+            records,
+            lane_offsets,
+            lane_coins: self.lane_coins,
+        })
+    }
+}
+
+/// Host-resident records from a single batched `to_float32()` readback.
+pub(crate) struct BatchedSampledRowsHost {
+    records: Vec<f32>,
+    lane_offsets: Vec<(usize, usize)>,
+    lane_coins: Vec<Vec<f64>>,
+}
+
+impl BatchedSampledRowsHost {
+    pub(crate) fn accept_lane(
+        &self,
+        lane_idx: usize,
+        proposal: &mut DsparkProposal,
+        cut: Option<&ThinkingCut>,
+    ) -> Result<(usize, u32)> {
+        let &(start, end) = self
+            .lane_offsets
+            .get(lane_idx)
+            .ok_or_else(|| Error::from_reason("batched sampled rows lane index out of bounds"))?;
+        let coins = self
+            .lane_coins
+            .get(lane_idx)
+            .ok_or_else(|| Error::from_reason("batched sampled rows coins index out of bounds"))?;
+        accept_sampled_rows_records(&self.records[start..end], coins, proposal, cut)
+    }
+}
+
 /// Extracts `(draft_ids, candidate_ids, candidate_probs)` for a proposal if it
 /// fits the `mlx_dflash2_sampled_rows` contract.
 /// - `Ok(None)`: proposal is ineligible (caller must fall back).
@@ -782,17 +853,6 @@ fn submit_sampled_rows_impl(
 /// Validates every lane before invoking `draw_lane_rng`, so returning
 /// `Ok(None)` leaves every lane's RNG untouched and allows the caller to fall
 /// back cleanly to the per-lane loop.
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) fn submit_sampled_rows_batched(
-    logits: &MxArray,
-    proposals: &[&DsparkProposal],
-    expected_rows: &[usize],
-    p: &ChatParams,
-    draw_lane_rng: impl FnMut(usize, usize, usize) -> Result<(Vec<f32>, Vec<f64>)>,
-) -> Result<Option<Vec<SampledRows>>> {
-    submit_sampled_rows_batched_impl(logits, proposals, expected_rows, p, draw_lane_rng)
-}
-
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn submit_sampled_rows_batched(
@@ -802,16 +862,43 @@ pub fn submit_sampled_rows_batched(
     p: &ChatParams,
     draw_lane_rng: impl FnMut(usize, usize, usize) -> Result<(Vec<f32>, Vec<f64>)>,
 ) -> Result<Option<Vec<SampledRows>>> {
-    submit_sampled_rows_batched_impl(logits, proposals, expected_rows, p, draw_lane_rng)
+    let Some(batched) =
+        submit_sampled_rows_batched_core(logits, proposals, expected_rows, p, draw_lane_rng)?
+    else {
+        return Ok(None);
+    };
+    let (batched_records, lane_rows, lane_coins) = batched.into_parts();
+    let mut out = Vec::with_capacity(lane_rows.len());
+    let mut offset = 0i64;
+    for (exp_rows, coins) in lane_rows.into_iter().zip(lane_coins) {
+        let end = offset + exp_rows as i64;
+        let records = batched_records.slice_axis(0, offset, end)?;
+        out.push(SampledRows { records, coins });
+        offset = end;
+    }
+    Ok(Some(out))
 }
 
-fn submit_sampled_rows_batched_impl(
+/// Same as `submit_sampled_rows_batched`, but returns the un-sliced
+/// [`BatchedSampledRows`] handle so the scheduler can eval and D2H-read all
+/// lanes in ONE `to_float32()` transfer without per-lane `slice_axis` views.
+pub(crate) fn submit_sampled_rows_batched_group(
+    logits: &MxArray,
+    proposals: &[&DsparkProposal],
+    expected_rows: &[usize],
+    p: &ChatParams,
+    draw_lane_rng: impl FnMut(usize, usize, usize) -> Result<(Vec<f32>, Vec<f64>)>,
+) -> Result<Option<BatchedSampledRows>> {
+    submit_sampled_rows_batched_core(logits, proposals, expected_rows, p, draw_lane_rng)
+}
+
+fn submit_sampled_rows_batched_core(
     logits: &MxArray,
     proposals: &[&DsparkProposal],
     expected_rows: &[usize],
     p: &ChatParams,
     mut draw_lane_rng: impl FnMut(usize, usize, usize) -> Result<(Vec<f32>, Vec<f64>)>,
-) -> Result<Option<Vec<SampledRows>>> {
+) -> Result<Option<BatchedSampledRows>> {
     if proposals.len() < 2
         || proposals.len() != expected_rows.len()
         || !sampled_rows_take(p)
@@ -853,12 +940,46 @@ fn submit_sampled_rows_batched_impl(
         lane_drafts.push(drafts);
     }
 
-    let combined_drafts = if max_c == 0 {
-        None
+    let logits_2d = logits.reshape(&[total_rows as i64, vocab])?;
+    let logits_arg = if logits_2d.dtype()? == DType::BFloat16 {
+        logits_2d
     } else {
-        let bonus_id = MxArray::from_int32(&[-1i32], &[1])?;
-        let bonus_cids = MxArray::from_int32(&vec![-1i32; max_c], &[1, max_c as i64])?;
-        let bonus_cprobs = MxArray::zeros(&[1, max_c as i64], Some(DType::Float32))?;
+        logits_2d.astype(DType::Float32)?
+    };
+
+    // Draw uniforms & coins only after all validation succeeded so `Ok(None)`
+    // leaves every lane's RNG untouched.
+    let mut all_draws = Vec::with_capacity(total_rows);
+    let mut lane_coins = Vec::with_capacity(proposals.len());
+    for (idx, (&exp_rows, &draft_len)) in expected_rows.iter().zip(&lane_draft_lens).enumerate() {
+        let (draws, coins) = draw_lane_rng(idx, exp_rows, draft_len)?;
+        debug_assert_eq!(draws.len(), exp_rows);
+        debug_assert_eq!(coins.len(), draft_len);
+        all_draws.extend_from_slice(&draws);
+        lane_coins.push(coins);
+    }
+
+    // Pack uniforms + bonus sentinel arrays into ONE H2D upload (replacing 3
+    // separate host uploads + 1 GPU `zeros` kernel launch).
+    let (uniforms, combined_drafts) = if max_c == 0 {
+        (
+            MxArray::from_float32(&all_draws, &[total_rows as i64])?,
+            None,
+        )
+    } else {
+        let bonus_cids_host = vec![-1i32; max_c];
+        let bonus_cprobs_host = vec![0.0f32; max_c];
+        let est_words = ((total_rows + 3) & !3) + 4 + (((max_c + 3) & !3) * 2);
+        let mut pack = PackedU32Builder::with_capacity(est_words, 4);
+        pack.push_f32(&all_draws, &[total_rows as i64])?;
+        pack.push_i32(&[-1i32], &[1])?;
+        pack.push_i32(&bonus_cids_host, &[1, max_c as i64])?;
+        pack.push_f32(&bonus_cprobs_host, &[1, max_c as i64])?;
+        let [uniforms, bonus_id, bonus_cids, bonus_cprobs]: [MxArray; 4] =
+            pack.finish()?.try_into().map_err(|_| {
+                Error::from_reason("submit_sampled_rows_batched: packed view count mismatch")
+            })?;
+
         let mut id_parts = Vec::with_capacity(proposals.len() * 2);
         let mut cid_parts = Vec::with_capacity(proposals.len() * 2);
         let mut cprob_parts = Vec::with_capacity(proposals.len() * 2);
@@ -895,27 +1016,9 @@ fn submit_sampled_rows_batched_impl(
         let all_ids = MxArray::concatenate_many(id_parts.iter().collect(), Some(0))?;
         let all_cids = MxArray::concatenate_many(cid_parts.iter().collect(), Some(0))?;
         let all_cprobs = MxArray::concatenate_many(cprob_parts.iter().collect(), Some(0))?;
-        Some((all_ids, all_cids, all_cprobs))
+        (uniforms, Some((all_ids, all_cids, all_cprobs)))
     };
 
-    let logits_2d = logits.reshape(&[total_rows as i64, vocab])?;
-    let logits_arg = if logits_2d.dtype()? == DType::BFloat16 {
-        logits_2d
-    } else {
-        logits_2d.astype(DType::Float32)?
-    };
-
-    // Draw uniforms & coins only after all validation and tensor assembly succeeded.
-    let mut all_draws = Vec::with_capacity(total_rows);
-    let mut lane_coins = Vec::with_capacity(proposals.len());
-    for (idx, (&exp_rows, &draft_len)) in expected_rows.iter().zip(&lane_draft_lens).enumerate() {
-        let (draws, coins) = draw_lane_rng(idx, exp_rows, draft_len)?;
-        debug_assert_eq!(draws.len(), exp_rows);
-        debug_assert_eq!(coins.len(), draft_len);
-        all_draws.extend_from_slice(&draws);
-        lane_coins.push(coins);
-    }
-    let uniforms = MxArray::from_float32(&all_draws, &[total_rows as i64])?;
     let config = p.sampling_config.unwrap_or_default();
     let null = std::ptr::null_mut();
     let (ids, candidates, probabilities) = match &combined_drafts {
@@ -945,20 +1048,16 @@ fn submit_sampled_rows_batched_impl(
         ));
     }
     let batched_records = MxArray::from_handle(output, "dflash2_sampled_rows_batched")?;
-    let mut out = Vec::with_capacity(proposals.len());
-    let mut offset = 0i64;
-    for (&exp_rows, coins) in expected_rows.iter().zip(lane_coins) {
-        let end = offset + exp_rows as i64;
-        let records = batched_records.slice_axis(0, offset, end)?;
-        out.push(SampledRows { records, coins });
-        offset = end;
-    }
     #[cfg(any(test, feature = "test-hooks"))]
     {
         TEST_SAMPLED_ROWS.with(|c| c.set(c.get() + proposals.len()));
         TEST_SAMPLED_ROWS_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));
     }
-    Ok(Some(out))
+    Ok(Some(BatchedSampledRows {
+        records: batched_records,
+        lane_rows: expected_rows.to_vec(),
+        lane_coins,
+    }))
 }
 
 impl SampledRows {
@@ -1006,44 +1105,56 @@ impl SampledRows {
         cut: Option<&ThinkingCut>,
     ) -> Result<(usize, u32)> {
         let records = self.records.to_float32()?;
-        proposal.device_draft_sparse = None;
-        proposal.materialize_draft_ids_only()?;
-        let draft_len = proposal.draft_ids.len();
-        if self.coins.len() != draft_len || records.len() != (draft_len + 1) * SAMPLED_ROWS_RECORD {
-            return Err(Error::from_reason(
-                "sampled DFlash2 rows do not match the proposal",
-            ));
+        accept_sampled_rows_records(records.as_ref(), &self.coins, proposal, cut)
+    }
+}
+
+/// Evaluate the sampled-rows acceptance law directly against a pre-read host
+/// `[rows * 4]` F32 slice so a batched wave can do ONE D2H `to_float32()`
+/// transfer for all lanes instead of `B` per-lane transfers.
+pub(crate) fn accept_sampled_rows_records(
+    records: &[f32],
+    coins: &[f64],
+    proposal: &mut DsparkProposal,
+    cut: Option<&ThinkingCut>,
+) -> Result<(usize, u32)> {
+    proposal.device_draft_sparse = None;
+    proposal.materialize_draft_ids_only()?;
+    let draft_len = proposal.draft_ids.len();
+    if coins.len() != draft_len || records.len() != (draft_len + 1) * SAMPLED_ROWS_RECORD {
+        return Err(Error::from_reason(
+            "sampled DFlash2 rows do not match the proposal",
+        ));
+    }
+    let forced = cut_targets(cut, &proposal.draft_ids);
+    let forced_at = |row: usize| forced.as_ref().and_then(|f| f.at(row));
+    let drawn = |row: usize| {
+        let token = records[row * SAMPLED_ROWS_RECORD + 2];
+        if token >= 0.0 {
+            Ok(token as u32)
+        } else {
+            Err(Error::from_reason(
+                "speculative target distribution has no positive probability mass",
+            ))
         }
-        let forced = cut_targets(cut, &proposal.draft_ids);
-        let forced_at = |row: usize| forced.as_ref().and_then(|f| f.at(row));
-        let drawn = |row: usize| {
-            let token = records[row * SAMPLED_ROWS_RECORD + 2];
-            if token >= 0.0 {
-                Ok(token as u32)
-            } else {
-                Err(Error::from_reason(
-                    "speculative target distribution has no positive probability mass",
-                ))
-            }
-        };
-        for row in 0..draft_len {
-            if let Some(token) = forced_at(row) {
-                if proposal.draft_ids[row] == token as i32 {
-                    continue;
-                }
-                return Ok((row, token));
-            }
-            let target = f64::from(records[row * SAMPLED_ROWS_RECORD]);
-            let draft = f64::from(records[row * SAMPLED_ROWS_RECORD + 1]);
-            if self.coins[row] < sampling::acceptance_probability_from_probs(target, draft) {
+    };
+    for row in 0..draft_len {
+        if let Some(token) = forced_at(row) {
+            if proposal.draft_ids[row] == token as i32 {
                 continue;
             }
-            return Ok((row, drawn(row)?));
+            return Ok((row, token));
         }
-        match forced_at(draft_len) {
-            Some(token) => Ok((draft_len, token)),
-            None => Ok((draft_len, drawn(draft_len)?)),
+        let target = f64::from(records[row * SAMPLED_ROWS_RECORD]);
+        let draft = f64::from(records[row * SAMPLED_ROWS_RECORD + 1]);
+        if coins[row] < sampling::acceptance_probability_from_probs(target, draft) {
+            continue;
         }
+        return Ok((row, drawn(row)?));
+    }
+    match forced_at(draft_len) {
+        Some(token) => Ok((draft_len, token)),
+        None => Ok((draft_len, drawn(draft_len)?)),
     }
 }
 

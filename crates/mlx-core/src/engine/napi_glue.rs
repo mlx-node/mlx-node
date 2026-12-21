@@ -256,6 +256,8 @@ async fn run_stream_pump<F>(
 where
     F: FnMut(napi::Result<ChatStreamChunk>) -> Status,
 {
+    let mut terminal_dispatched = false;
+    let mut dispatch_closed = false;
     while let Some(result) = recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await {
         let is_terminal = matches!(&result, Err(_) | Ok(ChatStreamChunk { done: true, .. }));
         if !is_terminal {
@@ -269,11 +271,18 @@ where
                 // callers waiting on the native terminal callback never hang.
                 while let Some(next) = recv_coerced(&mut stream_rx, tool_schemas.as_deref()).await {
                     if matches!(&next, Err(_) | Ok(ChatStreamChunk { done: true, .. })) {
-                        let status = dispatch(next);
-                        if status == Status::QueueFull {
-                            cancelled.store(true, Ordering::Release);
-                            flow_control.wake_all();
-                            return true;
+                        match dispatch(next) {
+                            Status::Ok => terminal_dispatched = true,
+                            Status::QueueFull => {
+                                cancelled.store(true, Ordering::Release);
+                                flow_control.wake_all();
+                                return true;
+                            }
+                            _ => {
+                                dispatch_closed = true;
+                                cancelled.store(true, Ordering::Release);
+                                flow_control.wake_all();
+                            }
                         }
                         break;
                     }
@@ -283,7 +292,12 @@ where
             flow_control.reserve_credit();
         }
         match dispatch(result) {
-            Status::Ok => {}
+            Status::Ok => {
+                if is_terminal {
+                    terminal_dispatched = true;
+                    break;
+                }
+            }
             Status::QueueFull => {
                 if !is_terminal {
                     flow_control.ack(1);
@@ -298,14 +312,25 @@ where
                 if !is_terminal {
                     flow_control.ack(1);
                 }
+                dispatch_closed = true;
                 cancelled.store(true, Ordering::Release);
                 flow_control.wake_all();
                 break;
             }
         }
-        if is_terminal {
-            break;
-        }
+    }
+    let hard_cancelled =
+        cancelled.load(Ordering::Acquire) && !stop_requested.load(Ordering::Acquire);
+    if !terminal_dispatched
+        && !dispatch_closed
+        && !hard_cancelled
+        && dispatch(Err(napi::Error::from_reason(
+            "Model stream closed unexpectedly before completing",
+        ))) == Status::QueueFull
+    {
+        cancelled.store(true, Ordering::Release);
+        flow_control.wake_all();
+        return true;
     }
     false
 }
@@ -480,4 +505,311 @@ where
     let mut result = send_and_await(thread, make_cmd).await?;
     coerce_tool_calls(tool_schemas.as_deref(), &mut result.tool_calls);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime")
+    }
+
+    fn delta_chunk(text: &str) -> ChatStreamChunk {
+        ChatStreamChunk {
+            text: text.to_string(),
+            done: false,
+            finish_reason: None,
+            tool_calls: None,
+            thinking: None,
+            thinking_enabled: None,
+            num_tokens: None,
+            prompt_tokens: None,
+            reasoning_tokens: None,
+            reasoning_close: None,
+            reasoning_cut_at: None,
+            reasoning_cycle_period: None,
+            reasoning_stray_closes: None,
+            raw_text: None,
+            public_raw_text: None,
+            text_authoritative: None,
+            cached_tokens: None,
+            performance: None,
+            is_reasoning: None,
+            prompt_parts: None,
+        }
+    }
+
+    fn done_chunk(finish_reason: &str) -> ChatStreamChunk {
+        ChatStreamChunk {
+            text: String::new(),
+            done: true,
+            finish_reason: Some(finish_reason.to_string()),
+            tool_calls: None,
+            thinking: None,
+            thinking_enabled: Some(false),
+            num_tokens: Some(1),
+            prompt_tokens: None,
+            reasoning_tokens: None,
+            reasoning_close: None,
+            reasoning_cut_at: None,
+            reasoning_cycle_period: None,
+            reasoning_stray_closes: None,
+            raw_text: None,
+            public_raw_text: None,
+            text_authoritative: None,
+            cached_tokens: None,
+            performance: None,
+            is_reasoning: None,
+            prompt_parts: None,
+        }
+    }
+
+    #[test]
+    fn premature_close_before_any_chunk_dispatches_error() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        drop(plumbing.stream_tx);
+
+        let mut received = Vec::new();
+        let queue_full = runtime().block_on(run_stream_pump(
+            rx,
+            |item| {
+                received.push(item);
+                Status::Ok
+            },
+            Arc::clone(&plumbing.cancelled),
+            Arc::clone(&plumbing.handle.stop),
+            Arc::clone(&plumbing.handle.flow_control),
+            None,
+        ));
+        assert!(!queue_full);
+        assert_eq!(received.len(), 1);
+        let Err(err) = &received[0] else {
+            panic!("expected premature-close Err");
+        };
+        assert_eq!(
+            err.reason,
+            "Model stream closed unexpectedly before completing"
+        );
+    }
+
+    #[test]
+    fn premature_close_after_deltas_dispatches_error() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        plumbing.stream_tx.mark_scheduled_lane();
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("hello ")), false)
+            .expect("delta 1");
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("world")), false)
+            .expect("delta 2");
+        drop(plumbing.stream_tx);
+
+        let mut received = Vec::new();
+        let queue_full = runtime().block_on(run_stream_pump(
+            rx,
+            |item| {
+                received.push(item);
+                Status::Ok
+            },
+            Arc::clone(&plumbing.cancelled),
+            Arc::clone(&plumbing.handle.stop),
+            Arc::clone(&plumbing.handle.flow_control),
+            None,
+        ));
+        assert!(!queue_full);
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0].as_ref().expect("delta 1").text, "hello ");
+        assert_eq!(received[1].as_ref().expect("delta 2").text, "world");
+        let Err(err) = &received[2] else {
+            panic!("expected premature-close Err after deltas");
+        };
+        assert_eq!(
+            err.reason,
+            "Model stream closed unexpectedly before completing"
+        );
+    }
+
+    #[test]
+    fn premature_close_after_stop_dispatches_error() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        plumbing.stream_tx.mark_scheduled_lane();
+        plumbing.handle.stop();
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("partial")), false)
+            .expect("delta");
+        drop(plumbing.stream_tx);
+
+        let mut received = Vec::new();
+        let queue_full = runtime().block_on(run_stream_pump(
+            rx,
+            |item| {
+                received.push(item);
+                Status::Ok
+            },
+            Arc::clone(&plumbing.cancelled),
+            Arc::clone(&plumbing.handle.stop),
+            Arc::clone(&plumbing.handle.flow_control),
+            None,
+        ));
+        assert!(!queue_full);
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].as_ref().expect("delta").text, "partial");
+        let Err(err) = &received[1] else {
+            panic!("expected premature-close Err after stop without terminal chunk");
+        };
+        assert_eq!(
+            err.reason,
+            "Model stream closed unexpectedly before completing"
+        );
+    }
+
+    #[test]
+    fn premature_close_after_hard_cancel_does_not_dispatch_spurious_error() {
+        // Case 1: cancelled before any chunks were pushed.
+        {
+            let (plumbing, rx) = chat_stream_plumbing();
+            plumbing.handle.cancel();
+            drop(plumbing.stream_tx);
+
+            let mut received = Vec::new();
+            let queue_full = runtime().block_on(run_stream_pump(
+                rx,
+                |item| {
+                    received.push(item);
+                    Status::Ok
+                },
+                Arc::clone(&plumbing.cancelled),
+                Arc::clone(&plumbing.handle.stop),
+                Arc::clone(&plumbing.handle.flow_control),
+                None,
+            ));
+            assert!(!queue_full);
+            assert!(
+                received.is_empty(),
+                "hard-cancelled stream must not emit a spurious premature-close error"
+            );
+        }
+
+        // Case 2: cancelled with buffered deltas and producer dropped without terminal chunk.
+        {
+            let (plumbing, rx) = chat_stream_plumbing();
+            plumbing.stream_tx.mark_scheduled_lane();
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(delta_chunk("ignored")), false)
+                .expect("delta");
+            plumbing.handle.cancel();
+            drop(plumbing.stream_tx);
+
+            let mut received = Vec::new();
+            let queue_full = runtime().block_on(run_stream_pump(
+                rx,
+                |item| {
+                    received.push(item);
+                    Status::Ok
+                },
+                Arc::clone(&plumbing.cancelled),
+                Arc::clone(&plumbing.handle.stop),
+                Arc::clone(&plumbing.handle.flow_control),
+                None,
+            ));
+            assert!(!queue_full);
+            assert!(
+                received.is_empty(),
+                "hard-cancelled stream with dropped producer must not emit spurious error"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_terminal_chunk_or_error_does_not_dispatch_extra_premature_close_error() {
+        // Done chunk
+        {
+            let (plumbing, rx) = chat_stream_plumbing();
+            plumbing.stream_tx.mark_scheduled_lane();
+            plumbing
+                .stream_tx
+                .push_nonblocking(Ok(done_chunk("stop")), true)
+                .expect("done");
+            drop(plumbing.stream_tx);
+
+            let mut received = Vec::new();
+            let queue_full = runtime().block_on(run_stream_pump(
+                rx,
+                |item| {
+                    received.push(item);
+                    Status::Ok
+                },
+                Arc::clone(&plumbing.cancelled),
+                Arc::clone(&plumbing.handle.stop),
+                Arc::clone(&plumbing.handle.flow_control),
+                None,
+            ));
+            assert!(!queue_full);
+            assert_eq!(received.len(), 1);
+            assert!(received[0].as_ref().expect("done chunk").done);
+        }
+
+        // Explicit terminal error
+        {
+            let (plumbing, rx) = chat_stream_plumbing();
+            plumbing.stream_tx.mark_scheduled_lane();
+            plumbing
+                .stream_tx
+                .push_nonblocking(Err(napi::Error::from_reason("real failure")), true)
+                .expect("err");
+            drop(plumbing.stream_tx);
+
+            let mut received = Vec::new();
+            let queue_full = runtime().block_on(run_stream_pump(
+                rx,
+                |item| {
+                    received.push(item);
+                    Status::Ok
+                },
+                Arc::clone(&plumbing.cancelled),
+                Arc::clone(&plumbing.handle.stop),
+                Arc::clone(&plumbing.handle.flow_control),
+                None,
+            ));
+            assert!(!queue_full);
+            assert_eq!(received.len(), 1);
+            let Err(err) = &received[0] else {
+                panic!("expected real failure Err");
+            };
+            assert_eq!(err.reason, "real failure");
+        }
+    }
+
+    #[test]
+    fn closed_dispatch_does_not_dispatch_extra_error_on_premature_close() {
+        let (plumbing, rx) = chat_stream_plumbing();
+        plumbing.stream_tx.mark_scheduled_lane();
+        plumbing
+            .stream_tx
+            .push_nonblocking(Ok(delta_chunk("d1")), false)
+            .expect("delta");
+        drop(plumbing.stream_tx);
+
+        let mut calls = 0usize;
+        let queue_full = runtime().block_on(run_stream_pump(
+            rx,
+            |_| {
+                calls += 1;
+                Status::Closing
+            },
+            Arc::clone(&plumbing.cancelled),
+            Arc::clone(&plumbing.handle.stop),
+            Arc::clone(&plumbing.handle.flow_control),
+            None,
+        ));
+        assert!(!queue_full);
+        assert_eq!(calls, 1);
+    }
 }

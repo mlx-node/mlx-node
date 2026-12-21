@@ -210,7 +210,7 @@ export async function run(argv: string[], deps: AgentRunDeps = {}): Promise<void
   }
 
   if (scan.kvFormatInvalid !== undefined) {
-    console.error('--kv-format must be int8 or bf16');
+    console.error('--kv-format must be fp8, int8, or bf16');
     process.exitCode = 1;
     return;
   }

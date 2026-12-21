@@ -23,6 +23,10 @@ pub enum MetalDtype {
     Nvfp4,
     /// Native CUDA FP8 E4M3 index-plane storage (`uint8`, 1 byte/element, signed E4M3).
     Fp8E4M3,
+    /// Native CUDA per-128 power-of-two FP8 E4M3FN KV / index-plane storage
+    /// (`uint8`, 1 byte/element) with one UE8M0 scale byte per 128 elements
+    /// (`uint8`, `head_size / 128` bytes/row).
+    Fp8E4M3Ue8m0,
 }
 
 impl MetalDtype {
@@ -33,7 +37,7 @@ impl MetalDtype {
             MetalDtype::Float16 => "half",
             MetalDtype::BFloat16 => "bfloat16_t",
             MetalDtype::Int8 => "char",
-            MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => "uchar",
+            MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 | MetalDtype::Fp8E4M3Ue8m0 => "uchar",
         }
     }
 
@@ -46,7 +50,10 @@ impl MetalDtype {
         match self {
             MetalDtype::Float32 => 4,
             MetalDtype::Float16 | MetalDtype::BFloat16 => 2,
-            MetalDtype::Int8 | MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => 1,
+            MetalDtype::Int8
+            | MetalDtype::Nvfp4
+            | MetalDtype::Fp8E4M3
+            | MetalDtype::Fp8E4M3Ue8m0 => 1,
         }
     }
 
@@ -54,7 +61,10 @@ impl MetalDtype {
     /// dtype. Splash io is always bf16 for int8, nvfp4, and fp8 caches.
     pub fn io_dtype(&self) -> MetalDtype {
         match self {
-            MetalDtype::Int8 | MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => MetalDtype::BFloat16,
+            MetalDtype::Int8
+            | MetalDtype::Nvfp4
+            | MetalDtype::Fp8E4M3
+            | MetalDtype::Fp8E4M3Ue8m0 => MetalDtype::BFloat16,
             other => *other,
         }
     }
@@ -62,8 +72,9 @@ impl MetalDtype {
     /// Fixed scale bytes per token, head and side for dtypes whose scale size
     /// is independent of `head_size` (an f32 per row for int8, 0 otherwise).
     ///
-    /// For geometry-dependent scale formats like [`MetalDtype::Nvfp4`], use
-    /// [`Self::row_scale_bytes`] and [`Self::has_scales`].
+    /// For geometry-dependent scale formats like [`MetalDtype::Nvfp4`] and
+    /// [`MetalDtype::Fp8E4M3Ue8m0`], use [`Self::row_scale_bytes`] and
+    /// [`Self::has_scales`].
     pub fn scale_bytes(&self) -> usize {
         match self {
             MetalDtype::Int8 => 4,
@@ -82,6 +93,14 @@ impl MetalDtype {
                     ));
                 }
                 Ok(u64::from(head_size / 2))
+            }
+            MetalDtype::Fp8E4M3Ue8m0 => {
+                if head_size == 0 || !head_size.is_multiple_of(128) {
+                    return Err(format!(
+                        "MetalDtype::Fp8E4M3Ue8m0 requires head_size > 0 and divisible by 128; got {head_size}"
+                    ));
+                }
+                Ok(u64::from(head_size))
             }
             MetalDtype::Fp8E4M3 | MetalDtype::Int8 => Ok(u64::from(head_size)),
             MetalDtype::Float16 | MetalDtype::BFloat16 => Ok(u64::from(head_size) * 2),
@@ -102,6 +121,14 @@ impl MetalDtype {
                 }
                 Ok(u64::from(head_size / 16))
             }
+            MetalDtype::Fp8E4M3Ue8m0 => {
+                if head_size == 0 || !head_size.is_multiple_of(128) {
+                    return Err(format!(
+                        "MetalDtype::Fp8E4M3Ue8m0 requires head_size > 0 and divisible by 128; got {head_size}"
+                    ));
+                }
+                Ok(u64::from(head_size / 128))
+            }
             MetalDtype::Float32
             | MetalDtype::Float16
             | MetalDtype::BFloat16
@@ -111,6 +138,6 @@ impl MetalDtype {
 
     /// Whether a KV cache of this dtype allocates dedicated K/V scale planes.
     pub fn has_scales(self) -> bool {
-        matches!(self, Self::Int8 | Self::Nvfp4)
+        matches!(self, Self::Int8 | Self::Nvfp4 | Self::Fp8E4M3Ue8m0)
     }
 }
