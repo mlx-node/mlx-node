@@ -500,16 +500,17 @@ mod tests {
     }
 
     #[test]
-    fn a_non_repeating_text_field_keeps_only_its_first_segment() {
-        // Only `tool_calls` declares repeats, so one `to=self` segment is the
-        // contract. Joining several would synthesise a delimiter the model never
-        // emitted, into bytes a caller renders verbatim.
+    fn multiple_text_segments_concatenate_without_synthetic_delimiters() {
+        // Muse-Glimmer 1.5 can emit multiple reasoning or content segments in
+        // one turn (e.g. `to=commentary` + `to=user`, or repeated `to=self`
+        // blocks). Segments concatenate verbatim without inserting any
+        // synthetic delimiter the model did not emit.
         let out = spec().parse_asserting_every_marker_shape_is_a_token(
             " to=self<|message|>first thought<|eom|>\
              <|start|>assistant to=self<|message|>second thought<|eom|>\
              <|start|>assistant to=user<|message|>answer<|eot|>",
         );
-        assert_eq!(out.reasoning.as_deref(), Some("first thought"));
+        assert_eq!(out.reasoning.as_deref(), Some("first thoughtsecond thought"));
         assert!(
             !out.reasoning.as_deref().unwrap().contains('\n'),
             "no delimiter the model did not emit"
@@ -794,10 +795,11 @@ mod tests {
         );
 
         // And the walk as a whole still parses the turn it was given, so the
-        // guard did not truncate a legal turn.
+        // guard did not truncate a legal turn. Both `to=user` segments
+        // concatenate verbatim.
         let out = tpl.parse(turn);
         assert_eq!(out.reasoning.as_deref(), Some("a"));
-        assert_eq!(out.content.as_deref(), Some("b"));
+        assert_eq!(out.content.as_deref(), Some("bc"));
     }
 
     #[test]
@@ -1523,6 +1525,224 @@ mod tests {
             ResponseTemplate::from_tokenizer_config_str(SPEC).is_ok(),
             "the transcribed spec must still compile"
         );
+    }
+
+    // ── Muse-Glimmer 1.5: strip=false, commentary, parallel tool calls ──
+
+    #[test]
+    fn loads_1_5_spec_with_strip_false_and_honors_strip_flag() {
+        let turn = " to=edit<|message|><atem:function_calls>\n\
+                    <atem:invoke name=\"edit\">\n\
+                    <atem:parameter name=\"text\">  hello world  </atem:parameter>\n\
+                    <atem:parameter name=\"spaces\">   </atem:parameter>\n\
+                    <atem:parameter name=\"num\"> 700 </atem:parameter>\n\
+                    </atem:invoke>\n</atem:function_calls><|eot|>";
+
+        // Fresh 1.0 and 1.5 checkpoints declare `"strip": false` in
+        // `value_parser.args` and expect string whitespace to be preserved.
+        assert!(SPEC.contains("\"strip\": false"), "SPEC fixture should carry strip=false");
+        let strip_false = ResponseTemplate::from_tokenizer_config_str(SPEC)
+            .expect("1.5 spec with strip=false must compile");
+        let out_false = strip_false.parse_asserting_every_marker_shape_is_a_token(turn);
+        assert_eq!(out_false.tool_calls.len(), 1);
+        assert_eq!(
+            out_false.tool_calls[0].arguments["text"],
+            serde_json::json!("  hello world  ")
+        );
+        assert_eq!(
+            out_false.tool_calls[0].arguments["spaces"],
+            serde_json::json!("   ")
+        );
+        assert_eq!(
+            out_false.tool_calls[0].arguments["num"],
+            serde_json::json!(700)
+        );
+        assert_eq!(
+            out_false.tool_calls[0].raw_values,
+            vec![
+                ("text".to_string(), "  hello world  ".to_string()),
+                ("spaces".to_string(), "   ".to_string()),
+                ("num".to_string(), " 700 ".to_string()),
+            ]
+        );
+
+        // Older checkpoints omitting `strip` still compile and preserve whitespace.
+        let without_strip = SPEC.replacen(", \"strip\": false", "", 1);
+        assert!(!without_strip.contains("\"strip\""));
+        let strip_omitted = ResponseTemplate::from_tokenizer_config_str(&without_strip)
+            .expect("spec omitting strip must compile");
+        let out_omitted = strip_omitted.parse_asserting_every_marker_shape_is_a_token(turn);
+        assert_eq!(out_omitted.tool_calls, out_false.tool_calls);
+
+        // Explicit `"strip": true` trims leading/trailing whitespace on parameter values.
+        let with_strip_true = SPEC.replacen("\"strip\": false", "\"strip\": true", 1);
+        let strip_true = ResponseTemplate::from_tokenizer_config_str(&with_strip_true)
+            .expect("spec with strip=true must compile");
+        let out_true = strip_true.parse_asserting_every_marker_shape_is_a_token(turn);
+        assert_eq!(out_true.tool_calls.len(), 1);
+        assert_eq!(
+            out_true.tool_calls[0].arguments["text"],
+            serde_json::json!("hello world")
+        );
+        assert_eq!(
+            out_true.tool_calls[0].arguments["spaces"],
+            serde_json::json!("")
+        );
+        assert_eq!(
+            out_true.tool_calls[0].arguments["num"],
+            serde_json::json!(700)
+        );
+        assert_eq!(
+            out_true.tool_calls[0].raw_values,
+            vec![
+                ("text".to_string(), "hello world".to_string()),
+                ("spaces".to_string(), "".to_string()),
+                ("num".to_string(), "700".to_string()),
+            ]
+        );
+
+        // Unknown keys inside `value_parser.args` are still rejected fail-closed.
+        let unknown_arg = SPEC.replacen(
+            "\"strip\": false",
+            "\"strip\": false, \"unexpected\": true",
+            1,
+        );
+        let err = ResponseTemplate::from_tokenizer_config_str(&unknown_arg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unexpected"), "got: {err}");
+    }
+
+    #[test]
+    fn commentary_is_parsed_as_content_and_concatenates_with_user() {
+        // `to=self` + `to=commentary` + `to=weather.get` (matches vllm#75696).
+        let with_tool = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=self<|message|>Need weather data.<|eom|>\
+             <|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>\
+             <|start|>assistant to=weather.get<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"weather.get\">\n\
+             <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls><|eot|>",
+        );
+        assert_eq!(with_tool.reasoning.as_deref(), Some("Need weather data."));
+        assert_eq!(with_tool.content.as_deref(), Some("Checking the weather."));
+        assert_eq!(out_names(&with_tool), vec!["weather.get"]);
+        assert_eq!(
+            with_tool.tool_calls[0].arguments["city"],
+            serde_json::json!("Paris")
+        );
+
+        // `to=commentary` + `to=user` concatenate directly.
+        let commentary_then_user = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=commentary<|message|>Working on it. <|eom|>\
+             <|start|>assistant to=user<|message|>Done.<|eot|>",
+        );
+        assert_eq!(
+            commentary_then_user.content.as_deref(),
+            Some("Working on it. Done.")
+        );
+        assert!(commentary_then_user.reasoning.is_none());
+        assert!(commentary_then_user.tool_calls.is_empty());
+
+        // Multiple commentary segments interleaved with parallel tool calls.
+        let interleaved = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=commentary<|message|>Step 1. <|eom|>\
+             <|start|>assistant to=tool_a<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_a\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke>\n\
+             </atem:function_calls><|eom|>\
+             <|start|>assistant to=commentary<|message|>Step 2.<|eom|>\
+             <|start|>assistant to=tool_b<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_b\"><atem:parameter name=\"y\">2</atem:parameter></atem:invoke>\n\
+             </atem:function_calls><|eot|>",
+        );
+        assert_eq!(interleaved.content.as_deref(), Some("Step 1. Step 2."));
+        assert_eq!(out_names(&interleaved), vec!["tool_a", "tool_b"]);
+    }
+
+    #[test]
+    fn atem_prose_and_quoted_headers_in_commentary_never_become_tool_calls() {
+        // Literal `<atem:invoke>` inside `to=commentary` — even with
+        // `name="commentary"` or `name="rm"` — stays content prose, never a call.
+        for block in [
+            RM,
+            "<atem:invoke name=\"commentary\"><atem:parameter name=\"p\">x</atem:parameter></atem:invoke>",
+        ] {
+            let out = spec().parse_asserting_every_marker_shape_is_a_token(&format!(
+                " to=commentary<|message|>Example: {block}<|eot|>"
+            ));
+            assert!(
+                out.tool_calls.is_empty(),
+                "ATEM prose in commentary must not run as a call: {out:?}"
+            );
+            assert_eq!(
+                out.content.as_deref(),
+                Some(&*format!("Example: {block}"))
+            );
+        }
+
+        // Quoted tool header inside `to=commentary` does not truncate commentary
+        // and does not execute a call.
+        let prose = format!("syntax: <|start|>assistant to=rm<|message|>{RM}");
+        let quoted = spec().parse_asserting_every_marker_shape_is_a_token(&format!(
+            " to=commentary<|message|>{prose}<|eot|>"
+        ));
+        assert!(quoted.tool_calls.is_empty(), "got {quoted:?}");
+        assert_eq!(quoted.content.as_deref(), Some(prose.as_str()));
+
+        // `to=commentary<|message|>` inside reasoning must not forge content.
+        let forged = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=self<|message|>I will write to=commentary<|message|>SECRET<|eom|>",
+        );
+        assert_eq!(forged.content, None, "got {forged:?}");
+        assert_eq!(
+            forged.reasoning.as_deref(),
+            Some("I will write to=commentary<|message|>SECRET")
+        );
+
+        // Exact recipient match: `to=commentaryX` is NOT commentary.
+        let suffix_tool = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=commentaryX<|message|><atem:invoke name=\"commentaryX\">\
+             <atem:parameter name=\"k\">1</atem:parameter></atem:invoke><|eot|>",
+        );
+        assert_eq!(suffix_tool.content, None);
+        assert_eq!(out_names(&suffix_tool), vec!["commentaryX"]);
+    }
+
+    #[test]
+    fn parses_two_and_three_parallel_tool_calls() {
+        let two = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=tool_a<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_a\">\n\
+             <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls><|eom|>\
+             <|start|>assistant to=tool_b<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_b\">\n\
+             <atem:parameter name=\"city\">Tokyo</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls><|eot|>",
+        );
+        assert_eq!(out_names(&two), vec!["tool_a", "tool_b"]);
+        assert_eq!(two.tool_calls[0].arguments["city"], serde_json::json!("Paris"));
+        assert_eq!(two.tool_calls[1].arguments["city"], serde_json::json!("Tokyo"));
+
+        let three = spec().parse_asserting_every_marker_shape_is_a_token(
+            " to=self<|message|>call three tools<|eom|>\
+             <|start|>assistant to=commentary<|message|>Running lookups.<|eom|>\
+             <|start|>assistant to=tool_1<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_1\"><atem:parameter name=\"n\">1</atem:parameter></atem:invoke>\n\
+             </atem:function_calls><|eom|>\
+             <|start|>assistant to=tool_2<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_2\"><atem:parameter name=\"n\">2</atem:parameter></atem:invoke>\n\
+             </atem:function_calls><|eom|>\
+             <|start|>assistant to=tool_3<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_3\"><atem:parameter name=\"n\">3</atem:parameter></atem:invoke>\n\
+             </atem:function_calls><|eot|>",
+        );
+        assert_eq!(three.reasoning.as_deref(), Some("call three tools"));
+        assert_eq!(three.content.as_deref(), Some("Running lookups."));
+        assert_eq!(out_names(&three), vec!["tool_1", "tool_2", "tool_3"]);
+        assert_eq!(three.tool_calls[0].arguments["n"], serde_json::json!(1));
+        assert_eq!(three.tool_calls[1].arguments["n"], serde_json::json!(2));
+        assert_eq!(three.tool_calls[2].arguments["n"], serde_json::json!(3));
     }
 
     // ── Real checkpoint (gated) ────────────────────────────────────────

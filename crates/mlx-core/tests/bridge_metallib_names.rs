@@ -294,7 +294,8 @@ fn every_qwen4_kernel_builds_a_pipeline() {
     );
 }
 
-const DFLASH2_ATTENTION_NAMES: i64 = 4;
+// 4 r8 kernels + 4 r16 kernels (`dflash2_attention_{split,reduce}{,_batched}{,_r16}`).
+const DFLASH2_ATTENTION_NAMES: i64 = 8;
 
 #[test]
 fn every_dflash2_attention_kernel_is_in_the_metallib() {

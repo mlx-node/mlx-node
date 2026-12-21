@@ -81,6 +81,7 @@ import {
   sendAnthropicOverloaded,
   sendAnthropicRateLimit,
 } from '../errors.js';
+import { thinkingFor } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import {
   acquireChatModelUse,
@@ -248,12 +249,15 @@ export function applyServerThinking(
   server: ServerThinking | undefined,
   modelFamily?: ChatFamilyId,
   modelDefaultBudget?: number,
+  nativeReasoningEffort?: boolean,
 ): { config: ChatConfig; from: TurnBudgetFrom | undefined } {
   const own = config.thinkingTokenBudget !== undefined;
   if (server === undefined || config.reasoningEffort === 'none') {
     return { config, from: own ? 'request' : undefined };
   }
-  const effortBudget = own ? undefined : defaultThinkingBudgetForEffort(modelFamily, config.reasoningEffort);
+  const effortBudget = own
+    ? undefined
+    : defaultThinkingBudgetForEffort(modelFamily, config.reasoningEffort, { nativeReasoningEffort });
   const serverBudget = server.tokenBudget;
   // Apply the host cap as an upper bound over any operator-configured per-model
   // budget first, then over any family effort default (`AlwaysOnBudgetFromEffort`).
@@ -688,6 +692,24 @@ async function handleStreamingNativeWithAbort(
         // whitespace, so prepending it would double those bytes.
         const prependParked = heldPartial.length > 0 || tagResidual.length > 0;
 
+        // Reasoning delivered only on `done` (never streamed via intermediate
+        // `isReasoning === true` deltas, e.g. native `MuseGlimmerEmitter`) must
+        // still be emitted as a proper Anthropic `thinking` content block when
+        // reasoning output is enabled.
+        const emitDoneOnlyThinking = (): void => {
+          if (!emitReasoning || everEmittedThinking || !event.thinking) return;
+          const thinkingIndex = ensureOpenBlock('thinking');
+          writeSSEEvent(
+            res,
+            'content_block_delta',
+            buildContentBlockDelta(thinkingIndex, {
+              type: 'thinking_delta',
+              thinking: event.thinking,
+            }),
+          );
+          closeOpenBlock();
+        };
+
         if (blockState.open?.kind === 'text') {
           // A text block is currently open from the streamed deltas: append the
           // newly released terminal text (if any), then close the block.
@@ -705,12 +727,18 @@ async function handleStreamingNativeWithAbort(
           }
           closeOpenBlock();
           pendingLeadingWhitespace = '';
+          // Emit done-only thinking after closing the open text block and before
+          // any final `tool_use` blocks so SSE block indices remain monotonic.
+          emitDoneOnlyThinking();
         } else {
-          // No text block currently open (either nothing open or a thinking
-          // block is open). Build the terminal text body (fronted by parked
-          // whitespace only when it precedes released held content), or from
-          // the parked whitespace alone when a stop truncated the turn right
-          // after it.
+          // No text block currently open: emit done-only thinking BEFORE any
+          // terminal text or `tool_use` block to match canonical Anthropic block
+          // order (`thinking` -> `text` -> `tool_use`) and keep the stop-sequence
+          // empty-text gate (`!everEmittedThinking`) exact.
+          emitDoneOnlyThinking();
+          // Build the terminal text body (fronted by parked whitespace only when
+          // it precedes released held content), or from the parked whitespace
+          // alone when a stop truncated the turn right after it.
           const body = terminalVisible
             ? prependParked
               ? pendingLeadingWhitespace + terminalVisible
@@ -1673,13 +1701,44 @@ export async function handleCreateMessage(
     const sessionReg: SessionRegistry = lease.registry;
     // Resolve server/effort thinking budgets against the leased model's
     // canonical family so `AlwaysOnBudgetFromEffort` families (LFM2,
-    // Muse-Glimmer, K2-Horizon) keep their 256-token `low` cap instead of
-    // having the host's 12,000-token safety cap override it.
+    // Muse-Glimmer 1.0, K2-Horizon) keep their 256-token `low` cap instead of
+    // having the host's 12,000-token safety cap override it, while Muse-Glimmer
+    // 1.5 (native `reasoning_effort_map` with `xhigh`) keeps native effort
+    // control without a forced 256-token cap on `low`.
+    const nativeReasoningEffort =
+      lease.modelFamily === 'muse_glimmer' &&
+      (lease.reasoningEfforts?.some((option) => option.value === 'xhigh') ?? false);
+    let effectiveBaseConfig = baseMappedConfig;
+    if (
+      nativeReasoningEffort &&
+      body.extra_body?.reasoning_effort !== undefined &&
+      serverThinking?.levelsFamily?.(body.model) === 'muse_glimmer'
+    ) {
+      const remapped = applyClaudeCodeTitleFastPath(
+        mapAnthropicRequest({ ...body, messages: [], system: undefined }, undefined).config,
+        body,
+      );
+      const level =
+        remapped.reasoningEffort !== undefined
+          ? thinkingFor('muse_glimmer', remapped.reasoningEffort, lease.reasoningEfforts)
+          : null;
+      const { reasoningEffort: _dropEffort, thinkingTokenBudget: _dropBudget, ...preserved } = baseMappedConfig;
+      const nextEffort =
+        level !== null && level.reasoningEffort === undefined && level.thinkingTokenBudget === undefined
+          ? undefined
+          : remapped.reasoningEffort;
+      effectiveBaseConfig = {
+        ...preserved,
+        ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+        ...(remapped.thinkingTokenBudget !== undefined ? { thinkingTokenBudget: remapped.thinkingTokenBudget } : {}),
+      };
+    }
     const thinking = applyServerThinking(
-      baseMappedConfig,
+      effectiveBaseConfig,
       serverThinking,
       lease.modelFamily,
       sessionReg.defaultSamplingConfig?.thinkingTokenBudget,
+      nativeReasoningEffort,
     );
     mappedConfig = applyOutputTokenLimit(thinking.config, sessionReg.outputTokenLimit);
     // Snapshot the monotonic instance id so the in-mutex re-read can detect a

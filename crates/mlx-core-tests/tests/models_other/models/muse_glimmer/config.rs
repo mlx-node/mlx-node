@@ -906,6 +906,120 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parses_1_5_dflash2_and_vision_optional_fields() {
+        let mut root: serde_json::Value =
+            serde_json::from_str(&config_json(&text_config_json(52))).unwrap();
+        root["dflash_config"] = serde_json::json!({
+            "num_hidden_layers": 5,
+            "block_size": 16,
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "sliding_window": 2048,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "target_layer_ids": [1, 13, 25, 37, 49],
+            "mask_token_id": 200095,
+            "is_causal": false,
+            "conv_kernel_size": 4,
+            "conv_group_size": 16,
+            "selector_rank": 64,
+            "selector_top_k": 8,
+            "rope_layout": "half_split"
+        });
+        let vision = root["vision_config"].as_object_mut().unwrap();
+        vision.insert("use_ij_pos_encoding".to_string(), serde_json::json!(true));
+        vision.insert("video_compression_ratio".to_string(), serde_json::json!(2));
+        vision.insert(
+            "layer_types".to_string(),
+            serde_json::json!(["full_attention"]),
+        );
+        vision.insert(
+            "max_position_embeddings".to_string(),
+            serde_json::json!(8192),
+        );
+        vision.insert(
+            "rope_parameters".to_string(),
+            serde_json::json!({"rope_theta": 10000.0}),
+        );
+        vision.insert("hidden_act".to_string(), serde_json::json!("gelu_pytorch_tanh"));
+
+        let cfg = MuseGlimmerConfig::from_json_str(&root.to_string()).unwrap();
+        let dflash = cfg.dflash_config.as_ref().expect("dflash_config parsed");
+        assert!(dflash.is_dflash2());
+        assert_eq!(dflash.conv_kernel_size, Some(4));
+        assert_eq!(dflash.conv_group_size, Some(16));
+        assert_eq!(dflash.selector_rank, Some(64));
+        assert_eq!(dflash.selector_top_k, Some(8));
+        assert_eq!(dflash.rope_layout.as_deref(), Some("half_split"));
+
+        assert_eq!(cfg.vision_config.use_ij_pos_encoding, Some(true));
+        assert_eq!(cfg.vision_config.video_compression_ratio, Some(2));
+        assert_eq!(
+            cfg.vision_config.layer_types.as_deref(),
+            Some(&["full_attention".to_string()][..])
+        );
+        assert_eq!(cfg.vision_config.max_position_embeddings, Some(8192));
+        assert!(cfg.vision_config.rope_parameters.is_some());
+        assert_eq!(
+            cfg.vision_config.hidden_act.as_deref(),
+            Some("gelu_pytorch_tanh")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_1_5_dflash2_fields_and_distinguishes_legacy_dflash() {
+        let base_dflash = serde_json::json!({
+            "num_hidden_layers": 5,
+            "block_size": 16,
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "sliding_window": 2048,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "target_layer_ids": [1, 13, 25, 37, 49],
+            "mask_token_id": 200095,
+            "is_causal": false
+        });
+        let mut legacy_root: serde_json::Value =
+            serde_json::from_str(&config_json(&text_config_json(52))).unwrap();
+        legacy_root["dflash_config"] = base_dflash.clone();
+        let legacy_cfg = MuseGlimmerConfig::from_json_str(&legacy_root.to_string()).unwrap();
+        assert!(
+            !legacy_cfg.dflash_config.as_ref().unwrap().is_dflash2(),
+            "legacy 1.0 dflash_config without 1.5 keys must not report is_dflash2"
+        );
+
+        for (field, value, expected_substr) in [
+            ("conv_kernel_size", serde_json::json!(0), "must be non-zero"),
+            ("conv_group_size", serde_json::json!(7), "must divide"),
+            ("selector_rank", serde_json::json!(0), "must be non-zero"),
+            ("selector_top_k", serde_json::json!(0), "must be non-zero"),
+            ("rope_layout", serde_json::json!("bogus"), "rope_layout"),
+        ] {
+            let mut bad_root: serde_json::Value =
+                serde_json::from_str(&config_json(&text_config_json(52))).unwrap();
+            let mut df = base_dflash.clone();
+            df[field] = value;
+            bad_root["dflash_config"] = df;
+            let err = MuseGlimmerConfig::from_json_str(&bad_root.to_string())
+                .expect_err(&format!("dflash_config.{field} must fail validation"))
+                .to_string();
+            assert!(
+                err.contains(expected_substr),
+                "dflash_config.{field} error did not mention {expected_substr:?}: {err}"
+            );
+        }
+    }
+
     // ── Real checkpoint (gated) ────────────────────────────────────────
 
     /// Every value in the tests above is a hand transcription of the reference

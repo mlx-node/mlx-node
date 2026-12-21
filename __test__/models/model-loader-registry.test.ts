@@ -226,7 +226,7 @@ describe('declarative model loader registry', () => {
   it('rejects draftModelPath for families without external draft support', async () => {
     await writeConfig({ model_type: 'qwen3' });
     await expect(loadModel(tempDir, { draftModelPath: '/tmp/draft' })).rejects.toThrow(
-      `draftModelPath (speculative-decoding draft) is only supported by gemma4, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2 models; ${tempDir} has model_type "qwen3"`,
+      `draftModelPath (speculative-decoding draft) is only supported by gemma4, muse_glimmer, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2 models; ${tempDir} has model_type "qwen3"`,
     );
   });
 
@@ -273,7 +273,7 @@ describe('declarative model loader registry', () => {
     const loadSpy = vi.spyOn(MuseGlimmerModel, 'load').mockResolvedValue(loadedModel as never);
 
     await expect(loadModel(tempDir)).resolves.toBe(loadedModel);
-    expect(loadSpy).toHaveBeenCalledWith(tempDir);
+    expect(loadSpy).toHaveBeenCalledWith(tempDir, null);
   });
 
   it('forwards draftModelPath and load options through the Hy4-flash family descriptor', async () => {
@@ -500,7 +500,7 @@ describe('declarative model loader registry', () => {
     });
 
     await expect(loadModel(paramsOnlyDir, { draftModelPath: '/tmp/draft' })).rejects.toThrow(
-      `draftModelPath (speculative-decoding draft) is only supported by gemma4, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2 models; ${paramsOnlyDir} has model_type "nemochonk"`,
+      `draftModelPath (speculative-decoding draft) is only supported by gemma4, muse_glimmer, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2 models; ${paramsOnlyDir} has model_type "nemochonk"`,
     );
 
     const nonNemochonkParamsDir = join(tempDir, 'generic-params-only');

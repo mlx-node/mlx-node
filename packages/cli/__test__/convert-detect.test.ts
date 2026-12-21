@@ -91,6 +91,7 @@ describe('CONVERT_DETECT row semantics', () => {
     ['lfm2', 'lfm2'],
     ['openai_privacy_filter', 'privacy-filter'],
     ['muse_glimmer', 'muse_glimmer'],
+    ['muse_glimmer_text', 'muse_glimmer'],
     ['nemotron_h', 'nemotron_h'],
     ['k2_horizon', 'k2_horizon'],
     ['qwen3_moe', 'qwen3_moe'],
@@ -106,6 +107,7 @@ describe('CONVERT_DETECT row semantics', () => {
     ['Qwen3MoeForCausalLM', 'qwen3_moe'],
     ['FishAtdForConditionalGeneration', 'fish_atd'],
     ['FishOmniModel', 'fish_omni'],
+    ['MuseGlimmerForConditionalGeneration', 'muse_glimmer'],
   ])("detects an architecture-only config with '%s' as '%s' (array and scalar)", (architecture, out) => {
     expect(detectConvertModelType({ architectures: [architecture] })).toBe(out);
     expect(detectConvertModelType({ architectures: architecture })).toBe(out);

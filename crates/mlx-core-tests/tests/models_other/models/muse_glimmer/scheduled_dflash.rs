@@ -143,4 +143,88 @@ mod tests {
             20
         );
     }
+
+    #[test]
+    fn dflash2_enables_multi_lane_adaptive_device_verify_and_restores_window() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use mlx_core::engine::cmd::ChatCmd;
+        use mlx_core::engine::types::ChatConfig;
+        use mlx_core::models::muse_glimmer::dflash2::load_muse_dflash2_from_dir;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_dflash2_inner;
+        use mlx_core::models::qwen3_5::dflash2::write_test_checkpoint;
+
+        let Some(mut inner) = seeded_dflash2_inner(1907) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-muse-dflash2-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 63,
+                "selector_rank": 64,
+                "selector_top_k": 4,
+                "target_layer_ids": [0, 2]
+            },
+            "head_dim": 64,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 256,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "num_target_layers": 4,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+            "sliding_window": 16,
+            "vocab_size": 64
+        });
+        write_test_checkpoint(&dir, &json).unwrap();
+        let (draft, bytes) = load_muse_dflash2_from_dir(&dir, &inner.config).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bytes > 0);
+        inner.attach_dflash2_for_test(draft);
+
+        // Multi-lane default-on DFlash2 scheduling invariants (no flat-lane trap,
+        // no exclusive-barrier double-gate, device + greedy verify enabled).
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let cmd = ChatCmd::SessionStart {
+            messages: Vec::new(),
+            config: ChatConfig::default(),
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!inner.requires_flat_lane(&cmd));
+        assert!(inner.supports_scheduled_speculation());
+        assert!(inner.supports_adaptive_scheduled_speculation());
+        assert!(inner.supports_device_scheduled_verify());
+        assert!(inner.supports_greedy_scheduled_verify());
+
+        // Turn 2+ / prefix-hit window restore: position > 0 restores DFlash2 context
+        // from `restored_draft_windows` instead of dropping to AR!
+        let seq = 88u32;
+        {
+            let coord = &mut inner.paged.as_mut().unwrap().coordinator;
+            coord.reset_scheduled_request(seq).unwrap();
+            coord
+                .record_tokens_all(seq, &[1, 2, 3, 4, 5, 6, 7, 8])
+                .unwrap();
+        }
+        inner.seed_restored_draft_window_for_test(seq, 8, 0).unwrap();
+        assert!(
+            inner.begin_scheduled_dflash(seq, 8).unwrap(),
+            "begin_scheduled_dflash at position > 0 must restore from restored_draft_windows"
+        );
+        assert!(inner.has_scheduled_dflash_state(seq));
+        assert_eq!(inner.scheduled_dflash_context_len(seq), Some(8));
+    }
 }

@@ -82,7 +82,11 @@ export const CONVERT_DETECT: readonly ConvertDetectRow[] = [
   },
   { rawModelTypes: ['lfm2_moe', 'lfm2'] },
   { rawModelTypes: ['openai_privacy_filter'], out: 'privacy-filter' },
-  { rawModelTypes: ['muse_glimmer'] },
+  {
+    rawModelTypes: ['muse_glimmer', 'muse_glimmer_text'],
+    architecture: 'MuseGlimmerForConditionalGeneration',
+    out: 'muse_glimmer',
+  },
   // The architecture row is FIRST in this table (the architecture is
   // authoritative); these rows cover checkpoints that declare the plain
   // model_type.

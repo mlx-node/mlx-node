@@ -23,6 +23,9 @@ import {
   isHy4Dfly2DraftDirectory,
   isInkling2DSparkGguf,
   isInkling2MtpSafetensors,
+  MUSE_GLIMMER_15_ASSISTANT,
+  MUSE_GLIMMER_15_INT4_ASSISTANT,
+  MUSE_GLIMMER_15_NVFP4_ASSISTANT,
   QWEN38_FLASH_NEXT_DFLASH2,
   QWEN4_35B_DFLASH2,
 } from '../src/draft-companion.js';
@@ -1409,5 +1412,104 @@ describe('Qwen4-35B-A3B (qwen4_exp) DFlash2 companion discovery', () => {
     if (!existsSync(realShard) || !isDFlash2Companion(realDraft)) return;
     expect(findDFlash2Draft(realShard, 'qwen4_exp')).toBe(realDraft);
     expect(findDFlash2Draft(realShard, 'qwen4_exp', modelsRoot)).toBe(realDraft);
+  });
+});
+
+describe('Muse-Glimmer 1.5 -assistant companion discovery and sharded DFlash2 support', () => {
+  let root: string;
+  let modelsStore: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'mlx-muse15-draft-'));
+    modelsStore = join(root, 'models');
+    mkdirSync(modelsStore, { recursive: true });
+  });
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  function writeShardedDFlash2(
+    path: string,
+    shards: Record<string, string> = {
+      'model-00001-of-00002.safetensors': 's1',
+      'model-00002-of-00002.safetensors': 's2',
+    },
+  ): void {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+    const weightMap: Record<string, string> = {};
+    let idx = 0;
+    for (const [fileName, contents] of Object.entries(shards)) {
+      weightMap[`layers.${idx++}.weight`] = fileName;
+      writeFileSync(join(path, fileName), contents);
+    }
+    writeFileSync(join(path, 'model.safetensors.index.json'), JSON.stringify({ weight_map: weightMap }));
+  }
+
+  it('accepts sharded model.safetensors.index.json companions in isDFlash2Companion and rejects incomplete or unsafe indices', () => {
+    const sharded = join(modelsStore, 'sharded-draft');
+    writeShardedDFlash2(sharded);
+    expect(isDFlash2Companion(sharded)).toBe(true);
+    expect(isDraftCompanion(sharded, 'muse_glimmer')).toBe(true);
+    expect(isDraftCompanion(sharded, 'qwen3_5')).toBe(true);
+
+    // Removing one referenced shard marks it incomplete.
+    rmSync(join(sharded, 'model-00002-of-00002.safetensors'));
+    expect(isDFlash2Companion(sharded)).toBe(false);
+
+    // Empty shard fails completeness.
+    writeFileSync(join(sharded, 'model-00002-of-00002.safetensors'), '');
+    expect(isDFlash2Companion(sharded)).toBe(false);
+
+    // Path traversal in weight_map is rejected even if target file exists.
+    const escapeFile = join(modelsStore, 'outside.safetensors');
+    writeFileSync(escapeFile, 'secret');
+    writeFileSync(
+      join(sharded, 'model.safetensors.index.json'),
+      JSON.stringify({ weight_map: { w: '../outside.safetensors' } }),
+    );
+    expect(isDFlash2Companion(sharded)).toBe(false);
+
+    // Corrupt index JSON is rejected.
+    writeFileSync(join(sharded, 'model.safetensors.index.json'), '{bad json');
+    expect(isDFlash2Companion(sharded)).toBe(false);
+  });
+
+  it('pairs Muse-Glimmer-1.5-30B, -INT4, and -NVFP4 with their matched -assistant companions and draft/ subdir', () => {
+    const baseTarget = join(modelsStore, 'Muse-Glimmer-1.5-30B');
+    const int4Target = join(modelsStore, 'Muse-Glimmer-1.5-30B-INT4');
+    const nvfp4Target = join(modelsStore, 'Muse-Glimmer-1.5-30B-NVFP4');
+    const v1Target = join(modelsStore, 'Muse-Glimmer-30B');
+    const int4Gguf = join(modelsStore, 'muse-glimmer-1.5-30b-gguf', 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
+    for (const dir of [baseTarget, int4Target, nvfp4Target, v1Target, join(modelsStore, 'muse-glimmer-1.5-30b-gguf')]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }));
+    }
+
+    expect(draftCompanionForModel(baseTarget, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_ASSISTANT);
+    expect(draftCompanionForModel(int4Target, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_INT4_ASSISTANT);
+    expect(draftCompanionForModel(nvfp4Target, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_NVFP4_ASSISTANT);
+    expect(draftCompanionForModel(int4Gguf, 'muse_glimmer')).toBe(MUSE_GLIMMER_15_INT4_ASSISTANT);
+    // Muse-Glimmer 1.0, wrong family, and -assistant directories themselves never pair.
+    expect(draftCompanionForModel(v1Target, 'muse_glimmer')).toBeUndefined();
+    expect(draftCompanionForModel(baseTarget, 'qwen3_5')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'Muse-Glimmer-1.5-30B-assistant'), 'muse_glimmer')).toBeUndefined();
+
+    const baseDraft = join(modelsStore, 'Muse-Glimmer-1.5-30B-assistant');
+    const int4Draft = join(modelsStore, 'Muse-Glimmer-1.5-30B-INT4-assistant');
+    const nvfp4Draft = join(modelsStore, 'Muse-Glimmer-1.5-30B-NVFP4-assistant');
+    writeShardedDFlash2(baseDraft);
+    writeShardedDFlash2(int4Draft);
+    writeShardedDFlash2(nvfp4Draft);
+
+    expect(findDFlash2Draft(baseTarget, 'muse_glimmer', modelsStore)).toBe(baseDraft);
+    expect(findDFlash2Draft(int4Target, 'muse_glimmer', modelsStore)).toBe(int4Draft);
+    expect(findDFlash2Draft(nvfp4Target, 'muse_glimmer', modelsStore)).toBe(nvfp4Draft);
+    expect(findDFlash2Draft(int4Gguf, 'muse_glimmer', modelsStore)).toBe(int4Draft);
+    expect(findDFlash2Draft(v1Target, 'muse_glimmer', modelsStore)).toBeUndefined();
+
+    // Colocated <modelDir>/draft/ overrides sibling -assistant companion.
+    const embedded = join(baseTarget, 'draft');
+    writeShardedDFlash2(embedded);
+    expect(findDFlash2Draft(baseTarget, 'muse_glimmer', modelsStore)).toBe(embedded);
   });
 });

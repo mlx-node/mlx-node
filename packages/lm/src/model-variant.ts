@@ -37,6 +37,8 @@ const FLOAT_TAGS: ReadonlyMap<string, string> = new Map([
   ['FP32', 'F32'],
   ['FP8', 'FP8'],
   ['FP8_E4M3', 'FP8'],
+  ['INT4', 'INT4'],
+  ['INT4-Q4_K', 'INT4-Q4_K'],
   ['MXFP4', 'MXFP4'],
   ['MXFP8', 'MXFP8'],
   ['NVFP4', 'NVFP4'],
@@ -52,6 +54,7 @@ const COMPOUND_TAGS: ReadonlyArray<readonly [readonly string[], string]> = [
   [['SPARK', '4BIT'], 'SPARK-4Bit'],
   [['NVFP4', 'MXFP8'], 'NVFP4-MXFP8'],
   [['MXFP8', 'NVFP4'], 'MXFP8-NVFP4'],
+  [['INT4', 'Q4_K'], 'INT4-Q4_K'],
 ];
 const DTYPE_TAGS: ReadonlySet<string> = new Set(['BF16', 'F16', 'F32']);
 const TAG_FAMILIES: ReadonlyArray<readonly [string, readonly string[]]> = [
@@ -264,6 +267,33 @@ function classOf(block: Record<string, unknown>, top: boolean): QuantClass | und
   return { bits: block.bits, mode, top };
 }
 
+function modeloptMixedPrecisionLabel(foreign: Record<string, unknown>): string | undefined {
+  const algos = new Set<string>();
+  if (isRecord(foreign.quantized_layers)) {
+    for (const layerCfg of Object.values(foreign.quantized_layers)) {
+      if (!isRecord(layerCfg)) continue;
+      if (typeof layerCfg.quant_algo === 'string' && layerCfg.quant_algo !== '') {
+        algos.add(modeWord(layerCfg.quant_algo));
+      }
+    }
+  }
+  if (algos.size === 0 && isRecord(foreign.config_groups)) {
+    for (const group of Object.values(foreign.config_groups)) {
+      if (!isRecord(group) || !isRecord(group.weights)) continue;
+      const { type, num_bits } = group.weights;
+      if (type === 'float' && num_bits === 4) algos.add('NVFP4');
+      else if (type === 'float' && num_bits === 8) algos.add('FP8');
+      else if (type === 'int' && num_bits === 4) algos.add('INT4');
+      else if (type === 'int' && num_bits === 8) algos.add('INT8');
+    }
+  }
+  if (algos.size === 0) return undefined;
+  for (const preferred of ['NVFP4', 'MXFP4', 'INT4', 'MXFP8', 'FP8', 'INT8']) {
+    if (algos.has(preferred)) return preferred;
+  }
+  return [...algos].sort()[0];
+}
+
 /**
  * The build label a `config.json` quantization block states. The top level covers every layer the per-layer entries do
  * not list. A class that is not affine wins, the one with the fewest bits (the top level's on a tie, then by name);
@@ -295,11 +325,18 @@ export function configQuantLabel(config: unknown): string | undefined {
     }
     return low === high ? `${low}-bit` : `${low}–${high}-bit`;
   }
-  const foreign = config.quantization_config;
+  const foreign = isRecord(config.quantization_config)
+    ? config.quantization_config
+    : isRecord(config.text_config) && isRecord(config.text_config.quantization_config)
+      ? config.text_config.quantization_config
+      : undefined;
   if (!isRecord(foreign)) return undefined;
   if (foreign.quant_method === 'gemma' && typeof foreign.num_bits === 'number') return `${foreign.num_bits}-bit`;
+  if (foreign.quant_method === 'fractional_q4') return 'INT4';
   if (foreign.quant_method === 'compressed-tensors' && foreign.format === 'float-quantized') return 'FP8';
   if (foreign.quant_method === 'modelopt' && typeof foreign.quant_algo === 'string' && foreign.quant_algo !== '') {
+    const algo = foreign.quant_algo.toUpperCase();
+    if (algo === 'MIXED_PRECISION') return modeloptMixedPrecisionLabel(foreign);
     return modeWord(foreign.quant_algo);
   }
   return undefined;

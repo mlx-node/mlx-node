@@ -3,7 +3,7 @@ mod tests {
     use mlx_core::models::muse_glimmer::persistence::test_hooks::{
         canonicalize_target_weights, draft_params, load_dflash_is_some, load_lm_head,
         load_target_weights, muse_projection_quant, primary_safetensor_is_mlx, quant_lookup_prefix,
-        requires_row_exact_decode_projections,
+        requires_row_exact_decode_projections, row_exact_decode_projections_from_env,
     };
     use mlx_core::models::quant_dispatch::{PerLayerMode, PerLayerQuant};
     use mlx_core::utils::safetensors::save_safetensors;
@@ -473,5 +473,139 @@ mod tests {
         );
         source.release_lease();
         std::fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn row_exact_decode_projections_defaults_off_and_honors_env_toggle() {
+        assert!(!row_exact_decode_projections_from_env(None));
+        assert!(!row_exact_decode_projections_from_env(Some("")));
+        assert!(!row_exact_decode_projections_from_env(Some("0")));
+        assert!(!row_exact_decode_projections_from_env(Some("false")));
+        assert!(row_exact_decode_projections_from_env(Some("1")));
+        assert!(row_exact_decode_projections_from_env(Some("true")));
+        assert!(row_exact_decode_projections_from_env(Some("ON")));
+        assert!(row_exact_decode_projections_from_env(Some("yes")));
+    }
+
+    #[test]
+    fn muse_1_5_qat_config_detectors_match_fractional_q4_and_modelopt_nvfp4() {
+        use mlx_core::models::quant_dispatch::{
+            is_fractional_q4_config, is_modelopt_nvfp4_config,
+        };
+
+        let fq4 = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "quantization_config": { "quant_method": "fractional_q4" }
+        });
+        assert!(is_fractional_q4_config(&fq4));
+        assert!(!is_modelopt_nvfp4_config(&fq4));
+
+        let nvfp4 = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION"
+            }
+        });
+        assert!(is_modelopt_nvfp4_config(&nvfp4));
+        assert!(!is_fractional_q4_config(&nvfp4));
+
+        let bf16 = serde_json::json!({ "model_type": "muse_glimmer" });
+        assert!(!is_fractional_q4_config(&bf16));
+        assert!(!is_modelopt_nvfp4_config(&bf16));
+    }
+
+    #[test]
+    fn expand_symmetric_affine_biases_distinguishes_scoped_target_q4k_from_bare_draft_affine() {
+        use mlx_core::engine::persistence::expand_symmetric_affine_biases;
+
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "muse_glimmer_sym_bias_scope_{}_{}",
+            std::process::id(),
+            id
+        ));
+        std::fs::create_dir_all(&dir).expect("create model directory");
+
+        // Companion GGUF config layout: Q4_K Muse-Glimmer target overrides are scoped
+        // one wrapper deeper (`language_model.model.language_model.layers.4.*`) while the
+        // Q8_0 DFlash2 draft overrides live at `language_model.model.layers.4.*` with
+        // `symmetric_zero_point: 128`.
+        let config = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "quantization": {
+                "bits": 4,
+                "group_size": 32,
+                "mode": "q4k",
+                "language_model.model.language_model.layers.4.self_attn.q_proj": {
+                    "bits": 4,
+                    "group_size": 32,
+                    "mode": "q4k"
+                },
+                "language_model.model.layers.4.self_attn.q_proj": {
+                    "bits": 8,
+                    "group_size": 32,
+                    "mode": "affine",
+                    "symmetric_zero_point": 128
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&config).expect("serialize config"),
+        )
+        .expect("write config.json");
+
+        let mut params = HashMap::from([
+            // Scoped Q4_K target projection (already stores `.biases`).
+            (
+                "language_model.model.language_model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.5, 1.0], &[2]).expect("target scales"),
+            ),
+            (
+                "language_model.model.language_model.layers.4.self_attn.q_proj.biases".to_string(),
+                MxArray::from_float32(&[-3.5, -7.25], &[2]).expect("target biases"),
+            ),
+            // Runtime-canonicalized target projection (`model.language_model.layers.4.*`)
+            // also maps to the same scoped override and must not be shadowed by the bare draft.
+            (
+                "model.language_model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.25, 0.75], &[2]).expect("canon target scales"),
+            ),
+            (
+                "model.language_model.layers.4.self_attn.q_proj.biases".to_string(),
+                MxArray::from_float32(&[-1.5, -2.5], &[2]).expect("canon target biases"),
+            ),
+            // Bare Q8_0 DFlash2 draft projection (no stored `.biases`; must synthesize `-128 * scales`).
+            (
+                "layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.5, 2.0], &[2]).expect("draft scales"),
+            ),
+        ]);
+
+        let expanded = expand_symmetric_affine_biases(&dir, &mut params)
+            .expect("scoped Q4_K target with stored .biases must coexist with bare symmetric draft");
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(
+            expanded, 1,
+            "only the bare draft projection should synthesize symmetric affine .biases"
+        );
+        let target_biases = params
+            ["language_model.model.language_model.layers.4.self_attn.q_proj.biases"]
+            .to_float32()
+            .expect("read target biases");
+        assert_eq!(target_biases.as_ref(), &[-3.5, -7.25]);
+        let canon_target_biases = params["model.language_model.layers.4.self_attn.q_proj.biases"]
+            .to_float32()
+            .expect("read canonical target biases");
+        assert_eq!(canon_target_biases.as_ref(), &[-1.5, -2.5]);
+
+        let draft_biases = params
+            .get("layers.4.self_attn.q_proj.biases")
+            .expect("draft .biases must be synthesized")
+            .to_float32()
+            .expect("read draft biases");
+        assert_eq!(draft_biases.as_ref(), &[-64.0, -256.0]);
     }
 }

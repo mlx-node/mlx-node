@@ -468,7 +468,10 @@ export class ModelRegistry {
       const modelFamily = opts?.identity?.modelType ?? modelTypeFromInstance(model);
       const chatFamily = modelFamily !== undefined ? chatFamilyIdFor(modelFamily) : undefined;
       const chatTemplate =
-        chatFamily === 'qwen3_5' || chatFamily === 'qwen3_5_moe' || chatFamily === 'qwen4_exp'
+        chatFamily === 'qwen3_5' ||
+        chatFamily === 'qwen3_5_moe' ||
+        chatFamily === 'qwen4_exp' ||
+        chatFamily === 'muse_glimmer'
           ? readChatTemplateForModel(model)
           : undefined;
       const reasoningEfforts =
@@ -740,10 +743,14 @@ export class ModelRegistry {
    * (not the friendly name) because the name can be hot-swapped
    * while the lease is held.
    */
-  acquireDispatchLease(
-    name: string,
-  ):
-    | { model: ServableModel; registry: SessionRegistry; instanceId: number; modelFamily: ChatFamilyId | undefined }
+  acquireDispatchLease(name: string):
+    | {
+        model: ServableModel;
+        registry: SessionRegistry;
+        instanceId: number;
+        modelFamily: ChatFamilyId | undefined;
+        reasoningEfforts: readonly ReasoningEffortOption[] | undefined;
+      }
     | undefined {
     const entry = this.models.get(name);
     if (!entry) return undefined;
@@ -757,6 +764,7 @@ export class ModelRegistry {
       registry: binding.registry,
       instanceId,
       modelFamily: binding.chatFamily,
+      reasoningEfforts: binding.reasoningEfforts,
     };
   }
 

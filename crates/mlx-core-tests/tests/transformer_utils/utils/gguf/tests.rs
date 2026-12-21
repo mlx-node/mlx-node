@@ -4812,6 +4812,99 @@ fn muse_glimmer_dflash_mapping_matches_runtime_namespace() {
 }
 
 #[test]
+fn muse_glimmer_dflash2_gguf_maps_selector_quant_groups_and_sets_half_split_rope() {
+    let metadata = muse_glimmer_dflash_metadata();
+    let cases = [
+        (
+            "selector_predecessor.weight",
+            "candidate_selector.predecessor_codebook",
+        ),
+        (
+            "selector_predecessor.scales",
+            "candidate_selector.predecessor_codebook.scales",
+        ),
+        (
+            "selector_predecessor.biases",
+            "candidate_selector.predecessor_codebook.biases",
+        ),
+        (
+            "selector_successor.weight",
+            "candidate_selector.successor_codebook",
+        ),
+        (
+            "selector_successor.scales",
+            "candidate_selector.successor_codebook.scales",
+        ),
+        (
+            "selector_successor.biases",
+            "candidate_selector.successor_codebook.biases",
+        ),
+        (
+            "selector_hidden.weight",
+            "candidate_selector.hidden_projection.weight",
+        ),
+        (
+            "selector_hidden.scales",
+            "candidate_selector.hidden_projection.scales",
+        ),
+        (
+            "selector_hidden.biases",
+            "candidate_selector.hidden_projection.biases",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            gguf_name_to_hf_for_metadata(source, &metadata).as_deref(),
+            Some(expected),
+            "DFlash2 selector mapping mismatch for {source}"
+        );
+    }
+
+    // Muse-Glimmer 1.5 DFlash2 GGUF must set `dflash_config.rope_layout == "half_split"`.
+    let mut dflash2_meta = complete_muse_glimmer_dflash_metadata();
+    dflash2_meta.insert("dflash.conv_kernel_size".to_string(), GgufMetaValue::Uint32(2));
+    dflash2_meta.insert("dflash.conv_group_size".to_string(), GgufMetaValue::Uint32(16));
+    dflash2_meta.insert("dflash.selector_rank".to_string(), GgufMetaValue::Uint32(64));
+    dflash2_meta.insert("dflash.selector_top_k".to_string(), GgufMetaValue::Uint32(4));
+
+    let dflash2_gguf = GgufFile {
+        version: GGUF_VERSION_3,
+        tensor_count: 0,
+        metadata: dflash2_meta,
+        tensors: Vec::new(),
+        alignment: GGUF_DEFAULT_ALIGNMENT,
+        data_offset: 0,
+    };
+    let dflash2_cfg = muse_dflash_config_value(&dflash2_gguf)
+        .expect("Muse-Glimmer 1.5 DFlash2 GGUF config must parse");
+    assert_eq!(
+        dflash2_cfg["rope_layout"],
+        serde_json::json!("half_split"),
+        "Muse-Glimmer 1.5 DFlash2 GGUF must declare half_split RoPE layout"
+    );
+    assert_eq!(dflash2_cfg["conv_kernel_size"], serde_json::json!(2));
+    assert_eq!(dflash2_cfg["conv_group_size"], serde_json::json!(16));
+    assert_eq!(dflash2_cfg["selector_rank"], serde_json::json!(64));
+    assert_eq!(dflash2_cfg["selector_top_k"], serde_json::json!(4));
+
+    // Legacy 1.0 DFlash GGUF (without DFlash2 metadata) must not fabricate `rope_layout`.
+    let dflash1_gguf = GgufFile {
+        version: GGUF_VERSION_3,
+        tensor_count: 0,
+        metadata: complete_muse_glimmer_dflash_metadata(),
+        tensors: Vec::new(),
+        alignment: GGUF_DEFAULT_ALIGNMENT,
+        data_offset: 0,
+    };
+    let dflash1_cfg = muse_dflash_config_value(&dflash1_gguf)
+        .expect("Muse-Glimmer 1.0 DFlash GGUF config must parse");
+    assert!(
+        dflash1_cfg.get("rope_layout").is_none(),
+        "legacy 1.0 DFlash GGUF should not inject DFlash2 rope_layout"
+    );
+}
+
+#[test]
 fn floating_point_dflash_still_writes_runtime_metadata() {
     let tensors = complete_muse_glimmer_dflash_tensors();
     let gguf = GgufFile {
@@ -4905,6 +4998,11 @@ fn dflash_descriptor_inventory_matches_runtime_geometry() {
         target_layers: vec![0, 7, 15],
         mask_token_id: 201_818,
         causal: false,
+        conv_kernel_size: None,
+        conv_group_size: None,
+        selector_rank: None,
+        selector_top_k: None,
+        rope_layout: None,
     };
     let gguf_with = |tensors: Vec<GgufTensorInfo>| GgufFile {
         version: GGUF_VERSION_3,

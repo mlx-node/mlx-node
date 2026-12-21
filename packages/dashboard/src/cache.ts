@@ -9,19 +9,20 @@
  * with `MLX_COLD_CACHE_DIR` set the tier lives in that directory's
  * `mlx-paged-v1` managed child (crates/mlx-core/src/cold_tier.rs).
  *
- * Two canonical object shapes are counted and removed, matching
- * `object_file_name` in cold_cache.rs: KV blocks
- * (`<64-hex-sha256>.safetensors`) and state sidecars
+ * Three canonical object shapes are counted and removed, matching
+ * `object_file_name` and segmented storage in cold_cache.rs: per-object KV
+ * blocks (`<64-hex-sha256>.safetensors`), coalesced KV segments
+ * (`seg-<16-hex>.coldseg`), and state sidecars
  * (`<64-hex-sha256>.<group>.safetensors`, group ∈ `conv_state`,
- * `sliding_window`, `dflash2_state`). Both consume the same quota, so both are counted in
- * `totalBytes` and both are removed by clear/evict — a sidecar left behind
- * would sit outside every quota view forever. They are reported separately so
- * "N blocks" stays a block count.
+ * `sliding_window`, `dflash2_state`, `hybrid_draft`). All consume the same
+ * quota, so all are counted in `totalBytes` and removed by clear/evict — a
+ * segment or sidecar left behind would sit outside every quota view forever.
+ * Sidecars are reported separately so "N blocks" tracks KV objects.
  *
- * The hardened tier also leaves writer temp files
- * (`.{64-hex}.{pid}.{tick}.tmp`) and quarantined obstructions
- * (`.blocked.<name>.{pid}.{tick}`) beside the objects; those, and any other
- * foreign file, are never touched.
+ * The hardened tier also leaves lock files (`lock`), writer temp files
+ * (`.{64-hex}.{pid}.{tick}.tmp`, `.seg-{16-hex}.{pid}.{nonce}.tmp`) and
+ * quarantined obstructions (`.blocked.<name>.{pid}.{tick}`) beside the
+ * objects; those, and any other foreign file, are never touched.
  */
 
 import {
@@ -104,13 +105,13 @@ export interface ColdCacheDiskInfo {
   root: string;
   /** Whether `root` exists and is a directory. */
   exists: boolean;
-  /** Number of canonical `<64-hex>.safetensors` KV blocks. */
+  /** Number of canonical KV objects (`<64-hex>.safetensors` blocks and `seg-<16-hex>.coldseg` segments). */
   entryCount: number;
   /** Number of canonical `<64-hex>.<group>.safetensors` state sidecars. */
   sidecarCount: number;
-  /** Sum of ALL cold-object sizes (blocks + sidecars) — what the quota sees. */
+  /** Sum of ALL cold-object sizes (blocks + segments + sidecars) — what the quota sees. */
   totalBytes: number;
-  /** Sidecar share of `totalBytes`; block bytes are `totalBytes - sidecarBytes`. */
+  /** Sidecar share of `totalBytes`; KV block/segment bytes are `totalBytes - sidecarBytes`. */
   sidecarBytes: number;
   /** `min(0.10 * fsCapacity, 100 GiB)` from `statfsSync(root)`; 0 when missing. */
   quotaBytes: number;
@@ -288,7 +289,7 @@ export function scanColdCache(root: string = defaultColdCacheDir()): ColdCacheDi
     };
   }
 
-  const blocks = listBlocks(root);
+  const blocks = listBlocks(root, true);
   const now = Date.now();
   let totalBytes = 0;
   let sidecarCount = 0;
@@ -939,16 +940,17 @@ export function scanStateTiersBatch(
 }
 
 /**
- * Remove every canonical cold object under `root` — blocks and sidecars alike,
- * since a sidecar whose blocks are gone is unusable and would only occupy
- * quota — leaving quarantine, writer-temp, and any foreign file untouched.
- * Only files actually unlinked are counted, so a concurrent removal never
- * inflates the totals. A missing root is a no-op.
+ * Remove every canonical cold object under `root` — per-object KV blocks,
+ * coalesced `.coldseg` KV segments, and sidecars alike, since a sidecar whose
+ * blocks are gone is unusable and would only occupy quota — leaving `lock`,
+ * quarantine, writer-temp (`.seg-*.tmp`, `.*.tmp`), and any foreign file
+ * untouched. Only files actually unlinked are counted, so a concurrent removal
+ * or locked active segment never inflates the totals. A missing root is a no-op.
  */
 export function clearColdCache(root: string = defaultColdCacheDir()): { removed: number; freedBytes: number } {
   let removed = 0;
   let freedBytes = 0;
-  for (const block of listBlocks(root)) {
+  for (const block of listBlocks(root, true)) {
     try {
       unlinkSync(block.path);
       removed += 1;
@@ -961,11 +963,11 @@ export function clearColdCache(root: string = defaultColdCacheDir()): { removed:
 }
 
 /**
- * Remove canonical cold objects (blocks and sidecars) whose mtime is strictly
- * older than `days` ago, leaving newer objects and every foreign file in
- * place. A sidecar evicted ahead of its blocks is safe: the restore path
- * reconciles the candidate prefix down to the last boundary a sidecar still
- * backs. A missing root is a no-op.
+ * Remove canonical cold objects (blocks, `.coldseg` segments, and sidecars)
+ * whose mtime is strictly older than `days` ago, leaving newer objects, `lock`,
+ * writer temps, and every foreign file in place. A sidecar evicted ahead of its
+ * blocks is safe: the restore path reconciles the candidate prefix down to the
+ * last boundary a sidecar still backs. A missing root is a no-op.
  */
 export function evictOlderThan(
   days: number,
@@ -974,7 +976,7 @@ export function evictOlderThan(
   const cutoff = Date.now() - days * DAY_MS;
   let removed = 0;
   let freedBytes = 0;
-  for (const block of listBlocks(root)) {
+  for (const block of listBlocks(root, true)) {
     if (block.mtimeMs >= cutoff) continue;
     try {
       unlinkSync(block.path);

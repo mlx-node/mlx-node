@@ -55,6 +55,54 @@ mod context_limit_tests {
         let unset = MuseGlimmerContextLimits::from_parts(131_072, Some((131_072, 8_192, 16)), None);
         assert_eq!(unset.effective_window_tokens, 131_072);
     }
+
+    #[test]
+    fn plan_limits_publish_governor_metadata_and_load_options_disk_tier() {
+        use mlx_core::disk_tier::CacheDisk;
+        use mlx_core::models::muse_glimmer::model::MuseGlimmerLoadOptions;
+        use mlx_core::transformer::KvFormat;
+
+        let limits = MuseGlimmerContextLimits::from_plan_parts(
+            131_072,
+            65_536,
+            4_096,
+            16,
+            true,
+            KvFormat::Int8,
+            true,
+            Some(7),
+        );
+        assert_eq!(limits.trained_window_tokens, 131_072);
+        assert_eq!(limits.effective_window_tokens, 65_536);
+        assert_eq!(limits.paged_block_capacity, 4_096);
+        assert_eq!(limits.paged_block_size, 16);
+        assert!(limits.rest_of_window_output_budget);
+        assert!(limits.omitted_budget_is_rest_of_window);
+        assert_eq!(limits.kv_format, "int8");
+        assert_eq!(limits.attention_queries, "int8");
+        assert_eq!(limits.governor_model_id, Some(7.0));
+
+        let opts_off = MuseGlimmerLoadOptions {
+            cache_disk: Some("0".to_string()),
+            ..Default::default()
+        };
+        let tier_off = opts_off.disk_tier_with_env("Muse-Glimmer", None).unwrap();
+        assert_eq!(tier_off.cache_disk, CacheDisk::Off);
+
+        let opts_on = MuseGlimmerLoadOptions {
+            cache_disk: Some("auto".to_string()),
+            cache_dir: Some("/tmp/muse-test-tier".to_string()),
+            persist_paged_cache: Some(true),
+            ..Default::default()
+        };
+        let tier_on = opts_on.disk_tier_with_env("Muse-Glimmer", None).unwrap();
+        assert_ne!(tier_on.cache_disk, CacheDisk::Off);
+        assert!(tier_on.persistent);
+        assert_eq!(
+            tier_on.cache_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/muse-test-tier"))
+        );
+    }
 }
 
 mod spec_paged_settle_tests {
@@ -461,5 +509,448 @@ mod spec_paged_settle_tests {
         assert!(!check(&[2, 0], 4), "descending ids must be rejected");
         assert!(!check(&[1, 1], 4), "duplicate ids must be rejected");
         assert!(!check(&[4], 4), "an id at the layer count must be rejected");
+    }
+
+    #[test]
+    fn resolve_params_applies_generation_config_defaults_and_preserves_overrides() {
+        use mlx_core::engine::ModelGenerationDefaults;
+        use mlx_core::engine::backend::ChatBackend;
+        use mlx_core::engine::types::ChatConfig;
+
+        let Some(mut inner) = maybe_tiny_inner() else {
+            return;
+        };
+        inner.set_gen_defaults_for_test(ModelGenerationDefaults {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(64),
+            min_p: Some(0.05),
+            repetition_penalty: None,
+            do_sample: None,
+            eos_token_ids: Vec::new(),
+        });
+
+        let default_resolved = inner.resolve_params(&ChatConfig::default());
+        let sc = default_resolved
+            .sampling_config
+            .expect("sampling_config must be populated from generation_config defaults");
+        assert_eq!(sc.temperature, Some(1.0));
+        assert_eq!(sc.top_p, Some(0.95));
+        assert_eq!(sc.top_k, Some(64));
+        assert_eq!(sc.min_p, Some(0.05));
+
+        let custom = ChatConfig {
+            temperature: Some(0.2),
+            top_k: Some(10),
+            ..Default::default()
+        };
+        let custom_resolved = inner.resolve_params(&custom);
+        let custom_sc = custom_resolved
+            .sampling_config
+            .expect("sampling_config must be populated");
+        assert_eq!(custom_sc.temperature, Some(0.2));
+        assert_eq!(custom_sc.top_k, Some(10));
+        assert_eq!(custom_sc.top_p, Some(0.95));
+    }
+
+    #[test]
+    fn reset_caches_clears_draft_windows_and_per_seq_state() {
+        use mlx_core::engine::backend::{ChatBackend, ResetScope};
+
+        let Some(mut inner) = maybe_tiny_inner() else {
+            return;
+        };
+        inner.seed_draft_window_maps_for_test(11, 8).unwrap();
+        assert_eq!(inner.draft_window_counts_for_test(), (1, 1, 1, 1, 1));
+
+        inner.reset_caches(ResetScope::Command).unwrap();
+        assert_eq!(
+            inner.draft_window_counts_for_test(),
+            (0, 0, 0, 0, 0),
+            "reset_caches must clear draft_windows, block_boundary_draft_window, \
+             restored_draft_windows, seq_reuse_cache, and seq_cache_salt"
+        );
+    }
+
+    #[test]
+    fn fused_forward_skips_non_final_prefill_logits_and_matches_greedy_argmax() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let Some(mut inner) = seeded_inner(2026) else {
+            return;
+        };
+        let seq_id = 77;
+        inner
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .reset_scheduled_request(seq_id)
+            .unwrap();
+        // Non-final prefill chunk must skip lm_head and return Ok(None).
+        let non_final = inner
+            .run_paged_prefill_slice_opt_for_test(seq_id, &[1, 2, 3, 4], 0, false)
+            .unwrap();
+        assert!(
+            non_final.is_none(),
+            "non-final prefill chunk must skip project_logits"
+        );
+        // Final prefill chunk returns logits for the last token.
+        let final_logits = inner
+            .run_paged_prefill_slice_opt_for_test(seq_id, &[5, 6], 4, true)
+            .unwrap()
+            .expect("final prefill chunk must return logits");
+        final_logits.eval();
+        let paged_vec = final_logits.to_float32().unwrap();
+
+        // Compare against fused flat forward over the identical 6-token sequence.
+        let flat_all = inner
+            .forward_fused_flat_for_test(&[1, 2, 3, 4, 5, 6])
+            .unwrap();
+        flat_all.eval();
+        let flat_shape = flat_all.shape().unwrap();
+        let vocab = flat_shape[2] as usize;
+        let flat_vec = flat_all.to_float32().unwrap();
+        let flat_last = &flat_vec[flat_vec.len() - vocab..];
+        assert_eq!(paged_vec.len(), vocab);
+        let max_err = paged_vec
+            .iter()
+            .zip(flat_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 5e-2,
+            "fused paged vs fused flat last-token logits diverged: max_err={max_err}"
+        );
+
+        // Verify zero-DRAM greedy argmax agrees with logits argmax on the next decode token.
+        let mut inner_greedy = seeded_inner(2026).unwrap();
+        inner_greedy
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .reset_scheduled_request(seq_id)
+            .unwrap();
+        inner_greedy
+            .run_paged_prefill_slice_opt_for_test(seq_id, &[1, 2, 3, 4, 5, 6], 0, true)
+            .unwrap()
+            .unwrap()
+            .eval();
+
+        let next_tok = 9u32;
+        let logits_step = inner
+            .paged_decode_step_for_test(seq_id, next_tok)
+            .unwrap();
+        logits_step.eval();
+        let step_vals = logits_step.to_float32().unwrap();
+        let expected_id = step_vals
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as i32)
+            .unwrap();
+
+        let greedy_id = inner_greedy
+            .paged_decode_greedy_for_test(seq_id, next_tok)
+            .unwrap();
+        greedy_id.eval();
+        let got_id = greedy_id.to_int32().unwrap()[0];
+        assert_eq!(
+            got_id, expected_id,
+            "greedy fused argmax ({got_id}) must match full logits argmax ({expected_id})"
+        );
+    }
+}
+
+mod state_disk_breakpoint_tests {
+    use std::time::{Duration, Instant};
+
+    use mlx_core::engine::backend::{ChatBackend, PagedPrefix, ResetScope};
+    use mlx_core::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefixAdmission};
+    use mlx_core::models::muse_glimmer::model::prefill_sub_boundaries_with_extra;
+    use mlx_core::models::muse_glimmer::state_disk::CHECKPOINT_INTERVAL_OVERRIDE;
+    use mlx_core::stream::{DeviceType, Stream};
+
+    struct CheckpointIntervalGuard(Option<u32>);
+    impl CheckpointIntervalGuard {
+        fn set(interval: Option<u32>) -> Self {
+            let prev = CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.replace(interval));
+            Self(prev)
+        }
+    }
+    impl Drop for CheckpointIntervalGuard {
+        fn drop(&mut self) {
+            CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+
+    #[test]
+    fn prefill_sub_boundaries_covers_structural_rolling_and_junction_edges() {
+        let _guard = CheckpointIntervalGuard::set(None); // default 4096
+
+        // Non-multiple prompt (6607, bs=16 -> junction=6592) with BP1=2112 under Measured cuts.
+        let bp = [2112u32];
+        assert_eq!(
+            prefill_sub_boundaries_with_extra(0, 3072, 6607, 16, Some(bp.iter())),
+            vec![2112, 3072]
+        );
+        assert_eq!(
+            prefill_sub_boundaries_with_extra(3072, 6144, 6607, 16, Some(bp.iter())),
+            vec![4096, 6144]
+        );
+        assert_eq!(
+            prefill_sub_boundaries_with_extra(6144, 6607, 6607, 16, Some(bp.iter())),
+            vec![6592, 6607]
+        );
+
+        // Single whole-prompt Measured slice with BP1=2112 + BP2=5120 hits every boundary in order.
+        let bps = [2112u32, 5120u32];
+        assert_eq!(
+            prefill_sub_boundaries_with_extra(0, 6607, 6607, 16, Some(bps.iter())),
+            vec![2112, 4096, 5120, 6592, 6607]
+        );
+
+        // Exact block-size multiple (6608, bs=16 -> junction=6608-16=6592 < 6608) leaves >=1 token
+        // for final logits instead of capturing at prompt end.
+        assert_eq!(
+            prefill_sub_boundaries_with_extra(6144, 6608, 6608, 16, Some(bp.iter())),
+            vec![6592, 6608]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn measured_prefill_persists_bp1_and_junction_across_restart_and_warmup_reset() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let Some(mut inner) = seeded_inner(2027) else {
+            return;
+        };
+        let _guard = CheckpointIntervalGuard::set(Some(24));
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-bp-statedisk-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        // Non-multiple prompt: len=43, block_size=8 -> junction=40; raw BP1=19 -> floored to 16;
+        // rolling checkpoint interval=24 -> rolling checkpoint at 24.
+        let prompt: Vec<u32> = (1..=43).map(|t| (t % 60) as u32 + 1).collect();
+        let seq = 10u32;
+        inner.set_seq_prefix_breakpoints(seq, prompt.len() as u32, &[19]);
+        assert_eq!(inner.seq_prefix_breakpoints_for_test(seq), vec![16]);
+
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("cold prompt must admit Ready"),
+        };
+        assert_eq!(prefix.effective_cached_prefix_len(), 0);
+        // Cold `reset_sequence` inside `prepare_prefix_sync` must preserve installed breakpoints!
+        assert_eq!(inner.seq_prefix_breakpoints_for_test(seq), vec![16]);
+        assert_eq!(
+            inner.extra_prefill_breaks_for(seq, prompt.len() as u32, 0),
+            vec![16, 24, 40]
+        );
+
+        // Run a single Measured-style slice `[0..43)` spanning BP1(16), rolling(24), junction(40),
+        // and final tail `[40..43)`.
+        inner.activate_paged_seq(seq).unwrap();
+        let cold_logits = inner
+            .run_scheduled_prefill_slice(
+                seq,
+                &prompt,
+                &prefix,
+                0,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .expect("final sub-slice must produce logits");
+        cold_logits.eval();
+        let cold_vec = cold_logits.to_float32().unwrap();
+
+        // Compare against un-split flat forward to confirm sub-slicing preserves exact logits.
+        let flat_all = inner.forward_fused_flat_for_test(&prompt).unwrap();
+        flat_all.eval();
+        let vocab = flat_all.shape().unwrap()[2] as usize;
+        let flat_vec = flat_all.to_float32().unwrap();
+        let flat_last = &flat_vec[flat_vec.len() - vocab..];
+        let max_err = cold_vec
+            .iter()
+            .zip(flat_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 5e-2,
+            "sub-sliced Measured prefill diverged from flat forward: max_err={max_err}"
+        );
+
+        // Verify BP1(16) and junction(40) are durable Ordinary heads while 24 is a Checkpoint.
+        assert_eq!(
+            inner.state_store_entry_summary_for_test(),
+            vec![
+                (16, false, true),
+                (24, true, false),
+                (40, false, true),
+            ]
+        );
+
+        // Closing the turn clears per-sequence structural breakpoints cleanly.
+        inner.scheduled_turn_closed(seq);
+        assert!(inner.seq_prefix_breakpoints_for_test(seq).is_empty());
+
+        // Exact block-size multiple edge case: len=32, bs=8 -> junction=24 (NOT 32!).
+        let prompt_exact: Vec<u32> = (10..42).map(|t| (t % 55) as u32 + 2).collect();
+        let seq_exact = 11u32;
+        let prefix_exact = match inner
+            .prepare_scheduled_prefix(seq_exact, &prompt_exact, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("cold exact prompt must admit Ready"),
+        };
+        inner.activate_paged_seq(seq_exact).unwrap();
+        let exact_logits = inner
+            .run_scheduled_prefill_slice(
+                seq_exact,
+                &prompt_exact,
+                &prefix_exact,
+                0,
+                prompt_exact.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .expect("exact-multiple prompt must still leave trailing block for logits");
+        exact_logits.eval();
+        let mut exact_plus_one = prompt_exact.clone();
+        exact_plus_one.push(5);
+        assert_eq!(
+            inner.scheduled_prefix_probe(&exact_plus_one, 0),
+            24,
+            "exact block-multiple prompt must capture junction = len - block_size (24), not len (32)"
+        );
+        inner.scheduled_turn_closed(seq_exact);
+
+        // Flush durable states to persistent SSD cache and close cleanly.
+        assert!(
+            inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)),
+            "persistent StateDisk must flush all durable head states cleanly"
+        );
+        drop(inner);
+
+        // Simulate full process restart: brand-new inner with empty RAM pools opens the same tier.
+        let mut restarted = seeded_inner(2027).unwrap();
+        let adopted = restarted
+            .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+            .unwrap();
+        assert!(
+            adopted >= 3,
+            "restart must adopt BP1(16), junction(40), and exact-prompt junction(24) from SSD; got {adopted}"
+        );
+
+        // Exercise the warmup `reset=1` hazard: hold_state_tier -> reset_caches(Command) ->
+        // release_state_tier must clear `suppress_cold_restore_once` so the first post-load
+        // SSD restore is NEVER suppressed!
+        let held = restarted
+            .hold_state_tier()
+            .expect("persistent tier must be holdable for warmup");
+        restarted.reset_caches(ResetScope::Command).unwrap();
+        assert!(
+            restarted
+                .paged_adapter()
+                .unwrap()
+                .suppress_cold_restore_once_for_test(),
+            "reset_caches(Command) arms suppress_cold_restore_once"
+        );
+        restarted.release_state_tier(held);
+        assert!(
+            !restarted
+                .paged_adapter()
+                .unwrap()
+                .suppress_cold_restore_once_for_test(),
+            "release_state_tier must clear suppress_cold_restore_once after warmup reset=1"
+        );
+
+        // First post-restart turn #1: prompt sharing only BP1(16) hits BP1 on SSD!
+        let mut prompt_bp1 = prompt[..16].to_vec();
+        prompt_bp1.extend_from_slice(&[55, 56, 57, 58, 59]);
+        assert_eq!(restarted.scheduled_prefix_probe(&prompt_bp1, 0), 16);
+        let bp1_prefix = match restarted
+            .prepare_scheduled_prefix(20, &prompt_bp1, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => {
+                panic!("sync restore from SSD after restart must admit Ready")
+            }
+        };
+        assert_eq!(
+            bp1_prefix.effective_cached_prefix_len(),
+            16,
+            "first post-warmup turn must restore BP1(16) from SSD (not suppressed)"
+        );
+        restarted.scheduled_turn_closed(20);
+
+        // Second post-restart turn #2: full prompt hits junction(40) on SSD and matches Turn 1 logits!
+        assert_eq!(restarted.scheduled_prefix_probe(&prompt, 0), 40);
+        let junc_prefix = match restarted
+            .prepare_scheduled_prefix(21, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => {
+                panic!("sync restore of junction from SSD must admit Ready")
+            }
+        };
+        assert_eq!(
+            junc_prefix.effective_cached_prefix_len(),
+            40,
+            "prompt matching through junction must restore junction(40) from SSD"
+        );
+        restarted.activate_paged_seq(21).unwrap();
+        let warm_logits = restarted
+            .run_scheduled_prefill_slice(
+                21,
+                &prompt,
+                &junc_prefix,
+                40,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .expect("suffix prefill [40..43) must produce final logits");
+        warm_logits.eval();
+        let warm_vec = warm_logits.to_float32().unwrap();
+        let restart_err = cold_vec
+            .iter()
+            .zip(warm_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            restart_err < 5e-2,
+            "SSD-restored junction(40) + suffix logits diverged from cold Turn 1: max_err={restart_err}"
+        );
+        restarted.scheduled_turn_closed(21);
+        assert!(restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

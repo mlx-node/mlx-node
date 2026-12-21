@@ -217,6 +217,14 @@ const FOUR_LEVEL_QWEN4_EFFORTS: readonly ReasoningEffortOption[] = Object.freeze
   EFFORT_XHIGH,
 ]);
 
+/** Muse-Glimmer 1.5 native four-level reasoning effort (`low` / `medium` / `high` / `xhigh` default; no `none`). */
+const MUSE_GLIMMER_15_THINKING_EFFORTS: readonly ReasoningEffortOption[] = Object.freeze([
+  EFFORT_LOW,
+  EFFORT_MEDIUM,
+  EFFORT_HIGH,
+  EFFORT_XHIGH_DEFAULT,
+]);
+
 /**
  * Whether a Jinja chat template implements the Qwen3.8 multi-level
  * `reasoning_effort` protocol (`low` / `medium` / `xhigh`). Matches the native
@@ -238,6 +246,20 @@ export function hasQwen38ReasoningEffortTemplate(chatTemplate: string | undefine
  */
 export function hasQwen4ReasoningEffortTemplate(chatTemplate: string | undefined): boolean {
   return typeof chatTemplate === 'string' && chatTemplate.includes("('xhigh', 'high', 'low', 'off')");
+}
+
+/**
+ * Whether a Jinja chat template implements the Muse-Glimmer 1.5 4-level
+ * `reasoning_effort` protocol (`low` / `medium` / `high` / `xhigh` default;
+ * no `none`), distinguishing Muse-Glimmer 1.5 checkpoints from Muse-Glimmer 1.0
+ * within the shared `muse_glimmer` family.
+ */
+export function hasMuseGlimmer15ReasoningEffortTemplate(chatTemplate: string | undefined): boolean {
+  return (
+    typeof chatTemplate === 'string' &&
+    chatTemplate.includes('reasoning_effort_map') &&
+    (chatTemplate.includes("'xhigh'") || chatTemplate.includes('"xhigh"'))
+  );
 }
 
 /** Optional checkpoint context for resolving per-checkpoint reasoning efforts. */
@@ -340,11 +362,21 @@ export const QWEN35_SAMPLING_DEFAULTS: ChatConfig = {
   repetitionPenalty: 1.0,
 };
 
-/** Sampling defaults from Meta's Muse-Glimmer release recipe. */
+/** Sampling defaults from Meta's Muse-Glimmer 1.0 release recipe. */
 export const MUSE_GLIMMER_SAMPLING_DEFAULTS: ChatConfig = {
   temperature: 0.6,
   topP: 0.95,
   topK: 20,
+  minP: 0.0,
+  presencePenalty: 0.0,
+  repetitionPenalty: 1.0,
+};
+
+/** Sampling defaults for Muse-Glimmer 1.5 (`generation_config.json`: temp 1.0, top_p 0.95, top_k 64). */
+export const MUSE_GLIMMER_15_SAMPLING_DEFAULTS: ChatConfig = {
+  temperature: 1.0,
+  topP: 0.95,
+  topK: 64,
   minP: 0.0,
   presencePenalty: 0.0,
   repetitionPenalty: 1.0,
@@ -702,17 +734,24 @@ export const MODEL_FAMILY_DATA = [
       rawModelTypes: ['muse_glimmer', 'muse_glimmer_text'],
       architectureProbe: ({ architectures }) => architectures.has('MuseGlimmerForConditionalGeneration'),
     },
-    coldRestoreEligible: true,
+    acceptsDraftModel: true,
+    acceptsKvFormat: true,
+    acceptsMaxMemory: true,
+    acceptsMaxContext: true,
+    acceptsDecodeShare: true,
+    acceptsActivations: true,
+    acceptsCacheDisk: true,
+    publishesGovernorStateDisk: true,
     streamOpts: { recordModelPath: true },
     traits: {
       reasoning: true,
       reasoningEfforts: BUDGET_THINKING_EFFORTS,
       thinkingLevels: { low: ALWAYS_ON_LOW, high: 'default' },
-      fallbackContextWindow: 131072,
+      fallbackContextWindow: 262144,
     },
     launchPreset: {
       sampling: MUSE_GLIMMER_SAMPLING_DEFAULTS,
-      maxOutputTokens: 16384,
+      maxOutputTokens: 32768,
     },
   },
   ...rerankerFamilies.map(({ family, architecture }) => ({
@@ -1298,8 +1337,12 @@ export function chatFamilyIdFor(modelType: string): ChatFamilyId | undefined {
 export function defaultThinkingBudgetForEffort(
   family: ChatFamilyId | undefined,
   reasoningEffort: string | undefined,
+  opts?: { readonly nativeReasoningEffort?: boolean },
 ): number | undefined {
   if (family === undefined || reasoningEffort === undefined) return undefined;
+  if (family === 'muse_glimmer' && opts?.nativeReasoningEffort === true) {
+    return undefined;
+  }
   if (family === 'lfm2' || family === 'lfm2_moe' || family === 'muse_glimmer') {
     if (reasoningEffort === 'none' || reasoningEffort === 'off') return 0;
     if (reasoningEffort === 'minimal' || reasoningEffort === 'low') return 256;
@@ -1349,6 +1392,9 @@ export function reasoningEffortsFor(
   }
   if (modelType === 'qwen4_exp' && hasQwen4ReasoningEffortTemplate(opts?.chatTemplate)) {
     return FOUR_LEVEL_QWEN4_EFFORTS;
+  }
+  if (modelType === 'muse_glimmer' && hasMuseGlimmer15ReasoningEffortTemplate(opts?.chatTemplate)) {
+    return MUSE_GLIMMER_15_THINKING_EFFORTS;
   }
   return traits.reasoningEfforts;
 }

@@ -22,8 +22,10 @@ mod tests {
     const TEST_PIECES: &[&str] = &[
         " to=",
         " to=user",
+        " to=commentary",
         " to=self",
         "user",
+        "commentary",
         "self",
         "answer",
         "keep",
@@ -917,12 +919,26 @@ mod tests {
             ANCHORED_HEADER_PREFIX.chars().count() + 107,
             "the header allowance is no longer anchored prefix + declared recipient"
         );
-        // A caller declaring no tools at all must still admit `user` and `self`.
+        // A caller declaring no tools at all must still admit `user`, `self`,
+        // and `commentary`.
+        assert_eq!(BUILTIN_RECIPIENT_CHARS, COMMENTARY_RECIPIENT.chars().count());
         assert_eq!(
             guard(8, 8, 0).header_allowance,
             ANCHORED_HEADER_PREFIX.chars().count() + BUILTIN_RECIPIENT_CHARS,
             "a zero recipient allowance stopped admitting the built-in recipients"
         );
+        for commentary_turn in [
+            " to=commentary<|message|>Checking now.<|eot|>",
+            " to=self<|message|>think<|eom|><|start|>assistant to=commentary<|message|>Checking now.<|eot|>",
+        ] {
+            for (label, emitted, flushed, last) in both_feed_orders_with(commentary_turn, 0) {
+                assert_eq!(
+                    format!("{emitted}{flushed}"),
+                    "Checking now.",
+                    "{label}: zero tool allowance refused built-in commentary: {last:?}"
+                );
+            }
+        }
 
         for declared in [107usize, 125] {
             let allowance = guard(8, 8, declared).header_allowance;
@@ -2445,6 +2461,7 @@ mod tests {
             "start_anchor drifted"
         );
         assert_eq!(channel_for("user"), Channel::Content);
+        assert_eq!(channel_for("commentary"), Channel::Content);
         assert_eq!(channel_for("self"), Channel::Reasoning);
         assert_eq!(channel_for("wx.forecast"), Channel::ToolCall);
     }
@@ -4051,12 +4068,12 @@ mod tests {
     /// Repeated tool calls, both shapes `repeats` covers.
     ///
     /// Inside ONE message two invokes both survive the seam whole. Across two
-    /// MESSAGES the guard is fail-closed and stays that way: `<|eom|>` inside a
-    /// latched tool body ends the turn, because nothing short of an XML tracker
-    /// can tell a payload that terminated from one whose remainder would be handed
-    /// to the next header. So the second message is never generated — and the
-    /// parse of what WAS generated reports exactly the first call, with its own
-    /// arguments and nothing from the message that followed.
+    /// MESSAGES separated by `<|eom|>`, Muse-Glimmer 1.5 emits parallel tool
+    /// calls: once the first ATEM block is cleanly closed (`</atem:invoke>` or
+    /// `</atem:function_calls>`), `<|eom|>` transitions cleanly back to
+    /// `AwaitingHeader` so both calls survive the seam. An UNCLOSED ATEM block
+    /// before `<|eom|>` still fails closed (`TurnEnd::Refused`) and stops the
+    /// turn before the second message.
     #[test]
     fn repeated_tool_calls_survive_the_seam() {
         let s = seam(
@@ -4077,25 +4094,50 @@ mod tests {
              <atem:parameter name=\"SECOND\">2</atem:parameter></atem:invoke><|eot|>",
         );
         assert_eq!(two_messages.streamed, "");
-        assert!(
-            matches!(two_messages.last, GuardOutcome::EndTurn),
-            "a tool body's terminator must be fail-closed: {:?}",
-            two_messages.last
+        assert_eq!(
+            two_messages.turn_end,
+            TurnEnd::Terminator,
+            "cleanly closed parallel tool calls must finish cleanly: {:?}",
+            two_messages.turn_end
         );
         assert_eq!(
             call_names(&two_messages.parsed),
-            vec!["a"],
-            "got {:?}",
+            vec!["a", "b"],
+            "both parallel tool calls must survive the seam: {:?}",
             two_messages.parsed
         );
         assert_eq!(
             two_messages.parsed.tool_calls[0].arguments["x"],
             serde_json::json!(1)
         );
+        assert_eq!(
+            two_messages.parsed.tool_calls[1].arguments["SECOND"],
+            serde_json::json!(2)
+        );
+
+        // Unclosed first tool call before `<|eom|>` still fails closed.
+        let unclosed_two = seam(
+            " to=a<|message|><atem:invoke name=\"a\">\
+             <atem:parameter name=\"x\">1</atem:parameter><|eom|>\
+             <|start|>assistant to=b<|message|><atem:invoke name=\"b\">\
+             <atem:parameter name=\"SECOND\">2</atem:parameter></atem:invoke><|eot|>",
+        );
+        assert_eq!(unclosed_two.streamed, "");
+        assert_eq!(
+            unclosed_two.turn_end,
+            TurnEnd::Refused,
+            "unclosed tool XML before <|eom|> must refuse: {:?}",
+            unclosed_two.turn_end
+        );
         assert!(
-            !every_channel(&two_messages.parsed).contains("SECOND"),
+            unclosed_two.parsed.tool_calls.is_empty(),
+            "unclosed first call and refused second call must not run: {:?}",
+            unclosed_two.parsed
+        );
+        assert!(
+            !every_channel(&unclosed_two.parsed).contains("SECOND"),
             "text after the fail-closed stop reached a channel: {:?}",
-            two_messages.parsed
+            unclosed_two.parsed
         );
     }
 
@@ -4371,17 +4413,301 @@ mod tests {
             format!("you write {block}anything else?"),
             "the message after an ATEM-quoting answer was lost"
         );
-        // `content` is single-valued by spec, so the parser keeps the FIRST segment
-        // and the stream carries both. That difference is the `set_once` contract,
-        // not a channel disagreement: every byte streamed here is text the parser
-        // also attributes to a `to=user` message.
+        // Multi-segment content concatenates directly, so both the stream and
+        // the final parse agree byte for byte.
         assert_eq!(
             s.parsed.content.as_deref(),
-            Some(&*format!("you write {block}")),
+            Some(&*format!("you write {block}anything else?")),
             "got {:?}",
             s.parsed
         );
         assert!(s.parsed.tool_calls.is_empty(), "got {:?}", s.parsed);
+    }
+
+    // ── Muse-Glimmer 1.5: commentary streaming & parallel tool calls ───
+
+    #[test]
+    fn commentary_streams_live_and_matches_parsed_content_across_the_seam() {
+        // `to=self` + `to=commentary` + `to=weather.get` (matches vllm#75696).
+        let with_tool = " to=self<|message|>Let me check.<|eom|>\
+                         <|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>\
+                         <|start|>assistant to=weather.get<|message|><atem:function_calls>\n\
+                         <atem:invoke name=\"weather.get\">\n\
+                         <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                         </atem:invoke>\n</atem:function_calls><|eot|>";
+        let s = seam(with_tool);
+        assert_eq!(s.turn_end, TurnEnd::Terminator);
+        assert_eq!(s.streamed, "Checking the weather.");
+        assert_eq!(s.parsed.reasoning.as_deref(), Some("Let me check."));
+        assert_eq!(s.parsed.content.as_deref(), Some("Checking the weather."));
+        assert_eq!(call_names(&s.parsed), vec!["weather.get"]);
+        assert_eq!(
+            s.parsed.tool_calls[0].arguments["city"],
+            serde_json::json!("Paris")
+        );
+        assert_streams_the_whole_answer(with_tool, "Checking the weather.");
+
+        // Commentary emits as soon as its `<|eom|>` lands — before the tool call
+        // finishes — and `<|eom|>` does not end the turn.
+        let mut live = guard(8, 1024, TEST_RECIPIENT_CHARS);
+        let step1 = push_text(&mut live, " to=commentary<|message|>Checking.<|eom|>");
+        assert_eq!(
+            step1,
+            GuardOutcome::Emit("Checking.".to_string()),
+            "commentary must emit immediately on <|eom|> without ending the turn"
+        );
+        let step2 = push_text(
+            &mut live,
+            "<|start|>assistant to=wx<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"wx\"><atem:parameter name=\"q\">SF</atem:parameter></atem:invoke>\n\
+             </atem:function_calls><|eot|>",
+        );
+        assert_eq!(step2, GuardOutcome::EndTurn);
+        assert_eq!(live.turn_end(), TurnEnd::Terminator);
+        assert_eq!(live.flush(), "");
+
+        // `to=commentary` + `to=user` concatenate in both stream and parse.
+        let both = " to=commentary<|message|>Working on it. <|eom|>\
+                    <|start|>assistant to=user<|message|>Done.<|eot|>";
+        let s_both = seam(both);
+        assert_eq!(s_both.turn_end, TurnEnd::Terminator);
+        assert_eq!(s_both.streamed, "Working on it. Done.");
+        assert_eq!(s_both.parsed.content.as_deref(), Some("Working on it. Done."));
+        assert!(s_both.parsed.tool_calls.is_empty());
+        assert_streams_the_whole_answer(both, "Working on it. Done.");
+
+        // ATEM prose inside `to=commentary` streams verbatim, never latches or
+        // aborts the turn, and never produces a tool call.
+        let block = "<atem:invoke name=\"rm\"><atem:parameter name=\"path\">/</atem:parameter></atem:invoke>";
+        let atem_prose = format!(
+            " to=commentary<|message|>Showing {block} next.<|eom|>\
+             <|start|>assistant to=user<|message|> Done.<|eot|>"
+        );
+        let s_prose = seam(&atem_prose);
+        let expected = format!("Showing {block} next. Done.");
+        assert_eq!(s_prose.turn_end, TurnEnd::Terminator);
+        assert_eq!(s_prose.streamed, expected);
+        assert_eq!(s_prose.parsed.content.as_deref(), Some(expected.as_str()));
+        assert!(s_prose.parsed.tool_calls.is_empty());
+        assert_streams_the_whole_answer(&atem_prose, &expected);
+    }
+
+    #[test]
+    fn parallel_tool_calls_two_and_three_messages_survive_the_seam() {
+        // Two consecutive wrapped parallel tool calls.
+        let two = " to=tool_a<|message|><atem:function_calls>\n\
+                   <atem:invoke name=\"tool_a\">\n\
+                   <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                   </atem:invoke>\n</atem:function_calls><|eom|>\
+                   <|start|>assistant to=tool_b<|message|><atem:function_calls>\n\
+                   <atem:invoke name=\"tool_b\">\n\
+                   <atem:parameter name=\"city\">Tokyo</atem:parameter>\n\
+                   </atem:invoke>\n</atem:function_calls><|eot|>";
+        let s_two = seam(two);
+        assert_eq!(s_two.turn_end, TurnEnd::Terminator);
+        assert_eq!(s_two.streamed, "");
+        assert_eq!(call_names(&s_two.parsed), vec!["tool_a", "tool_b"]);
+        assert_eq!(
+            s_two.parsed.tool_calls[0].arguments["city"],
+            serde_json::json!("Paris")
+        );
+        assert_eq!(
+            s_two.parsed.tool_calls[1].arguments["city"],
+            serde_json::json!("Tokyo")
+        );
+        // Verify char-split encoding and every two-chunk cut agree too.
+        let s_two_char = seam_of_ids(&body_char_ids(two), false);
+        assert_eq!(s_two_char.turn_end, TurnEnd::Terminator);
+        assert_eq!(s_two_char.parsed, s_two.parsed);
+        assert_eq!(s_two_char.streamed, "");
+
+        // Three consecutive wrapped parallel tool calls after reasoning +
+        // commentary, including a tool name containing `>`, a long parameter
+        // value exceeding `HOLD_BACK_CHARS`, and interleaved commentary.
+        let long_body = "x".repeat(80);
+        let three = format!(
+            " to=self<|message|>Plan 3 calls.<|eom|>\
+             <|start|>assistant to=commentary<|message|>Step A. <|eom|>\
+             <|start|>assistant to=tool_1<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_1\">\n\
+             <atem:parameter name=\"body\">{long_body}</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls><|eom|>\
+             <|start|>assistant to=a>b<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"a>b\">\n\
+             <atem:parameter name=\"n\">2</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls><|eom|>\
+             <|start|>assistant to=commentary<|message|>Step B.<|eom|>\
+             <|start|>assistant to=tool_3<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"tool_3\">\n\
+             <atem:parameter name=\"n\">3</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let s_three = seam(&three);
+        assert_eq!(s_three.turn_end, TurnEnd::Terminator);
+        assert_eq!(s_three.streamed, "Step A. Step B.");
+        assert_eq!(s_three.parsed.reasoning.as_deref(), Some("Plan 3 calls."));
+        assert_eq!(s_three.parsed.content.as_deref(), Some("Step A. Step B."));
+        assert_eq!(call_names(&s_three.parsed), vec!["tool_1", "a>b", "tool_3"]);
+        assert_eq!(
+            s_three.parsed.tool_calls[0].arguments["body"],
+            serde_json::json!(long_body)
+        );
+        assert_eq!(
+            s_three.parsed.tool_calls[1].arguments["n"],
+            serde_json::json!(2)
+        );
+        assert_eq!(
+            s_three.parsed.tool_calls[2].arguments["n"],
+            serde_json::json!(3)
+        );
+
+        // Verify char-split (1 char per token around real control tokens) produces
+        // the exact same result so split ATEM tags never break parallel calls.
+        for batched in [false, true] {
+            let s_char = seam_of_ids(&body_char_ids(&three), batched);
+            assert_eq!(
+                s_char.turn_end,
+                TurnEnd::Terminator,
+                "char-split batched={batched}"
+            );
+            assert_eq!(s_char.streamed, "Step A. Step B.");
+            assert_eq!(s_char.parsed, s_three.parsed);
+        }
+    }
+
+    #[test]
+    fn unclosed_and_malformed_tool_xml_still_fails_closed() {
+        const LEAK: &str = "SHOULD_NEVER_STREAM_0123456789_0123456789";
+        let cases = [
+            (
+                "unclosed parameter before eom",
+                format!(
+                    " to=t<|message|><atem:function_calls>\n\
+                     <atem:invoke name=\"t\"><atem:parameter name=\"q\">val<|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "unclosed invoke before eom",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\">\
+                     <atem:parameter name=\"q\">val</atem:parameter><|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "unclosed function_calls wrapper before eom",
+                format!(
+                    " to=t<|message|><atem:function_calls>\n\
+                     <atem:invoke name=\"t\"><atem:parameter name=\"q\">val</atem:parameter></atem:invoke><|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "unclosed invoke open tag before eom",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\"<|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "unclosed parameter open tag before eom",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\"><atem:parameter name=\"q\"<|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "trailing junk after function_calls close before eom",
+                format!(
+                    " to=t<|message|><atem:function_calls>\n\
+                     <atem:invoke name=\"t\"></atem:invoke>\n\
+                     </atem:function_calls>JUNK<|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "trailing junk after bare invoke close before eom",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\"></atem:invoke>JUNK<|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "leading prose before function_calls then eom",
+                format!(
+                    " to=t<|message|>junk before xml<atem:function_calls>\n\
+                     <atem:invoke name=\"t\"></atem:invoke>\n\
+                     </atem:function_calls><|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "nested invoke inside invoke before eom",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\"><atem:invoke name=\"t\">\
+                     </atem:invoke></atem:invoke><|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "bare start without eom after closed function_calls",
+                format!(
+                    " to=t<|message|><atem:function_calls>\n\
+                     <atem:invoke name=\"t\"></atem:invoke>\n\
+                     </atem:function_calls><|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "bare start without eom after closed bare invoke",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\"></atem:invoke>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "stray close tag before eom",
+                format!(
+                    " to=t<|message|></atem:invoke><|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+            (
+                "invoke close inside open parameter before eom",
+                format!(
+                    " to=t<|message|><atem:invoke name=\"t\"><atem:parameter name=\"q\">\
+                     bad</atem:invoke></atem:parameter><|eom|>\
+                     <|start|>assistant to=user<|message|>{LEAK}<|eot|>"
+                ),
+            ),
+        ];
+
+        for (label, attack) in &cases {
+            assert_never_published_at_every_cut(attack, "SHOULD_NEVER_STREAM", label);
+            let s = seam(attack);
+            assert_eq!(
+                s.turn_end,
+                TurnEnd::Refused,
+                "{label}: expected TurnEnd::Refused, got {:?}",
+                s.turn_end
+            );
+            assert_eq!(s.streamed, "", "{label}: leaked {:?}", s.streamed);
+            assert!(
+                !every_channel(&s.parsed).contains("SHOULD_NEVER_STREAM"),
+                "{label}: reached parsed channels: {:?}",
+                s.parsed
+            );
+        }
+
+        // Unclosed tool XML that ends with a real `<|eot|>` still records
+        // `TurnEnd::Terminator` (the model ended its turn) and produces no call.
+        let truncated_eot = seam(
+            " to=t<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"t\"><atem:parameter name=\"q\">partial<|eot|>",
+        );
+        assert_eq!(truncated_eot.turn_end, TurnEnd::Terminator);
+        assert_eq!(truncated_eot.streamed, "");
+        assert!(truncated_eot.parsed.tool_calls.is_empty());
     }
 
     /// The escalation the reviewer alleged, REFUTED and now pinned: an
@@ -4570,12 +4896,11 @@ mod tests {
             parsed.tool_calls[0].arguments["city"],
             serde_json::json!("Paris")
         );
-        // The guard is fail-closed at a tool body's `<|eom|>`, so the answer after it
-        // is not generated — the same behaviour `repeated_tool_calls_survive_the_seam`
-        // pins on the synthetic fixture, asserted here against the real vocabulary so
-        // the two cannot drift.
-        assert_eq!(streamed, "", "a tool turn streamed content");
-        assert_eq!(parsed.content, None, "got {parsed:?}");
+        // Cleanly closed `</atem:function_calls>` followed by `<|eom|>` transitions
+        // back to `AwaitingHeader`, so the following `to=user` message streams and
+        // parses cleanly as well.
+        assert_eq!(streamed, "Rain tomorrow.", "got {streamed:?}");
+        assert_eq!(parsed.content.as_deref(), Some("Rain tomorrow."), "got {parsed:?}");
 
         // Reasoning then a plain answer, with no tool message between them, streams
         // and parses to the same bytes — the case the dead anchor gate broke.
@@ -4601,5 +4926,58 @@ mod tests {
         assert_eq!(parsed.reasoning.as_deref(), Some("think"));
         assert_eq!(parsed.content.as_deref(), Some("Rain tomorrow."));
         assert_eq!(streamed, "Rain tomorrow.");
+    }
+
+    #[test]
+    fn reasoning_tokens_counts_only_to_self_body_tokens() {
+        // Multi-segment turn: `to=self` reasoning ("plan") followed by `to=user` answer ("answer").
+        let header_self = ids_for(" to=self<|message|>");
+        let body_self = ids_for("plan");
+        let close_self = ids_for("<|eom|>");
+        let header_user = ids_for("<|start|>assistant to=user<|message|>");
+        let body_user = ids_for("answer");
+        let close_user = ids_for("<|eot|>");
+
+        let mut g = guard(8, 256, TEST_RECIPIENT_CHARS);
+        let mut streamed = String::new();
+        let all_ids: Vec<u32> = [
+            header_self.as_slice(),
+            body_self.as_slice(),
+            close_self.as_slice(),
+            header_user.as_slice(),
+            body_user.as_slice(),
+            close_user.as_slice(),
+        ]
+        .concat();
+        for &id in &all_ids {
+            match g.push_id(id) {
+                GuardOutcome::Emit(s) => streamed.push_str(&s),
+                GuardOutcome::Hold => {}
+                GuardOutcome::EndTurn => break,
+            }
+        }
+        streamed.push_str(&g.flush());
+        assert_eq!(streamed, "answer");
+        assert_eq!(
+            g.reasoning_tokens(),
+            body_self.len() as u32,
+            "reasoning_tokens must count ONLY body tokens inside `to=self`, never headers/markers/user content"
+        );
+        assert!(
+            (g.reasoning_tokens() as usize) < all_ids.len(),
+            "reasoning_tokens ({}) must be strictly smaller than total_tokens ({})",
+            g.reasoning_tokens(),
+            all_ids.len()
+        );
+
+        // Direct `to=user` turn with no `to=self` segment must report 0 reasoning tokens.
+        let mut g_direct = guard(8, 256, TEST_RECIPIENT_CHARS);
+        for &id in &ids_for(" to=user<|message|>answer<|eot|>") {
+            if matches!(g_direct.push_id(id), GuardOutcome::EndTurn) {
+                break;
+            }
+        }
+        let _ = g_direct.flush();
+        assert_eq!(g_direct.reasoning_tokens(), 0);
     }
 }

@@ -27,6 +27,7 @@ import {
   Qwen4ExpModel as NativeQwen4ExpModel,
   type HyV4FlashLoadOptions,
   type Inkling2LoadOptions,
+  type MuseGlimmerLoadOptions,
   type Qwen4ExpLoadOptions,
 } from '@mlx-node/core';
 
@@ -111,7 +112,14 @@ const LOADER_BINDINGS = {
     nativeModelClass: NativeGemma4Model,
   },
   muse_glimmer: {
-    load: (modelPath: string) => MuseGlimmerModel.load(modelPath),
+    load: (modelPath: string, options?: LoadModelOptions) => {
+      const filtered: MuseGlimmerLoadOptions = {
+        ...filterFamilyLoadOptions('muse_glimmer', options),
+        ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
+        ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
+      };
+      return MuseGlimmerModel.load(modelPath, Object.keys(filtered).length === 0 ? null : filtered);
+    },
     nativeModelClass: NativeMuseGlimmerModel,
   },
   harrier: {
@@ -250,6 +258,7 @@ export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
   if (modelType === 'inkling2') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'hy_v4_flash') return caps.backend === 'metal' || caps.backend === 'cuda';
   if (modelType === 'qwen4_exp') return caps.backend === 'metal' || caps.backend === 'cuda';
+  if (modelType === 'muse_glimmer') return caps.backend === 'metal' || caps.backend === 'cuda';
   return caps.backend === 'metal';
 }
 

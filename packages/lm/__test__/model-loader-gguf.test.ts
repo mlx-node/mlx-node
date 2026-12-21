@@ -179,7 +179,7 @@ describe('standalone GGUF model detection', () => {
     expect(loadSpy).toHaveBeenLastCalledWith(modelPath, expect.objectContaining({ activations: 'auto' }));
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { activations: 'auto' })).rejects.toThrow(
-      'only supported by qwen3_5, qwen3_5_moe and inkling2',
+      'only supported by muse_glimmer, qwen3_5, qwen3_5_moe and inkling2',
     );
   });
 
@@ -195,7 +195,7 @@ describe('standalone GGUF model detection', () => {
     );
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { kvFormat: 'int8' })).rejects.toThrow(
-      'only supported by qwen3_5, qwen3_5_moe, qwen4_exp, inkling2 and nemochonk',
+      'only supported by muse_glimmer, qwen3_5, qwen3_5_moe, qwen4_exp, inkling2 and nemochonk',
     );
   });
 
@@ -228,7 +228,7 @@ describe('standalone GGUF model detection', () => {
     );
     const other = await writeStandaloneGguf('deepseek41');
     await expect(loadModel(other.modelPath, { maxMemoryBytes: 1_024 })).rejects.toThrow(
-      'maxMemoryBytes (Metal memory budget) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
+      'maxMemoryBytes (Metal memory budget) is only supported by muse_glimmer, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
     );
   });
 
@@ -253,7 +253,7 @@ describe('standalone GGUF model detection', () => {
     });
     const other = await writeStandaloneGguf('deepseek41');
     await expect(loadModel(other.modelPath, { maxContextTokens: 102_400 })).rejects.toThrow(
-      'maxContextTokens (context token limit) is only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
+      'maxContextTokens (context token limit) is only supported by muse_glimmer, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
     );
   });
 
@@ -281,7 +281,7 @@ describe('standalone GGUF model detection', () => {
     });
     const gemma = await writeStandaloneGguf('gemma4');
     await expect(loadModel(gemma.modelPath, { cacheDisk: '0' })).rejects.toThrow(
-      'cacheDisk and cacheDir (the SSD state tier) are only supported by qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
+      'cacheDisk and cacheDir (the SSD state tier) are only supported by muse_glimmer, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash, inkling2 and nemochonk',
     );
   });
 
@@ -641,13 +641,56 @@ describe('standalone GGUF model detection', () => {
     await expect(detectModelType(modelPath)).resolves.toBe('gemma4');
   });
 
-  it('detects Muse from its GGUF header and passes the exact file to its loader', async () => {
+  it('detects Muse from its GGUF header and forwards MuseGlimmerLoadOptions and auto-discovered -assistant companions', async () => {
     const { modelPath } = await writeStandaloneGguf('muse-glimmer');
     await expect(detectModelType(modelPath)).resolves.toBe('muse_glimmer');
     const loaded = {} as MuseGlimmerModel;
     const loadSpy = vi.spyOn(MuseGlimmerModel, 'load').mockResolvedValue(loaded);
     await expect(loadModel(modelPath)).resolves.toBe(loaded);
-    expect(loadSpy).toHaveBeenCalledWith(modelPath);
+    expect(loadSpy).toHaveBeenCalledWith(modelPath, null);
+
+    await expect(
+      loadModel(modelPath, {
+        draftModelPath: '/tmp/muse-assistant',
+        kvFormat: 'int8',
+        maxMemoryBytes: 32_000_000_000,
+        maxContextTokens: 131_072,
+        decodeShare: 0.5,
+        activations: 'auto',
+        cacheDisk: 'auto',
+        cacheDir: '/tmp/muse-cache',
+      }),
+    ).resolves.toBe(loaded);
+    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, {
+      draftModelPath: '/tmp/muse-assistant',
+      kvFormat: 'int8',
+      maxMemoryBytes: 32_000_000_000,
+      maxContextTokens: 131_072,
+      decodeShare: 0.5,
+      activations: 'auto',
+      cacheDisk: 'auto',
+      cacheDir: '/tmp/muse-cache',
+    });
+
+    // Auto-discovers sibling Muse-Glimmer-1.5-30B-INT4-assistant companion unless opted out.
+    const store = await mkdtemp(join(tmpdir(), 'mlx-muse15-loader-'));
+    cleanups.push(() => rm(store, { recursive: true, force: true }));
+    const targetDir = join(store, 'Muse-Glimmer-1.5-30B-INT4');
+    const draftDir = join(store, 'Muse-Glimmer-1.5-30B-INT4-assistant');
+    await mkdir(targetDir, { recursive: true });
+    await mkdir(draftDir, { recursive: true });
+    await writeFile(join(targetDir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }), 'utf8');
+    await writeFile(join(draftDir, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }), 'utf8');
+    await writeFile(join(draftDir, 'model.safetensors'), 'weights', 'utf8');
+
+    await loadModel(targetDir);
+    if (supportsAutomaticDFlash2('muse_glimmer')) {
+      expect(loadSpy).toHaveBeenLastCalledWith(targetDir, { draftModelPath: draftDir });
+    } else {
+      expect(loadSpy).toHaveBeenLastCalledWith(targetDir, null);
+    }
+    await loadModel(targetDir, { autoLoadDraft: false });
+    expect(loadSpy).toHaveBeenLastCalledWith(targetDir, { autoLoadDraft: false });
   });
 
   it('keeps an existing sibling config.json authoritative', async () => {

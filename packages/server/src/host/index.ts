@@ -743,6 +743,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     modelsDir,
     opts.estimateContextWindow ?? nativeContextEstimate(),
     (entry) => pagedConfigOverrides.resolve(entry.path, entry.modelType),
+    (resolvedPath) => pagedConfigOverrides.claimPreparedLease(resolvedPath),
     {
       ...(opts.kvFormat !== undefined ? { kvFormat: opts.kvFormat } : {}),
       ...(opts.maxMemoryBytes !== undefined ? { maxMemoryBytes: opts.maxMemoryBytes } : {}),
@@ -1168,6 +1169,7 @@ function startContextEstimates(
   modelsDir: string,
   estimate: NonNullable<InferenceHostOptions['estimateContextWindow']>,
   resolvePath: (entry: DiscoveredModel) => Promise<string>,
+  claimPreparedLease: (resolvedPath: string) => string | undefined,
   options: Pick<Qwen35LoadOptions, 'kvFormat' | 'maxMemoryBytes' | 'maxContextTokens' | 'cacheDisk'>,
   canPrice: (entry: DiscoveredModel) => boolean,
 ): ContextEstimates {
@@ -1182,6 +1184,7 @@ function startContextEstimates(
       entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
     const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
     let window: number | undefined;
+    let leasedDir: string | undefined;
     try {
       const externalAutoDraft =
         autoDraftSupported && entry.modelType === 'qwen4_exp'
@@ -1193,6 +1196,7 @@ function startContextEstimates(
           : findDFlash2Draft(entry.path, entry.modelType, modelsDir);
       // Price the directory the load reads (the paged overlay's clone).
       const path = await resolvePath(entry);
+      leasedDir = claimPreparedLease(path);
       const autoDraftModelPath =
         externalAutoDraft ??
         (entry.modelType === 'qwen4_exp' && autoDraftSupported && path !== entry.path
@@ -1208,6 +1212,8 @@ function startContextEstimates(
       window = result.windowTokens;
     } catch {
       // A load reports the same failure with its plan.
+    } finally {
+      if (leasedDir !== undefined) releaseNativeGgufLease(leasedDir);
     }
     if (listed.get(entry.name)?.path !== entry.path) return;
     if (window === undefined) windows.delete(entry.name);
