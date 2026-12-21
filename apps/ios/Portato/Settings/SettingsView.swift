@@ -18,7 +18,15 @@ struct SettingsView: View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
-          if session.isDemo { demo } else { computers }
+          if session.isDemo { demo } else { device }
+          section("Answers") {
+            OutputLimitRow(session: session)
+          } note: {
+            Text(
+              "The most one reply on \(session.host.name) can use in Chat and Work, with every model. Thinking can use more on top. A reply that is running keeps the old limit."
+            )
+          }
+          if !session.isDemo { computers }
           section("About") {
             LabeledContent("Version", value: version).settingsRow()
             if let url = URL(string: "https://portato.si") {
@@ -59,7 +67,7 @@ struct SettingsView: View {
     .tint(Theme.foreground)
   }
 
-  @ViewBuilder private var computers: some View {
+  @ViewBuilder private var device: some View {
     section("This device") {
       DeviceNameRow(vault: portato.vault)
     } note: {
@@ -72,6 +80,9 @@ struct SettingsView: View {
         "Your computer encrypts each notification for this \(UIDevice.current.model). Portato's push service and Apple cannot read it."
       )
     }
+  }
+
+  private var computers: some View {
     section("Paired computers") {
       ForEach(hosts) { host in
         if host.id != hosts.first?.id { Divider().overlay(Theme.border) }

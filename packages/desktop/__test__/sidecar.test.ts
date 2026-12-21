@@ -224,6 +224,11 @@ describe('the readiness handshake', () => {
     expect(options.thinkingLevels).toBe(true);
   });
 
+  // Mutation: the option dropped → a family's own cap (8,192 for some) cuts replies below the app's setting.
+  it('serves every model without its family output cap', () => {
+    expect(sidecarHostOptions().uncappedOutput).toBe(true);
+  });
+
   it('asks for the whole-prompt capture of the cold tier families', () => {
     expect(sidecarHostOptions().persistWholePrompt).toBe(true);
   });

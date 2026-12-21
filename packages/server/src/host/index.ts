@@ -297,6 +297,12 @@ export interface InferenceHostOptions {
   thinkingEndText?: string;
   /** See `ServerConfig.thinkingLevels`. */
   thinkingLevels?: boolean;
+  /**
+   * Serve every model without its family's output cap (`maxOutputTokens` of the launch preset): a reply is as long as
+   * the client's `max_tokens` and the context window allow. For a host whose own client picks the length. Default
+   * `false`.
+   */
+  uncappedOutput?: boolean;
   /** See `ServerConfig.turnJournal`. */
   turnJournal?: TurnJournalOptions;
   /**
@@ -760,6 +766,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     boundModel ?? undefined,
     (name) => estimates.get(name),
     loadsAlone,
+    opts.uncappedOutput,
   );
   chatRef.current = chatController;
   const audioLoader = opts.loadAudioModel ?? loadAudioModel;

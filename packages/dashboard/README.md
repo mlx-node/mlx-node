@@ -70,7 +70,7 @@ packages/dashboard/
 
 ```bash
 yarn workspace @mlx-node/dashboard build       # tsc -b + vite build (ui → web)
-yarn workspace @mlx-node/dashboard build:ui    # ui only
+yarn workspace @mlx-node/dashboard build:ui    # ui only; needs `yarn build:ts` once
 yarn workspace @mlx-node/dashboard dev         # dev harness on a fixture home: http://127.0.0.1:5179/
 ```
 

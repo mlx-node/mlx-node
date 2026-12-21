@@ -782,6 +782,8 @@ export interface AgentHostOptions {
   loginPath?: Promise<string | null>;
   /** Work: whether the user's Claude Code setup loads, read at each start; on when absent. */
   claudeCode?: () => boolean;
+  /** The Max output tokens setting, read at each start. */
+  maxAnswerTokens: () => number;
   /** `GROK_HOME` of the Work agent: the runtime's agent home. Chat's is `paths.chatAgent`. */
   agentHome: string;
   /** The folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
@@ -1309,6 +1311,8 @@ export class AgentHost {
   private readonly now: () => number;
   private state: AgentModeState['state'] = 'stopped';
   private stale = false;
+  /** See {@link markStaleSoon}. */
+  private staleSoon = false;
   /** `session/new` calls in flight: a `session_start` hook line of a session not known yet belongs to one of them. */
   private sessionsNew = 0;
   private readonly creates = new Set<CreateRecord>();
@@ -1846,6 +1850,16 @@ export class AgentHost {
     this.stale = true;
     for (const s of this.sessions.values()) s.turn?.gap?.();
     this.emitState();
+    this.restartIfIdle();
+  }
+
+  /**
+   * A config change that can wait. As {@link markStale}, but the process also stays for a run that waits on the person,
+   * which only it can resume.
+   */
+  markStaleSoon(): void {
+    if (this.running === null && this.starting === null) return;
+    this.staleSoon = true;
     this.restartIfIdle();
   }
 
@@ -3846,12 +3860,12 @@ export class AgentHost {
         const newModel =
           modelId !== undefined && !listsModel(running, modelId) && (await this.servedSince(running, modelId));
         if (this.running !== running) continue;
-        const softStale = !this.stale && this.hasBrowserImagesStale();
+        const softStale = !this.stale && this.isSoftStale();
         if (!this.stale && !softStale && !newModel) return running;
         const held = this.hasWork(caller, !(sends && this.engineLost));
         if (newModel && (held || this.wakeComes() || this.runWaits())) throw new AgentHostError('agent-busy');
         if (held) return running;
-        if (softStale && !newModel && (this.wakeComes() || this.runWaits() || this.hasSchedules())) return running;
+        if (softStale && !newModel && (this.wakeComes() || this.softRestartWaits())) return running;
         await this.stopProcess(caller);
         if (this.running !== null) continue;
       }
@@ -3873,6 +3887,7 @@ export class AgentHost {
     this.state = 'starting';
     this.failure = null;
     this.stale = false;
+    this.staleSoon = false;
     this.engineLost = false;
     this.emitState();
     try {
@@ -3932,6 +3947,7 @@ export class AgentHost {
             paths: this.opts.paths,
             endpoint,
             username: this.opts.username ?? userInfo().username,
+            maxAnswerTokens: this.opts.maxAnswerTokens(),
           })
         : workAgentEnv({
             base: this.opts.baseEnv ?? process.env,
@@ -3939,6 +3955,7 @@ export class AgentHost {
             agentHome: this.opts.agentHome,
             loginPath,
             claudeCode: this.opts.claudeCode?.() ?? true,
+            maxAnswerTokens: this.opts.maxAnswerTokens(),
             nodeMaxOldSpaceMb,
           });
     if (launch.env !== undefined) Object.assign(env, launch.env);
@@ -4216,7 +4233,7 @@ export class AgentHost {
     for (const s of this.sessions.values()) {
       if (s.turn !== null || s.wake !== null || s.runs.size > 0 || s.op !== null || s.recap !== null) return true;
       if (s.switchingModel > 0 || s.previews.size > 0 || s.deleting.size > 0 || processWork(s)) return true;
-      if (!this.stale && (s.tracker.scheduleCount() > 0 || runsWait(s))) return true;
+      if (!this.stale && ((!this.staleSoon && s.tracker.scheduleCount() > 0) || runsWait(s))) return true;
     }
     return false;
   }
@@ -4236,20 +4253,20 @@ export class AgentHost {
   /** After a turn, a wake, a run, a helper, a command or a schedule ended: the stale restart, else the idle timer. */
   private idleStep(): void {
     this.syncMemoryGuardActive();
-    if (this.stale || this.hasBrowserImagesStale()) this.restartIfIdle();
+    if (this.stale || this.isSoftStale()) this.restartIfIdle();
     else this.scheduleIdle();
   }
 
   private restartIfIdle(): void {
     const hard = this.stale;
-    const soft = !hard && this.hasBrowserImagesStale();
+    const soft = !hard && this.isSoftStale();
     if ((!hard && !soft) || this.running === null) return;
     if (this.hasWork()) {
       // Only helpers hold it: the idle timer's guard drops the ones the agent no longer runs.
       this.scheduleIdle();
       return;
     }
-    if (soft && (this.runWaits() || this.hasSchedules())) {
+    if (soft && this.softRestartWaits()) {
       this.scheduleIdle();
       return;
     }
@@ -4257,9 +4274,15 @@ export class AgentHost {
     else void this.stopIdle();
   }
 
-  private hasBrowserImagesStale(): boolean {
+  private isSoftStale(): boolean {
+    if (this.staleSoon) return true;
     for (const s of this.sessions.values()) if (s.hot && s.browser && s.browserImagesStale) return true;
     return false;
+  }
+
+  /** A config change does not wait for a schedule: the agent loads it again with its conversation. */
+  private softRestartWaits(): boolean {
+    return this.runWaits() || (!this.staleSoon && this.hasSchedules());
   }
 
   private hasSchedules(): boolean {

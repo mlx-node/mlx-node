@@ -11227,6 +11227,102 @@ describe('createHandler', () => {
       },
     );
 
+    // The `/v1/messages` twin is in `messages-handler.test.ts`: raw answers of
+    // real sessions with what the native chat finalizer gives for them.
+    // Mutations: release a run of closing tags as it arrives → red (first case);
+    // drop a run before other text → red (second case, sent twice); read the
+    // answer from `publicRawText` → red (third case).
+    const searchBlock = (q: string): string =>
+      `<tool_call>\n<function=search>\n<parameter=q>\n${q}\n</parameter>\n</function>\n</tool_call>`;
+    const searchCall = (q: string) => ({
+      id: `call_${q}`,
+      name: 'search',
+      arguments: { q },
+      status: 'ok',
+      rawContent: searchBlock(q),
+    });
+    const sample =
+      'It wrote:\n```\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n```\nThat is all.';
+
+    it.each(
+      [
+        {
+          name: 'closing tags no call owns, then two calls',
+          raw: `</parameter>\n</tool_call>\n${searchBlock('a')}\n${searchBlock('b')}`,
+          native: { text: '', toolCalls: [searchCall('a'), searchCall('b')], finishReason: 'tool_calls' },
+          text: '',
+          calls: ['{"q":"a"}', '{"q":"b"}'],
+          status: 'completed',
+        },
+        {
+          name: 'a sample of the format in a fence',
+          raw: sample,
+          native: { text: sample, toolCalls: [], finishReason: 'stop' },
+          text: sample,
+          calls: [],
+          status: 'completed',
+        },
+        {
+          name: 'a call cut by max_output_tokens',
+          raw: 'Now I write the page:<tool_call>\n<function=write>\n<parameter=content>\n<!DOCTYPE html>\n<p>cut',
+          native: { text: 'Now I write the page:', toolCalls: [], finishReason: 'length' },
+          text: 'Now I write the page:',
+          calls: [],
+          status: 'incomplete',
+        },
+      ].flatMap((row) => [
+        { ...row, stream: false },
+        { ...row, stream: true },
+      ]),
+    )('tool markup: $name (stream=$stream)', async ({ raw, native, text, calls, status, stream }) => {
+      const result = makeChatResult({ ...native, rawText: raw, publicRawText: raw } as unknown as Partial<ChatResult>);
+      const registry = new ModelRegistry();
+      registry.register(
+        'stream-model',
+        stream
+          ? createMockStreamModel([
+              ...Array.from(raw, (chunk) => ({ done: false, text: chunk, isReasoning: false })),
+              { ...result, done: true, thinking: null },
+            ])
+          : createMockModel(result),
+      );
+      const handler = createHandler(registry);
+      const req = createMockReq('POST', '/v1/responses', {
+        model: 'stream-model',
+        input: 'go',
+        tools: RESPONSE_TOOLS,
+        stream,
+      });
+      const { res, getBody, waitForEnd } = createMockRes();
+      await handler(req, res);
+      await waitForEnd();
+
+      let response: { status: string; output: Array<Record<string, unknown>>; output_text: string } | undefined;
+      if (stream) {
+        let event = '';
+        let deltas = '';
+        for (const line of getBody().split('\n')) {
+          if (line.startsWith('event: ')) event = line.slice(7);
+          if (!line.startsWith('data: ')) continue;
+          const data = JSON.parse(line.slice(6));
+          if (event === 'response.output_text.delta') deltas += data.delta;
+          if (event === 'response.completed') response = data.response;
+        }
+        expect(deltas).toBe(text);
+      } else {
+        response = JSON.parse(getBody());
+      }
+      expect(response!.output_text).toBe(text);
+      expect(response!.output.map((item) => item.type)).toEqual([
+        ...(text ? ['message'] : []),
+        ...calls.map(() => 'function_call'),
+      ]);
+      expect(response!.output.filter((item) => item.type === 'function_call').map((item) => item.arguments)).toEqual(
+        calls,
+      );
+      expect(response!.status).toBe(status);
+    });
+
     it('skips message item when final text is empty and tool calls are present', async () => {
       // Model immediately produces tool-call markup, no visible text
       const streamEvents = [

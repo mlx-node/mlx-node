@@ -2312,6 +2312,30 @@ describe('Work host: workflow runs that left active', () => {
     );
   }, 30_000);
 
+  // Mutation: `markStale` instead → the process that alone can resume the run stops at once. Drop `staleSoon` from
+  // `isSoftStale` → the agent keeps the old config after the run too.
+  it('a config change that can wait: a paused run keeps the agent; its end restarts it', async () => {
+    const g = gateFiles();
+    await withFake(
+      'work-workflow-run',
+      async (fake) => {
+        const id = await session(fake);
+        await startRun(fake, id);
+        writeFileSync(g.complete, '');
+        await until(() => first(fake, id)?.live === false);
+        fake.host.markStaleSoon();
+        await sleep(100);
+        expect(fake.host.modeState().state).toBe('ready');
+        expect(first(fake, id)).toMatchObject({ status: 'user_paused', waiting: true });
+        expect((await start(fake, id, 'p2').done).outcome).toBe('completed');
+        expect(first(fake, id)).toMatchObject({ status: 'cancelled', by: 'main-agent' });
+        await until(() => fake.host.modeState().state === 'stopped', 5_000);
+        expect(fake.records().filter((r) => r.kind === 'start')).toHaveLength(1);
+      },
+      work({ ask: false, completeOn: g.complete, status: 'user_paused' }, [control({ verb: 'stop' })]),
+    );
+  }, 20_000);
+
   // Mutation: drop `emitRuns` when the wake starts → the page's run still says its wake is due, so the block says
   // "Writing up the result" after the wake row came.
   it("a run's end makes its wake due on its view; the wake's start clears it and tells the page", async () => {

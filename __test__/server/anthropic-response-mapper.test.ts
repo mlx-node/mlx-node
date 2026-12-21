@@ -1069,32 +1069,43 @@ describe('visibleAnswerText nameless calls', () => {
     expect(visibleAnswerText({ text: 'AFTER', toolCalls: [nameless] }, true)).toBe(`AFTER${block}`);
   });
 
-  // The native parser strips a `<tool_call>` block it cannot read without
-  // listing it. Mutation: keep the unlisted blocks in the rebuild → red (the
-  // nameless block goes after the prose).
-  it('a block the parser does not list does not move the nameless block', () => {
-    const stopBlock = '<tool_call>\n<function=>\n<parameter=x>\nSTOP\n</parameter>\n</function>\n</tool_call>';
-    const unknown = '<tool_call>???</tool_call>';
-    expect(
-      visibleAnswerText(
-        {
-          text: 'BEFORE  AFTER  TAIL',
-          publicRawText: `BEFORE ${stopBlock} AFTER ${unknown} TAIL`,
-          toolCalls: [{ ...nameless, rawContent: stopBlock }],
-        },
-        true,
-      ),
-    ).toBe(`BEFORE ${stopBlock} AFTER  TAIL`);
-    expect(
-      visibleAnswerText(
-        {
-          text: 'BEFORE  MID STOP AFTER',
-          publicRawText: `BEFORE ${block} MID STOP AFTER ${unknown}`,
-          toolCalls: [nameless],
-        },
-        true,
-      ),
-    ).toBe(`BEFORE ${block} MID STOP AFTER`);
+  // The texts are what the native chat finalizer gives. Mutations: strip a
+  // closed block that no call lists → red (first case); keep the closing tags
+  // or the doubled opening tag beside a call in the rebuild → red (second and
+  // third case); need the text to reach the end of the raw text → red (last two).
+  it.each([
+    {
+      name: 'a <tool_call> that opens no call',
+      raw: `BEFORE ${block} AFTER <tool_call>???</tool_call> TAIL`,
+      text: 'BEFORE  AFTER <tool_call>???</tool_call> TAIL',
+      want: `BEFORE ${block} AFTER <tool_call>???</tool_call> TAIL`,
+    },
+    {
+      name: 'closing tags no call owns',
+      raw: `BEFORE </parameter>\n${block}\n</tool_call> AFTER`,
+      text: 'BEFORE  AFTER',
+      want: `BEFORE ${block} AFTER`,
+    },
+    {
+      name: 'a doubled opening tag',
+      raw: `BEFORE\n<tool_call>\n${block} AFTER`,
+      text: 'BEFORE\n AFTER',
+      want: `BEFORE\n${block} AFTER`,
+    },
+    {
+      name: 'closing tags at the end',
+      raw: `BEFORE ${block} AFTER\n</parameter>\n</tool_call>`,
+      text: 'BEFORE  AFTER',
+      want: `BEFORE ${block} AFTER`,
+    },
+    {
+      name: 'a call cut by the token limit',
+      raw: `BEFORE ${block} MID <tool_call>\n<function=write>\n<parameter=content>\ncut`,
+      text: 'BEFORE  MID',
+      want: `BEFORE ${block} MID`,
+    },
+  ])('$name does not move the nameless block', ({ raw, text, want }) => {
+    expect(visibleAnswerText({ text, publicRawText: `\n\n${raw}`, toolCalls: [nameless] }, true)).toBe(want);
   });
 });
 

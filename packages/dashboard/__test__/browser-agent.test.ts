@@ -43,6 +43,7 @@ import {
   workGuardManifest,
   workGuardName,
 } from '../src/chat/agent/profiles.js';
+import { ANSWER_TOKENS_DEFAULT } from '../src/chat/answer-tokens.js';
 import { callSignature, type BrowserGrant, type BrowserJob } from '../src/chat/browser-host/broker.js';
 import { ledgerAdds } from '../src/chat/browser-host/format.js';
 import { BrowserService, type BrowserHooks, type BrowserSource } from '../src/chat/browser-host/service.js';
@@ -294,6 +295,7 @@ async function browserFake(options: FakeOptions): Promise<Fake> {
       options.pluginDirs === undefined ? {} : { workPluginDirs: () => options.pluginDirs!(paths) },
     ),
     clientVersion: '0.0.0-test',
+    maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
     chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
     webServer: { command: process.execPath, script: join(root, 'no-server.js') },
     baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
@@ -5024,6 +5026,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
         }),
       providers: noProviders(),
       clientVersion: '0.0.0-test',
+      maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
       chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
       webServer: { command: process.execPath, script: join(root, 'no-server.js') },
       baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
@@ -5135,6 +5138,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
         }),
       providers: noProviders(),
       clientVersion: '0.0.0-test',
+      maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
       chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
       webServer: { command: process.execPath, script: join(root, 'no-server.js') },
       baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
@@ -5568,6 +5572,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
         }),
       providers: noProviders(),
       clientVersion: '0.0.0-test',
+      maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
       chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
       webServer: { command: process.execPath, script: join(root, 'no-server.js') },
       baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
@@ -7615,6 +7620,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
         }),
       providers: noProviders(),
       clientVersion: '0.0.0-test',
+      maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
       chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
       webServer: { command: process.execPath, script: join(root, 'no-server.js') },
       baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },

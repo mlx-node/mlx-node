@@ -1,8 +1,8 @@
 use super::lfm2::{LFM2_TOOL_CALL_END, LFM2_TOOL_CALL_START};
 use super::markup::all_positions;
 use super::{
-    CHATML_MARKUP, MarkupSpec, ToolCallResult, extract_tag_blocks, parse_tool_calls,
-    strip_tag_blocks,
+    CHATML_MARKUP, MarkupSpec, ToolCallResult, extract_tag_blocks, parse_chat_tool_calls,
+    parse_cut_chat_tool_calls, parse_tool_calls, strip_tag_blocks,
 };
 
 /// Parse thinking content from generated text
@@ -485,7 +485,22 @@ fn missing_open_close(
 /// tool-call markup (`<tool_call>` and the LFM2 sentinel pair) and
 /// `<think>` tags removed.
 pub fn parse_generation_output(text: &str) -> (String, Vec<ToolCallResult>, Option<String>) {
-    let (text_without_tools, tool_calls) = parse_tool_calls(text);
+    with_thinking(parse_tool_calls(text))
+}
+
+/// [`parse_generation_output`] over [`parse_chat_tool_calls`].
+pub(crate) fn parse_chat_output(text: &str) -> (String, Vec<ToolCallResult>, Option<String>) {
+    with_thinking(parse_chat_tool_calls(text))
+}
+
+/// [`parse_generation_output`] over [`parse_cut_chat_tool_calls`].
+pub(crate) fn parse_cut_chat_output(text: &str) -> (String, Vec<ToolCallResult>, Option<String>) {
+    with_thinking(parse_cut_chat_tool_calls(text))
+}
+
+fn with_thinking(
+    (text_without_tools, tool_calls): (String, Vec<ToolCallResult>),
+) -> (String, Vec<ToolCallResult>, Option<String>) {
     let (cleaned_text, thinking) = parse_thinking(&text_without_tools);
     (cleaned_text, tool_calls, thinking)
 }

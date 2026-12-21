@@ -3734,9 +3734,9 @@ describe('ChatSession', () => {
       expect(config?.thinkingTokenBudget).toBe(15_000);
     });
 
-    // The Work cap of the app (answer room 16,384 + budget 12,000) in a window
-    // that leaves 10,000. Mutation: divide by `requested` alone → red (4,227).
-    it('keeps the agent budget its share when the window lowers the Work cap', async () => {
+    // The window leaves 10,000 of the 28,384 asked for. Mutation: divide by
+    // `requested` alone → red (4,227).
+    it('keeps the agent budget its share when the window lowers the output limit', async () => {
       const mock = makeMockModel();
       const session = new ChatSession(withCapacity(mock.model, 262_144, 252_144));
 

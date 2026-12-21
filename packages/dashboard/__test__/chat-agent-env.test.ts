@@ -8,12 +8,8 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import {
   AGENT_IDLE_TIMEOUT_SECS,
-  CHAT_ANSWER_TOKENS,
-  CHAT_MAX_COMPLETION_TOKENS,
   chatAgentEnv,
   CLAUDE_CODE_OFF_ENV,
-  WORK_ANSWER_TOKENS,
-  WORK_MAX_COMPLETION_TOKENS,
   workAgentEnv,
   workInherited,
   workOverlay,
@@ -63,13 +59,14 @@ import { chatPaths, writeWorkGuard, writeWorkWebGuardFlag } from '../src/chat/pa
 const paths = chatPaths('/r');
 const endpoint = { url: 'http://127.0.0.1:4321', token: 'tok-INFERENCE' };
 const AGENT_HOME = '/Users/dev/.mlx-agent';
+const ROOM = 65_536;
 
 describe('chatAgentEnv', () => {
   it('is exactly the Chat table and inherits nothing', () => {
     const before = process.env.SOME_PARENT_VAR;
     process.env.SOME_PARENT_VAR = 'leak';
     try {
-      expect(chatAgentEnv({ paths, endpoint, username: 'dev' })).toEqual({
+      expect(chatAgentEnv({ paths, endpoint, username: 'dev', maxAnswerTokens: ROOM })).toEqual({
         PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
         HOME: '/r/chat-home',
         USER: 'dev',
@@ -104,7 +101,7 @@ describe('chatAgentEnv', () => {
         GROK_WORKFLOWS: '0',
         GROK_TWO_PASS_COMPACTION: '0',
         GROK_COMPACTION_WALL_CLOCK_SECS: '0',
-        GROK_CONFIG: '{"models":{"max_completion_tokens":20192}}',
+        GROK_CONFIG: '{"models":{"max_completion_tokens":77536}}',
       });
     } finally {
       if (before === undefined) delete process.env.SOME_PARENT_VAR;
@@ -131,7 +128,7 @@ describe('workAgentEnv', () => {
   };
 
   it('keeps the parent env, removes the app internals and every provider key, and injects no Firecrawl CLI vars', () => {
-    const env = workAgentEnv({ base, endpoint, agentHome: AGENT_HOME });
+    const env = workAgentEnv({ base, endpoint, agentHome: AGENT_HOME, maxAnswerTokens: ROOM });
     expect(env.PATH).toBe('/usr/bin:/opt/homebrew/bin');
     expect(env.HOME).toBe('/Users/dev');
     for (const name of ['ELECTRON_RUN_AS_NODE', 'MLX_DESKTOP_CLI', 'NAPI_RS_NATIVE_LIBRARY_PATH', 'NODE_OPTIONS']) {
@@ -160,19 +157,31 @@ describe('workAgentEnv', () => {
     expect(env.GROK_TWO_PASS_COMPACTION).toBe('0');
     expect(env.GROK_COMPACTION_WALL_CLOCK_SECS).toBe('0');
     expect(env.GROK_CONFIG).toBe(
-      '{"mine":true,"models":{"max_completion_tokens":28384,"inference_idle_timeout_secs":3600}}',
+      '{"mine":true,"models":{"max_completion_tokens":77536,"inference_idle_timeout_secs":3600}}',
     );
     expect(env.GROK_HOME).toBe(AGENT_HOME);
   });
 
   it('sets NODE_OPTIONS=--max-old-space-size when nodeMaxOldSpaceMb is provided while still stripping inherited NODE_OPTIONS', () => {
-    const capped = workAgentEnv({ base, endpoint, agentHome: AGENT_HOME, nodeMaxOldSpaceMb: 6144 });
+    const capped = workAgentEnv({
+      base,
+      endpoint,
+      agentHome: AGENT_HOME,
+      maxAnswerTokens: ROOM,
+      nodeMaxOldSpaceMb: 6144,
+    });
     expect(capped.NODE_OPTIONS).toBe('--max-old-space-size=6144');
     expect(capped.NODE_OPTIONS).not.toContain('--inspect');
 
     // Invalid or non-positive values do not set NODE_OPTIONS and still strip inherited flags.
     for (const invalid of [0, -1024, 1024.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      const env = workAgentEnv({ base, endpoint, agentHome: AGENT_HOME, nodeMaxOldSpaceMb: invalid });
+      const env = workAgentEnv({
+        base,
+        endpoint,
+        agentHome: AGENT_HOME,
+        maxAnswerTokens: ROOM,
+        nodeMaxOldSpaceMb: invalid,
+      });
       expect(env).not.toHaveProperty('NODE_OPTIONS');
     }
   });
@@ -183,6 +192,7 @@ describe('workAgentEnv', () => {
       base: { ...base, GROK_ACTIVE_AGENT_MESSAGES: '0' },
       endpoint,
       agentHome: AGENT_HOME,
+      maxAnswerTokens: ROOM,
     });
     expect(env.GROK_ACTIVE_AGENT_MESSAGES).toBe('1');
   });
@@ -191,14 +201,14 @@ describe('workAgentEnv', () => {
   // currently connecting" while a server of the user's is still in its handshake.
   it('starts MCP servers blocking, also over an inherited value; the Chat env above has none', () => {
     for (const own of [{}, { MCP_INIT_STRATEGY: 'progressive' }]) {
-      const env = workAgentEnv({ base: { ...base, ...own }, endpoint, agentHome: AGENT_HOME });
+      const env = workAgentEnv({ base: { ...base, ...own }, endpoint, agentHome: AGENT_HOME, maxAnswerTokens: ROOM });
       expect(env.MCP_INIT_STRATEGY).toBe('blocking');
     }
   });
 
   it('sets CDPATH empty, also over a CDPATH of the app, so the agent does not fill it from the login shell', () => {
     for (const own of [{}, { CDPATH: '/Users/dev:.' }]) {
-      const env = workAgentEnv({ base: { ...base, ...own }, endpoint, agentHome: AGENT_HOME });
+      const env = workAgentEnv({ base: { ...base, ...own }, endpoint, agentHome: AGENT_HOME, maxAnswerTokens: ROOM });
       expect(Object.hasOwn(env, 'CDPATH')).toBe(true);
       expect(env.CDPATH).toBe('');
     }
@@ -209,23 +219,31 @@ describe('workAgentEnv', () => {
       base: { ...base, GROK_TWO_PASS_COMPACTION: '1', GROK_COMPACTION_WALL_CLOCK_SECS: '300' },
       endpoint,
       agentHome: AGENT_HOME,
+      maxAnswerTokens: ROOM,
     });
     expect([env.GROK_TWO_PASS_COMPACTION, env.GROK_COMPACTION_WALL_CLOCK_SECS]).toEqual(['0', '0']);
     expect(AGENT_IDLE_TIMEOUT_SECS).toBe(3600);
   });
 
-  // Mutation: the cap is the answer room alone → red (16,384 and 8,192).
-  it('caps each mode at its answer room plus the host thinking budget', () => {
+  // Mutations: the cap is the answer room alone, or one mode has a cap of its own → red.
+  it('caps both modes at the answer room of the setting plus the host thinking budget', () => {
     expect(AGENT_HOST_THINKING.tokenBudget).toBe(12_000);
-    expect(WORK_MAX_COMPLETION_TOKENS).toBe(28_384);
-    expect(CHAT_MAX_COMPLETION_TOKENS).toBe(20_192);
-    expect(WORK_MAX_COMPLETION_TOKENS - WORK_ANSWER_TOKENS).toBe(AGENT_HOST_THINKING.tokenBudget);
-    expect(CHAT_MAX_COMPLETION_TOKENS - CHAT_ANSWER_TOKENS).toBe(AGENT_HOST_THINKING.tokenBudget);
+    const capOf = (env: Record<string, string>): unknown => JSON.parse(env.GROK_CONFIG!).models.max_completion_tokens;
+    for (const room of [1_024, 32_768, 131_072]) {
+      const chat = chatAgentEnv({ paths, endpoint, username: 'dev', maxAnswerTokens: room });
+      const work = workAgentEnv({ base: { PATH: '/bin' }, endpoint, agentHome: AGENT_HOME, maxAnswerTokens: room });
+      expect([room, capOf(chat), capOf(work)]).toEqual([room, room + 12_000, room + 12_000]);
+    }
   });
 
-  it('caps output at 28,384 tokens when the user set no config', () => {
-    const env = workAgentEnv({ base: { PATH: '/bin' }, endpoint, agentHome: '/custom/agent' });
-    expect(env.GROK_CONFIG).toBe('{"models":{"max_completion_tokens":28384,"inference_idle_timeout_secs":3600}}');
+  it('sets the agent home it is given, and the cap and the stall limit when the user set no config', () => {
+    const env = workAgentEnv({
+      base: { PATH: '/bin' },
+      endpoint,
+      agentHome: '/custom/agent',
+      maxAnswerTokens: ROOM,
+    });
+    expect(env.GROK_CONFIG).toBe('{"models":{"max_completion_tokens":77536,"inference_idle_timeout_secs":3600}}');
     expect(env.GROK_HOME).toBe('/custom/agent');
   });
 
@@ -241,6 +259,7 @@ describe('workAgentEnv', () => {
       },
       endpoint,
       agentHome: AGENT_HOME,
+      maxAnswerTokens: ROOM,
     });
     expect(env.GROK_HOME).toBe(AGENT_HOME);
     expect(env).not.toHaveProperty('GROK_AUTH_PATH');
@@ -249,7 +268,7 @@ describe('workAgentEnv', () => {
 
   // Mutations: `=` for `??=` (the user's own number is overwritten), or the line dropped → red.
   it('caps the loopback connect attempts at 3 unless the user exported a number', () => {
-    expect(workAgentEnv({ base, endpoint, agentHome: AGENT_HOME })).toHaveProperty(
+    expect(workAgentEnv({ base, endpoint, agentHome: AGENT_HOME, maxAnswerTokens: ROOM })).toHaveProperty(
       'GROK_LOOPBACK_CONNECT_MAX_ATTEMPTS',
       '3',
     );
@@ -257,12 +276,13 @@ describe('workAgentEnv', () => {
       base: { ...base, GROK_LOOPBACK_CONNECT_MAX_ATTEMPTS: '9' },
       endpoint,
       agentHome: AGENT_HOME,
+      maxAnswerTokens: ROOM,
     });
     expect(own.GROK_LOOPBACK_CONNECT_MAX_ATTEMPTS).toBe('9');
   });
 
   it("keeps the user's own overlay and puts the cap and the stall limit inside it; a value that is not an object is replaced", () => {
-    const cap = '{"models":{"max_completion_tokens":28384,"inference_idle_timeout_secs":3600}}';
+    const cap = '{"models":{"max_completion_tokens":77536,"inference_idle_timeout_secs":3600}}';
     const rows: Array<[string | undefined, string]> = [
       [undefined, cap],
       ['', cap],
@@ -272,11 +292,11 @@ describe('workAgentEnv', () => {
       ['{"models":"x"}', cap],
       [
         '{"features":{"a":true}}',
-        '{"features":{"a":true},"models":{"max_completion_tokens":28384,"inference_idle_timeout_secs":3600}}',
+        '{"features":{"a":true},"models":{"max_completion_tokens":77536,"inference_idle_timeout_secs":3600}}',
       ],
       [
         '{"models":{"default_reasoning_effort":"low","max_completion_tokens":99999}}',
-        '{"models":{"default_reasoning_effort":"low","max_completion_tokens":28384,"inference_idle_timeout_secs":3600}}',
+        '{"models":{"default_reasoning_effort":"low","max_completion_tokens":77536,"inference_idle_timeout_secs":3600}}',
       ],
       [
         '{"models":{"max_completion_tokens":4096}}',
@@ -290,31 +310,32 @@ describe('workAgentEnv', () => {
       ['{"models":{"max_completion_tokens":"8"}}', cap],
       [
         '{"models":{"inference_idle_timeout_secs":7200}}',
-        '{"models":{"inference_idle_timeout_secs":7200,"max_completion_tokens":28384}}',
+        '{"models":{"inference_idle_timeout_secs":7200,"max_completion_tokens":77536}}',
       ],
       [
         '{"models":{"inference_idle_timeout_secs":60}}',
-        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":28384}}',
+        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":77536}}',
       ],
       [
         '{"models":{"inference_idle_timeout_secs":"x"}}',
-        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":28384}}',
+        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":77536}}',
       ],
       [
         '{"models":{"inference_idle_timeout_secs":3600.5}}',
-        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":28384}}',
+        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":77536}}',
       ],
       [
         '{"models":{"inference_idle_timeout_secs":0}}',
-        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":28384}}',
+        '{"models":{"inference_idle_timeout_secs":3600,"max_completion_tokens":77536}}',
       ],
     ];
     for (const [base, want] of rows) {
-      expect([base, workOverlay(base)]).toEqual([base, want]);
+      expect([base, workOverlay(base, ROOM)]).toEqual([base, want]);
       const env = workAgentEnv({
         base: base === undefined ? {} : { GROK_CONFIG: base },
         endpoint,
         agentHome: AGENT_HOME,
+        maxAnswerTokens: ROOM,
       });
       expect([base, env.GROK_CONFIG]).toEqual([base, want]);
     }
@@ -330,14 +351,14 @@ describe('workAgentEnv', () => {
       GROK_CLAUDE_MCPS_ENABLED: 'false',
       GROK_CLAUDE_PLUGINS_ENABLED: 'false',
     });
-    const env = workAgentEnv({ base: {}, endpoint, agentHome: AGENT_HOME, claudeCode: false });
+    const env = workAgentEnv({ base: {}, endpoint, agentHome: AGENT_HOME, maxAnswerTokens: ROOM, claudeCode: false });
     expect(env.GROK_CLAUDE_PLUGINS_ENABLED).toBe('false');
   });
 
   // Mutations: the switches set with `??=` (an inherited `true` keeps Claude Code on), or set while the setting is on.
   it('Claude Code off sets every switch over inherited values; on or absent leaves the inherited env alone', () => {
     const inherited = Object.fromEntries(Object.keys(CLAUDE_CODE_OFF_ENV).map((name) => [name, 'true']));
-    const input = { endpoint, agentHome: AGENT_HOME };
+    const input = { endpoint, agentHome: AGENT_HOME, maxAnswerTokens: ROOM };
     const off = workAgentEnv({ ...input, base: { ...base, ...inherited }, claudeCode: false });
     for (const [name, value] of Object.entries(CLAUDE_CODE_OFF_ENV)) expect([name, off[name]]).toEqual([name, value]);
     for (const claudeCode of [true, undefined]) {
@@ -976,6 +997,7 @@ describe('session contract', () => {
       paths: winPaths,
       endpoint,
       username: 'dev',
+      maxAnswerTokens: ROOM,
       platform: 'win32',
       systemRoot: 'D:\\Windows',
     });

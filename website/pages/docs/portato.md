@@ -32,6 +32,7 @@ Chat talks to a local model. It has no shell and no file access. It sees what yo
 - Attach text files, pictures and PDFs of up to 20 pages with ⌘U, paste or drop. Pictures and PDFs need a model that takes images.
 - Code in an answer is colored by language.
 - Pick the thinking level (Off, Low, Medium, High) in the model picker, for models that have one.
+- Set how long one answer can be, in Chat and in Work, with **Max output tokens** under **Settings › Coding › Answers**, or in **Settings** in Portato on your iPhone (65,536 by default, thinking not counted). The model's context window still limits an answer.
 - Web search is off until you choose a provider under **Web Search** (DuckDuckGo needs no key; other providers use your own key).
 - Chat can open, click, type and read web pages in an isolated browser tab in **Peek** while you watch.
 

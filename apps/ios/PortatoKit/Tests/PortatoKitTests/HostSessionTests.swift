@@ -293,6 +293,20 @@ private final class FakeChannel: HostChannel {
     #expect(channel.calls.map(\.body) == [["editing": true], ["editing": false]])
   }
 
+  /// The host refuses a body with any other field. An older one answers without the number.
+  @Test func theOutputLimitIsReadAndSavedAlone() async throws {
+    let path = "/api/chat/work/settings"
+    let channel = FakeChannel([path: ["claudeCode": true, "maxAnswerTokens": 32_768]])
+    let session = HostSession(host: Self.host, channel: channel)
+    #expect(try await session.maxOutputTokens() == 32_768)
+    #expect(try await session.setMaxOutputTokens(32_768) == 32_768)
+    #expect(channel.calls.map(\.path) == [path, path])
+    #expect(channel.calls[0].body == nil)
+    #expect(channel.calls[1].body?.encodedText() == #"{"maxAnswerTokens":32768}"#)
+    let old = HostSession(host: Self.host, channel: FakeChannel([path: ["claudeCode": true]]))
+    #expect(try await old.maxOutputTokens() == nil)
+  }
+
   /// Send again must not drop the files or "Plan first".
   @Test func aSentMessageIsKept() async throws {
     let channel = FakeChannel([

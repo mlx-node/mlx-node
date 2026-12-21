@@ -742,6 +742,8 @@ export class ChatService {
   private defaultEpoch = 0;
   /** Each request that names `claudeCode` adds 1: an older save never puts its value back into memory. */
   private claudeCodeEpoch = 0;
+  /** Each request that names `maxAnswerTokens` adds 1: an older save never puts its value back into memory. */
+  private maxAnswerTokensEpoch = 0;
   private readonly gitDeps: GitDeps;
   /** The git binary found, kept for the app run; a miss is looked for again at the next read. */
   private gitBin: string | null = null;
@@ -938,6 +940,7 @@ export class ChatService {
         webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
         extraCaCerts: options.extraCaCerts,
         username: options.username,
+        maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
         sessionDir: (id) => this.sessionDir('chat', id),
         listener: this.listenerFor('chat'),
       }),
@@ -949,6 +952,7 @@ export class ChatService {
         baseEnv: options.baseEnv,
         loginPath: options.workLoginPath,
         claudeCode: () => this.workSettings.claudeCode,
+        maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
         tempRoots: this.tempRoots,
         refused: this.folderRules.refused.map((f) => realFolder(f)),
         checkCwd: (path) => checkWorkFolder(path, this.folderRules),
@@ -1442,7 +1446,9 @@ export class ChatService {
 
   /**
    * Saves the Work settings. A change of `claudeCode` marks the Work host stale: an idle agent stops at once, a
-   * running answer keeps the agent it started with, and the next start reads the new value. Chat is not touched.
+   * running answer keeps the agent it started with, and the next start reads the new value. A change of
+   * `maxAnswerTokens` does the same to both hosts, but it also waits for a paused run; the other two settings never
+   * touch Chat.
    * `defaultPermissionMode` keeps the laws of a conversation's mode: a move down is in memory in this tick (the New
    * screen and the next create see it at once), calls back a raise that waits, and answers once it is on disk; a raise
    * needs `up` (the confirm's answer), is written before memory takes it, and is refused when another request named
@@ -1472,25 +1478,36 @@ export class ChatService {
       }
     }
     if (patch.claudeCode !== undefined) this.claudeCodeEpoch += 1;
+    if (patch.maxAnswerTokens !== undefined) this.maxAnswerTokensEpoch += 1;
     const defaultEpoch = this.defaultEpoch;
     const claudeCodeEpoch = this.claudeCodeEpoch;
+    const maxAnswerTokensEpoch = this.maxAnswerTokensEpoch;
     const run = this.workSettingsChain.then(async () => {
       this.assertOpen();
       if (raise !== null && this.defaultEpoch !== defaultEpoch) throw modeChanged();
       const code = patch.claudeCode !== undefined && this.claudeCodeEpoch === claudeCodeEpoch ? patch.claudeCode : null;
+      const answerTokens =
+        patch.maxAnswerTokens !== undefined && this.maxAnswerTokensEpoch === maxAnswerTokensEpoch
+          ? patch.maxAnswerTokens
+          : null;
       const next: WorkSettings = { ...this.workSettings };
       if (code !== null) next.claudeCode = code;
+      if (answerTokens !== null) next.maxAnswerTokens = answerTokens;
       if (raise !== null) next.defaultPermissionMode = raise;
       await this.saveWorkSettings(next);
       // Only what this save changed, and only where no newer request named the field since.
       const live: WorkSettings = { ...this.workSettings };
       if (code !== null && this.claudeCodeEpoch === claudeCodeEpoch) live.claudeCode = code;
+      if (answerTokens !== null && this.maxAnswerTokensEpoch === maxAnswerTokensEpoch)
+        live.maxAnswerTokens = answerTokens;
       const raised = raise !== null && this.defaultEpoch === defaultEpoch ? raise : null;
       if (raised !== null) live.defaultPermissionMode = raised;
       const stale = live.claudeCode !== this.workSettings.claudeCode;
+      const answerStale = live.maxAnswerTokens !== this.workSettings.maxAnswerTokens;
       const moved = live.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
       this.workSettings = live;
       if (stale) this.hosts.work.markStale();
+      if (answerStale) for (const mode of ['chat', 'work'] as const) this.hosts[mode].markStaleSoon();
       if (moved) {
         this.draft.epoch += 1;
         this.scheduleState();
@@ -1509,7 +1526,13 @@ export class ChatService {
   /** Writes `next` when it differs from the file. */
   private async saveWorkSettings(next: WorkSettings): Promise<void> {
     const saved = this.savedWorkSettings;
-    if (next.claudeCode === saved.claudeCode && next.defaultPermissionMode === saved.defaultPermissionMode) return;
+    if (
+      next.claudeCode === saved.claudeCode &&
+      next.defaultPermissionMode === saved.defaultPermissionMode &&
+      next.maxAnswerTokens === saved.maxAnswerTokens
+    ) {
+      return;
+    }
     await this.writeSettingsFile(next);
     this.savedWorkSettings = { ...next };
   }

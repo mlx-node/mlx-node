@@ -132,7 +132,11 @@ Sidebar (drag right, or the menu button)     Page
 | Long press on a row in the sidebar        | Rename, Delete                                                                               |
 | The permission sheet                      | The "never allow" rules                                                                      |
 | An email draft                            | Edit, Send, Discard                                                                          |
+| Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
 
+- Max output tokens is the computer's own setting (`GET` and `PUT /api/chat/work/settings`, `maxAnswerTokens`), so the
+  desktop app shows the same number. The menu has five numbers, and the computer's own one when it is another. A computer
+  that answers without the number has an older Portato, and the row says so.
 - An action that the host would refuse now stays visible, is off, and says why. The rules are in
   `History/HistoryRules.swift`.
 - The app keeps Send of an email for 5 seconds with an Undo. Nothing goes to the host before that. When the card leaves

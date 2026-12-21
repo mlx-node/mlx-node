@@ -4457,14 +4457,15 @@ describe('background work holds the agent process (H-a)', () => {
     );
   }, 20_000);
 
-  it('a schedule alone does not hold the stale restart', async () => {
+  // Mutation: drop `!this.staleSoon` from `softRestartWaits` → a schedule keeps the old config for as long as it lives.
+  it.each(['markStale', 'markStaleSoon'] as const)('a schedule alone does not hold the restart of %s', async (mark) => {
     await withWork(
       'work-workflow-run',
       async (fake) => {
         const id = await session(fake);
         await turn(fake, id, 'sched');
         expect(fake.host.isWorking(id)).toBe(false);
-        fake.host.markStale();
+        fake.host[mark]();
         await until(() => fake.host.modeState().state === 'stopped', 5_000);
       },
       { mutate: prompts({ sched: { schedule: {} } }) },

@@ -23,6 +23,7 @@ actor DemoChannel: HostChannel {
   /// The second of the engine whose reading is the next one.
   private var nextReading = 0
   private var providers = DemoData.providers
+  private var workSettings: JSON = ["claudeCode": false, "defaultPermissionMode": "ask", "maxAnswerTokens": 65_536]
   private var branches: [String: String] = [:]
   private var modes: [String: PermissionMode] = [:]
   /// The bytes that came of each upload. The demo keeps no file.
@@ -187,6 +188,10 @@ actor DemoChannel: HostChannel {
       return ["conversations": .array(rows.map(\.conversation))]
     case "POST /api/chat/conversations": return try create(body)
     case "GET /api/chat/work/hooks": return ["userHooks": false]
+    case "GET /api/chat/work/settings": return workSettings
+    case "PUT /api/chat/work/settings":
+      workSettings = .object((workSettings.object ?? [:]).merging(body.object ?? [:]) { $1 })
+      return workSettings
     case "GET /api/chat/work/git": return git(query("cwd") ?? "")
     case "POST /api/chat/work/git/switch":
       await wait(0.6)
