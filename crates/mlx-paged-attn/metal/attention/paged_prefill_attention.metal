@@ -975,6 +975,18 @@ PAGED_QUERY_CODES(256)
 PAGED_PREFILL_KTM_SPLIT(paged_prefill_attention_q8_split_g6_d256_ktm, 6, 256, false)
 PAGED_PREFILL_KTM_SPLIT(paged_prefill_attention_q8q_split_g6_d256_ktm, 6, 256, true)
 
+// Explicit ABI marker exported in paged_attn.metallib once PagedPrefillParams
+// carries the 36-byte `sliding_window` field and all split/reduce kernels
+// honor it. Host dispatch probes for this symbol before admitting
+// `sliding_window > 0` so a stale metallib cannot silently ignore the window.
+[[kernel]] void paged_prefill_attention_swa_abi_v1(
+    device uint *marker [[buffer(0)]],
+    uint tid [[thread_position_in_grid]]) {
+  if (tid == 0u) {
+    marker[0] = 1u;
+  }
+}
+
 // =============================================================================
 // Qwen3.5 Fused QK-Norm + Partial RoPE + Q Staging + Paged KV Write (D = 256)
 // =============================================================================

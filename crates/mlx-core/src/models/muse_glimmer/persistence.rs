@@ -1104,6 +1104,7 @@ fn load_inner_with_options(
                     &raw_config_bytes,
                     &rt.coordinator,
                     &geom,
+                    inner.activations,
                     checkpoint_files,
                     &weights_resident,
                     &checkpoint_load,
@@ -1164,7 +1165,18 @@ pub(crate) async fn load_with_thread_and_options(
     progress: Arc<crate::engine::load_progress::LoadProgressCell>,
 ) -> Result<MuseGlimmerModel> {
     let path = Path::new(model_path);
-    let lease = CheckpointLeaseGuard::resolve(path, NativeGgufFamily::MuseGlimmer).await?;
+    // Skip colocated GGUF companion discovery/validation whenever the caller
+    // opted out (`autoLoadDraft: false`) or supplied an explicit `draftModelPath`
+    // (including `"none"`/`"off"`/`""`), so a malformed sibling `dflash-*.gguf`
+    // cannot block loading a valid target.
+    let load_companion_draft =
+        options.draft_model_path.is_none() && options.auto_load_draft != Some(false);
+    let lease = CheckpointLeaseGuard::resolve_with_companion_draft(
+        path,
+        NativeGgufFamily::MuseGlimmer,
+        load_companion_draft,
+    )
+    .await?;
     let source_dir = if path.is_file() {
         path.parent()
             .unwrap_or_else(|| lease.source().asset_dir())

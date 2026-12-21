@@ -9774,8 +9774,36 @@ pub(crate) fn resolve_gemma4_gguf_source(path: &Path) -> Result<Option<PathBuf>>
     resolve_native_gguf_source(path, "gemma4", "Gemma4")
 }
 
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 pub(crate) fn resolve_muse_glimmer_gguf_source(path: &Path) -> Result<Option<PathBuf>> {
-    resolve_native_gguf_source(path, "muse-glimmer", "Muse-Glimmer")
+    resolve_muse_glimmer_gguf_source_with_companion(path, true)
+}
+
+/// Resolve a Muse-Glimmer GGUF file or directory without overriding an existing
+/// SafeTensors checkpoint. When `load_companion_draft` is `false`, ignores
+/// `dflash-*.gguf` sibling files during directory scan so a malformed companion
+/// cannot block text-only target resolution.
+pub(crate) fn resolve_muse_glimmer_gguf_source_with_companion(
+    path: &Path,
+    load_companion_draft: bool,
+) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching_gguf_filtered(
+        path,
+        |candidate| {
+            !load_companion_draft
+                && candidate.file_name().is_some_and(|name| {
+                    let lower = name.to_string_lossy().to_ascii_lowercase();
+                    lower.starts_with("dflash-") && lower.ends_with(".gguf")
+                })
+        },
+        |gguf| {
+            gguf.metadata
+                .get("general.architecture")
+                .and_then(GgufMetaValue::as_str)
+                == Some("muse-glimmer")
+        },
+        "Muse-Glimmer",
+    )
 }
 
 /// Resolve an Inkling2 / Inkling2-Loop GGUF directory without overriding an
@@ -9869,6 +9897,15 @@ fn resolve_native_gguf_source_matching_gguf(
     matches_main: impl Fn(&GgufFile) -> bool,
     family: &str,
 ) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching_gguf_filtered(path, |_| false, matches_main, family)
+}
+
+fn resolve_native_gguf_source_matching_gguf_filtered(
+    path: &Path,
+    skip_candidate: impl Fn(&Path) -> bool,
+    matches_main: impl Fn(&GgufFile) -> bool,
+    family: &str,
+) -> Result<Option<PathBuf>> {
     let is_gguf = |p: &Path| {
         p.extension()
             .and_then(|s| s.to_str())
@@ -9892,7 +9929,11 @@ fn resolve_native_gguf_source_matching_gguf(
     let mut targets = Vec::new();
     for entry in entries {
         let candidate = entry.path();
-        if candidate.is_file() && is_gguf(&candidate) && matches_main(&parse_gguf(&candidate)?) {
+        if candidate.is_file()
+            && is_gguf(&candidate)
+            && !skip_candidate(&candidate)
+            && matches_main(&parse_gguf(&candidate)?)
+        {
             targets.push(candidate);
         }
     }
@@ -10162,7 +10203,10 @@ fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn muse_glimmer_native_preflight(input: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+fn muse_glimmer_native_preflight(
+    input: &Path,
+    load_companion_draft: bool,
+) -> Result<(PathBuf, Option<PathBuf>)> {
     let input = input.canonicalize()?;
     NativeGgufFamily::MuseGlimmer.check_main_header(&parse_gguf(&input)?, &input)?;
     let parent = input.parent().ok_or_else(|| {
@@ -10180,13 +10224,18 @@ fn muse_glimmer_native_preflight(input: &Path) -> Result<(PathBuf, Option<PathBu
         }
     }
     crate::models::muse_glimmer::config::MuseGlimmerConfig::from_path(parent)?;
-    let draft = muse_glimmer_native_draft(&input)?;
-    if let Some(draft) = &draft {
-        preflight_muse_dflash_gguf(
-            draft.to_string_lossy().into_owned(),
-            parent.to_string_lossy().into_owned(),
-        )?;
-    }
+    let draft = if load_companion_draft {
+        let draft = muse_glimmer_native_draft(&input)?;
+        if let Some(draft) = &draft {
+            preflight_muse_dflash_gguf(
+                draft.to_string_lossy().into_owned(),
+                parent.to_string_lossy().into_owned(),
+            )?;
+        }
+        draft
+    } else {
+        None
+    };
     Ok((input, draft))
 }
 
@@ -10367,14 +10416,19 @@ pub use native_gguf_family_vis::NativeGgufFamily;
 /// config overlays without modifying sources, but must preserve that source
 /// record. Each returned directory carries one lease reference.
 #[napi]
-pub async fn prepare_muse_glimmer_gguf(model_path: String) -> Result<String> {
-    Ok(
-        prepare_gguf_assets(Path::new(&model_path), NativeGgufFamily::MuseGlimmer)
-            .await?
-            .asset_dir
-            .to_string_lossy()
-            .into_owned(),
+pub async fn prepare_muse_glimmer_gguf(
+    model_path: String,
+    load_companion_draft: Option<bool>,
+) -> Result<String> {
+    Ok(prepare_gguf_assets_with_companion(
+        Path::new(&model_path),
+        NativeGgufFamily::MuseGlimmer,
+        load_companion_draft.unwrap_or(true),
     )
+    .await?
+    .asset_dir
+    .to_string_lossy()
+    .into_owned())
 }
 
 /// Release ONE lease reference `prepare_*`/`assets` took on `dir`. Leases
@@ -10721,11 +10775,12 @@ fn qwen35_native_mmproj(input: &Path) -> Result<Option<PathBuf>> {
 /// Returns the canonical main parts: every part of a split qwen35 / qwen35moe
 /// GGUF, one file otherwise.
 #[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 pub(crate) fn native_gguf_preflight(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family)
+    native_gguf_preflight_impl(input, family, true)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -10734,12 +10789,13 @@ pub fn native_gguf_preflight(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family)
+    native_gguf_preflight_impl(input, family, true)
 }
 
 fn native_gguf_preflight_impl(
     input: &Path,
     family: NativeGgufFamily,
+    load_companion_draft: bool,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
     use super::gguf_source::{merge_split_headers, resolve_main_parts};
     match family {
@@ -10770,7 +10826,8 @@ fn native_gguf_preflight_impl(
             gemma4_native_preflight(input).map(|(main, companion)| (vec![main], companion))
         }
         NativeGgufFamily::MuseGlimmer => {
-            muse_glimmer_native_preflight(input).map(|(main, companion)| (vec![main], companion))
+            muse_glimmer_native_preflight(input, load_companion_draft)
+                .map(|(main, companion)| (vec![main], companion))
         }
         NativeGgufFamily::Inkling2 => inkling2_native_preflight(input),
     }
@@ -10800,21 +10857,31 @@ fn parts_identity_digest(parts: &[super::gguf_source::GgufFileIdentity]) -> Stri
 /// layout tags, quant block), tokenizer, templates, `joint_head_config.json`
 /// and `gguf-source.json` — no weights. The headers are parsed once here and
 /// travel with the plans and identities to the loader.
+#[allow(dead_code)]
 pub(crate) async fn prepare_gguf_assets(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_with_companion(input, family, true).await
+}
+
+pub(crate) async fn prepare_gguf_assets_with_companion(
+    input: &Path,
+    family: NativeGgufFamily,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
     let root = native_gguf_cache_root()?;
-    prepare_gguf_assets_in(input, family, &root).await
+    prepare_gguf_assets_in_with_companion(input, family, &root, load_companion_draft).await
 }
 
 #[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 pub(crate) async fn prepare_gguf_assets_in(
     input: &Path,
     family: NativeGgufFamily,
     cache_root: &Path,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_in_impl(input, family, cache_root).await
+    prepare_gguf_assets_in_impl(input, family, cache_root, true).await
 }
 
 #[cfg(feature = "test-hooks")]
@@ -10824,20 +10891,42 @@ pub async fn prepare_gguf_assets_in(
     family: NativeGgufFamily,
     cache_root: &Path,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_in_impl(input, family, cache_root).await
+    prepare_gguf_assets_in_impl(input, family, cache_root, true).await
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) async fn prepare_gguf_assets_in_with_companion(
+    input: &Path,
+    family: NativeGgufFamily,
+    cache_root: &Path,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_in_impl(input, family, cache_root, load_companion_draft).await
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn prepare_gguf_assets_in_with_companion(
+    input: &Path,
+    family: NativeGgufFamily,
+    cache_root: &Path,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_in_impl(input, family, cache_root, load_companion_draft).await
 }
 
 async fn prepare_gguf_assets_in_impl(
     input: &Path,
     family: NativeGgufFamily,
     cache_root: &Path,
+    load_companion_draft: bool,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
     use crate::engine::checkpoint_source::{
         GgufCheckpoint, native_import_plans, open_gguf_main, open_gguf_source,
         write_gguf_source_json,
     };
 
-    let (parts, companion) = native_gguf_preflight(input, family)?;
+    let (parts, companion) = native_gguf_preflight_impl(input, family, load_companion_draft)?;
     let cache_root = initialize_native_gguf_cache_root(cache_root).map_err(|error| {
         Error::from_reason(format!(
             "Failed to create native GGUF cache root '{}': {error}",

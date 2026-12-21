@@ -81,7 +81,6 @@ import {
   sendAnthropicOverloaded,
   sendAnthropicRateLimit,
 } from '../errors.js';
-import { thinkingFor } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
 import {
   acquireChatModelUse,
@@ -235,6 +234,7 @@ export interface ServerThinking {
   cycleGuard?: boolean;
   endText?: string;
   levelsFamily?: (model: string) => string | undefined;
+  levelsCheckpointEfforts?: (model: string) => readonly { value: string }[] | undefined;
 }
 
 /**
@@ -1397,12 +1397,17 @@ export async function handleCreateMessage(
   // Client-supplied `stop_sequences`, validated by the mapper. Threaded into
   // the streaming + non-streaming handlers, which own the detection/truncation.
   let mappedStopSequences: string[];
+  const preflightLevelsFamily = serverThinking?.levelsFamily?.(body.model);
+  const preflightCheckpointEfforts =
+    preflightLevelsFamily === undefined
+      ? undefined
+      : (serverThinking?.levelsCheckpointEfforts?.(body.model) ?? registry.reasoningEfforts(body.model));
   try {
     ({
       messages: mappedMessages,
       config: mappedConfig,
       stopSequences: mappedStopSequences,
-    } = mapAnthropicRequest(body, serverThinking?.levelsFamily?.(body.model)));
+    } = mapAnthropicRequest(body, preflightLevelsFamily, preflightCheckpointEfforts));
   } catch (err) {
     sendAnthropicBadRequest(res, err instanceof Error ? err.message : 'Invalid request');
     return;
@@ -1410,9 +1415,11 @@ export async function handleCreateMessage(
   const baseMappedConfig = applyClaudeCodeTitleFastPath(mappedConfig, body);
   // Pre-load quarantine fingerprint stays independent of whether the target
   // model is already loaded (retries after a crash must match before load),
-  // while distinguishing client-supplied budgets from host-injected defaults
-  // so `low` (no explicit budget → 256 on LFM2) and explicit `budget_tokens: 12000`
-  // do not collide in quarantine.
+  // using the same checkpoint-aware thinking-level normalization as dispatch
+  // (e.g. Muse-Glimmer 1.5 `max` → default while `high` remains distinct) while
+  // distinguishing client-supplied budgets from host-injected defaults so
+  // `low` (no explicit budget → 256 on LFM2 / Muse 1.0) and explicit
+  // `budget_tokens: 12000` do not collide in quarantine.
   const preflightThinking = applyServerThinking(baseMappedConfig, serverThinking);
   mappedConfig = preflightThinking.config;
   const turnFingerprint =
@@ -1711,26 +1718,26 @@ export async function handleCreateMessage(
     let effectiveBaseConfig = baseMappedConfig;
     if (
       nativeReasoningEffort &&
+      preflightCheckpointEfforts === undefined &&
       body.extra_body?.reasoning_effort !== undefined &&
-      serverThinking?.levelsFamily?.(body.model) === 'muse_glimmer'
+      preflightLevelsFamily === 'muse_glimmer'
     ) {
       const remapped = applyClaudeCodeTitleFastPath(
-        mapAnthropicRequest({ ...body, messages: [], system: undefined }, undefined).config,
+        mapAnthropicRequest({ ...body, messages: [], system: undefined }, preflightLevelsFamily, lease.reasoningEfforts)
+          .config,
         body,
       );
-      const level =
-        remapped.reasoningEffort !== undefined
-          ? thinkingFor('muse_glimmer', remapped.reasoningEffort, lease.reasoningEfforts)
-          : null;
-      const { reasoningEffort: _dropEffort, thinkingTokenBudget: _dropBudget, ...preserved } = baseMappedConfig;
-      const nextEffort =
-        level !== null && level.reasoningEffort === undefined && level.thinkingTokenBudget === undefined
-          ? undefined
-          : remapped.reasoningEffort;
+      const {
+        reasoningEffort: _dropEffort,
+        thinkingTokenBudget: _dropBudget,
+        includeReasoning: _dropInclude,
+        ...preserved
+      } = baseMappedConfig;
       effectiveBaseConfig = {
         ...preserved,
-        ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+        ...(remapped.reasoningEffort !== undefined ? { reasoningEffort: remapped.reasoningEffort } : {}),
         ...(remapped.thinkingTokenBudget !== undefined ? { thinkingTokenBudget: remapped.thinkingTokenBudget } : {}),
+        ...(remapped.includeReasoning !== undefined ? { includeReasoning: remapped.includeReasoning } : {}),
       };
     }
     const thinking = applyServerThinking(

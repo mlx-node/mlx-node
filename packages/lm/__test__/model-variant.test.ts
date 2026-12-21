@@ -132,18 +132,53 @@ describe('the name tail', () => {
       'Muse-Glimmer-1.5-30B-INT4-Q4_K',
       { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K', qualifiers: [], saysGguf: false },
     ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K_M',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K_M', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K_S',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K_S', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q4_K_XL',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q4_K_XL', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-UD-Q4_K_XL',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-UD-Q4_K_XL', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-INT4-Q8_0',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'INT4-Q8_0', qualifiers: [], saysGguf: false },
+    ],
     ['Muse-Glimmer-1.5-30B-NVFP4', { base: 'Muse-Glimmer-1.5-30B', tag: 'NVFP4', qualifiers: [], saysGguf: false }],
+    [
+      'Muse-Glimmer-1.5-30B-NVFP4-Q4_K_M',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'NVFP4-Q4_K_M', qualifiers: [], saysGguf: false },
+    ],
+    [
+      'Muse-Glimmer-1.5-30B-NVFP4-UD-Q4_K_XL',
+      { base: 'Muse-Glimmer-1.5-30B', tag: 'NVFP4-UD-Q4_K_XL', qualifiers: [], saysGguf: false },
+    ],
   ])('%s', (name, tail) => {
     expect(splitNameTail(name)).toEqual(tail);
   });
 
-  it('normalizes SPARK-4Bit, SPARK-4Bit-Fast, INT4/INT4-Q4_K, and NVFP4/MXFP8 compound quant tags', () => {
+  it('normalizes SPARK-4Bit, SPARK-4Bit-Fast, INT4/NVFP4 compound GGUF tags, and NVFP4/MXFP8 compound quant tags', () => {
     expect(quantTag('SPARK-4Bit')).toBe('SPARK-4Bit');
     expect(quantTag('spark-4bit-fast')).toBe('SPARK-4Bit-Fast');
     expect(quantTag('nvfp4-mxfp8')).toBe('NVFP4-MXFP8');
     expect(quantTag('MXFP8-NVFP4')).toBe('MXFP8-NVFP4');
     expect(quantTag('int4')).toBe('INT4');
     expect(quantTag('int4-q4_k')).toBe('INT4-Q4_K');
+    expect(quantTag('int4-q4_k_m')).toBe('INT4-Q4_K_M');
+    expect(quantTag('int4-q4_k_xl')).toBe('INT4-Q4_K_XL');
+    expect(quantTag('int4-ud-q4_k_xl')).toBe('INT4-UD-Q4_K_XL');
+    expect(quantTag('int4-q8_0')).toBe('INT4-Q8_0');
+    expect(quantTag('nvfp4-q4_k_m')).toBe('NVFP4-Q4_K_M');
+    expect(quantTag('nvfp4-ud-q4_k_xl')).toBe('NVFP4-UD-Q4_K_XL');
+    expect(quantTag('int4-bf16')).toBeUndefined();
     expect(quantTag('4Bit')).toBe('4-bit');
   });
 });
@@ -468,7 +503,7 @@ describe('the pass over the whole scan', () => {
     ]);
   });
 
-  it('groups Muse-Glimmer-1.5-30B BF16, INT4, INT4-Q4_K GGUF, and NVFP4 builds under one base', () => {
+  it('groups Muse-Glimmer-1.5-30B BF16, INT4, INT4-<GGUF> variants, UD-Q4_K_XL, and NVFP4 builds under one base', () => {
     const members = [
       mlx('Muse-Glimmer-1.5-30B', 'muse_glimmer', { torch_dtype: 'bfloat16' }),
       mlx('Muse-Glimmer-1.5-30B-INT4', 'muse_glimmer', {
@@ -484,6 +519,9 @@ describe('the pass over the whole scan', () => {
         },
       }),
       gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 'muse_glimmer'),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K_M.gguf', 'muse_glimmer'),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-UD-Q4_K_XL.gguf', 'muse_glimmer'),
+      gguf('muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf', 'muse_glimmer'),
     ];
     settleVariants(members);
     expect(members.map(({ name, base, variant }) => ({ name, base, variant }))).toEqual([
@@ -491,6 +529,9 @@ describe('the pass over the whole scan', () => {
       { name: 'Muse-Glimmer-1.5-30B-INT4', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4' },
       { name: 'Muse-Glimmer-1.5-30B-NVFP4', base: 'Muse-Glimmer-1.5-30B', variant: 'NVFP4' },
       { name: 'Muse-Glimmer-1.5-30B-INT4-Q4_K', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4-Q4_K' },
+      { name: 'Muse-Glimmer-1.5-30B-INT4-Q4_K_M', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4-Q4_K_M' },
+      { name: 'Muse-Glimmer-1.5-30B-INT4-UD-Q4_K_XL', base: 'Muse-Glimmer-1.5-30B', variant: 'INT4-UD-Q4_K_XL' },
+      { name: 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL', base: 'Muse-Glimmer-1.5-30B', variant: 'UD-Q4_K_XL' },
     ]);
   });
 

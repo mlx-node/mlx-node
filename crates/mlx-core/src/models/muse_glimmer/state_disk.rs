@@ -22,12 +22,14 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 #[cfg(any(test, feature = "test-hooks"))]
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use mlx_paged_attn::metal::MetalDtype;
 use mlx_paged_attn::{
-    CacheRecency, ColdCacheFingerprint, ColdCacheKey, ColdGroup, ColdStateLabel, MakeRoom,
-    block_object_bytes, state_object_bytes,
+    CacheRecency, ColdCacheFingerprint, ColdCacheKey, ColdGroup, ColdKeyHold, ColdStateLabel,
+    ColdStateLayout, MakeRoom, block_object_bytes, state_object_bytes,
 };
 use napi::bindgen_prelude::{Error, Result};
 
@@ -45,14 +47,16 @@ use crate::disk_tier::store::{
 use crate::disk_tier::{
     DiskTier, DiskTierOptions, PersistentIdentity, TierHandle, open_disk_tier_with_queue_depth,
 };
-use crate::engine::governor::governor::{DFlash2DiskStatus, DFlash2StateStatus, DiskMode};
+use crate::engine::governor::governor::{
+    DFlash2DiskStatus, DFlash2StateStatus, DiskMode, Governor,
+};
 use crate::models::qwen3_5::dflash2::DFlash2Config;
 use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::transformer::paged_kv_cache_adapter::{
     ChainPrefetch, ChainPrefetchPoll, ChainPrefetchStart, ColdTierContext, RestoreUploadBudget,
     SeqId,
 };
-use crate::transformer::{HybridKVCacheCoordinator, KvFormat};
+use crate::transformer::{Activations, HybridKVCacheCoordinator, KvFormat};
 
 use super::config::{LayerKind, MuseGlimmerConfig};
 
@@ -1024,6 +1028,8 @@ pub struct MuseDiskCounters {
     pub ram_hits: u64,
     pub ssd_hits: u64,
     pub async_ssd_restores: u64,
+    pub async_blob_reads: u64,
+    pub sync_blob_reads: u64,
     pub offloads: u64,
     pub offload_failures: u64,
     pub invalidations: u64,
@@ -1107,15 +1113,160 @@ impl StateDiskCodec for MuseStateCodec {
     }
 }
 
+/// Result of attempting to start an off-thread SWA + draft state blob read.
+pub enum BlobReadStart {
+    Started {
+        read_id: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    Busy,
+    Unavailable,
+}
+
+struct BlobReadRequest {
+    read_id: u64,
+    entry_id: EntryId,
+    key: ColdCacheKey,
+    state_fingerprint: ColdCacheFingerprint,
+    layout: ColdStateLayout,
+    extra_keys: Vec<Vec<u64>>,
+    depth: u32,
+    staging: Vec<u8>,
+    cancel: Arc<AtomicBool>,
+    governor: Option<&'static Governor>,
+    model_id: u64,
+}
+
+struct BlobReadDone {
+    read_id: u64,
+    entry_id: EntryId,
+    staging: Vec<u8>,
+    anchor: Option<MuseStateAnchor>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    worker_thread: std::thread::ThreadId,
+}
+
+struct InFlightBlobRead {
+    read_id: u64,
+    cancel: Arc<AtomicBool>,
+    _read_wait: ReadWait,
+    _hold: Option<ColdKeyHold>,
+}
+
+struct AsyncBlobReader {
+    req_tx: Option<mpsc::Sender<BlobReadRequest>>,
+    done_rx: mpsc::Receiver<BlobReadDone>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    next_read_id: u64,
+    in_flight: Option<InFlightBlobRead>,
+    completed: Option<(u64, EntryId, Option<MuseStateAnchor>)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    last_worker_thread: Option<std::thread::ThreadId>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    read_gate: Arc<Mutex<Option<Arc<std::sync::Barrier>>>>,
+}
+
+impl AsyncBlobReader {
+    fn spawn(tier: Arc<DiskTier>, geometry: MuseStateGeometry) -> std::io::Result<Self> {
+        let (req_tx, req_rx) = mpsc::channel::<BlobReadRequest>();
+        let (done_tx, done_rx) = mpsc::channel::<BlobReadDone>();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let read_gate: Arc<Mutex<Option<Arc<std::sync::Barrier>>>> = Arc::new(Mutex::new(None));
+        #[cfg(any(test, feature = "test-hooks"))]
+        let worker_gate = Arc::clone(&read_gate);
+        let worker = std::thread::Builder::new()
+            .name("muse-swa-reader".to_string())
+            .spawn(move || {
+                while let Ok(mut req) = req_rx.recv() {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        let barrier = worker_gate.lock().ok().and_then(|mut slot| slot.take());
+                        if let Some(barrier) = barrier {
+                            barrier.wait();
+                        }
+                    }
+                    let should_abort = || {
+                        req.cancel.load(Ordering::Acquire)
+                            || req.governor.is_some_and(|g| {
+                                g.snapshot().pressure
+                                    == crate::engine::governor::host::Pressure::Critical
+                            })
+                    };
+                    let mut anchor = None;
+                    if !should_abort()
+                        && tier
+                            .manager
+                            .load_state(
+                                req.key,
+                                req.state_fingerprint,
+                                &req.layout,
+                                &req.extra_keys,
+                                &mut req.staging,
+                            )
+                            .is_some()
+                        && !should_abort()
+                        && let Ok(decoded) = geometry.decode_from(req.depth, &req.staging)
+                    {
+                        anchor = Some(decoded);
+                    }
+                    let _ = done_tx.send(BlobReadDone {
+                        read_id: req.read_id,
+                        entry_id: req.entry_id,
+                        staging: req.staging,
+                        anchor,
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        worker_thread: std::thread::current().id(),
+                    });
+                    if req.model_id != 0 {
+                        crate::engine::governor::monitor::wake(req.model_id);
+                    }
+                }
+            })?;
+        Ok(Self {
+            req_tx: Some(req_tx),
+            done_rx,
+            worker: Some(worker),
+            next_read_id: 1,
+            in_flight: None,
+            completed: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            last_worker_thread: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            read_gate,
+        })
+    }
+}
+
+impl Drop for AsyncBlobReader {
+    fn drop(&mut self) {
+        if let Some(in_flight) = self.in_flight.as_ref() {
+            in_flight.cancel.store(true, Ordering::Release);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Ok(mut gate) = self.read_gate.lock() {
+            *gate = None;
+        }
+        drop(self.req_tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Model-owned StateDisk tier for Muse-Glimmer backed by [`StateDiskEngine<MuseStateCodec>`]
 /// (single reusable host staging buffer, dual-lane `ColdCacheManager` writer, 13-layer Global
-/// KV chain cursor, off-thread checkpoint->ordinary relabeling, and shared `WriteBehind`).
+/// KV chain cursor, off-thread checkpoint->ordinary relabeling, off-thread SWA blob reader,
+/// and shared `WriteBehind`).
 pub struct MuseStateDisk {
     pub engine: StateDiskEngine<MuseStateCodec>,
     pub write_behind: WriteBehind,
     /// The landing pages the governor last read from this tier.
     pub published_landing: u32,
     pub counters: MuseDiskCounters,
+    blob_reader: Option<AsyncBlobReader>,
+    model_id: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pending_read_gate: Option<Arc<std::sync::Barrier>>,
 }
 
 impl Deref for MuseStateDisk {
@@ -1154,18 +1305,262 @@ impl MuseStateDisk {
             write_behind,
             published_landing: 0,
             counters: MuseDiskCounters::default(),
+            blob_reader: None,
+            model_id: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            pending_read_gate: None,
         })
     }
 
     /// Wake `model_id`'s model thread on every tracked SSD landing so idle models
-    /// advance owed KV chains without waiting for a request.
-    pub fn wake_model_on_landing(&self, model_id: u64) {
+    /// advance owed KV chains and parked restores without waiting for a request.
+    pub fn wake_model_on_landing(&mut self, model_id: u64) {
+        self.model_id = model_id;
         self.engine.wake_model_on_landing(model_id);
     }
 
     /// Close the underlying `DiskTier`, draining persistent queues up to `deadline`.
     pub fn close_within(&self, deadline: Instant) -> bool {
         self.tier.close(deadline)
+    }
+
+    /// Whether an off-thread SWA + draft state blob read currently holds the staging buffer.
+    pub fn has_in_flight_blob_read(&self) -> bool {
+        self.blob_reader
+            .as_ref()
+            .is_some_and(|r| r.in_flight.is_some())
+    }
+
+    /// Non-blocking poll of the off-thread SWA + draft blob reader; returns `staging`
+    /// back into `self.engine.staging` as soon as the worker finishes.
+    pub fn poll_async_blob_read(&mut self) -> bool {
+        let Some(reader) = self.blob_reader.as_mut() else {
+            return false;
+        };
+        let Ok(done) = reader.done_rx.try_recv() else {
+            return false;
+        };
+        self.engine.staging = Some(done.staging);
+        reader.in_flight = None;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            reader.last_worker_thread = Some(done.worker_thread);
+        }
+        reader.completed = Some((done.read_id, done.entry_id, done.anchor));
+        true
+    }
+
+    /// Start an off-thread read + decode of `id`'s SWA + draft state blob using
+    /// `StateDiskEngine`'s single reusable host staging buffer (zero extra buffer
+    /// outside the memory plan).
+    pub fn start_async_blob_read(
+        &mut self,
+        store: &HybridStateStore<MuseStateAnchor>,
+        id: EntryId,
+        governor: Option<&'static Governor>,
+    ) -> BlobReadStart {
+        let _ = self.poll_async_blob_read();
+        if self.has_in_flight_blob_read() || !self.engine.staging_free() {
+            return BlobReadStart::Busy;
+        }
+        let Some(entry) = store.get(id) else {
+            return BlobReadStart::Unavailable;
+        };
+        let Some(copy) = entry.disk().copied() else {
+            return BlobReadStart::Unavailable;
+        };
+        if !copy.landed {
+            return BlobReadStart::Unavailable;
+        }
+        let Some(layout) = self.engine.layout(entry.depth()) else {
+            return BlobReadStart::Unavailable;
+        };
+        let Ok(depth) = u32::try_from(entry.depth()) else {
+            return BlobReadStart::Unavailable;
+        };
+        if self.blob_reader.is_none() {
+            let tier = Arc::clone(&self.engine.tier);
+            let geom = self.engine.codec.geometry.clone();
+            match AsyncBlobReader::spawn(tier, geom) {
+                Ok(reader) => {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let Some(barrier) = self.pending_read_gate.take()
+                        && let Ok(mut gate) = reader.read_gate.lock()
+                    {
+                        *gate = Some(barrier);
+                    }
+                    self.blob_reader = Some(reader);
+                }
+                Err(err) => {
+                    tracing::warn!("Muse-Glimmer failed to spawn SWA blob reader thread: {err}");
+                    return BlobReadStart::Unavailable;
+                }
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(barrier) = self.pending_read_gate.take()
+            && let Some(reader) = self.blob_reader.as_ref()
+            && let Ok(mut gate) = reader.read_gate.lock()
+        {
+            *gate = Some(barrier);
+        }
+        let mut hold_keys = self.engine.kv_chain_keys(entry);
+        hold_keys.push(copy.key);
+        let hold = Some(self.engine.tier.manager.hold_keys(hold_keys));
+        let Some(staging) = self.engine.staging.take() else {
+            return BlobReadStart::Busy;
+        };
+        let read_wait = self.engine.acquire_read_wait();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let extra_keys = entry.extra_keys().to_vec();
+        let state_fingerprint = self.engine.tier.state_fingerprint;
+        let model_id = self.model_id;
+        let Some(reader) = self.blob_reader.as_mut() else {
+            self.engine.staging = Some(staging);
+            return BlobReadStart::Unavailable;
+        };
+        let read_id = reader.next_read_id;
+        reader.next_read_id = reader.next_read_id.wrapping_add(1).max(1);
+        let req = BlobReadRequest {
+            read_id,
+            entry_id: id,
+            key: copy.key,
+            state_fingerprint,
+            layout,
+            extra_keys,
+            depth,
+            staging,
+            cancel: Arc::clone(&cancel),
+            governor,
+            model_id,
+        };
+        let sent = reader.req_tx.as_ref().map(|tx| tx.send(req));
+        match sent {
+            Some(Ok(())) => {
+                reader.completed = None;
+                reader.in_flight = Some(InFlightBlobRead {
+                    read_id,
+                    cancel: Arc::clone(&cancel),
+                    _read_wait: read_wait,
+                    _hold: hold,
+                });
+                self.counters.async_blob_reads += 1;
+                BlobReadStart::Started { read_id, cancel }
+            }
+            Some(Err(send_err)) => {
+                self.engine.staging = Some(send_err.0.staging);
+                BlobReadStart::Unavailable
+            }
+            None => BlobReadStart::Unavailable,
+        }
+    }
+
+    /// Take the completed outcome of `read_id`, or `None` if `read_id` is still running.
+    pub fn take_completed_blob_read(&mut self, read_id: u64) -> Option<Option<MuseStateAnchor>> {
+        let _ = self.poll_async_blob_read();
+        let reader = self.blob_reader.as_mut()?;
+        if reader
+            .in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.read_id == read_id)
+        {
+            return None;
+        }
+        if reader
+            .completed
+            .as_ref()
+            .is_some_and(|(completed_id, _, _)| *completed_id == read_id)
+        {
+            return reader.completed.take().map(|(_, _, anchor)| anchor);
+        }
+        // Read is neither in-flight nor stored as completed (already consumed or superseded).
+        Some(None)
+    }
+
+    /// Take a completed off-thread anchor matching `entry_id` if one just landed.
+    fn take_completed_blob_read_for_entry(&mut self, entry_id: EntryId) -> Option<MuseStateAnchor> {
+        let reader = self.blob_reader.as_mut()?;
+        if reader
+            .completed
+            .as_ref()
+            .is_some_and(|(_, id, _)| *id == entry_id)
+        {
+            reader.completed.take().and_then(|(_, _, anchor)| anchor)
+        } else {
+            None
+        }
+    }
+
+    /// Wait up to one bounded slice (<= 50ms, never past `deadline`) for an in-flight
+    /// off-thread blob read to finish and return `staging`.
+    fn wait_blob_read_slice(&mut self, deadline: Instant) -> bool {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let Some(reader) = self.blob_reader.as_mut() else {
+            return false;
+        };
+        if reader.in_flight.is_none() {
+            return true;
+        }
+        let timeout = (deadline - now).min(Duration::from_millis(50));
+        match reader.done_rx.recv_timeout(timeout) {
+            Ok(done) => {
+                self.engine.staging = Some(done.staging);
+                reader.in_flight = None;
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    reader.last_worker_thread = Some(done.worker_thread);
+                }
+                reader.completed = Some((done.read_id, done.entry_id, done.anchor));
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                reader.in_flight = None;
+                false
+            }
+        }
+    }
+
+    /// Cancel and drain any in-flight off-thread blob read up to `deadline` so `staging`
+    /// is returned to `self.engine.staging` before flushing or closing the tier.
+    pub fn cancel_and_drain_blob_read(&mut self, deadline: Instant) -> bool {
+        let _ = self.poll_async_blob_read();
+        if let Some(reader) = self.blob_reader.as_mut() {
+            if let Some(in_flight) = reader.in_flight.as_ref() {
+                in_flight.cancel.store(true, Ordering::Release);
+            }
+            reader.completed = None;
+        }
+        while self.has_in_flight_blob_read() {
+            if !self.wait_blob_read_slice(deadline) {
+                return false;
+            }
+        }
+        if let Some(reader) = self.blob_reader.as_mut() {
+            reader.completed = None;
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn last_async_blob_read_thread_id(&self) -> Option<std::thread::ThreadId> {
+        self.blob_reader
+            .as_ref()
+            .and_then(|reader| reader.last_worker_thread)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_next_async_blob_read_gate(&mut self, barrier: Arc<std::sync::Barrier>) {
+        if let Some(reader) = self.blob_reader.as_ref()
+            && let Ok(mut gate) = reader.read_gate.lock()
+        {
+            *gate = Some(barrier);
+            return;
+        }
+        self.pending_read_gate = Some(barrier);
     }
 
     /// `ColdContextBacking::StateOnly` context to attach to Group 0 (`full_adapter`).
@@ -2562,16 +2957,17 @@ impl MuseStateStore {
         step.status
     }
 
-    /// Poll completed SSD writes, off-thread relabels, and LRU evictions.
+    /// Poll completed SSD writes, off-thread blob reads, off-thread relabels, and LRU evictions.
     pub fn poll_offload(&mut self, coordinator: &HybridKVCacheCoordinator) -> bool {
-        let out = {
+        let (blob_polled, out) = {
             let Some(disk) = self.disk.as_mut() else {
                 return false;
             };
+            let blob_polled = disk.poll_async_blob_read();
             let out = disk.engine.poll_offload(&mut self.store);
             disk.counters.offloads += out.state_landed_ok;
             disk.counters.offload_failures += out.offload_failures;
-            out
+            (blob_polled, out)
         };
         let mut failed_ids = Vec::new();
         if let Some(id) = out.state_failed_id {
@@ -2592,7 +2988,7 @@ impl MuseStateStore {
         if out.landed {
             self.trim_ram_to_cap_inner(coordinator, None, &failed_ids);
         }
-        out.landed || out.resync
+        blob_polled || out.landed || out.resync
     }
 
     /// Advance persistence of 13-layer Global KV blocks owed by disk-backed states.
@@ -2633,16 +3029,17 @@ impl MuseStateStore {
     /// Advance one StateDisk tick (landings + owed Global KV chain + RAM cap enforcement).
     pub fn tick(&mut self, coordinator: &HybridKVCacheCoordinator, tick: Tick) -> bool {
         let kv = KvPoolHandle::from_adapter(coordinator.full_adapter());
-        let out = {
+        let (blob_polled, out) = {
             let Some(disk) = self.disk.as_mut() else {
                 return false;
             };
+            let blob_polled = disk.poll_async_blob_read();
             let kv_ref = (!disk.tier.is_closed()).then_some(&kv);
             let out = disk.engine.tick(&mut self.store, kv_ref, tick);
             disk.counters.offloads += out.state_landed_ok;
             disk.counters.invalidations += out.invalidations;
             disk.counters.offload_failures += out.offload_failures;
-            out
+            (blob_polled, out)
         };
         let mut failed_ids = Vec::new();
         if let Some(id) = out.state_failed_id {
@@ -2663,7 +3060,7 @@ impl MuseStateStore {
         if out.state_landed_ok > 0 || out.progressed || self.ram_anchor_bytes() > self.ram_cap {
             self.trim_ram_to_cap_inner(coordinator, None, &failed_ids);
         }
-        out.progressed || out.resync
+        blob_polled || out.progressed || out.resync
     }
 
     /// Drive due background `WriteBehind` points with a caller-supplied demand predicate.
@@ -2728,6 +3125,11 @@ impl MuseStateStore {
         coordinator: &HybridKVCacheCoordinator,
         deadline: Instant,
     ) -> bool {
+        if let Some(disk) = self.disk.as_mut()
+            && disk.has_in_flight_blob_read()
+        {
+            let _ = disk.cancel_and_drain_blob_read(deadline);
+        }
         let has_work = |this: &Self| {
             let Some(d) = this.disk.as_ref() else {
                 return false;
@@ -2816,6 +3218,11 @@ impl MuseStateStore {
         coordinator: &HybridKVCacheCoordinator,
         deadline: Instant,
     ) -> bool {
+        if let Some(disk) = self.disk.as_mut()
+            && disk.has_in_flight_blob_read()
+        {
+            let _ = disk.cancel_and_drain_blob_read(deadline);
+        }
         let persistent = self.disk.as_ref().is_some_and(|d| d.tier.persistent);
         let mut all_flushed = true;
         if persistent {
@@ -2854,6 +3261,42 @@ impl MuseStateStore {
         self.load_anchor_with_guard(coordinator, id, || false)
     }
 
+    /// Finalize an anchor decoded from SSD (whether via off-thread blob reader or
+    /// synchronous `read_into_staging`): attach host budget, record `ssd_hits`, refresh
+    /// Group 0 KV chain LRU, and update draft-window presence tracking.
+    pub fn finalize_loaded_ssd_anchor(
+        &mut self,
+        id: EntryId,
+        anchor: MuseStateAnchor,
+        touch_kv_chain: bool,
+    ) -> MuseStateAnchor {
+        let has_dw_span = self
+            .resolve_geometry()
+            .is_some_and(|g| g.draft_window_span_bytes > 0);
+        if let Some(account) = self.host_budget.as_ref()
+            && let Some(dw) = anchor.draft_window.as_ref()
+        {
+            dw.attach_to(account);
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            disk.counters.ssd_hits += 1;
+            if touch_kv_chain
+                && let Some(entry) = self.store.get(id)
+            {
+                disk.engine.touch_kv_chain(entry);
+            }
+        }
+        if has_dw_span {
+            self.adopted_unverified_window.remove(&id);
+            if anchor.draft_window.is_none() {
+                self.entries_missing_draft_window.insert(id);
+            } else {
+                self.entries_missing_draft_window.remove(&id);
+            }
+        }
+        anchor
+    }
+
     /// Like [`Self::load_anchor`], checking `should_abort_ssd_decode` before waiting on staging
     /// and immediately before decoding out of the staging buffer.
     pub fn load_anchor_with_guard(
@@ -2872,14 +3315,45 @@ impl MuseStateStore {
         if should_abort_ssd_decode() {
             return None;
         }
+        if let Some(disk) = self.disk.as_mut() {
+            let _ = disk.poll_async_blob_read();
+        }
         let _read_wait = self.disk.as_ref()?.engine.acquire_read_wait();
         let deadline = Instant::now()
             + Duration::from_secs_f64(crate::engine::governor::wait::RESOURCE_WAIT_SECONDS);
         loop {
-            let disk = self.disk.as_ref()?;
-            if disk.engine.staging_free() {
+            if self
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.engine.staging_free())
+            {
                 break;
             }
+            if self
+                .disk
+                .as_ref()
+                .is_some_and(MuseStateDisk::has_in_flight_blob_read)
+            {
+                if crate::engine::governor::governor::cancelled() || should_abort_ssd_decode() {
+                    return None;
+                }
+                let waited = self
+                    .disk
+                    .as_mut()?
+                    .wait_blob_read_slice(deadline);
+                if !waited {
+                    return None;
+                }
+                if let Some(anchor) = self
+                    .disk
+                    .as_mut()
+                    .and_then(|d| d.take_completed_blob_read_for_entry(id))
+                {
+                    return Some((self.finalize_loaded_ssd_anchor(id, anchor, true), true));
+                }
+                continue;
+            }
+            let disk = self.disk.as_ref()?;
             if !disk.writing() || crate::engine::governor::governor::cancelled() {
                 return None;
             }
@@ -2891,11 +3365,9 @@ impl MuseStateStore {
                 return None;
             }
         }
-        let has_dw_span = self
-            .resolve_geometry()
-            .is_some_and(|g| g.draft_window_span_bytes > 0);
         let decoded = {
             let disk = self.disk.as_mut()?;
+            disk.counters.sync_blob_reads += 1;
             disk.engine.read_into_staging(
                 &self.store,
                 id,
@@ -2908,27 +3380,7 @@ impl MuseStateStore {
                 },
             )
         };
-        if let Some(anchor) = decoded {
-            if let Some(account) = self.host_budget.as_ref()
-                && let Some(dw) = anchor.draft_window.as_ref()
-            {
-                dw.attach_to(account);
-            }
-            if let Some(disk) = self.disk.as_mut() {
-                disk.counters.ssd_hits += 1;
-            }
-            if has_dw_span {
-                self.adopted_unverified_window.remove(&id);
-                if anchor.draft_window.is_none() {
-                    self.entries_missing_draft_window.insert(id);
-                } else {
-                    self.entries_missing_draft_window.remove(&id);
-                }
-            }
-            Some((anchor, true))
-        } else {
-            None
-        }
+        decoded.map(|anchor| (self.finalize_loaded_ssd_anchor(id, anchor, false), true))
     }
 
     /// Adopt complete `(state blob + 13-layer Global KV chain)` entries from a persistent tier
@@ -2983,6 +3435,33 @@ impl MuseStateStore {
 // Async SSD restore ticket (`HybridSchedulerBackend::RestoreTicket`)
 // ---------------------------------------------------------------------------
 
+/// Off-thread state-blob read phase paired alongside Group 0's `ChainPrefetch` inside
+/// [`MuseRestore`] so reading the ~78 MiB SWA + draft blob never stalls the model thread.
+pub enum MuseBlobRestore {
+    /// Anchor is already in RAM (or not needed / cold fallback).
+    NotNeeded,
+    /// Anchor is disk-only and waiting for the single StateDisk staging buffer to become free.
+    WaitingForStaging {
+        id: EntryId,
+        depth: usize,
+    },
+    /// Off-thread worker is reading and decoding `id` into the staging buffer.
+    Reading {
+        id: EntryId,
+        depth: usize,
+        read_id: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Off-thread worker finished reading and decoding `id`'s anchor.
+    Ready {
+        id: EntryId,
+        depth: usize,
+        anchor: MuseStateAnchor,
+    },
+    /// Off-thread blob read failed, timed out, or entry disappeared.
+    Failed,
+}
+
 /// Async SSD restore ticket for `HybridSchedulerBackend::RestoreTicket` (`TurnStatus::WaitingForSsd`).
 pub struct MuseRestore {
     #[cfg(not(feature = "test-hooks"))]
@@ -2990,6 +3469,11 @@ pub struct MuseRestore {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub phase: MuseRestorePhase,
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) blob: MuseBlobRestore,
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub blob: MuseBlobRestore,
     #[cfg(not(feature = "test-hooks"))]
     pub(crate) cache_salt: u64,
     #[cfg(feature = "test-hooks")]
@@ -3023,14 +3507,19 @@ pub struct MuseRestore {
     pub read_wait_since: Option<f64>,
 }
 
+impl Drop for MuseRestore {
+    fn drop(&mut self) {
+        self.cancel_blob_read();
+    }
+}
+
 pub enum MuseRestorePhase {
     Reading(ChainPrefetch),
     Landed(ChainPrefetch),
     /// Global KV chain is hot, but the anchor is disk-only while the single StateDisk staging
-    /// buffer is held by an in-flight SSD write. Stays parked in `WaitingForSsd` with a
-    /// `ReadWait` guard so unrelated active lanes never block inside `load_anchor`.
+    /// buffer is held by an in-flight SSD write (or waiting to start its off-thread read).
     WaitingForStaging,
-    /// Staging buffer became free (or disk wait is no longer needed); ready to land or fall back.
+    /// Global KV chain is hot (or staging wait cleared); ready once `blob` finishes.
     StagingReady,
     Lost,
     Cold,
@@ -3049,10 +3538,35 @@ impl MuseRestore {
     }
 
     fn lands_inner(&self) -> bool {
-        !matches!(
+        let kv_ready = !matches!(
             self.phase,
             MuseRestorePhase::Reading(_) | MuseRestorePhase::WaitingForStaging
-        )
+        );
+        let blob_ready = !matches!(
+            self.blob,
+            MuseBlobRestore::WaitingForStaging { .. } | MuseBlobRestore::Reading { .. }
+        );
+        kv_ready && blob_ready
+    }
+
+    pub(crate) fn cancel_blob_read(&mut self) {
+        if let MuseBlobRestore::Reading { cancel, .. } = &self.blob {
+            cancel.store(true, Ordering::Release);
+        }
+        self.blob = MuseBlobRestore::NotNeeded;
+    }
+
+    pub(crate) fn take_ready_blob(&mut self) -> Option<(EntryId, usize, MuseStateAnchor)> {
+        if matches!(self.blob, MuseBlobRestore::Ready { .. }) {
+            let MuseBlobRestore::Ready { id, depth, anchor } =
+                std::mem::replace(&mut self.blob, MuseBlobRestore::NotNeeded)
+            else {
+                return None;
+            };
+            Some((id, depth, anchor))
+        } else {
+            None
+        }
     }
 
     #[cfg(not(feature = "test-hooks"))]
@@ -3090,12 +3604,56 @@ impl MuseRestore {
     fn reading_inner(prefetch: ChainPrefetch, cache_salt: u64) -> Self {
         Self {
             phase: MuseRestorePhase::Reading(prefetch),
+            blob: MuseBlobRestore::NotNeeded,
             cache_salt,
             is_preemption_replay: false,
             retried: false,
             parked_at: Instant::now(),
             read_wait: None,
             read_wait_since: None,
+        }
+    }
+
+    pub(crate) fn reading_with_blob(
+        prefetch: ChainPrefetch,
+        cache_salt: u64,
+        blob: MuseBlobRestore,
+        read_wait: Option<ReadWait>,
+        read_wait_since: Option<f64>,
+    ) -> Self {
+        Self {
+            phase: MuseRestorePhase::Reading(prefetch),
+            blob,
+            cache_salt,
+            is_preemption_replay: false,
+            retried: false,
+            parked_at: Instant::now(),
+            read_wait,
+            read_wait_since,
+        }
+    }
+
+    pub(crate) fn blob_only(
+        cache_salt: u64,
+        blob: MuseBlobRestore,
+        read_wait: Option<ReadWait>,
+        read_wait_since: Option<f64>,
+        is_preemption_replay: bool,
+    ) -> Self {
+        let phase = if matches!(blob, MuseBlobRestore::WaitingForStaging { .. }) {
+            MuseRestorePhase::WaitingForStaging
+        } else {
+            MuseRestorePhase::StagingReady
+        };
+        Self {
+            phase,
+            blob,
+            cache_salt,
+            is_preemption_replay,
+            retried: false,
+            parked_at: Instant::now(),
+            read_wait,
+            read_wait_since,
         }
     }
 
@@ -3138,6 +3696,7 @@ impl MuseRestore {
     ) -> Self {
         Self {
             phase: MuseRestorePhase::WaitingForStaging,
+            blob: MuseBlobRestore::NotNeeded,
             cache_salt,
             is_preemption_replay,
             retried: false,
@@ -3258,9 +3817,51 @@ pub fn backend_arch_tag() -> String {
     }
 }
 
+/// Deterministic tag for the effective paged-attention query precision policy
+/// (`int8@<from>` when INT8 queries are active from position `<from>`, else `bf16`).
+pub fn query_precision_tag(int8_query_from: Option<u32>) -> String {
+    match int8_query_from {
+        Some(from) => format!("int8@{from}"),
+        None => "bf16".to_string(),
+    }
+}
+
+/// Resolve the effective INT8-query threshold for Group 0 (`coordinator.full_adapter()`)
+/// under `activations`. Mirrors `int8_queries_from` so `activations: bf16` never shares a
+/// persistent SSD prefix namespace with INT8-query arithmetic (`auto`), while identical
+/// effective `bf16` modes still share the same `bf16` tag.
+pub fn resolved_int8_query_from(
+    coordinator: &HybridKVCacheCoordinator,
+    activations: Activations,
+) -> Option<u32> {
+    if activations != Activations::Auto {
+        return None;
+    }
+    let full = coordinator.full_adapter();
+    if full.activations() == Activations::Auto {
+        return full.int8_queries_from();
+    }
+    if full.layer_kv_pool().cache_dtype() != MetalDtype::Int8
+        || !matches!(full.layer_kv_pool().config().head_size, 128 | 256)
+    {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: pure read-only process-cached FFI getter.
+        let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
+        mlx_paged_attn::prefill_plan::int8_query_from(gpu_gen)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Compute separate deterministic `kv_fp` and `state_fp` (`PersistentIdentity`) for a
-/// Muse-Glimmer checkpoint + Group 0 KV geometry + backend/GPU/arith epoch + optional
-/// DFlash2 draft fusion fingerprint.
+/// Muse-Glimmer checkpoint + Group 0 KV geometry + effective query activation mode
+/// (`activations` / INT8 query threshold) + backend/GPU/arith epoch + optional DFlash2
+/// draft fusion fingerprint.
 ///
 /// Swapping or detaching DFlash2 changes `state_fp` (and `namespace`) without altering
 /// `kv_fp`, so Group 0's 13-layer Global KV chains remain valid across draft swaps.
@@ -3270,6 +3871,7 @@ pub fn compute_persistent_identity(
     config_json: &[u8],
     coordinator: &HybridKVCacheCoordinator,
     geometry: &MuseStateGeometry,
+    activations: Activations,
     files: CheckpointFiles<'_>,
     weights: &WeightsResident,
     guard: &CheckpointLoadGuard<'_>,
@@ -3296,6 +3898,7 @@ pub fn compute_persistent_identity(
     } else {
         "vllm"
     };
+    let q_tag = query_precision_tag(resolved_int8_query_from(coordinator, activations));
     let arch_tag = backend_arch_tag();
     let tier_geo = ColdTierGeometry {
         block_size,
@@ -3303,7 +3906,7 @@ pub fn compute_persistent_identity(
         num_kv_heads,
         head_size,
         cache_dtype: format!(
-            "{}:{layout_tag}:{arch_tag}:arith={MUSE_FORWARD_ARITH_VERSION}",
+            "{}:{layout_tag}:{arch_tag}:q={q_tag}:arith={MUSE_FORWARD_ARITH_VERSION}",
             geometry.kv_format.as_str()
         ),
     };
@@ -3344,18 +3947,21 @@ pub fn compute_path_identity(
     config_json: &[u8],
     coordinator: &HybridKVCacheCoordinator,
     geometry: &MuseStateGeometry,
+    int8_query_from: Option<u32>,
     draft_fusion_fp: Option<&[u8]>,
 ) -> Option<PersistentIdentity> {
     let canon = model_dir
         .canonicalize()
         .unwrap_or_else(|_| model_dir.to_path_buf());
     let arch_tag = backend_arch_tag();
+    let q_tag = query_precision_tag(int8_query_from);
     let kv_fp = ColdCacheFingerprint::from_components([
-        b"muse-path-kv:v1".as_slice(),
+        b"muse-path-kv:v2".as_slice(),
         canon.to_string_lossy().as_bytes(),
         config_json,
         geometry.kv_format.as_str().as_bytes(),
         arch_tag.as_bytes(),
+        q_tag.as_bytes(),
         MUSE_FORWARD_ARITH_VERSION.as_bytes(),
         &coordinator.full_adapter().block_size().to_le_bytes(),
     ]);
@@ -3419,7 +4025,7 @@ pub fn open_muse_state_disk_with_lazy_identity(
     ) else {
         return Ok(None);
     };
-    let disk = MuseStateDisk::new(Arc::clone(&tier), geometry, global_block_bytes)?;
+    let mut disk = MuseStateDisk::new(Arc::clone(&tier), geometry, global_block_bytes)?;
     disk.wake_model_on_landing(model_id);
     let context = disk.cold_tier_context();
     Ok(Some((context, disk)))

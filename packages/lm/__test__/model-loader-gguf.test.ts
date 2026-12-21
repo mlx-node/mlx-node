@@ -641,13 +641,14 @@ describe('standalone GGUF model detection', () => {
     await expect(detectModelType(modelPath)).resolves.toBe('gemma4');
   });
 
-  it('detects Muse from its GGUF header and forwards MuseGlimmerLoadOptions and auto-discovered -assistant companions', async () => {
+  it('detects Muse from its GGUF header and forwards MuseGlimmerLoadOptions and soft auto-discovered -assistant companions', async () => {
     const { modelPath } = await writeStandaloneGguf('muse-glimmer');
     await expect(detectModelType(modelPath)).resolves.toBe('muse_glimmer');
     const loaded = {} as MuseGlimmerModel;
     const loadSpy = vi.spyOn(MuseGlimmerModel, 'load').mockResolvedValue(loaded);
+    const autoSupported = supportsAutomaticDFlash2('muse_glimmer');
     await expect(loadModel(modelPath)).resolves.toBe(loaded);
-    expect(loadSpy).toHaveBeenCalledWith(modelPath, null);
+    expect(loadSpy).toHaveBeenCalledWith(modelPath, autoSupported ? null : { autoLoadDraft: false });
 
     await expect(
       loadModel(modelPath, {
@@ -672,7 +673,7 @@ describe('standalone GGUF model detection', () => {
       cacheDir: '/tmp/muse-cache',
     });
 
-    // Auto-discovers sibling Muse-Glimmer-1.5-30B-INT4-assistant companion unless opted out.
+    // Auto-discovers sibling Muse-Glimmer-1.5-30B-INT4-assistant via soft `autoDraftModelPath` unless opted out.
     const store = await mkdtemp(join(tmpdir(), 'mlx-muse15-loader-'));
     cleanups.push(() => rm(store, { recursive: true, force: true }));
     const targetDir = join(store, 'Muse-Glimmer-1.5-30B-INT4');
@@ -684,13 +685,14 @@ describe('standalone GGUF model detection', () => {
     await writeFile(join(draftDir, 'model.safetensors'), 'weights', 'utf8');
 
     await loadModel(targetDir);
-    if (supportsAutomaticDFlash2('muse_glimmer')) {
-      expect(loadSpy).toHaveBeenLastCalledWith(targetDir, { draftModelPath: draftDir });
-    } else {
-      expect(loadSpy).toHaveBeenLastCalledWith(targetDir, null);
-    }
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      targetDir,
+      autoSupported ? { autoDraftModelPath: draftDir } : { autoLoadDraft: false },
+    );
     await loadModel(targetDir, { autoLoadDraft: false });
     expect(loadSpy).toHaveBeenLastCalledWith(targetDir, { autoLoadDraft: false });
+    await loadModel(targetDir, { draftModelPath: draftDir });
+    expect(loadSpy).toHaveBeenLastCalledWith(targetDir, { draftModelPath: draftDir });
   });
 
   it('keeps an existing sibling config.json authoritative', async () => {

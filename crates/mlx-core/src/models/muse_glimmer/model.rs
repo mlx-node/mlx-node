@@ -3447,6 +3447,22 @@ impl MuseGlimmerInner {
         cache_dir: &Path,
         model_dir: &Path,
     ) -> Result<u64> {
+        let int8_query_from = self.paged.as_ref().and_then(|rt| {
+            super::state_disk::resolved_int8_query_from(&rt.coordinator, self.activations)
+        });
+        self.attach_persistent_state_disk_with_query_from_for_test(
+            cache_dir,
+            model_dir,
+            int8_query_from,
+        )
+    }
+
+    pub fn attach_persistent_state_disk_with_query_from_for_test(
+        &mut self,
+        cache_dir: &Path,
+        model_dir: &Path,
+        int8_query_from: Option<u32>,
+    ) -> Result<u64> {
         let model_id = self.model_id;
         let dflash2_cfg = self.dflash2.as_ref().map(|d| &d.config);
         let dflash2_id = self.dflash2_identity.as_deref();
@@ -3465,6 +3481,7 @@ impl MuseGlimmerInner {
             b"muse-test-config",
             &rt.coordinator,
             &geom,
+            int8_query_from,
             dflash2_id,
         );
         let opts = DiskTierOptions::from_load(
@@ -3489,6 +3506,138 @@ impl MuseGlimmerInner {
             .adopt_all_with_tokenizer(self.tokenizer.as_deref());
         rt.state_store.sync_marks(&rt.coordinator);
         Ok(adopted)
+    }
+
+    pub fn resolved_int8_query_from_for_test(&self, activations: Activations) -> Option<u32> {
+        self.paged
+            .as_ref()
+            .and_then(|rt| super::state_disk::resolved_int8_query_from(&rt.coordinator, activations))
+    }
+
+    pub fn set_activations_for_test(&mut self, activations: Activations) {
+        self.activations = activations;
+        if let Some(rt) = self.paged.as_mut() {
+            for gid in 0..rt.coordinator.groups().len() {
+                if let Ok(adapter) = rt.coordinator.adapter_mut(gid) {
+                    adapter.set_activations(activations);
+                }
+            }
+        }
+    }
+
+    pub fn state_disk_counters_for_test(&self) -> super::state_disk::MuseDiskCounters {
+        self.paged
+            .as_ref()
+            .map_or_else(Default::default, |rt| rt.state_store.disk_counters())
+    }
+
+    pub fn last_async_blob_read_thread_id_for_test(&self) -> Option<std::thread::ThreadId> {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.state_store.disk.as_ref())
+            .and_then(super::state_disk::MuseStateDisk::last_async_blob_read_thread_id)
+    }
+
+    pub fn set_next_async_blob_read_gate_for_test(&mut self, barrier: Arc<std::sync::Barrier>) {
+        if let Some(rt) = self.paged.as_mut()
+            && let Some(disk) = rt.state_store.disk.as_mut()
+        {
+            disk.set_next_async_blob_read_gate(barrier);
+        }
+    }
+
+    pub fn state_disk_staging_free_for_test(&self) -> bool {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.state_store.disk.as_ref())
+            .is_some_and(|d| d.staging_free())
+    }
+
+    pub fn poll_state_disk_offload_for_test(&mut self) -> bool {
+        self.paged
+            .as_mut()
+            .is_some_and(|rt| rt.state_store.poll_offload(&rt.coordinator))
+    }
+
+    pub fn flush_state_disk_for_test(&mut self, deadline: Instant) -> bool {
+        self.paged
+            .as_mut()
+            .is_some_and(|rt| rt.state_store.flush_to_disk(&rt.coordinator, deadline))
+    }
+
+    pub fn drop_state_store_ram_copies_for_test(&mut self) -> usize {
+        let Some(rt) = self.paged.as_mut() else {
+            return 0;
+        };
+        let ids: Vec<_> = rt
+            .state_store
+            .store
+            .entries()
+            .filter(|e| e.ram().is_some() && e.disk().is_some_and(|c| c.landed))
+            .map(|e| e.id())
+            .collect();
+        let mut dropped = 0usize;
+        for id in ids {
+            if rt.state_store.store.drop_ram(id).is_some() {
+                dropped += 1;
+            }
+        }
+        rt.state_store.sync_marks(&rt.coordinator);
+        rt.state_store.sync_host_budget();
+        dropped
+    }
+
+    pub fn swa_block_telemetry_for_test(
+        &self,
+    ) -> Option<crate::transformer::paged_kv_cache_adapter::PagedBlockTelemetry> {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.coordinator.sliding_adapter())
+            .and_then(|swa| swa.block_telemetry().ok())
+    }
+
+    pub fn full_block_telemetry_for_test(
+        &self,
+    ) -> Option<crate::transformer::paged_kv_cache_adapter::PagedBlockTelemetry> {
+        self.paged
+            .as_ref()
+            .and_then(|rt| rt.coordinator.full_adapter().block_telemetry().ok())
+    }
+
+    pub fn request_token_counts_for_test(&self, seq_id: SeqId) -> (u32, u32) {
+        let Some(rt) = self.paged.as_ref() else {
+            return (0, 0);
+        };
+        let full = rt
+            .coordinator
+            .full_adapter()
+            .request_tokens_for(seq_id)
+            .map_or(0, |t| t.len() as u32);
+        let swa = rt
+            .coordinator
+            .sliding_adapter()
+            .and_then(|a| a.request_tokens_for(seq_id))
+            .map_or(0, |t| t.len() as u32);
+        (full, swa)
+    }
+
+    pub fn reserve_swa_blocks_for_peer_for_test(
+        &mut self,
+        peer_seq: SeqId,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let rt = self
+            .paged
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
+        rt.active_scheduled_seqs.insert(peer_seq);
+        rt.coordinator
+            .reset_scheduled_request(peer_seq)
+            .map_err(Error::from_reason)?;
+        rt.coordinator
+            .record_tokens_all(peer_seq, tokens)
+            .map_err(Error::from_reason)?;
+        Ok(())
     }
 
     pub fn close_state_disk_for_test(&mut self, deadline: Instant) -> bool {

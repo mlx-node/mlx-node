@@ -2835,6 +2835,25 @@ pub fn is_modelopt_nvfp4_config(config_json: &Value) -> bool {
     })
 }
 
+fn promote_float_dtype(a: DType, b: DType) -> DType {
+    if a == b { a } else { DType::Float32 }
+}
+
+/// Choose the lossless sidecar dtype for repacked `fractional_q4` affine
+/// `(scales, biases)` given the source `(weight_scale, weight_offset)` dtypes
+/// and the caller's `target_dtype`.
+///
+/// Follows IEEE / MLX `promote_types`:
+/// - `(BF16, BF16)` with `BF16` target -> `BF16` (preserves Metal `a4g64@t64` Tiled64 NAX).
+/// - `(F16, F16)` with `F16` target -> `F16` (preserves native F16 precision).
+/// - Any `F32` source/target or mixed `F16`/`BF16` -> `F32` (never downcasts F32/F16
+///   fractional offsets into 7-bit-mantissa BF16, which can zero out small residuals like
+///   `(-7.99) * 1 + 8 * 1 = 0.01`).
+fn fractional_q4_sidecar_dtype(scale_dt: DType, offset_dt: DType, target_dtype: DType) -> DType {
+    let source_dt = promote_float_dtype(scale_dt, offset_dt);
+    promote_float_dtype(source_dt, target_dtype)
+}
+
 fn repack_fractional_q4_to_affine_group(
     weight_packed: &MxArray,
     weight_scale: &MxArray,
@@ -2899,11 +2918,9 @@ fn repack_fractional_q4_to_affine_group(
             "fractional_q4 repack: source group_size={src_group_size} is not a positive multiple of target_group_size={target_group_size}"
         )));
     }
-    for (label, arr) in [
-        ("weight_scale", weight_scale),
-        ("weight_offset", weight_offset),
-    ] {
-        let dt = arr.dtype()?;
+    let scale_dt = weight_scale.dtype()?;
+    let offset_dt = weight_offset.dtype()?;
+    for (label, dt) in [("weight_scale", scale_dt), ("weight_offset", offset_dt)] {
         if !matches!(dt, DType::Float16 | DType::BFloat16 | DType::Float32) {
             return Err(Error::from_reason(format!(
                 "fractional_q4 repack: {label} must be floating point, got {dt:?}"
@@ -2916,29 +2933,30 @@ fn repack_fractional_q4_to_affine_group(
     // zero nibble reshuffling.
     let weight_u32 = weight_packed.view(DType::Uint32)?;
 
-    let scale_f32 = if weight_scale.dtype()? == DType::Float32 {
+    let sidecar_dtype = fractional_q4_sidecar_dtype(scale_dt, offset_dt, target_dtype);
+    let scale_f32 = if scale_dt == DType::Float32 {
         weight_scale.clone()
     } else {
         weight_scale.astype(DType::Float32)?
     };
-    let offset_f32 = if weight_offset.dtype()? == DType::Float32 {
+    let offset_f32 = if offset_dt == DType::Float32 {
         weight_offset.clone()
     } else {
         weight_offset.astype(DType::Float32)?
     };
     let bias_f32 = offset_f32.mul(&scale_f32)?;
 
-    let scales_base = if weight_scale.dtype()? == target_dtype {
+    let scales_base = if scale_dt == sidecar_dtype {
         weight_scale.clone()
-    } else if target_dtype == DType::Float32 {
+    } else if sidecar_dtype == DType::Float32 {
         scale_f32
     } else {
-        scale_f32.astype(target_dtype)?
+        scale_f32.astype(sidecar_dtype)?
     };
-    let biases_base = if target_dtype == DType::Float32 {
+    let biases_base = if sidecar_dtype == DType::Float32 {
         bias_f32
     } else {
-        bias_f32.astype(target_dtype)?
+        bias_f32.astype(sidecar_dtype)?
     };
 
     let repeat_factor = (src_group_size / tgt_gs) as i32;
@@ -2959,9 +2977,11 @@ fn repack_fractional_q4_to_affine_group(
 /// zero re-quantization.
 ///
 /// Exact algebra: `((q + weight_offset) * weight_scale) = q * scales + biases`,
-/// with `biases = (weight_offset_f32 * weight_scale_f32).astype(target_dtype)`,
-/// replicated 2× along axis -1 so every 256-element group maps losslessly onto
-/// two identical 128-element MLX affine groups.
+/// with `biases = weight_offset_f32 * weight_scale_f32` cast to the promoted
+/// sidecar dtype (`promote(weight_scale.dtype, weight_offset.dtype, target_dtype)`
+/// so F32/F16 fractional sidecars are never truncated to BF16), replicated 2×
+/// along axis -1 so every 256-element group maps losslessly onto two identical
+/// 128-element MLX affine groups.
 pub fn repack_fractional_q4_to_affine_128(
     weight_packed: &MxArray,
     weight_scale: &MxArray,
@@ -2973,7 +2993,9 @@ pub fn repack_fractional_q4_to_affine_128(
 
 /// Losslessly repack Meta `fractional_q4` tensors (`gs=256`) into MLX affine
 /// `bits=4, group_size=64` `(weight_u32, scales, biases)` (4× group replication),
-/// enabling Metal `a4g64@t64` Tiled64 NAX kernels when `target_dtype == DType::BFloat16`.
+/// preserving higher-precision F32/F16 source sidecars and enabling Metal
+/// `a4g64@t64` Tiled64 NAX kernels when both source sidecars and `target_dtype`
+/// are `DType::BFloat16`.
 pub fn repack_fractional_q4_to_affine_64(
     weight_packed: &MxArray,
     weight_scale: &MxArray,
@@ -3031,8 +3053,10 @@ pub fn build_fractional_q4_linear(
 }
 
 /// Build an MLX affine `bits=4, group_size=64` [`QuantizedLinear`] from a
-/// `fractional_q4` group with BF16 sidecars, tiling into Metal `a4g64@t64`
-/// when `kquant_tiled_enabled()` holds and the shape is tileable.
+/// `fractional_q4` group, tiling into Metal `a4g64@t64` when
+/// `kquant_tiled_enabled()` holds, the source sidecars are BF16, and the shape
+/// is tileable. Higher-precision F32/F16 source sidecars stay un-tiled in
+/// row-major MLX affine F32 so fractional offsets are never truncated to BF16.
 pub fn build_fractional_q4_linear_tiled64(
     params: &HashMap<String, MxArray>,
     prefix: &str,
@@ -3083,7 +3107,7 @@ pub fn load_fractional_q4_embedding(
 fn resolve_modelopt_nvfp4_tensors(
     params: &HashMap<String, MxArray>,
     prefix: &str,
-) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
     let scale_key = format!("{prefix}.weight_scale");
     let scale2_key = format!("{prefix}.weight_scale_2");
     let Some(scales) = params.get(&scale_key) else {
@@ -3157,17 +3181,32 @@ fn resolve_modelopt_nvfp4_tensors(
             u32_shape[1] / 2
         )));
     }
-    let outer_scale = match params.get(&scale2_key) {
-        Some(s2) => Some(normalize_scalar_outer_scale(s2, &scale2_key)?),
-        None => None,
-    };
+    let s2 = params.get(&scale2_key).ok_or_else(|| {
+        Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': '{scale_key}' present without required '{scale2_key}'"
+        ))
+    })?;
+    let s2_dtype = s2.dtype()?;
+    if !matches!(s2_dtype, DType::Float32 | DType::Float16 | DType::BFloat16) {
+        return Err(Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': '{scale2_key}' must be a floating-point scalar, got {s2_dtype:?}"
+        )));
+    }
+    let outer_scale = normalize_scalar_outer_scale(s2, &scale2_key)?;
+    let val = outer_scale.to_float32()?[0];
+    if !val.is_finite() || val <= 0.0 {
+        return Err(Error::from_reason(format!(
+            "ModelOpt NVFP4 layer '{prefix}': '{scale2_key}' must be finite and strictly positive (> 0), got {val}"
+        )));
+    }
     Ok(Some((weight_u32, scales.clone(), outer_scale)))
 }
 
 /// Build a ModelOpt NVFP4 [`QuantizedLinear`] from `{prefix}.weight`
 /// (`Uint8 [N, K/2]` or `Uint32 [N, K/8]`), `{prefix}.weight_scale`
-/// (`Uint8`/F8E4M3 `[N, K/16]`), optional `{prefix}.weight_scale_2` (direct F32
-/// scalar outer scale, NO `/ 2688.0`), and optional `{prefix}.bias`.
+/// (`Uint8`/F8E4M3 `[N, K/16]`), required `{prefix}.weight_scale_2` (finite,
+/// strictly positive floating scalar outer scale, NO `/ 2688.0`), and optional
+/// `{prefix}.bias`.
 ///
 /// Returns `Ok(None)` when neither `.weight_scale` nor `.weight_scale_2` is
 /// present under `prefix`. Fails loud on partial or malformed groups.
@@ -3180,7 +3219,7 @@ pub fn build_modelopt_nvfp4_linear(
         return Ok(None);
     };
     let bias = params.get(&format!("{prefix}.bias")).cloned();
-    let mut ql = QuantizedLinear::new(
+    let ql = QuantizedLinear::new(
         weight_u32,
         scales,
         None,
@@ -3188,17 +3227,16 @@ pub fn build_modelopt_nvfp4_linear(
         NVFP4_GROUP_SIZE,
         NVFP4_BITS,
         "nvfp4".to_string(),
-    );
-    if let Some(outer) = outer_scale {
-        ql = ql.with_outer_scale(outer);
-    }
+    )
+    .with_outer_scale(outer_scale);
     Ok(Some(ql))
 }
 
 /// Load a ModelOpt NVFP4 [`Embedding`] from `{prefix}.weight` (`Uint8 [V, H/2]`
 /// or `Uint32 [V, H/8]`), `{prefix}.weight_scale` (`Uint8`/F8E4M3 `[V, H/16]`),
-/// and optional `{prefix}.weight_scale_2` (direct F32 scalar outer scale),
-/// setting packed output dtype to `target_dtype` (e.g. `DType::BFloat16`).
+/// and required `{prefix}.weight_scale_2` (finite, strictly positive floating
+/// scalar outer scale), setting packed output dtype to `target_dtype` (e.g.
+/// `DType::BFloat16`).
 ///
 /// Returns `Ok(true)` if loaded, `Ok(false)` if neither `.weight_scale` nor
 /// `.weight_scale_2` is present under `prefix`, or `Err` on a partial/malformed
@@ -3222,9 +3260,7 @@ pub fn load_modelopt_nvfp4_embedding(
         "nvfp4",
     )?;
     embedding.set_packed_output_dtype(target_dtype);
-    if let Some(outer) = outer_scale {
-        embedding.set_outer_scale(outer)?;
-    }
+    embedding.set_outer_scale(outer_scale)?;
     Ok(true)
 }
 

@@ -673,13 +673,18 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const loadModelPagedAware = async (path: string, entry: DiscoveredModel): Promise<LoadableModel> => {
     // Resolve against the source directory before creating the paged config overlay.
     // The host's explicit draft option would otherwise bypass automatic-DFlash2 capability gating.
-    // Inkling2, Hy4-flash, and Qwen3.8-Flash-Next (`qwen4_exp`) discover colocated/sibling
-    // companions natively with soft fallback on bad drafts. Forward ONLY a companion found in an
-    // external `modelsDir != parent(modelPath)` that native load cannot see via
-    // `autoDraftModelPath` (or any source-dir companion if `pagedConfigOverrides`
-    // cloned the model into a temp dir), keeping explicit `draftModelPath` strictly user-supplied.
+    // Inkling2, Hy4-flash, Qwen3.8-Flash-Next (`qwen4_exp`), and Muse-Glimmer (`muse_glimmer`)
+    // support soft fallback on bad/OOM auto-discovered companions via `autoDraftModelPath`,
+    // keeping explicit `draftModelPath` strictly user-supplied. For Inkling2 / Hy4-flash /
+    // Qwen4-exp, forward ONLY an external `modelsDir != parent(modelPath)` companion (or any
+    // source-dir companion if `pagedConfigOverrides` cloned the model into a temp dir); for
+    // Muse-Glimmer, route its variant-matched `-assistant` or `draft/` companion through
+    // `autoDraftModelPath` so native soft-fallback tries the matched variant before siblings.
     const nativeAutoDraftFamily =
-      entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
+      entry.modelType === 'inkling2' ||
+      entry.modelType === 'hy_v4_flash' ||
+      entry.modelType === 'qwen4_exp' ||
+      entry.modelType === 'muse_glimmer';
     const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
     const externalAutoDraft = !autoDraftSupported
       ? undefined
@@ -689,10 +694,13 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
           ? findExternalHy4Dfly2Draft(path, modelsDir)
           : entry.modelType === 'qwen4_exp'
             ? findExternalQwen4DFlash2Draft(path, modelsDir)
-            : undefined;
+            : entry.modelType === 'muse_glimmer'
+              ? findDFlash2Draft(path, 'muse_glimmer', modelsDir)
+              : undefined;
     const draftModelPath =
       nativeAutoDraftFamily || !autoDraftSupported ? undefined : findDFlash2Draft(path, entry.modelType, modelsDir);
-    const resolvedPath = await pagedConfigOverrides.resolve(path, entry.modelType);
+    const loadCompanionDraft = autoDraftSupported ? undefined : false;
+    const resolvedPath = await pagedConfigOverrides.resolve(path, entry.modelType, undefined, loadCompanionDraft);
     const autoDraftModelPath =
       externalAutoDraft ??
       (autoDraftSupported && resolvedPath !== path
@@ -742,7 +750,13 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const estimates = startContextEstimates(
     modelsDir,
     opts.estimateContextWindow ?? nativeContextEstimate(),
-    (entry) => pagedConfigOverrides.resolve(entry.path, entry.modelType),
+    (entry) =>
+      pagedConfigOverrides.resolve(
+        entry.path,
+        entry.modelType,
+        undefined,
+        supportsAutomaticDFlash2(entry.modelType) ? undefined : false,
+      ),
     (resolvedPath) => pagedConfigOverrides.claimPreparedLease(resolvedPath),
     {
       ...(opts.kvFormat !== undefined ? { kvFormat: opts.kvFormat } : {}),
@@ -1181,15 +1195,21 @@ function startContextEstimates(
 
   const price = async (entry: DiscoveredModel): Promise<void> => {
     const nativeAutoDraftFamily =
-      entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
+      entry.modelType === 'inkling2' ||
+      entry.modelType === 'hy_v4_flash' ||
+      entry.modelType === 'qwen4_exp' ||
+      entry.modelType === 'muse_glimmer';
     const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
     let window: number | undefined;
     let leasedDir: string | undefined;
     try {
-      const externalAutoDraft =
-        autoDraftSupported && entry.modelType === 'qwen4_exp'
+      const externalAutoDraft = !autoDraftSupported
+        ? undefined
+        : entry.modelType === 'qwen4_exp'
           ? findExternalQwen4DFlash2Draft(entry.path, modelsDir)
-          : undefined;
+          : entry.modelType === 'muse_glimmer'
+            ? findDFlash2Draft(entry.path, 'muse_glimmer', modelsDir)
+            : undefined;
       const draftModelPath =
         nativeAutoDraftFamily || !autoDraftSupported
           ? undefined

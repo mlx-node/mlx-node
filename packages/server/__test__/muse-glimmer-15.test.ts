@@ -1,17 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import type { ServerResponse } from 'node:http';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 
 import type { ChatConfig, ChatResult } from '@mlx-node/core';
+import { supportsAutomaticDFlash2, type LoadModelOptions, type ReasoningEffortOption } from '@mlx-node/lm';
 import type { ChatStreamEvent, SessionCapableModel } from '@mlx-node/lm/chat-session';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { applyServerThinking, handleCreateMessage, type ServerThinking } from '../src/endpoints/messages.js';
+import { createHandler, type PublicModelEntry } from '../src/handler.js';
 import { AGENT_HOST_THINKING } from '../src/host/agent-thinking.js';
+import { createInferenceHost } from '../src/host/index.js';
 import { levelsFor, reasoningEffortsFor, thinkingFor } from '../src/host/thinking-levels.js';
 import { ModelRegistry } from '../src/registry.js';
+import { QUARANTINE_MESSAGE, TurnJournal } from '../src/turn-journal.js';
 
 vi.mock('@mlx-node/lm/chat-session', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@mlx-node/lm/chat-session')>();
@@ -34,17 +38,17 @@ const MUSE_15_TEMPLATE =
   "{%- set reasoning_effort_map = {'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4} -%}{%- set effort = reasoning_effort|default('xhigh') -%}";
 const MUSE_10_TEMPLATE = '{%- if add_generation_prompt -%}<|thought|>{%- endif -%}';
 
-const MUSE_15_CHECKPOINT_EFFORTS = [
+const MUSE_15_CHECKPOINT_EFFORTS: readonly ReasoningEffortOption[] = [
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'X-High', default: true as const },
+  { value: 'xhigh', label: 'X-High', default: true },
 ];
 
-const MUSE_10_CHECKPOINT_EFFORTS = [
+const MUSE_10_CHECKPOINT_EFFORTS: readonly ReasoningEffortOption[] = [
   { value: 'none', label: 'Off' },
   { value: 'low', label: 'Low' },
-  { value: 'high', label: 'High', default: true as const },
+  { value: 'high', label: 'High', default: true },
 ];
 
 function createMockRes() {
@@ -491,5 +495,191 @@ describe('Muse-Glimmer 1.5 vs 1.0 thinking levels and server thinking budget', (
       expect(configs10.at(-1)?.reasoningEffort).toBe('low');
       expect(configs10.at(-1)?.thinkingTokenBudget).toBe(256);
     }
+  });
+
+  it('computes checkpoint-aware crash-quarantine fingerprints for Muse-Glimmer 1.5 vs 1.0 under thinkingLevels', async () => {
+    const journalDir = mkdtempSync(join(tmpdir(), 'mlx-muse15-journal-'));
+    tempDirs.push(journalDir);
+
+    const makePostReq = (payload: unknown): IncomingMessage => {
+      const raw = JSON.stringify(payload);
+      const stream = Readable.from([Buffer.from(raw, 'utf8')]) as IncomingMessage;
+      stream.method = 'POST';
+      stream.url = '/v1/messages';
+      stream.headers = { 'content-type': 'application/json' };
+      return stream;
+    };
+
+    const listedModels: PublicModelEntry[] = [
+      {
+        id: 'Muse-Glimmer-1.5-30B-INT4',
+        object: 'model',
+        created: 0,
+        owned_by: 'mlx-node',
+        model_family: 'muse_glimmer',
+        reasoning_efforts: MUSE_15_CHECKPOINT_EFFORTS,
+      },
+      {
+        id: 'Muse-Glimmer-30B',
+        object: 'model',
+        created: 0,
+        owned_by: 'mlx-node',
+        model_family: 'muse_glimmer',
+        reasoning_efforts: MUSE_10_CHECKPOINT_EFFORTS,
+      },
+    ];
+
+    // Capture the exact preflight fingerprint written to TurnJournal on dispatch for a given request.
+    const captureFingerprint = async (modelId: string, extraBody?: Record<string, unknown>): Promise<string> => {
+      const dir = mkdtempSync(join(tmpdir(), 'mlx-muse15-fp-'));
+      tempDirs.push(dir);
+      const seenFingerprints: string[] = [];
+      const journal = new TurnJournal({ dir, quarantined: new Set() });
+      const origBegin = journal.begin.bind(journal);
+      journal.begin = (fp: string) => {
+        seenFingerprints.push(fp);
+        const end = origBegin(fp);
+        expect(readdirSync(dir).map((f) => readFileSync(join(dir, f), 'utf8'))).toContain(fp);
+        return end;
+      };
+
+      const registry = new ModelRegistry();
+      const recorded: ChatConfig[] = [];
+      const model = createSyncRecordingModel(recorded);
+      const modelRoot = mkdtempSync(join(tmpdir(), 'mlx-muse15-m-'));
+      tempDirs.push(modelRoot);
+      writeFileSync(
+        join(modelRoot, 'chat_template.jinja'),
+        modelId.includes('1.5') ? MUSE_15_TEMPLATE : MUSE_10_TEMPLATE,
+      );
+      setMockModelPath(model, modelRoot);
+      registry.register(modelId, model);
+
+      const handler = createHandler(registry, {
+        store: null,
+        listModels: () => listedModels,
+        thinkingLevels: true,
+        thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
+        turnJournal: journal,
+      });
+      const { res, getStatus } = createMockRes();
+      await handler(
+        makePostReq({
+          model: modelId,
+          messages: [{ role: 'user', content: 'ping' }],
+          max_tokens: 32,
+          ...(extraBody !== undefined ? { extra_body: extraBody } : {}),
+        }),
+        res,
+      );
+      expect(getStatus()).toBe(200);
+      expect(seenFingerprints).toHaveLength(1);
+      return seenFingerprints[0]!;
+    };
+
+    // Muse-Glimmer 1.5: `max` and omitted share one fingerprint; `high` is distinct!
+    const fp15Omitted = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4');
+    const fp15Max = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'max' });
+    const fp15High = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'high' });
+    const fp15Low = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', { reasoning_effort: 'low' });
+    const fp15LowBudget256 = await captureFingerprint('Muse-Glimmer-1.5-30B-INT4', {
+      reasoning_effort: 'low',
+      thinking_budget: 256,
+    });
+    expect(fp15Max).toBe(fp15Omitted);
+    expect(fp15High).not.toBe(fp15Omitted);
+    expect(fp15Low).not.toBe(fp15Omitted);
+    expect(fp15Low).not.toBe(fp15LowBudget256);
+
+    // Verify pre-load quarantine refusal BEFORE resolveModel runs (unloaded registry after crash restart):
+    // Quarantining omitted refuses `max` (before load) while allowing `high` to reach resolveModel.
+    const emptyRegistry = new ModelRegistry();
+    const resolveCalls: string[] = [];
+    const unloadedHandler = createHandler(emptyRegistry, {
+      store: null,
+      listModels: () => listedModels,
+      thinkingLevels: true,
+      thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
+      turnJournal: new TurnJournal({ dir: journalDir, quarantined: new Set([fp15Omitted]) }),
+      resolveModel: async (name) => {
+        resolveCalls.push(name);
+      },
+    });
+
+    const maxRefused = createMockRes();
+    await unloadedHandler(
+      makePostReq({
+        model: 'Muse-Glimmer-1.5-30B-INT4',
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 32,
+        extra_body: { reasoning_effort: 'max' },
+      }),
+      maxRefused.res,
+    );
+    expect(maxRefused.getStatus()).toBe(400);
+    expect(maxRefused.getBody()).toContain(QUARANTINE_MESSAGE);
+    expect(resolveCalls).toEqual([]);
+
+    const highAllowed = createMockRes();
+    await unloadedHandler(
+      makePostReq({
+        model: 'Muse-Glimmer-1.5-30B-INT4',
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 32,
+        extra_body: { reasoning_effort: 'high' },
+      }),
+      highAllowed.res,
+    );
+    expect(highAllowed.getStatus()).toBe(404); // Passed quarantine preflight, called resolveModel, then 404 (stub).
+    expect(resolveCalls).toEqual(['Muse-Glimmer-1.5-30B-INT4']);
+
+    // Muse-Glimmer 1.0 behavior stays preserved: `high` and omitted share one fingerprint; `max` is distinct.
+    const fp10Omitted = await captureFingerprint('Muse-Glimmer-30B');
+    const fp10High = await captureFingerprint('Muse-Glimmer-30B', { reasoning_effort: 'high' });
+    const fp10Max = await captureFingerprint('Muse-Glimmer-30B', { reasoning_effort: 'max' });
+    expect(fp10High).toBe(fp10Omitted);
+    expect(fp10Max).not.toBe(fp10Omitted);
+  });
+
+  it('routes auto-discovered Muse-Glimmer 1.5 -assistant companions through autoDraftModelPath in createInferenceHost', async () => {
+    const modelsDir = mkdtempSync(join(tmpdir(), 'mlx-muse15-host-'));
+    tempDirs.push(modelsDir);
+
+    const targetDir = join(modelsDir, 'Muse-Glimmer-1.5-30B-INT4');
+    const draftDir = join(modelsDir, 'Muse-Glimmer-1.5-30B-INT4-assistant');
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(draftDir, { recursive: true });
+    writeFileSync(join(targetDir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }));
+    writeFileSync(join(targetDir, 'model.safetensors'), 'weights');
+    writeFileSync(join(draftDir, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+    writeFileSync(join(draftDir, 'model.safetensors'), 'draft-weights');
+
+    const calls: Array<{ path: string; options?: LoadModelOptions }> = [];
+    const host = await createInferenceHost({
+      modelsDir,
+      port: 0,
+      disableStore: true,
+      sweepOrphanTempRoots: false,
+      setResidencyKeepAlive: () => {},
+      sweepCacheLeftovers: () => 0,
+      coldCacheDrain: () => true,
+      estimateContextWindow: async () => null,
+      loadModel: async (path, options) => {
+        calls.push({ path, options });
+        return createSyncRecordingModel([]) as never;
+      },
+    });
+    try {
+      await host.loadModel('Muse-Glimmer-1.5-30B-INT4');
+    } finally {
+      await host.close();
+    }
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.path).toBe(targetDir);
+    expect(calls[0]!.options).toEqual(
+      supportsAutomaticDFlash2('muse_glimmer') ? { autoDraftModelPath: draftDir } : { autoLoadDraft: false },
+    );
+    expect(calls[0]!.options?.draftModelPath).toBeUndefined();
   });
 });

@@ -53,6 +53,19 @@ export function listedFamily(
 }
 
 /**
+ * The checkpoint `reasoning_efforts` of a name's `/v1/models` row: lets pre-load
+ * thinking-level normalization and quarantine fingerprinting distinguish checkpoints
+ * within a shared family (e.g. Muse-Glimmer 1.5 vs 1.0) before the model loads.
+ */
+export function listedReasoningEfforts(
+  name: string,
+  registry: ModelRegistry,
+  listModels?: () => PublicModelEntry[],
+): readonly { value: string }[] | undefined {
+  return listedRows(registry, listModels).find((entry) => entry.id === name)?.reasoning_efforts;
+}
+
+/**
  * POST /v1/models/refresh: the host reads the models folder again and answers how many models it lists. A scan that
  * could not read the folder changes nothing and answers 500.
  */

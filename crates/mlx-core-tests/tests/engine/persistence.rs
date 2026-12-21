@@ -405,6 +405,186 @@ mod symmetric_bias_expansion_tests {
             fs::remove_dir_all(dir).ok();
         }
     }
+
+    #[test]
+    fn converted_muse_target_language_model_keys_match_scoped_override_not_draft() {
+        // Converted SafeTensors store Muse-Glimmer target weights as
+        // `language_model.model.layers.*` while companion configs scope target
+        // overrides under `language_model.model.language_model.layers.*`
+        // (normalized to `language_model.layers.*`) and draft overrides under
+        // `language_model.model.layers.*` (normalized to `layers.*`).
+        // All `language_model.`-wrapped target key forms must consult the
+        // `language_model.layers.*` entry first, while bare `layers.*` and
+        // `model.layers.*` draft keys must keep using the bare draft entry.
+        let dir = temp_dir("muse_scoped_target_vs_draft");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let config = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "quantization": {
+                "bits": 4,
+                "group_size": 32,
+                "mode": "q4k",
+                "language_model.model.language_model.layers.4.self_attn.q_proj": {
+                    "bits": 4,
+                    "group_size": 32,
+                    "mode": "q4k"
+                },
+                "language_model.model.layers.4.self_attn.q_proj": {
+                    "bits": 8,
+                    "group_size": 32,
+                    "mode": "affine",
+                    SYMMETRIC_ZERO_POINT_KEY: 128
+                }
+            }
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&config).expect("serialize config"),
+        )
+        .expect("write config");
+
+        let mut params = HashMap::from([
+            // Converted SafeTensors raw target key (regression: previously stripped
+            // to bare `layers.4.*` and collided with the draft's zero_point=128).
+            (
+                "language_model.model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.5, 1.0], &[2]).expect("scales"),
+            ),
+            (
+                "language_model.model.layers.4.self_attn.q_proj.biases".to_string(),
+                MxArray::from_float32(&[-3.5, -7.25], &[2]).expect("biases"),
+            ),
+            // Canonical / GGUF target key.
+            (
+                "model.language_model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.25, 0.75], &[2]).expect("scales"),
+            ),
+            (
+                "model.language_model.layers.4.self_attn.q_proj.biases".to_string(),
+                MxArray::from_float32(&[-1.5, -2.5], &[2]).expect("biases"),
+            ),
+            // Triple-wrapped HF VLM target key.
+            (
+                "model.language_model.model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.5, 0.5], &[2]).expect("scales"),
+            ),
+            (
+                "model.language_model.model.layers.4.self_attn.q_proj.biases".to_string(),
+                MxArray::from_float32(&[-2.0, -3.0], &[2]).expect("biases"),
+            ),
+            // Single-wrapped target key.
+            (
+                "language_model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[1.0, 2.0], &[2]).expect("scales"),
+            ),
+            (
+                "language_model.layers.4.self_attn.q_proj.biases".to_string(),
+                MxArray::from_float32(&[-4.0, -5.0], &[2]).expect("biases"),
+            ),
+            // Bare and `model.`-only draft keys: must still inherit the draft's 128.
+            (
+                "layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[0.5, 2.0], &[2]).expect("draft scales"),
+            ),
+            (
+                "model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[1.0, 0.25], &[2]).expect("model draft scales"),
+            ),
+        ]);
+
+        let expanded = expand_symmetric_affine_biases(&dir, &mut params)
+            .expect("language_model.model.layers.* target must not inherit draft zero point");
+        assert_eq!(expanded, 2, "only the two draft keys should expand");
+        assert_eq!(
+            params["language_model.model.layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .unwrap()
+                .as_ref(),
+            &[-3.5, -7.25]
+        );
+        assert_eq!(
+            params["layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .unwrap()
+                .as_ref(),
+            &[-64.0, -256.0]
+        );
+        assert_eq!(
+            params["model.layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .unwrap()
+                .as_ref(),
+            &[-128.0, -32.0]
+        );
+
+        // Second check: symmetric target (128) alongside symmetric draft (8).
+        let config_sym = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "quantization": {
+                "bits": 8,
+                "group_size": 32,
+                "mode": "affine",
+                "language_model.model.language_model.layers.4.self_attn.q_proj": {
+                    "bits": 8,
+                    "group_size": 32,
+                    "mode": "affine",
+                    SYMMETRIC_ZERO_POINT_KEY: 128
+                },
+                "language_model.model.layers.4.self_attn.q_proj": {
+                    "bits": 4,
+                    "group_size": 32,
+                    "mode": "affine",
+                    SYMMETRIC_ZERO_POINT_KEY: 8
+                }
+            }
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&config_sym).expect("serialize config_sym"),
+        )
+        .expect("write config_sym");
+
+        let mut sym_params = HashMap::from([
+            (
+                "language_model.model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[1.0], &[1]).expect("target scales"),
+            ),
+            (
+                "layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[1.0], &[1]).expect("draft scales"),
+            ),
+            (
+                "model.layers.4.self_attn.q_proj.scales".to_string(),
+                MxArray::from_float32(&[1.0], &[1]).expect("model draft scales"),
+            ),
+        ]);
+        let expanded_sym = expand_symmetric_affine_biases(&dir, &mut sym_params)
+            .expect("symmetric target and draft must each pick their own zero point");
+        assert_eq!(expanded_sym, 3);
+        assert_eq!(
+            sym_params["language_model.model.layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .unwrap()
+                .as_ref(),
+            &[-128.0]
+        );
+        assert_eq!(
+            sym_params["layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .unwrap()
+                .as_ref(),
+            &[-8.0]
+        );
+        assert_eq!(
+            sym_params["model.layers.4.self_attn.q_proj.biases"]
+                .to_float32()
+                .unwrap()
+                .as_ref(),
+            &[-8.0]
+        );
+
+        fs::remove_dir_all(dir).ok();
+    }
 }
 
 mod prewarm_tests {

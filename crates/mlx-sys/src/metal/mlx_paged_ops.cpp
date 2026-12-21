@@ -2256,6 +2256,15 @@ void validate_paged_prefill_inputs(
   if (sliding_window < 0) {
     prefill_reject(op_name, "sliding_window must be >= 0");
   }
+  if (sliding_window > 0 &&
+      (!mlx::core::metal::is_available() ||
+       !paged::metallib_has_prefill_swa_abi(
+           mlx::core::metal::device(mlx::core::Device::gpu)))) {
+    prefill_reject(
+        op_name,
+        "loaded paged_attn.metallib lacks sliding_window support "
+        "(missing paged_prefill_attention_swa_abi_v1)");
+  }
   const Shape staged{num_kv_heads, paged_prefill_stride(rows), group, head_size};
   if (q_staged.dtype() != mlx::core::bfloat16 || q_staged.shape() != staged) {
     prefill_reject(op_name, "q_staged must be bf16 [kv heads, stride, group, head_size]");
@@ -2629,6 +2638,15 @@ uint32_t validate_paged_prefill_gated_inputs(
   }
   if (sliding_window < 0) {
     prefill_reject(op_name, "sliding_window must be >= 0");
+  }
+  if (sliding_window > 0 &&
+      (!mlx::core::metal::is_available() ||
+       !paged::metallib_has_prefill_swa_abi(
+           mlx::core::metal::device(mlx::core::Device::gpu)))) {
+    prefill_reject(
+        op_name,
+        "loaded paged_attn.metallib lacks sliding_window support "
+        "(missing paged_prefill_attention_swa_abi_v1)");
   }
   if (q_staged.dtype() != mlx::core::bfloat16 || q_staged.ndim() != 4 ||
       q_staged.shape(0) != num_kv_heads || q_staged.shape(2) != group ||

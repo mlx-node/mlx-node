@@ -136,6 +136,63 @@ fn scheduled_async_overlap_available() -> bool {
     crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available()
 }
 
+/// Target of a commit-time draft-state evaluation (used for per-lane fault isolation
+/// and test-hook failure injection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitDraftEvalTarget {
+    Batch,
+    DraftWindow(SeqId),
+    DraftContext(SeqId),
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+type CommitDraftEvalHook = Box<dyn FnMut(CommitDraftEvalTarget) -> Result<()>>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_COMMIT_DRAFT_EVAL_HOOK: std::cell::RefCell<Option<CommitDraftEvalHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_commit_draft_eval_hook_for_test(
+    hook: Option<Box<dyn FnMut(CommitDraftEvalTarget) -> Result<()>>>,
+) {
+    TEST_COMMIT_DRAFT_EVAL_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
+fn flush_commit_draft_arrays(
+    arrays: &[&MxArray],
+    async_overlap: bool,
+    target: CommitDraftEvalTarget,
+) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        let injected = TEST_COMMIT_DRAFT_EVAL_HOOK.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(|hook| hook(target))
+        });
+        if let Some(res) = injected {
+            res?;
+        }
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = target;
+
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    if async_overlap {
+        MxArray::async_eval_arrays_with_context(arrays, "muse_scheduled_commit")
+    } else {
+        MxArray::eval_arrays_with_context(arrays, "muse_scheduled_commit")
+    }
+}
+
 fn collect_proposal_overlap_arrays<'a>(
     proposal: &'a DsparkProposal,
     draft_window: Option<&'a crate::models::qwen3_5::draft_context::DraftContextWindow>,
@@ -835,7 +892,7 @@ impl MuseGlimmerInner {
         &mut self,
         rows: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
-        let results = self.commit_scheduled_rows(rows)?;
+        let mut results = self.commit_scheduled_rows(rows)?;
         if self.dflash2.is_some() {
             let async_overlap = scheduled_async_overlap_available();
             let active_spec = rows
@@ -852,8 +909,17 @@ impl MuseGlimmerInner {
                 .zip(&results)
                 .any(|(r, res)| res.is_err() && r.keep > 0);
             let defer_solo = async_overlap && active_spec == 1 && !any_err;
+
+            struct EvalLane {
+                idx: usize,
+                seq_id: SeqId,
+                has_pending_dw: bool,
+                has_pending_ctx: bool,
+            }
+
+            let mut candidate_lanes: Vec<EvalLane> = Vec::new();
             let mut arrays: Vec<&MxArray> = Vec::new();
-            for (row, res) in rows.iter().zip(&results) {
+            for (idx, (row, res)) in rows.iter().zip(&results).enumerate() {
                 if res.is_err() || row.keep == 0 {
                     continue;
                 }
@@ -861,21 +927,100 @@ impl MuseGlimmerInner {
                 if defer_solo && state.is_some() {
                     continue;
                 }
+                let dw_start = arrays.len();
                 if let Some(ref rt) = self.paged
                     && let Some(dw) = rt.draft_windows.get(&row.seq_id)
                 {
                     dw.collect_arrays(&mut arrays);
                 }
+                let has_pending_dw = arrays[dw_start..].iter().any(|arr| !arr.is_available());
+                let ctx_start = arrays.len();
                 if let Some(state) = state {
                     state.context.collect_arrays(&mut arrays);
                 }
+                let has_pending_ctx = arrays[ctx_start..].iter().any(|arr| !arr.is_available());
+                if has_pending_dw || has_pending_ctx {
+                    candidate_lanes.push(EvalLane {
+                        idx,
+                        seq_id: row.seq_id,
+                        has_pending_dw,
+                        has_pending_ctx,
+                    });
+                }
             }
             arrays.retain(|arr| !arr.is_available());
-            if !arrays.is_empty() {
-                if async_overlap {
-                    MxArray::async_eval_arrays_with_context(&arrays, "muse_scheduled_commit")?;
-                } else {
-                    MxArray::eval_arrays_with_context(&arrays, "muse_scheduled_commit")?;
+            if !arrays.is_empty()
+                && let Err(batch_err) = flush_commit_draft_arrays(
+                    &arrays,
+                    async_overlap,
+                    CommitDraftEvalTarget::Batch,
+                )
+            {
+                // Keep the single fast batched eval on the happy path; on failure, isolate
+                // per lane synchronously so a broken draft ring/window on one lane NEVER
+                // discards healthy peers' already-committed target KV results.
+                tracing::warn!(
+                    error = %batch_err,
+                    lanes = candidate_lanes.len(),
+                    "Muse-Glimmer batched draft-state commit eval failed; isolating per lane"
+                );
+                for lane in candidate_lanes {
+                    if lane.has_pending_dw {
+                        let dw_err = self
+                            .paged
+                            .as_ref()
+                            .and_then(|rt| rt.draft_windows.get(&lane.seq_id))
+                            .and_then(|dw| {
+                                let mut lane_arrays: Vec<&MxArray> = Vec::new();
+                                dw.collect_arrays(&mut lane_arrays);
+                                flush_commit_draft_arrays(
+                                    &lane_arrays,
+                                    false,
+                                    CommitDraftEvalTarget::DraftWindow(lane.seq_id),
+                                )
+                                .err()
+                            });
+                        if let Some(err) = dw_err {
+                            tracing::warn!(
+                                seq_id = lane.seq_id,
+                                error = %err,
+                                "Muse-Glimmer optional draft-window commit eval failed; \
+                                 invalidating window while keeping lane alive"
+                            );
+                            if let Some(rt) = self.paged.as_mut() {
+                                rt.invalidate_draft_window(lane.seq_id);
+                            }
+                        }
+                    }
+                    if lane.has_pending_ctx {
+                        let ctx_err = self
+                            .scheduled_dflash_states
+                            .get(&lane.seq_id)
+                            .and_then(|state| {
+                                let mut lane_arrays: Vec<&MxArray> = Vec::new();
+                                state.context.collect_arrays(&mut lane_arrays);
+                                flush_commit_draft_arrays(
+                                    &lane_arrays,
+                                    false,
+                                    CommitDraftEvalTarget::DraftContext(lane.seq_id),
+                                )
+                                .err()
+                            });
+                        if let Some(err) = ctx_err {
+                            tracing::warn!(
+                                seq_id = lane.seq_id,
+                                error = %err,
+                                "Muse-Glimmer draft-context commit eval failed; \
+                                 invalidating only failing lane's draft state"
+                            );
+                            self.scheduled_dflash_states.remove(&lane.seq_id);
+                            self.dflash2_turn_contexts.remove(&lane.seq_id);
+                            if let Some(rt) = self.paged.as_mut() {
+                                rt.invalidate_draft_window(lane.seq_id);
+                            }
+                            results[lane.idx] = Err(err);
+                        }
+                    }
                 }
             }
         }

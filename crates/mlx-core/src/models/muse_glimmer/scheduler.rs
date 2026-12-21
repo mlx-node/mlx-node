@@ -43,10 +43,11 @@ use crate::models::gemma4::dspark::DsparkTap;
 use crate::models::muse_glimmer::dflash::DFlashContextCache;
 use crate::models::muse_glimmer::kv_cache::ensure_swa_headroom_for_total as grow_swa_headroom;
 use crate::models::muse_glimmer::state_disk::{
-    CaptureOptions, MUSE_MAX_ROLLING_CONTEXT, MUSE_WRITE_BEHIND_MIN_TOKENS, MuseRestore,
-    MuseRestorePhase, MuseStateAnchor, MuseStateGeometry, MuseStateStore, PackedDraftWindow,
-    ReclaimOutcome, checkpoint_interval_tokens, planned_rolling_checkpoints_after,
-    poll_restore_ticket, restore_muse_state_anchor, start_global_chain_prefetch,
+    BlobReadStart, CaptureOptions, MUSE_MAX_ROLLING_CONTEXT, MUSE_WRITE_BEHIND_MIN_TOKENS,
+    MuseBlobRestore, MuseRestore, MuseRestorePhase, MuseStateAnchor, MuseStateGeometry,
+    MuseStateStore, PackedDraftWindow, ReadWait, ReclaimOutcome, checkpoint_interval_tokens,
+    planned_rolling_checkpoints_after, poll_restore_ticket, restore_muse_state_anchor,
+    start_global_chain_prefetch,
 };
 use crate::stream::{Stream, StreamContext, WiredResidency};
 use crate::transformer::paged_kv_cache_adapter::{
@@ -511,6 +512,133 @@ impl MuseGlimmerInner {
         }
     }
 
+    /// Reserve physical KV blocks for the entire `[start..end)` prefill slice across ALL
+    /// KV groups (Group 0 Full + Group 1 SWA) upfront BEFORE executing sub-slice 0.
+    ///
+    /// If any group cannot reserve the full slice (even after Group 1 extent growth and
+    /// idle-SWA-owner reclamation), releases all unrecorded tail blocks reserved on earlier
+    /// groups and returns the `is_paged_allocation_blocked` error with zero KV cursor,
+    /// SWA pruning, draft-context, or StateDisk mutations.
+    fn reserve_prefill_slice_blocks(
+        &mut self,
+        seq_id: SeqId,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let total_rows = u32::try_from(end.saturating_sub(start))
+            .map_err(|_| Error::from_reason("Muse-Glimmer prefill slice length overflows u32"))?;
+        let end_u32 = u32::try_from(end)
+            .map_err(|_| Error::from_reason("Muse-Glimmer prefill end offset overflows u32"))?;
+        if total_rows == 0 {
+            return Ok(());
+        }
+        {
+            let rt = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime is unavailable"))?;
+            let current = rt
+                .coordinator
+                .request_token_count_all(seq_id)
+                .map_err(Error::from_reason)?;
+            if current as usize != start {
+                return Err(Error::from_reason(format!(
+                    "Muse-Glimmer prefill frontier mismatch for seq {seq_id}: KV at {current}, expected {start}"
+                )));
+            }
+        }
+
+        // Proactively grow Group 1 (SWA) and reclaim idle SWA owners before reserving.
+        self.ensure_swa_headroom_for_total(seq_id, end_u32);
+
+        loop {
+            let attempt: std::result::Result<(), (usize, String)> = {
+                let rt = self.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Muse-Glimmer paged runtime is unavailable")
+                })?;
+                let num_groups = rt.coordinator.groups().len();
+                let mut prior_blocks = Vec::with_capacity(num_groups);
+                for gid in 0..num_groups {
+                    let count = rt
+                        .coordinator
+                        .adapter(gid)
+                        .and_then(|a| {
+                            a.block_table_for(seq_id)
+                                .map(|table| table.num_blocks())
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Muse-Glimmer KV group {gid} has no block table for seq {seq_id}"
+                                    )
+                                })
+                        })
+                        .map_err(Error::from_reason)?;
+                    prior_blocks.push(count);
+                }
+
+                let mut failed: Option<(usize, String)> = None;
+                for gid in 0..num_groups {
+                    let res = rt
+                        .coordinator
+                        .adapter_mut(gid)
+                        .and_then(|a| a.reserve_rows_for(seq_id, total_rows));
+                    if let Err(err) = res {
+                        for prev_gid in (0..gid).rev() {
+                            if let Ok(prev_adapter) = rt.coordinator.adapter_mut(prev_gid) {
+                                let _ = prev_adapter.release_unrecorded_tail_blocks_for(
+                                    seq_id,
+                                    prior_blocks[prev_gid],
+                                );
+                            }
+                        }
+                        failed = Some((gid, err));
+                        break;
+                    }
+                }
+                match failed {
+                    None => Ok(()),
+                    Some(f) => Err(f),
+                }
+            };
+
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err((failed_gid, err)) => {
+                    let is_sliding = self
+                        .paged
+                        .as_ref()
+                        .is_some_and(|rt| failed_gid != rt.coordinator.full_group_id());
+                    if is_sliding
+                        && is_paged_allocation_blocked(&err)
+                        && self.try_reclaim_one_idle_swa_owner(seq_id)
+                    {
+                        continue;
+                    }
+                    return Err(Error::from_reason(err));
+                }
+            }
+        }
+    }
+
+    /// Release any pre-reserved tail blocks past `ceil(recorded_tokens / block_size)` across
+    /// all KV groups (used on error cleanup if a sub-slice aborts before consuming its slice).
+    fn release_unrecorded_prefill_tail_blocks(&mut self, seq_id: SeqId) {
+        let Some(rt) = self.paged.as_mut() else {
+            return;
+        };
+        let num_groups = rt.coordinator.groups().len();
+        for gid in 0..num_groups {
+            if let Ok(adapter) = rt.coordinator.adapter_mut(gid) {
+                let bs = adapter.block_size();
+                if bs > 0
+                    && let Some(recorded) = adapter.request_tokens_for(seq_id).map(<[u32]>::len)
+                {
+                    let min_blocks = (recorded as u32).div_ceil(bs) as usize;
+                    let _ = adapter.release_unrecorded_tail_blocks_for(seq_id, min_blocks);
+                }
+            }
+        }
+    }
+
     /// Synchronous Gen-2 StateDisk prefix preparation (live continuation -> StateStore RAM/SSD hit -> cold).
     pub(crate) fn prepare_prefix_sync(
         &mut self,
@@ -622,34 +750,66 @@ impl MuseGlimmerInner {
         hit: StoreHit,
         is_preemption_replay: bool,
     ) -> Result<Option<usize>> {
+        self.install_state_hit_with_anchor(
+            seq_id,
+            tokens,
+            cache_salt,
+            hit,
+            is_preemption_replay,
+            None,
+        )
+    }
+
+    fn install_state_hit_with_anchor(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        cache_salt: u64,
+        hit: StoreHit,
+        is_preemption_replay: bool,
+        preloaded_anchor: Option<(EntryId, MuseStateAnchor)>,
+    ) -> Result<Option<usize>> {
         let depth = u32::try_from(hit.depth)
             .map_err(|_| Error::from_reason("Muse-Glimmer prefix depth overflows u32"))?;
         let total_budget = u32::try_from(tokens.len())
             .map_err(|_| Error::from_reason("Muse-Glimmer prompt length overflows u32"))?;
 
-        let gov = self.memory_governor();
-        let needs_ssd_decode = self
-            .paged
-            .as_ref()
-            .and_then(|rt| rt.state_store.store.get(hit.id))
-            .is_some_and(|e| e.ram().is_none());
-        if needs_ssd_decode && self.is_critical_pressure() {
-            return Ok(None);
-        }
-        let anchor_opt = {
+        let anchor = if let Some((pre_id, pre_anchor)) = preloaded_anchor
+            && pre_id == hit.id
+        {
             let rt = self
                 .paged
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
             rt.state_store
-                .load_anchor_with_guard(&rt.coordinator, hit.id, || {
-                    gov.is_some_and(|g| {
-                        g.snapshot().pressure == crate::engine::governor::host::Pressure::Critical
+                .finalize_loaded_ssd_anchor(hit.id, pre_anchor, true)
+        } else {
+            let gov = self.memory_governor();
+            let needs_ssd_decode = self
+                .paged
+                .as_ref()
+                .and_then(|rt| rt.state_store.store.get(hit.id))
+                .is_some_and(|e| e.ram().is_none());
+            if needs_ssd_decode && self.is_critical_pressure() {
+                return Ok(None);
+            }
+            let anchor_opt = {
+                let rt = self
+                    .paged
+                    .as_mut()
+                    .ok_or_else(|| Error::from_reason("Muse-Glimmer paged runtime missing"))?;
+                rt.state_store
+                    .load_anchor_with_guard(&rt.coordinator, hit.id, || {
+                        gov.is_some_and(|g| {
+                            g.snapshot().pressure
+                                == crate::engine::governor::host::Pressure::Critical
+                        })
                     })
-                })
-        };
-        let Some((anchor, _from_ssd)) = anchor_opt else {
-            return Ok(None);
+            };
+            let Some((anchor, _from_ssd)) = anchor_opt else {
+                return Ok(None);
+            };
+            anchor
         };
 
         if let Some(rt) = self.paged.as_mut() {
@@ -915,6 +1075,45 @@ impl MuseGlimmerInner {
         Ok(Some(hit.depth))
     }
 
+    fn start_or_park_blob_restore(
+        &mut self,
+        id: EntryId,
+        depth: usize,
+    ) -> (MuseBlobRestore, Option<ReadWait>, Option<f64>) {
+        let gov = self.memory_governor();
+        let start = self.paged.as_mut().and_then(|rt| {
+            let store = &rt.state_store.store;
+            let disk = rt.state_store.disk.as_mut()?;
+            Some(disk.start_async_blob_read(store, id, gov))
+        });
+        match start {
+            Some(BlobReadStart::Started { read_id, cancel }) => (
+                MuseBlobRestore::Reading {
+                    id,
+                    depth,
+                    read_id,
+                    cancel,
+                },
+                None,
+                None,
+            ),
+            Some(BlobReadStart::Busy) => {
+                let read_wait = self
+                    .paged
+                    .as_ref()
+                    .and_then(|rt| rt.state_store.disk.as_ref())
+                    .map(|d| d.acquire_read_wait());
+                let now = self.governor_now();
+                (
+                    MuseBlobRestore::WaitingForStaging { id, depth },
+                    read_wait,
+                    Some(now),
+                )
+            }
+            Some(BlobReadStart::Unavailable) | None => (MuseBlobRestore::Failed, None, None),
+        }
+    }
+
     fn park_waiting_for_staging(
         &mut self,
         tokens: &[u32],
@@ -922,6 +1121,10 @@ impl MuseGlimmerInner {
         cache_salt: u64,
         is_preemption_replay: bool,
     ) -> ScheduledPrefixAdmission<MusePrefixState, MuseRestore> {
+        let hit_opt = self.paged.as_ref().and_then(|rt| {
+            rt.state_store
+                .lookup_deepest_restorable(&rt.coordinator, tokens, cache_salt)
+        });
         let read_wait = self
             .paged
             .as_ref()
@@ -933,6 +1136,20 @@ impl MuseGlimmerInner {
         {
             disk.counters.async_ssd_restores += 1;
         }
+        let restore = if let Some(hit) = hit_opt {
+            MuseRestore::blob_only(
+                cache_salt,
+                MuseBlobRestore::WaitingForStaging {
+                    id: hit.id,
+                    depth: hit.depth,
+                },
+                read_wait,
+                Some(now),
+                is_preemption_replay,
+            )
+        } else {
+            MuseRestore::waiting_for_staging(cache_salt, read_wait, now, is_preemption_replay)
+        };
         ScheduledPrefixAdmission::Waiting {
             provisional: MusePrefixState {
                 effective_cached_prefix_len: 0,
@@ -940,12 +1157,7 @@ impl MuseGlimmerInner {
                 cache_salt,
                 reuse_cache,
             },
-            restore: MuseRestore::waiting_for_staging(
-                cache_salt,
-                read_wait,
-                now,
-                is_preemption_replay,
-            ),
+            restore,
         }
     }
 
@@ -1089,6 +1301,11 @@ impl MuseGlimmerInner {
                 });
                 match start {
                     Some(ChainPrefetchStart::Started(prefetch)) => {
+                        let (blob, read_wait, read_wait_since) = if is_disk_only {
+                            self.start_or_park_blob_restore(hit.id, hit.depth)
+                        } else {
+                            (MuseBlobRestore::NotNeeded, None, None)
+                        };
                         if let Some(rt) = self.paged.as_mut()
                             && let Some(disk) = rt.state_store.disk.as_mut()
                         {
@@ -1101,7 +1318,13 @@ impl MuseGlimmerInner {
                                 cache_salt,
                                 reuse_cache,
                             },
-                            restore: MuseRestore::reading(*prefetch, cache_salt),
+                            restore: MuseRestore::reading_with_blob(
+                                *prefetch,
+                                cache_salt,
+                                blob,
+                                read_wait,
+                                read_wait_since,
+                            ),
                         });
                     }
                     Some(ChainPrefetchStart::Unavailable) => {
@@ -1126,12 +1349,37 @@ impl MuseGlimmerInner {
                 }
             }
 
-            let needs_staging_wait = is_disk_only
-                && self.paged.as_ref().is_some_and(|rt| {
-                    rt.state_store.disk.as_ref().is_some_and(|d| !d.staging_free())
-                });
-            if needs_staging_wait {
-                return Ok(self.park_waiting_for_staging(tokens, reuse_cache, cache_salt, false));
+            // Even when Group 0's Global KV chain is already hot, a disk-only SWA + draft
+            // state blob (~78 MiB) MUST be read off the model thread so active decode lanes
+            // are never stalled by SSD tail latency.
+            if is_disk_only {
+                let (blob, read_wait, read_wait_since) =
+                    self.start_or_park_blob_restore(hit.id, hit.depth);
+                if matches!(
+                    blob,
+                    MuseBlobRestore::Reading { .. } | MuseBlobRestore::WaitingForStaging { .. }
+                ) {
+                    if let Some(rt) = self.paged.as_mut()
+                        && let Some(disk) = rt.state_store.disk.as_mut()
+                    {
+                        disk.counters.async_ssd_restores += 1;
+                    }
+                    return Ok(ScheduledPrefixAdmission::Waiting {
+                        provisional: MusePrefixState {
+                            effective_cached_prefix_len: 0,
+                            suffix_len: tokens.len(),
+                            cache_salt,
+                            reuse_cache,
+                        },
+                        restore: MuseRestore::blob_only(
+                            cache_salt,
+                            blob,
+                            read_wait,
+                            read_wait_since,
+                            false,
+                        ),
+                    });
+                }
             }
         }
 
@@ -1139,48 +1387,126 @@ impl MuseGlimmerInner {
             .map(ScheduledPrefixAdmission::Ready)
     }
 
-    fn poll_waiting_for_staging(
+    fn poll_blob_restore(
         &mut self,
         restore: &mut MuseRestore,
         tokens: &[u32],
     ) -> Result<()> {
-        if !matches!(restore.phase, MuseRestorePhase::WaitingForStaging) {
+        if let Some(rt) = self.paged.as_mut()
+            && let Some(disk) = rt.state_store.disk.as_mut()
+        {
+            let _ = disk.poll_async_blob_read();
+        }
+        if matches!(restore.phase, MuseRestorePhase::Lost | MuseRestorePhase::Cold) {
+            restore.cancel_blob_read();
+            restore.read_wait = None;
             return Ok(());
         }
         if self.is_critical_pressure() {
+            restore.cancel_blob_read();
             restore.read_wait = None;
             restore.phase = MuseRestorePhase::Cold;
             return Ok(());
         }
+
+        // Advance an in-flight off-thread SWA + draft blob read.
+        if let MuseBlobRestore::Reading {
+            id, depth, read_id, ..
+        } = restore.blob
+        {
+            let outcome = self.paged.as_mut().and_then(|rt| {
+                rt.state_store
+                    .disk
+                    .as_mut()?
+                    .take_completed_blob_read(read_id)
+            });
+            if let Some(anchor_opt) = outcome {
+                restore.read_wait = None;
+                restore.blob = match anchor_opt {
+                    Some(anchor) => MuseBlobRestore::Ready { id, depth, anchor },
+                    None => MuseBlobRestore::Failed,
+                };
+            }
+            return Ok(());
+        }
+
+        // Advance a parked staging-buffer wait: as soon as `staging` frees up, launch
+        // the SWA + draft blob read off-thread instead of reading synchronously on land.
+        let waiting_target = match restore.blob {
+            MuseBlobRestore::WaitingForStaging { id, depth } => Some((id, depth)),
+            MuseBlobRestore::NotNeeded
+                if matches!(restore.phase, MuseRestorePhase::WaitingForStaging) =>
+            {
+                let salt = restore.cache_salt;
+                self.paged.as_ref().and_then(|rt| {
+                    rt.state_store
+                        .lookup_deepest_restorable(&rt.coordinator, tokens, salt)
+                        .map(|h| (h.id, h.depth))
+                })
+            }
+            _ => None,
+        };
+        let Some((id, depth)) = waiting_target else {
+            if matches!(restore.phase, MuseRestorePhase::WaitingForStaging) {
+                restore.read_wait = None;
+                restore.phase = MuseRestorePhase::StagingReady;
+            }
+            return Ok(());
+        };
+
         if let Some(rt) = self.paged.as_mut()
-            && rt.state_store.disk.as_ref().is_some_and(|d| !d.staging_free())
+            && rt
+                .state_store
+                .disk
+                .as_ref()
+                .is_some_and(|d| !d.staging_free())
         {
             let _ = rt.state_store.poll_offload(&rt.coordinator);
         }
-        let salt = restore.cache_salt;
-        let needs_disk_read = self.paged.as_ref().is_some_and(|rt| {
-            let Some(hit) = rt
-                .state_store
-                .lookup_deepest_restorable(&rt.coordinator, tokens, salt)
-            else {
-                return false;
-            };
+
+        let still_disk_only = self.paged.as_ref().is_some_and(|rt| {
             rt.state_store
                 .store
-                .get(hit.id)
-                .is_some_and(|e| e.ram().is_none())
-                && rt.state_store.disk.as_ref().is_some_and(|d| !d.staging_free())
+                .get(id)
+                .is_some_and(|e| e.ram().is_none() && e.disk().is_some())
         });
-        if !needs_disk_read {
-            restore.phase = MuseRestorePhase::StagingReady;
+        if !still_disk_only {
+            restore.blob = MuseBlobRestore::NotNeeded;
+            restore.read_wait = None;
+            if matches!(restore.phase, MuseRestorePhase::WaitingForStaging) {
+                restore.phase = MuseRestorePhase::StagingReady;
+            }
             return Ok(());
         }
+
+        let staging_free = self.paged.as_ref().is_some_and(|rt| {
+            rt.state_store
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.staging_free())
+        });
+        if staging_free {
+            let (blob, read_wait, read_wait_since) = self.start_or_park_blob_restore(id, depth);
+            restore.blob = blob;
+            restore.read_wait = read_wait;
+            if let Some(since) = read_wait_since {
+                restore.read_wait_since.get_or_insert(since);
+            }
+            if matches!(restore.phase, MuseRestorePhase::WaitingForStaging)
+                && !matches!(restore.blob, MuseBlobRestore::WaitingForStaging { .. })
+            {
+                restore.phase = MuseRestorePhase::StagingReady;
+            }
+            return Ok(());
+        }
+
         let now = self.memory_registration.as_ref().map_or_else(
             || restore.parked_at.elapsed().as_secs_f64(),
             |guard| guard.governor().now(),
         );
         let since = *restore.read_wait_since.get_or_insert(now);
         if now - since >= crate::engine::governor::wait::RESOURCE_WAIT_SECONDS {
+            restore.cancel_blob_read();
             restore.read_wait = None;
             restore.phase = MuseRestorePhase::Cold;
         } else if restore.read_wait.is_none() {
@@ -1214,6 +1540,9 @@ impl MuseGlimmerInner {
         is_preemption_replay: bool,
     ) -> Result<Option<ScheduledRestoreResult<MusePrefixState>>> {
         let is_preemption_replay = is_preemption_replay || restore.is_preemption_replay;
+        if !restore.lands() {
+            return Ok(None);
+        }
         let landed_depth = match &restore.phase {
             MuseRestorePhase::Reading(_) | MuseRestorePhase::WaitingForStaging => return Ok(None),
             MuseRestorePhase::Landed(prefetch) => Some(prefetch.depth()),
@@ -1222,53 +1551,8 @@ impl MuseGlimmerInner {
             }
         };
         let salt = restore.cache_salt;
-
-        if matches!(
-            restore.phase,
-            MuseRestorePhase::Landed(_) | MuseRestorePhase::StagingReady
-        ) {
-            if let Some(rt) = self.paged.as_mut()
-                && rt.state_store.disk.as_ref().is_some_and(|d| !d.staging_free())
-            {
-                let _ = rt.state_store.poll_offload(&rt.coordinator);
-            }
-            let needs_disk_read = self.paged.as_ref().is_some_and(|rt| {
-                let Some(hit) =
-                    rt.state_store
-                        .lookup_deepest_restorable(&rt.coordinator, tokens, salt)
-                else {
-                    return false;
-                };
-                rt.state_store
-                    .store
-                    .get(hit.id)
-                    .is_some_and(|e| e.ram().is_none())
-                    && rt.state_store.disk.as_ref().is_some_and(|d| !d.staging_free())
-            });
-            if needs_disk_read {
-                if self.is_critical_pressure() {
-                    restore.read_wait = None;
-                    restore.phase = MuseRestorePhase::Cold;
-                } else {
-                    let now = self.memory_registration.as_ref().map_or_else(
-                        || restore.parked_at.elapsed().as_secs_f64(),
-                        |guard| guard.governor().now(),
-                    );
-                    let since = *restore.read_wait_since.get_or_insert(now);
-                    if now - since < crate::engine::governor::wait::RESOURCE_WAIT_SECONDS {
-                        if restore.read_wait.is_none() {
-                            restore.read_wait = self
-                                .paged
-                                .as_ref()
-                                .and_then(|rt| rt.state_store.disk.as_ref())
-                                .map(|d| d.acquire_read_wait());
-                        }
-                        return Ok(None);
-                    }
-                    restore.phase = MuseRestorePhase::Cold;
-                }
-            }
-        }
+        let blob_failed = matches!(restore.blob, MuseBlobRestore::Failed);
+        let mut preloaded = restore.take_ready_blob();
         restore.read_wait = None;
 
         let mut bytes_restored = 0u64;
@@ -1283,56 +1567,131 @@ impl MuseGlimmerInner {
             if let Some(hit) = hit
                 && hit.depth == depth
             {
-                if let Some(rt) = self.paged.as_mut() {
-                    rt.coordinator.full_adapter_mut().arm_landed_chain(prefetch);
-                }
-                let res =
-                    self.install_state_hit_sync(seq_id, tokens, salt, hit, is_preemption_replay);
-                if let Some(rt) = self.paged.as_mut() {
-                    rt.coordinator.full_adapter_mut().disarm_landed_chain();
-                }
-                match res {
-                    Ok(Some(matched)) => {
-                        bytes_restored = landed_bytes;
-                        self.dflash2_turn_contexts.remove(&seq_id);
-                        self.scheduled_dflash_states.remove(&seq_id);
-                        MusePrefixState {
-                            effective_cached_prefix_len: matched,
-                            suffix_len: tokens.len().saturating_sub(matched),
-                            cache_salt: salt,
-                            reuse_cache: true,
+                let is_disk_only = self.paged.as_ref().is_some_and(|rt| {
+                    rt.state_store
+                        .store
+                        .get(hit.id)
+                        .is_some_and(|e| e.ram().is_none())
+                });
+                let matching_preloaded = if preloaded
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == hit.id)
+                {
+                    preloaded.take().map(|(id, _, anchor)| (id, anchor))
+                } else {
+                    None
+                };
+
+                // If the anchor is disk-only and we do not have its off-thread decoded
+                // payload (e.g., it was evicted from RAM while `ChainPrefetch` ran), read
+                // it off-thread once rather than stalling the model thread on `read_into_staging`.
+                if is_disk_only && matching_preloaded.is_none() {
+                    if !blob_failed && !restore.retried && !self.is_critical_pressure() {
+                        let (blob, read_wait, read_wait_since) =
+                            self.start_or_park_blob_restore(hit.id, hit.depth);
+                        if matches!(
+                            blob,
+                            MuseBlobRestore::Reading { .. }
+                                | MuseBlobRestore::WaitingForStaging { .. }
+                        ) {
+                            restore.retried = true;
+                            restore.blob = blob;
+                            restore.read_wait = read_wait;
+                            if let Some(since) = read_wait_since {
+                                restore.read_wait_since.get_or_insert(since);
+                            }
+                            return Ok(None);
                         }
                     }
-                    Ok(None) => {
-                        restore.phase = MuseRestorePhase::Cold;
-                        let mut p = self.prepare_prefix_sync(
-                            seq_id,
-                            tokens,
-                            false,
-                            salt,
-                            is_preemption_replay,
-                        )?;
-                        p.reuse_cache = true;
-                        p
+                    restore.phase = MuseRestorePhase::Cold;
+                    let mut p = self.prepare_prefix_sync(
+                        seq_id,
+                        tokens,
+                        false,
+                        salt,
+                        is_preemption_replay,
+                    )?;
+                    p.reuse_cache = true;
+                    p
+                } else {
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.coordinator.full_adapter_mut().arm_landed_chain(prefetch);
                     }
-                    Err(err) if is_paged_allocation_blocked(&err.reason) => {
-                        self.cleanup_parked_restore_fallback(seq_id);
-                        restore.phase = MuseRestorePhase::Cold;
-                        let mut p = self.prepare_prefix_sync(
-                            seq_id,
-                            tokens,
-                            false,
-                            salt,
-                            is_preemption_replay,
-                        )?;
-                        p.reuse_cache = true;
-                        p
+                    let res = self.install_state_hit_with_anchor(
+                        seq_id,
+                        tokens,
+                        salt,
+                        hit,
+                        is_preemption_replay,
+                        matching_preloaded,
+                    );
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.coordinator.full_adapter_mut().disarm_landed_chain();
                     }
-                    Err(err) => return Err(err),
+                    match res {
+                        Ok(Some(matched)) => {
+                            bytes_restored = landed_bytes;
+                            self.dflash2_turn_contexts.remove(&seq_id);
+                            self.scheduled_dflash_states.remove(&seq_id);
+                            MusePrefixState {
+                                effective_cached_prefix_len: matched,
+                                suffix_len: tokens.len().saturating_sub(matched),
+                                cache_salt: salt,
+                                reuse_cache: true,
+                            }
+                        }
+                        Ok(None) => {
+                            restore.phase = MuseRestorePhase::Cold;
+                            let mut p = self.prepare_prefix_sync(
+                                seq_id,
+                                tokens,
+                                false,
+                                salt,
+                                is_preemption_replay,
+                            )?;
+                            p.reuse_cache = true;
+                            p
+                        }
+                        Err(err) if is_paged_allocation_blocked(&err.reason) => {
+                            self.cleanup_parked_restore_fallback(seq_id);
+                            restore.phase = MuseRestorePhase::Cold;
+                            let mut p = self.prepare_prefix_sync(
+                                seq_id,
+                                tokens,
+                                false,
+                                salt,
+                                is_preemption_replay,
+                            )?;
+                            p.reuse_cache = true;
+                            p
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             } else {
-                match self.prepare_prefix_sync(seq_id, tokens, true, salt, is_preemption_replay) {
-                    Ok(p) => p,
+                // Depth changed while parked; avoid blocking the model thread on a fresh
+                // disk-only state read — only install synchronously if the new hit is hot in RAM.
+                let can_install_ram_hit = hit.as_ref().is_some_and(|h| {
+                    self.paged.as_ref().is_some_and(|rt| {
+                        rt.state_store.chain_is_hot(&rt.coordinator, h.id)
+                            && rt
+                                .state_store
+                                .store
+                                .get(h.id)
+                                .is_some_and(|e| e.ram().is_some())
+                    })
+                });
+                match self.prepare_prefix_sync(
+                    seq_id,
+                    tokens,
+                    can_install_ram_hit,
+                    salt,
+                    is_preemption_replay,
+                ) {
+                    Ok(mut p) => {
+                        p.reuse_cache = true;
+                        p
+                    }
                     Err(err) if is_paged_allocation_blocked(&err.reason) => {
                         self.cleanup_parked_restore_fallback(seq_id);
                         restore.phase = MuseRestorePhase::Cold;
@@ -1388,6 +1747,23 @@ impl MuseGlimmerInner {
                         Some(ChainPrefetchStart::Started(prefetch)) => {
                             restore.retried = true;
                             restore.phase = MuseRestorePhase::Reading(*prefetch);
+                            if let Some((pre_id, pre_depth, pre_anchor)) = preloaded.take()
+                                && pre_id == hit.id
+                            {
+                                restore.blob = MuseBlobRestore::Ready {
+                                    id: pre_id,
+                                    depth: pre_depth,
+                                    anchor: pre_anchor,
+                                };
+                            } else if is_disk_only && !blob_failed {
+                                let (blob, read_wait, read_wait_since) =
+                                    self.start_or_park_blob_restore(hit.id, hit.depth);
+                                restore.blob = blob;
+                                restore.read_wait = read_wait;
+                                if let Some(since) = read_wait_since {
+                                    restore.read_wait_since.get_or_insert(since);
+                                }
+                            }
                             return Ok(None);
                         }
                         Some(ChainPrefetchStart::Hot) => {
@@ -1400,13 +1776,43 @@ impl MuseGlimmerInner {
                         }
                     }
                 }
+                let matching_preloaded = if preloaded
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == hit.id)
+                {
+                    preloaded.take().map(|(id, _, anchor)| (id, anchor))
+                } else {
+                    None
+                };
+                if can_install_hot && is_disk_only && matching_preloaded.is_none() {
+                    if !blob_failed && !restore.retried && !self.is_critical_pressure() {
+                        let (blob, read_wait, read_wait_since) =
+                            self.start_or_park_blob_restore(hit.id, hit.depth);
+                        if matches!(
+                            blob,
+                            MuseBlobRestore::Reading { .. }
+                                | MuseBlobRestore::WaitingForStaging { .. }
+                        ) {
+                            restore.retried = true;
+                            restore.blob = blob;
+                            restore.read_wait = read_wait;
+                            if let Some(since) = read_wait_since {
+                                restore.read_wait_since.get_or_insert(since);
+                            }
+                            return Ok(None);
+                        }
+                    }
+                    can_install_hot = false;
+                    restore.phase = MuseRestorePhase::Cold;
+                }
                 if can_install_hot {
-                    match self.install_state_hit_sync(
+                    match self.install_state_hit_with_anchor(
                         seq_id,
                         tokens,
                         salt,
                         hit,
                         is_preemption_replay,
+                        matching_preloaded,
                     ) {
                         Ok(Some(matched)) => {
                             self.dflash2_turn_contexts.remove(&seq_id);
@@ -1481,6 +1887,7 @@ impl MuseGlimmerInner {
             prompt_u32,
             cached_u32,
         );
+        restore.cancel_blob_read();
         restore.phase = MuseRestorePhase::Cold;
         Ok(Some(ScheduledRestoreResult {
             prefix,
@@ -2917,6 +3324,13 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
             ));
         }
         self.set_active_paged_owner(seq_id);
+
+        // Reserve BOTH Group 0 (Full) and Group 1 (SWA) blocks upfront for the entire
+        // `[start..end)` slice before executing sub-slice 0 so a later sub-slice can NEVER
+        // hit an allocation refusal after earlier sub-slices mutated KV cursors, pruned SWA
+        // blocks, or advanced draft contexts.
+        self.reserve_prefill_slice_blocks(seq_id, start, end)?;
+
         let uses_state_disk = self
             .paged
             .as_ref()
@@ -2946,102 +3360,122 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
 
         let mut final_logits = None;
         let mut sub_start = start;
-        for sub_end in subs {
-            if sub_end <= sub_start {
-                continue;
-            }
-            let is_final_sub = sub_end >= source.len();
-            let sub_logits = {
-                let _stream_ctx = StreamContext::new(generation_stream);
-                if self.scheduled_dflash_states.contains_key(&seq_id) {
-                    self.prefill_scheduled_dflash(
-                        seq_id,
-                        &source[sub_start..sub_end],
-                        sub_start as u32,
-                        is_final_sub,
-                    )?
-                } else if self.dflash2.is_some()
-                    && base.reuse_cache
-                    && let Some(tap_ids) = self.active_draft_tap_layers().map(<[usize]>::to_vec)
-                {
-                    let mut tap = DsparkTap::new(&tap_ids);
-                    let out = self.run_paged_prefill_slice_opt(
-                        &source[sub_start..sub_end],
-                        sub_start as u32,
-                        is_final_sub,
-                        Some(&mut tap),
-                    )?;
-                    self.record_taps_to_draft_window_best_effort(
-                        seq_id,
-                        sub_start as u32,
-                        &tap.captured,
-                        sub_end.saturating_sub(sub_start),
-                    );
-                    out
-                } else {
-                    self.run_paged_prefill_slice_opt(
-                        &source[sub_start..sub_end],
-                        sub_start as u32,
-                        is_final_sub,
-                        None,
-                    )?
+        let run_res: Result<Option<MxArray>> = (|| {
+            for sub_end in subs {
+                if sub_end <= sub_start {
+                    continue;
                 }
-            };
-            if is_final_sub {
-                final_logits = sub_logits;
-            }
+                let is_final_sub = sub_end >= source.len();
+                let sub_logits = {
+                    let _stream_ctx = StreamContext::new(generation_stream);
+                    if self.scheduled_dflash_states.contains_key(&seq_id) {
+                        self.prefill_scheduled_dflash(
+                            seq_id,
+                            &source[sub_start..sub_end],
+                            sub_start as u32,
+                            is_final_sub,
+                        )?
+                    } else if self.dflash2.is_some()
+                        && base.reuse_cache
+                        && let Some(tap_ids) =
+                            self.active_draft_tap_layers().map(<[usize]>::to_vec)
+                    {
+                        let mut tap = DsparkTap::new(&tap_ids);
+                        let out = self.run_paged_prefill_slice_opt(
+                            &source[sub_start..sub_end],
+                            sub_start as u32,
+                            is_final_sub,
+                            Some(&mut tap),
+                        )?;
+                        self.record_taps_to_draft_window_best_effort(
+                            seq_id,
+                            sub_start as u32,
+                            &tap.captured,
+                            sub_end.saturating_sub(sub_start),
+                        );
+                        out
+                    } else {
+                        self.run_paged_prefill_slice_opt(
+                            &source[sub_start..sub_end],
+                            sub_start as u32,
+                            is_final_sub,
+                            None,
+                        )?
+                    }
+                };
+                if is_final_sub {
+                    final_logits = sub_logits;
+                }
 
-            // Capture Gen-2 StateDisk structural breakpoints, prompt junction, and rolling
-            // checkpoints on block-aligned sub-slice boundaries strictly before prompt end.
-            if base.reuse_cache && uses_state_disk {
-                let sub_end_u32 = u32::try_from(sub_end).unwrap_or(u32::MAX);
-                if sub_end_u32 > 0 && sub_end_u32.is_multiple_of(bs) && sub_end < source.len() {
-                    let is_structural = self.paged.as_ref().is_some_and(|rt| {
-                        rt.seq_prefix_breakpoints
-                            .get(&seq_id)
-                            .is_some_and(|set| set.contains(&sub_end_u32))
-                    });
-                    let is_junction = junction > 0 && sub_end_u32 == junction;
-                    let is_rolling = !is_structural
-                        && !is_junction
-                        && sub_end <= MUSE_MAX_ROLLING_CONTEXT
-                        && sub_end_u32.is_multiple_of(rolling_step);
-                    if is_structural || is_junction {
-                        let now = self.governor_now();
-                        self.maybe_capture_state_boundary_best_effort(
-                            seq_id,
-                            source,
-                            sub_end_u32,
-                            base.cache_salt,
-                            StateClass::Ordinary,
-                            CaptureOptions {
-                                keep_prev_checkpoint: true,
-                                enqueue_write_behind: true,
-                                is_head: true,
-                                now,
-                            },
-                        );
-                    } else if is_rolling {
-                        let now = self.governor_now();
-                        self.maybe_capture_state_boundary_best_effort(
-                            seq_id,
-                            source,
-                            sub_end_u32,
-                            base.cache_salt,
-                            StateClass::Checkpoint,
-                            CaptureOptions {
-                                keep_prev_checkpoint: false,
-                                enqueue_write_behind: false,
-                                is_head: false,
-                                now,
-                            },
-                        );
+                // Capture Gen-2 StateDisk structural breakpoints, prompt junction, and rolling
+                // checkpoints on block-aligned sub-slice boundaries strictly before prompt end.
+                if base.reuse_cache && uses_state_disk {
+                    let sub_end_u32 = u32::try_from(sub_end).unwrap_or(u32::MAX);
+                    if sub_end_u32 > 0 && sub_end_u32.is_multiple_of(bs) && sub_end < source.len() {
+                        let is_structural = self.paged.as_ref().is_some_and(|rt| {
+                            rt.seq_prefix_breakpoints
+                                .get(&seq_id)
+                                .is_some_and(|set| set.contains(&sub_end_u32))
+                        });
+                        let is_junction = junction > 0 && sub_end_u32 == junction;
+                        let is_rolling = !is_structural
+                            && !is_junction
+                            && sub_end <= MUSE_MAX_ROLLING_CONTEXT
+                            && sub_end_u32.is_multiple_of(rolling_step);
+                        if is_structural || is_junction {
+                            let now = self.governor_now();
+                            self.maybe_capture_state_boundary_best_effort(
+                                seq_id,
+                                source,
+                                sub_end_u32,
+                                base.cache_salt,
+                                StateClass::Ordinary,
+                                CaptureOptions {
+                                    keep_prev_checkpoint: true,
+                                    enqueue_write_behind: true,
+                                    is_head: true,
+                                    now,
+                                },
+                            );
+                        } else if is_rolling {
+                            let now = self.governor_now();
+                            self.maybe_capture_state_boundary_best_effort(
+                                seq_id,
+                                source,
+                                sub_end_u32,
+                                base.cache_salt,
+                                StateClass::Checkpoint,
+                                CaptureOptions {
+                                    keep_prev_checkpoint: false,
+                                    enqueue_write_behind: false,
+                                    is_head: false,
+                                    now,
+                                },
+                            );
+                        }
                     }
                 }
+                sub_start = sub_end;
             }
-            sub_start = sub_end;
+            Ok(final_logits)
+        })();
+
+        match run_res {
+            Ok(logits) => Ok(logits),
+            Err(err) => {
+                self.release_unrecorded_prefill_tail_blocks(seq_id);
+                // Defense in depth: never return an `is_paged_allocation_blocked` error after
+                // partial sub-slice progress, because the shared scheduler treats that as zero
+                // progress and retries from the original `start` offset.
+                if sub_start > start && is_paged_allocation_blocked(&err.reason) {
+                    return Err(Error::from_reason(format!(
+                        "Muse-Glimmer prefill sub-slice invariant violation for seq {seq_id}: \
+                         unexpected block shortage after advancing cursor from {start} to {sub_start}"
+                    )));
+                }
+                Err(err)
+            }
         }
-        Ok(final_logits)
     }
 
     fn observe_scheduled_decode_batch(&mut self, completed: bool) {
@@ -3145,21 +3579,13 @@ impl HybridSchedulerBackend for MuseGlimmerInner {
         _owner_history: &[u32],
         _is_preemption_replay: bool,
     ) -> Result<Option<ScheduledRestoreResult<Self::PrefixState>>> {
-        match restore.phase {
-            MuseRestorePhase::Reading(_) => {
-                let rt = self.paged.as_ref().ok_or_else(|| {
-                    Error::from_reason("Muse-Glimmer parked restore lost its paged runtime")
-                })?;
-                poll_restore_ticket(&rt.coordinator, restore, uploads);
-            }
-            MuseRestorePhase::WaitingForStaging => {
-                self.poll_waiting_for_staging(restore, prompt_tokens)?;
-            }
-            MuseRestorePhase::Landed(_)
-            | MuseRestorePhase::StagingReady
-            | MuseRestorePhase::Lost
-            | MuseRestorePhase::Cold => {}
+        if matches!(restore.phase, MuseRestorePhase::Reading(_)) {
+            let rt = self.paged.as_ref().ok_or_else(|| {
+                Error::from_reason("Muse-Glimmer parked restore lost its paged runtime")
+            })?;
+            poll_restore_ticket(&rt.coordinator, restore, uploads);
         }
+        self.poll_blob_restore(restore, prompt_tokens)?;
         Ok(None)
     }
 

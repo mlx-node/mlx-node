@@ -586,12 +586,21 @@ fn validate_prequantized_inventory(
                 let scale2_k = format!("{prefix}.weight_scale_2");
                 let input_scale_k = format!("{prefix}.input_scale");
                 if params.contains_key(&scale_k) || params.contains_key(&scale2_k) {
-                    let Some(w) = params.get(&weight_k) else {
-                        missing.push(weight_k);
-                        continue;
-                    };
-                    let Some(s) = params.get(&scale_k) else {
-                        missing.push(scale_k);
+                    let (Some(w), Some(s), Some(s2)) = (
+                        params.get(&weight_k),
+                        params.get(&scale_k),
+                        params.get(&scale2_k),
+                    ) else {
+                        for k in [&weight_k, &scale_k, &scale2_k] {
+                            if params.contains_key(k) {
+                                accounted.insert(k.clone());
+                            } else {
+                                missing.push(k.clone());
+                            }
+                        }
+                        if params.contains_key(&input_scale_k) {
+                            accounted.insert(input_scale_k);
+                        }
                         continue;
                     };
                     if in_i64 % 16 != 0 {
@@ -622,23 +631,32 @@ fn validate_prequantized_inventory(
                             in_i64 / 16
                         )));
                     }
+                    if s2.size()? != 1
+                        || !matches!(
+                            s2.dtype()?,
+                            DType::Float32 | DType::Float16 | DType::BFloat16
+                        )
+                    {
+                        return Err(Error::from_reason(format!(
+                            "DFlash2 NVFP4 tensor '{scale2_k}' must be a floating scalar, got {:?} {:?}",
+                            s2.dtype()?,
+                            s2.shape()?.as_ref()
+                        )));
+                    }
+                    let s2_f32 = if s2.dtype()? == DType::Float32 {
+                        s2.clone()
+                    } else {
+                        s2.astype(DType::Float32)?
+                    };
+                    let s2_val = s2_f32.to_float32()?[0];
+                    if !s2_val.is_finite() || s2_val <= 0.0 {
+                        return Err(Error::from_reason(format!(
+                            "DFlash2 NVFP4 tensor '{scale2_k}' must be finite and strictly positive (> 0), got {s2_val}"
+                        )));
+                    }
                     accounted.insert(weight_k);
                     accounted.insert(scale_k);
-                    if let Some(s2) = params.get(&scale2_k) {
-                        if s2.size()? != 1
-                            || !matches!(
-                                s2.dtype()?,
-                                DType::Float32 | DType::Float16 | DType::BFloat16
-                            )
-                        {
-                            return Err(Error::from_reason(format!(
-                                "DFlash2 NVFP4 tensor '{scale2_k}' must be a floating scalar, got {:?} {:?}",
-                                s2.dtype()?,
-                                s2.shape()?.as_ref()
-                            )));
-                        }
-                        accounted.insert(scale2_k);
-                    }
+                    accounted.insert(scale2_k);
                     if params.contains_key(&input_scale_k) {
                         accounted.insert(input_scale_k);
                     }
@@ -1188,10 +1206,22 @@ pub fn dflash2_resident_bytes(path: &Path, config: &DFlash2Config) -> Result<u64
         let mut total = 0u128;
         if is_fractional_q4 {
             for (name, info) in &all_tensors {
-                let bytes = if name.ends_with(".weight_scale") || name.ends_with(".weight_offset") {
-                    // Replicated 4× from gs=256 -> gs=64 in BF16 (2 B/elem) so Metal
-                    // activates `a4g64@t64` and Metal/CUDA both merge QKV/GateUp/context_kv.
-                    (info.numel() as u128) * 4 * 2
+                let bytes = if let Some(prefix) = name
+                    .strip_suffix(".weight_scale")
+                    .or_else(|| name.strip_suffix(".weight_offset"))
+                {
+                    // Replicated 4× from gs=256 -> gs=64: pure BF16 sidecars
+                    // stay BF16 (2 B/elem, enabling Metal `a4g64@t64`), while
+                    // F32/F16 source sidecars promote to F32 (4 B/elem) so
+                    // fractional offsets are never truncated.
+                    let both_bf16 = all_tensors
+                        .get(&format!("{prefix}.weight_scale"))
+                        .is_some_and(|s| matches!(s.dtype, SafeTensorDType::BF16))
+                        && all_tensors
+                            .get(&format!("{prefix}.weight_offset"))
+                            .is_some_and(|o| matches!(o.dtype, SafeTensorDType::BF16));
+                    let elem_bytes: u128 = if both_bf16 { 2 } else { 4 };
+                    (info.numel() as u128) * 4 * elem_bytes
                 } else {
                     info.byte_size() as u128
                 };

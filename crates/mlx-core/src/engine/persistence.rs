@@ -250,6 +250,26 @@ pub fn expand_symmetric_affine_biases(
     expand_symmetric_affine_biases_with_host_policy(dir, params, false)
 }
 
+/// For a raw tensor key carrying a `language_model.` wrapper (e.g.
+/// `language_model.model.layers.*`, `model.language_model.layers.*`,
+/// `language_model.layers.*`, `model.language_model.model.layers.*`, or
+/// `language_model.model.language_model.layers.*`), return the
+/// `language_model.`-scoped key as stored in `SymmetricZeroPoints::per_layer`
+/// (e.g. `language_model.layers.*`). Returns `None` for bare or `model.`-only
+/// keys (`layers.*`, `model.layers.*`) so draft keys never match target
+/// overrides.
+fn language_model_scoped_per_layer_key(base: &str) -> Option<String> {
+    if !(base.starts_with("language_model.") || base.starts_with("model.language_model.")) {
+        return None;
+    }
+    let stripped = normalize_per_layer_key(base);
+    if stripped.starts_with("language_model.") {
+        Some(stripped)
+    } else {
+        Some(format!("language_model.{stripped}"))
+    }
+}
+
 /// Like [`expand_symmetric_affine_biases`], but when `preserve_host_backed` is
 /// `true` and a tensor's `.scales` is already settled in CUDA host-backed
 /// memory (`device < 0`), derives `.biases` on the CPU stream so discrete-GPU
@@ -286,14 +306,21 @@ pub(crate) fn expand_symmetric_affine_biases_with_host_policy(
         let Some(base) = key.strip_suffix(".scales") else {
             continue;
         };
-        // Check the wrapper-scoped key (e.g. `language_model.layers.N.*`) before the
-        // bare `layers.N.*` key, matching `muse_projection_quant`. Companion GGUFs
-        // (such as a Q8_0 DFlash2 draft merged alongside a Q4_K Muse-Glimmer target)
-        // share `config.json` with target overrides scoped one wrapper deeper so
-        // draft `layers.0..4` cannot shadow target `layers.0..4`.
-        let scoped = normalize_per_layer_key(&crate::utils::normalize_override_key(base));
+        // Check the `language_model.`-scoped entry before falling back to the
+        // bare `layers.N.*` entry whenever the raw key carries a
+        // `language_model.` wrapper (covering both converted SafeTensors
+        // `language_model.model.layers.*` and GGUF/canonical
+        // `model.language_model.layers.*`). Companion GGUFs (such as a Q8_0
+        // DFlash2 draft merged alongside a Q4_K Muse-Glimmer target) share
+        // `config.json` with target overrides scoped one wrapper deeper so
+        // draft `layers.0..4` cannot shadow target `layers.0..4`, while bare
+        // draft keys (`layers.*`, `model.layers.*`) never match target entries.
+        let scoped = language_model_scoped_per_layer_key(base);
         let bare = normalize_per_layer_key(base);
-        let zero_point = match zero_points.per_layer.get(&scoped) {
+        let zero_point = match scoped
+            .as_deref()
+            .and_then(|scoped_key| zero_points.per_layer.get(scoped_key))
+        {
             Some(entry) => *entry,
             None => zero_points.for_key(&bare),
         };
@@ -1211,8 +1238,21 @@ impl CheckpointLeaseGuard {
         path: &Path,
         family: crate::utils::gguf::NativeGgufFamily,
     ) -> Result<Self> {
+        Self::resolve_with_companion_draft(path, family, true).await
+    }
+
+    pub(crate) async fn resolve_with_companion_draft(
+        path: &Path,
+        family: crate::utils::gguf::NativeGgufFamily,
+        load_companion_draft: bool,
+    ) -> Result<Self> {
         let source =
-            crate::engine::checkpoint_source::CheckpointSource::resolve(path, family).await?;
+            crate::engine::checkpoint_source::CheckpointSource::resolve_with_companion_draft(
+                path,
+                family,
+                load_companion_draft,
+            )
+            .await?;
         Ok(Self {
             source,
             committed: false,

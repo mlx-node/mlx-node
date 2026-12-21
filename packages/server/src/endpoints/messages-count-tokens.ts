@@ -33,6 +33,7 @@ export async function handleCountMessageTokens(
   modelWorkCoordinator?: ModelWorkCoordinator,
   bindLoadedModel?: (name: string) => boolean,
   levelsFamily?: (model: string) => string | undefined,
+  levelsCheckpointEfforts?: (model: string) => readonly { value: string }[] | undefined,
 ): Promise<void> {
   if (body == null || typeof body !== 'object') {
     sendAnthropicBadRequest(res, 'Request body must be a JSON object');
@@ -55,8 +56,13 @@ export async function handleCountMessageTokens(
   }
 
   let mapped: ReturnType<typeof mapAnthropicRequest>;
+  const resolvedLevelsFamily = levelsFamily?.(body.model);
+  const resolvedCheckpointEfforts =
+    resolvedLevelsFamily === undefined
+      ? undefined
+      : (levelsCheckpointEfforts?.(body.model) ?? registry.reasoningEfforts(body.model));
   try {
-    mapped = mapAnthropicRequest(body, levelsFamily?.(body.model));
+    mapped = mapAnthropicRequest(body, resolvedLevelsFamily, resolvedCheckpointEfforts);
   } catch (err) {
     sendAnthropicBadRequest(res, err instanceof Error ? err.message : 'Invalid request');
     return;

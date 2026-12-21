@@ -258,6 +258,11 @@ MTL::ComputePipelineState* paged_prefill_pipeline(
 /// (the q8q entries only where `paged_prefill_int8_queries_supported`).
 int64_t build_paged_prefill_attention_pipelines(mlx::core::metal::Device& device);
 
+/// Whether the loaded `paged_attn.metallib` exports the sliding-window
+/// paged-prefill ABI (`paged_prefill_attention_swa_abi_v1`, 36-byte
+/// `PagedPrefillParams` with `sliding_window`).
+bool metallib_has_prefill_swa_abi(mlx::core::metal::Device& device);
+
 /// Whether the device runs the q8q (INT8-query) split entries: Apple10 and
 /// later (Splash `AttentionCalibration::int8QueriesFromPages`).
 bool paged_prefill_int8_queries_supported(mlx::core::metal::Device& device);

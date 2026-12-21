@@ -247,9 +247,9 @@ function requireFamilyData(modelType: ModelType) {
 /**
  * Whether automatic draft companion discovery is supported for `modelType` on
  * the active native backend (Metal supports dense, MoE, Inkling2,
- * Qwen3.8-Flash-Next, and Hy4-flash DFly2-B6; CUDA supports dense
- * Qwen3.5/Qwen3.8, Inkling2, Qwen3.8-Flash-Next, and Hy4-flash DFly2-B6;
- * CPU disables auto-draft).
+ * Qwen3.8-Flash-Next, Hy4-flash DFly2-B6, and Muse-Glimmer; CUDA supports
+ * dense Qwen3.5/Qwen3.8, Inkling2, Qwen3.8-Flash-Next, Hy4-flash DFly2-B6,
+ * and Muse-Glimmer; CPU disables auto-draft).
  */
 export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
   const caps = getRuntimeCapabilities();
@@ -264,9 +264,9 @@ export function supportsAutomaticDFlash2(modelType: ModelType): boolean {
 
 /**
  * Dispatch a load through the registry, validating draft-capable families.
- * `draftModelPath` reaches gemma4, qwen3_5, qwen3_5_moe, qwen4_exp,
- * hy_v4_flash, and inkling2; every other family rejects it loudly instead of
- * silently ignoring speculative-decode intent.
+ * `draftModelPath` reaches gemma4, muse_glimmer, qwen3_5, qwen3_5_moe,
+ * qwen4_exp, hy_v4_flash, and inkling2; every other family rejects it loudly
+ * instead of silently ignoring speculative-decode intent.
  */
 function dispatchLoad(
   modelType: ModelType,
@@ -289,6 +289,23 @@ function dispatchLoad(
     }
     const disableAuto = options?.autoLoadDraft === false || !supportsAutomaticDFlash2(modelType);
     return binding.load(modelPath, disableAuto ? { ...options, autoLoadDraft: false } : options);
+  }
+  // Muse-Glimmer supports variant-matched `-assistant` companions and colocated
+  // `draft/` directories with soft fallback to AR inside native `load`. Keep
+  // explicit `draftModelPath` strict, propagate `autoLoadDraft: false` when
+  // opted out or unsupported on the active backend, and route auto-discovered
+  // companions through `autoDraftModelPath` so corrupt/incompatible or OOM
+  // companions never crash model startup.
+  if (modelType === 'muse_glimmer') {
+    if (options?.draftModelPath !== undefined) {
+      return binding.load(modelPath, options);
+    }
+    const disableAuto = options?.autoLoadDraft === false || !supportsAutomaticDFlash2(modelType);
+    if (disableAuto) {
+      return binding.load(modelPath, { ...options, autoLoadDraft: false });
+    }
+    const autoDraftModelPath = options?.autoDraftModelPath ?? findDFlash2Draft(modelPath, modelType);
+    return binding.load(modelPath, autoDraftModelPath === undefined ? options : { ...options, autoDraftModelPath });
   }
   // Automatic DFlash2 verification follows the active backend's native capabilities.
   // Explicit drafts always retain native validation.

@@ -953,4 +953,468 @@ mod state_disk_breakpoint_tests {
         drop(restarted);
         let _ = std::fs::remove_dir_all(&work);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sub_sliced_prefill_swa_allocation_refusal_does_not_corrupt_kv_offsets() {
+        use mlx_core::engine::scheduler::is_paged_allocation_blocked;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+
+        let Some(mut inner) = seeded_inner(2031) else {
+            return;
+        };
+        let _guard = CheckpointIntervalGuard::set(Some(24));
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-r1-5-swa-refusal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        // Prompt length=35, bs=8 -> 5 blocks total; BP1 at 16 splits [0..35) into
+        // sub-slices [0..16) (2 blocks), [16..24) (1 block), [24..32) (1 block), [32..35) (1 block).
+        let prompt: Vec<u32> = (1..=35).map(|t| (t % 55) as u32 + 1).collect();
+        let seq = 10u32;
+        inner.set_seq_prefix_breakpoints(seq, prompt.len() as u32, &[16]);
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("cold prompt must admit Ready"),
+        };
+
+        // Leave ONLY 3 free blocks in Group 1 SWA (enough for sub-slice 0 [0..16) which
+        // needs 2 blocks, NOT enough for the full slice [0..35) which needs 5 blocks).
+        // Spread across active peer sequences (within max_capacity_tokens=256 per seq)
+        // so idle-SWA-owner reclaim cannot evict them.
+        let swa_tel = inner.swa_block_telemetry_for_test().unwrap();
+        let mut remaining_to_hold = swa_tel.free_blocks.saturating_sub(3);
+        assert!(
+            remaining_to_hold > 0,
+            "test expects SWA pool with > 3 free blocks, got {}",
+            swa_tel.free_blocks
+        );
+        let mut peer_seqs = Vec::new();
+        let mut next_peer = 100u32;
+        while remaining_to_hold > 0 {
+            let take = remaining_to_hold.min(16);
+            let peer_tokens = vec![7u32; (take as usize) * 8];
+            inner
+                .reserve_swa_blocks_for_peer_for_test(next_peer, &peer_tokens)
+                .unwrap();
+            peer_seqs.push(next_peer);
+            next_peer += 1;
+            remaining_to_hold -= take;
+        }
+        assert_eq!(inner.swa_block_telemetry_for_test().unwrap().free_blocks, 3);
+
+        let full_free_before = inner.full_block_telemetry_for_test().unwrap().free_blocks;
+        inner.activate_paged_seq(seq).unwrap();
+        let Err(err) = inner.run_scheduled_prefill_slice(
+            seq,
+            &prompt,
+            &prefix,
+            0,
+            prompt.len(),
+            Stream::default(DeviceType::Gpu),
+            true,
+        ) else {
+            panic!("sub-sliced prefill must refuse when Group 1 SWA cannot cover full slice");
+        };
+        assert!(
+            is_paged_allocation_blocked(&err.reason),
+            "refusal must classify as allocation_blocked, got: {}",
+            err.reason
+        );
+        assert_eq!(
+            inner.request_token_counts_for_test(seq),
+            (0, 0),
+            "failed reservation must leave both Group 0 and Group 1 KV cursors at 0"
+        );
+        assert_eq!(
+            inner.full_block_telemetry_for_test().unwrap().free_blocks,
+            full_free_before,
+            "failed SWA reservation must release any pre-reserved Group 0 tail blocks"
+        );
+        assert!(
+            inner.state_store_entry_summary_for_test().is_empty(),
+            "failed reservation must not execute sub-slice 0 or capture premature checkpoints"
+        );
+
+        // Release the active peers, freeing SWA blocks, then retry from start=0!
+        for peer_seq in peer_seqs {
+            inner.release_scheduled_cache(peer_seq).unwrap();
+        }
+        inner.activate_paged_seq(seq).unwrap();
+        let retry_logits = inner
+            .run_scheduled_prefill_slice(
+                seq,
+                &prompt,
+                &prefix,
+                0,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .expect("retried prefill after SWA release must produce final logits");
+        retry_logits.eval();
+        let retry_vec = retry_logits.to_float32().unwrap();
+        assert_eq!(inner.request_token_counts_for_test(seq), (35, 35));
+
+        let flat_all = inner.forward_fused_flat_for_test(&prompt).unwrap();
+        flat_all.eval();
+        let vocab = flat_all.shape().unwrap()[2] as usize;
+        let flat_vec = flat_all.to_float32().unwrap();
+        let flat_last = &flat_vec[flat_vec.len() - vocab..];
+        let max_err = retry_vec
+            .iter()
+            .zip(flat_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 5e-2,
+            "retried sub-sliced prefill after SWA refusal diverged from flat forward: max_err={max_err}"
+        );
+
+        inner.scheduled_turn_closed(seq);
+        let _ = inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn persistent_state_disk_identity_isolates_query_activation_modes() {
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::models::muse_glimmer::state_disk::query_precision_tag;
+        use mlx_core::transformer::Activations;
+
+        assert_eq!(query_precision_tag(None), "bf16");
+        assert_eq!(query_precision_tag(Some(2048)), "int8@2048");
+
+        let Some(mut inner) = seeded_inner(2032) else {
+            return;
+        };
+        let _guard = CheckpointIntervalGuard::set(Some(64));
+
+        // Bf16 activations must always resolve to None regardless of hardware.
+        inner.set_activations_for_test(Activations::Bf16);
+        assert_eq!(inner.resolved_int8_query_from_for_test(Activations::Bf16), None);
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-r1-6-qmode-id-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        // Persist a prompt prefix under INT8 query mode (`int8@2048`).
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_with_query_from_for_test(
+                    &cache_dir,
+                    &model_dir,
+                    Some(2048),
+                )
+                .unwrap(),
+            0
+        );
+        let prompt: Vec<u32> = (1..=35).map(|t| (t % 55) as u32 + 1).collect();
+        let seq = 12u32;
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("cold prompt must admit Ready"),
+        };
+        inner.activate_paged_seq(seq).unwrap();
+        inner
+            .run_scheduled_prefill_slice(
+                seq,
+                &prompt,
+                &prefix,
+                0,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .unwrap()
+            .eval();
+        assert_eq!(inner.scheduled_prefix_probe(&prompt, 0), 32);
+        inner.scheduled_turn_closed(seq);
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        // Restart #1 under `activations: bf16` (`None`) must NOT adopt the `int8@2048` prefix.
+        let mut restarted_bf16 = seeded_inner(2032).unwrap();
+        let adopted_bf16 = restarted_bf16
+            .attach_persistent_state_disk_with_query_from_for_test(&cache_dir, &model_dir, None)
+            .unwrap();
+        assert_eq!(
+            adopted_bf16, 0,
+            "bf16 restart must not adopt a prefix computed under int8@2048"
+        );
+        assert_eq!(restarted_bf16.scheduled_prefix_probe(&prompt, 0), 0);
+        let _ = restarted_bf16.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted_bf16);
+
+        // Restart #2 under a different INT8 query threshold (`int8@4096`) must NOT adopt it.
+        let mut restarted_other_thresh = seeded_inner(2032).unwrap();
+        let adopted_other = restarted_other_thresh
+            .attach_persistent_state_disk_with_query_from_for_test(
+                &cache_dir,
+                &model_dir,
+                Some(4096),
+            )
+            .unwrap();
+        assert_eq!(
+            adopted_other, 0,
+            "different INT8 query threshold must not adopt an int8@2048 prefix"
+        );
+        let _ = restarted_other_thresh
+            .close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted_other_thresh);
+
+        // Restart #3 under the matching `int8@2048` mode MUST adopt the prefix!
+        let mut restarted_int8 = seeded_inner(2032).unwrap();
+        let adopted_int8 = restarted_int8
+            .attach_persistent_state_disk_with_query_from_for_test(
+                &cache_dir,
+                &model_dir,
+                Some(2048),
+            )
+            .unwrap();
+        assert!(
+            adopted_int8 >= 1,
+            "matching int8@2048 restart must adopt the persisted prefix"
+        );
+        assert_eq!(restarted_int8.scheduled_prefix_probe(&prompt, 0), 32);
+        let _ = restarted_int8.close_state_disk_for_test(Instant::now() + Duration::from_secs(10));
+        drop(restarted_int8);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn waiting_for_ssd_reads_swa_blob_off_model_thread_for_cold_and_hot_chains() {
+        use std::sync::{Arc, Barrier};
+        use mlx_core::models::muse_glimmer::model::MuseGlimmerInner;
+        use mlx_core::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner;
+        use mlx_core::transformer::paged_kv_cache_adapter::RestoreUploadBudget;
+
+        let Some(mut inner) = seeded_inner(2033) else {
+            return;
+        };
+        let _guard = CheckpointIntervalGuard::set(Some(24));
+
+        let work = std::env::temp_dir().join(format!(
+            "mlx-muse-r1-7-async-blob-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cache_dir = work.join("cache");
+        let model_dir = work.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        assert_eq!(
+            inner
+                .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+                .unwrap(),
+            0
+        );
+
+        let prompt: Vec<u32> = (1..=43).map(|t| (t % 60) as u32 + 1).collect();
+        let seq = 10u32;
+        inner.set_seq_prefix_breakpoints(seq, prompt.len() as u32, &[19]);
+        let prefix = match inner
+            .prepare_scheduled_prefix(seq, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Ready(p) => p,
+            ScheduledPrefixAdmission::Waiting { .. } => panic!("cold prompt must admit Ready"),
+        };
+        inner.activate_paged_seq(seq).unwrap();
+        let cold_logits = inner
+            .run_scheduled_prefill_slice(
+                seq,
+                &prompt,
+                &prefix,
+                0,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        cold_logits.eval();
+        let cold_vec = cold_logits.to_float32().unwrap();
+        inner.scheduled_turn_closed(seq);
+        assert!(inner.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(inner);
+
+        // Restart fresh: both Global KV chain AND SWA blob are cold on SSD.
+        let mut restarted = seeded_inner(2033).unwrap();
+        let adopted = restarted
+            .attach_persistent_state_disk_for_test(&cache_dir, &model_dir)
+            .unwrap();
+        assert!(adopted >= 2);
+        let model_tid = std::thread::current().id();
+
+        // Part A: Cold Global KV chain + disk-only SWA blob read concurrently off-thread.
+        let gate_a = Arc::new(Barrier::new(2));
+        restarted.set_next_async_blob_read_gate_for_test(Arc::clone(&gate_a));
+        let mut restore_a = match restarted
+            .prepare_contended_prefix(30, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!("contended cold SSD restore must park in WaitingForSsd")
+            }
+        };
+        assert!(
+            !MuseGlimmerInner::scheduled_restore_lands(&restore_a),
+            "restore must remain parked while off-thread SWA blob read is gated"
+        );
+        // Polling while the blob worker is gated must return immediately without blocking!
+        let mut uploads = RestoreUploadBudget::unlimited();
+        assert!(
+            restarted
+                .poll_scheduled_restore(30, &mut restore_a, &mut uploads, &prompt, &[], false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!MuseGlimmerInner::scheduled_restore_lands(&restore_a));
+
+        // Release the worker barrier and poll until both KV chain and SWA blob land.
+        gate_a.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_a) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for off-thread KV + SWA blob restore"
+            );
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(30, &mut restore_a, &mut budget, &prompt, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_ne!(
+            restarted.last_async_blob_read_thread_id_for_test(),
+            Some(model_tid),
+            "SWA blob read must execute on the background worker thread, not the model thread"
+        );
+        let landed_a = restarted
+            .land_scheduled_restore(30, &mut restore_a, &prompt, &[], false)
+            .unwrap()
+            .expect("landed restore must return ScheduledRestoreResult");
+        assert_eq!(landed_a.prefix.effective_cached_prefix_len(), 40);
+        let counters_a = restarted.state_disk_counters_for_test();
+        assert_eq!(
+            counters_a.sync_blob_reads, 0,
+            "contended WaitingForSsd restore must perform zero synchronous model-thread blob reads"
+        );
+        assert_eq!(counters_a.async_blob_reads, 1);
+
+        restarted.activate_paged_seq(30).unwrap();
+        let warm_logits = restarted
+            .run_scheduled_prefill_slice(
+                30,
+                &prompt,
+                &landed_a.prefix,
+                40,
+                prompt.len(),
+                Stream::default(DeviceType::Gpu),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        warm_logits.eval();
+        let warm_vec = warm_logits.to_float32().unwrap();
+        let max_err = cold_vec
+            .iter()
+            .zip(warm_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 5e-2,
+            "off-thread restored SWA blob + suffix logits diverged from cold Turn 1: max_err={max_err}"
+        );
+        restarted.scheduled_turn_closed(30);
+
+        // Part B: Group 0's 40-token Global KV chain is NOW HOT in RAM, while the anchor
+        // remains disk-only. Contended admission MUST STILL park and read the SWA blob off-thread!
+        let mut restore_b = match restarted
+            .prepare_contended_prefix(31, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => {
+                panic!("contended hot-chain disk-only blob restore must still read off-thread")
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !MuseGlimmerInner::scheduled_restore_lands(&restore_b) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for hot-chain off-thread SWA blob restore"
+            );
+            let mut budget = RestoreUploadBudget::unlimited();
+            let _ = restarted
+                .poll_scheduled_restore(31, &mut restore_b, &mut budget, &prompt, &[], false)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let landed_b = restarted
+            .land_scheduled_restore(31, &mut restore_b, &prompt, &[], false)
+            .unwrap()
+            .expect("hot-chain off-thread blob restore must land cleanly");
+        assert_eq!(landed_b.prefix.effective_cached_prefix_len(), 40);
+        let counters_b = restarted.state_disk_counters_for_test();
+        assert_eq!(counters_b.sync_blob_reads, 0);
+        assert_eq!(counters_b.async_blob_reads, 2);
+        restarted.scheduled_turn_closed(31);
+
+        // Part C: Dropping a parked restore mid-read cancels cleanly and reclaims `staging`.
+        let gate_c = Arc::new(Barrier::new(2));
+        restarted.set_next_async_blob_read_gate_for_test(Arc::clone(&gate_c));
+        let restore_c = match restarted
+            .prepare_contended_prefix(32, &prompt, &[], true, 0, 8)
+            .unwrap()
+        {
+            ScheduledPrefixAdmission::Waiting { restore, .. } => restore,
+            ScheduledPrefixAdmission::Ready(_) => panic!("expected Waiting for gated blob read"),
+        };
+        assert!(!restarted.state_disk_staging_free_for_test());
+        drop(restore_c);
+        gate_c.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !restarted.state_disk_staging_free_for_test() {
+            assert!(
+                Instant::now() < deadline,
+                "staging buffer must be reclaimed after dropping a parked restore"
+            );
+            let _ = restarted.poll_state_disk_offload_for_test();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(restarted.close_state_disk_for_test(Instant::now() + Duration::from_secs(10)));
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }

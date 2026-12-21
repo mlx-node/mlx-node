@@ -26,11 +26,15 @@
  */
 
 import {
+  closeSync,
+  constants,
   type Dir,
   type Dirent,
+  fstatSync,
   type Stats,
   lstatSync,
   opendirSync,
+  openSync,
   readdirSync,
   statSync,
   statfsSync,
@@ -939,19 +943,120 @@ export function scanStateTiersBatch(
   return results;
 }
 
+// On darwin, `open(2)` supports `O_EXLOCK` (`flock(2)` exclusive lock), sharing the
+// exact kernel lock table with native `ColdCacheManager`'s `flock(LOCK_EX | LOCK_NB)`
+// active-segment lock (`crates/mlx-paged-attn/src/cold_cache/aligned_io.rs`).
+const O_EXLOCK = 0x20;
+
+/**
+ * Whether this platform can acquire an atomic OS exclusive `flock(2)` lock on a
+ * `.coldseg` segment in pure Node.js before unlinking it. Mirrors
+ * `canLockNamespaces()` in `prefix-cache.ts`: only `darwin` exposes `O_EXLOCK`
+ * via `node:fs`; on other platforms `.coldseg` files are left untouched so an
+ * active native writer's segment is never unlinked mid-append.
+ */
+export function canLockColdSegments(): boolean {
+  return process.platform === 'darwin';
+}
+
+export interface ColdCacheDeleteOptions {
+  /** Override platform segment-lock capability check (tests). */
+  canLockSegments?: boolean;
+}
+
+function sameFileIdentity(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function rootStillAnchored(root: string, anchor: Stats): boolean {
+  const probed = lstatOwnDir(root);
+  return probed.kind === 'dir' && sameFileIdentity(probed.stat, anchor);
+}
+
+/**
+ * Safely unlink a `.coldseg` segment ONLY after acquiring the per-open-file-description
+ * exclusive `flock(2)` lock (`O_EXLOCK | O_NONBLOCK` on darwin) and verifying under
+ * that lock that:
+ * 1. no active native `ColdCacheManager` writer holds `flock(LOCK_EX)` on the file,
+ * 2. the root directory is still the same non-symlink directory,
+ * 3. the path still names the exact locked regular file `(dev, ino)` (not a symlink or
+ *    replacement segment), and
+ * 4. when `cutoffMs` is given (`evictOlderThan`), the locked file's `mtimeMs` is still
+ *    strictly older than `cutoffMs`.
+ *
+ * Returns the unlinked file's byte size on success, or `null` when skipped (active
+ * writer lock held, non-locking platform, symlink/replaced path, fresh mtime, or I/O error).
+ */
+function tryUnlinkColdSegment(
+  root: string,
+  rootAnchor: Stats,
+  path: string,
+  cutoffMs: number | undefined,
+  canLock: boolean,
+): number | null {
+  if (!canLock || process.platform !== 'darwin') return null;
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_EXLOCK);
+  } catch {
+    // EAGAIN/EWOULDBLOCK when an active native ColdCacheManager holds LOCK_EX,
+    // ENOENT if vanished, ELOOP/EISDIR if replaced with symlink/directory: skip.
+    return null;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) return null;
+    if (cutoffMs !== undefined && opened.mtimeMs >= cutoffMs) return null;
+    if (!rootStillAnchored(root, rootAnchor)) return null;
+    const at = lstatSync(path);
+    if (at.isSymbolicLink() || !at.isFile() || !sameFileIdentity(at, opened)) return null;
+    unlinkSync(path);
+    return opened.size;
+  } catch {
+    return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
 /**
  * Remove every canonical cold object under `root` — per-object KV blocks,
- * coalesced `.coldseg` KV segments, and sidecars alike, since a sidecar whose
- * blocks are gone is unusable and would only occupy quota — leaving `lock`,
- * quarantine, writer-temp (`.seg-*.tmp`, `.*.tmp`), and any foreign file
- * untouched. Only files actually unlinked are counted, so a concurrent removal
- * or locked active segment never inflates the totals. A missing root is a no-op.
+ * unlocked coalesced `.coldseg` KV segments, and sidecars alike, since a
+ * sidecar whose blocks are gone is unusable and would only occupy quota —
+ * leaving `lock`, active locked `.coldseg` segments, quarantine, writer-temp
+ * (`.seg-*.tmp`, `.*.tmp`), and any foreign file untouched.
+ *
+ * Each `.coldseg` segment is unlinked ONLY while holding the same exclusive
+ * `flock(2)` lock native `ColdCacheManager` holds on its active append target
+ * (`O_EXLOCK | O_NONBLOCK` on darwin; skipped on platforms where pure Node.js
+ * cannot take that lock). Only files actually unlinked are counted, so a
+ * concurrent removal or locked active segment never inflates the totals. A
+ * missing root is a no-op.
  */
-export function clearColdCache(root: string = defaultColdCacheDir()): { removed: number; freedBytes: number } {
+export function clearColdCache(
+  root: string = defaultColdCacheDir(),
+  opts: ColdCacheDeleteOptions = {},
+): { removed: number; freedBytes: number } {
+  const probed = lstatOwnDir(root);
+  if (probed.kind !== 'dir') return { removed: 0, freedBytes: 0 };
+  const canLock = opts.canLockSegments ?? canLockColdSegments();
   let removed = 0;
   let freedBytes = 0;
   for (const block of listBlocks(root, true)) {
+    if (block.kind === 'segment') {
+      const freed = tryUnlinkColdSegment(root, probed.stat, block.path, undefined, canLock);
+      if (freed !== null) {
+        removed += 1;
+        freedBytes += freed;
+      }
+      continue;
+    }
     try {
+      if (!rootStillAnchored(root, probed.stat)) break;
       unlinkSync(block.path);
       removed += 1;
       freedBytes += block.size;
@@ -963,22 +1068,36 @@ export function clearColdCache(root: string = defaultColdCacheDir()): { removed:
 }
 
 /**
- * Remove canonical cold objects (blocks, `.coldseg` segments, and sidecars)
- * whose mtime is strictly older than `days` ago, leaving newer objects, `lock`,
- * writer temps, and every foreign file in place. A sidecar evicted ahead of its
- * blocks is safe: the restore path reconciles the candidate prefix down to the
- * last boundary a sidecar still backs. A missing root is a no-op.
+ * Remove canonical cold objects (blocks, unlocked `.coldseg` segments, and
+ * sidecars) whose mtime is strictly older than `days` ago, leaving newer
+ * objects, active locked `.coldseg` segments, `lock`, writer temps, and every
+ * foreign file in place. A sidecar evicted ahead of its blocks is safe: the
+ * restore path reconciles the candidate prefix down to the last boundary a
+ * sidecar still backs. A missing root is a no-op.
  */
 export function evictOlderThan(
   days: number,
   root: string = defaultColdCacheDir(),
+  opts: ColdCacheDeleteOptions = {},
 ): { removed: number; freedBytes: number } {
+  const probed = lstatOwnDir(root);
+  if (probed.kind !== 'dir') return { removed: 0, freedBytes: 0 };
+  const canLock = opts.canLockSegments ?? canLockColdSegments();
   const cutoff = Date.now() - days * DAY_MS;
   let removed = 0;
   let freedBytes = 0;
   for (const block of listBlocks(root, true)) {
     if (block.mtimeMs >= cutoff) continue;
+    if (block.kind === 'segment') {
+      const freed = tryUnlinkColdSegment(root, probed.stat, block.path, cutoff, canLock);
+      if (freed !== null) {
+        removed += 1;
+        freedBytes += freed;
+      }
+      continue;
+    }
     try {
+      if (!rootStillAnchored(root, probed.stat)) break;
       unlinkSync(block.path);
       removed += 1;
       freedBytes += block.size;

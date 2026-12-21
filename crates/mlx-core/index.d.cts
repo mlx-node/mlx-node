@@ -7204,7 +7204,10 @@ export declare function preflightMuseDflashGguf(inputPath: string, targetConfigD
  * config overlays without modifying sources, but must preserve that source
  * record. Each returned directory carries one lease reference.
  */
-export declare function prepareMuseGlimmerGguf(modelPath: string): Promise<string>;
+export declare function prepareMuseGlimmerGguf(
+  modelPath: string,
+  loadCompanionDraft?: boolean | undefined | null,
+): Promise<string>;
 
 /**
  * Per-call Viterbi calibration overrides.

@@ -137,9 +137,10 @@ fn every_splash_moe_kernel_builds_a_pipeline() {
 
 /// Split (int8 pages with bf16 or INT8 queries, bf16 pages) and reduce
 /// instances of the in-place paged prefill attention: groups {4, 6, 8, 16}
-/// x head dims {128, 256}; the decode's query codes, one per head dim; and
-/// the keys-token-major page's q8 and q8q splits (group 6, D 256).
-const PAGED_PREFILL_NAMES: i64 = 4 * 2 * 4 + 2 + 2;
+/// x head dims {128, 256}; the decode's query codes, one per head dim;
+/// the keys-token-major page's q8 and q8q splits (group 6, D 256); and
+/// the sliding-window ABI marker kernel (`paged_prefill_attention_swa_abi_v1`).
+const PAGED_PREFILL_NAMES: i64 = 4 * 2 * 4 + 2 + 2 + 1;
 /// The INT8-query (`q8q`) splits and the query codes among them, built only
 /// on Apple10 and later.
 const PAGED_PREFILL_Q8Q_NAMES: i64 = 4 * 2 + 2 + 1;

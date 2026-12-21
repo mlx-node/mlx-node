@@ -170,6 +170,45 @@ bool metallib_has_prefill_v2_abi(mlx::core::metal::Device& device) {
   return found;
 }
 
+namespace {
+thread_local bool g_paged_prefill_test_force_no_swa = false;
+} // namespace
+
+// Validates that the loaded `paged_attn.metallib` carries the 36-byte
+// `PagedPrefillParams` sliding-window ABI by probing for
+// `paged_prefill_attention_swa_abi_v1`. Cached per `MTL::Library*` so
+// steady-state dispatch pays one pointer check.
+bool metallib_has_prefill_swa_abi(mlx::core::metal::Device& device) {
+  if (g_paged_prefill_test_force_no_swa) {
+    return false;
+  }
+  auto* lib = get_paged_attn_library(device);
+  static std::mutex mu;
+  static MTL::Library* cached_lib = nullptr;
+  static bool cached_result = false;
+  std::lock_guard<std::mutex> lock(mu);
+  if (lib == cached_lib) {
+    return cached_result;
+  }
+  bool found = false;
+  if (lib != nullptr) {
+    auto* names = lib->functionNames();
+    if (names != nullptr) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto* name = names->object<NS::String>(i);
+        if (name != nullptr &&
+            std::string(name->utf8String()) == "paged_prefill_attention_swa_abi_v1") {
+          found = true;
+          break;
+        }
+      }
+    }
+  }
+  cached_lib = lib;
+  cached_result = found;
+  return found;
+}
+
 MTL::ComputePipelineState* get_prebuilt_kernel(
     mlx::core::metal::Device& device,
     const char* tag,
@@ -2744,6 +2783,7 @@ std::vector<std::string> paged_prefill_attention_kernel_names() {
   }
   names.push_back(paged_prefill_keys_token_major_split_name(false));
   names.push_back(paged_prefill_keys_token_major_split_name(true));
+  names.push_back("paged_prefill_attention_swa_abi_v1");
   return names;
 }
 
@@ -2776,6 +2816,12 @@ MTL::ComputePipelineState* paged_prefill_pipeline(
 }
 
 int64_t build_paged_prefill_attention_pipelines(mlx::core::metal::Device& device) {
+  if (!metallib_has_prefill_swa_abi(device)) {
+    throw PrebuiltKernelMissing(
+        "[paged_prefill] Loaded paged_attn.metallib lacks the sliding-window "
+        "prefill ABI (missing paged_prefill_attention_swa_abi_v1); rebuild it "
+        "with `yarn build:native`.");
+  }
   // Splash KernelCalibration: only Apple10 and later score INT8 queries
   // (Apple9's matrix operations share the FP32 pipe), so no other family
   // builds the q8q entries or the decode's query codes.
@@ -2886,6 +2932,12 @@ void dispatch_paged_prefill_attention_gated(
         "[paged_prefill] Loaded paged_attn.metallib lacks the direct-store/gated "
         "prefill ABI (missing qwen35_qkv_prep_int8_ktm_d256); rebuild it with "
         "`yarn build:native`.");
+  }
+  if (params.sliding_window > 0u && !metallib_has_prefill_swa_abi(device)) {
+    throw PrebuiltKernelMissing(
+        "[paged_prefill] Loaded paged_attn.metallib lacks the sliding-window "
+        "prefill ABI (missing paged_prefill_attention_swa_abi_v1); rebuild it "
+        "with `yarn build:native`.");
   }
   const bool direct_store = has_v2_abi && params.split_count == 1u;
   const int64_t q_byte_offset = q_row_offset * static_cast<int64_t>(group) *
@@ -4078,6 +4130,12 @@ extern "C" uint32_t mlx_paged_prefill_test_last_splits() {
 extern "C" uint32_t mlx_paged_prefill_test_last_max_splits() {
   using namespace mlx::core::fast::paged;
   return paged_prefill_probe_last_max_splits().load(std::memory_order_relaxed);
+}
+
+// Test-only thread-local hook to simulate a stale `paged_attn.metallib`
+// lacking `paged_prefill_attention_swa_abi_v1` without affecting other threads.
+extern "C" void mlx_paged_prefill_test_set_force_no_swa(bool disable) {
+  mlx::core::fast::paged::g_paged_prefill_test_force_no_swa = disable;
 }
 
 // Test-only thread-local hook to simulate a metallib missing Inkling2 `_swa`

@@ -19,6 +19,7 @@ import {
   Qwen35Model,
   Qwen3MoeModel,
   reasoningEffortsFor,
+  supportsAutomaticDFlash2,
   type ModelType,
 } from '@mlx-node/lm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
@@ -273,7 +274,67 @@ describe('declarative model loader registry', () => {
     const loadSpy = vi.spyOn(MuseGlimmerModel, 'load').mockResolvedValue(loadedModel as never);
 
     await expect(loadModel(tempDir)).resolves.toBe(loadedModel);
-    expect(loadSpy).toHaveBeenCalledWith(tempDir, null);
+    expect(loadSpy).toHaveBeenCalledWith(
+      tempDir,
+      supportsAutomaticDFlash2('muse_glimmer') ? null : { autoLoadDraft: false },
+    );
+  });
+
+  it('routes auto-discovered Muse-Glimmer companions through autoDraftModelPath while keeping explicit draftModelPath strict', async () => {
+    const store = join(tempDir, 'muse-store');
+    const targetDir = join(store, 'Muse-Glimmer-1.5-30B-INT4');
+    const siblingDraft = join(store, 'Muse-Glimmer-1.5-30B-INT4-assistant');
+    await mkdir(targetDir, { recursive: true });
+    await mkdir(siblingDraft, { recursive: true });
+    await writeFile(join(targetDir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }));
+    await writeFile(join(siblingDraft, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+    await writeFile(join(siblingDraft, 'model.safetensors'), 'weights');
+
+    const loadSpy = vi.spyOn(MuseGlimmerModel, 'load').mockResolvedValue({} as never);
+    const autoSupported = supportsAutomaticDFlash2('muse_glimmer');
+
+    // Sibling -assistant companion goes through soft `autoDraftModelPath`, never strict `draftModelPath`.
+    await loadModel(targetDir);
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      targetDir,
+      autoSupported ? { autoDraftModelPath: siblingDraft } : { autoLoadDraft: false },
+    );
+    await loadSession(targetDir);
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      targetDir,
+      autoSupported ? { autoDraftModelPath: siblingDraft } : { autoLoadDraft: false },
+    );
+
+    // Colocated `draft/` takes precedence over sibling, still via soft `autoDraftModelPath`.
+    const colocatedDraft = join(targetDir, 'draft');
+    await mkdir(colocatedDraft);
+    await writeFile(join(colocatedDraft, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+    await writeFile(join(colocatedDraft, 'model.safetensors'), 'weights');
+    await loadModel(targetDir);
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      targetDir,
+      autoSupported ? { autoDraftModelPath: colocatedDraft } : { autoLoadDraft: false },
+    );
+
+    // Opting out disables auto-discovery and passes `autoLoadDraft: false`.
+    await loadModel(targetDir, { autoLoadDraft: false });
+    expect(loadSpy).toHaveBeenLastCalledWith(targetDir, { autoLoadDraft: false });
+
+    // Caller-supplied `autoDraftModelPath` stays soft and is not promoted to `draftModelPath`.
+    await loadModel(targetDir, { autoDraftModelPath: '/custom/auto-draft' });
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      targetDir,
+      autoSupported
+        ? { autoDraftModelPath: '/custom/auto-draft' }
+        : { autoDraftModelPath: '/custom/auto-draft', autoLoadDraft: false },
+    );
+
+    // Explicit caller `draftModelPath` stays strict in `draftModelPath` even with `autoLoadDraft: false`.
+    await loadModel(targetDir, { draftModelPath: '/explicit/draft', autoLoadDraft: false });
+    expect(loadSpy).toHaveBeenLastCalledWith(targetDir, {
+      draftModelPath: '/explicit/draft',
+      autoLoadDraft: false,
+    });
   });
 
   it('forwards draftModelPath and load options through the Hy4-flash family descriptor', async () => {
