@@ -213,6 +213,8 @@ actor DemoChannel: HostChannel {
         guard let data = pictures[query("keys") ?? ""] else { throw Self.refuse(status: 404) }
         return ["pictures": [["data": .string(data)]]]
       case ("images", _): return try images(method, route, body)
+      case ("providers", let id?) where method == "PUT" && route.count == 4 && route[3] == "key":
+        return try await saveKey(id, body)
       case ("chat", "drafts") where route.last == "permission-mode":
         modes[route[3]] = body.mode.string.flatMap(PermissionMode.init)
       case ("chat", "work") where route.count == 5 && route[3] == "uploads": return upload(method, route[4], body)
@@ -223,6 +225,36 @@ actor DemoChannel: HostChannel {
       }
     }
     return [:]
+  }
+
+  /// Any key of the host's format is valid here. The demo sends it nowhere and forgets it.
+  private func saveKey(_ id: String, _ body: JSON) async throws(RemoteError) -> JSON {
+    guard providers.providers.array.contains(where: { $0.id.string == id && $0.auth.string == "key" }) else {
+      throw Self.refuse(status: 404)
+    }
+    let key = (body.key.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars
+    guard (8...512).contains(key.count), key.allSatisfy({ (0x21..<0x7F).contains($0.value) }) else {
+      throw Self.refuse("That does not look like an API key.")
+    }
+    await wait(0.8)
+    // Read again after the wait: another save can have changed the rows meanwhile.
+    var state = providers.object ?? [:]
+    state["providers"] = .array(
+      providers.providers.array.map { row in
+        guard row.id.string == id, var fields = row.object else { return row }
+        fields["configured"] = true
+        fields["check"] = "ok"
+        fields["checkedAt"] = .number((Date.now.timeIntervalSince1970 * 1000).rounded())
+        return .object(fields)
+      })
+    if id == "firecrawl" {
+      state["firecrawl"] = true
+    } else if state["search"]?.isNull ?? true {
+      state["search"] = .string(id)
+    }
+    providers = .object(state)
+    sendHost()
+    return ["saved": true, "check": "ok", "providers": providers]
   }
 
   private func upload(_ method: String, _ id: String, _ body: JSON) -> JSON {

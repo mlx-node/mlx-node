@@ -109,6 +109,33 @@ import Testing
     #expect(try await session.maxOutputTokens() == 131_072)
   }
 
+  /// A new key turns its provider on, and a key of another form is refused.
+  @Test func aKeyIsSaved() async throws {
+    let before = try await session.webProviders()
+    let exa = try #require(before.provider("exa"))
+    #expect(!exa.isConfigured && exa.needsKey && before.picked == "duckduckgo")
+    await #expect(throws: RemoteError.self) { try await session.saveKey("short", for: exa) }
+    let save = try await session.saveKey("  exa-demo-key-123  ", for: exa)
+    #expect(save.isSaved && save.check == .ok)
+    #expect(save.providers.provider("exa")?.isConfigured == true && save.providers.picked == "duckduckgo")
+    let firecrawl = try #require(before.provider("firecrawl"))
+    #expect(try await session.saveKey("fc-demo-key-123", for: firecrawl).providers.usesFirecrawl)
+    #expect(try await session.setSearch("exa").picked == "exa")
+  }
+
+  /// Two saves at the same time keep both keys.
+  @Test func overlappingKeySavesKeepBoth() async throws {
+    let slow = HostSession(host: .demo, channel: DemoChannel(picture: Data(), pace: 0.05), isDemo: true)
+    let before = try await slow.webProviders()
+    let exa = try #require(before.provider("exa")), deepseek = try #require(before.provider("deepseek"))
+    async let first = slow.saveKey("exa-demo-key-123", for: exa)
+    async let second = slow.saveKey("deepseek-demo-key-123", for: deepseek)
+    let saves = try await (first, second)
+    #expect(saves.0.isSaved && saves.1.isSaved)
+    let after = try await slow.webProviders()
+    #expect(after.provider("exa")?.isConfigured == true && after.provider("deepseek")?.isConfigured == true)
+  }
+
   @Test func allowRunsTheCommand() async throws {
     let thread = try await open("demo-reminder")
     let card = try #require(thread.state.interactions.first)

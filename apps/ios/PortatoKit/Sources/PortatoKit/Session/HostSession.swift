@@ -58,6 +58,11 @@ public final class HostSession: Identifiable {
   public private(set) var engine: EngineLive?
   public private(set) var engineHistory = EngineHistory()
   public private(set) var listError: RemoteError?
+  /// The providers whose new key the host checks now. After a lost answer one stays until the host has surely ended,
+  /// so that no page sends the key again (Brave bills each check) or shows the list from before it.
+  public private(set) var keyChecks: Set<String> = []
+  /// The longest a key save takes on the host: the provider's check (10 s) and the Keychain write (8 s).
+  nonisolated static let keySaveBound = Duration.seconds(20)
   public let images: ImagesStore
   public let uploads: Uploads
 
@@ -321,6 +326,35 @@ public final class HostSession: Identifiable {
 
   public func setFirecrawl(_ isOn: Bool) async throws(RemoteError) -> WebProviders {
     WebProviders(try await channel.call("PUT", "/api/providers/selection", ["firecrawl": .bool(isOn)]))
+  }
+
+  /// The host checks the key with the provider before it keeps it. A key linked from 1Password is refused.
+  /// `picks`: a saved search key also becomes the search provider, in the same check, so no choice comes between.
+  public func saveKey(
+    _ key: String, for provider: WebProviders.Provider, picks: Bool = false
+  ) async throws(RemoteError) -> KeySave {
+    let id = provider.id
+    keyChecks.insert(id)
+    do throws(RemoteError) {
+      var save = KeySave(try await channel.call("PUT", "/api/providers/\(id)/key", ["key": .string(key)]))
+      // The host picks a provider for a new key only when search was off. A failed pick does not hide the saved key:
+      // a second Save would check it again. The page loads the list when the check ends.
+      if save.isSaved, picks, provider.isSearch, save.providers.picked != id, let picked = try? await setSearch(id) {
+        save.providers = picked
+      }
+      keyChecks.remove(id)
+      return save
+    } catch {
+      if error == .unknownOutcome {
+        Task { [weak self, clock] in
+          try? await clock.sleep(for: Self.keySaveBound)
+          self?.keyChecks.remove(id)
+        }
+      } else {
+        keyChecks.remove(id)
+      }
+      throw error
+    }
   }
 
   /// Turns Gmail on or off in one mode, for every account.

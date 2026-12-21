@@ -699,6 +699,14 @@
         #expect(try await session.setSearch(other.id).picked == other.id)
         #expect(try await session.setSearch(nil).picked == nil)
       }
+      // The key route is open to a phone. The host refuses this form before it asks the provider.
+      let keyed = try #require(providers.keyed.first { !$0.isLinked })
+      do throws(RemoteError) {
+        _ = try await session.saveKey("short", for: keyed)
+        Issue.record("the host took a short key")
+      } catch {
+        #expect(error.message == "That does not look like an API key.")
+      }
       #expect(await thread.refreshMail())
       await session.stop()
       try await host.stop()

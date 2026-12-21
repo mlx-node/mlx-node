@@ -133,10 +133,20 @@ Sidebar (drag right, or the menu button)     Page
 | The permission sheet                      | The "never allow" rules                                                                      |
 | An email draft                            | Edit, Send, Discard                                                                          |
 | Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
+| Web search ("+" menu or Settings)         | The search provider, Firecrawl on or off, a new API key for Exa, DeepSeek, Brave, Firecrawl  |
 
 - Max output tokens is the computer's own setting (`GET` and `PUT /api/chat/work/settings`, `maxAnswerTokens`), so the
   desktop app shows the same number. The menu has five numbers, and the computer's own one when it is another. A computer
   that answers without the number has an older Portato, and the row says so.
+- Web search is the computer's own setting (`GET /api/providers`, `PUT /api/providers/selection`), on one page
+  (`Settings/WebSearchPage.swift`) that the "+" sheet and Settings both open. A new key goes in the body of
+  `PUT /api/providers/:id/key` over the pinned TLS link. The computer checks it with the provider before it keeps it,
+  and a rejected key is not saved. A key that the provider could not check, or one of an account with no credit, is
+  still saved over the old key, as on the desktop. A provider row with no key opens the key form, and a saved key then
+  picks that provider in the same check. While a key is checked the page takes no other change, also after the sheet
+  closes and opens again (`HostSession.keyChecks`). A lost answer keeps the provider in its check for 20 s, the longest
+  a save takes on the host, and the list loads again after it. Remove and Check stay on the computer. A key linked from 1Password has no form: the host refuses to change
+  it from a phone.
 - An action that the host would refuse now stays visible, is off, and says why. The rules are in
   `History/HistoryRules.swift`.
 - The app keeps Send of an email for 5 seconds with an Undo. Nothing goes to the host before that. When the card leaves
