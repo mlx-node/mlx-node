@@ -1012,11 +1012,25 @@ export class ImagesService {
     allFiles: ImageFiles,
   ): Promise<ImagePart> {
     const roles = partRoles(part);
-    const paths = roles.map((role) => effectiveFiles[role]);
-    const folders = new Set(paths.map((path) => (path === undefined ? null : this.modelsFolderOf(path))));
+    // Directory-backed safetensors PE-I2I checkpoints embed vision weights inside the directory
+    // and have no separate GGUF `promptRewriterEditProjector`, matching `hasPromptRewriter`.
+    const editRewriter = effectiveFiles.promptRewriterEdit;
+    const isDirectoryEditRewriter = editRewriter !== undefined && !editRewriter.toLowerCase().endsWith('.gguf');
+    const activeRoles = isDirectoryEditRewriter
+      ? roles.filter((role) => role !== 'promptRewriterEditProjector')
+      : roles;
+    const paths = activeRoles.map((role) => ({ role, path: effectiveFiles[role] }));
+    const folders = new Set(
+      paths.map(({ role, path }) => {
+        if (path === undefined) return null;
+        const isDirectoryRole =
+          (role === 'promptRewriterCreate' || role === 'promptRewriterEdit') && !path.toLowerCase().endsWith('.gguf');
+        return isDirectoryRole ? this.modelsFolderOfDir(path) : this.modelsFolderOf(path);
+      }),
+    );
     const [rawFolder] = folders;
     const folder = folders.size === 1 && rawFolder !== undefined ? rawFolder : null;
-    const present = !paths.includes(undefined);
+    const present = paths.every(({ path }) => path !== undefined);
     const deletable =
       present && folder !== null
         ? part.optional === true
@@ -1117,10 +1131,18 @@ export class ImagesService {
     return walk(join(this.modelsDir, folder), folder.toLowerCase(), 0);
   }
 
-  /** The folder directly in the models folder that holds `path`; null for a file beside the folders. */
+  /** The folder directly in the models folder that holds file `path`; null for a file beside the folders. */
   private modelsFolderOf(path: string): string | null {
     const parts = relative(this.modelsDir, path).split(sep);
     return parts.length > 1 ? parts[0]! : null;
+  }
+
+  /** The folder directly in the models folder that holds directory `dirPath` (including `dirPath` itself). */
+  private modelsFolderOfDir(dirPath: string): string | null {
+    const rel = relative(this.modelsDir, dirPath);
+    if (rel === '' || rel === '.' || rel.startsWith('..')) return null;
+    const first = rel.split(sep)[0];
+    return first && first !== '.' && first !== '..' ? first : null;
   }
 
   private line(): { jobs: ImageJob[]; failures: ImageFailure[] } {

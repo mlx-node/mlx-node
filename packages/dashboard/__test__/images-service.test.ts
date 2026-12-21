@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1277,6 +1277,40 @@ describe('the state', () => {
       present: true,
       folder: 'pe-with-stray-mmproj',
       deletable: false,
+    });
+
+    // Directory-backed official safetensors PE-T2I and PE-I2I checkpoints (no external mmproj GGUF)
+    // must report present, folder, and deletable cleanly in model state.
+    rmSync(modelsDir, { recursive: true });
+    writeFiles(modelsDir, [
+      'Qwen-Image-2.1-PE-T2I/model-00001.safetensors',
+      'Qwen-Image-2.1-PE-I2I/model-00001.safetensors',
+    ]);
+    writeFileSync(join(modelsDir, 'Qwen-Image-2.1-PE-T2I/config.json'), JSON.stringify({ model_type: 'qwen3_5' }));
+    writeFileSync(
+      join(modelsDir, 'Qwen-Image-2.1-PE-T2I/model.safetensors.index.json'),
+      JSON.stringify({ weight_map: { 'model.embed_tokens.weight': 'model-00001.safetensors' } }),
+    );
+    writeFileSync(
+      join(modelsDir, 'Qwen-Image-2.1-PE-I2I/config.json'),
+      JSON.stringify({ model_type: 'qwen3_5', vision_config: {} }),
+    );
+    writeFileSync(
+      join(modelsDir, 'Qwen-Image-2.1-PE-I2I/model.safetensors.index.json'),
+      JSON.stringify({ weight_map: { 'model.embed_tokens.weight': 'model-00001.safetensors' } }),
+    );
+    const safetensorsState = await service.state();
+    expect(safetensorsState.models.create.promptRewriterReady).toBe(true);
+    expect(safetensorsState.models.edit.promptRewriterReady).toBe(true);
+    expect(safetensorsState.parts.find((part) => part.slug === 'qwen-image-2.1-pe-t2i-gguf-q8_0')).toMatchObject({
+      present: true,
+      folder: 'Qwen-Image-2.1-PE-T2I',
+      deletable: true,
+    });
+    expect(safetensorsState.parts.find((part) => part.slug === 'qwen-image-2.1-pe-i2i-gguf-q8_0')).toMatchObject({
+      present: true,
+      folder: 'Qwen-Image-2.1-PE-I2I',
+      deletable: true,
     });
   });
 
