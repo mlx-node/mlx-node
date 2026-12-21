@@ -141,3 +141,69 @@ describe('ToolCallTagBuffer', () => {
     expect(recoverSuppressedToolCallText(raw)).toBe('Atail');
   });
 });
+
+// The run of closing tags is held, not sent and not suppressed: the native chat
+// finalizer drops some runs and other families keep them, so the final text
+// decides. Everything released must stay a prefix of the raw output, or the
+// done-path sends the answer twice.
+describe('ToolCallTagBuffer closing tags', () => {
+  const call = '<tool_call>\n<function=grep>\n<parameter=pattern>\na\n</parameter>\n</function>\n</tool_call>';
+
+  function feed(chunks: string[]): { live: string; flushed: string; suppressed: boolean } {
+    const buffer = new ToolCallTagBuffer();
+    let live = '';
+    for (const chunk of chunks) {
+      const pushed = buffer.push(chunk);
+      live += pushed.safeText + pushed.cleanPrefix;
+    }
+    return { live, flushed: buffer.flush(), suppressed: buffer.suppressed };
+  }
+
+  // Mutations: release the run at a tag → red (first three); suppress at a
+  // closing tag as at a tag, or drop the run before other text → red (prose,
+  // fence, XML); release the run in `flush` → red (the two ends); hold no
+  // whitespace after a closing tag, or no partial tag → red (first three).
+  it.each([
+    { name: 'before two calls', text: `</parameter>\n</tool_call>\n${call}\n${call}`, live: '', suppressed: true },
+    {
+      name: 'glued to prose before a call',
+      text: `where \`passes\` is set.</function>\n</tool_call>\n${call}`,
+      live: 'where `passes` is set.',
+      suppressed: true,
+    },
+    {
+      name: 'an earlier run stays, the one before the call is held',
+      text: `a </tool_call> b\n</function> \n\t</tool_call>${call}`,
+      live: 'a </tool_call> b\n',
+      suppressed: true,
+    },
+    { name: 'before prose', text: 'The stray </parameter>\n</tool_call> tags are text.' },
+    { name: 'before a fence', text: 'It wrote:\n```\n</parameter>\n</tool_call>\n```\nDone.' },
+    {
+      name: 'plain XML that goes on',
+      text: '<config><parameter name="a">1</parameter>\n<parameter name="b">2</parameter></config> is the file.',
+    },
+    { name: 'before text that starts like a tag', text: 'a</tool_call>\n<tool_box> b </par> c' },
+    { name: 'at the end', text: 'Done.\n</parameter>\n</tool_call>\n', live: 'Done.\n' },
+    { name: 'at the end, before a partial tag', text: 'Done. </tool_call> <tool_c', live: 'Done. ' },
+  ])('$name', ({ text, live = text, suppressed = false }) => {
+    const want = { live, flushed: '', suppressed };
+    for (let cut = 0; cut <= text.length; cut++) {
+      expect(feed([text.slice(0, cut), text.slice(cut)])).toEqual(want);
+    }
+    expect(feed(Array.from(text))).toEqual(want);
+  });
+
+  it('releases a partial closing tag at the end', () => {
+    expect(feed(Array.from('Done </param'))).toEqual({ live: 'Done ', flushed: '</param', suppressed: false });
+  });
+
+  // `flush` also runs where reasoning starts inside an answer. Mutation: clear
+  // the run there → red (the text after it no longer follows the raw output).
+  it('keeps the held run over a flush in the middle of the answer', () => {
+    const buffer = new ToolCallTagBuffer();
+    expect(buffer.push('a</parameter>').safeText).toBe('a');
+    expect(buffer.flush()).toBe('');
+    expect(buffer.push(' b').safeText).toBe('</parameter> b');
+  });
+});

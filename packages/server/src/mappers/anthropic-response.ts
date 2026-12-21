@@ -1,6 +1,7 @@
 /** ChatResult / ChatStreamEvent → Anthropic Messages API output. */
 
 import type { ChatResult } from '@mlx-node/core';
+import { TOOL_CALL_CLOSERS } from '@mlx-node/lm/tool-call-buffer';
 
 import type { TurnProgressSnapshot } from '../native-progress.js';
 import { sanitizeJsonString } from '../strict-json.js';
@@ -153,11 +154,14 @@ function withoutWhitespaceOnly(text: string): string {
 /**
  * `text` with each nameless call's block put back at its place in `rawText`
  * (the raw text after the reasoning), or null when `text` is not `rawText`
- * without the `<tool_call>` blocks, trimmed, or a nameless block falls before
- * the text starts.
+ * without the calls, or a nameless block falls before the text starts.
+ *
+ * It rebuilds the text as the native chat parser does (`tools/chatml.rs`
+ * `text_without_calls`): the parser lists every block it removes, and it also
+ * drops the closing tags beside a call and a doubled opening tag before it.
  */
 function withNamelessCallsInPlace(text: string, rawText: string, calls: ChatResult['toolCalls']): string | null {
-  let stripped = '';
+  let before = '';
   let kept = '';
   const namelessAt: number[] = [];
   let cursor = 0;
@@ -165,49 +169,50 @@ function withNamelessCallsInPlace(text: string, rawText: string, calls: ChatResu
     if (call.rawContent.length === 0) return null;
     const start = rawText.indexOf(call.rawContent, cursor);
     if (start < 0) return null;
-    const before = withoutUnlistedToolCallBlocks(rawText.slice(cursor, start));
-    stripped += before;
-    kept += before;
+    const gap = rawText.slice(cursor, start);
+    const ownText = cursor === 0 ? gap : withoutLeadingClosers(gap);
+    const shown = withoutTrailingTags(withoutTrailingTags(ownText, TOOL_CALL_CLOSERS), ['<tool_call>']);
+    before += shown;
+    kept += shown;
     if (call.status === 'missing_name') {
-      namelessAt.push(stripped.length);
+      namelessAt.push(before.length);
       kept += call.rawContent;
     }
     cursor = start + call.rawContent.length;
   }
-  const tail = withoutUnlistedToolCallBlocks(rawText.slice(cursor));
-  stripped += tail;
-  kept += tail;
+  const tail = withoutLeadingClosers(rawText.slice(cursor));
 
+  // The text reaches past the last call, but can end before `tail` does:
+  // closing tags at the end and a call cut by the token limit are dropped.
   const visible = text.trim();
-  const head = stripped.trimEnd();
-  if (!head.endsWith(visible)) return null;
-  let start = head.length - visible.length;
+  const stripped = before + tail;
+  let start = stripped.indexOf(visible, Math.max(0, before.trimEnd().length - visible.length));
+  if (start < 0) return null;
+  const end = start + visible.length;
   while (start > 0 && isWhitespace(stripped[start - 1]!)) start--;
   if (namelessAt.some((at) => at < start)) return null;
   // No nameless block precedes `start`, so it is the same offset in `kept`.
-  return kept.slice(start).trim();
+  return (kept.slice(start) + tail.slice(0, Math.max(0, end - before.length))).trim();
 }
 
-const TOOL_CALL_OPEN = '<tool_call>';
-const TOOL_CALL_CLOSE = '</tool_call>';
-
-/**
- * `segment` without the closed `<tool_call>` blocks the native parser strips
- * from the text but does not list as calls; the scan stops at an unclosed
- * open tag like the native `extract_tag_blocks`.
- */
-function withoutUnlistedToolCallBlocks(segment: string): string {
-  let out = '';
-  let from = 0;
+function withoutLeadingClosers(text: string): string {
+  let kept = text;
   for (;;) {
-    const open = segment.indexOf(TOOL_CALL_OPEN, from);
-    if (open < 0) break;
-    const close = segment.indexOf(TOOL_CALL_CLOSE, open + TOOL_CALL_OPEN.length);
-    if (close < 0) break;
-    out += segment.slice(from, open);
-    from = close + TOOL_CALL_CLOSE.length;
+    const rest = kept.trimStart();
+    const closer = TOOL_CALL_CLOSERS.find((tag) => rest.startsWith(tag));
+    if (closer === undefined) return kept;
+    kept = rest.slice(closer.length);
   }
-  return out + segment.slice(from);
+}
+
+function withoutTrailingTags(text: string, tags: readonly string[]): string {
+  let kept = text;
+  for (;;) {
+    const rest = kept.trimEnd();
+    const last = tags.find((tag) => rest.endsWith(tag));
+    if (last === undefined) return kept;
+    kept = rest.slice(0, -last.length);
+  }
 }
 
 export function containsToolCallMarkup(rawText: string): boolean {
