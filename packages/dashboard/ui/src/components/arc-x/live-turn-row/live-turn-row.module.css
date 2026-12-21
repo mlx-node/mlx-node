@@ -253,7 +253,10 @@
   text-align: end;
 }
 
-@container (max-width: 480px) {
+/* The progress text never shrinks: its bar and its longest text ("131.3K tokens · 12:34") need about 200 px, which
+   the five columns give from 640 px. Narrower, compact drops the context meter first, then both move the progress
+   to a second line. */
+@container (max-width: 639px) {
   .inner {
     grid-template-columns: minmax(0, 1fr) 92px 48px 96px;
   }
@@ -264,11 +267,27 @@
   }
 
   .root[data-density='compact'] .inner {
-    grid-template-columns: minmax(0, 1fr) 92px 48px;
+    grid-template-columns: minmax(140px, 1.4fr) 92px minmax(120px, 2fr) 48px;
+  }
+
+  .root[data-density='compact'] .progress {
+    grid-column: auto;
+    grid-row: auto;
   }
 
   .root[data-density='compact'] .context {
     display: none;
+  }
+}
+
+@container (max-width: 531px) {
+  .root[data-density='compact'] .inner {
+    grid-template-columns: minmax(0, 1fr) 92px 48px;
+  }
+
+  .root[data-density='compact'] .progress {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 }
 
