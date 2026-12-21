@@ -11,7 +11,15 @@ import { normalizeMime, readFileAsDataUrl } from '../../lib/file-read';
 import { DEFAULT_SHAPE, shapeById, shapeSize, type ImageSize } from '../../lib/images/shapes';
 import { imagesDevice, imagesNow, onImageOutcome } from '../../lib/images/store';
 import { IMAGES } from '../../lib/images/strings';
-import type { ImageJob, ImageRecord, ImageRunInput, ImageSourceInput, ImageSpeed } from '../../lib/images/types';
+import type {
+  ImageJob,
+  ImageRecord,
+  ImageRunInput,
+  ImageSourceInput,
+  ImageSpeed,
+  ImagesState,
+  ImageTask,
+} from '../../lib/images/types';
 import { isRemoteControlSession } from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import { kept } from '../system-one/kept-state';
@@ -37,7 +45,12 @@ export interface Choices {
   /** null: new each time. */
   seed: number | null;
   leaveOut: string;
+  /** Expand short prompts with the prompt rewriter when installed. */
+  rewritePrompt: boolean;
 }
+
+/** Shape id that lets the prompt rewriter pick the aspect ratio. */
+export const AUTO_SHAPE = 'auto';
 
 /** A change written while its picture is still drawn; it starts on the finished picture. */
 export interface HeldChange {
@@ -72,12 +85,13 @@ export const EMPTY_DRAFT: Draft = { text: '', pictures: [], detached: false };
 
 export const draftsCell = kept<Readonly<Record<string, Draft>>>({});
 export const choicesCell = kept<Choices>({
-  shape: DEFAULT_SHAPE.id,
+  shape: AUTO_SHAPE,
   editShape: null,
   large: false,
-  speed: 'fast',
+  speed: 'fine',
   seed: null,
   leaveOut: '',
+  rewritePrompt: true,
 });
 export const heldCell = kept<readonly HeldChange[]>([]);
 export interface StoppedRun {
@@ -188,16 +202,33 @@ async function sourceOf(picture: DraftPicture): Promise<ImageSourceInput> {
   };
 }
 
-/** The size a box asks for; null keeps the shape of the last picture. */
-export function wantedSize(choices: Choices, editing: boolean): ImageSize | null {
-  const id = editing ? choices.editShape : choices.shape;
-  return id === null ? null : shapeSize(shapeById(id), choices.large);
+/** Whether prompt rewriting will run for the active task. */
+export function effectiveRewritePrompt(choices: Choices, promptRewriterReady: boolean): boolean {
+  return choices.rewritePrompt && promptRewriterReady;
 }
 
-async function inputOf(draft: Draft, openId: string | null, choices: Choices): Promise<ImageRunInput> {
+/** The size a box asks for; null keeps the shape of the last picture or lets the prompt rewriter pick it. */
+export function wantedSize(choices: Choices, editing: boolean, rewriteActive = false): ImageSize | null {
+  const id = editing ? choices.editShape : choices.shape;
+  if (id === null) return null;
+  if (id === AUTO_SHAPE) return rewriteActive ? null : editing ? null : shapeSize(DEFAULT_SHAPE, choices.large);
+  return shapeSize(shapeById(id), choices.large);
+}
+
+export async function inputOf(
+  draft: Draft,
+  openId: string | null,
+  choices: Choices,
+  state: ImagesState | null = imagesNow(),
+): Promise<ImageRunInput> {
   const open = openId === null || draft.detached ? [] : [{ imageId: openId }];
   const sources = [...open, ...(await Promise.all(draft.pictures.map(sourceOf)))];
-  const size = wantedSize(choices, sources.length > 0);
+  const task: ImageTask = sources.length > 0 ? 'edit' : 'create';
+  const promptRewriterReady = state?.models[task].promptRewriterReady === true;
+  const rewriteActive = effectiveRewritePrompt(choices, promptRewriterReady);
+  const shapeId = task === 'edit' ? choices.editShape : choices.shape;
+  const isAutoShape = rewriteActive && shapeId === AUTO_SHAPE;
+  const size = wantedSize(choices, task === 'edit', rewriteActive);
   const leaveOut = choices.leaveOut.trim();
   return {
     prompt: draft.text.trim(),
@@ -206,6 +237,8 @@ async function inputOf(draft: Draft, openId: string | null, choices: Choices): P
     ...(size === null ? {} : { size }),
     ...(choices.seed === null ? {} : { seed: choices.seed }),
     ...(leaveOut !== '' ? { leaveOut } : {}),
+    ...(!choices.rewritePrompt ? { rewritePrompt: false } : {}),
+    ...(isAutoShape ? { autoSize: true, targetResolution: choices.large ? 2048 : 1024 } : {}),
   };
 }
 
@@ -328,19 +361,26 @@ export async function drawAgain(): Promise<string | null> {
   }
 }
 
-function startAgain(job: ImageJob, sent: SentRun | null): Promise<string> {
-  if (sent !== null) return startSent({ ...sent, choices: { ...sent.choices, seed: job.seed } });
+/** Reconstructs a run input from a stopped `ImageJob` when this tab does not hold the original `SentRun`. */
+export function againInputOf(job: ImageJob): ImageRunInput {
   if (job.kind === 'variation' && job.parentId !== null) {
-    return start({ prompt: '', sources: [], speed: job.speed, variationOf: job.parentId });
+    return { prompt: '', sources: [], speed: job.speed, variationOf: job.parentId };
   }
-  return start({
+  return {
     prompt: job.prompt,
     sources: job.sourceIds.map((imageId) => ({ imageId })),
-    size: { width: job.width, height: job.height },
+    ...(job.autoSize === true ? { autoSize: true } : { size: { width: job.width, height: job.height } }),
     speed: job.speed,
     ...(job.seed === null ? {} : { seed: job.seed }),
     ...(job.leaveOut === '' ? {} : { leaveOut: job.leaveOut }),
-  });
+    ...(job.rewritePrompt === undefined ? {} : { rewritePrompt: job.rewritePrompt }),
+    ...(job.targetResolution === undefined ? {} : { targetResolution: job.targetResolution }),
+  };
+}
+
+function startAgain(job: ImageJob, sent: SentRun | null): Promise<string> {
+  if (sent !== null) return startSent({ ...sent, choices: { ...sent.choices, seed: job.seed } });
+  return start(againInputOf(job));
 }
 
 /** Where a stopped run's words go: a box, and the saved picture that is open with it. */

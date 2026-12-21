@@ -45,7 +45,7 @@ impl Qwen35Inner {
         }
         self.preflight_paged_context(tokens.len(), &mut p)?;
 
-        let (vision_encoder, img_proc) =
+        let (vision_encoder, base_img_proc) =
             match (self.vision_encoder.clone(), self.image_processor.clone()) {
                 (Some(enc), Some(proc)) => (enc, proc),
                 _ => {
@@ -54,6 +54,10 @@ impl Qwen35Inner {
                     ));
                 }
             };
+        let img_proc = match config.image_max_pixels {
+            Some(cap) if cap > 0 => Arc::new(base_img_proc.with_max_pixels(Some(cap))),
+            _ => base_img_proc,
+        };
 
         let use_dflash2 = !self.is_moe()
             && self.dflash2.is_some()
@@ -310,7 +314,12 @@ impl Qwen35Inner {
             );
 
             let mut token_history: Vec<u32> = expanded_tokens.clone();
-            let last_logits = apply_all_penalties(last_logits, &token_history, &p)?;
+            let last_logits = apply_all_penalties_with_prompt_len(
+                last_logits,
+                &token_history,
+                expanded_tokens.len(),
+                &p,
+            )?;
             let mut y = sample(&last_logits, sampling_config)?;
             y.eval();
             drop(held_images);
@@ -528,7 +537,12 @@ impl Qwen35Inner {
                     y.eval();
                     continue;
                 }
-                let next_logits = apply_all_penalties(next_logits, &token_history, &p)?;
+                let next_logits = apply_all_penalties_with_prompt_len(
+                    next_logits,
+                    &token_history,
+                    expanded_tokens.len(),
+                    &p,
+                )?;
 
                 y = sample(&next_logits, sampling_config)?;
                 y.eval();

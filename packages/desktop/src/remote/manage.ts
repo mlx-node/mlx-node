@@ -80,6 +80,8 @@ export const PICTURE_PART_FOLDERS: ReadonlySet<string> = new Set([
   'qwen-image-2.1-gguf',
   'qwen3-vl-8b-instruct-gguf',
   'qwen-image-2.1',
+  'qwen-image-2.1-pe-t2i-gguf-q8_0',
+  'qwen-image-2.1-pe-i2i-gguf-q8_0',
   'qwen-image-2512-gguf',
   'qwen-image-2512-lightning',
   'qwen-image-edit-2511-gguf',

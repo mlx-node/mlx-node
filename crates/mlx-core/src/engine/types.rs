@@ -216,6 +216,15 @@ pub struct ChatConfig {
     /// `cache_control` block ends or multi-block leading user message splits).
     #[napi(ts_type = "PrefixBreakpointHint[] | undefined")]
     pub prefix_breakpoint_hints: Option<Vec<PrefixBreakpointHint>>,
+    /// Ordering policy for structured multimodal content parts handed to the
+    /// checkpoint chat template (`"textThenMedia"` default, or `"imagesThenText"`
+    /// to place image placeholders ahead of user text).
+    #[napi(ts_type = "'textThenMedia' | 'imagesThenText' | undefined")]
+    pub multimodal_content_order: Option<crate::tokenizer::MultimodalContentOrder>,
+    /// Optional per-request max-pixel cap for Qwen3.5-VL image preprocessing
+    /// (clamped to `[min_pixels, processor.max_pixels]` when positive).
+    #[napi(ts_type = "number | undefined")]
+    pub image_max_pixels: Option<u32>,
 }
 
 impl ChatConfig {

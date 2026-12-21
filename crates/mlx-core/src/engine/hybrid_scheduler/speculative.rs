@@ -5,8 +5,8 @@ use engine::dspark_timeline::{self as timeline, Mark};
 use engine::dspark_turn::{
     BatchedSampledRows, BatchedSampledRowsHost, CycleStop, DenseSampledLane, GreedyLane,
     SampledRows, clamp_dspark_cycle, reasoning_tracker_cuts_after_prefix, sampled_rows_take,
-    submit_dense_sampled_lane, submit_greedy_lane, submit_sampled_rows,
-    submit_sampled_rows_batched_group,
+    submit_dense_sampled_lane_with_prompt_len, submit_greedy_lane_with_prompt_len,
+    submit_sampled_rows, submit_sampled_rows_batched_group,
 };
 use engine::penalties::ThinkingCut;
 use engine::scheduler::SpeculativeRowResult;
@@ -1883,10 +1883,11 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         )?;
                         if crate::sampling::is_greedy_temperature(temperature) {
                             let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
-                            submit_greedy_lane(
+                            submit_greedy_lane_with_prompt_len(
                                 &row_1bv,
                                 &item.proposal,
                                 &turn.token_history,
+                                turn.initial_prompt_tokens,
                                 params,
                             )
                             .map(PreparedAccept::Greedy)
@@ -1900,10 +1901,11 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             }
                             let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
                             if let Some(rng) = turn.payload.scheduled_speculation.as_mut() {
-                                submit_dense_sampled_lane(
+                                submit_dense_sampled_lane_with_prompt_len(
                                     &row_1bv,
                                     &item.proposal,
                                     &turn.token_history,
+                                    turn.initial_prompt_tokens,
                                     params,
                                     rng,
                                     item.cut.as_ref(),
@@ -1911,10 +1913,11 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 .map(PreparedAccept::DenseSampled)
                             } else {
                                 let mut fallback_rng = rand::rng();
-                                submit_dense_sampled_lane(
+                                submit_dense_sampled_lane_with_prompt_len(
                                     &row_1bv,
                                     &item.proposal,
                                     &turn.token_history,
+                                    turn.initial_prompt_tokens,
                                     params,
                                     &mut fallback_rng,
                                     item.cut.as_ref(),

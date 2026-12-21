@@ -289,9 +289,9 @@ mod presence_penalty_tests {
 
     #[test]
     fn test_deduplication() {
-        // Token 1 appears 3 times, but presence penalty should only subtract once
-        let logits = MxArray::from_float32(&[1.0f32, 10.0, 3.0], &[3]).unwrap();
-        let tokens = vec![1, 1, 1];
+        // Token 1 appears 3 times, token 3 appears 2 times (unsorted), but presence penalty should only subtract once each
+        let logits = MxArray::from_float32(&[1.0f32, 10.0, 3.0, 7.0], &[4]).unwrap();
+        let tokens = vec![3, 1, 1, 3, 1];
         let penalty = 2.0;
 
         let result = apply_presence_penalty(&logits, &tokens, penalty, None).unwrap();
@@ -301,6 +301,7 @@ mod presence_penalty_tests {
         assert_close(data[0], 1.0, 1e-5); // Unchanged
         assert_close(data[1], 8.0, 1e-5); // 10.0 - 2.0 = 8.0 (subtracted once, not 3x)
         assert_close(data[2], 3.0, 1e-5); // Unchanged
+        assert_close(data[3], 5.0, 1e-5); // 7.0 - 2.0 = 5.0 (subtracted once, not 2x)
     }
 
     #[test]

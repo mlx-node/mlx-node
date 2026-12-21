@@ -31,14 +31,23 @@ export interface DrawRequest {
   prompt: string;
   negativePrompt?: string;
   size?: { width: number; height: number };
+  autoSize?: boolean;
   speed: ImageSpeed;
   seed: number;
+  rewritePrompt?: boolean;
+  targetResolution?: 1024 | 2048;
   /** The pictures of an edit, in order. */
   images: Buffer[];
 }
 
 export type DrawProgress =
-  | { type: 'status'; status: 'waiting' | 'loading' | 'encoding' }
+  | {
+      type: 'status';
+      status: 'waiting' | 'loading' | 'rewriting' | 'encoding';
+      width?: number;
+      height?: number;
+      rewrittenPrompt?: string;
+    }
   | {
       type: 'step';
       step: number;
@@ -53,8 +62,9 @@ export interface DrawnPicture {
   height: number;
   seed: number;
   steps: number;
+  rewrittenPrompt?: string;
   /** The engine's own times; null when it gives none. */
-  timings: { encodeMs: number; denoiseMs: number; decodeMs: number } | null;
+  timings: { encodeMs: number; denoiseMs: number; decodeMs: number; rewriteMs?: number } | null;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -93,11 +103,20 @@ function readStep(event: Record<string, unknown>): DrawProgress | null {
 }
 
 function readPicture(event: Record<string, unknown>): DrawnPicture | null {
-  const { b64_json: png, thumbnail_b64: thumbnail, width, height, seed, steps, timings } = event;
+  const {
+    b64_json: png,
+    thumbnail_b64: thumbnail,
+    width,
+    height,
+    seed,
+    steps,
+    timings,
+    revised_prompt: revised,
+  } = event;
   if (typeof png !== 'string' || png === '') return null;
   if (!isCount(width) || !isCount(height) || !isCount(seed) || !isCount(steps)) return null;
   const times = isRecord(timings) ? timings : {};
-  const { encode_ms: encodeMs, denoise_ms: denoiseMs, decode_ms: decodeMs } = times;
+  const { encode_ms: encodeMs, denoise_ms: denoiseMs, decode_ms: decodeMs, rewrite_ms: rewriteMs } = times;
   return {
     png: Buffer.from(png, 'base64'),
     thumbnail: typeof thumbnail === 'string' && thumbnail !== '' ? Buffer.from(thumbnail, 'base64') : null,
@@ -105,7 +124,11 @@ function readPicture(event: Record<string, unknown>): DrawnPicture | null {
     height,
     seed,
     steps,
-    timings: isTime(encodeMs) && isTime(denoiseMs) && isTime(decodeMs) ? { encodeMs, denoiseMs, decodeMs } : null,
+    ...(typeof revised === 'string' && revised !== '' ? { rewrittenPrompt: revised } : {}),
+    timings:
+      isTime(encodeMs) && isTime(denoiseMs) && isTime(decodeMs)
+        ? { encodeMs, denoiseMs, decodeMs, ...(isTime(rewriteMs) ? { rewriteMs } : {}) }
+        : null,
   };
 }
 
@@ -115,7 +138,13 @@ function bodyPieces(request: DrawRequest): Buffer[] {
     model: request.model,
     prompt: request.prompt,
     ...(request.negativePrompt !== undefined ? { negative_prompt: request.negativePrompt } : {}),
-    ...(request.size !== undefined ? { size: `${request.size.width}x${request.size.height}` } : {}),
+    ...(request.size !== undefined
+      ? { size: `${request.size.width}x${request.size.height}` }
+      : request.autoSize === true
+        ? { size: 'auto' }
+        : {}),
+    ...(request.rewritePrompt !== undefined ? { rewrite_prompt: request.rewritePrompt } : {}),
+    ...(request.targetResolution !== undefined ? { target_resolution: request.targetResolution } : {}),
     speed: request.speed,
     seed: request.seed,
     stream: true,
@@ -176,8 +205,24 @@ export function drawPicture(
       if (event === null) return;
       switch (event.type) {
         case 'image_generation.status':
-          if (event.status === 'waiting' || event.status === 'loading' || event.status === 'encoding') {
-            onProgress({ type: 'status', status: event.status });
+          if (
+            event.status === 'waiting' ||
+            event.status === 'loading' ||
+            event.status === 'rewriting' ||
+            event.status === 'encoding'
+          ) {
+            const width = isCount(event.width) && event.width > 0 ? event.width : undefined;
+            const height = isCount(event.height) && event.height > 0 ? event.height : undefined;
+            const rewrittenPrompt =
+              typeof event.revised_prompt === 'string' && event.revised_prompt !== ''
+                ? event.revised_prompt
+                : undefined;
+            onProgress({
+              type: 'status',
+              status: event.status,
+              ...(width !== undefined && height !== undefined ? { width, height } : {}),
+              ...(rewrittenPrompt !== undefined ? { rewrittenPrompt } : {}),
+            });
           }
           return;
         case 'image_generation.step': {
@@ -299,27 +344,50 @@ function call(
   return attempt(agent !== undefined && method === 'GET');
 }
 
-export interface ResidentImageState {
+export interface ResidentPromptRewriter {
   model: string;
+  task: ImageTask;
+}
+
+export interface ResidentImageState {
+  model: string | null;
   /** Tasks the loaded pipeline actually serves (e.g. `['create']` on projector fallback); null when unreported. */
   tasks: ImageTask[] | null;
   /** Identity stamp of a projector that failed native load during create-only fallback; null otherwise. */
   failedProjector: string | null;
+  /** Resident prompt rewriter currently loaded in memory; null when none or unreported. */
+  promptRewriter: ResidentPromptRewriter | null;
 }
 
-/** The picture model in the engine's memory; null when none is, or the engine does not say. */
+/** The picture model or prompt rewriter in the engine's memory; null when none is, or the engine does not say. */
 export async function residentImageModel(
   endpoint: InferenceEndpoint,
   maxMs: number,
   agent?: Agent,
 ): Promise<ResidentImageState | null> {
-  const resident = (await call(endpoint, 'GET', '/v1/images/state', maxMs, agent))?.resident;
-  if (!isRecord(resident) || typeof resident.model !== 'string') return null;
-  const tasks = Array.isArray(resident.tasks)
-    ? resident.tasks.filter((task): task is ImageTask => task === 'create' || task === 'edit')
-    : null;
-  const failedProjector = typeof resident.failed_projector === 'string' ? resident.failed_projector : null;
-  return { model: resident.model, tasks, failedProjector };
+  const body = await call(endpoint, 'GET', '/v1/images/state', maxMs, agent);
+  if (body === null) return null;
+  const resident = isRecord(body.resident) && typeof body.resident.model === 'string' ? body.resident : null;
+  const rawRewriter = isRecord(body.prompt_rewriter) ? body.prompt_rewriter : null;
+  const promptRewriter: ResidentPromptRewriter | null =
+    rawRewriter !== null &&
+    typeof rawRewriter.model === 'string' &&
+    (rawRewriter.task === 'create' || rawRewriter.task === 'edit')
+      ? { model: rawRewriter.model, task: rawRewriter.task }
+      : null;
+  if (resident === null && promptRewriter === null) return null;
+  const tasks =
+    resident !== null && Array.isArray(resident.tasks)
+      ? resident.tasks.filter((task): task is ImageTask => task === 'create' || task === 'edit')
+      : null;
+  const failedProjector =
+    resident !== null && typeof resident.failed_projector === 'string' ? resident.failed_projector : null;
+  return {
+    model: resident === null ? null : (resident.model as string),
+    tasks,
+    failedProjector,
+    promptRewriter,
+  };
 }
 
 /** Frees the picture model. Null when the engine did not do it in time. */

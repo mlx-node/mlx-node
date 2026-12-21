@@ -36,17 +36,26 @@ function readSource(value: unknown): ImageSourceInput {
 
 function readRunInput(body: unknown): ImageRunInput {
   if (!isRecord(body)) throw ApiError.badRequest('Request body must be a JSON object');
-  const { prompt, sources, size, speed, seed, leaveOut, variationOf } = body;
+  const { prompt, sources, size, autoSize, speed, seed, leaveOut, rewritePrompt, targetResolution, variationOf } = body;
   if (variationOf !== undefined) {
     if (typeof variationOf !== 'string' || variationOf === '')
       throw ApiError.badRequest('variationOf is a picture id.');
-    return { prompt: '', sources: [], speed: 'fast', variationOf };
+    return { prompt: '', sources: [], speed: 'fine', variationOf };
   }
   if (typeof prompt !== 'string') throw ApiError.badRequest('prompt is required');
   if (!Array.isArray(sources)) throw ApiError.badRequest('sources is a list');
   if (speed !== 'fast' && speed !== 'fine') throw ApiError.badRequest('speed is "fast" or "fine"');
   if (seed !== undefined && typeof seed !== 'number') throw ApiError.badRequest('seed is a number');
   if (leaveOut !== undefined && typeof leaveOut !== 'string') throw ApiError.badRequest('leaveOut is a text');
+  if (autoSize !== undefined && typeof autoSize !== 'boolean') {
+    throw ApiError.badRequest('autoSize is true or false');
+  }
+  if (rewritePrompt !== undefined && typeof rewritePrompt !== 'boolean') {
+    throw ApiError.badRequest('rewritePrompt is true or false');
+  }
+  if (targetResolution !== undefined && targetResolution !== 1024 && targetResolution !== 2048) {
+    throw ApiError.badRequest('targetResolution is 1024 or 2048');
+  }
   if (size !== undefined && !(isRecord(size) && typeof size.width === 'number' && typeof size.height === 'number')) {
     throw ApiError.badRequest('size is {"width", "height"}');
   }
@@ -55,8 +64,11 @@ function readRunInput(body: unknown): ImageRunInput {
     sources: sources.map(readSource),
     speed,
     ...(size === undefined ? {} : { size: { width: size.width as number, height: size.height as number } }),
+    ...(autoSize === undefined ? {} : { autoSize }),
     ...(seed === undefined ? {} : { seed }),
     ...(leaveOut === undefined ? {} : { leaveOut }),
+    ...(rewritePrompt === undefined ? {} : { rewritePrompt }),
+    ...(targetResolution === undefined ? {} : { targetResolution }),
   };
 }
 
@@ -110,6 +122,32 @@ export async function handleImagesFolderReveal(ctx: ImagesContext): Promise<unkn
   return reveal(ctx, await service(ctx).folder());
 }
 
+function readDeleteFoldersInput(body: unknown): string[] {
+  if (!isRecord(body) || !Array.isArray(body.folders) || body.folders.length === 0) {
+    throw ApiError.badRequest('folders must be a non-empty list of folder names.');
+  }
+  const folders: string[] = [];
+  for (const item of body.folders) {
+    if (
+      typeof item !== 'string' ||
+      item === '' ||
+      item === '.' ||
+      item.includes('/') ||
+      item.includes('\\') ||
+      item.includes('..') ||
+      item.includes('\0')
+    ) {
+      throw ApiError.badRequest('Each folder must be a single folder name.');
+    }
+    folders.push(item);
+  }
+  return folders;
+}
+
 export function handleImagesUnload(ctx: ImagesContext): Promise<unknown> {
   return service(ctx).unload();
+}
+
+export function handleImagesDeleteFolders(ctx: ImagesContext, req: ApiRequest): Promise<unknown> {
+  return service(ctx).deleteFolders(readDeleteFoldersInput(requireBody(req)));
 }

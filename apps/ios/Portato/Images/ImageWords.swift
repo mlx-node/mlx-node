@@ -16,6 +16,7 @@ enum ImageWords {
     guard let job else { return "Starting" }
     switch job.status {
     case .waiting: return "Waiting"
+    case .rewriting: return isShort ? "Rewriting…" : "Rewriting prompt…"
     case .loading: return isShort ? "Loading" : job.task == .edit ? "Loading the edit model" : "Loading the model"
     case .drawing where job.step == 0: return "Drawing"
     case .drawing: return isShort ? "\(job.step) of \(job.totalSteps)" : "Step \(job.step) of \(job.totalSteps)"

@@ -109,6 +109,12 @@
   transition: background-color var(--duration-fast) var(--ease-standard);
 }
 
+.autoLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
 .shape:hover,
 .same:hover {
   background: var(--row-hover);
@@ -207,6 +213,23 @@
   font-size: 0.75rem;
 }
 
+.linkButton {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.linkButton:hover {
+  opacity: 0.75;
+}
+
 .adjustPanel[data-side] {
   display: grid;
   width: 300px;
@@ -264,6 +287,7 @@
   .same,
   .sizes,
   .speed,
+  .linkButton,
   .input {
     transition: none;
   }

@@ -171,7 +171,9 @@ public final class ImagesStore {
     for job in ended { settle(job, next) }
     leaveGone(before, next)
     let first = next.jobs.first
-    let line = first.map { "\($0.task) \($0.status == .waiting || $0.status == .loading)" } ?? ""
+    let line = first.map {
+      "\($0.task) \($0.status == .waiting || $0.status == .rewriting || $0.status == .loading)"
+    } ?? ""
     if line != self.line { reload() }
     self.line = line
     rest()
@@ -249,7 +251,10 @@ public final class ImagesStore {
     for index in held.indices where held[index].id == first.id { held[index].isStarting = true }
     Task {
       do throws(RemoteError) {
-        let next = try await run(first.choices.body(first.text, sources: [.saved(record.id)] + first.pictures))
+        let rewriterReady = state?.model(.edit).promptRewriterReady ?? false
+        let next = try await run(
+          first.choices.body(
+            first.text, sources: [.saved(record.id)] + first.pictures, promptRewriterReady: rewriterReady))
         sent[next] = Sent(words: words, openId: record.id)
         held.removeAll { $0.id == first.id }
         for index in held.indices where held[index].jobId == record.id { held[index].jobId = next }
@@ -311,12 +316,21 @@ public final class ImagesStore {
   /// Send holds the words for the picture that is drawn.
   public var isHolding: Bool { openRunId != nil }
   public var isLineFull: Bool { (state?.jobs.count ?? 0) >= Self.maxJobs }
+  /// Whether the optional prompt rewriter for the active task is installed on the host.
+  public var isPromptRewriterReady: Bool { state?.model(task).promptRewriterReady ?? false }
+  /// Whether prompt rewriting is active for the next run of the box.
+  public var isRewritingPrompt: Bool { choices.isRewriting(promptRewriterReady: isPromptRewriterReady) }
 
   /// Milliseconds that the run of the box takes, without the load of the model; nil with none to go by.
   public var estimateMs: Double? {
+    guard let timing = state?.timing(task, choices.speed) else { return nil }
     let sources = draft.pictures.count + (openRecord == nil && !isHolding ? 0 : 1)
-    return state?.timing(task, choices.speed)?
-      .estimate(task, choices.speed, size: choices.size(task), sources: sources)
+    let size =
+      choices.isAutoShape(task, promptRewriterReady: isPromptRewriterReady)
+      ? ImageShape.square.size(isLarge: choices.isLarge)
+      : choices.size(task, promptRewriterReady: isPromptRewriterReady)
+    let drawMs = timing.estimate(task, choices.speed, size: size, sources: sources)
+    return drawMs + (isRewritingPrompt ? (timing.rewriteMs ?? 0) : 0)
   }
 
   /// Sends the box. Its words leave at once, and they come back when the host refuses.
@@ -332,10 +346,11 @@ public final class ImagesStore {
     let open = openRecord?.id
     let words = draft.take()
     let sources = (open.map { [.saved($0)] } ?? []) + words.pictures
+    let rewriterReady = state?.model(sources.isEmpty ? .create : .edit).promptRewriterReady ?? false
     draft.isSending = true
     defer { draft.isSending = false }
     do throws(RemoteError) {
-      let id = try await run(choices.body(words.text, sources: sources))
+      let id = try await run(choices.body(words.text, sources: sources, promptRewriterReady: rewriterReady))
       sent[id] = Sent(words: words, openId: open)
       show(id, from: openId)
     } catch {
@@ -420,6 +435,15 @@ public final class ImagesStore {
     reload()
   }
 
+  /// Atomically deletes a downloaded model part folder (e.g. an optional prompt rewriter).
+  /// The host handles the active-job lock, model unload, and safe deletion in one request.
+  public func deletePart(_ part: ImagePart) async throws(RemoteError) {
+    guard state?.canDeletePart(part) == true, let folder = part.folder else { return }
+    _ = try await call("POST", "/api/images/delete-folders", ["folders": .array([.string(folder)])])
+    downloads.forget(part.slug)
+    reload()
+  }
+
   /// Goes to a run that the host took, unless the person went to another page meanwhile. From the gallery, a run that
   /// has to wait stays a tile.
   private func show(_ id: String, from: String?) {
@@ -492,19 +516,34 @@ public final class ImagesStore {
     var stepAt: Date
     var firstStep: Int
     var firstAt: Date
+    var rewritingAt: Date?
     var loadingAt: Date?
   }
 
-  private func tick(_ jobs: [ImageJob], now: Date = .now) {
+  func tick(_ jobs: [ImageJob], now: Date = .now) {
     for job in jobs {
       switch job.status {
       case .waiting: continue
+      case .rewriting:
+        if var clock = clocks[job.id] {
+          if clock.rewritingAt == nil {
+            clock.rewritingAt = now
+            clocks[job.id] = clock
+          }
+        } else {
+          clocks[job.id] = Clock(step: 0, stepAt: now, firstStep: 0, firstAt: now, rewritingAt: now)
+        }
       case .loading:
-        if clocks[job.id] == nil {
+        if var clock = clocks[job.id] {
+          if clock.loadingAt == nil {
+            clock.loadingAt = now
+            clocks[job.id] = clock
+          }
+        } else {
           clocks[job.id] = Clock(step: 0, stepAt: now, firstStep: 0, firstAt: now, loadingAt: now)
         }
       case .drawing, .finishing:
-        guard var clock = clocks[job.id], clock.loadingAt == nil else {
+        guard var clock = clocks[job.id], clock.rewritingAt == nil, clock.loadingAt == nil else {
           clocks[job.id] = Clock(step: job.step, stepAt: now, firstStep: job.step, firstAt: now)
           continue
         }
@@ -515,13 +554,28 @@ public final class ImagesStore {
     }
   }
 
-  /// How far a run is, from 0 to 1: the load of the model while it loads, then the drawing. Between two steps it moves
-  /// by the pace of the steps before.
+  /// Seconds spent in the current `.rewriting` or `.loading` phase; nil for other phases.
+  public func phaseElapsed(_ job: ImageJob, now: Date = .now) -> TimeInterval? {
+    guard let clock = clocks[job.id] else { return nil }
+    switch job.status {
+    case .rewriting: return clock.rewritingAt.map { max(0, now.timeIntervalSince($0)) }
+    case .loading: return clock.loadingAt.map { max(0, now.timeIntervalSince($0)) }
+    case .waiting, .drawing, .finishing: return nil
+    }
+  }
+
+  /// How far a run is, from 0 to 1: prompt rewriting, then the load of the model, then the drawing.
+  /// Between two steps it moves by the pace of the steps before.
   public func progress(_ job: ImageJob, now: Date = .now) -> Double {
     guard let clock = clocks[job.id] else { return 0 }
     switch job.status {
     case .waiting: return 0
-    case .loading: return 1 - exp(-now.timeIntervalSince(clock.firstAt) / 24)
+    case .rewriting:
+      guard let start = clock.rewritingAt else { return 0 }
+      return 1 - exp(-max(0, now.timeIntervalSince(start)) / 22)
+    case .loading:
+      guard let start = clock.loadingAt else { return 0 }
+      return 1 - exp(-max(0, now.timeIntervalSince(start)) / 24)
     case .finishing: return 1
     case .drawing:
       guard job.totalSteps > 0 else { return 0 }

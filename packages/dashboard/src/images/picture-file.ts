@@ -97,10 +97,13 @@ function readWebp(bytes: Buffer): PictureInfo | null {
   }
 }
 
-/** The size the engine gives an edit with no size: the shape of its last source, about 1 megapixel, sides of 32. */
-export function editSize(last: { width: number; height: number }): { width: number; height: number } {
+/** The size the engine gives an edit with no size: the shape of its last source, around `targetSide^2` pixels, sides of 32. */
+export function editSize(
+  last: { width: number; height: number },
+  targetSide = 1024,
+): { width: number; height: number } {
   const ratio = last.width / last.height;
-  const width = Math.sqrt(1024 * 1024 * ratio);
-  const side = (length: number): number => Math.max(32, Math.round(length / 32) * 32);
+  const width = Math.sqrt(targetSide * targetSide * ratio);
+  const side = (length: number): number => Math.min(4096, Math.max(32, Math.round(length / 32) * 32));
   return { width: side(width), height: side(width / ratio) };
 }

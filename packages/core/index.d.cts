@@ -2507,7 +2507,11 @@ export declare class Qwen35Model {
    * supplies the complete image history so both fresh and leased-session
    * preflights account for every image in template order.
    */
-  expandedPromptTokenCount(promptTokens: Uint32Array, messages: Array<ChatMessage>): Promise<number>;
+  expandedPromptTokenCount(
+    promptTokens: Uint32Array,
+    messages: Array<ChatMessage>,
+    imageMaxPixels?: number | undefined | null,
+  ): Promise<number>;
   /**
    * Load a pretrained model from a directory.
    *
@@ -2709,7 +2713,11 @@ export declare class Qwen35MoeModel {
    * Exact, non-mutating Qwen image-placeholder expansion count for a fully
    * rendered prompt and complete message history.
    */
-  expandedPromptTokenCount(promptTokens: Uint32Array, messages: Array<ChatMessage>): Promise<number>;
+  expandedPromptTokenCount(
+    promptTokens: Uint32Array,
+    messages: Array<ChatMessage>,
+    imageMaxPixels?: number | undefined | null,
+  ): Promise<number>;
   /**
    * Load a pretrained model from a directory, or a `.gguf` file.
    *
@@ -4238,6 +4246,17 @@ export interface ChatConfig {
    * `cache_control` block ends or multi-block leading user message splits).
    */
   prefixBreakpointHints?: PrefixBreakpointHint[] | undefined;
+  /**
+   * Ordering policy for structured multimodal content parts handed to the
+   * checkpoint chat template (`"textThenMedia"` default, or `"imagesThenText"`
+   * to place image placeholders ahead of user text).
+   */
+  multimodalContentOrder?: 'textThenMedia' | 'imagesThenText' | undefined;
+  /**
+   * Optional per-request max-pixel cap for Qwen3.5-VL image preprocessing
+   * (clamped to `[min_pixels, processor.max_pixels]` when positive).
+   */
+  imageMaxPixels?: number | undefined;
 }
 
 /** Chat message with tool calling support */
@@ -7520,6 +7539,18 @@ export interface Qwen35LoadOptions {
    * `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
    */
   cacheDir?: string;
+  /**
+   * Explicit vision projector GGUF path (`mmproj-*.gguf` or `*.mmproj-*.gguf`)
+   * for a native Qwen3.5 GGUF load. When set, validates and loads this exact
+   * projector instead of auto-discovering siblings in the model directory.
+   */
+  mmprojPath?: string | undefined;
+  /**
+   * Skip loading vision weights (both GGUF `mmproj` sibling discovery and
+   * safetensors vision encoder weights), forcing a text-only load.
+   * Rejects a conflicting `mmprojPath` when set to `true`.
+   */
+  disableVision?: boolean | undefined;
 }
 
 /**

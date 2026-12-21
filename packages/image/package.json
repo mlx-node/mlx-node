@@ -29,6 +29,11 @@
       "@mlx-node/source": "./src/catalog.ts",
       "types": "./dist/catalog.d.ts",
       "import": "./dist/catalog.js"
+    },
+    "./prompt-rewrite": {
+      "@mlx-node/source": "./src/prompt-rewrite.ts",
+      "types": "./dist/prompt-rewrite.d.ts",
+      "import": "./dist/prompt-rewrite.js"
     }
   },
   "scripts": {

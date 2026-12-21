@@ -1660,22 +1660,16 @@ fn apply_presence_penalty_impl(
         return Ok(logits.clone());
     }
 
-    let ctx = match prepare_penalty_context(logits, tokens, context_size.unwrap_or(20))? {
+    let mut ctx = match prepare_penalty_context(logits, tokens, context_size.unwrap_or(20))? {
         Some(ctx) => ctx,
         None => return Ok(logits.clone()),
     };
 
-    // Deduplicate tokens — presence is binary (one or five occurrences = same penalty)
-    let unique: Vec<u32> = {
-        let mut seen = std::collections::HashSet::new();
-        ctx.valid_tokens
-            .iter()
-            .filter(|id| seen.insert(**id))
-            .copied()
-            .collect()
-    };
+    // Deduplicate tokens in place — presence is binary (one or five occurrences = same penalty)
+    ctx.valid_tokens.sort_unstable();
+    ctx.valid_tokens.dedup();
 
-    let indices = ctx.make_indices(&unique)?;
+    let indices = ctx.make_indices(&ctx.valid_tokens)?;
     let gathered = logits.take_along_axis(&indices, ctx.last_axis)?;
     let penalized = gathered.sub_scalar(penalty)?;
 

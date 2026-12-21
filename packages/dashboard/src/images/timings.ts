@@ -29,11 +29,13 @@ export interface RunShape {
 }
 
 type Samples = Record<ImageTask, Record<ImageSpeed, Sample[]>>;
+type RewriteSamples = Record<ImageTask, number[]>;
 
 const TASKS = ['create', 'edit'] as const;
 const SPEEDS = ['fast', 'fine'] as const;
 
 const emptySamples = (): Samples => ({ create: { fast: [], fine: [] }, edit: { fast: [], fine: [] } });
+const emptyRewriteSamples = (): RewriteSamples => ({ create: [], edit: [] });
 
 const units = (run: RunShape): number => run.steps * ((run.width * run.height) / 1_000_000 + run.sources);
 
@@ -56,22 +58,38 @@ function readSamples(value: unknown): Sample[] {
   return samples.slice(-KEEP_RUNS);
 }
 
+function readTimes(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const times: number[] = [];
+  for (const item of value as unknown[]) {
+    if (isTime(item)) times.push(item);
+  }
+  return times.slice(-KEEP_RUNS);
+}
+
 export class ImageTimings {
   private samples = emptySamples();
+  private rewrite = emptyRewriteSamples();
 
   async load(path: string): Promise<void> {
-    let stored: Partial<Record<ImageTask, Partial<Record<ImageSpeed, unknown>>>>;
+    let stored: Partial<
+      Record<ImageTask, Partial<Record<ImageSpeed, unknown>>> & {
+        rewrite?: Partial<Record<ImageTask, unknown>>;
+      }
+    >;
     try {
       stored = (JSON.parse(await readFile(path, 'utf8')) ?? {}) as typeof stored;
     } catch {
       return;
     }
-    for (const task of TASKS)
+    for (const task of TASKS) {
       for (const speed of SPEEDS) this.samples[task][speed] = readSamples(stored[task]?.[speed]);
+      this.rewrite[task] = readTimes(stored.rewrite?.[task]);
+    }
   }
 
   toJson(): string {
-    return JSON.stringify(this.samples);
+    return JSON.stringify({ ...this.samples, rewrite: this.rewrite });
   }
 
   add(run: RunShape, measured: { encodeMs: number; denoiseMs: number; decodeMs: number }): void {
@@ -79,6 +97,17 @@ export class ImageTimings {
     if (amount <= 0) return;
     const sample = { fixedMs: measured.encodeMs + measured.decodeMs, unitMs: measured.denoiseMs / amount };
     this.samples[run.task][run.speed] = [...this.samples[run.task][run.speed], sample].slice(-KEEP_RUNS);
+  }
+
+  addRewrite(task: ImageTask, rewriteMs: number): void {
+    if (!isTime(rewriteMs)) return;
+    this.rewrite[task] = [...this.rewrite[task], rewriteMs].slice(-KEEP_RUNS);
+  }
+
+  estimateRewrite(task: ImageTask): number | null {
+    const samples = this.rewrite[task];
+    if (samples.length === 0) return null;
+    return Math.round(median(samples));
   }
 
   /** The time `run` takes, its source pictures counted; null with no earlier run of its task and speed. */
@@ -92,7 +121,12 @@ export class ImageTimings {
     const of = (task: ImageTask, speed: ImageSpeed): ImageTiming | null => {
       const numbers = this.numbers(task, speed);
       if (numbers === null) return null;
-      return { fixedMs: numbers.fixedMs, msPerMegapixelStep: numbers.unitMs * (task === 'edit' ? 2 : 1) };
+      const rewriteMs = this.estimateRewrite(task);
+      return {
+        fixedMs: numbers.fixedMs,
+        msPerMegapixelStep: numbers.unitMs * (task === 'edit' ? 2 : 1),
+        ...(rewriteMs === null ? {} : { rewriteMs }),
+      };
     };
     return {
       create: { fast: of('create', 'fast'), fine: of('create', 'fine') },

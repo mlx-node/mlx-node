@@ -3869,9 +3869,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 row_io_wait,
             ));
         };
-        let logits = match engine::penalties::apply_all_penalties(
+        let logits = match engine::penalties::apply_all_penalties_with_prompt_len(
             logits,
             &turn.token_history,
+            turn.initial_prompt_tokens,
             &turn.payload.params,
         )
         .and_then(|logits| {
@@ -4041,9 +4042,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             MxArray::from_int32(&[forced as i32], &[1])?
         } else {
             turn.payload.profiler.begin("rep_penalty");
-            logits = engine::penalties::apply_all_penalties(
+            logits = engine::penalties::apply_all_penalties_with_prompt_len(
                 logits,
                 &turn.token_history,
+                turn.initial_prompt_tokens,
                 &turn.payload.params,
             )?;
             logits = engine::penalties::apply_suppressed_open_token(

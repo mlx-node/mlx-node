@@ -4,7 +4,7 @@ import { useEffect, useState, type ReactElement } from 'react';
 
 import { fill } from '../../lib/chat-strings';
 import { tookText } from '../../lib/images/families';
-import { drawnFor, drawnShare, loadingFor } from '../../lib/images/store';
+import { drawnFor, drawnShare, loadingFor, rewritingFor } from '../../lib/images/store';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImageJob } from '../../lib/images/types';
 import styles from './drawing.module.css';
@@ -13,6 +13,8 @@ const TICK_MS = 100;
 const RING = 2 * Math.PI * 6;
 /** A model load takes 16 to 43 s. The ring nears its end at this pace and never reaches it. */
 const LOAD_PACE_MS = 24_000;
+/** Prompt rewriting (including PE model load on first run) takes ~10 to 35 s. The ring nears its end at this pace and never reaches it. */
+const REWRITE_PACE_MS = 22_000;
 
 /** The time now, again every 100 ms while `on` and the page is visible. */
 function useNow(on: boolean): number {
@@ -43,6 +45,8 @@ export function runLabel(job: ImageJob): string {
       return words.waiting;
     case 'loading':
       return words.loading[job.task];
+    case 'rewriting':
+      return words.rewriting;
     case 'finishing':
       return words.finishing;
     case 'drawing':
@@ -80,11 +84,18 @@ export function RunPill({ job, short = false, live = false }: RunPillProps): Rea
     );
   }
   const loadFor = loadingFor(job, now);
-  const share = loadFor === null ? drawnShare(job, now) : 1 - Math.exp(-loadFor / LOAD_PACE_MS);
-  const drawn = drawnFor(job.id, now);
-  const time =
+  const rewriteFor = rewritingFor(job, now);
+  const share =
     loadFor !== null
-      ? `${Math.floor(loadFor / 1000)} s`
+      ? 1 - Math.exp(-loadFor / LOAD_PACE_MS)
+      : rewriteFor !== null
+        ? 1 - Math.exp(-rewriteFor / REWRITE_PACE_MS)
+        : drawnShare(job, now);
+  const drawn = drawnFor(job.id, now);
+  const waitMs = loadFor ?? rewriteFor;
+  const time =
+    waitMs !== null
+      ? `${Math.floor(waitMs / 1000)} s`
       : drawn === null
         ? ''
         : drawn < 60_000

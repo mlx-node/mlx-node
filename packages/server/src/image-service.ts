@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import type { QwenImageResult, QwenImageStep } from '@mlx-node/image';
+import type { QwenImageResult, QwenImageStep, RewritePromptResult } from '@mlx-node/image';
 import {
   IMAGE_STEPS,
   MAX_EDIT_IMAGES,
@@ -10,11 +10,13 @@ import {
   type ImageSpeed,
   type ImageTask,
 } from '@mlx-node/image/catalog';
+import { calculateDimensions, resolveRewriteSize } from '@mlx-node/image/prompt-rewrite';
 
 import { decodeBase64Strict } from './base64.js';
 import { modelNotFoundText } from './errors.js';
 import type { PublicModelEntry } from './handler.js';
 import type { IdleSweeper } from './idle-sweeper.js';
+import { readImageDimensions } from './image-dimensions.js';
 import { ImageQueueFullError, type ImageRunControl, imageSupportsTask, imageTasksOf } from './image-registry.js';
 import type { ModelWorkCoordinator } from './model-work-coordinator.js';
 import type { ModelRegistry } from './registry.js';
@@ -44,18 +46,35 @@ interface ImageRequest {
   negativePrompt?: string;
   width?: number;
   height?: number;
+  autoSize: boolean;
   seed?: number;
   speed: ImageSpeed;
   stream: boolean;
+  rewritePrompt?: boolean;
+  targetResolution?: 1024 | 2048;
   images: Buffer[];
 }
 
-interface Dependencies {
+export interface ImageRewriteRequest {
+  model: ImageModelName;
+  task: ImageTask;
+  prompt: string;
+  images: Buffer[];
+  signal: AbortSignal;
+}
+
+export interface ImageServiceOptions {
   registry: ModelRegistry;
   coordinator: ModelWorkCoordinator;
   idleSweeper?: IdleSweeper | null;
   /** Loads `name` at `speed`, in the writer slot. Absent = this server has no image models. */
   resolveImageModel?: (name: ImageModelName, speed: ImageSpeed) => Promise<void>;
+  /** Whether prompt rewriter weights are installed for `(name, task)`. */
+  hasPromptRewriter?: (name: ImageModelName, task: ImageTask) => boolean;
+  /** Loads the prompt rewriter for `(name, task)` into `registry.images`, in the writer slot. */
+  resolvePromptRewriter?: (name: ImageModelName, task: ImageTask) => Promise<void>;
+  /** Optional direct prompt rewriter hook (primarily for unit tests or custom integrations). */
+  rewritePrompt?: (request: ImageRewriteRequest) => Promise<RewritePromptResult>;
   listModels?: () => PublicModelEntry[];
 }
 
@@ -85,14 +104,20 @@ export function parseImageBody(body: unknown, task: ImageTask): ImageRequest {
   if (body.speed !== undefined && body.speed !== 'fast' && body.speed !== 'fine')
     return bad('"speed" must be "fast" or "fine"');
   if (body.stream !== undefined && typeof body.stream !== 'boolean') return bad('"stream" must be true or false');
+  if (body.rewrite_prompt !== undefined && typeof body.rewrite_prompt !== 'boolean')
+    return bad('"rewrite_prompt" must be true or false');
+  if (body.target_resolution !== undefined && body.target_resolution !== 1024 && body.target_resolution !== 2048)
+    return bad('"target_resolution" must be 1024 or 2048');
   if (
     body.seed !== undefined &&
     (typeof body.seed !== 'number' || !Number.isSafeInteger(body.seed) || Object.is(body.seed, -0) || body.seed < 0)
   )
     return bad('"seed" must be a whole number from 0');
-  const size = body.size === undefined ? undefined : parseImageSize(typeof body.size === 'string' ? body.size : '');
-  if (body.size !== undefined && size === undefined)
-    return bad(`"size" must be "<width>x<height>", each side a multiple of 32 from 32 to ${MAX_SIDE}`);
+  const autoSize = body.size === 'auto';
+  const size =
+    body.size === undefined || autoSize ? undefined : parseImageSize(typeof body.size === 'string' ? body.size : '');
+  if (body.size !== undefined && !autoSize && size === undefined)
+    return bad(`"size" must be "auto" or "<width>x<height>", each side a multiple of 32 from 32 to ${MAX_SIDE}`);
   const images: Buffer[] = [];
   if (task === 'create') {
     if (body.images !== undefined) return bad('"images" needs /v1/images/edits');
@@ -120,14 +145,24 @@ export function parseImageBody(body: unknown, task: ImageTask): ImageRequest {
     prompt: body.prompt,
     ...(typeof body.negative_prompt === 'string' ? { negativePrompt: body.negative_prompt } : {}),
     ...size,
+    autoSize,
     ...(typeof body.seed === 'number' ? { seed: body.seed } : {}),
-    speed: body.speed ?? 'fast',
+    speed: body.speed ?? 'fine',
     stream: body.stream === true,
+    ...(typeof body.rewrite_prompt === 'boolean' ? { rewritePrompt: body.rewrite_prompt } : {}),
+    ...(body.target_resolution === 1024 || body.target_resolution === 2048
+      ? { targetResolution: body.target_resolution }
+      : {}),
     images,
   };
 }
 
 const textOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+const isAbortError = (error: unknown): boolean =>
+  (error instanceof ImageError && error.code === 'cancelled') ||
+  (error instanceof Error && error.name === 'AbortError') ||
+  (error as { code?: unknown } | null)?.code === 'ABORT_ERR';
 
 const isGpuOutOfMemory = (error: unknown): boolean => {
   const text = textOf(error).toLowerCase();
@@ -143,9 +178,12 @@ function imageError(error: unknown): ImageError {
   return new ImageError('image_generation_failed', textOf(error), 500);
 }
 
-/** What a run tells its caller while it waits, loads and draws. */
+/** What a run tells its caller while it waits, loads, rewrites and draws. */
 interface Progress {
-  status: (status: 'waiting' | 'loading' | 'encoding') => void;
+  status: (
+    status: 'waiting' | 'loading' | 'rewriting' | 'encoding',
+    meta?: { width?: number; height?: number; revisedPrompt?: string },
+  ) => void;
   step?: (step: QwenImageStep) => void;
 }
 
@@ -169,9 +207,12 @@ interface Finished {
   speed: ImageSpeed;
   model: string;
   loadMs: number;
+  revisedPrompt?: string;
+  rewriteMs?: number;
 }
 
-const timingsOf = ({ result, loadMs }: Finished) => ({
+const timingsOf = ({ result, loadMs, rewriteMs }: Finished) => ({
+  ...(rewriteMs !== undefined ? { rewrite_ms: Math.round(rewriteMs) } : {}),
   load_ms: Math.round(loadMs),
   encode_ms: Math.round(result.encodeMs),
   denoise_ms: Math.round(result.denoiseMs),
@@ -181,12 +222,12 @@ const timingsOf = ({ result, loadMs }: Finished) => ({
 /** `/v1/images/*`: one picture at a time, with its steps as server-sent events. */
 export class ImageService {
   private readonly active = new Map<AbortController, Promise<void>>();
-  /** Pipelines that load now. One goes on to its end after its run was stopped. */
+  /** Pipelines or prompt rewriters that load now. One goes on to its end after its run was stopped. */
   private loads = 0;
   private closing = false;
   private closePromise?: Promise<void>;
 
-  constructor(private readonly deps: Dependencies) {}
+  constructor(private readonly deps: ImageServiceOptions) {}
 
   async handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     const task = path === '/v1/images/generations' ? 'create' : path === '/v1/images/edits' ? 'edit' : undefined;
@@ -217,7 +258,7 @@ export class ImageService {
 
   private state() {
     const { images } = this.deps.registry;
-    const { resident } = images;
+    const { resident, promptRewriter } = images;
     return {
       resident:
         resident === null
@@ -228,6 +269,13 @@ export class ImageService {
               speed: resident.speed,
               ...(resident.failedProjector !== undefined ? { failed_projector: resident.failedProjector } : {}),
             },
+      prompt_rewriter:
+        promptRewriter === null
+          ? null
+          : {
+              model: promptRewriter.model,
+              task: promptRewriter.task,
+            },
       running: images.pending > 0,
       waiting: images.queueDepth,
     };
@@ -236,12 +284,14 @@ export class ImageService {
   private async unload(res: ServerResponse): Promise<void> {
     const { registry, coordinator } = this.deps;
     const unloaded: string[] = [];
-    if (registry.images.resident !== null || this.loads > 0)
+    if (registry.images.resident !== null || registry.images.promptRewriter !== null || this.loads > 0)
       await coordinator.withWeightRelease(async () => {
         const name = registry.images.resident?.name;
-        if (name === undefined) return;
+        const rewriter = registry.images.promptRewriter;
+        if (name === undefined && rewriter === null) return;
         await registry.images.disposeAll();
-        unloaded.push(name);
+        if (name !== undefined) unloaded.push(name);
+        else if (rewriter !== null) unloaded.push(rewriter.model);
       });
     this.json(res, { unloaded });
   }
@@ -263,6 +313,7 @@ export class ImageService {
         const limit = task === 'edit' ? MAX_EDIT_BODY_BYTES : MAX_CREATE_BODY_BYTES;
         const request = parseImageBody(await readJson(req, signal, limit), task);
         const name = this.admit(request.model, task);
+        const shouldRewrite = this.shouldRewrite(name, task, request.rewritePrompt);
         Object.assign(record, { model: name, speed: request.speed, sources: request.images.length });
         const place = this.deps.registry.images.enter();
         this.deps.idleSweeper?.beginRequest();
@@ -274,8 +325,14 @@ export class ImageService {
             beginSSE(res);
             streaming = true;
           }
-          const finished = await this.run(name, task, request, place, signal, {
-            status: (status) => send('image_generation.status', { status }),
+          const finished = await this.run(name, task, request, shouldRewrite, place, signal, {
+            status: (status, meta) =>
+              send('image_generation.status', {
+                status,
+                ...(meta?.width !== undefined ? { width: meta.width } : {}),
+                ...(meta?.height !== undefined ? { height: meta.height } : {}),
+                ...(meta?.revisedPrompt !== undefined ? { revised_prompt: meta.revisedPrompt } : {}),
+              }),
             ...(streaming
               ? {
                   step: ({ step, total, preview, previewWidth, previewHeight }) =>
@@ -343,10 +400,117 @@ export class ImageService {
     return name as ImageModelName;
   }
 
+  private shouldRewrite(name: ImageModelName, task: ImageTask, requested: boolean | undefined): boolean {
+    if (requested === false) return false;
+    const { registry, hasPromptRewriter, resolvePromptRewriter, rewritePrompt } = this.deps;
+    const hasSeam =
+      rewritePrompt !== undefined ||
+      resolvePromptRewriter !== undefined ||
+      registry.images.holdsPromptRewriter(name, task);
+    const installed = hasPromptRewriter !== undefined ? hasPromptRewriter(name, task) : hasSeam;
+    if (requested === true) {
+      if (!hasSeam || !installed) {
+        throw new ImageError(
+          'prompt_rewriter_unavailable',
+          'Prompt rewriter weights are not installed for this task.',
+          400,
+        );
+      }
+      return true;
+    }
+    return hasSeam && installed;
+  }
+
+  private async runPromptRewrite(
+    name: ImageModelName,
+    task: ImageTask,
+    request: ImageRequest,
+    signal: AbortSignal,
+    progress: Progress,
+  ): Promise<RewritePromptResult> {
+    const { registry, coordinator, resolvePromptRewriter, rewritePrompt } = this.deps;
+    signal.throwIfAborted();
+    progress.status('rewriting');
+    if (rewritePrompt !== undefined) {
+      const result = await rewritePrompt({
+        model: name,
+        task,
+        prompt: request.prompt,
+        images: request.images,
+        signal,
+      });
+      signal.throwIfAborted();
+      return result;
+    }
+    let disposeAfterRewrite = false;
+    try {
+      for (let loads = 0; ; loads += 1) {
+        if (resolvePromptRewriter !== undefined) {
+          if (loads === MAX_LOADS_PER_RUN)
+            throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
+          try {
+            await coordinator.withModelLoad(
+              async () => {
+                this.loads += 1;
+                try {
+                  await resolvePromptRewriter(name, task);
+                } finally {
+                  this.loads -= 1;
+                }
+              },
+              `${name} prompt rewriter`,
+              signal,
+            );
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error instanceof ImageError || isGpuOutOfMemory(error)) throw error;
+            throw new ImageError('model_load_failed', textOf(error), 500);
+          }
+        } else if (!registry.images.holdsPromptRewriter(name, task)) {
+          throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
+        }
+        try {
+          const outcome = await coordinator.withInference(async () => {
+            signal.throwIfAborted();
+            const resident = registry.images.getPromptRewriter(task);
+            if (resident === null || resident.model !== name) return undefined;
+            disposeAfterRewrite = !resident.coResident;
+            return await resident.rewriter.rewrite({
+              prompt: request.prompt,
+              ...(task === 'edit' ? { images: request.images } : {}),
+              signal,
+            });
+          }, signal);
+          if (outcome !== undefined) {
+            signal.throwIfAborted();
+            return outcome;
+          }
+        } catch (error) {
+          if (!signal.aborted && isGpuOutOfMemory(error))
+            await coordinator.withWeightRelease(() => registry.images.disposeAll());
+          throw error;
+        }
+      }
+    } finally {
+      const resident = registry.images.promptRewriter;
+      if (
+        resident !== null &&
+        !resident.coResident &&
+        (disposeAfterRewrite || (resident.model === name && resident.task === task))
+      ) {
+        await coordinator.withModelLoad(
+          () => registry.images.disposePromptRewriter(),
+          `${name} prompt rewriter unload`,
+        );
+      }
+    }
+  }
+
   private async run(
     name: ImageModelName,
     task: ImageTask,
     request: ImageRequest,
+    shouldRewrite: boolean,
     place: { waits: boolean; turn(signal: AbortSignal): Promise<void> },
     signal: AbortSignal,
     progress: Progress,
@@ -355,12 +519,75 @@ export class ImageService {
     const { speed } = request;
     if (place.waits) progress.status('waiting');
     await place.turn(signal);
+
+    let effectivePrompt = request.prompt;
+    let width = request.width;
+    let height = request.height;
+    const editSourceDimensions =
+      task === 'edit' && request.autoSize
+        ? request.images.map((buf) => readImageDimensions(buf) ?? { width: 0, height: 0 })
+        : undefined;
+    if (request.autoSize) {
+      const fallbackResolution = request.targetResolution ?? 1024;
+      if (task === 'create') {
+        width = fallbackResolution;
+        height = fallbackResolution;
+      } else if (editSourceDimensions !== undefined) {
+        const lastSource = editSourceDimensions.at(-1);
+        if (lastSource !== undefined && lastSource.width > 0 && lastSource.height > 0) {
+          const fallback = calculateDimensions(
+            fallbackResolution * fallbackResolution,
+            lastSource.width / lastSource.height,
+          );
+          width = fallback.width;
+          height = fallback.height;
+        }
+      }
+    }
+    let revisedPrompt: string | undefined;
+    let rewriteMs: number | undefined;
+
+    if (shouldRewrite) {
+      const autoRewrite = request.rewritePrompt === undefined;
+      try {
+        const rewrite = await this.runPromptRewrite(name, task, request, signal, progress);
+        signal.throwIfAborted();
+        if (!rewrite.parseOk || rewrite.rewrittenPrompt.trim() === '') {
+          throw new ImageError(
+            'prompt_rewrite_failed',
+            'Prompt rewriter did not return a valid structured prompt.',
+            500,
+          );
+        }
+        effectivePrompt = rewrite.rewrittenPrompt;
+        revisedPrompt = rewrite.rewrittenPrompt;
+        rewriteMs = rewrite.durationMs;
+        if (request.autoSize) {
+          const resolvedSize = resolveRewriteSize({
+            whRatio: rewrite.whRatio,
+            ratioFollow: rewrite.ratioFollow,
+            ...(editSourceDimensions !== undefined ? { sourceDimensions: editSourceDimensions } : {}),
+            targetResolution: request.targetResolution ?? 1024,
+          });
+          if (resolvedSize !== undefined) {
+            width = resolvedSize.width;
+            height = resolvedSize.height;
+          }
+        }
+      } catch (error) {
+        if (!autoRewrite || signal.aborted || isAbortError(error)) throw error;
+        console.warn(
+          `[server] automatic prompt rewrite failed for ${name} (${task}); falling back to raw prompt:`,
+          error,
+        );
+      }
+    }
+
     const started = performance.now();
     for (let loads = 0; ; loads += 1) {
       if (!registry.images.holds(name, speed, task)) {
         if (loads === MAX_LOADS_PER_RUN || resolveImageModel === undefined)
           throw new ImageError('model_unavailable', 'Another model took the memory. Try again.', 503);
-        progress.status('waiting');
         try {
           await coordinator.withModelLoad(
             async () => {
@@ -392,13 +619,17 @@ export class ImageService {
               'model_capability_mismatch',
               task === 'edit' ? 'This model makes pictures from words only' : 'This model needs a picture to change',
             );
-          progress.status('encoding');
+          const encodingMeta = {
+            ...(width !== undefined && height !== undefined ? { width, height } : {}),
+            ...(revisedPrompt !== undefined ? { revisedPrompt } : {}),
+          };
+          progress.status('encoding', Object.keys(encodingMeta).length > 0 ? encodingMeta : undefined);
           const hasNegative = request.negativePrompt !== undefined && request.negativePrompt.trim() !== '';
           const options = {
-            prompt: request.prompt,
+            prompt: effectivePrompt,
             steps: IMAGE_STEPS[task][speed],
             ...(hasNegative ? { negativePrompt: request.negativePrompt, trueCfgScale: 4.0 } : {}),
-            ...(request.width === undefined ? {} : { width: request.width, height: request.height! }),
+            ...(width === undefined ? {} : { width, height: height! }),
             ...(request.seed === undefined ? {} : { seed: request.seed }),
           };
           // Omit `onStep` for non-streaming requests so the native pipeline skips per-step VAE preview decodes.
@@ -409,7 +640,15 @@ export class ImageService {
             ? await resident.pipeline.edit({ ...options, images: request.images }, control)
             : await resident.pipeline.generate(options, control);
         }, signal);
-        if (result !== undefined) return { result, speed, model: name, loadMs };
+        if (result !== undefined)
+          return {
+            result,
+            speed,
+            model: name,
+            loadMs,
+            ...(revisedPrompt !== undefined ? { revisedPrompt } : {}),
+            ...(rewriteMs !== undefined ? { rewriteMs } : {}),
+          };
       } catch (error) {
         // A command that ran out of memory leaves arrays the next run cannot trust.
         if (!signal.aborted && isGpuOutOfMemory(error))
@@ -420,7 +659,7 @@ export class ImageService {
   }
 
   private finish(res: ServerResponse, finished: Finished, streaming: boolean): void {
-    const { result, speed, model } = finished;
+    const { result, speed, model, revisedPrompt } = finished;
     const about = {
       width: result.width,
       height: result.height,
@@ -428,11 +667,13 @@ export class ImageService {
       steps: result.steps,
       speed,
       model,
+      ...(revisedPrompt !== undefined ? { revised_prompt: revisedPrompt } : {}),
       timings: timingsOf(finished),
     };
     const image = {
       b64_json: result.png.toString('base64'),
       thumbnail_b64: result.thumbnail.toString('base64'),
+      ...(revisedPrompt !== undefined ? { revised_prompt: revisedPrompt } : {}),
     };
     if (streaming) {
       if (res.destroyed) return;
@@ -441,7 +682,7 @@ export class ImageService {
     } else this.json(res, { created: Math.floor(Date.now() / 1000), data: [image], ...about });
   }
 
-  /** Stops every run and waits for it; then frees the pipeline. */
+  /** Stops every run and waits for it; then frees the pipeline and any resident prompt rewriter. */
   close(): Promise<void> {
     this.closing = true;
     return (this.closePromise ??= (async () => {
@@ -449,7 +690,7 @@ export class ImageService {
         controller.abort(new ImageError('server_shutdown', 'The engine stops', 503));
       await Promise.allSettled(this.active.values());
       const { registry, coordinator } = this.deps;
-      if (registry.images.resident !== null)
+      if (registry.images.resident !== null || registry.images.promptRewriter !== null)
         await coordinator.withModelLoad(() => registry.images.disposeAll(), 'image shutdown');
     })());
   }

@@ -73,31 +73,72 @@ public final class ImageDraft {
   }
 }
 
+/// The shape of a change: keep the picture's shape, let the prompt rewriter pick it, or fix an aspect ratio.
+public enum EditShape: Sendable, Hashable {
+  case same
+  case auto
+  case fixed(ImageShape)
+}
+
 /// The choices of the box. They stay from one picture to the next.
 public struct ImageChoices: Sendable, Equatable {
-  public var shape = ImageShape.square
-  /// The shape of a change; nil keeps the shape of the picture.
-  public var editShape: ImageShape?
+  /// The shape of a new picture; nil lets the prompt rewriter pick the aspect ratio (Auto) when active,
+  /// and falls back to square otherwise.
+  public var shape: ImageShape? = nil
+  /// The shape of a change; `.same` keeps the shape of the picture, `.auto` lets the prompt rewriter pick it when active.
+  public var editShape: EditShape = .same
   public var isLarge = false
-  public var speed = ImageSpeed.fast
+  public var speed = ImageSpeed.fine
   /// Nil is a new one each time.
   public var seed: Int?
   /// Words for what the picture must not show.
   public var leaveOut = ""
+  /// Rewrite the prompt with the prompt rewriter before drawing, when installed on the host.
+  public var rewritePrompt = true
 
   public init() {}
 
-  /// Nil keeps the shape of the last picture.
-  public func size(_ task: ImageTask) -> ImageSize? {
-    (task == .edit ? editShape : shape)?.size(isLarge: isLarge)
+  /// Whether prompt rewriting will run for the given host availability.
+  public func isRewriting(promptRewriterReady: Bool) -> Bool {
+    promptRewriterReady && rewritePrompt
   }
 
-  func body(_ text: String, sources: [DraftPicture]) -> JSON {
+  /// Whether Auto aspect ratio applies for `task` with the given host availability.
+  public func isAutoShape(_ task: ImageTask, promptRewriterReady: Bool) -> Bool {
+    guard isRewriting(promptRewriterReady: promptRewriterReady) else { return false }
+    return switch task {
+    case .create: shape == nil
+    case .edit: editShape == .auto
+    }
+  }
+
+  /// Nil keeps the shape of the last picture (for edit) or lets the prompt rewriter pick it (Auto).
+  public func size(_ task: ImageTask, promptRewriterReady: Bool = false) -> ImageSize? {
+    if task == .edit {
+      switch editShape {
+      case .same, .auto: return nil
+      case .fixed(let shape): return shape.size(isLarge: isLarge)
+      }
+    }
+    if isAutoShape(.create, promptRewriterReady: promptRewriterReady) { return nil }
+    return (shape ?? .square).size(isLarge: isLarge)
+  }
+
+  func body(_ text: String, sources: [DraftPicture], promptRewriterReady: Bool = false) -> JSON {
+    let task: ImageTask = sources.isEmpty ? .create : .edit
     var body: [String: JSON] = [
       "prompt": .string(text.trimmingCharacters(in: .whitespacesAndNewlines)),
       "sources": .array(sources.map(\.json)), "speed": .string(speed.rawValue),
     ]
-    if let size = size(sources.isEmpty ? .create : .edit) { body["size"] = size.json }
+    if isAutoShape(task, promptRewriterReady: promptRewriterReady) {
+      body["autoSize"] = .bool(true)
+      body["targetResolution"] = .number(isLarge ? 2_048 : 1_024)
+    } else if let size = size(task, promptRewriterReady: promptRewriterReady) {
+      body["size"] = size.json
+    }
+    if !rewritePrompt {
+      body["rewritePrompt"] = .bool(false)
+    }
     if let seed { body["seed"] = .number(Double(seed)) }
     let leaveOut = leaveOut.trimmingCharacters(in: .whitespacesAndNewlines)
     if !leaveOut.isEmpty { body["leaveOut"] = .string(leaveOut) }

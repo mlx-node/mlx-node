@@ -6,13 +6,14 @@ import SwiftUI
 struct ImageBar: View {
   let session: HostSession
   var problem: String?
+  var onOpenModels: (() -> Void)?
   @State private var readProblem: String?
 
   var body: some View {
     VStack(spacing: 8) {
       if let text = problem ?? readProblem { ProblemLine(text: text).padding(.horizontal, 12) }
       ImageNotice(session: session)
-      ImageBox(session: session, problem: $readProblem)
+      ImageBox(session: session, problem: $readProblem, onOpenModels: onOpenModels)
     }
     .padding(.horizontal, 12)
     .padding(.top, 8)
@@ -171,10 +172,12 @@ extension View {
 private struct ImageBox: View {
   let session: HostSession
   @Binding var problem: String?
+  var onOpenModels: (() -> Void)?
   @State private var picked: [PhotosPickerItem] = []
   @State private var isPicking = false
   @State private var isImporting = false
   @State private var isAdjusting = false
+  @State private var openModelsAfterAdjust = false
   @State private var stopping: String?
   @State private var sent = 0
   @AppStorage(ImageLicenseMemory.key) private var seenLicenses = ""
@@ -215,6 +218,7 @@ private struct ImageBox: View {
         PillButton(text: shape, icon: typeSize.isAccessibilitySize ? nil : "aspectratio") { isAdjusting = true }
           .accessibilityLabel("Shape: \(shape)")
         PillButton(text: speed) { isAdjusting = true }.accessibilityLabel("Speed: \(speed)")
+        if images.isPromptRewriterReady { rewritePill }
         Spacer(minLength: 0)
         sendButton
       }
@@ -237,7 +241,17 @@ private struct ImageBox: View {
       guard case .success(let urls) = result else { return problem = "The pictures could not be read." }
       add(urls.map { url in { await Self.read(url) } })
     }
-    .sheet(isPresented: $isAdjusting) { ImageOptions(session: session) }
+    .sheet(
+      isPresented: $isAdjusting,
+      onDismiss: {
+        if openModelsAfterAdjust {
+          openModelsAfterAdjust = false
+          onOpenModels?()
+        }
+      }
+    ) {
+      ImageOptions(session: session, onOpenModels: onOpenModels == nil ? nil : { openModelsAfterAdjust = true })
+    }
     .onChange(of: picked) { _, items in
       guard !items.isEmpty else { return }
       picked = []
@@ -251,8 +265,35 @@ private struct ImageBox: View {
   }
 
   private var shape: String {
-    guard images.task == .edit else { return images.choices.shape.id }
-    return images.choices.editShape?.id ?? "Same"
+    if images.choices.isAutoShape(images.task, promptRewriterReady: images.isPromptRewriterReady) { return "Auto" }
+    if images.task == .edit {
+      if case .fixed(let shape) = images.choices.editShape { return shape.id }
+      return "Same"
+    }
+    return (images.choices.shape ?? .square).id
+  }
+
+  private var rewritePill: some View {
+    let isOn = images.choices.rewritePrompt
+    return Button {
+      images.choices.rewritePrompt.toggle()
+    } label: {
+      Image(systemName: "sparkles")
+        .font(.ui(.footnote, .medium))
+        .foregroundStyle(isOn ? Tone.success.ink : Theme.secondary)
+        .frame(width: 34, height: 34)
+        .background(isOn ? Tone.success.fill : .clear, in: .circle)
+        .overlay { if !isOn { Circle().strokeBorder(Theme.border, lineWidth: 1) } }
+        .frame(minHeight: 44)
+        .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Rewrite prompt")
+    .accessibilityValue(isOn ? "On" : "Off")
+    .accessibilityHint("Toggles automatic prompt rewriting")
+    .accessibilityAddTraits(isOn ? .isSelected : [])
+    .motion(Motion.snappy, value: isOn)
+    .sensoryFeedback(.selection, trigger: isOn)
   }
 
   private var speed: String {

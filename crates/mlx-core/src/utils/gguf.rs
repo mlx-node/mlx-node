@@ -10287,6 +10287,24 @@ pub(crate) fn is_qwen3vl_mmproj_gguf(gguf: &GgufFile, expected_dim: Option<u64>)
 /// corrupt higher-tier file never blocks a valid fallback or text-only load.
 /// Among valid candidates, prefers `BF16 > F16 > F32` by filename tier, and
 /// fails closed on same-tier ties.
+/// Return whether a filename matches a Qwen3-VL / Qwen3.5 mmproj companion
+/// (`mmproj-*.gguf` or `*.mmproj-*.gguf`, case-insensitive).
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn is_qwen3vl_mmproj_filename(name: &str) -> bool {
+    is_qwen3vl_mmproj_filename_impl(name)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn is_qwen3vl_mmproj_filename(name: &str) -> bool {
+    is_qwen3vl_mmproj_filename_impl(name)
+}
+
+fn is_qwen3vl_mmproj_filename_impl(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("mmproj-") || lower.contains(".mmproj-")) && lower.ends_with(".gguf")
+}
+
 pub(crate) fn discover_qwen3vl_mmproj_in_dir_with<F>(
     dir: &Path,
     expected_dim: Option<u64>,
@@ -10300,8 +10318,7 @@ where
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let lower = name.to_ascii_lowercase();
-        if path.is_file() && lower.starts_with("mmproj-") && lower.ends_with(".gguf") {
+        if path.is_file() && is_qwen3vl_mmproj_filename(&name) {
             let canonical = match path.canonicalize() {
                 Ok(p) => p,
                 Err(error) => {
@@ -10399,7 +10416,8 @@ where
     }
 }
 
-/// Discover a matching Qwen3-VL `mmproj-*.gguf` vision projector inside `dir`.
+/// Discover a matching Qwen3-VL `mmproj-*.gguf` or `*.mmproj-*.gguf` vision
+/// projector inside `dir`.
 ///
 /// Unreadable, truncated, quantized, split, DeepStack, or mismatched-`projection_dim`
 /// candidates are ignored. Among valid candidates, prefers `BF16 > F16 > F32`
@@ -10415,19 +10433,81 @@ pub(crate) fn discover_qwen3vl_mmproj_in_dir(
     )
 }
 
-/// Opportunistically pick a Qwen3.5 `mmproj-*.gguf` sitting beside `input`.
-/// Prism-Hadamard sources remain text-only, mismatched projector widths are
-/// ignored, ambiguous ties at the same dtype tier fail closed, and plain
-/// text-only directories degrade cleanly to `None`.
-fn qwen35_native_mmproj(input: &Path) -> Result<Option<PathBuf>> {
+/// Pick a Qwen3.5 `mmproj-*.gguf` vision projector for `input`.
+/// When `disable_vision` is `true`, skips sibling auto-discovery and returns
+/// `Ok(None)` (rejecting a conflicting `explicit_mmproj`).
+/// When `explicit_mmproj` is `Some(path)`, validates and returns that exact
+/// projector instead of scanning sibling files. Otherwise opportunistically
+/// scans the parent directory: Prism-Hadamard sources remain text-only,
+/// mismatched projector widths are ignored, ambiguous ties at the same dtype
+/// tier fail closed, and plain text-only directories degrade cleanly to `None`.
+fn qwen35_native_mmproj(
+    input: &Path,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
+) -> Result<Option<PathBuf>> {
+    if disable_vision {
+        if explicit_mmproj.is_some() {
+            return Err(Error::from_reason(
+                "Qwen3.5: cannot set both disableVision=true and mmprojPath",
+            ));
+        }
+        return Ok(None);
+    }
     let main_gguf = parse_gguf(input)?;
     if prism_hadamard_config(&main_gguf)?.is_some() {
+        if explicit_mmproj.is_some() {
+            return Err(Error::from_reason(
+                "prism.hadamard sources are text-only and cannot be paired with a companion GGUF",
+            ));
+        }
         return Ok(None);
     }
     let backbone_embedding_length = main_gguf
         .metadata
         .get("qwen35.embedding_length")
         .and_then(|value| value.as_u64());
+    if let Some(explicit_path) = explicit_mmproj {
+        if !explicit_path.is_file() {
+            return Err(Error::from_reason(format!(
+                "Qwen3.5 mmproj '{}' does not exist or is not a file",
+                explicit_path.display()
+            )));
+        }
+        let canonical = explicit_path.canonicalize().map_err(|error| {
+            Error::from_reason(format!(
+                "Failed to resolve Qwen3.5 mmproj '{}': {error}",
+                explicit_path.display()
+            ))
+        })?;
+        let file_len = fs::metadata(&canonical)
+            .map_err(|error| {
+                Error::from_reason(format!(
+                    "Failed to stat Qwen3.5 mmproj '{}': {error}",
+                    canonical.display()
+                ))
+            })?
+            .len();
+        let parsed = parse_gguf(&canonical).map_err(|error| {
+            Error::from_reason(format!(
+                "Failed to parse Qwen3.5 mmproj '{}': {}",
+                canonical.display(),
+                error.reason
+            ))
+        })?;
+        if !is_qwen3vl_mmproj_gguf(&parsed, backbone_embedding_length) {
+            let dim_clause = backbone_embedding_length
+                .map(|dim| format!(", projection_dim={dim}"))
+                .unwrap_or_default();
+            return Err(Error::from_reason(format!(
+                "Invalid Qwen3.5 mmproj '{}': expected an unsplit float Qwen3-VL vision projector \
+                 (architecture=clip, projector_type=qwen3vl_merger, non-DeepStack{dim_clause})",
+                canonical.display()
+            )));
+        }
+        super::gguf_source::check_tensor_bounds(&parsed, file_len, &canonical)?;
+        return Ok(Some(canonical));
+    }
     let parent = input.parent().unwrap_or(Path::new("."));
     discover_qwen3vl_mmproj_in_dir(parent, backbone_embedding_length, "Qwen3.5")
 }
@@ -10437,32 +10517,67 @@ fn qwen35_native_mmproj(input: &Path) -> Result<Option<PathBuf>> {
 /// Muse-Glimmer DFlash draft, Qwen3.5 mmproj, Inkling2 vision projector).
 /// Returns the canonical main parts: every part of a split qwen35 / qwen35moe
 /// GGUF, one file otherwise.
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) fn native_gguf_preflight(
-    input: &Path,
-    family: NativeGgufFamily,
-) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family)
-}
-
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn native_gguf_preflight(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family)
+    native_gguf_preflight_impl(input, family, None, false)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
+pub(crate) fn native_gguf_preflight_with_mmproj(
+    input: &Path,
+    family: NativeGgufFamily,
+    explicit_mmproj: Option<&Path>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    native_gguf_preflight_impl(input, family, explicit_mmproj, false)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn native_gguf_preflight_with_mmproj(
+    input: &Path,
+    family: NativeGgufFamily,
+    explicit_mmproj: Option<&Path>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    native_gguf_preflight_impl(input, family, explicit_mmproj, false)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn native_gguf_preflight_with_vision_options(
+    input: &Path,
+    family: NativeGgufFamily,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    native_gguf_preflight_impl(input, family, explicit_mmproj, disable_vision)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn native_gguf_preflight_with_vision_options(
+    input: &Path,
+    family: NativeGgufFamily,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    native_gguf_preflight_impl(input, family, explicit_mmproj, disable_vision)
 }
 
 fn native_gguf_preflight_impl(
     input: &Path,
     family: NativeGgufFamily,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
     use super::gguf_source::{merge_split_headers, resolve_main_parts};
     match family {
         NativeGgufFamily::Qwen35 => {
             let parts = resolve_main_parts(input)?;
-            let mmproj = qwen35_native_mmproj(&parts[0])?;
+            let mmproj = qwen35_native_mmproj(&parts[0], explicit_mmproj, disable_vision)?;
             Ok((parts, mmproj))
         }
         NativeGgufFamily::Qwen3 | NativeGgufFamily::Qwen35Moe | NativeGgufFamily::Qwen3Moe => {
@@ -10521,40 +10636,60 @@ pub(crate) async fn prepare_gguf_assets(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    let root = native_gguf_cache_root()?;
-    prepare_gguf_assets_in(input, family, &root).await
+    prepare_gguf_assets_with_vision_options(input, family, None, false).await
 }
 
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) async fn prepare_gguf_assets_in(
+pub(crate) async fn prepare_gguf_assets_with_vision_options(
     input: &Path,
     family: NativeGgufFamily,
-    cache_root: &Path,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_in_impl(input, family, cache_root).await
+    let root = native_gguf_cache_root()?;
+    prepare_gguf_assets_in_with_vision_options(
+        input,
+        family,
+        &root,
+        explicit_mmproj,
+        disable_vision,
+    )
+    .await
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub async fn prepare_gguf_assets_in(
     input: &Path,
     family: NativeGgufFamily,
     cache_root: &Path,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_in_impl(input, family, cache_root).await
+    prepare_gguf_assets_in_impl(input, family, cache_root, None, false).await
+}
+
+pub(crate) async fn prepare_gguf_assets_in_with_vision_options(
+    input: &Path,
+    family: NativeGgufFamily,
+    cache_root: &Path,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_in_impl(input, family, cache_root, explicit_mmproj, disable_vision).await
 }
 
 async fn prepare_gguf_assets_in_impl(
     input: &Path,
     family: NativeGgufFamily,
     cache_root: &Path,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
     use crate::engine::checkpoint_source::{
         GgufCheckpoint, native_import_plans, open_gguf_main, open_gguf_source,
         write_gguf_source_json,
     };
 
-    let (parts, companion) = native_gguf_preflight(input, family)?;
+    let (parts, companion) =
+        native_gguf_preflight_with_vision_options(input, family, explicit_mmproj, disable_vision)?;
     let cache_root = initialize_native_gguf_cache_root(cache_root).map_err(|error| {
         Error::from_reason(format!(
             "Failed to create native GGUF cache root '{}': {error}",
@@ -10701,7 +10836,7 @@ async fn prepare_gguf_assets_in_impl(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-    } else if family == NativeGgufFamily::Qwen35 {
+    } else if family == NativeGgufFamily::Qwen35 && companion.is_none() {
         asset_digest.clone()
     } else {
         Sha256::digest(format!("{asset_digest}:{layout}:{companion_digest}"))

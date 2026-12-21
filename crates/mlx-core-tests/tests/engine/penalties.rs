@@ -1002,4 +1002,185 @@ mod tests {
         let oob = mask_suppressed_token(&logits_1d, 99).unwrap();
         assert_eq!(oob.to_float32().unwrap().as_ref(), &[1.0, 9.0, 2.5, -1.0]);
     }
+
+    #[test]
+    fn presence_and_frequency_penalties_exclude_prompt_while_repetition_covers_full_history() {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::penalties::{
+            apply_all_penalties, apply_all_penalties_with_prompt_len,
+        };
+        use mlx_core::engine::types::ChatConfig;
+
+        let base_logits = [2.0f32, 4.0, 6.0, 8.0, 10.0];
+        let prompt = [0u32, 1, 1];
+        let generated = [2u32, 3, 2];
+        let mut full_history = prompt.to_vec();
+        full_history.extend_from_slice(&generated);
+
+        // 1. Presence + frequency only (repetition_penalty = 1.0):
+        //    At prefill (`prompt_len == prompt.len()`, zero generated tokens), logits are untouched.
+        let pf_params = extract_chat_params(&ChatConfig {
+            presence_penalty: Some(1.5),
+            frequency_penalty: Some(0.5),
+            presence_context_size: Some(64),
+            frequency_context_size: Some(64),
+            ..Default::default()
+        });
+        let prefill_out = apply_all_penalties_with_prompt_len(
+            MxArray::from_float32(&base_logits, &[5]).unwrap(),
+            &prompt,
+            prompt.len(),
+            &pf_params,
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        assert_eq!(
+            prefill_out.as_ref(),
+            &base_logits,
+            "prefill must not apply presence or frequency penalty to prompt tokens"
+        );
+
+        //    During decode (`prompt_len = 3`), prompt tokens 0 & 1 are untouched;
+        //    generated token 2 (count=2) loses 1.5 + 2*0.5 = 2.5;
+        //    generated token 3 (count=1) loses 1.5 + 1*0.5 = 2.0;
+        //    unseen token 4 is untouched.
+        let decode_out = apply_all_penalties_with_prompt_len(
+            MxArray::from_float32(&base_logits, &[5]).unwrap(),
+            &full_history,
+            prompt.len(),
+            &pf_params,
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        let expected_decode = [2.0f32, 4.0, 6.0 - 2.5, 8.0 - 2.0, 10.0];
+        for (i, (&got, &want)) in decode_out.iter().zip(&expected_decode).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "token {i}: got {got}, expected {want}"
+            );
+        }
+
+        // 2. Legacy `apply_all_penalties` delegates with `prompt_len = 0` and still
+        //    penalizes every token in the slice (including index 0 and 1).
+        let legacy_out = apply_all_penalties(
+            MxArray::from_float32(&base_logits, &[5]).unwrap(),
+            &full_history,
+            &pf_params,
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        assert!(
+            (legacy_out[0] - (2.0 - 2.0)).abs() < 1e-5,
+            "legacy apply_all_penalties should still penalize token 0"
+        );
+        assert!(
+            (legacy_out[1] - (4.0 - 2.5)).abs() < 1e-5,
+            "legacy apply_all_penalties should still penalize token 1"
+        );
+
+        // 3. Repetition penalty STILL covers prompt tokens AND generated tokens,
+        //    while presence/frequency still skip prompt tokens.
+        let combined_params = extract_chat_params(&ChatConfig {
+            repetition_penalty: Some(2.0),
+            presence_penalty: Some(1.0),
+            frequency_penalty: Some(0.25),
+            repetition_context_size: Some(64),
+            presence_context_size: Some(64),
+            frequency_context_size: Some(64),
+            ..Default::default()
+        });
+        let combined_out = apply_all_penalties_with_prompt_len(
+            MxArray::from_float32(&base_logits, &[5]).unwrap(),
+            &full_history,
+            prompt.len(),
+            &combined_params,
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        // Positive logits divided by repetition_penalty (2.0) for all history tokens (0,1,2,3);
+        // then presence (1.0) + frequency (0.25 * count) subtracted ONLY for generated (2,3).
+        let expected_combined = [
+            2.0 / 2.0,
+            4.0 / 2.0,
+            6.0 / 2.0 - 1.0 - 2.0 * 0.25,
+            8.0 / 2.0 - 1.0 - 1.0 * 0.25,
+            10.0,
+        ];
+        for (i, (&got, &want)) in combined_out.iter().zip(&expected_combined).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "combined token {i}: got {got}, expected {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefill_to_decode_boundary_excludes_prompt_only_token_and_penalizes_generated_token() {
+        use mlx_core::engine::extract_chat_params;
+        use mlx_core::engine::penalties::apply_all_penalties_with_prompt_len;
+        use mlx_core::engine::types::ChatConfig;
+
+        let base_logits = [3.0f32, 5.0, 7.0, 9.0];
+        let prompt_only_token = 0u32;
+        let prompt = [prompt_only_token, 1u32];
+        let prompt_tokens = prompt.len();
+
+        let params = extract_chat_params(&ChatConfig {
+            presence_penalty: Some(1.5),
+            frequency_penalty: Some(0.5),
+            presence_context_size: Some(64),
+            frequency_context_size: Some(64),
+            ..Default::default()
+        });
+
+        let mut token_history = prompt.to_vec();
+        let mut generated_tokens: Vec<u32> = Vec::new();
+
+        // Step 0 (prefill first-token sampling): `prompt_len = token_history.len()`.
+        let step0_out = apply_all_penalties_with_prompt_len(
+            MxArray::from_float32(&base_logits, &[4]).unwrap(),
+            &token_history,
+            token_history.len(),
+            &params,
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        assert_eq!(
+            step0_out.as_ref(),
+            &base_logits,
+            "step 0 (prefill) must not penalize prompt-only token {prompt_only_token}"
+        );
+
+        // Model emits token `2` (distinct from prompt-only token `0`), entering decode step 1.
+        let generated_token = 2u32;
+        generated_tokens.push(generated_token);
+        token_history.push(generated_token);
+
+        let step1_prompt_len = token_history.len().saturating_sub(generated_tokens.len());
+        assert_eq!(step1_prompt_len, prompt_tokens);
+
+        // Step 1 (decode): prompt-only token `0` remains unpenalized, while generated token `2`
+        // receives presence (1.5) + frequency (1 * 0.5) = 2.0.
+        let step1_out = apply_all_penalties_with_prompt_len(
+            MxArray::from_float32(&base_logits, &[4]).unwrap(),
+            &token_history,
+            step1_prompt_len,
+            &params,
+        )
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        let expected_step1 = [3.0f32, 5.0, 7.0 - 2.0, 9.0];
+        for (i, (&got, &want)) in step1_out.iter().zip(&expected_step1).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "step 1 token {i}: got {got}, expected {want}"
+            );
+        }
+    }
 }

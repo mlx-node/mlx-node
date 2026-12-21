@@ -184,6 +184,8 @@ fn chat_config(max_new_tokens: i32, enable_mtp: bool) -> ChatConfig {
         mtp_depth: Some(4),
         mtp_adaptive_depth: Some(false),
         prefix_breakpoint_hints: None,
+        multimodal_content_order: None,
+        image_max_pixels: None,
     }
 }
 

@@ -1726,3 +1726,71 @@ fn promoted_ssd_checkpoint_relabels_on_disk_for_already_landed_and_in_flight_wri
 
     Ok(())
 }
+
+#[test]
+fn explicit_heads_filter_keeps_pre_image_head_and_rejects_image_or_later() {
+    use mlx_core::models::qwen3_5::dflash2_turn::filter_explicit_heads;
+
+    let block = 16u32;
+    let prompt_replay = 256u32;
+
+    // Image begins in block 5 (tokens 80..96); blocks 0..5 (tokens 0..80) are pure text.
+    let mut extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 16];
+    extra_keys[5] = vec![1, 2, 3];
+    extra_keys[6] = vec![1, 2, 3];
+
+    // Pre-image heads (64 = blocks 0..4, 80 = blocks 0..5) are kept;
+    // heads covering block 5 (96) or later (112, 160) are rejected.
+    assert_eq!(
+        filter_explicit_heads(&[64, 80, 96, 112, 160], block, prompt_replay, &extra_keys),
+        vec![64, 80],
+        "filter must keep pre-image heads covering only empty extra_keys blocks and reject image/post-image heads"
+    );
+
+    // An unaligned raw breakpoint at 85 (e.g. system prompt ending at token 85
+    // right before an image starting at token 86 in block 5) floors to 80,
+    // which covers only pure-text blocks 0..5 and is kept.
+    assert_eq!(
+        filter_explicit_heads(&[85], block, prompt_replay, &extra_keys),
+        vec![80],
+        "floored pre-image head at first_media_block * block covers only blocks 0..first_media_block"
+    );
+
+    // An unaligned raw breakpoint at 96..111 floors to 96 (covering image block 5) -> rejected.
+    assert_eq!(
+        filter_explicit_heads(&[96, 100, 111], block, prompt_replay, &extra_keys),
+        Vec::<u32>::new(),
+        "any head covering the first image block or later must be rejected"
+    );
+
+    // Image in block 0 -> every head is rejected.
+    let mut img_block0: Vec<Vec<u64>> = vec![Vec::new(); 8];
+    img_block0[0] = vec![42];
+    assert_eq!(
+        filter_explicit_heads(&[16, 32, 64], block, prompt_replay, &img_block0),
+        Vec::<u32>::new(),
+        "image in block 0 must reject all explicit heads"
+    );
+
+    // Pure-text lineage (empty extra_keys or all-empty per-block vecs) keeps all heads <= prompt_replay.
+    assert_eq!(
+        filter_explicit_heads(&[64, 192, 256, 272], block, prompt_replay, &[]),
+        vec![64, 192, 256],
+        "pure-text lineage keeps all aligned heads in (0, prompt_replay]"
+    );
+    let all_empty = vec![Vec::new(); 16];
+    assert_eq!(
+        filter_explicit_heads(&[64, 192, 256, 272], block, prompt_replay, &all_empty),
+        vec![64, 192, 256],
+        "all-empty extra_keys behaves identically to empty slice"
+    );
+
+    // `prompt_replay` still caps heads even when the first media block sits past `prompt_replay`.
+    let mut late_image: Vec<Vec<u64>> = vec![Vec::new(); 20];
+    late_image[18] = vec![99];
+    assert_eq!(
+        filter_explicit_heads(&[80, 256, 272], block, prompt_replay, &late_image),
+        vec![80, 256],
+        "prompt_replay cap must still apply when media starts past prompt_replay"
+    );
+}

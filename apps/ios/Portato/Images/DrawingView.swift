@@ -96,14 +96,26 @@ struct RunPill: View {
   var isShort = false
 
   var body: some View {
-    HStack(spacing: 8) {
+    Group {
       if let job, job.status != .waiting {
-        TimelineView(.animation(minimumInterval: 0.1)) { context in ring(images.progress(job, now: context.date)) }
+        TimelineView(.animation(minimumInterval: 0.1)) { context in
+          HStack(spacing: 8) {
+            ring(images.progress(job, now: context.date))
+            Text(ImageWords.status(job, isShort: isShort)).font(.ui(.caption, .medium)).monospacedDigit().lineLimit(1)
+              .contentTransition(.numericText())
+            if !isShort, let elapsed = images.phaseElapsed(job, now: context.date) {
+              Text("\(Int(elapsed)) s")
+                .font(.ui(.caption)).monospacedDigit().foregroundStyle(Theme.secondary).lineLimit(1)
+                .contentTransition(.numericText())
+            }
+          }
+        }
       } else {
-        Image(systemName: "clock").font(.ui(.caption))
+        HStack(spacing: 8) {
+          Image(systemName: "clock").font(.ui(.caption))
+          Text(ImageWords.status(job, isShort: isShort)).font(.ui(.caption, .medium)).monospacedDigit().lineLimit(1)
+        }
       }
-      Text(ImageWords.status(job, isShort: isShort)).font(.ui(.caption, .medium)).monospacedDigit().lineLimit(1)
-        .contentTransition(.numericText())
     }
     .foregroundStyle(Theme.foreground)
     .padding(.leading, 8)

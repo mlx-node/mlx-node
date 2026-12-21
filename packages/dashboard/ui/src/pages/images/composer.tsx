@@ -1,4 +1,4 @@
-import { ArrowUp, Info, ImagePlus, Plus, X } from 'lucide-react';
+import { ArrowUp, Info, ImagePlus, Plus, Sparkles, X } from 'lucide-react';
 import {
   useEffect,
   useLayoutEffect,
@@ -12,7 +12,7 @@ import {
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
 import { fill } from '../../lib/chat-strings';
-import type { PartDownloads } from '../../lib/images/downloads';
+import { optionalParts, partsProgress, type PartDownloads } from '../../lib/images/downloads';
 import { imageModelLicense } from '../../lib/images/families';
 import { useImageFile } from '../../lib/images/files';
 import { IMAGES } from '../../lib/images/strings';
@@ -20,16 +20,20 @@ import type { ImageFailure, ImageJob, ImagesState } from '../../lib/images/types
 import { useKept } from '../system-one/kept-state';
 import { AdjustChoice, estimateText, ShapeChoice, SpeedChoice } from './choices';
 import {
+  dismissRewriterHint,
   EngineNotice,
   FailureNotice,
   LicenseComposerNotice,
   ModelNotice,
   Notice,
+  RewriterHintNotice,
   StoppedNotice,
+  useRewriterHintDismissed,
 } from './composer-notice';
 import styles from './composer.module.css';
 import {
   addPictures,
+  AUTO_SHAPE,
   choicesCell,
   composerRequestCell,
   dismissStopped,
@@ -37,6 +41,7 @@ import {
   draftsCell,
   drawAgain,
   drawWhenReadyCell,
+  effectiveRewritePrompt,
   heldCell,
   holdDraft,
   MAX_RUNS,
@@ -118,6 +123,8 @@ export interface ImageComposerProps {
   failure: ImageFailure | null;
   /** A new run: `jobId` draws or waits. */
   onRun: (jobId: string) => void;
+  /** Opens the Picture models drawer. */
+  onModels?: () => void;
 }
 
 /** The prompt box. Words alone make a picture; with a picture in the box they change it. */
@@ -139,7 +146,12 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
   const count = before + draft.pictures.length;
   const editing = count > 0;
   const task = editing ? 'edit' : 'create';
-  const size = wantedSize(choices, editing);
+  const promptRewriterReady = state.models[task].promptRewriterReady === true;
+  const rewriteActive = effectiveRewritePrompt(choices, promptRewriterReady);
+  const size = wantedSize(choices, editing, rewriteActive);
+  const isAutoShape = rewriteActive && (editing ? choices.editShape : choices.shape) === AUTO_SHAPE;
+  const estimateSize =
+    size ?? (isAutoShape ? { width: choices.large ? 2048 : 1024, height: choices.large ? 2048 : 1024 } : null);
   const hasWords = draft.text.trim() !== '';
   // Changes can also wait for a run of a device that is not connected now.
   const waiting = held.filter((change) => state.jobs.some((job) => job.id === change.afterJobId));
@@ -155,7 +167,14 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
         : state.models.edit.name;
   const license = imageModelLicense(activeModelName);
   const licenseSeen = useImageLicenseSeen(license?.url ?? null);
-  const estimate = estimateText(choices.speed, count, state.timings, size);
+  const rewriterHintDismissed = useRewriterHintDismissed();
+  const rewriterParts = optionalParts(state);
+  const anyRewriterInstalled =
+    state.models.create.promptRewriterReady === true ||
+    state.models.edit.promptRewriterReady === true ||
+    rewriterParts.some((part) => part.present);
+  const rewriterDownloading = rewriterParts.length > 0 && partsProgress(rewriterParts, downloads).active;
+  const estimate = estimateText(choices.speed, count, state.timings, estimateSize, rewriteActive);
   const canSend = hasWords && !full && modelReady && (follows !== null || state.engineRunning);
   const canStop = !hasWords && draft.pictures.length === 0 && stops !== null;
 
@@ -257,16 +276,28 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
     );
   };
 
+  const showsLicenseNotice = !showsModelNotice && anyModelReady && license !== null && !licenseSeen;
+  const showsRewriterHint =
+    notice === null &&
+    !showsLicenseNotice &&
+    anyModelReady &&
+    rewriterParts.length > 0 &&
+    !anyRewriterInstalled &&
+    !rewriterDownloading &&
+    !rewriterHintDismissed &&
+    props.onModels !== undefined;
+
   return (
     <div className={styles.box} data-over={over ? '' : undefined}>
       {notice}
-      {!showsModelNotice && anyModelReady && license !== null && !licenseSeen ? (
+      {showsLicenseNotice ? (
         <LicenseComposerNotice
           model={activeModelName}
           license={license}
           onDismiss={() => markImageLicenseSeen(license.url)}
         />
       ) : null}
+      {showsRewriterHint ? <RewriterHintNotice onModels={props.onModels!} onDismiss={dismissRewriterHint} /> : null}
       <div className={styles.row} data-tall={openId !== null || follows !== null ? '' : undefined}>
         {shown !== null ? (
           <SavedThumb
@@ -307,7 +338,8 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
           editing={editing}
           timings={state.timings}
           pictures={count}
-          size={size}
+          size={estimateSize}
+          rewriteActive={rewriteActive}
         />
         <SpeedChoice
           choices={choices}
@@ -315,12 +347,29 @@ export function ImageComposer(props: ImageComposerProps): ReactElement {
           editing={editing}
           timings={state.timings}
           pictures={count}
-          size={size}
+          size={estimateSize}
+          rewriteActive={rewriteActive}
         />
+        {promptRewriterReady ? (
+          <Tooltip content={W.rewritePromptNote}>
+            <button
+              type="button"
+              className={styles.rewriteChip}
+              aria-pressed={choices.rewritePrompt}
+              aria-label={`${W.rewritePrompt}: ${choices.rewritePrompt ? W.rewritePromptOn : W.rewritePromptOff}`}
+              onClick={() => setChoices((prev) => ({ ...prev, rewritePrompt: !prev.rewritePrompt }))}
+            >
+              <Sparkles size={12} strokeWidth={1.75} aria-hidden="true" />
+              <span>{W.rewriteShort}</span>
+            </button>
+          </Tooltip>
+        ) : null}
         <AdjustChoice
           choices={choices}
           onChange={(patch) => setChoices((prev) => ({ ...prev, ...patch }))}
           lastSeed={props.openSeed}
+          promptRewriterReady={promptRewriterReady}
+          onModels={props.onModels}
         />
         <span className={styles.estimate}>
           {estimate === '' || (state.jobs.length > 0 && !hasWords)

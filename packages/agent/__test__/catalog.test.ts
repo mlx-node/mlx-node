@@ -26,6 +26,7 @@ import {
   catalogTargetForSlug,
   catalogTargets,
   catalogUpdateRepos,
+  IMAGE_PART_CATALOG,
   MODEL_CATALOG,
   visibleCatalog,
   visibleSystemOneCatalog,
@@ -1142,25 +1143,38 @@ describe('download targets', () => {
 describe('the files of the picture models', () => {
   const parts = catalogPartTargets('darwin');
 
-  it('pins each part: its folder, repository, files, size and tasks', () => {
+  it('pins each part: its folder, repository, files, assetsRepo, size, tasks and optional flag', () => {
     expect(
-      parts.map(({ kind, slug, repo, part }) => [kind, slug, repo, part.files, part.sizeBytes, part.tasks]),
+      parts.map(({ kind, slug, repo, part }) => [
+        kind,
+        slug,
+        repo,
+        part.files,
+        part.assetsRepo,
+        part.sizeBytes,
+        part.tasks,
+        part.optional,
+      ]),
     ).toEqual([
       [
         'part',
         'qwen-image-2.1-gguf',
         'unsloth/Qwen-Image-2.1-GGUF',
         ['qwen-image-2.1-Q8_0.gguf'],
+        undefined,
         7_640_860_384,
         ['create', 'edit'],
+        undefined,
       ],
       [
         'part',
         'qwen3-vl-8b-instruct-gguf',
         'unsloth/Qwen3-VL-8B-Instruct-GGUF',
         ['Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf', 'mmproj-BF16.gguf'],
+        undefined,
         5_148_699_488 + 1_162_569_280,
         ['create', 'edit'],
+        undefined,
       ],
       [
         'part',
@@ -1178,11 +1192,33 @@ describe('the files of the picture models', () => {
           'processor/special_tokens_map.json',
           'processor/added_tokens.json',
         ],
+        undefined,
         1_350_989_512,
         ['create', 'edit'],
+        undefined,
+      ],
+      [
+        'part',
+        'qwen-image-2.1-pe-t2i-gguf-q8_0',
+        'lightx2v/Qwen-Image-2.1-PE-T2I-GGUF-Q8_0',
+        ['Qwen-Image-2.1-PE-T2I-Q8_0.gguf', 'system_prompt.txt'],
+        'Qwen/Qwen-Image-2.1-PE-T2I',
+        9_527_501_536,
+        ['create'],
+        true,
+      ],
+      [
+        'part',
+        'qwen-image-2.1-pe-i2i-gguf-q8_0',
+        'lightx2v/Qwen-Image-2.1-PE-I2I-GGUF-Q8_0',
+        ['Qwen-Image-2.1-PE-I2I-Q8_0.gguf', 'mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf', 'system_prompt.txt'],
+        'Qwen/Qwen-Image-2.1-PE-I2I',
+        9_527_501_536 + 921_704_608,
+        ['edit'],
+        true,
       ],
     ]);
-    const shared = parts.at(-1)!.part.sizeBytes;
+    const shared = parts.find((target) => target.slug === 'qwen-image-2.1')!.part.sizeBytes;
     // The RGBA VAE and the small config/processor files, and nothing near the full transformer/encoder weights.
     expect(shared).toBeGreaterThanOrEqual(1_300_000_000);
     expect(shared).toBeLessThan(1_500_000_000);
@@ -1969,6 +2005,31 @@ describe('visibleSystemOneCatalog', () => {
       expect(clef2Target?.kind === 'build' ? clef2Target.globs : undefined, platform).toEqual(
         expect.arrayContaining(['model-*.safetensors', 'joint_head.safetensors', 'tiktoken.model']),
       );
+    }
+  });
+
+  it('hides Q8_0 prompt rewriters on 16 GiB unified hosts and offers them on 24 GiB+ unified hosts', () => {
+    const peParts = IMAGE_PART_CATALOG.filter((part) => part.optional === true);
+    expect(peParts).toHaveLength(2);
+    for (const part of peParts) {
+      expect(catalogPartSupportedOnHost(part, 'darwin', undefined, 16 * GIB)).toBe(false);
+      expect(catalogPartSupportedOnHost(part, 'darwin', undefined, 24 * GIB)).toBe(true);
+      expect(
+        catalogPartSupportedOnHost(
+          part,
+          'linux',
+          { backend: 'cuda', totalMemoryBytes: 16 * GIB, isUnifiedMemory: true },
+          16 * GIB,
+        ),
+      ).toBe(false);
+      expect(
+        catalogPartSupportedOnHost(
+          part,
+          'linux',
+          { backend: 'cuda', totalMemoryBytes: 16 * GIB, isUnifiedMemory: false },
+          64 * GIB,
+        ),
+      ).toBe(true);
     }
   });
 });

@@ -10558,3 +10558,66 @@ fn load_hf_bpe_tokenizer_matches_qwen_image_processor_tokenizer_json() {
         );
     }
 }
+
+#[test]
+fn chat_config_multimodal_content_order_controls_image_placeholder_order() {
+    let dir = TestModelDir::new("chat-config-mco");
+    let template = r#"{% for message in messages %}<|im_start|>{{ message.role }}
+{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{% if part.type == "image" %}<|vision_start|><|image_pad|><|vision_end|>{% elif part.type == "text" %}{{ part.text }}{% endif %}{% endfor %}{% endif %}<|im_end|>
+{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+{% endif %}"#;
+    let tok = dir.load_with_template(
+        &[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|image_pad|>",
+            "<|vision_end|>",
+        ],
+        template,
+    );
+    let msg = user_msg("hello", 2);
+    let messages = [msg];
+
+    // Default (`None`) preserves `TextThenMedia`: user text comes BEFORE image placeholders.
+    let default_cfg = mlx_core::engine::types::ChatConfig::default();
+    let default_rendered = tok
+        .render_chat_template_with_config_for_test(&messages, true, &default_cfg, false)
+        .expect("default render succeeds");
+    assert_eq!(
+        default_rendered,
+        "<|im_start|>user\nhello<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n"
+    );
+    let (default_bp_ids, _) = tok
+        .apply_chat_template_with_breakpoints(&messages, true, &default_cfg, false)
+        .expect("default breakpoint render succeeds");
+    let default_cfg_ids = tok
+        .apply_chat_template_with_config_for_test(&messages, true, &default_cfg, false)
+        .expect("default config token render succeeds");
+    assert_eq!(default_bp_ids, default_cfg_ids);
+
+    // Explicit `ImagesThenText` renders all image placeholders in order BEFORE user text
+    // across BOTH `render_chat_template_with_config` AND `apply_chat_template_with_breakpoints`.
+    let img_first_cfg = mlx_core::engine::types::ChatConfig {
+        multimodal_content_order: Some(MultimodalContentOrder::ImagesThenText),
+        ..Default::default()
+    };
+    let img_first_rendered = tok
+        .render_chat_template_with_config_for_test(&messages, true, &img_first_cfg, false)
+        .expect("imagesThenText render succeeds");
+    assert_eq!(
+        img_first_rendered,
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>hello<|im_end|>\n<|im_start|>assistant\n"
+    );
+    let (img_first_bp_ids, _) = tok
+        .apply_chat_template_with_breakpoints(&messages, true, &img_first_cfg, false)
+        .expect("imagesThenText breakpoint render succeeds");
+    let img_first_cfg_ids = tok
+        .apply_chat_template_with_config_for_test(&messages, true, &img_first_cfg, false)
+        .expect("imagesThenText config token render succeeds");
+    assert_eq!(img_first_bp_ids, img_first_cfg_ids);
+    assert_ne!(
+        img_first_cfg_ids, default_cfg_ids,
+        "imagesThenText token ordering must differ from textThenMedia"
+    );
+}

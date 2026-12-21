@@ -43,6 +43,8 @@ async fn qwen38_dflash2_loads_and_runs_a_verified_cycle() {
             cache_disk: None,
             persist_paged_cache: None,
             cache_dir: None,
+            mmproj_path: None,
+            disable_vision: None,
         }),
     )
     .await

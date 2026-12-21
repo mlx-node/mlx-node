@@ -25,6 +25,7 @@ export interface FooterLine {
 function drawingLine(job: ImageJob): string {
   const words = IMAGES.run.footer;
   if (job.status === 'finishing') return words.finishing;
+  if (job.status === 'rewriting') return words.rewriting;
   if (job.status !== 'drawing') return words.loading;
   return fill(words.step, { step: Math.min(job.totalSteps, job.step + 1), total: job.totalSteps });
 }

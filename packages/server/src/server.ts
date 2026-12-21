@@ -8,7 +8,8 @@ import { join } from 'node:path';
 
 import * as core from '@mlx-node/core';
 import type { ResponseStore } from '@mlx-node/core';
-import type { ImageModelName, ImageSpeed } from '@mlx-node/image/catalog';
+import type { RewritePromptResult } from '@mlx-node/image';
+import type { ImageModelName, ImageSpeed, ImageTask } from '@mlx-node/image/catalog';
 
 import { AudioService, type AudioServiceOptions } from './audio-service.js';
 import type { MemoryReleaseAnswer } from './endpoints/memory-release.js';
@@ -27,7 +28,7 @@ import {
   parseIdleClearCacheEnv,
   resolveClearCache,
 } from './idle-sweeper.js';
-import { ImageService } from './image-service.js';
+import { ImageService, type ImageRewriteRequest } from './image-service.js';
 import { runGuardedModelLoad, type LoadModelOptions } from './load-model.js';
 import { ModelWorkCoordinator } from './model-work-coordinator.js';
 import type { PerfMetricsRegistry } from './perf-metrics-registry.js';
@@ -312,6 +313,12 @@ export interface ServerConfig {
   resolveModel?: (name: string) => Promise<void>;
   /** Loads an image model at a speed, in the writer slot. Without it `/v1/images` serves no model. */
   resolveImageModel?: (name: ImageModelName, speed: ImageSpeed) => Promise<void>;
+  /** Whether prompt rewriter weights are installed for `(name, task)`. */
+  hasPromptRewriter?: (name: ImageModelName, task: ImageTask) => boolean;
+  /** Loads the prompt rewriter for `(name, task)` into `registry.images`, in the writer slot. */
+  resolvePromptRewriter?: (name: ImageModelName, task: ImageTask) => Promise<void>;
+  /** Optional direct prompt rewriter hook (primarily for unit tests). */
+  rewritePrompt?: (request: ImageRewriteRequest) => Promise<RewritePromptResult>;
   /**
    * Binds a name `resolveModel` would only alias onto the loaded model,
    * synchronously and with no load, swap or release; returns whether it
@@ -540,7 +547,8 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
           resident: () =>
             registry.listSessionRegistries().length > 0 ||
             registry.decisions.list().length > 0 ||
-            registry.images.resident !== null,
+            registry.images.resident !== null ||
+            registry.images.promptRewriter !== null,
         });
   // Chat and image requests and their loads also move the weights' clock; audio
   // and rerank keep the plain sweeper.
@@ -609,6 +617,9 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     coordinator: modelWorkCoordinator,
     idleSweeper: chatSweeper,
     ...(config?.resolveImageModel !== undefined ? { resolveImageModel: config.resolveImageModel } : {}),
+    ...(config?.hasPromptRewriter !== undefined ? { hasPromptRewriter: config.hasPromptRewriter } : {}),
+    ...(config?.resolvePromptRewriter !== undefined ? { resolvePromptRewriter: config.resolvePromptRewriter } : {}),
+    ...(config?.rewritePrompt !== undefined ? { rewritePrompt: config.rewritePrompt } : {}),
     listModels: config?.listModels,
   });
   const handler = createHandler(registry, {

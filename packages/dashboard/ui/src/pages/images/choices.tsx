@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Dices, SlidersHorizontal, Zap } from 'lucide-react';
+import { Check, ChevronDown, Dices, SlidersHorizontal, Sparkles, Zap } from 'lucide-react';
 import { useId, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react';
 
 import { IconButton } from '../../components/arc-x/icon-button/icon-button';
@@ -7,14 +7,22 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/arc/po
 import SegmentedControl from '../../components/arc/segmented-control/segmented-control';
 import { fill } from '../../lib/chat-strings';
 import { aboutText } from '../../lib/images/families';
-import { estimateMs, IMAGE_SHAPES, IMAGE_STEPS, ratioBox, shapeById, type ImageSize } from '../../lib/images/shapes';
+import {
+  DEFAULT_SHAPE,
+  estimateMs,
+  IMAGE_SHAPES,
+  IMAGE_STEPS,
+  ratioBox,
+  shapeById,
+  type ImageSize,
+} from '../../lib/images/shapes';
 import { IMAGES } from '../../lib/images/strings';
 import type { ImageSpeed, ImagesState } from '../../lib/images/types';
 import styles from './choices.module.css';
-import type { Choices } from './draft';
+import { AUTO_SHAPE, type Choices } from './draft';
 
 const W = IMAGES.composer;
-const SPEEDS: readonly ImageSpeed[] = ['fast', 'fine'];
+const SPEEDS: readonly ImageSpeed[] = ['fine', 'fast'];
 
 /** The outline of a ratio, its long side `side` px. */
 function RatioMark({ ratio, side }: { ratio: readonly [number, number]; side: number }): ReactElement {
@@ -51,20 +59,35 @@ export interface RunChoiceProps extends ChoiceProps {
   /** How many pictures are in the box. */
   pictures: number;
   size: ImageSize | null;
+  /** True when prompt rewriting is enabled and available for the active task. */
+  rewriteActive?: boolean;
 }
 
-export function ShapeChoice({ choices, onChange, editing, timings, pictures, size }: RunChoiceProps): ReactElement {
-  const id = editing ? choices.editShape : choices.shape;
+export function ShapeChoice({
+  choices,
+  onChange,
+  editing,
+  timings,
+  pictures,
+  size,
+  rewriteActive = false,
+}: RunChoiceProps): ReactElement {
+  const rawId = editing ? choices.editShape : choices.shape;
+  const id = rawId === AUTO_SHAPE && !rewriteActive ? (editing ? null : DEFAULT_SHAPE.id) : rawId;
+  const isAuto = id === AUTO_SHAPE;
   const same = pictures > 1 ? fill(W.likePicture, { n: pictures }) : W.sameShape;
-  const estimate = estimateText(choices.speed, pictures, timings, size);
-  const pick = (next: string | null): void => onChange(editing ? { editShape: next } : { shape: next ?? '1:1' });
+  const estimate = estimateText(choices.speed, pictures, timings, size, rewriteActive);
+  const pick = (next: string | null): void =>
+    onChange(editing ? { editShape: next } : { shape: next ?? DEFAULT_SHAPE.id });
   return (
     <Popover>
       <Chip
         name={W.shape}
-        label={id ?? same}
+        label={isAuto ? W.autoShape : (id ?? same)}
         icon={
-          id === null ? (
+          isAuto ? (
+            <Sparkles size={12} strokeWidth={1.75} aria-hidden="true" />
+          ) : id === null ? (
             <span className={styles.ratio} data-small="" data-same="" aria-hidden="true" />
           ) : (
             <RatioMark ratio={shapeById(id).ratio} side={12} />
@@ -76,6 +99,15 @@ export function ShapeChoice({ choices, onChange, editing, timings, pictures, siz
           <button type="button" className={styles.same} aria-pressed={id === null} onClick={() => pick(null)}>
             <span>{same}</span>
             {id === null ? <Check size={16} strokeWidth={1.75} aria-hidden="true" /> : null}
+          </button>
+        ) : null}
+        {rewriteActive ? (
+          <button type="button" className={styles.same} aria-pressed={isAuto} onClick={() => pick(AUTO_SHAPE)}>
+            <span className={styles.autoLabel}>
+              <Sparkles size={14} strokeWidth={1.75} aria-hidden="true" />
+              {W.autoShape}
+            </span>
+            {isAuto ? <Check size={16} strokeWidth={1.75} aria-hidden="true" /> : null}
           </button>
         ) : null}
         <div className={styles.shapes} role="group" aria-label={W.shape}>
@@ -105,7 +137,13 @@ export function ShapeChoice({ choices, onChange, editing, timings, pictures, siz
         </div>
         <p className={styles.facts}>
           <span>
-            {size === null ? W.sameShapeNote : fill(W.dimensions, { width: size.width, height: size.height })}
+            {isAuto
+              ? choices.large
+                ? W.autoShapeNoteLarge
+                : W.autoShapeNote
+              : size === null
+                ? W.sameShapeNote
+                : fill(W.dimensions, { width: size.width, height: size.height })}
           </span>
           <span>{estimate}</span>
         </p>
@@ -114,7 +152,15 @@ export function ShapeChoice({ choices, onChange, editing, timings, pictures, siz
   );
 }
 
-export function SpeedChoice({ choices, onChange, editing, timings, pictures, size }: RunChoiceProps): ReactElement {
+export function SpeedChoice({
+  choices,
+  onChange,
+  editing,
+  timings,
+  pictures,
+  size,
+  rewriteActive = false,
+}: RunChoiceProps): ReactElement {
   const [open, setOpen] = useState(false);
   const task = editing ? 'edit' : 'create';
   return (
@@ -139,7 +185,7 @@ export function SpeedChoice({ choices, onChange, editing, timings, pictures, siz
             <span className={styles.speedText}>
               <span className={styles.speedHead}>
                 <span>{W.speeds[speed].label}</span>
-                <span className={styles.speedTime}>{estimateText(speed, pictures, timings, size)}</span>
+                <span className={styles.speedTime}>{estimateText(speed, pictures, timings, size, rewriteActive)}</span>
               </span>
               <span className={styles.note}>{fill(W.speeds[speed].note, { steps: IMAGE_STEPS[task][speed] })}</span>
             </span>
@@ -162,15 +208,22 @@ export function AdjustChoice({
   choices,
   onChange,
   lastSeed,
+  promptRewriterReady = false,
+  onModels,
 }: Pick<ChoiceProps, 'choices' | 'onChange'> & {
   /** The seed of the open picture: the one "Keep" holds on to. */
   lastSeed: number | null;
+  /** Whether the prompt rewriter for the active task is installed. */
+  promptRewriterReady?: boolean;
+  /** Opens the Picture models drawer so the user can download prompt rewriters. */
+  onModels?: () => void;
 }): ReactElement {
+  const [open, setOpen] = useState(false);
   const fieldId = useId();
   const hintId = useId();
   const seed = choices.seed;
   return (
-    <Popover>
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <IconButton
           label={W.adjust}
@@ -180,6 +233,43 @@ export function AdjustChoice({
         />
       </PopoverTrigger>
       <PopoverContent side="top" align="start" className={styles.adjustPanel} aria-label={W.adjust}>
+        <div className={styles.field}>
+          <div className={styles.seedRow}>
+            <span className={styles.fieldLabel}>{W.rewritePrompt}</span>
+            {promptRewriterReady ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                aria-pressed={choices.rewritePrompt}
+                onClick={() => onChange({ rewritePrompt: !choices.rewritePrompt })}
+              >
+                <Sparkles size={14} strokeWidth={1.75} aria-hidden="true" />
+                {choices.rewritePrompt ? W.rewritePromptOn : W.rewritePromptOff}
+              </Button>
+            ) : (
+              <span className={styles.note}>{W.rewritePromptOff}</span>
+            )}
+          </div>
+          <p className={styles.note}>
+            {promptRewriterReady ? (
+              W.rewritePromptNote
+            ) : onModels !== undefined ? (
+              <button
+                type="button"
+                className={styles.linkButton}
+                onClick={() => {
+                  setOpen(false);
+                  onModels();
+                }}
+              >
+                {W.rewritePromptDownload}
+              </button>
+            ) : (
+              W.rewritePromptDownload
+            )}
+          </p>
+        </div>
         <div className={styles.seedRow}>
           <span className={styles.fieldLabel}>{W.seed}</span>
           <Button
@@ -221,7 +311,8 @@ export function estimateText(
   pictures: number,
   timings: ImagesState['timings'],
   size: ImageSize | null,
+  rewriteActive = false,
 ): string {
   const task = pictures > 0 ? 'edit' : 'create';
-  return aboutText(estimateMs(timings[task][speed], { task, speed, size, sources: pictures }));
+  return aboutText(estimateMs(timings[task][speed], { task, speed, size, sources: pictures, rewrite: rewriteActive }));
 }

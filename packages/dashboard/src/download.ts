@@ -800,14 +800,19 @@ function configlessOf(
 
 /** Whether `dir` holds a finished install of `target`, by the app's own record. */
 function isTargetInstalled(dir: string, target: CatalogTarget, platform: NodeJS.Platform): boolean {
-  if (target.kind === 'part') return isPartInstalled(dir, target.part.files);
+  if (target.kind === 'part') return isPartInstalled(dir, target.part.files, target.part.assetsRepo);
   return isModelInstalled(dir, configlessOf(target, platform));
 }
 
 /** The selection a job of `target` plans; a draft has none. */
 function selectionOf(target: CatalogTarget, platform: NodeJS.Platform = process.platform): Selection {
   if (target.kind === 'draft') return {};
-  if (target.kind === 'part') return { files: target.part.files };
+  if (target.kind === 'part') {
+    return {
+      files: target.part.files,
+      ...(target.part.assetsRepo !== undefined ? { assetsRepo: target.part.assetsRepo } : {}),
+    };
+  }
   const ggufFamily = configlessOf(target, platform)?.family;
   return {
     ...(target.globs !== undefined ? { globs: target.globs } : {}),
@@ -2984,7 +2989,8 @@ export class DownloadManager {
         files.every((file) => installed.files.includes(file.path)) &&
         isTargetInstalled(finalDir, job.target, this.platform) &&
         (job.target.kind !== 'draft' || isDraftCompanion(finalDir, job.target.entry.ggufFamily, job.target.repo)) &&
-        (sidecarPlan === null || (await this.refreshInstalledAssets(sidecarPlan, finalDir, files, installed)));
+        (sidecarPlan === null ||
+          (await this.refreshInstalledAssets(sidecarPlan, finalDir, files, installed, selection.files === undefined)));
       // `refreshInstalledAssets` is the one pre-publish path that mutates the
       // live install (stale-sidecar deletes, marker rewrite) — and only on a
       // real dir: it refuses a symlinked install, so a needed refresh on a
@@ -3062,7 +3068,7 @@ export class DownloadManager {
         // repo without a config.json whose base repo turns out not to carry
         // one either must fail the job, not publish a weights-only install
         // that renders as not-installed and only a re-run recovers.
-        if (!files.some((file) => file.path === 'config.json')) {
+        if (selection.files === undefined && !files.some((file) => file.path === 'config.json')) {
           throw new Error(
             `Repo "${job.repo}" is not a complete model (neither it nor its assets repo "${selection.assetsRepo}" provides a config.json)`,
           );
@@ -3988,6 +3994,7 @@ export class DownloadManager {
     dir: string,
     primaryFiles: readonly ListFileEntry[],
     installed: DownloadCompletion,
+    requireModelPayload = true,
   ): Promise<boolean> {
     for (const file of plan.files) {
       if (!(await isStagedCopyComplete(join(dir, file.path), file))) return false;
@@ -4025,7 +4032,7 @@ export class DownloadManager {
     // A folder Update adopted may hold the user's own file at a stale sidecar's name. The full path re-downloads, and
     // its swap deletes from the old folder only what the `adopted` record proves.
     if (stale.length > 0 && installed.adopted !== undefined) return false;
-    if (stale.length > 0) {
+    if (stale.length > 0 && requireModelPayload) {
       // Pruning must never destroy the install. The resulting manifest has to
       // stay loadable — a config and a weight — and the case that matters is
       // upstream dropping its config.json while the PRIMARY repo ships none

@@ -27,7 +27,7 @@ pub mod persistence {
     use super::config::Qwen3_5MoeConfig;
 
     #[cfg(not(feature = "test-hooks"))]
-    pub(crate) use crate::models::qwen3_5::persistence::load_moe_with_source as load_with_source;
+    pub(crate) use crate::models::qwen3_5::persistence::load_moe_with_source_options as load_with_source_options;
     pub use crate::models::qwen3_5::persistence::{
         create_random_qwen35_moe_checkpoint_sync, load_moe_for_tool as load_for_tool,
         load_moe_with_thread as load_with_thread,
@@ -36,7 +36,8 @@ pub mod persistence {
     #[doc(hidden)]
     pub use crate::models::qwen3_5::persistence::{
         load_moe_tool_source as load_tool_source, load_moe_with_source as load_with_source,
-        parse_moe_config as parse_config, sanitize_weights_moe as sanitize_weights,
+        load_moe_with_source_options as load_with_source_options, parse_moe_config as parse_config,
+        sanitize_weights_moe as sanitize_weights,
     };
 
     /// Create a random-init Qwen3.5 MoE model and save it to disk.
