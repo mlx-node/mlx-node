@@ -132,9 +132,8 @@ struct WebSearchPage: View {
           saved(reply)
         } refused: { reply in
           self.providers = reply
-        } lost: {
-          problem =
-            "The answer from \(host) was lost during the \(WebWords.name(provider.id)) check. The key may be saved. The list shows it when the check ends."
+        } ended: { text in
+          problem = text
           close()
         }
         .id(KeyRow.scrollID(provider.id))
@@ -216,14 +215,15 @@ private struct KeyRow: View {
   let saved: (KeySave) -> Void
   /// The key was not saved. The computer's state comes with the answer.
   let refused: (WebProviders) -> Void
-  /// The answer did not come, so the key may be saved.
-  let lost: () -> Void
+  /// The save ended in a state that only the list can tell: the form closes, with this text on the page.
+  let ended: (String) -> Void
 
   @State private var draft = ""
   @State private var isShown = false
   @State private var error: String?
   @State private var rejections = 0
   @FocusState private var isFocused: Bool
+  @Environment(\.scenePhase) private var phase
 
   /// The choice rows above have the provider's own id.
   static func scrollID(_ provider: String) -> String { "key-\(provider)" }
@@ -245,6 +245,8 @@ private struct KeyRow: View {
       if isOpen { form.transition(.rise) }
     }
     .motion(Motion.smooth, value: isOpen)
+    // The app switcher keeps a picture of the screen: a shown key goes back to dots first.
+    .onChange(of: phase) { _, phase in if phase != .active { isShown = false } }
     .onChange(of: isOpen) { _, isOpen in
       if isOpen {
         isFocused = true
@@ -433,10 +435,17 @@ private struct KeyRow: View {
             : "\(name) rejected this key. It was not saved.")
       }
     } catch {
+      // The computer can have kept the key, or cannot keep keys now. The form closes: a second Save would check the key
+      // again, and Brave bills each check.
       switch error {
-      // The computer can have kept it. The form closes: a second Save would check it again, and Brave bills each check.
-      case .unknownOutcome, .timeout: lost()
-      default: fail(error.message)
+      case .unknownOutcome, .timeout:
+        ended(
+          "The answer from \(host) was lost during the \(name) check. The key may be saved. The list shows it when the check ends."
+        )
+      case .refused(let message, let code, _, _) where code == "E_UNAVAILABLE" || code == "E_INTERNAL":
+        ended(message)
+      default:
+        fail(error.message)
       }
     }
   }
