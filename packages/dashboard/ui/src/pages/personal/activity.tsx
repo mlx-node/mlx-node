@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 
 import { ActivityFeed, type FeedFilter, type FeedItem } from '../../components/arc-x/activity-feed/activity-feed';
 import { activityList } from '../../lib/personal/lists';
+import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemWords } from '../../lib/personal/problem-words';
 import { useResource } from '../../lib/personal/resource';
 import { useTimes } from '../../lib/personal/times';
@@ -66,7 +67,7 @@ export default function Activity(): ReactElement {
         onFilterChange={showOnly}
         now={wall.shown(times.now)}
         loading={live.isLoading}
-        problem={live.error === null ? null : <LoadProblem live={live} />}
+        problem={live.error === null ? null : <LoadProblem live={live} title={PERSONAL.load.activity} />}
         hasMore={live.data?.hasMore ?? false}
         onMore={live.loadMore}
         loadingMore={live.isLoadingMore}

@@ -66,6 +66,82 @@ describe('when it is due', () => {
     expect(t.store.open?.handover).toBe('Open:\n- Pay the router\nExact facts:\n- 90 euros\nDone:\n- Router picked');
   });
 
+  it('goes on from the note of the days before, over a session that got none', async () => {
+    const t = setup([lists(['Book the hotel by Friday']), lists(['Pick a router'])]);
+    t.store.say('agent', LONG);
+    t.quiet();
+    await t.handover.run();
+    for (const [id, days] of [
+      ['s-2', 1],
+      ['s-3', 1],
+    ] as const) {
+      t.clock.now += days * 86_400_000;
+      t.store.begin(id);
+      t.store.say('user', 'Good morning');
+    }
+    t.store.say('agent', LONG);
+    t.quiet();
+    await t.handover.run();
+    const { user } = t.asker.asked[1];
+    expect(user).toContain('<old_note from="Tuesday 2026-12-22">\nOpen:\n- Book the hotel by Friday\n</old_note>');
+    expect(t.store.open).toMatchObject({ sessionId: 's-3', handover: 'Open:\n- Pick a router' });
+  });
+
+  it('leaves the note of the days before alone after a week, and when the model found nothing to keep since', async () => {
+    const long = async (t: ReturnType<typeof setup>, id: string, days: number): Promise<string> => {
+      t.clock.now += days * 86_400_000;
+      t.store.begin(id);
+      t.store.say('agent', LONG);
+      t.quiet();
+      await t.handover.run();
+      return t.asker.asked.at(-1)!.user;
+    };
+    const empty = setup([lists(['Book the hotel by Friday']), lists([]), lists([])]);
+    expect(await long(empty, 's-1', 0)).toContain('<old_note>\nnone\n');
+    expect(await long(empty, 's-2', 1)).toContain('- Book the hotel');
+    expect(await long(empty, 's-3', 1)).toContain('<old_note>\nnone\n');
+    const late = setup([lists(['Book the hotel by Friday']), lists([])]);
+    await long(late, 's-1', 0);
+    expect(await long(late, 's-2', 8)).toContain('<old_note>\nnone\n');
+  });
+
+  it('keeps the note of the days before when the model cannot read the new messages', async () => {
+    const t = setup([lists(['Book the hotel by Friday']), { why: 'cut-off' }, { why: 'cut-off' }]);
+    t.store.say('agent', LONG);
+    t.quiet();
+    await t.handover.run();
+    t.store.begin('s-2');
+    t.store.say('agent', LONG);
+    t.quiet();
+    expect(await t.handover.run()).toBe('later');
+    t.clock.now += 300_000;
+    await t.handover.run();
+    expect(t.store.open).toMatchObject({ sessionId: 's-2', handover: 'Open:\n- Book the hotel by Friday' });
+  });
+
+  it('writes nothing out of a note of the days before that is gone when the model answers', async () => {
+    const t = setup([lists(['Tell Sam by Friday'])]);
+    t.store.say('agent', LONG);
+    t.quiet();
+    await t.handover.run();
+    t.store.begin('s-2');
+    t.store.say('agent', LONG);
+    t.quiet();
+    const asker = new AskerFake([
+      { ...lists(['Tell Sam by Friday']), during: () => void t.store.past.splice(0) } as Answer,
+    ]);
+    const handover = new Handover({
+      store: t.store,
+      asker,
+      busy: () => false,
+      zone: () => 'Europe/Berlin',
+      now: () => t.clock.now,
+    });
+    await handover.run();
+    expect(asker.asked[0]!.user).toContain('Tell Sam');
+    expect(t.store.open).toMatchObject({ handover: null, handoverSeq: null });
+  });
+
   it('starts from the first message again when Forget took the note away', async () => {
     const t = setup([lists(['Allergic to nuts']), lists(['Pick a router'])]);
     const secret = t.store.say('user', 'I am allergic to nuts');

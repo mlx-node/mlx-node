@@ -2,13 +2,19 @@
 
 import type { Notice } from '@mlx-node/dashboard';
 
+/** Kept equal to the name in `packages/dashboard/src/notices/types.ts`: MAIN imports no dashboard value. */
+export const PERSONAL_SUBJECT = 'personal';
+
 /** A paired phone that a push reaches, with the switches of its own Settings. */
 export interface PushTarget {
   deviceId: string;
   needsPerson: boolean;
   finished: boolean;
-  /** Messages of Personal. The two switches above do not count for them. */
-  tells: 'words' | 'fixed' | 'off';
+  /**
+   * Messages of Personal. The two switches above do not count for them. Absent: an app from before Personal, which
+   * cannot open its page.
+   */
+  tells?: 'words' | 'fixed' | 'off';
 }
 
 export interface PushSender {
@@ -21,7 +27,9 @@ export interface PushSender {
 }
 
 export function wantsPush(target: Omit<PushTarget, 'deviceId'>, notice: Notice): boolean {
-  if (notice.kind === 'tell') return target.tells !== 'off';
+  const { tells } = target;
+  if (notice.kind === 'tell') return tells !== undefined && tells !== 'off';
+  if (notice.subject === PERSONAL_SUBJECT && tells === undefined) return false;
   return notice.needsPerson ? target.needsPerson : target.finished;
 }
 

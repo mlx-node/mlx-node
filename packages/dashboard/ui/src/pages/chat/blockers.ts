@@ -294,6 +294,8 @@ export function sendFailure(
       );
     case 'attachment-refused':
       return strip(e['attachment-refused'], null);
+    case 'notes-stay':
+      return strip(e['notes-stay'], null, 'warning');
     case 'pictures-full':
       return strip(e['pictures-full'], null);
     case 'queue-full':

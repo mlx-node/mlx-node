@@ -50,6 +50,10 @@ export interface ChangeData {
   batch: string | null;
   undoes: number | null;
   undone: number;
+  /** What the note is now: `live`, or why it is gone. Null: nothing of it is left. */
+  note_is: 'live' | 'forgot' | 'ended' | null;
+  /** A later change of the note is in the way, unless it was taken back too. */
+  stale: number;
 }
 
 interface NewChange {
@@ -67,7 +71,16 @@ const NOTE = 'SELECT n, kind, text, quote, by, session_id, created_at, updated_a
 /** The order the agent gets them in: rules, the newest first, then pinned ones, then the others by their last use. */
 const PROMPT_ORDER = `ORDER BY kind <> 'rule', pinned DESC,
   CASE WHEN kind = 'rule' THEN updated_at ELSE max(updated_at, coalesce(used_at, 0)) END DESC, n DESC`;
-export const CHANGE = 'SELECT id, note, at, by, op, text, before, was, batch, undoes, undone FROM note_changes';
+export const CHANGE = `SELECT id, note, at, by, op, text, before, was, batch, undoes, undone,
+  (SELECT coalesce(notes.gone, 'live') FROM notes WHERE notes.n = note_changes.note) AS note_is,
+  EXISTS (SELECT 1 FROM note_changes AS later WHERE later.note = note_changes.note AND later.id > note_changes.id
+    AND later.undone = 0 AND (later.undoes IS NULL OR later.undoes < note_changes.id)) AS stale FROM note_changes`;
+
+/** Undo of a change works now. A note that is gone comes back only by the change that took it away. */
+function mayUndo({ op, undone, note_is, stale }: ChangeData): boolean {
+  if (undone === 1 || note_is === null || stale === 1) return false;
+  return (op === 'forget' || op === 'end') === (note_is !== 'live');
+}
 
 export function toChange(row: ChangeData): NoteChange {
   return {
@@ -80,6 +93,7 @@ export function toChange(row: ChangeData): NoteChange {
     before: row.before,
     batch: row.batch,
     undone: row.undone === 1,
+    canUndo: mayUndo(row),
   };
 }
 
@@ -185,10 +199,15 @@ export function noteStore(db: Database, forgetting: Forgetting): NoteStore {
     return db.one<{ id: string }>('SELECT id FROM sessions ORDER BY n DESC LIMIT 1')?.id ?? null;
   }
 
-  function forget(row: NoteData, by: NoteAuthor, more: { batch?: string; undoes?: number }): NoteChange {
+  function forget(
+    row: NoteData,
+    by: NoteAuthor,
+    more: { batch?: string; undoes?: number },
+    asked: readonly number[] = [],
+  ): NoteChange {
     db.run(`UPDATE notes SET gone = 'forgot', gone_at = ? WHERE n = ?`, db.now(), row.n);
     const words = forgetting.wordsOf(row.n);
-    const seqs = forgetting.rowsOf(words);
+    const seqs = [...new Set([...forgetting.rowsOf(words), ...asked])].sort((a, b) => a - b);
     const was = forgetting.takeHandovers(seqs, words);
     const made = record({ note: row.n, by, op: 'forget', text: row.text, was, ...more });
     forgetting.hide(seqs, made.id);
@@ -212,18 +231,6 @@ export function noteStore(db: Database, forgetting: Forgetting): NoteStore {
     record({ note: row.note, by: 'person', op: 'restore', text: live(row.note)!.text, undoes: row.id });
   }
 
-  /** A later change of the note is in the way, unless it was taken back too. */
-  function isStale(row: ChangeData): boolean {
-    return (
-      db.one(
-        `SELECT 1 FROM note_changes WHERE note = ? AND id > ? AND undone = 0 AND (undoes IS NULL OR undoes < ?) LIMIT 1`,
-        row.note,
-        row.id,
-        row.id,
-      ) !== null
-    );
-  }
-
   /** `undone` of a change that Undo took back; when Undo itself is taken back, the change counts again, and so on. */
   function markUndone(row: ChangeData): void {
     let next: ChangeData | null = row;
@@ -237,15 +244,12 @@ export function noteStore(db: Database, forgetting: Forgetting): NoteStore {
 
   function undo(id: number): PersonalNote | 'gone' | 'stale' | null {
     const row = change(id);
-    if (row === null || row.undone === 1) return null;
-    if (db.one('SELECT 1 FROM notes WHERE n = ?', row.note) === null) return null;
-    if (isStale(row)) return 'stale';
+    if (row === null || row.undone === 1 || row.note_is === null) return null;
+    if (!mayUndo(row)) return 'stale';
     const note = live(row.note);
-    if (row.op === 'forget' || row.op === 'end') {
-      if (note === null) bringBack(row);
-    } else if (note === null) {
-      return 'stale';
-    } else if (row.op === 'add' || row.op === 'restore') {
+    // A forgotten or an ended note.
+    if (note === null) bringBack(row);
+    else if (row.op === 'add' || row.op === 'restore') {
       forget(note, 'person', { undoes: id });
       markUndone(row);
       return 'gone';
@@ -319,10 +323,10 @@ export function noteStore(db: Database, forgetting: Forgetting): NoteStore {
       });
     },
 
-    forgetNote(id, by, batch) {
+    forgetNote(id, by, batch, asked) {
       return db.write(() => {
         const row = live(numberOf('n', id));
-        return row === null ? null : forget(row, by, { batch });
+        return row === null ? null : forget(row, by, { batch }, asked);
       });
     },
 

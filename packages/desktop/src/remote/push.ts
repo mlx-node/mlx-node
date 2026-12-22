@@ -41,8 +41,8 @@ export interface PushRegistration {
   key: string;
   needsPerson: boolean;
   finished: boolean;
-  /** Messages of Personal: with their words, with fixed ones, or none. */
-  tells: PushTarget['tells'];
+  /** Messages of Personal: with their words, with fixed ones, or none. Absent: an app from before Personal. */
+  tells?: PushTarget['tells'];
 }
 
 export interface DevicePush extends PushRegistration {
@@ -136,16 +136,16 @@ function isTakenBack(notice: Notice): boolean {
 }
 
 function isTells(value: unknown): value is PushTarget['tells'] {
-  return value === 'words' || value === 'fixed' || value === 'off';
+  return value === undefined || value === 'words' || value === 'fixed' || value === 'off';
 }
 
 /**
  * `{v: 1, address, key, needsPerson, finished, tells}`, or null unless it is exactly that. An app from before Personal
- * sends no `tells`, which is `off`.
+ * sends no `tells`, and then the answer has none.
  */
 export function parsePushRegistration(value: unknown): PushRegistration | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const { v, address, key, needsPerson, finished, tells = 'off' } = value as Record<string, unknown>;
+  const { v, address, key, needsPerson, finished, tells } = value as Record<string, unknown>;
   if (
     v !== 1 ||
     Object.keys(value).length !== ('tells' in value ? 6 : 5) ||
@@ -157,7 +157,7 @@ export function parsePushRegistration(value: unknown): PushRegistration | null {
   ) {
     return null;
   }
-  return { address, key, needsPerson, finished, tells };
+  return { address, key, needsPerson, finished, ...(tells === undefined ? {} : { tells }) };
 }
 
 /** The words as JSON, with the title cut where the rest of it does not fit; null when even no title would fit. */

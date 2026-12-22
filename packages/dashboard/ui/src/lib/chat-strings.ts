@@ -1458,6 +1458,10 @@ export const CHAT = {
     'slash-text': ['No such command here.', ''],
     'keychain-unavailable': ['The {storeShort} cannot be reached. Web search is off for now.', 'Web Search settings'],
     'attachment-refused': ['These files or folders could not be sent. Remove them and try again.', ''],
+    'notes-stay': [
+      'This part of the conversation has your notes, and the engine is on another computer now. Your message starts a new part once no answer runs and no message waits here. You can also allow notes to go there in the settings of Personal.',
+      '',
+    ],
     'pictures-full': ['This chat has too many pictures to keep. Start a new chat to send more.', ''],
     'folder-not-made': ['The app could not make a folder in {root}. Choose a folder instead.', 'Choose folder…'],
     'folder-busy': ['Git is still changing the branch of this folder. Try again when it is done.', 'Try again'],

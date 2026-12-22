@@ -8,13 +8,18 @@ import { describe, expect, it } from 'vite-plus/test';
 import { askPersonal } from '../src/chat/personal/broker-client.js';
 import { readHead } from '../src/chat/personal/result-text.js';
 import { openPersonalStore } from '../src/personal/store/open.js';
-import type { PersonalJob } from '../src/personal/types.js';
+import type { JobInput, PersonalJob } from '../src/personal/types.js';
 import { news, settle, told } from './helpers/personal-fakes.js';
 import { FIRST_RUN, HERE, pushed, testService, type TestService } from './helpers/personal-service.js';
-import { HOUR, jobInput, MINUTE, monitor, START, tempDir } from './helpers/personal-store.js';
+import { DAY, HOUR, jobInput, MINUTE, monitor, newJob, START, tempDir } from './helpers/personal-store.js';
 
 /** A time of Tuesday 22 December in Berlin; `day` 1 is Wednesday. */
 const at = (hour: number, minute = 0, day = 0): number => Date.UTC(2026, 11, 22 + day, hour - 1, minute);
+
+const reminder = (title: string, when: number): JobInput =>
+  jobInput({ kind: 'reminder', title, task: '', reads: 'nothing', plan: { type: 'once', at: when } });
+
+const filesOf = (dir: string): string[] => readdirSync(dir).sort();
 
 const idIn = (answer: string): string => {
   const head = readHead(answer);
@@ -293,6 +298,36 @@ describe('on and off', () => {
     expect(test.service.state()).toMatchObject({ on: false, isPaused: false });
   });
 
+  it('names the zone it uses: its own, or the one of the computer', async () => {
+    const test = await testService();
+    expect(test.service.state().zone).toBe('Europe/Berlin');
+    test.world.zone = 'Asia/Tokyo';
+    await test.after(MINUTE);
+    expect(test.service.state().zone).toBe('Asia/Tokyo');
+    test.service.setSettings({ timeZone: 'America/Lima' });
+    expect(test.service.state().zone).toBe('America/Lima');
+  });
+
+  it('deletes what the user forgot also while it is off, without the agent', async () => {
+    const test = await testService();
+    const { service, dir } = test;
+    await test.talk('My PIN is 4711.');
+    const { id } = service.addNote({ kind: 'fact', text: 'The PIN is 4711.' });
+    await service.power(false);
+    service.forgetNote(id);
+    expect(JSON.stringify(service.changes())).toContain('4711');
+    const calls = test.thread.calls.length;
+    await test.after(DAY + MINUTE);
+    await test.after(HOUR);
+    expect(JSON.stringify(service.changes())).not.toContain('4711');
+    // What the user typed is a year old then, and the files of that session go too.
+    for (let day = 0; day < 3; day++) await test.after(150 * DAY);
+    await test.after(HOUR);
+    expect(test.thread.calls.slice(calls).every((call) => call.startsWith('remove '))).toBe(true);
+    await service.close();
+    for (const name of filesOf(dir)) expect(readFileSync(join(dir, name)).includes('4711'), name).toBe(false);
+  });
+
   it('keeps 08:00 at 08:00 when the computer wakes up in another zone', async () => {
     const test = await testService();
     const job = await test.service.addJob(jobInput());
@@ -358,15 +393,7 @@ describe('the state', () => {
     await test.say('Watch something');
     const id = idIn(await test.thread.tool('monitor_draft', { title: 'News', watch: 'search', target: 'solid state' }));
     await test.thread.answer('Turn it on.');
-    await service.addJob(
-      jobInput({
-        kind: 'reminder',
-        title: 'Tea',
-        task: '',
-        reads: 'nothing',
-        plan: { type: 'once', at: START + MINUTE },
-      }),
-    );
+    await service.addJob(reminder('Tea', START + MINUTE));
     const routine = await service.addJob(jobInput({ reads: 'nothing', title: 'Quiet' }));
     await test.after(MINUTE);
     service.runJob(routine.id);
@@ -376,21 +403,51 @@ describe('the state', () => {
     service.runJob(routine.id);
     await settle();
     await test.runs.last.end({ value: told('A question.', { question: 'Which size?' }) });
-    expect(service.today().needs.map((need) => [need.kind, need.detail])).toEqual([
-      ['message', 'Which size?'],
-      ['message', 'Reminder for 08:15.'],
-      ['draft', 'Every 6 hours'],
+    expect(service.today().needs.map((need) => [need.kind, need.detail, need.asks])).toEqual([
+      ['message', 'Which size?', true],
+      ['message', 'Reminder for 08:15.', false],
+      ['draft', 'Every 6 hours', undefined],
     ]);
     service.doneMessages(service.today().needs.flatMap((need) => need.messageId ?? []));
     service.answerProposal(id, false, 0);
     expect(service.state().needs).toBe(0);
-    expect(service.job(id).job.state).toBe('ended');
+    expect(service.job(id).job).toMatchObject({ state: 'ended', neverOn: true });
+    expect(service.jobs().find((job) => job.id === routine.id)?.neverOn).toBe(false);
+  });
+
+  it('has what the user put off in the list of what comes, and not as the next thing to do', async () => {
+    const test = await testService();
+    const { service } = test;
+    const tea = await service.addJob(reminder('Tea', START + MINUTE));
+    await service.addJob(reminder('Bins', at(12)));
+    await test.after(MINUTE);
+    const { id } = service.messages({}).messages[0]!;
+    service.answerMessage(id, 'later', at(18));
+    expect(service.today().comingUp).toMatchObject([
+      { title: 'Bins', at: at(12) },
+      { jobId: tea.id, kind: 'reminder', title: 'Tea', at: at(18), messageId: id },
+    ]);
+    expect(service.state().now.next?.title).toBe('Bins');
+    service.answerMessage(id, 'later', at(8, 0, 3));
+    expect(service.today().comingUp).toHaveLength(1);
+    service.answerMessage(id, 'done');
+    expect(service.today().comingUp).toHaveLength(1);
+  });
+
+  it('moves the jobs when a day begins: "Tomorrow" is "Today" then', async () => {
+    const test = await testService();
+    const { service } = test;
+    const { id } = await service.addJob(reminder('Tea', at(17, 0, 1)));
+    expect(service.job(id).job.when).toBe('Tomorrow at 17:00');
+    await test.at(at(23, 59));
+    const { jobs } = service.state().rev;
+    await test.at(at(0, 0, 1));
+    expect(service.job(id).job.when).toBe('Today at 17:00');
+    expect(service.state().rev.jobs).toBe(jobs + 1);
   });
 });
 
 describe('a store with a problem', () => {
-  const filesOf = (dir: string): string[] => readdirSync(dir).sort();
-
   it('waits for the other copy of the app and goes on by itself', async () => {
     const dir = tempDir();
     writeFileSync(join(dir, 'settings.json'), JSON.stringify({ on: true, isSetUp: true, settings: {} }));
@@ -400,13 +457,63 @@ describe('a store with a problem', () => {
     const test = await testService({ dir, start: null });
     expect(test.service.state()).toMatchObject({ on: true, problem: 'locked', conversationId: null });
     expect(test.main.state).toMatchObject({ on: true });
-    expect(() => test.service.setSettings({ userName: 'Mara' })).toThrow(/Another copy/);
-    await expect(test.service.power(false)).rejects.toMatchObject({ reason: 'personal-store' });
+    expect(() => test.service.exportNotes()).toThrow(/Another copy/);
     await expect(test.service.reset('all')).rejects.toMatchObject({ reason: 'personal-store' });
     expect(filesOf(dir)).toEqual(files);
     other.store.close();
     await test.after(20_000);
     expect(test.service.state()).toMatchObject({ on: true, problem: null });
+    await test.say('Hello');
+    expect(test.thread.sessions.size).toBe(1);
+  });
+
+  it('has its settings and goes off and on all the same, because they are in a file of their own', async () => {
+    const dir = tempDir();
+    const file = join(dir, 'settings.json');
+    const write = (more: object): void => writeFileSync(file, JSON.stringify({ on: true, isSetUp: true, ...more }));
+    write({ settings: { userName: 'Mara' } });
+    const other = openPersonalStore({ dir });
+    if ('problem' in other) throw new Error('the store does not open');
+    const test = await testService({ dir, start: null });
+    const { service } = test;
+    expect(service.settings().userName).toBe('Mara');
+    // The copy with the store may have changed the file meanwhile: nothing of it is lost.
+    write({ settings: { userName: 'Mara', perDay: 3 } });
+    expect(service.setSettings({ style: 'warm' })).toMatchObject({ userName: 'Mara', perDay: 3, style: 'warm' });
+    expect(await service.power(false)).toMatchObject({ on: false, problem: 'locked' });
+    await pushed();
+    expect(test.main.state).toMatchObject({ on: false });
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ on: false, settings: { style: 'warm' } });
+    // It stays off when the store opens later, and works once it is on again.
+    other.store.close();
+    await test.after(20_000);
+    expect(service.state()).toMatchObject({ on: false, problem: null });
+    expect(await service.power(true)).toMatchObject({ on: true });
+    await test.say('Hello');
+    expect(test.thread.sessions.size).toBe(1);
+  });
+
+  it('makes up for nothing when it was off, and was turned on while another copy had the store', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ on: false, isSetUp: true, settings: {} }));
+    const other = openPersonalStore({ dir });
+    if ('problem' in other) throw new Error('the store does not open');
+    const plan = { type: 'once', at: START - DAY } as const;
+    other.store.addJob(newJob({ kind: 'reminder', title: 'Tea', reads: 'nothing', plan, nextAt: plan.at }));
+    const test = await testService({ dir, start: null });
+    await test.service.power(true);
+    other.store.close();
+    await test.after(20_000);
+    expect(test.service.messages({}).messages).toMatchObject([{ title: 'While Personal was off' }]);
+  });
+
+  it('may be turned on again before its store opens', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ on: false, isSetUp: true, settings: {} }));
+    writeFileSync(join(dir, 'personal.sqlite'), 'not a database '.repeat(400));
+    const test = await testService({ dir, start: null });
+    expect(await test.service.power(true)).toMatchObject({ on: true, problem: 'unreadable' });
+    await test.service.reset('aside');
     await test.say('Hello');
     expect(test.thread.sessions.size).toBe(1);
   });

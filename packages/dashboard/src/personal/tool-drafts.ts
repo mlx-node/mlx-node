@@ -28,6 +28,7 @@ import {
 } from './tool-jobs.js';
 import { changedPlan, isRefusal, readRepeated, repeats } from './tool-plan.js';
 import { quoted } from './tool-text.js';
+import { mayChangeAtOnce } from './tool-wish.js';
 import {
   MONITOR_DEFAULT_MINUTES,
   MONITOR_MIN_MINUTES,
@@ -358,10 +359,14 @@ async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, want
   );
 }
 
-/** Only the times or the title differ. A title with private words goes into a run that reads the web: the user decides. */
+/**
+ * Only the times or the title differ. The user decides on the card about a title with private words, which goes into a
+ * run that reads the web, and about a change that a page may have asked for.
+ */
 function isAtOnce(ctx: ToolContext, job: JobRow, input: JobInput): boolean {
   const { plan, title } = input;
   if (!isDeepStrictEqual({ ...baseOf(job), plan, title }, input)) return false;
+  if (!mayChangeAtOnce(ctx, [job.title, title])) return false;
   return title === job.title || job.reads !== 'web' || privateText(ctx, title) === null;
 }
 

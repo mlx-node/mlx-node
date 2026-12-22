@@ -23,7 +23,8 @@ function onVisible(): void {
   if (document.visibilityState === 'visible') tick();
 }
 
-function subscribe(listener: () => void): () => void {
+/** Calls at each full minute, and when the window is seen again. */
+export function subscribeMinute(listener: () => void): () => void {
   listeners.add(listener);
   if (listeners.size === 1) {
     now = Date.now();
@@ -47,5 +48,5 @@ function getNow(): number {
 
 /** Now, to the minute: the reader renders again when a minute ends. */
 export function useMinute(): number {
-  return useSyncExternalStore(subscribe, getNow, getNow);
+  return useSyncExternalStore(subscribeMinute, getNow, getNow);
 }

@@ -5,21 +5,14 @@
 
 import { AskAgain, askWithLess } from './ask-json.js';
 import { readDay } from './day-words.js';
-import {
-  findWords,
-  looksSecret,
-  makesNeedless,
-  sameMatter,
-  saysAlready,
-  saysChange,
-  sharesWord,
-  writerEvidence,
-} from './evidence.js';
-import { asksToRemember } from './intent-words.js';
+import { findWords, isIntimate, looksSecret, ownSentence, saidFor, writerEvidence } from './evidence.js';
+import { asksNotToRemember, asksToForget, asksToRemember } from './intent-words.js';
 import { clipTokens, tokensOf } from './json-text.js';
 import type { AskInput, Asker, PersonalStore, SaidRow } from './ports.js';
 import { MEMORY_WRITER_SYSTEM, memoryWriterUser, oneLine } from './prompts.js';
+import { makesNeedless, mayEnd, mayReplace, saysNearlyThat } from './two-notes.js';
 import { NOTE_KINDS, type NoteKind, PERSONAL_LIMITS, type PersonalNote } from './types.js';
+import { tellingWords, wordCount, wordsOf } from './words.js';
 import { dateIn, dayLabel, endOfDay } from './zone-time.js';
 
 /** The thread is quiet this long after its last message. */
@@ -35,11 +28,12 @@ const NOTES_PER_CALL = 8;
 /** Notes found for each of the longest messages, before the newest ones fill the list. A search reads every note. */
 const FOUND_PER_MESSAGE = 8;
 const SEARCHED_MESSAGES = 12;
+const CHANGES_READ = 200;
 
 export interface MemoryWriterDeps {
   store: Pick<
     PersonalStore,
-    'said' | 'notes' | 'note' | 'searchNotes' | 'addNote' | 'editNote' | 'endNote' | 'meta' | 'setMeta'
+    'said' | 'notes' | 'note' | 'noteChanges' | 'searchNotes' | 'addNote' | 'editNote' | 'endNote' | 'meta' | 'setMeta'
   >;
   asker: Asker;
   /** The setting "Learn from what I type". */
@@ -183,36 +177,33 @@ export class MemoryWriter {
 
   private keep(item: WriterNote, typed: readonly SaidRow[], shown: readonly PersonalNote[]): boolean {
     const row = messageOf(item, typed);
-    if (row === null) return false;
+    if (row === null || isKeptOut(row, typed)) return false;
     const named = item.op === 'add' ? null : this.target(item, shown);
+    const said = saidFor(item, [row.text]);
     if (item.op === 'end') {
       return (
-        named !== null &&
-        saysChange(item.quote) &&
-        sharesWord(named.text, item.quote) &&
-        this.deps.store.endNote(named.id, 'writer') !== null
+        named !== null && mayEnd(named.text, said.sentence) && this.deps.store.endNote(named.id, 'writer') !== null
       );
     }
     // The old words go only when the new ones say them too, or when the user says that something changed. Else both stay.
-    const takesPlace =
-      named !== null &&
-      (saysAlready(item.text, named.text) || (sameMatter(named.text, item.text) && saysChange(item.quote)));
-    const old = takesPlace ? named : null;
+    const old = named !== null && mayReplace(named.text, item.text, said) ? named : null;
     const kind = old?.kind === 'rule' ? 'rule' : item.kind;
     const evidence = writerEvidence({ kind, text: item.text, quote: item.quote }, row.text);
-    if (evidence === null) return false;
-    if (looksSecret(`${evidence.text}\n${evidence.quote}`) && !asksToRemember(row.text)) return false;
+    if (evidence === null || isToForget(row.text, item.quote)) return false;
+    const words = `${evidence.text}\n${evidence.quote}`;
+    if ((looksSecret(words) || isIntimate(words)) && !asksToRemember(row.text)) return false;
     const expiresAt = this.expiry(item, kind, row.at);
     if (expiresAt !== null && expiresAt <= this.deps.now()) return false;
-    return this.store(old, { kind, ...evidence, expiresAt }, row.sessionId);
+    return this.store(old, { kind, ...evidence, expiresAt }, row);
   }
 
   private store(
     old: PersonalNote | null,
     note: { kind: NoteKind; text: string; quote: string; expiresAt: number | null },
-    sessionId: string,
+    row: SaidRow,
   ): boolean {
     const { store } = this.deps;
+    if (this.wasForgotten(note.text, row)) return false;
     const notes = store.notes();
     if (notes.some((known) => makesNeedless(known, note))) return false;
     // A plan is a new note beside one that lasts: that one must not end with it.
@@ -220,8 +211,15 @@ export class MemoryWriter {
       return store.editNote(old.id, note, 'writer') !== null;
     }
     if (notes.length >= PERSONAL_LIMITS.notes) return false;
-    store.addNote({ ...note, sessionId }, 'writer');
+    store.addNote({ ...note, sessionId: row.sessionId }, 'writer');
     return true;
+  }
+
+  /** The user forgot such a note after this message, so the message is no reason to make it again. */
+  private wasForgotten(text: string, row: SaidRow): boolean {
+    return this.deps.store
+      .noteChanges({ limit: CHANGES_READ, since: row.at })
+      .some((change) => change.op === 'forget' && !change.undone && saysNearlyThat(text, change.text, row.text));
   }
 
   /** The note an answer names, if it was shown and nobody changed it since. */
@@ -263,6 +261,41 @@ function noteLine(note: PersonalNote, zone: string): string {
 function messageOf(item: WriterNote, typed: readonly SaidRow[]): SaidRow | null {
   const holding = typed.filter((row) => findWords(row.text, item.quote) !== null);
   return holding.find((row) => messageId(row) === item.message) ?? holding.at(-1) ?? null;
+}
+
+const MARKS = /[,;:.!?\n，、。；：！？]+/u;
+
+function asksOut(text: string): boolean {
+  return asksNotToRemember(text) && !asksToRemember(text);
+}
+
+/** "Forget that", "forget I said that": it names nothing, so it is about the message before it. */
+const SAYING = new Set('said say just again gerade gesagt wieder dit dicho detto disse gezegd weer'.split(' '));
+const THIS_CJK = /[这這那它]|[刚剛]才|これ|それ|今の|이거|그거|방금/u;
+
+function takesBackLast(text: string): boolean {
+  if (!asksToForget(text)) return false;
+  const words = wordsOf(text);
+  const named = tellingWords(text).filter((word) => !SAYING.has(word.text));
+  return named.length <= 1 && (!words.some((word) => word.cjk) || THIS_CJK.test(text));
+}
+
+/** The user said "don't save this" in the message, or right after it and nothing else there. */
+function isKeptOut(row: SaidRow, typed: readonly SaidRow[]): boolean {
+  const next = typed.find((later) => later.seq > row.seq && later.sessionId === row.sessionId);
+  if (asksOut(row.text) || next === undefined) return asksOut(row.text);
+  const parts = next.text.split(MARKS).filter((part) => wordCount(wordsOf(part)) >= 2);
+  return parts.length === 1 && (asksOut(next.text) || takesBackLast(next.text));
+}
+
+/** A comma ends a part, but not before "that". */
+const PARTS = /[,;:，；：、](?!\s*(?:dass|daß|that|que|che|dat)(?!\p{L}))/iu;
+
+/** The quote is from "forget that I am vegetarian". In "forget my car, I have a bike now" the bike is not. */
+function isToForget(message: string, quote: string): boolean {
+  const sentence = ownSentence(message, findWords(message, quote), quote);
+  const holding = sentence.split(PARTS).find((part) => findWords(part, quote) !== null);
+  return asksToForget(holding ?? sentence) && !asksToRemember(message);
 }
 
 // ---- The answer --------------------------------------------------------------------------------------------------

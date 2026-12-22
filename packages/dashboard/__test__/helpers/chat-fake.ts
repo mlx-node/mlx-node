@@ -124,6 +124,7 @@ export function personalState(more: Partial<PersonalState> = {}): PersonalState 
     isSetUp: true,
     problem: null,
     agentName: 'Ada',
+    zone: 'Europe/Berlin',
     isPaused: false,
     pausedUntil: null,
     conversationId: null,
@@ -149,6 +150,8 @@ export class FakePersonal implements PersonalSide {
   block: { text: string; addresses: string[] } | null = { text: nowBlock('The clock says 08:14.'), addresses: [] };
   /** The sentence that refuses a web call, or null. */
   refusal: (value: string) => string | null = () => null;
+  /** Why no message may go to the agent now, or null. */
+  stays: string | null = null;
   needles: string[] = [];
   /** How often a run was asked to end for the user. */
   madeWay = 0;
@@ -156,6 +159,8 @@ export class FakePersonal implements PersonalSide {
   readonly keys: Array<{ key: string; kind: KeyKind; runId: string | null; sessionId: string | null }> = [];
   readonly revoked: string[] = [];
   readonly notes: Array<{ sessionId: string; first: boolean; prompt: ThreadPrompt }> = [];
+  /** What the store has of the user's typed words. */
+  typed: string[] = [];
   readonly sent: Array<Parameters<ThreadEvents['sent']>[0]> = [];
   readonly answered: Array<Parameters<ThreadEvents['answered']>[0]> = [];
   readonly moved: string[] = [];
@@ -187,6 +192,8 @@ export class FakePersonal implements PersonalSide {
         this.notes.push(input);
         return this.block;
       },
+      typed: () => this.typed,
+      refuseSend: () => this.stays,
       refuseWeb: ({ value }) => this.refusal(value),
       secretNeedles: () => this.needles,
       makeWay: () => {

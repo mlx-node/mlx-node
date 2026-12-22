@@ -2,6 +2,8 @@
 
 import type { TranscriptEntry, TurnMetric } from '../../src/agent-sessions/types.js';
 import { headLine } from '../../src/chat/personal/result-text.js';
+import { ENDED } from '../../src/personal/gate.js';
+import type { RunOutput } from '../../src/personal/output.js';
 import { firstTime, nextTime } from '../../src/personal/plan.js';
 import type { NewJob, NewMessage, NewNote, PersonalStore } from '../../src/personal/ports.js';
 import type { JobInput, NoteAuthor, PersonalSource, RunResult } from '../../src/personal/types.js';
@@ -112,6 +114,12 @@ export function turnMetric(ts: number, inputTokens: number, outputTokens: number
 const LIST_PAGE = source('Graphics cards, list prices', 'https://shop.example/cards/list');
 const CARD_PAGE = source('Aurora 70 graphics card', 'https://shop.example/cards/aurora-70');
 
+const NINE_B = source('A 9B model in 6 GB', 'https://notes.example/9b-in-6gb');
+const NINE_B_REPORT = `The post measures one model of 9B on three laptops.
+
+- With 4 bits it needs 5.8 GB, with 8 bits 10.4 GB.
+- The answers are a little worse with 4 bits, most of all in long texts.`;
+
 const ROUTER_REPORT = `The three routers differ in range and in how long they get updates.
 
 | Router | Range | Updates until | Price |
@@ -149,10 +157,18 @@ export interface SeededRun {
   message?: NewMessage;
   sources?: PersonalSource[];
   tokens?: number;
+  /** What the model wrote. The run page shows it when the run told no message. */
+  output?: Partial<RunOutput> & Pick<RunOutput, 'message'>;
 }
 
-/** Makes a run that ended at the clock's time. A model ran for it when it has tokens. */
-export function endedRun(context: SeedContext, run: SeededRun): void {
+/** What a model answers at the end of a run, as the store keeps it. */
+function outputText({ message: text, ...more }: NonNullable<SeededRun['output']>): string {
+  const rest = { report: null, question: null, actBy: null, sources: [], stop: false, reason: '' };
+  return JSON.stringify({ result: 'tell', message: text, ...rest, ...more } satisfies RunOutput);
+}
+
+/** Makes a run that ended at the clock's time. A model ran for it when it has tokens. The answer: its id. */
+export function endedRun(context: SeedContext, run: SeededRun): string | null {
   const { store, clock, sessions } = context;
   const at = clock.now;
   const began = at - 20_000;
@@ -166,10 +182,13 @@ export function endedRun(context: SeedContext, run: SeededRun): void {
     input: null,
     sources: [],
   });
-  if (claimed === null) return;
+  if (claimed === null) return null;
   const sessionId = run.tokens === undefined ? null : `run-${claimed.id}`;
   if (sessionId !== null) {
-    sessions.set(sessionId, runSession(began, run.title, run.message?.text ?? run.why, run.sources ?? []));
+    sessions.set(
+      sessionId,
+      runSession(began, run.title, run.message?.text ?? run.output?.message ?? run.why, run.sources ?? []),
+    );
   }
   if (run.result !== 'missed') {
     store.startRun(claimed.id, { at: began, sessionId, model: sessionId === null ? null : MODEL });
@@ -183,9 +202,14 @@ export function endedRun(context: SeedContext, run: SeededRun): void {
       why: run.why,
       sources: run.sources ?? [],
       tokens: run.tokens ?? null,
+      output: run.output === undefined ? null : outputText(run.output),
     },
-    run.message === undefined ? {} : { message: run.message },
+    {
+      ...(run.message === undefined ? {} : { message: run.message }),
+      ...(run.output?.stop === true ? { job: { state: 'ended', nextAt: null } } : {}),
+    },
   );
+  return claimed.id;
 }
 
 /** What is on today is a few minutes or hours old; what is older has its time of day. */
@@ -197,6 +221,7 @@ export function seedPersonal(context: SeedContext): void {
   const steps: Array<{ at: number; make: () => void }> = [];
   const step = (at: number, make: () => void): void => void steps.push({ at, make });
   const jobs: Record<string, string> = {};
+  const runs: Record<string, string | null> = {};
   const notes: Record<string, string> = {};
 
   const note = (name: string, at: number, by: NoteAuthor, input: Partial<NewNote> & Pick<NewNote, 'kind' | 'text'>) =>
@@ -467,6 +492,23 @@ export function seedPersonal(context: SeedContext): void {
       delivery: 'brief',
     }),
   );
+  step(on(1, '20:12'), () => {
+    runs.papers = endedRun(context, {
+      jobId: jobs.papers!,
+      kind: 'monitor',
+      title: 'Notes on on-device models',
+      cause: 'change',
+      result: 'brief',
+      why: 'The post is about a model of 9B.',
+      sources: [NINE_B],
+      tokens: 2_050,
+      output: {
+        message: 'A new post says that a 9B model now fits in 6 GB. That fits your talk.',
+        report: NINE_B_REPORT,
+        sources: [NINE_B],
+      },
+    });
+  });
   addJob(
     'folder',
     on(6, '09:15'),
@@ -675,6 +717,101 @@ export function seedPersonal(context: SeedContext): void {
     );
   });
 
+  // A proposal that the user did not want.
+  addJob(
+    'weather',
+    on(1, '17:20'),
+    job({
+      kind: 'routine',
+      title: 'Weather at seven',
+      task: 'Say how the weather of the day will be, in two sentences.',
+      reads: 'web',
+      plan: {
+        type: 'week',
+        days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+        time: '07:00',
+        every: 1,
+        from: today,
+      },
+    }),
+    { state: 'draft', quote: 'I would like to know the weather in the morning', sessionId: 'dev-personal-3' },
+  );
+  turn(
+    'dev-personal-3',
+    on(1, '17:20'),
+    'I would like to know the weather in the morning.',
+    (at) => [
+      toolEntry(
+        at,
+        'routine_draft',
+        { title: 'Weather at seven', repeat: 'daily', time: '07:00' },
+        headLine({ kind: 'draft', job: 'routine', id: jobs.weather! }),
+      ),
+    ],
+    'Here it is. Turn it on when it looks right.',
+  );
+  step(on(1, '17:22'), () => {
+    store.patchJob(jobs.weather!, { state: 'ended', nextAt: null });
+  });
+
+  // One that ended itself, and one whose job the user deleted after its message.
+  addJob(
+    'parcel',
+    on(3, '09:00'),
+    job({
+      kind: 'monitor',
+      title: 'Parcel with the lamp',
+      stopWhen: 'the parcel is at the shop',
+      plan: { type: 'every', minutes: 60 },
+      target: { type: 'page', url: 'https://parcels.example/track/lamp', lookFor: null },
+    }),
+    { quote: 'tell me when the parcel is at the shop' },
+  );
+  run(on(1, '18:02'), () => ({
+    jobId: jobs.parcel!,
+    kind: 'monitor',
+    title: 'Parcel with the lamp',
+    cause: 'change',
+    result: 'told',
+    why: 'The parcel is at the shop.',
+    tokens: 1_700,
+    output: { message: 'The parcel with the lamp is at the shop.', stop: true },
+    message: message({
+      kind: 'monitor',
+      title: 'Parcel with the lamp',
+      text: `The parcel with the lamp is at the shop.\n\n${ENDED}`,
+      sources: [source('Track a parcel', 'https://parcels.example/track/lamp')],
+      jobId: jobs.parcel!,
+    }),
+  }));
+  addJob(
+    'results',
+    on(3, '09:10'),
+    job({
+      kind: 'routine',
+      title: 'Football results',
+      task: 'Name the results of the evening.',
+      reads: 'web',
+      plan: { type: 'week', days: ['sat', 'sun', 'mon'], time: '22:30', every: 1, from: addDays(today, -3) },
+    }),
+    { by: 'person' },
+  );
+  run(on(1, '22:31'), () => ({
+    jobId: jobs.results!,
+    kind: 'routine',
+    title: 'Football results',
+    result: 'told',
+    why: 'Three games were played.',
+    tokens: 2_600,
+    message: message({
+      kind: 'routine',
+      title: 'Football results',
+      text: 'Three games, no surprise: the first two of the table won.',
+      jobId: jobs.results!,
+    }),
+  }));
+  step(on(1, '22:40'), () => void store.deleteJob(jobs.results!));
+
   // Today: hours and minutes ago, so it is always believable.
   run(now - 7 * HOUR, () => ({
     jobId: null,
@@ -701,7 +838,8 @@ export function seedPersonal(context: SeedContext): void {
           text: 'A new post says a 9B model now fits in 6 GB. That fits your talk.',
           actBy: null,
           jobId: jobs.papers!,
-          source: source('A 9B model in 6 GB', 'https://notes.example/9b-in-6gb'),
+          source: NINE_B,
+          runId: runs.papers ?? null,
         },
         {
           text: 'The ticket page does not answer. I stopped looking.',
@@ -712,6 +850,25 @@ export function seedPersonal(context: SeedContext): void {
       ],
     }),
   }));
+  // The user put it off, so it comes back.
+  addJob(
+    'plants',
+    now - 170 * MINUTE,
+    job({ kind: 'reminder', title: 'Water the plants', plan: { type: 'once', at: now - 160 * MINUTE } }),
+    { by: 'person', nextAt: now - 160 * MINUTE },
+  );
+  run(now - 160 * MINUTE, () => ({
+    jobId: jobs.plants!,
+    kind: 'reminder',
+    title: 'Water the plants',
+    result: 'told',
+    why: 'It was time.',
+    message: message({ kind: 'reminder', title: 'Water the plants', text: 'It is time.', jobId: jobs.plants! }),
+  }));
+  step(now - 158 * MINUTE, () => {
+    store.patchJob(jobs.plants!, { state: 'ended', nextAt: null });
+    store.answerMessage(messageOf(store, 'Water the plants'), 'later', clock.now, { until: now + 95 * MINUTE });
+  });
   session('dev-personal-4', now - 150 * MINUTE, 'day', 'dev-personal-3', ['router-list.pdf']);
   turn(
     'dev-personal-4',

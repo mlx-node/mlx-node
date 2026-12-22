@@ -42,12 +42,19 @@ export class TodayDesk {
     return [...jobs, ...messages.map(messageNeed)].sort((a, b) => b.at - a.at);
   }
 
-  /** What comes in the next two days. */
+  /** What comes in the next two days, also the messages that the user put off. */
   coming(): ComingItem[] {
     const end = this.core.now() + COMING_MS;
-    return this.times()
+    return [...this.times(), ...this.putOff()]
       .filter((row) => row.at <= end)
+      .sort((a, b) => a.at - b.at)
       .slice(0, COMING_MAX);
+  }
+
+  private putOff(): ComingItem[] {
+    const { room, saved } = this.core;
+    if (room === null || !saved.on) return [];
+    return room.store.messages({ limit: OPEN_MAX, later: true }).map(comesBack);
   }
 
   /** The first of all that comes, however far away. */
@@ -105,7 +112,14 @@ function messageNeed(message: MessageRow): NeedItem {
     at: message.at,
     jobId: message.jobId,
     messageId: message.id,
+    asks: message.question !== null,
   };
+}
+
+/** What has no job of its own comes back as what it is to the user then: a reminder. */
+function comesBack({ id, jobId, kind, title, laterUntil, at }: MessageRow): ComingItem {
+  const isWork = kind !== 'problem' && kind !== 'hello';
+  return { jobId, kind: isWork ? kind : 'reminder', title, at: laterUntil ?? at, messageId: id };
 }
 
 function watching(store: PersonalStore): PersonalToday['watching'] {

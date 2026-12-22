@@ -1,7 +1,7 @@
 /** The Memory and the Activity page: notes with their changes, the export, and what Personal did. */
 
 import { ApiError } from '../../api/errors.js';
-import { planWords } from '../plan.js';
+import { planLabel } from '../plan.js';
 import type { PersonalApi, PersonalStore } from '../ports.js';
 import {
   type JobInput,
@@ -100,7 +100,7 @@ export class NoteDesk {
     const { now, zone } = this.core.clock();
     const day = dateIn(now, zone);
     const parts = [`# Personal, ${day}`, ...this.notesText(store, zone), ...this.jobsText(store, now, zone)];
-    if (parts.length === 1) parts.push('There are no notes and no jobs.');
+    if (parts.length === 1) parts.push('There are no notes, routines, monitors, reminders or tasks.');
     return { name: `Personal ${day}.md`, text: `${parts.join('\n\n')}\n` };
   }
 
@@ -117,7 +117,7 @@ export class NoteDesk {
     return JOB_KINDS.flatMap((kind) => {
       const rows = jobs
         .filter((job) => job.kind === kind)
-        .map((job) => jobText(job, `${planWords(job.plan, now, zone)}, ${STATES[job.state]}`));
+        .map((job) => jobText(job, `${planLabel(job.plan, now, zone)}, ${STATES[job.state]}`));
       return rows.length === 0 ? [] : [`## ${JOB_HEADS[kind]}`, rows.join('\n')];
     });
   }

@@ -7,6 +7,7 @@
 import { useRef, useSyncExternalStore } from 'react';
 
 import { getConnectionGeneration, getTransportUp, subscribeConnection } from '../connection';
+import { subscribeMinute } from './minute';
 import { personalState } from './state';
 import type { PersonalState } from './types';
 
@@ -57,6 +58,11 @@ export interface ResourceSpec<T> {
   revs: readonly Rev[];
   /** Two loads start at least this far apart, while there is something to show. */
   gapMs?: number;
+  /**
+   * The data is old although no `rev` moved. It is asked once a minute while the window is visible, and `true` loads
+   * again.
+   */
+  isStale?: (shown: T, now: number) => boolean;
 }
 
 const LOADING: Shown<never> = {
@@ -104,6 +110,7 @@ export class LiveResource<T> implements Resource<T> {
     if (this.listeners.size === 1) {
       // The client of a new port is made after its listeners were called.
       this.ends = [personalState.subscribe(this.check), subscribeConnection(() => queueMicrotask(this.check))];
+      if (this.spec.isStale !== undefined) this.ends.push(subscribeMinute(this.onMinute));
       this.check();
     }
     return () => {
@@ -167,6 +174,11 @@ export class LiveResource<T> implements Resource<T> {
     }
     if (revText(this.spec.revs) !== this.seenRev) this.wantsLoad = true;
     this.next();
+  };
+
+  private readonly onMinute = (): void => {
+    if (this.base === null || document.visibilityState !== 'visible') return;
+    if (this.spec.isStale?.(this.base, Date.now()) === true) this.reload();
   };
 
   private next(): void {

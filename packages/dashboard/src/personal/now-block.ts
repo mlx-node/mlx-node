@@ -9,9 +9,9 @@ import { NOW_NOTE_MARKER } from '../chat/attachment-rule.js';
 import { normalizeAddress } from '../chat/web/ledger-file.js';
 import { clockLines } from './day-words.js';
 import { charsFor, clipTokens, tokensOf } from './json-text.js';
-import { planWords } from './plan.js';
+import { planLabel } from './plan.js';
 import type { JobRow, SaidRow } from './ports.js';
-import { aboutUser, defused, earlierChat, oneLine } from './prompts.js';
+import { aboutUser, earlierChat, oneLine, quotedLines } from './prompts.js';
 import type {
   ComingItem,
   MonitorTarget,
@@ -57,12 +57,14 @@ export type About =
 
 export interface AboutUserInput {
   settings: Pick<PersonalSettings, 'userName' | 'style' | 'styleNote'>;
-  /** The last used first. Empty while the notes may not go to this engine. */
-  notes: readonly PersonalNote[];
+  /** The last used first. Null while they may not go to this engine. */
+  notes: readonly PersonalNote[] | null;
 }
 
 export interface EarlierInput {
   handover: string | null;
+  /** When the session of the note ended, if it is an older one than the rows are from. */
+  handoverAt: number | null;
   /** The last rows of the session before, oldest first; the hidden ones left out. */
   said: readonly Pick<SaidRow, 'who' | 'text'>[];
   endedAt: number;
@@ -236,7 +238,7 @@ function aboutLines(about: About, clock: Clock, addresses: string[]): string[] {
   const { message, job } = about;
   const lines = [`The user answers ${message.id}. ${OWN_WORDS}`, messageLine(message, clock, addresses)];
   if (message.report !== null && message.report.trim() !== '') {
-    lines.push('Its report:', clipTokens(defused(message.report).trim(), REPORT_TOKENS));
+    lines.push('Its report. Each line of it starts with ">":', clipTokens(quotedLines(message.report), REPORT_TOKENS));
   }
   if (job !== null) lines.push(jobOfMessage(job));
   return lines;
@@ -251,7 +253,7 @@ function jobOfMessage(job: AboutJob): string {
 
 function jobLines(job: AboutJob, clock: Clock, addresses: string[]): string[] {
   const state = job.state === 'draft' ? 'not turned on yet' : job.state;
-  const when = planWords(job.plan, clock.now, clock.zone);
+  const when = planLabel(job.plan, clock.now, clock.zone);
   const lines = [`[${job.id}, ${job.kind} "${oneLine(job.title, 80)}", ${state}] ${when}`];
   if (job.target !== null) lines.push(`Watches: ${targetWords(job.target, addresses)}`);
   if (job.task.trim() !== '') lines.push(`Task: ${oneLine(job.task, TASK_CHARS)}`);
@@ -288,18 +290,19 @@ export function aboutPart(
   clock: Clock,
   tokens = ABOUT_TOKENS,
 ): { text: string; noteIds: string[] } {
-  const notes = inOrder(input.notes, clock.now);
-  const sample = notes.map((note) => note.text).join('');
+  const notes = input.notes === null ? null : inOrder(input.notes, clock.now);
+  const sample = (notes ?? []).map((note) => note.text).join('');
   const dayOf = (at: number): string => dateIn(at, clock.zone);
   const build = (chars: number): { text: string; ids: string[] } =>
     aboutUser({
       settings: input.settings,
-      notes: withinRules(notes, chars),
+      notes,
       today: dayLabel(dayOf(clock.now)),
       dayOf,
       chars,
     });
-  const frame = tokensOf(aboutUser({ settings: input.settings, notes: [], today: '', dayOf, chars: 0 }).text);
+  // Without a place for any note: the line that counts them has its place in the budget.
+  const frame = tokensOf(build(0).text);
   const { text, ids } = build(charsFor(tokens - frame - 40, sample));
   return { text, noteIds: ids };
 }
@@ -313,16 +316,6 @@ function inOrder(notes: readonly PersonalNote[], now: number): PersonalNote[] {
     ...newest(live.filter((note) => note.kind !== 'rule' && note.pinned)),
     ...live.filter((note) => note.kind !== 'rule' && !note.pinned),
   ];
-}
-
-/** `aboutUser` keeps every rule it gets: rules that would fill more than the whole part lose their oldest. */
-function withinRules(notes: readonly PersonalNote[], chars: number): PersonalNote[] {
-  let left = chars;
-  return notes.filter((note) => {
-    if (note.kind !== 'rule') return true;
-    left -= note.text.length + 24;
-    return left >= 0;
-  });
 }
 
 // ---- The session before ------------------------------------------------------------------------------------------
@@ -340,6 +333,7 @@ export function earlierPart(
   const sample = said.map((row) => row.text).join('');
   const text = earlierChat({
     handover,
+    handoverOn: input.handoverAt === null ? null : dayLabel(dateIn(input.handoverAt, zone)),
     said,
     endedOn: dayLabel(dateIn(input.endedAt, zone)),
     closedFiles: files,

@@ -10,7 +10,8 @@ import type { JobInput, JobPreview, PersonalJob } from '../src/personal/types.js
 import { zoneOf } from '../src/personal/zone-time.js';
 import type { ApiCall } from '../src/runtime.js';
 import { ROUTINES } from '../ui/src/components/arc-x/agent-routines/agent-routines.js';
-import { ROUTINE_FORM as FORM } from '../ui/src/components/arc-x/agent-routines/routine-form.js';
+import { emptyRoutineDraft, ROUTINE_FORM as FORM } from '../ui/src/components/arc-x/agent-routines/routine-form.js';
+import { planFacts } from '../ui/src/components/personal/plan-facts.js';
 import { PERSONAL } from '../ui/src/lib/personal/personal-strings.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
 import { movedPlan, wallOf } from '../ui/src/lib/personal/wall-time.js';
@@ -18,6 +19,7 @@ import { toast } from '../ui/src/lib/toast.js';
 import { changeOf } from '../ui/src/pages/personal/routines/job-form.js';
 import { changesOf } from '../ui/src/pages/personal/routines/job-notice.js';
 import { ROUTINES_PAGE as WORDS } from '../ui/src/pages/personal/routines/routines-strings.js';
+import { TEMPLATES } from '../ui/src/pages/personal/routines/templates.js';
 import { type Preview, usePreview } from '../ui/src/pages/personal/routines/use-preview.js';
 import { AppShell } from '../ui/src/shell/app-shell.js';
 import { APP_ROUTES } from '../ui/src/shell/routes.js';
@@ -131,8 +133,8 @@ describe('the preview of a form', () => {
   };
   const page = (url: string): JobInput => input({ kind: 'monitor', target: { type: 'page', url, lookFor: null } });
   const seen: { now: Preview | null } = { now: null };
-  function Probe({ of }: { of: JobInput }): ReactElement {
-    seen.now = usePreview(of, Date.now());
+  function Probe({ of, jobId }: { of: JobInput; jobId?: string }): ReactElement {
+    seen.now = usePreview(of, Date.now(), jobId);
     return createElement('p');
   }
   const asked = (): unknown[] => answersTo('POST', 'jobs/preview').map(({ body }) => (body as JobInput).target);
@@ -165,6 +167,66 @@ describe('the preview of a form', () => {
     rerender(createElement(Probe, { of: { ...page(''), title: 'Tickets', task: 'Say what is new.' } }));
     await pause(600);
     expect(asked()).toHaveLength(1);
+  });
+
+  it('names the job that the form changes, and says that the old times are old until the new ones come', async () => {
+    const [first, second] = [Date.now() + HOUR, Date.now() + 2 * HOUR];
+    const late = deferred({ when: '', next: [second], problem: null });
+    serve({ 'POST /personal/jobs/preview': sequence({ when: '', next: [first], problem: null }, late.body) });
+    mount(createElement(Probe, { of: input({}), jobId: 'j_1' }));
+    await waitFor(() => seen.now?.next[0] === first);
+    expect(seen.now?.isOld).toBe(false);
+    expect(answersTo('POST', 'jobs/preview')[0]?.body).toMatchObject({ jobId: 'j_1' });
+    rerender(createElement(Probe, { of: input({ plan: { type: 'every', minutes: 120 } }), jobId: 'j_1' }));
+    expect(seen.now).toMatchObject({ next: [first], isOld: true });
+    await waitFor(() => asked().length === 2, 2_000);
+    late.release();
+    await waitFor(() => seen.now?.next[0] === second);
+    expect(seen.now?.isOld).toBe(false);
+  });
+
+  it('gives the reason of the host when it refuses the form, and only then', async () => {
+    const tooLong = 'The address can have 2,000 characters at most.';
+    serve({ 'POST /personal/jobs/preview': sequence(stubError('E_UNPROCESSABLE', tooLong), STUB_FAILURE) });
+    mount(createElement(Probe, { of: page('https://long.example') }));
+    await waitFor(() => seen.now?.problem === tooLong);
+    expect(seen.now?.isFailed).toBe(false);
+    rerender(createElement(Probe, { of: page('https://other.example') }));
+    await waitFor(() => seen.now?.isFailed === true, 2_000);
+    expect(seen.now?.problem).toBeNull();
+  });
+});
+
+describe('a template', () => {
+  it('makes a reminder, and a task that tells at once', () => {
+    const now = Date.now();
+    const draftOf = (id: string) => TEMPLATES.find((template) => template.id === id)!.draft(now);
+    expect(draftOf('remind')).toEqual(emptyRoutineDraft('reminder', now));
+    expect(draftOf('tonight')).toMatchObject({ kind: 'task', delivery: 'message' });
+  });
+
+  it('is offered with the name of the agent on the empty page', async () => {
+    await open('/personal/routines', {
+      '/personal/jobs': { jobs: [] },
+      '/personal/state': { state: personalState({ agentName: 'Ada' }) },
+    });
+    await waitFor(() => shows('Start with one of these, or ask Ada for one.'));
+  });
+});
+
+describe('the plan card', () => {
+  it('says a condition with "when", and only what is not as usual', () => {
+    const said = (more: Partial<JobInput>, isBriefOff = false): string[] => {
+      const { tellWhen, stopWhen } = planFacts({ ...personalJob(), ...more }, '', isBriefOff);
+      return [tellWhen, stopWhen];
+    };
+    expect(said({ tellWhen: 'There is a new paper.', stopWhen: 'The talk is over.', atNight: true })).toEqual([
+      'when there is a new paper, also at night',
+      'when the talk is over',
+    ]);
+    expect(said({ delivery: 'brief' })).toEqual(['each time, with the brief', '']);
+    expect(said({ delivery: 'brief' }, true)).toEqual(['each time, without a notification', '']);
+    expect(said({ kind: 'task', delivery: 'brief', atNight: true })).toEqual(['when it is done', '']);
   });
 });
 
@@ -281,9 +343,20 @@ describe('a proposal', () => {
   it('shows each thing that changes, as it is and as it would be', () => {
     expect(changesOf(job, null)).toEqual([
       { label: WORDS.proposal.when, now: 'Every Friday at 08:00', next: 'Every Friday at 07:00' },
-      { label: ROUTINES.facts.tells, now: ROUTINES.tellsAlways, next: 'there is a new paper' },
+      { label: ROUTINES.facts.tells, now: ROUTINES.tellsAlways, next: 'When there is a new paper' },
       { label: ROUTINES.facts.night, now: WORDS.proposal.night.off, next: WORDS.proposal.night.on },
     ]);
+  });
+
+  it('says where a result goes as it is: not for a task, and not in a brief that is off', () => {
+    const toBrief = { ...job, proposal: { ...job.proposal!, input: { ...job, delivery: 'brief' as const } } };
+    const goes = (isBriefOff: boolean): string | undefined =>
+      changesOf(toBrief, null, isBriefOff).find(({ label }) => label === ROUTINES.facts.goes)?.next;
+    expect(goes(false)).toBe(ROUTINES.goes.brief);
+    expect(goes(true)).toBe(ROUTINES.goes.silent);
+    const task = { ...toBrief, kind: 'task' as const, proposal: null };
+    const input = { ...task, delivery: 'brief' as const, atNight: true };
+    expect(changesOf({ ...task, proposal: { input, when: task.when, at: 1 } }, null)).toEqual([]);
   });
 
   it('is not used when the job changed since, and says so in its place', async () => {
@@ -318,8 +391,8 @@ describe('a write that fails', () => {
       '/personal/jobs': { jobs: [personalJob()] },
       'POST /personal/jobs/j_1/state': slow.body,
     });
-    const isOn = (): string | null => control('switch', ROUTINES.switchName('Papers')).getAttribute('aria-checked');
-    await press(control('switch', ROUTINES.switchName('Papers')));
+    const isOn = (): string | null => control('switch', 'Papers').getAttribute('aria-checked');
+    await press(control('switch', 'Papers'));
     expect(isOn()).toBe('false');
     slow.release();
     await waitFor(() => isOn() === 'true');

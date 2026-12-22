@@ -72,6 +72,7 @@
 .question {
   margin: 0;
   font-weight: 500;
+  text-align: start;
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
@@ -153,7 +154,9 @@
   min-width: 0;
   min-height: var(--control-height-sm);
   flex: 1;
-  align-items: center;
+  align-items: flex-start;
+  box-sizing: border-box;
+  padding-block: calc((var(--control-height-sm) - 20px) / 2);
   margin: 0;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
@@ -162,13 +165,22 @@
 
 .settled > svg {
   flex: none;
+  margin-top: calc((20px - 14px) / 2);
 }
 
+/* A moment is whole at every width. */
 .settled > span {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* An answer can be a page: its first lines stand here, the whole of it in the thread. */
+.settled > [data-reply] {
+  display: -webkit-box;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
 }
 
 /* A message that needs nothing any more steps back. */

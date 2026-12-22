@@ -82,14 +82,17 @@ describe('what a run is given', () => {
 
   test('without a search provider a job for the web says so, and a monitor of a page goes on without it', async () => {
     const parts = await personalParts({}, (store) => void store.addJob(task()), { webRules: () => null });
+    parts.store.addNote(newNote('Never name my clinic.', { kind: 'rule' }), 'person');
     expect(parts.host.runs).toHaveLength(0);
     expect(lastMessage(parts)?.text).toBe(
-      'This did not work. Web search is off. You can set it up in Settings, Web search.',
+      'This did not work. Web search is not set up. Choose a provider on the Web Search page.',
     );
     put(parts.store, monitor(), { seen: 'old' });
     parts.checker.answer = () => ({ type: 'news', seen: 'new', news: news('a') });
     await parts.after(20_000);
     expect(parts.host.last.input).toMatchObject({ web: false, addresses: [] });
+    // What it tells is given to its next run, and that one can read the web.
+    expect(parts.host.last.input.prompt).not.toContain('clinic');
   });
 });
 
@@ -136,12 +139,12 @@ describe('the end of a run', () => {
     await parts.host.last.end({ value: { result: 'maybe' }, text: 'Something.' });
     expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({
       result: 'failed',
-      why: 'The model gave no result in the asked form.',
+      why: 'The model gave no clear answer.',
     });
     expect(parts.store.job('j_2')).toMatchObject({
       fails: 1,
       state: 'on',
-      problem: 'The model gave no result in the asked form.',
+      problem: 'The model gave no clear answer.',
     });
     expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
   });
@@ -149,7 +152,7 @@ describe('the end of a run', () => {
   test('half a text of a run whose engine died is no result', async () => {
     const parts = await personalParts({}, (store) => store.addJob(task()));
     await parts.host.last.end({ outcome: 'inference-lost', error: 'engine', text: 'Let me look at' });
-    expect(lastMessage(parts)?.text).toBe('This did not work. The engine stopped during the run.');
+    expect(lastMessage(parts)?.text).toBe('This did not work. The engine stopped before it was done.');
   });
 
   test('a monitor whose run never read the change has failed, and the change is seen again', async () => {
@@ -161,7 +164,7 @@ describe('the end of a run', () => {
     await parts.host.last.end({ value: told('It is back.') });
     expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({
       result: 'failed',
-      why: 'The run did not read what had changed.',
+      why: 'The model did not read what had changed.',
     });
     expect(parts.store.job('j_1')).toMatchObject({ seen: 'old', fails: 1 });
     await parts.after(HOUR);
@@ -203,7 +206,22 @@ describe('the end of a run', () => {
     const parts = await personalParts({}, (store) => store.addJob(newJob({ stopWhen: 'the paper is out' })));
     await parts.host.last.end({ value: told('It is out.', { stop: true }) });
     expect(parts.store.job('j_1')?.state).toBe('ended');
-    expect(lastMessage(parts)?.text).toContain('it has ended');
+    expect(lastMessage(parts)?.text).toContain('so it stops now');
+  });
+
+  test('a job that the user changed meanwhile goes on, and no word says that it ended or is paused', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(newJob({ stopWhen: 'the paper is out' }));
+      put(store, newJob({ title: 'News' }), { fails: 2 });
+    });
+    parts.store.patchJob('j_1', { task: 'Look for two papers.' });
+    await parts.host.last.end({ value: told('It is out.', { stop: true }) });
+    expect(lastMessage(parts)).toMatchObject({ text: 'It is out.', jobEnded: false });
+    expect(parts.store.job('j_1')?.state).toBe('on');
+    parts.store.patchJob('j_2', { task: 'Only good news.' });
+    await parts.host.last.end({ outcome: 'model-error', error: 'model' });
+    expect(parts.store.job('j_2')?.state).toBe('on');
+    expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
   });
 
   test('a result for a job that the user deleted writes nothing', async () => {
@@ -247,6 +265,22 @@ describe('the end of a run', () => {
     expect(parts.store.job('j_1')?.state).toBe('ended');
     expect(lastMessage(parts)?.text).toBe('Three compared.');
   });
+});
+
+test('a run says what it does by the names of its tools, with their server or without', async () => {
+  const parts = await personalParts({}, (store) => store.addJob(task()));
+  const steps = ['web_search', 'mlx_web__web_fetch', 'job_data', 'StructuredOutput', 'other_tool', 'h'].map((tool) => {
+    parts.host.last.input.onStep(tool);
+    return parts.runner.running()?.step;
+  });
+  expect(steps).toEqual([
+    'Searches the web',
+    'Reads a page',
+    'Reads what it needs',
+    'Writes the result',
+    'Works',
+    'Works',
+  ]);
 });
 
 describe('who is next', () => {
@@ -303,6 +337,37 @@ describe('who is next', () => {
     expect(parts.store.job('j_1')).toMatchObject({ state: 'on', nextAt: START + DAY });
     await parts.after(DAY);
     expect(parts.gate.asked.at(-1)).toEqual({ mayUseBattery: false });
+  });
+
+  test('Run now right after Stop is a new run, also while the agent still lets go of the old one', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(newJob({ nextAt: START })));
+    const old = parts.host.last.input.runId;
+    parts.runner.stopRun(old);
+    const run = parts.runner.runNow('j_1')!;
+    expect(run.id).not.toBe(old);
+    // A second press is the same run.
+    expect(parts.runner.runNow('j_1')!.id).toBe(run.id);
+    await settle();
+    expect(parts.host.last.input.runId).toBe(run.id);
+    await parts.host.last.end({ value: told('News.') });
+    expect(parts.store.run(old)).toMatchObject({ state: 'cancelled', why: 'You stopped it.' });
+    expect(parts.store.run(run.id)).toMatchObject({ result: 'told' });
+  });
+
+  test('Run now does not wait for the next try, and a clock put back holds no try up', async () => {
+    const parts = await personalParts();
+    parts.host.refuses = true;
+    parts.store.addJob(newJob({ nextAt: START }));
+    await parts.after(20_000);
+    await parts.after(20_000);
+    expect(parts.host.runs).toHaveLength(1);
+    parts.runner.runNow('j_1');
+    await settle();
+    expect(parts.host.runs).toHaveLength(2);
+    // It waits 5 minutes now, and the clock goes back by three hours.
+    parts.host.refuses = false;
+    await parts.after(-3 * HOUR);
+    expect(parts.host.runs).toHaveLength(3);
   });
 
   test('a run gives way to the user as often as needed, in its own place', async () => {
@@ -485,6 +550,115 @@ describe('monitors', () => {
     expect(parts.store.messages({ limit: 9 })).toHaveLength(5);
   });
 
+  describe('the same change once more', () => {
+    /** A page that shows the change `slot`, or is as it was. */
+    const shows = (parts: Parts, slot: string | null): void => {
+      parts.checker.answer = () =>
+        slot === null ? { type: 'same', seen: 'old' } : { type: 'news', seen: slot, news: news(slot) };
+    };
+    const watching = async (): Promise<Parts> => {
+      const parts = await personalParts({}, (store) => put(store, monitor(), { seen: 'old' }));
+      await parts.checker.looks[0]!.answer({ type: 'same', seen: 'old' });
+      return parts;
+    };
+    const tells = async (parts: Parts): Promise<void> => {
+      const before = parts.store.messages({ limit: 99 }).length;
+      parts.gate.now = { free: true, modelId: 'model-1' };
+      parts.host.refuses = false;
+      await parts.after(HOUR);
+      parts.runner.jobData(parts.host.last.input.runId, 1);
+      await parts.host.last.end({ value: told(`Change ${before + 1}.`) });
+      expect(parts.store.messages({ limit: 99 })).toHaveLength(before + 1);
+    };
+
+    test('tells when it went away before its run could start', async () => {
+      const parts = await watching();
+      parts.gate.now = { free: false, why: 'busy' };
+      shows(parts, 'cheap');
+      await parts.after(HOUR);
+      shows(parts, null);
+      await parts.after(HOUR);
+      expect(parts.store.openRuns()).toEqual([]);
+      shows(parts, 'cheap');
+      await tells(parts);
+    });
+
+    test('tells after three failures and Turn on again', async () => {
+      const parts = await watching();
+      shows(parts, 'cheap');
+      for (let i = 0; i < 3; i++) {
+        await parts.after(HOUR);
+        await parts.host.last.end({ outcome: 'interrupted' });
+      }
+      expect(parts.store.job('j_1')).toMatchObject({ state: 'paused' });
+      parts.store.patchJob('j_1', { state: 'on', fails: 0, problem: null, nextAt: parts.clock.now });
+      await tells(parts);
+    });
+
+    test('tells after a pause of the job, and after Off, in the middle of its wait', async () => {
+      const parts = await watching();
+      parts.gate.now = { free: false, why: 'engine-off' };
+      shows(parts, 'cheap');
+      await parts.after(HOUR);
+      parts.store.patchJob('j_1', { state: 'paused' });
+      parts.runner.dropJob('j_1', 'You paused it.');
+      parts.store.patchJob('j_1', { state: 'on', nextAt: parts.clock.now });
+      await parts.after(20_000);
+      expect(parts.store.openRuns()).toHaveLength(1);
+      await parts.ticker.stop();
+      await parts.runner.off();
+      parts.runner.open();
+      parts.ticker.start();
+      await tells(parts);
+    });
+
+    test('is passed over once the user stopped its run, until the page changes or the job does', async () => {
+      const parts = await watching();
+      shows(parts, 'cheap');
+      await parts.after(HOUR);
+      parts.runner.stopRun(parts.host.last.input.runId);
+      await settle();
+      for (let i = 0; i < 3; i++) await parts.after(HOUR);
+      expect(parts.host.runs).toHaveLength(1);
+      // Another change is news.
+      shows(parts, 'cheaper');
+      await tells(parts);
+      expect(parts.host.runs).toHaveLength(2);
+
+      shows(parts, 'cheap');
+      await parts.after(HOUR);
+      parts.runner.stopRun(parts.host.last.input.runId);
+      await settle();
+      await parts.after(HOUR);
+      expect(parts.host.runs).toHaveLength(3);
+      parts.clock.now += 1;
+      parts.store.patchJob('j_1', { tellWhen: 'it is under 2,000' });
+      await tells(parts);
+    });
+  });
+
+  test('a part that changes at each look is named on the Activity page once it counts no more', async () => {
+    const parts = await personalParts({}, (store) => put(store, monitor(), { seen: 'old' }));
+    const named = (): Array<string | undefined> =>
+      parts.store
+        .activity({ limit: 20 })
+        .map((row) => row.detail)
+        .filter((detail) => detail?.startsWith('Not compared'));
+    const words = (names: string): string => `Not compared any more, because it changes at each look: ${names}.`;
+    await parts.checker.looks[0]!.answer({ type: 'same', seen: 's', ignored: ['1,999\nEUR', 'x'.repeat(100)] });
+    expect(named()).toEqual([words(`“1,999 EUR” and “${'x'.repeat(59)}…”`)]);
+
+    // Beside a change: only when the change was told, because until then the old state counts.
+    parts.checker.answer = () => ({ type: 'news', seen: 'new', news: news('a'), ignored: ['Views today'] });
+    await parts.after(HOUR);
+    await parts.host.last.end({ outcome: 'interrupted' });
+    expect(named()).toHaveLength(1);
+    await parts.after(HOUR);
+    parts.runner.jobData(parts.host.last.input.runId, 1);
+    await parts.host.last.end({ value: told('News.') });
+    expect(named()).toEqual([words('“Views today”'), expect.any(String)]);
+  });
+
   test('the app writes the message of a folder, and it opens nothing', async () => {
     const parts = await personalParts({}, (store) => put(store, folder(), { seen: 'old' }));
     await parts.checker.looks[0]!.answer({
@@ -576,10 +750,22 @@ describe('monitors', () => {
     await parts.checker.looks[0]!.answer({ type: 'same', seen: 'old' });
     expect(lastMessage(parts)?.text).toBe('There is nothing new since the first look.');
     expect(parts.host.runs).toHaveLength(0);
+    for (const [state, next] of [
+      ['on', 'The next look tells you.'],
+      ['paused', 'Look again in a moment.'],
+    ] as const) {
+      parts.clock.now += 1;
+      parts.store.patchJob('j_1', { state });
+      parts.runner.runNow('j_1');
+      await parts.checker.looks.at(-1)!.answer({ type: 'same', seen: 'old', unsettled: true });
+      expect(lastMessage(parts)?.text).toBe(`A file there is new or still being written. ${next}`);
+    }
+    parts.store.patchJob('j_1', { state: 'on' });
+    parts.clock.now += 1;
     parts.runner.runNow('j_1');
     // Another millisecond, another run.
     parts.clock.now += 1;
-    await parts.checker.looks[1]?.answer({ type: 'failed', code: 'offline', reason: 'No network', retryAt: null });
+    await parts.checker.looks.at(-1)!.answer({ type: 'failed', code: 'offline', reason: 'No network', retryAt: null });
     parts.runner.runNow('j_1');
     await settle();
     await parts.checker.looks.at(-1)!.answer({ type: 'failed', code: 'offline', reason: 'No network', retryAt: null });

@@ -51,9 +51,9 @@ export function DeleteEverything({
           ? fill(words.all.text, { agent })
           : `${fill(goes, { agent, n: formatNumber(notes ?? 0) })} ${words.memory.stays}`
       }
-      confirmLabel={words.confirm}
+      confirmLabel={words[what].confirm}
       workingLabel={words.working}
-      successLabel={words.done}
+      successLabel={words[what].done}
       errorTitle={words.failed}
       onConfirm={async () => {
         try {
@@ -61,7 +61,7 @@ export function DeleteEverything({
         } catch (error) {
           throw new Error(problemWords(error), { cause: error });
         }
-        toast.success(words.done);
+        toast.success(words[what].done);
       }}
       onDone={onDone}
       returnFocus={returnFocus}

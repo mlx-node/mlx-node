@@ -1,3 +1,18 @@
+/** Undo gives the messages of the job back their old place; the answered message itself does not open again. */
+const UNDONE = {
+  undone: { one: 'Undone. The message stays done.', many: 'Undone. The messages stay done.' },
+} as const;
+const WITH_BRIEF = {
+  done: 'comes with the brief from now on',
+  doneMany: 'come with the brief from now on',
+  ...UNDONE,
+} as const;
+const SILENT = {
+  done: 'comes without a notification from now on',
+  doneMany: 'come without a notification from now on',
+  ...UNDONE,
+} as const;
+
 /** The words of the thread, its cards and Today. `{x}` is filled by `fill()` of `chat-strings.ts`. */
 export const THREAD = {
   /** The lines between the turns. */
@@ -7,6 +22,8 @@ export const THREAD = {
   partFailed: 'Earlier messages did not load.',
   partHurt: 'Some of this conversation could not be read.',
   loadingEarlier: 'Loading earlier messages',
+  /** Said to a screen reader. */
+  earlierLoaded: 'Earlier messages loaded',
 
   /** Above a message of the user, and above the message box. */
   about: 'To: {what}',
@@ -39,10 +56,15 @@ export const THREAD = {
     answer: 'Answer',
     less: 'Less of this',
     quieted: 'Comes with the brief from now on',
+    /** The same while the brief is switched off. */
+    quietedSilent: 'Comes without a notification from now on',
+    again: 'Turn on again',
+    isAgain: 'It is on again',
     actBy: 'By {when}',
     back: 'Comes back {when}',
     backSoon: 'Comes back later',
-    replied: 'You: {text}',
+    /** Before the answer of the user. */
+    replied: 'You:',
     closed: 'Done',
     report: 'Read more',
     reportLess: 'Close',
@@ -50,9 +72,16 @@ export const THREAD = {
     reportFailed: 'The rest did not load.',
     openJob: 'Open',
   },
+  /** After "Less of this", with the brief on and with the brief off. */
   undoKinds: {
-    routine: { one: 'routine', many: 'routines', done: 'comes with the brief now' },
-    monitor: { one: 'monitor', many: 'monitors', done: 'comes with the brief now' },
+    brief: {
+      routine: { one: 'routine', many: 'routines', ...WITH_BRIEF },
+      monitor: { one: 'monitor', many: 'monitors', ...WITH_BRIEF },
+    },
+    silent: {
+      routine: { one: 'routine', many: 'routines', ...SILENT },
+      monitor: { one: 'monitor', many: 'monitors', ...SILENT },
+    },
   },
 
   brief: {
@@ -87,6 +116,8 @@ export const THREAD = {
       change: 'when it changes',
       end: 'when it is done',
       brief: 'with the brief',
+      /** For the brief while it is switched off. */
+      silent: 'without a notification',
       night: 'also at night',
     },
     editing: 'Change the plan',
@@ -234,6 +265,8 @@ export const THREAD = {
   rows: {
     undo: 'Undo',
     undone: 'Undone',
+    /** Undo was pressed too late. */
+    changed: 'Changed since',
     unfinished: 'not finished',
   },
 
@@ -244,6 +277,10 @@ export const THREAD = {
     brief: 'Brief',
     needs: 'Needs you',
     allDone: 'Mark all messages done',
+    /** Beside a question that has no answer yet: it stays open. */
+    allButQuestions: 'Mark all but the questions done',
+    closedOne: '1 message is done',
+    closedMany: '{n} messages are done',
     comingUp: 'Coming up',
     watching: 'Watching',
     watchingOne: '1 thing',

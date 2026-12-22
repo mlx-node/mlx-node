@@ -22,7 +22,7 @@ const base: AgentPlanProps = {
   next: [T0, T0 + HOUR, T0 + 2 * HOUR, T0 + 3 * HOUR],
   target: 'https://shop.example/gpu',
   reads: 'web',
-  tellWhen: 'The price is under 900',
+  tellWhen: 'when the price is under 900',
   stopWhen: '',
   state: 'waiting',
   onTurnOn: () => {},
@@ -47,14 +47,14 @@ describe('AgentPlan', () => {
     expect(said['When']).toContain('Every hour');
     expect(said['Looks at']).toBe('https://shop.example/gpu');
     expect(said['Reads']).toBe('The web, not your notes');
-    expect(said['Tells you']).toBe('The price is under 900');
+    expect(said['Tells you']).toBe('When the price is under 900');
     expect(said['Stops']).toBe('When you turn it off');
   });
 
-  it('starts a condition with a capital, whatever the agent wrote', () => {
-    const said = facts(mount(plan({ tellWhen: 'the price is under 900', stopWhen: 'I bought it' })));
-    expect(said['Tells you']).toBe('The price is under 900');
-    expect(said['Stops']).toBe('I bought it');
+  it('starts a condition with a capital', () => {
+    const said = facts(mount(plan({ tellWhen: 'when the price is under 900', stopWhen: 'when I bought it' })));
+    expect(said['Tells you']).toBe('When the price is under 900');
+    expect(said['Stops']).toBe('When I bought it');
   });
 
   it('says that a job with no web and no notes still reads what it looks at', () => {
@@ -135,7 +135,7 @@ describe('AgentPlan', () => {
     const show = button(view, 'Show plan')!;
     expect(show.getAttribute('aria-expanded')).toBe('false');
     await press(show);
-    expect(facts(view)['Tells you']).toBe('The price is under 900');
+    expect(facts(view)['Tells you']).toBe('When the price is under 900');
     // The times of a plan that will not run are not promised.
     expect(view.querySelector('time')).toBeNull();
     expect(button(view, 'Hide plan')!.getAttribute('aria-expanded')).toBe('true');
@@ -148,7 +148,7 @@ describe('AgentPlan', () => {
     const view = mount(plan({ was }));
     const said = facts(view);
     expect(said['When']).toMatch(/Now: Every day at 08:00$/);
-    expect(said['Tells you']).toBe('The price is under 900Now: Each time');
+    expect(said['Tells you']).toBe('When the price is under 900Now: Each time');
     // Without a target it read its text alone.
     expect(said['Reads']).toBe('The web, not your notesNow: Only this text');
     expect(said['Stops']).toBe('When you turn it off');

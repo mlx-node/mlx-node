@@ -890,6 +890,11 @@ export const MODEL_NOTE_NAME = 'model-switch';
 /** The label of the now block's resource uri: the prompt of Personal calls the file by this name. */
 export const NOW_NOTE_NAME = 'now';
 
+/** A file of the user with the name of the now block gets another one: the model finds the block by its name. */
+function besideNowNote(name: string): string {
+  return name.trim().toLowerCase() === NOW_NOTE_NAME ? `${NOW_NOTE_NAME} (file)` : name;
+}
+
 /** What a prompt of Personal carries beside the message and its attachments. */
 export interface PersonalPromptExtras {
   /** The thread: the now block, always the last block. */
@@ -919,14 +924,15 @@ export function promptParams(
   personal: PersonalPromptExtras = {},
 ): Record<string, unknown> {
   const prompt: Array<Record<string, unknown>> = [{ type: 'text', text }];
-  for (const item of attachments) if (item.kind === 'file') prompt.push(resource(item.name, item.text));
+  const nameOf = personal.nowNote === undefined ? (name: string) => name : besideNowNote;
+  for (const item of attachments) if (item.kind === 'file') prompt.push(resource(nameOf(item.name), item.text));
   for (const item of attachments) {
     const note = pathNote(item);
-    if (note !== null && 'path' in item) prompt.push(resource(folderName(item.path), note));
+    if (note !== null && 'path' in item) prompt.push(resource(nameOf(folderName(item.path)), note));
   }
   const notes = pdfNotes(attachments, sessionId);
   let note = 0;
-  for (const item of attachments) if (item.kind === 'pdf') prompt.push(resource(item.name, notes[note++]!));
+  for (const item of attachments) if (item.kind === 'pdf') prompt.push(resource(nameOf(item.name), notes[note++]!));
   for (const item of attachments) {
     if (item.kind === 'image') prompt.push({ type: 'image', data: item.data, mimeType: item.mediaType });
   }

@@ -5,6 +5,10 @@
   color: var(--foreground);
 }
 
+.body:focus {
+  outline: none;
+}
+
 .field {
   display: grid;
   min-width: 0;

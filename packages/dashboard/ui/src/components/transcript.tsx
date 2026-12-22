@@ -541,6 +541,9 @@ function GroupBody(props: BodyProps): ReactElement {
                 {entry.text !== '' ? <ChatMarkdown text={entry.text} links={links} /> : null}
                 <AttachmentStrip readOnly items={sentChips(entry.attachments, entry.picturesRef, entry.ts)} />
               </div>
+            ) : props.promptLabel !== undefined ? (
+              // A prompt that the app wrote is lines, not Markdown.
+              <p className="m-0 whitespace-pre-wrap">{visibleText(entry.text)}</p>
             ) : (
               <ChatMarkdown text={entry.text} links={links} />
             )}

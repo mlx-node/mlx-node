@@ -1,4 +1,4 @@
-import { type ReactElement, useMemo } from 'react';
+import { type ReactElement, type Ref, useMemo } from 'react';
 import { type NavigateFunction, useNavigate } from 'react-router-dom';
 
 import { AgentStatus, type AgentStatusLine } from '../../../components/arc-x/agent-status/agent-status';
@@ -74,7 +74,7 @@ const said = (call: Promise<unknown>): Promise<unknown> =>
   });
 
 /** What Personal does now, or why it does not, with the one button that changes it. */
-export function StatusLine(): ReactElement {
+export function StatusLine({ ref }: { ref?: Ref<HTMLDivElement> }): ReactElement {
   const navigate = useNavigate();
   const times = useTimes();
   const now = usePersonalValue((state) => state?.now ?? null);
@@ -88,7 +88,7 @@ export function StatusLine(): ReactElement {
   const running = now?.running ?? null;
   const jobId = running?.jobId ?? null;
   return (
-    <div className={styles.status} data-on={status === null ? undefined : ''}>
+    <div ref={ref} className={styles.status} data-on={status === null ? undefined : ''}>
       <AgentStatus
         status={status}
         label={WORDS.label}

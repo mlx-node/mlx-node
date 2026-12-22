@@ -13,10 +13,20 @@ import { AutoHeight, failureText } from './memory-parts';
 import { NOTE_MAX, type MemoryEdit } from './memory-row';
 import { MEMORY, type MemoryKind } from './memory-words';
 
+/** A note that is not added yet. `kind` null: the user picked none. */
+export interface NoteDraft<K extends string = string> {
+  text: string;
+  kind: K | null;
+}
+
 export interface MemoryAddRowProps<K extends string = string> {
   kinds: readonly MemoryKind<K>[];
-  /** The kind picked at first; the last pick stays for the next note. Default the first kind. */
+  /** The kind until the user picks one, and the kind of a filter that changes over an empty field. Default the first. */
   defaultKind?: K;
+  /** What the field starts with: words that were typed and not added when it was last here. */
+  draft?: NoteDraft<K> | null;
+  /** Each change of the field and the kind. */
+  onDraft?: (draft: NoteDraft<K>) => void;
   /** Characters a note may have. Default 400. */
   maxLength?: number;
   /** Resolves with the id of the new note. A rejection shows its message under the field and keeps the text. */
@@ -33,12 +43,25 @@ const ROW_TEXT = { x: 12, y: 18 };
 export function MemoryAddRow<K extends string>({
   kinds,
   defaultKind,
+  draft: start = null,
+  onDraft,
   maxLength = NOTE_MAX,
   onAdd,
   onArrive,
 }: MemoryAddRowProps<K>): ReactElement {
-  const [draft, setDraft] = useState('');
-  const [kind, setKind] = useState<K | undefined>(defaultKind ?? kinds[0]?.id);
+  const offered = defaultKind ?? kinds[0]?.id;
+  const [{ text: draft, kind: picked }, setNote] = useState<NoteDraft<K>>(start ?? { text: '', kind: null });
+  const [lastOffered, setLastOffered] = useState(offered);
+  if (lastOffered !== offered) {
+    setLastOffered(offered);
+    // Words that are there keep the kind they were begun with.
+    setNote({ text: draft, kind: draft === '' ? null : (picked ?? lastOffered ?? null) });
+  }
+  const kind = picked ?? offered;
+  const change = (next: NoteDraft<K>): void => {
+    setNote(next);
+    onDraft?.(next);
+  };
   const [saving, setSaving] = useState(false);
   const [added, setAdded] = useState('');
   const [error, setError] = useState('');
@@ -66,7 +89,7 @@ export function MemoryAddRow<K extends string>({
         const box = field.current?.getBoundingClientRect();
         if (box !== undefined)
           onArrive?.({ id, from: { x: box.left - ROW_TEXT.x, y: box.top + box.height / 2 - ROW_TEXT.y } });
-        setDraft('');
+        change({ text: '', kind: picked });
         setAdded(MEMORY.addedTo(kinds.find((option) => option.id === kind)?.label ?? kind));
       },
       (reason: unknown) => {
@@ -95,7 +118,7 @@ export function MemoryAddRow<K extends string>({
           aria-invalid={problem === '' ? undefined : true}
           aria-describedby={problemId}
           onChange={(event) => {
-            setDraft(event.target.value);
+            change({ text: event.target.value, kind: picked });
             setError('');
           }}
         />
@@ -107,7 +130,7 @@ export function MemoryAddRow<K extends string>({
               value={kind}
               disabled={saving}
               menuWidth="content"
-              onValueChange={(next) => setKind(next as K)}
+              onValueChange={(next) => change({ text: draft, kind: next as K })}
             />
           </CompactField>
           <Button

@@ -36,6 +36,10 @@ import type {
 
 export const TODAY_GAP_MS = 5_000;
 
+/** A monitor looked since. A look that found nothing moves no `rev`, so that it wakes no phone. */
+const hasLooked = (jobs: readonly PersonalJob[], now: number): boolean =>
+  jobs.some(({ kind, state, nextAt }) => kind === 'monitor' && state === 'on' && nextAt !== null && nextAt <= now);
+
 const paged = <Row>(rows: Row[], hasMore: boolean, total: number | null = null): Paged<Row> => ({
   rows,
   hasMore,
@@ -43,7 +47,14 @@ const paged = <Row>(rows: Row[], hasMore: boolean, total: number | null = null):
 });
 
 export const todayList = new Family<null, PersonalToday>(
-  () => new LiveResource({ load: getToday, revs: ['messages', 'jobs', 'notes', 'settings'], gapMs: TODAY_GAP_MS }),
+  () =>
+    new LiveResource({
+      load: getToday,
+      revs: ['messages', 'jobs', 'notes', 'settings'],
+      gapMs: TODAY_GAP_MS,
+      // It has the last look of all monitors, not the time of the next one.
+      isStale: ({ watching }) => watching.count > 0,
+    }),
 );
 export const settingsList = new Family<null, PersonalSettings>(
   () => new LiveResource({ load: async () => (await getSettings()).settings, revs: ['settings'] }),
@@ -88,7 +99,7 @@ export const messageItem = new Family<string, PersonalMessage>(
   (id) => new LiveResource({ load: async () => (await getMessage(id)).message, revs: ['messages'] }),
 );
 export const jobList = new Family<null, PersonalJob[]>(
-  () => new LiveResource({ load: async () => (await getJobs()).jobs, revs: ['jobs'] }),
+  () => new LiveResource({ load: async () => (await getJobs()).jobs, revs: ['jobs'], isStale: hasLooked }),
 );
 export const endedJobList = new Family<null, Paged<PersonalJob>>(() =>
   pagedResource({

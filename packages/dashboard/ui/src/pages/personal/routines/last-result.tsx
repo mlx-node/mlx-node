@@ -10,6 +10,7 @@ import { MessageWords } from '../../../components/personal/report-text';
 import { fill } from '../../../lib/chat-strings';
 import { personalProblem } from '../../../lib/personal/api';
 import { useMessage } from '../../../lib/personal/lists';
+import { PERSONAL } from '../../../lib/personal/personal-strings';
 import { useTimes } from '../../../lib/personal/times';
 import { wallOf } from '../../../lib/personal/wall-time';
 import { messageAddress } from '../addresses';
@@ -34,7 +35,7 @@ export function LastResult({ messageId }: { messageId: string }): ReactElement |
         </div>
       );
     }
-    return personalProblem(live.error) === 'gone' ? null : <LoadProblem live={live} />;
+    return personalProblem(live.error) === 'gone' ? null : <LoadProblem live={live} title={PERSONAL.load.message} />;
   }
   return (
     <div className="grid justify-items-start gap-3">

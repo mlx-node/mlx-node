@@ -1,21 +1,44 @@
 /**
- * Whether a typed message asks to remember something or asks for a reminder, by small word lists. The answers are for
- * two rows of the app ("Nothing was set") and one switch (Learn from what I type, off), so a doubtful sentence is a no:
- * talk about remembering, a question about a reminder and a "do not remind me" are none. Languages: English, German,
- * French, Spanish, Italian, Portuguese, Dutch, Chinese, Japanese and Korean.
+ * Whether a typed message asks to remember or to forget something or asks for a reminder, by small word lists. The
+ * answers are for two rows of the app ("Nothing was set"), one switch (Learn from what I type, off) and a few guards, so
+ * a doubtful sentence is a no: talk about remembering, a question about a reminder and a "do not remind me" are none.
+ * Languages: English, German, French, Spanish, Italian, Portuguese, Dutch, Chinese, Japanese and Korean.
  */
 
-import { NEGATIONS, sentencesOf, wordsOf } from './evidence.js';
 import { isCjk } from './json-text.js';
+import { NEGATIONS, sentencesOf, wordsOf } from './words.js';
 
 /** The user asks to keep something in mind: "remember that I am vegetarian", "ab jetzt immer auf Deutsch". */
 export function asksToRemember(text: string): boolean {
-  return asks(text, REMEMBER, REMEMBER_CJK, true);
+  return asks(text, REMEMBER, REMEMBER_CJK, { strict: true });
+}
+
+/** The user asks not to keep what they tell: "don't save this", "merk dir das nicht". */
+export function asksNotToRemember(text: string): boolean {
+  return asks(text, KEEP_OUT, KEEP_OUT_CJK, { strict: true, open: true });
 }
 
 /** The user asks to be told something at a time: "remind me at 5", "stell mir eine Erinnerung für morgen". */
 export function asksForReminder(text: string): boolean {
-  return asks(text, REMIND, REMIND_CJK, false);
+  return asks(text, REMIND, REMIND_CJK, {});
+}
+
+/** The user asks to forget something: "forget that I live in Graz", "lösch die Notiz". */
+export function asksToForget(text: string): boolean {
+  return asks(text, FORGET, FORGET_CJK, { strict: true, open: true });
+}
+
+/** The user asks to forget more than one thing at once: "delete all my notes", "vergiss alles über Lena". */
+export function asksToForgetAll(text: string): boolean {
+  const sentences = sentencesOf(text).map((sentence) => sentence.text);
+  return sentences.some((sentence, i) => {
+    if (!asksToForget(sentence)) return false;
+    const words = wordsOf(sentence).map((word) => word.text);
+    if (words.some((word) => ALL_WORDS.has(word)) || ALL_CJK.test(sentence)) return true;
+    // "Delete my notes. All of them." But not "Forget the car. Tell me all about Rome."
+    const next = sentences[i + 1] ?? '';
+    return ALL_WORDS.has(wordsOf(next)[0]?.text) && !/[?？]\s*$/.test(next);
+  });
 }
 
 interface Phrases {
@@ -33,6 +56,8 @@ const REMEMBER: Phrases[] = [
   {
     say:
       '^remember that|^remember this|^remember i|^remember im|^remember ill|^remember my|^remember our|^remember to|^remember$|' +
+      '^remember not|^remember never|^remember … is|^remember … has|^remember … hates|^remember … likes|^remember … loves|' +
+      '^remember … lives|^remember … works|^remember … needs|^remember … wants|^remember … cant|^remember … doesnt|' +
       '^always remember|you remember that|you remember this|you remember my|you remember i|you remember im|from now on',
     notAfter: 'do did if when',
   },
@@ -40,7 +65,8 @@ const REMEMBER: Phrases[] = [
     say:
       'keep in mind|keep this in mind|keep that in mind|bear in mind|make a note|take a note|make a mental note|save a note|' +
       'add a note|^note that|note this down|write this down|write that down|memorize|memorise|^save this|^save that|' +
-      'dont forget that|^dont forget$|dont forget i|dont forget im|dont forget my',
+      'you save that i|you save that my|you note that|dont forget that|^dont forget$|dont forget i|dont forget im|' +
+      'dont forget my',
     notAfter: 'ill i will we you they to',
   },
   // German
@@ -48,14 +74,15 @@ const REMEMBER: Phrases[] = [
     say:
       'merk dir|merke dir|merken sie sich|merkst du dir|du dir … merken|sie sich … merken|du dir … merkst|' +
       'vergiss nicht dass|^vergiss nicht$|vergiss bitte nicht dass|^vergiss bitte nicht$|notier dir|notiere dir|schreib dir auf|schreib dir das auf|speicher dir|' +
-      'speichere dir|behalte im kopf|behalte das im kopf|ab jetzt|ab sofort|von jetzt an|von nun an|bitte in zukunft',
+      'speichere dir|^speicher dass|^speicher$|^speichere dass|^speichere$|^speichern sie dass|denk dran|denk daran|denke daran|' +
+      'denken sie daran dass|^merken$|bitte merken$|behalte im kopf|behalte das im kopf|ab jetzt|ab sofort|von jetzt an|von nun an|bitte in zukunft',
     notAfter: 'ich wir',
   },
   // French
   {
     say:
       'retiens que|retenez que|retiens bien|souviens toi que|souvenez vous que|souviens toi de mon|souviens toi de ma|' +
-      'noublie pas que|noubliez pas que|note que|notez que|^note bien|^memorise|enregistre que|garde en tete|gardez en tete|' +
+      'noublie pas que|noubliez pas que|^retiens$|^retenez$|note que|notez que|^note bien|^memorise|enregistre que|garde en tete|gardez en tete|' +
       'garde a lesprit|gardez a lesprit|tu retenir|vous retenir|tu te souvenir que|tu noter que|vous noter que|' +
       'a partir de maintenant|desormais',
     notAfter: 'je on il elle',
@@ -63,7 +90,7 @@ const REMEMBER: Phrases[] = [
   // Spanish
   {
     say:
-      'recuerda que|recuerde que|acuerdate de que|acuerdate que|no olvides que|no te olvides de que|no te olvides que|apunta que|' +
+      'recuerda que|recuerde que|^recuerda$|^recuerde$|acuerdate de que|acuerdate que|no olvides que|no te olvides de que|no te olvides que|apunta que|' +
       'anota que|^apunta|^anota|guarda que|ten en cuenta que|tenga en cuenta que|ten presente que|^memoriza|puedes recordar que|' +
       'podrias recordar que|puedes apuntar|puedes anotar|de ahora en adelante|a partir de ahora|desde ahora',
     notAfter: 'me se el ella nos te',
@@ -101,6 +128,131 @@ const REMEMBER_CJK: CjkPhrases = {
     '还记得|還記得|不记得|不記得|记得我吗|記得我嗎|记住了吗|記住了嗎|记住了没|我记住|我記住|会记住|會記住|怎么记|怎麼記|如何记|如何記|记不住|記不住|谁记|' +
     '覚えていま|覚えている|覚えてる|覚えてます|覚えていな|覚えてない|覚えておいてくれた|方法|どうやって|기억해줘서|방법|어떻게',
 };
+
+/** What is said right before it, or in the sentence before, is not to be kept. Each ends its clause. */
+const KEEP_OUT: Phrases[] = [
+  {
+    say:
+      'dont remember this$|dont remember that$|dont remember it$|dont remember any of this$|dont save this$|dont save that$|' +
+      'dont save it$|dont save any of this$|dont keep this$|dont keep that$|dont store this$|dont store that$|dont note this$|' +
+      'dont note that$|dont make a note$|dont make a note of this$|dont make a note of that$|dont write this down$|' +
+      'dont write that down$|never save this$|never save that$|rather you didnt save this$|rather you didnt save that$|' +
+      'rather you didnt remember this$|off the record$|this is off the record',
+    notAfter: 'i we you they',
+  },
+  { say: 'please not save this$|please not save that$|please not remember this$|please not remember that$' },
+  {
+    say:
+      'merk dir das nicht$|merk dir das bitte nicht$|merk dir das lieber nicht$|merk dir bitte nicht$|merk dir das hier nicht$|' +
+      'speicher das nicht$|speicher das bitte nicht$|speichere das nicht$|speichere das bitte nicht$|notier das nicht$|' +
+      'notiere das nicht$|notier dir das nicht$|notiere dir das nicht$|schreib das nicht auf$|schreib das bitte nicht auf$|' +
+      'schreib dir das nicht auf$|schreib dir das bitte nicht auf$|bitte nicht merken$|^das nicht merken$|nicht merken bitte$|' +
+      'bitte nicht speichern$|^das nicht speichern$|nicht speichern bitte$|bitte nicht aufschreiben$',
+  },
+  {
+    say:
+      'ne retiens pas ca$|ne retiens pas cela$|ne retenez pas ca$|ne retenez pas cela$|ne le retiens pas$|ne note pas ca$|' +
+      'ne note pas cela$|ne notez pas ca$|ne notez pas cela$|ne le note pas$|ne garde pas ca$|ne garde pas cela$|' +
+      'nenregistre pas ca$|nenregistre pas cela$|ne memorise pas ca$|ne memorise pas cela$',
+  },
+  {
+    say:
+      'no recuerdes esto$|no recuerdes eso$|no lo recuerdes$|no guardes esto$|no guardes eso$|no lo guardes$|no anotes esto$|' +
+      'no anotes eso$|no lo anotes$|no apuntes esto$|no apuntes eso$|no lo apuntes$',
+  },
+  {
+    say:
+      'non ricordare questo$|non ricordarlo$|non salvare questo$|non salvarlo$|non annotare questo$|non annotarlo$|' +
+      'nao guardes isto$|nao guardes isso$|nao guarde isto$|nao guarde isso$|nao anotes isto$|nao anotes isso$|' +
+      'nao anote isto$|nao anote isso$|nao salve isso$|nao memorize isso$',
+  },
+  {
+    say:
+      'onthoud dit niet$|onthoud dat niet$|onthoud dit alsjeblieft niet$|sla dit niet op$|sla dat niet op$|' +
+      'schrijf dit niet op$|schrijf dat niet op$|noteer dit niet$|noteer dat niet$|bewaar dit niet$|bewaar dat niet$',
+  },
+];
+
+const KEEP_OUT_CJK: CjkPhrases = {
+  say:
+    '别记住这|別記住這|不要记住这|不要記住這|别记下|別記下|不要记下|不要記下|别记这|別記這|不要记这|不要記這|不用记这|不用記這|' +
+    '别把这…记|別把這…記|不要把这…记|不要把這…記|覚えないで|メモしないで|記録しないで|記憶しないで|保存しないで|覚えなくていい|' +
+    '기억하지마|기억하지말|메모하지마|메모하지말|저장하지마|저장하지말|적지마|적지말',
+  not: '忘',
+};
+
+const FORGET: Phrases[] = [
+  // English
+  {
+    say:
+      'forget|delete|remove|erase|clear my notes|clear all|wipe|get rid of|stop remembering|dont remember … any more|' +
+      'dont remember … anymore',
+    notAfter: 'i ill we you they he she always often sometimes to',
+  },
+  {
+    say:
+      'you to forget|you to delete|you to remove|you can forget|you can delete|you can remove|can you forget|can you delete|' +
+      'can you remove|could you forget|could you delete|could you remove',
+  },
+  // German
+  {
+    say:
+      'vergiss|vergessen sie|losch|losche|loschen sie|entferne|entfernen sie|streich|streiche|' +
+      'streichen sie|kannst du … vergessen|kannst du … loschen|du kannst … vergessen|du kannst … loschen|' +
+      'konntest du … vergessen|konntest du … loschen|konnen sie … vergessen|konnen sie … loschen',
+    notAfter: 'ich wir er',
+  },
+  // French
+  {
+    say:
+      'oublie|oubliez|efface|effacez|supprime|supprimez|peux tu … oublier|peux tu … supprimer|peux tu … effacer|' +
+      'tu peux … oublier|tu peux … supprimer|tu peux … effacer|pouvez vous … oublier|pouvez vous … supprimer|' +
+      'pouvez vous … effacer|vous pouvez … oublier|vous pouvez … supprimer|vous pouvez … effacer',
+    notAfter: 'je on il elle',
+  },
+  // Spanish
+  {
+    say:
+      'olvida|olvide|olvidate|borra|borre|elimina|elimine|puedes … olvidar|puedes … borrar|puedes … eliminar|' +
+      'podrias … olvidar|podrias … borrar|podrias … eliminar|puede … olvidar|puede … borrar|puede … eliminar',
+    notAfter: 'se me el ella',
+  },
+  // Italian
+  {
+    say:
+      'dimentica|dimenticati|scorda|scordati|cancella|elimina|puoi … dimenticare|puoi … cancellare|puoi … eliminare|' +
+      'potresti … dimenticare|potresti … cancellare|potresti … eliminare|puo … dimenticare|puo … cancellare',
+    notAfter: 'si mi lui lei',
+  },
+  // Portuguese
+  {
+    say:
+      'esquece|esqueca|apaga|apague|exclui|exclua|remove|remova|podes … esquecer|podes … apagar|podes … remover|' +
+      'pode … esquecer|pode … apagar|pode … excluir|pode … remover',
+    notAfter: 'me se ele ela',
+  },
+  // Dutch
+  {
+    say:
+      'vergeet|verwijder|wis|kun je … vergeten|kun je … verwijderen|kun je … wissen|je kunt … vergeten|' +
+      'je kunt … verwijderen|je mag … vergeten|je mag … verwijderen',
+    notAfter: 'ik wij we hij zij',
+  },
+];
+
+const FORGET_CJK: CjkPhrases = {
+  say:
+    '请忘|請忘|忘掉|忘记这|忘記這|忘记那|忘記那|忘记我|忘記我|忘记关于|忘記關於|忘了这|忘了那|忘了我|删除|刪除|删掉|刪掉|删了|刪了|清除|' +
+    '请把…忘了|請把…忘了|不要再记|不要再記|别再记|別再記|' +
+    '忘れて|消して|削除|잊어|지워|삭제',
+  not: '我忘|会忘|會忘|差点忘|差點忘|怎么|怎麼|如何|忘れていま|忘れていた|忘れてた|忘れてしま|忘れてる|忘れている|忘れてない|方法|どうやって|잊어버렸|지워졌|방법|어떻게',
+};
+
+const ALL_WORDS = split(
+  'all everything every alles alle alle sämtliche tout toutes tous todo todos toda todas tutto tutti tutte tudo elke',
+);
+/** Korean "다" is also how most sentences end, so it counts only as a word by itself. */
+const ALL_CJK = /全部|所有|一切|全て|すべて|ぜんぶ|모두|모든|전부|(?:^|\s)다\s/u;
 
 const REMIND: Phrases[] = [
   // English
@@ -185,12 +337,12 @@ const REMIND_CJK: CjkPhrases = {
     '리마인드해|상기시켜|알림설정해|알림을설정해|알림맞춰|알림을맞춰|알람맞춰|알람을맞춰|알람설정해|알람을설정해|타이머맞춰|타이머를맞춰|타이머설정해|깨워줘|깨워주세요|' +
     '#시에알려|#분에알려|분뒤에알려|분후에알려|시간뒤에알려|시간후에알려|잊지않게|까먹지않게',
   not:
-    '别提醒|別提醒|不要提醒|不用提醒|不需要提醒|不必提醒|谢谢你提醒|謝謝你提醒|谢谢提醒|怎么|怎麼|如何|为什么|為什麼|提醒我了|会提醒我吗|會提醒我嗎|' +
+    '谢谢你提醒|謝謝你提醒|谢谢提醒|怎么|怎麼|如何|为什么|為什麼|提醒我了|会提醒我吗|會提醒我嗎|' +
     'しないで|起こさないで|設定しない|方法|やり方|どうやって|何時に|몇시에|하지마|지마|방법|어떻게|말아줘',
 };
 
 /** Words that make what follows them a question: "remind me what I said", "tell me how to set a reminder". */
-const QUESTION_WORDS = split(
+export const QUESTION_WORDS = split(
   'what whats why who whom whose how which where wheres when whens was wer wen wie wo warum wieso weshalb wann welche welcher ' +
     'welches woran comment quand pourquoi qui quoi quel quelle quels quelles combien où qué quién quien quiénes cómo cuál cual ' +
     'dónde donde cuándo cosa chi come quale quali dove perché perche quando quem qual quais onde como wat hoe waar waarom welke ' +
@@ -221,6 +373,33 @@ const FILLERS = split(
 /** Between the phrase and a question word: "remind me again what". */
 const AGAIN = split('again please bitte nochmal noch mal daran encore otra vez di nuovo de novo nog eens eraan');
 
+/** German, Dutch and French can say no after the verb: "Merk dir das nicht". */
+const NO_BEHIND = split(
+  'merk merke merken notier notiere schreib speicher speichere behalte vergiss onthoud noteer vergeet erinnere erinner ' +
+    'erinnern herinner weck wecke rappelle rappelez oublie oubliez',
+);
+const NOS = split('nicht nie niemals nichts niet nooit niets pas jamais');
+/** Here begins what is to be remembered, and a "not" in it belongs to it: "Merk dir, dass ich nicht rauche". */
+const NESTED = split(
+  'dass dat que ob ich wir ik wij mag ist hat kann will darf isst trinkt wohnt arbeitet heisst mochte braucht hasst liebt ' +
+    'is heeft kan wil houdt lust eet drinkt woont werkt heet',
+);
+/** "Auf keinen Fall", "in geen geval". */
+const NEVER = split('keinen,fall geen,geval aucun,cas');
+/** Between the verb and its "not", or behind it at the end. */
+const LITTLE = split(
+  'das dies dieses es bitte doch mir auf jetzt dit deze dat het er ca cela mehr meer an aan daran eraan alsjeblieft ' +
+    'asjeblieft svp',
+);
+/** "Nicht zu spät", "pas plus tard", "nicht nur": the "not" is about this word. */
+const OWN_NO = split('zu te trop nur alleen seulement plus vor voor avant spater later');
+/** What the user wants noted is that nothing is noted. */
+const NO_NOTES =
+  'veux pas que tu gardes ca|veux pas que tu gardes cela|veux pas que tu le gardes|veux pas que tu notes|veux pas que tu retiennes|veux pas que tu enregistres|' +
+  'veux pas que tu memorises|dont want you to remember|dont want you to save|dont want you to keep this|' +
+  'dont want you to keep that|dont want you to keep it|dont want you to keep any|dont want you to note|' +
+  'no quiero que recuerdes|no quiero que guardes|no quiero que anotes';
+
 function split(words: string): Set<string> {
   return new Set(words.split(' '));
 }
@@ -243,27 +422,44 @@ function plain(word: string): string {
 
 function clausesOf(sentence: string): Clause[] {
   return sentence.split(/[,;:()\n–—¿¡…]+/).flatMap((part) => {
-    const words = wordsOf(part)
-      .filter((word) => !word.cjk)
-      .map((word) => word.text);
+    const words = joinDont(
+      wordsOf(part)
+        .filter((word) => !word.cjk)
+        .map((word) => word.text),
+    );
     return words.length === 0 ? [] : [{ words, plain: words.map(plain) }];
   });
 }
 
-function asks(text: string, lists: readonly Phrases[], cjk: CjkPhrases, strict: boolean): boolean {
+/** "Do not" is "don't". */
+function joinDont(words: readonly string[]): string[] {
+  return words.flatMap((word, i) => {
+    if (word === 'not' && words[i - 1] === 'do') return [];
+    return [word === 'do' && words[i + 1] === 'not' ? 'dont' : word];
+  });
+}
+
+interface Rules {
+  /** A question asks for it only with a word like "can" or "please". */
+  strict?: boolean;
+  /** What follows may begin like a question: "forget where Lena lives". */
+  open?: boolean;
+}
+
+function asks(text: string, lists: readonly Phrases[], cjk: CjkPhrases, rules: Rules): boolean {
   return sentencesOf(text).some((sentence) => {
     if (hasCjk(sentence.text) && asksCjk(sentence.text, cjk)) return true;
     const isQuestion = /[?？]\s*$/.test(sentence.text);
     const clauses = clausesOf(sentence.text);
     return clauses.some((clause, i) => {
       // "Remember that film?" asks; "Can you remember that I hate nuts?" is a request.
-      if (strict && isQuestion && !clause.words.some((word) => REQUEST_WORDS.has(word))) return false;
-      return clauseAsks(clause, clauses[i + 1], lists);
+      if (rules.strict && isQuestion && !clause.words.some((word) => REQUEST_WORDS.has(word))) return false;
+      return clauseAsks(clause, clauses[i + 1], lists, rules);
     });
   });
 }
 
-function clauseAsks(clause: Clause, next: Clause | undefined, lists: readonly Phrases[]): boolean {
+function clauseAsks(clause: Clause, next: Clause | undefined, lists: readonly Phrases[], rules: Rules): boolean {
   const from = firstWord(clause);
   const { words } = clause;
   if (QUESTION_STARTS.has(words[from]) || ABILITY_STARTS.has(`${words[from]},${words[from + 1]}`)) return false;
@@ -272,13 +468,36 @@ function clauseAsks(clause: Clause, next: Clause | undefined, lists: readonly Ph
     return say.split('|').some((phrase) => {
       const found = findPhrase(clause.plain, phrase, from);
       if (found === null || talk.has(clause.plain[found.start - 1])) return false;
+      // "Oublié" and "olvidé" tell what was.
+      if (words[found.start].endsWith('é')) return false;
       const before = words.slice(from, found.start);
       if (before.some((word) => QUESTION_WORDS.has(word))) return false;
       if (before.slice(-3).some((word) => NEGATIONS.has(word))) return false;
       if (found.gaps.some((at) => NEGATIONS.has(words[at]) || QUESTION_WORDS.has(words[at]))) return false;
-      return !startsQuestion([...words.slice(found.end), ...(next?.words ?? [])]);
+      if (saysNoBehind(clause.plain, found, next?.plain[0])) return false;
+      return rules.open || !startsQuestion([...words.slice(found.end), ...(next?.words ?? [])]);
     });
   });
+}
+
+/** "Merk dir das nicht", "Erinnere mich nicht mehr an die Tabletten". `next`: how the clause after it begins. */
+function saysNoBehind(words: readonly string[], found: { start: number; end: number }, next?: string): boolean {
+  if (NO_NOTES.split('|').some((phrase) => findPhrase(words, phrase, found.end) !== null)) return true;
+  if (!NO_BEHIND.has(words[found.start])) return false;
+  const isLittle = (word: string): boolean => LITTLE.has(word);
+  // In "Onthoud dat niet" the "dat" is what is not to be remembered.
+  const isThis = (at: number): boolean =>
+    words[at] === 'dat' && NOS.has(words[at + 1]) && words.slice(at + 2).every(isLittle);
+  const nested = words.findIndex((word, at) => at > found.start && NESTED.has(word) && !isThis(at));
+  const clause = nested === -1 ? words : words.slice(0, nested);
+  // "Erinnere mich nicht heute, sondern morgen" is a wish.
+  if (next === 'sondern' || words.includes('sondern', found.end)) return false;
+  const never = clause.findIndex((word, at) => at >= found.end && NEVER.has(`${word},${clause[at + 1]}`));
+  if (never !== -1 && clause.slice(never + 2).every(isLittle)) return true;
+  const no = clause.findIndex((word, at) => at >= found.end && NOS.has(word));
+  if (no === -1 || OWN_NO.has(clause[no + 1])) return false;
+  const [before, after] = [clause.slice(found.end, no), clause.slice(no + 1)];
+  return before.every(isLittle) || after.every(isLittle) || isLittle(after[0]);
 }
 
 /** The index of the first word that is no filler; "est-ce que tu peux" is a request like "tu peux". */
@@ -332,7 +551,7 @@ function findPhrase(
 
 /**
  * Parts of a sentence without its spaces, divided by `|`. `#`: a number stands before it, so "tell me at 5" is a time
- * and "tell me when you need it" is none. A sentence with one of `not` asks for nothing.
+ * and "tell me when you need it" is none. `…`: any words between. A sentence with one of `not` asks for nothing.
  */
 interface CjkPhrases {
   say: string;
@@ -344,20 +563,34 @@ function hasCjk(text: string): boolean {
   return false;
 }
 
+/** "Do not" right before the verb, or with its object between them: "不要把密码记下来". */
+const NO_AHEAD_CJK =
+  /(?:不要|(?<![特分个個区區类類])[别別]|不用|不必|不需要你?|[没沒]有?必要|不[许許准该該]|不[应應][该該]|(?<!可)不可以|(?<!能)不能|不想(?:让|讓|要)?你|不希望你|无需|無需|[请請]?勿)(?:再|帮我|幫我|给我|給我|替我|每[天日周週晚早年月]|[明今][天晚]|早上|晚上|下午|上午|中午|以后|以後|[总總]是|老是|一直|[0-9一二三四五六七八九十半两兩]+[点點分时時](?:半|钟|鐘)?)*(?:[把将將][^,，。;；:：]*)?$/u;
+const NO_BEHIND_CJK =
+  /^(?:(?:ほし|欲し|もらいた)(?:く(?:ない|ありません)|いわけ[では]*(?:ない|じゃ))|[줄둘놓을]*필요[는가도]?없|は(?:いけ|だめ|ダメ|駄目)|くれなくて|しないで|(?:두|놓|주|버리|하)지[마말않])/u;
+
 function asksCjk(sentence: string, phrases: CjkPhrases): boolean {
   const flat = sentence.normalize('NFKC').split(/\s+/).join('');
   if (phrases.not.split('|').some((part) => flat.includes(part))) return false;
-  return phrases.say
-    .split('|')
-    .some((part) => (part.startsWith('#') ? followsNumber(flat, part.slice(1)) : flat.includes(part)));
+  return phrases.say.split('|').some((part) => {
+    if (part.startsWith('#')) return followsNumber(flat, part.slice(1));
+    const [first, second] = part.split('…');
+    if (second !== undefined) return flat.includes(first) && flat.indexOf(second, flat.indexOf(first)) !== -1;
+    return placesOf(flat, part).some(
+      (at) => !NO_AHEAD_CJK.test(flat.slice(0, at)) && !NO_BEHIND_CJK.test(flat.slice(at + part.length)),
+    );
+  });
+}
+
+function placesOf(text: string, part: string): number[] {
+  const places: number[] = [];
+  for (let at = text.indexOf(part); at !== -1; at = text.indexOf(part, at + 1)) places.push(at);
+  return places;
 }
 
 /** Digits, Chinese numerals, half past, and the ends of the Korean words for one to twelve. */
 const NUMERALS = '0123456789一二三四五六七八九十半한두세네섯곱덟홉열';
 
 function followsNumber(text: string, part: string): boolean {
-  for (let at = text.indexOf(part); at !== -1; at = text.indexOf(part, at + 1)) {
-    if (at > 0 && NUMERALS.includes(text[at - 1])) return true;
-  }
-  return false;
+  return placesOf(text, part).some((at) => at > 0 && NUMERALS.includes(text[at - 1]));
 }

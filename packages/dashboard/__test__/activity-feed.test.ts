@@ -12,7 +12,7 @@ import {
   type FeedItem,
   type FeedRun,
 } from '../ui/src/components/arc-x/activity-feed/activity-feed.js';
-import { formatClock, formatDayLong } from '../ui/src/lib/format.js';
+import { formatClock } from '../ui/src/lib/format.js';
 import { mount, rerender, unmountAll } from './helpers/mount.js';
 import { waitFor } from './render.js';
 
@@ -59,7 +59,17 @@ function noteItem(id: number, change: Partial<FeedChange> = {}): FeedItem {
     detail: '',
     run: null,
     looks: null,
-    change: { id, by: 'writer', op: 'add', text: `Text ${id}`, before: null, batch: null, undone: false, ...change },
+    change: {
+      id,
+      by: 'writer',
+      op: 'add',
+      text: `Text ${id}`,
+      before: null,
+      batch: null,
+      undone: false,
+      canUndo: true,
+      ...change,
+    },
   };
 }
 
@@ -75,10 +85,10 @@ const status = (view: HTMLElement): string | null => view.querySelector('p[role=
 
 describe('ActivityFeed', () => {
   it('groups by local day, newest first, each day a named section', () => {
-    const older = NOW - 5 * 24 * HOUR;
+    const day = 24 * HOUR;
     const view = mount(
       feed({
-        items: [runItem('a', NOW), runItem('b', NOW - HOUR), runItem('c', NOW - 24 * HOUR), runItem('d', older)],
+        items: [NOW, NOW - HOUR, NOW - day, NOW - 5 * day, NOW - 9 * day].map((at) => runItem(String(at), at)),
       }),
     );
     const days = [...view.querySelectorAll('section')].map((section) => ({
@@ -88,7 +98,8 @@ describe('ActivityFeed', () => {
     expect(days).toEqual([
       { name: 'Today Dec 22', rows: 2 },
       { name: 'Yesterday Dec 21', rows: 1 },
-      { name: formatDayLong(older), rows: 1 },
+      { name: 'Thursday Dec 17', rows: 1 },
+      { name: 'Sun, Dec 13', rows: 1 },
     ]);
   });
 
@@ -207,6 +218,23 @@ describe('ActivityFeed', () => {
     expect(onUndo).toHaveBeenCalledTimes(1);
   });
 
+  it('names what each Undo takes back', () => {
+    const view = mount(feed({ items: [noteItem(1), noteItem(2)], onUndo: vi.fn(async () => undefined) }));
+    const names = [...view.querySelectorAll('button[aria-label]')].map((node) => node.getAttribute('aria-label'));
+    expect(names).toEqual(['Undo: Text 1', 'Undo: Text 2']);
+  });
+
+  it('takes the Undo away when it cannot work any more, and keeps the focus in the row', () => {
+    const onUndo = vi.fn(async () => undefined);
+    const view = mount(feed({ items: [noteItem(1)], onUndo }));
+    act(() => button(view, 'Undo')!.focus());
+    rerender(feed({ items: [noteItem(1, { canUndo: false })], onUndo }));
+    expect(button(view, 'Undo')).toBeUndefined();
+    expect(view.querySelector('[data-id="note:1"]')!.contains(document.activeElement)).toBe(true);
+    rerender(feed({ items: [noteItem(1)], onUndo }));
+    expect(button(view, 'Undo')).toBeDefined();
+  });
+
   it('shows why an undo failed and lets the user try again', async () => {
     const onUndo = vi.fn(() => Promise.reject(new Error('The note is gone')));
     const view = mount(feed({ items: [noteItem(1)], onUndo }));
@@ -219,15 +247,15 @@ describe('ActivityFeed', () => {
     await waitFor(() => view.querySelector('[role="alert"]') !== null);
   });
 
-  it('has no Undo for what is undone or gone, what restored a note, or a run', () => {
+  it('has no Undo for what is undone or cannot be undone now, or for a run', () => {
     const onUndo = vi.fn(async () => undefined);
     const view = mount(
       feed({
         items: [
           runItem('a', NOW),
           noteItem(1, { undone: true }),
-          noteItem(2, { op: 'restore' }),
-          noteItem(3, { op: 'forget', text: '' }),
+          noteItem(2, { canUndo: false }),
+          noteItem(3, { canUndo: undefined }),
         ],
         onUndo,
       }),
@@ -243,6 +271,23 @@ describe('ActivityFeed', () => {
     act(() => button(view, 'Undo all of this tidy')!.click());
     expect(onUndoBatch).toHaveBeenCalledWith('night-1');
     await waitFor(() => button(view, 'All undone') !== undefined);
+  });
+
+  it('offers the Undo of a tidy while one of its changes can be undone', () => {
+    const tidied = (id: number, canUndo: boolean): FeedItem =>
+      noteItem(id, { by: 'tidy', op: 'edit', before: 'Old', batch: 'night-1', canUndo });
+    const onUndoBatch = vi.fn(async () => undefined);
+    const view = mount(feed({ items: [tidied(1, false), tidied(2, true)], onUndoBatch }));
+    act(() => head(view, 'note:1').click());
+    expect(button(view, 'Undo all of this tidy')).toBeDefined();
+    rerender(feed({ items: [tidied(1, false), tidied(2, false)], onUndoBatch }));
+    expect(button(view, 'Undo all of this tidy')).toBeUndefined();
+  });
+
+  it('says that a late run is late, and no reason it does not know', () => {
+    const view = mount(feed({ items: [runItem('a', NOW, { cause: 'late' })] }));
+    act(() => head(view, 'run:a').click());
+    expect(view.querySelector('dl')!.textContent).toContain('Later than planned');
   });
 
   it('holds new entries behind a pill until they are asked for', () => {

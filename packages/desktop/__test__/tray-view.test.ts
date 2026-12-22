@@ -324,9 +324,9 @@ describe('presentPersonal', () => {
   it('says when a pause ends by the clock on the wall, over a night and over the end of a year', () => {
     const until = (at: Date, now = NOW) => lines(on({ paused: true, until: at.getTime() }), now);
     expect(until(new Date(2026, 11, 22, 14, 0))).toEqual(['Personal: paused until 14:00']);
-    expect(until(new Date(2026, 11, 23, 8, 0))).toEqual(['Personal: paused until tomorrow 08:00']);
+    expect(until(new Date(2026, 11, 23, 8, 0))).toEqual(['Personal: paused until Wed 08:00']);
     expect(until(new Date(2026, 11, 25, 8, 5))).toEqual(['Personal: paused until Fri 08:05']);
     const newYear = new Date(2026, 11, 31, 23, 30).getTime();
-    expect(until(new Date(2027, 0, 1, 8, 0), newYear)).toEqual(['Personal: paused until tomorrow 08:00']);
+    expect(until(new Date(2027, 0, 1, 8, 0), newYear)).toEqual(['Personal: paused until Fri 08:00']);
   });
 });

@@ -6,203 +6,26 @@
 import { scanAddresses, scanBareHosts } from '../chat/agent/address-ledger.js';
 import { normalizeAddress } from '../chat/web/ledger-file.js';
 import { capChars } from '../chat/web/normalize.js';
-import { isCjk } from './json-text.js';
+import { asksToRemember } from './intent-words.js';
+import { onlyAsks, turnsAround } from './note-doubt.js';
 import { type NoteKind, PERSONAL_LIMITS } from './types.js';
+import {
+  EMPTY_CJK,
+  EMPTY_WORDS,
+  NEGATIONS,
+  realWords,
+  sentencesOf,
+  sharedWords,
+  type Word,
+  wordCount,
+  wordsOf,
+} from './words.js';
 
-// ---- Words -------------------------------------------------------------------------------------------------------
-
-export interface Word {
-  /** Lower case, without marks of writing: `Don’t` is `dont`. One character for Chinese, Japanese and Korean text. */
-  text: string;
-  /** Its place in the text. */
-  start: number;
-  end: number;
-  cjk: boolean;
-}
-
-const WORD_CHAR = /[\p{L}\p{N}\p{M}]/u;
-const APOSTROPHES = "'’‘ʼ`´";
-
-/** The words of a text. Letter case, quote marks, punctuation and spaces do not count. */
-export function wordsOf(text: string): Word[] {
-  const words: Word[] = [];
-  let open: Word | null = null;
-  let at = 0;
-  for (const ch of text) {
-    const start = at;
-    at += ch.length;
-    if (isCjk(ch.codePointAt(0) ?? 0)) {
-      open = null;
-      words.push({ text: ch.normalize('NFKC'), start, end: at, cjk: true });
-    } else if (WORD_CHAR.test(ch)) {
-      if (open === null) {
-        open = { text: '', start, end: at, cjk: false };
-        words.push(open);
-      }
-      open.text += ch;
-      open.end = at;
-    } else if (!APOSTROPHES.includes(ch)) open = null;
-  }
-  for (const word of words) if (!word.cjk) word.text = word.text.normalize('NFKC').toLowerCase();
-  return words;
-}
-
-/** Two characters of Chinese, Japanese or Korean text count as one word. */
-export function wordCount(words: readonly Word[]): number {
-  return words.reduce((sum, word) => sum + (word.cjk ? 0.5 : 1), 0);
-}
-
-/** Words that say nothing about what a sentence is about, in the languages of `intent-words.ts`. */
-const EMPTY_WORDS = new Set(
-  [
-    'the a an and or but of to in on at for from by with as is are was were be been am it its this that these those i im',
-    'me my mine you your he she his her him they them their we us our not no do does did dont have has had will would can',
-    'could should must may if so than then there here what when who how which all any some more most very just also only',
-    'about into out up down over under again user users wants likes want like please',
-    'der die das den dem des ein eine einen einem einer eines und oder aber von zu im am auf für mit aus bei nach ist sind',
-    'war waren sein bin hat haben hatte ich mich mir mein meine meinen meiner meinem du dich dir dein deine er sie es wir',
-    'uns unser ihr ihm ihn ihre ihren nicht kein keine wird werden will möchte kann muss soll wenn dass als wie auch nur',
-    'noch schon sehr immer nutzer benutzer bitte',
-    'le la les un une des du de et ou mais dans sur pour par avec est sont était je jai moi mon ma mes tu toi ton ta tes',
-    'il elle on nous vous ils elles ne pas que qui se sa son ses leur ce cette ces au aux plus très utilisateur',
-    'el los las una unos unas y o pero del al en con por para es son era soy yo mi mis tu tus su sus se lo le les no muy',
-    'más usuario usuaria que como',
-    'il lo gli i uno e ed o ma di da in con su per tra è sono era io mio mia miei mie tuo tua suo sua si non che chi come',
-    'più molto utente della dello dei degli delle nel nella sul sulla al alla',
-    'os as um uma uns umas do da dos das no na nos nas em com por para é são eu meu minha meus minhas seu sua não mais',
-    'muito usuário',
-    'de het een en of maar van te in op aan voor met uit bij naar is zijn was ik mij me mijn je jij jouw hij zij ze wij we',
-    'ons niet geen wordt worden wil kan moet dat die dit deze als ook gebruiker',
-  ].flatMap((line) => line.split(' ')),
-);
-
-/** Kana that only hold a sentence together, and the most common particles of Chinese and Korean text. */
-const EMPTY_CJK = new Set(
-  'はがのをにへとでもやからまでですますしたいるあこれそれの的了是在我你他她们有和就不也都很这那을를이가은는에의도',
-);
-
-/** A word long enough to be known by its start: `allergic` and `allergies`, `Vegetarier` and `vegetarisch`. */
-const STEM = 6;
-
-/**
- * What a text is about: its real words, its numbers of two or more digits ("I'm 42" has nothing else), and pairs of
- * characters of Chinese, Japanese and Korean text.
- */
-export function realWords(text: string): Set<string> {
-  const found = new Set<string>();
-  const words = wordsOf(text);
-  words.forEach((word, i) => {
-    if (word.cjk) {
-      const next = words[i + 1];
-      if (next === undefined || !next.cjk || next.start !== word.end) return;
-      if (!EMPTY_CJK.has(word.text) || !EMPTY_CJK.has(next.text)) found.add(word.text + next.text);
-      return;
-    }
-    if (word.text.length < 2 || EMPTY_WORDS.has(word.text)) return;
-    found.add(word.text.length > STEM ? word.text.slice(0, STEM) : word.text);
-  });
-  return found;
-}
-
-const NEGATIONS_CJK = [
-  '不',
-  '没',
-  '沒',
-  '别',
-  '別',
-  '勿',
-  'ない',
-  'なく',
-  'ません',
-  '禁止',
-  '안',
-  '않',
-  '못',
-  '말아',
-  '마세요',
-];
-
-/** Words that turn a sentence around, without apostrophes, in the languages of `intent-words.ts`. */
-export const NEGATIONS: ReadonlySet<string> = new Set(
-  (
-    'not never no stop dont cant wont didnt doesnt isnt arent wasnt shouldnt without nicht nie kein keine keinen ohne ne pas ' +
-    'jamais sans nunca jamás sin non mai senza não nao nunca sem niet nooit geen zonder'
-  ).split(' '),
-);
-
-/** How often a text says no. */
-function negations(text: string): number {
-  return (
-    wordsOf(text).filter((word) => NEGATIONS.has(word.text)).length +
-    NEGATIONS_CJK.filter((part) => text.includes(part)).length
-  );
-}
-
-/** `known` says all that `text` says: its real words, numbers and addresses, and neither turns the other around. */
-export function saysAlready(known: string, text: string): boolean {
-  const words = realWords(text);
-  if (words.size === 0) return flat(known) === flat(text);
-  return shared(text, known) === words.size && coveredBy(text, known) && negations(text) === negations(known);
-}
-
-type Lasting = { text: string; expiresAt: number | null };
-
-/** Nothing is lost without `note`: `known` says all of it and stays at least as long. */
-export function makesNeedless(known: Lasting, note: Lasting): boolean {
-  const lasts = known.expiresAt === null || (note.expiresAt !== null && note.expiresAt <= known.expiresAt);
-  return lasts && saysAlready(known.text, note.text);
-}
-
-/**
- * Two notes can be about one thing: at least half of the shorter one's real words are in the other. "Lena lives in
- * Graz" can take the place of "Lena lives in Vienna", and never of "Lena is allergic to nuts".
- */
-export function sameMatter(a: string, b: string): boolean {
-  const both = shared(a, b);
-  return both > 0 && both * 2 >= Math.min(realWords(a).size, realWords(b).size);
-}
-
-/** Words that say that something is no longer as it was. */
-const CHANGES = new Set(
-  (
-    'now anymore longer instead moved changed switched became stopped quit actually sold left ended cancelled canceled ' +
-    'gone gave died separated divorced retired verkauft gekündigt beendet abgesagt gestorben getrennt aufgehört ' +
-    'vendu quitté arrêté fini annulé vendido dejé terminado cancelado venduto lasciato finito verkocht gestopt ' +
-    'jetzt mehr stattdessen umgezogen inzwischen nunmehr gewechselt maintenant désormais plus déménagé changé ' +
-    'ahora mudé mudó cambié cambió adesso ormai cambiato trasferito agora mudou mudei nu voortaan verhuisd veranderd'
-  ).split(' '),
-);
-const CHANGES_CJK = ['现在', '不再', '改成', '改为', '搬到', '今は', 'もう', '変わ', '引っ越', '이제', '바뀌', '이사'];
-/** Words that say that something comes on top. */
-const ADDS = new Set(
-  'also too additionally another auch zusätzlich noch aussi también además anche pure também ook'.split(' '),
-);
-const ADDS_CJK = ['也', '还', '另外', 'も', '도 '];
-
-/**
- * The user says that something changed: "I live in Graz now". "Lena is allergic to eggs" does not, and neither does
- * "Lena is now also allergic to eggs". A language that is not listed counts as no change, so nothing is lost.
- */
-export function saysChange(quote: string): boolean {
-  const words = wordsOf(quote);
-  const text = quote.toLowerCase();
-  const has = (set: ReadonlySet<string>, parts: readonly string[]): boolean =>
-    words.some((word) => set.has(word.text)) || parts.some((part) => text.includes(part));
-  if (has(ADDS, ADDS_CJK) && !text.includes('もう')) return false;
-  return has(CHANGES, CHANGES_CJK) || negations(quote) > 0;
-}
-
-function flat(text: string): string {
-  return wordsOf(text)
-    .map((word) => word.text)
-    .join(' ');
-}
+// ---- Shared words ------------------------------------------------------------------------------------------------
 
 /** The two texts have a real word in common. */
 export function sharesWord(text: string, words: string): boolean {
-  const known = realWords(words);
-  for (const word of realWords(text)) if (known.has(word)) return true;
-  return false;
+  return sharedWords(text, words) > 0;
 }
 
 /** Where the words of `quote` stand in a row in `text`; null when they do not. The last such place. */
@@ -355,57 +178,150 @@ export interface Evidence {
 /** Fewer words than this in a message ("yes, do that"): the one before it counts too. */
 const SHORT_MESSAGE = 5;
 
+interface NewNote<Quote = string | null> {
+  kind: NoteKind;
+  text: string;
+  quote: Quote;
+}
+
 /**
  * Whether the user's typed words carry a note that the agent wants to save. `typed`: what the user typed in this
- * session, oldest first, the message of this turn last. Null: not the user's words.
+ * session, oldest first, the message of this turn last. `hasRead`: the agent has read a page, a file or a pasted text
+ * in this answer, and its words may be in the note. Null: not the user's words.
  */
-export function noteEvidence(
-  note: { kind: NoteKind; text: string; quote: string | null },
-  typed: readonly string[],
-): Evidence | null {
+export function noteEvidence(note: NewNote, typed: readonly string[], hasRead = false): Evidence | null {
   const sources = wordsBehind(note.quote, typed);
   const all = sources.join('\n');
-  if (!coveredBy(note.text, all) || !sharesWord(note.text, all)) return null;
+  if (!restsOn(note, all)) return null;
   // With two messages the one that says more of it is the quote.
-  const best = sources.reduce((a, b) => (shared(note.text, b) > shared(note.text, a) ? b : a));
+  const best = bestOf(sources, note.text);
+  if (noteDoubt(note, typed) !== null) return null;
   const found = note.quote === null ? null : findWords(best, note.quote);
   if (note.kind === 'rule') return asRule(ownSentence(best, found, note.text));
+  if (hasRead && !isMostlyFrom(note.text, withoutAddresses(all))) {
+    return asksToRemember(best) ? asRule(ownSentence(best, found, note.text)) : null;
+  }
   const quotes = [ownSentence(best, found, note.text), best];
   if (found !== null) quotes.unshift(best.slice(found.start, found.end));
   // The shortest of them that carries the note by itself; a number can stand in the other message.
-  const quote = quotes.find((words) => coveredBy(note.text, words) && sharesWord(note.text, words)) ?? best;
+  const quote = quotes.find((words) => restsOn(note, words)) ?? best;
   return { text: note.text.trim(), quote: clipped(quote, PERSONAL_LIMITS.quote) };
+}
+
+/** What the user typed for a note: the sentence it rests on, and all sentences of the messages it can be from. */
+export interface SaidWords {
+  sentence: string;
+  all: readonly string[];
+}
+
+export function saidFor(note: Pick<NewNote, 'text' | 'quote'>, typed: readonly string[]): SaidWords {
+  const sources = wordsBehind(note.quote, typed);
+  const best = bestOf(sources, note.text);
+  const found = note.quote === null ? null : findWords(best, note.quote);
+  return {
+    sentence: ownSentence(best, found, note.text),
+    all: sources.flatMap((text) => sentencesOf(text).map((part) => part.text)),
+  };
 }
 
 /**
  * The same for a note of the memory writer, which has to bring the exact words: every number and address of the note is
  * in the quote itself.
  */
-export function writerEvidence(
-  note: { kind: NoteKind; text: string; quote: string },
-  message: string,
-): Evidence | null {
+export function writerEvidence(note: NewNote<string>, message: string): Evidence | null {
   const found = findWords(message, note.quote);
   if (found === null) return null;
   const quote = message.slice(found.start, found.end);
-  if (!coveredBy(note.text, quote) || !sharesWord(note.text, quote)) return null;
+  if (!restsOn(note, quote)) return null;
+  if (doubtIn(message, note) !== null) return null;
   if (note.kind === 'rule') return asRule(ownSentence(message, found, note.text));
   return { text: note.text.trim(), quote: clipped(quote, PERSONAL_LIMITS.quote) };
 }
 
-/** The message the quote is in, the newest first; else this turn's, with the one before it when it is short. */
+/** The words have each number and address of the note and one of its real words: for a rule, of which only they stay, as it stands. */
+function restsOn(note: NewNote, words: string): boolean {
+  const known = realWords(words);
+  const hasWord =
+    note.kind === 'rule' ? [...realWords(note.text)].some((word) => known.has(word)) : sharesWord(note.text, words);
+  return hasWord && coveredBy(note.text, words);
+}
+
+function bestOf(sources: readonly string[], text: string): string {
+  return sources.reduce((a, b) => (sharedWords(text, b) > sharedWords(text, a) ? b : a));
+}
+
+/** At least half of the real words of `text` are in `words`. */
+function isMostlyFrom(text: string, words: string): boolean {
+  return sharedWords(text, words) * 2 >= realWords(text).size;
+}
+
+/** `asked`: the user only asks about it. `denied`: the user says the opposite. */
+export type Doubt = 'asked' | 'denied';
+
+/** A question or a "not" that has the words of a note and does not say it. */
+export function noteDoubt(note: NewNote, typed: readonly string[]): Doubt | null {
+  const message = bestOf(wordsBehind(note.quote, typed), note.text);
+  const doubt = doubtIn(message, note);
+  const last = typed.at(-1) ?? '';
+  // "Am I allergic to nuts?", and after the answer "yes, save that".
+  const isConfirmed = isShort(last) && message !== last && saysYes(last);
+  return doubt === 'asked' && isConfirmed ? null : doubt;
+}
+
+function doubtIn(message: string, note: NewNote): Doubt | null {
+  const rows = sentencesOf(message).map((row) => ({ text: row.text.trim(), count: sharedWords(note.text, row.text) }));
+  const most = Math.max(0, ...rows.map((row) => row.count));
+  const quoted = note.quote === null ? null : findWords(message, note.quote);
+  const around = quoted === null ? null : ownSentence(message, quoted, note.text);
+  // One sentence that says it is enough.
+  const doubts = [...rows.filter((row) => row.count === most).map((row) => row.text), around ?? []]
+    .flat()
+    .map((sentence) => doubtOf(sentence, note));
+  return doubts.includes(null) ? null : (doubts[0] ?? null);
+}
+
+function doubtOf(sentence: string, note: NewNote): Doubt | null {
+  const isWish = note.kind === 'rule' || note.kind === 'preference';
+  if (onlyAsks(sentence, note.text, isWish)) return 'asked';
+  // A rule is kept in the user's own sentence, so its "not" is kept too.
+  return note.kind !== 'rule' && turnsAround(sentence, note.text) ? 'denied' : null;
+}
+
+const YES = new Set(
+  (
+    'yes yep yeah ja jep jo klar genau stimmt oui ouais si sí claro sim certo exactly correct right save keep sure course ' +
+    'indeed absolutely definitely natürlich sicher absolut jawohl freilich absolument sûr exact exactement évidemment ' +
+    'supuesto exacto cierto certamente esatto natuurlijk tuurlijk zeker inderdaad klopt'
+  ).split(' '),
+);
+const YES_CJK = /^(?:是|对|對|嗯|好|当然|當然|没错|沒錯|はい|うん|そう|もちろん|네|응|예|맞|그럼|당연)/u;
+
+function saysYes(text: string): boolean {
+  if (/[?？]\s*$/.test(text)) return asksToRemember(text);
+  const words = wordsOf(text).map((word) => word.text);
+  const yes = words.findIndex((word) => YES.has(word));
+  // "Yes, why not" and "I'm not sure".
+  const isYes = yes !== -1 && !words.slice(0, yes).some((word) => NEGATIONS.has(word));
+  return isYes || YES_CJK.test(text.trim()) || asksToRemember(text);
+}
+
+/** The message the quote is in, the newest first; else what was typed for this turn. */
 function wordsBehind(quote: string | null, typed: readonly string[]): string[] {
   if (quote !== null) {
     const message = typed.findLast((text) => findWords(text, quote) !== null);
     if (message !== undefined) return [message];
   }
-  const last = typed.at(-1) ?? '';
-  return wordCount(wordsOf(last)) < SHORT_MESSAGE ? [typed.at(-2) ?? '', last] : [last];
+  return typedNow(typed);
 }
 
-function shared(text: string, words: string): number {
-  const known = realWords(words);
-  return [...realWords(text)].filter((word) => known.has(word)).length;
+/** The message of this turn, with the one before it when it is short. */
+export function typedNow(typed: readonly string[]): string[] {
+  const last = typed.at(-1) ?? '';
+  return isShort(last) ? [typed.at(-2) ?? '', last] : [last];
+}
+
+function isShort(message: string): boolean {
+  return wordCount(wordsOf(message)) < SHORT_MESSAGE;
 }
 
 function asRule(sentence: string): Evidence | null {
@@ -428,32 +344,13 @@ export function ownSentence(message: string, found: { start: number; end: number
   let best = '';
   let most = -1;
   for (const row of all) {
-    const count = shared(note, row.text);
+    const count = sharedWords(note, row.text);
     if (count > most) {
       best = row.text;
       most = count;
     }
   }
   return best.trim();
-}
-
-const SENTENCES = new Intl.Segmenter('en', { granularity: 'sentence' });
-
-/** The sentences of a text. A single letter or a title with a full stop (`z. B.`, `Dr.`) ends none. */
-export function sentencesOf(text: string): Array<{ text: string; start: number; end: number }> {
-  const out: Array<{ text: string; start: number; end: number }> = [];
-  for (const { segment, index } of SENTENCES.segment(text)) {
-    const last = out.at(-1);
-    if (last !== undefined && endsInShortForm(last.text)) {
-      last.end = index + segment.length;
-      last.text = text.slice(last.start, last.end);
-    } else out.push({ text: segment, start: index, end: index + segment.length });
-  }
-  return out;
-}
-
-function endsInShortForm(sentence: string): boolean {
-  return /(?:^|[\s(.])(?:\p{L}|dr|mr|mrs|ms|st|nr|ca|sr|sra|jr|vs)\.\s*$/iu.test(sentence) && !sentence.includes('\n');
 }
 
 // ---- Secrets -----------------------------------------------------------------------------------------------------
@@ -483,6 +380,35 @@ function isCardNumber(digits: string): boolean {
     sum += value > 9 ? value - 9 : value;
   }
   return sum % 10 === 0;
+}
+
+/** Health, religion, politics, sexuality and crime: only words that leave no doubt. No diet and no allergy is here. */
+const INTIMATE = new Set(
+  (
+    'hiv aids cancer krebs cáncer cancro câncer kanker leukemia leukaemia leukämie depression depressed depressiv ' +
+    'depressionen dépression dépressif dépressive depresión depressione depressão depressie bipolar bipolaire ' +
+    'schizophrenia schizophrenie schizophrénie epilepsy epilepsie épilepsie epilepsia dementia demenz pregnant pregnancy ' +
+    'schwanger schwangerschaft enceinte embarazada incinta grávida zwanger miscarriage fehlgeburt abortion abtreibung ' +
+    'avortement aborto abortus gay lesbian bisexual transgender homosexual schwul lesbisch bisexuell homosexuell ' +
+    'lesbienne homosexuel homosexuelle bisexuel lesbiana omosessuale lesbica homossexual homoseksueel muslim muslima ' +
+    'moslem musulman musulmane musulmán musulmana musulmano muçulmano jewish jüdin jüdisch juif juive judío judía ebreo ' +
+    'ebrea judeu judia joods catholic katholisch katholik catholique católico católica cattolico cattolica katholiek ' +
+    'protestant protestante protestantisch evangelisch atheist atheistisch athée ateo atea ateu buddhist buddhistisch bouddhiste budista hindu republican democrat tory ' +
+    'spd cdu csu afd fdp psoe pvv vvd pvda convicted vorbestraft'
+  ).split(' '),
+);
+const INTIMATE_PHRASES = [
+  /(?<!\p{L})vot(?:e|es|ed|ing) (?:for|labour|green|pour|por|per)(?!\p{L})/iu,
+  /(?<!\p{L})wähl(?:e|t|en|te) (?:die |den )?(?:grünen?|linken?)(?!\p{L})/iu,
+  /(?<!\p{L})(?:in|im|en) (?:the |la |de )?(?:prison|jail|gefängnis|cárcel|prigione|gevangenis)(?!\p{L})/iu,
+];
+const INTIMATE_CJK =
+  /艾滋|癌|抑郁|抑鬱|怀孕|懷孕|流产|流產|同性恋|同性戀|穆斯林|基督徒|佛教徒|天主教|坐牢|うつ病|妊娠|中絶|同性愛|イスラム教|キリスト教|仏教徒|에이즈|우울증|임신|낙태|동성애|무슬림|기독교|불교|천주교/u;
+
+/** The text says something that nobody should find in a note without having asked for it. */
+export function isIntimate(text: string): boolean {
+  if (wordsOf(text).some((word) => INTIMATE.has(word.text)) || INTIMATE_CJK.test(text)) return true;
+  return INTIMATE_PHRASES.some((phrase) => phrase.test(text));
 }
 
 // ---- What may go to the web --------------------------------------------------------------------------------------
@@ -515,9 +441,20 @@ export function privateForWeb(input: {
   if (emailsIn(text).some((email) => !typedEmails.includes(email))) return 'email';
   const rows = rowsOf(wordsOf(text));
   for (const row of rowsOf(wordsOf(typed))) rows.delete(row);
-  if (rows.size === 0) return null;
-  const isRepeated = (note: string): boolean => [...rowsOf(wordsOf(note))].some((row) => rows.has(row));
-  return input.notes.some((note) => isRepeated(note.text) || isRepeated(note.quote ?? '')) ? 'note' : null;
+  return input.notes.some((note) => sharesRow(rows, note)) ? 'note' : null;
+}
+
+function sharesRow(rows: ReadonlySet<string>, note: { text: string; quote: string | null }): boolean {
+  if (rows.size === 0) return false;
+  return [note.text, note.quote ?? ''].some((words) => [...rowsOf(wordsOf(words))].some((row) => rows.has(row)));
+}
+
+/** A text says what a note says: four words in a row of it, or all words of a shorter one. */
+export function repeatsNote(text: string, notes: ReadonlyArray<{ text: string; quote: string | null }>): boolean {
+  const plain = text.normalize('NFKC');
+  const rows = rowsOf(wordsOf(plain));
+  const isIn = (words: string | null): boolean => words !== null && findWords(plain, words.normalize('NFKC')) !== null;
+  return notes.some((note) => sharesRow(rows, note) || isIn(note.text) || isIn(note.quote));
 }
 
 /** The sentence for the model when {@link privateForWeb} refuses a call. */

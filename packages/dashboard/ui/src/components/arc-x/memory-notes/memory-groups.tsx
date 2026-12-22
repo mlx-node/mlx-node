@@ -23,7 +23,14 @@ import { useStaticMotion } from '../motion/use-static-motion';
 import { Placeholder } from '../placeholder/placeholder';
 import styles from './memory-notes.module.css';
 import { matchesWords, presence, searchWords } from './memory-parts';
-import { MemoryFace, MemoryRow, type MemoryEdit, type MemoryNote, type MemoryRowProps } from './memory-row';
+import {
+  MemoryFace,
+  MemoryRow,
+  type MemoryEdit,
+  type MemoryNote,
+  type MemoryOwner,
+  type MemoryRowProps,
+} from './memory-row';
 import { MEMORY, type MemoryKind } from './memory-words';
 
 /** A note to show: a new object each time. */
@@ -36,7 +43,12 @@ export interface MemoryArrival {
   from: { x: number; y: number } | null;
 }
 
-export interface MemoryGroupsProps<K extends string = string> {
+/** The open editor: its note and what was typed. */
+export interface MemoryDraft<K extends string = string> extends MemoryEdit<K> {
+  id: string;
+}
+
+export interface MemoryGroupsProps<K extends string = string> extends MemoryOwner {
   /** In the order to show them. */
   notes: readonly MemoryNote<K>[];
   kinds: readonly MemoryKind<K>[];
@@ -62,6 +74,10 @@ export interface MemoryGroupsProps<K extends string = string> {
   maxLength?: number;
   /** Of the groups' headings. Default 2. */
   headingLevel?: 2 | 3;
+  /** Words that were typed and not saved when the list was last here: its note opens with them. */
+  draft?: MemoryDraft<K> | null;
+  /** Each change in an editor. Null: its note was saved, or the words were given up. */
+  onDraft?: (draft: MemoryDraft<K> | null) => void;
   /** A rejection shows its message in the editor and keeps it open. */
   onEdit: (id: string, edit: MemoryEdit<K>) => Promise<void>;
   onPin?: (id: string, pinned: boolean) => void;
@@ -91,9 +107,13 @@ interface RowActions {
   save: (id: string, edit: MemoryEdit) => Promise<void>;
   pin: (id: string, pinned: boolean) => void;
   remove: (id: string) => void;
+  draftOf: (id: string) => MemoryEdit | null;
+  draft: (id: string, draft: MemoryEdit) => void;
 }
 
-interface RowProps extends Omit<MemoryRowProps, 'onEditingChange' | 'onSave' | 'onPin' | 'onDelete'> {
+type ByAction = 'onEditingChange' | 'onSave' | 'onPin' | 'onDelete' | 'draftOf' | 'onDraft';
+
+interface RowProps extends Omit<MemoryRowProps, ByAction> {
   actions: RowActions;
   hasPin: boolean;
 }
@@ -115,6 +135,8 @@ const Row = memo(
         onSave={(edit) => actions.save(id, edit)}
         onPin={hasPin ? (pinned) => actions.pin(id, pinned) : undefined}
         onDelete={() => actions.remove(id)}
+        draftOf={() => actions.draftOf(id)}
+        onDraft={(draft) => actions.draft(id, draft)}
       />
     );
   },
@@ -147,7 +169,7 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
   const still = useStaticMotion();
   const uid = useId();
   const root = useRef<HTMLDivElement>(null);
-  const [editing, setEditing] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(props.draft?.id ?? null);
   const [limits, setLimits] = useState<Record<string, number>>({});
   const [flashes, setFlashes] = useState<Record<string, number>>({});
   const [flight, setFlight] = useState<Flight | null>(null);
@@ -269,7 +291,10 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
     latest.current = props;
   });
   const [actions] = useState<RowActions>(() => ({
-    editing: (id, isOpen) => setEditing((current) => (isOpen ? id : current === id ? null : current)),
+    editing: (id, isOpen) => {
+      setEditing((current) => (isOpen ? id : current === id ? null : current));
+      if (!isOpen) latest.current.onDraft?.(null);
+    },
     save: async (id, edit) => {
       await latest.current.onEdit(id, edit as MemoryEdit<K>);
       flash(id);
@@ -277,6 +302,8 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
     },
     pin: (id, pinned) => latest.current.onPin?.(id, pinned),
     remove: (id) => latest.current.onDelete(id),
+    draftOf: (id) => (latest.current.draft?.id === id ? latest.current.draft : null),
+    draft: (id, draft) => latest.current.onDraft?.({ id, text: draft.text, kind: draft.kind as K }),
   }));
 
   const Heading = props.headingLevel === 3 ? 'h3' : 'h2';
@@ -346,6 +373,8 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
                       instead={props.instead?.(note)}
                       flash={flashes[note.id]}
                       maxLength={props.maxLength}
+                      agent={props.agent}
+                      zone={props.zone}
                       actions={actions}
                       hasPin={props.onPin !== undefined}
                     />
@@ -404,7 +433,7 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
           animate={{ x: flight.to.x, y: flight.to.y, opacity: 1 }}
           transition={{ ...motionX.spring.reshape, opacity: { duration: motionTokens.duration.instant } }}
         >
-          <MemoryFace note={flying} />
+          <MemoryFace note={flying} agent={props.agent} zone={props.zone} />
           <span className={styles.rowActions} />
         </motion.div>
       ) : null}

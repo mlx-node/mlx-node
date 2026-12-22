@@ -3,7 +3,7 @@
  * agent read. Only such an address may be opened by a run or watched, so words of a page cannot send a run somewhere.
  */
 
-import { scanAddresses, scanBareHosts } from '../chat/agent/address-ledger.js';
+import { AddressLedger, scanAddresses, scanBareHosts } from '../chat/agent/address-ledger.js';
 import { normalizeAddress } from '../chat/web/ledger-file.js';
 
 interface Known {
@@ -13,11 +13,11 @@ interface Known {
 }
 
 export function knownAddresses(input: { typed: readonly string[]; addresses: readonly string[] }): Known {
-  const addresses = new Set<string>();
-  for (const address of [...input.addresses, ...input.typed.flatMap((text) => scanAddresses(text))]) {
-    const normal = normalizeAddress(address);
-    if (normal !== null) addresses.add(normal);
-  }
+  // The same reading as for `web_fetch`: a comma of Chinese text ends an address too.
+  const ledger = new AddressLedger();
+  for (const text of input.typed) ledger.addUserText(text);
+  for (const address of input.addresses) ledger.addPageUrl(address);
+  const addresses = new Set(ledger.members());
   const typed = new Set<string>();
   for (const text of input.typed) {
     for (const word of [...text.split(/\s+/), ...scanBareHosts(text)]) {

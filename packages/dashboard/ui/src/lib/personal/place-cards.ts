@@ -14,12 +14,23 @@ function startsTurn(entry: Entry): boolean {
   return entry.kind === 'wake' || (entry.kind === 'user' && entry.interjection !== true && entry.note !== true);
 }
 
+/** The number in the id of a message, `m_81`; 0 for another id. */
+function numberOf(id: string): number {
+  const n = id.startsWith('m_') ? Number(id.slice(2)) : 0;
+  return Number.isSafeInteger(n) ? n : 0;
+}
+
+/** Cards by their time; of the same moment, the one that was written first. */
+export function byTime(a: { id: string; at: number }, b: { id: string; at: number }): number {
+  return a.at - b.at || numberOf(a.id) - numberOf(b.id);
+}
+
 /** Every entry in its order, and each card before the first turn that began after it, else at the end. */
-export function placeCards<Message extends { at: number }>(
+export function placeCards<Message extends { id: string; at: number }>(
   entries: readonly Entry[],
   messages: readonly Message[],
 ): Array<PlacedRow<Message>> {
-  const cards = [...messages].sort((a, b) => a.at - b.at);
+  const cards = [...messages].sort(byTime);
   const rows: Array<PlacedRow<Message>> = [];
   let next = 0;
   entries.forEach((entry, index) => {

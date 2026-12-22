@@ -136,6 +136,17 @@ export function dayInWords(date: string, year: number): string {
   return parts.year === year ? words : `${words} ${parts.year}`;
 }
 
+/**
+ * `Fri, Dec 25`, with the year when it is not `year`: the one short form of a date in the words of Personal, on the
+ * pages and in the sentences of the service.
+ */
+export function shortDay(date: string, year: number): string {
+  const parts = partsOf(date);
+  const weekday = WEEKDAY_NAMES[weekdayOf(date)]!.slice(0, 3);
+  const words = `${weekday}, ${MONTH_NAMES[parts.month - 1]!.slice(0, 3)} ${parts.day}`;
+  return parts.year === year ? words : `${words}, ${parts.year}`;
+}
+
 // ---- Moments -----------------------------------------------------------------------------------------------------
 
 /** What the clock on the wall shows. */
@@ -178,6 +189,24 @@ export function startOfDay(date: string, zone: string): number {
 /** The last ms of the day. */
 export function endOfDay(date: string, zone: string): number {
   return startOfDay(addDays(date, 1), zone) - 1;
+}
+
+/**
+ * For the user: `today`, `yesterday`, `tomorrow`, `Friday` for the six days on each side, else {@link shortDay}. A text
+ * that is read again on another day needs a date instead.
+ */
+export function dayWords(at: number, now: number, zone: string): string {
+  const date = dateIn(at, zone);
+  const today = dateIn(now, zone);
+  const away = dayNumber(date) - dayNumber(today);
+  if (away === 0) return 'today';
+  if (Math.abs(away) === 1) return away === 1 ? 'tomorrow' : 'yesterday';
+  return Math.abs(away) < 7 ? WEEKDAY_NAMES[weekdayOf(date)]! : shortDay(date, partsOf(today).year);
+}
+
+/** For the user: `today at 17:00`, `Friday at 08:00`, `Fri, Dec 25 at 08:00`. */
+export function momentWords(at: number, now: number, zone: string): string {
+  return `${dayWords(at, now, zone)} at ${localOf(at, zone).time}`;
 }
 
 /** `Tuesday 2026-12-22 14:20`. */

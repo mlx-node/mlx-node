@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import type { PersonalState } from '../src/personal/types.js';
 import type { ApiCall } from '../src/runtime.js';
 import { ONBOARDING_SURVEY_WORDS as SURVEY } from '../ui/src/components/arc-x/onboarding-survey/onboarding-survey.js';
+import { SETTINGS_PERSONAL } from '../ui/src/lib/personal/personal-settings-strings.js';
 import { PERSONAL } from '../ui/src/lib/personal/personal-strings.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
 import type { RemoteState } from '../ui/src/lib/types.js';
@@ -61,6 +62,12 @@ const button = (name: string): HTMLElement | undefined =>
 const posts = (path: string): unknown[] =>
   calls.filter((call) => call.method === 'POST' && call.path === `/api/personal/${path}`).map(({ body }) => body);
 const fresh = personalState({ on: false, isSetUp: false });
+function type(field: HTMLInputElement, text: string): void {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
 
 function onStudio(): void {
   const state = {
@@ -82,6 +89,7 @@ afterEach(async () => {
   api?.();
   api = undefined;
   await closed;
+  sessionStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -89,11 +97,7 @@ describe('the first run', () => {
   it('starts in the name, keeps the answers when the start fails, and sends them again', async () => {
     await open(fresh, { 'POST /personal/start': sequence(STUB_FAILURE, { state: personalState() }) });
     await waitFor(() => document.activeElement === byLabel(document.body, SURVEY.name.label), 4_000);
-    const name = document.activeElement as HTMLInputElement;
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, 'Lena');
-      name.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    type(document.activeElement as HTMLInputElement, 'Lena');
     for (const title of [SURVEY.style.title, SURVEY.times.title, SURVEY.consent.title]) {
       await next(SURVEY.next);
       await waitFor(() => shows(title));
@@ -116,9 +120,42 @@ describe('the first run', () => {
     }
     expect(shows('They stay on Studio.')).toBe(true);
     expect(shows('They stay on this computer.')).toBe(false);
-    await next(SURVEY.skip);
+    await next(SURVEY.consent.skip);
     await waitFor(() => posts('start').length === 1);
     expect(posts('start')[0]).toMatchObject({ learn: false, brief: { on: true, time: '08:00' } });
+  });
+
+  it('goes on where it was after a reload, until Personal starts', async () => {
+    const routes = { 'POST /personal/start': { state: personalState() } };
+    await open(fresh, routes);
+    await waitFor(() => byLabel(document.body, SURVEY.name.label) !== null, 4_000);
+    type(byLabel(document.body, SURVEY.name.label) as HTMLInputElement, 'Lena');
+    await next(SURVEY.next);
+    await waitFor(() => shows(SURVEY.style.title));
+    expect(sessionStorage).toHaveLength(1);
+    unmountAll();
+    api?.();
+
+    await open(fresh, routes);
+    await waitFor(() => shows(SURVEY.style.title), 4_000);
+    expect(shows(SURVEY.name.title)).toBe(false);
+    for (const title of [SURVEY.times.title, SURVEY.consent.title]) {
+      await next(SURVEY.next);
+      await waitFor(() => shows(title));
+    }
+    await next(SURVEY.finish);
+    await waitFor(() => posts('start').length === 1);
+    expect(posts('start')[0]).toMatchObject({ userName: 'Lena' });
+    await waitFor(() => sessionStorage.length === 0);
+  });
+
+  it('keeps no answers of what was deleted', async () => {
+    await open(fresh);
+    await waitFor(() => byLabel(document.body, SURVEY.name.label) !== null, 4_000);
+    type(byLabel(document.body, SURVEY.name.label) as HTMLInputElement, 'Lena');
+    expect(sessionStorage.getItem(sessionStorage.key(0)!)).toContain('Lena');
+    act(() => forgetShown());
+    expect(sessionStorage).toHaveLength(0);
   });
 });
 
@@ -143,8 +180,27 @@ describe('the Off page', () => {
   });
 });
 
-describe('a damaged store of another computer', () => {
-  it('is set aside there, not from here', async () => {
+describe('a store that does not open', () => {
+  it('still lets the user turn Personal off, and leads to its settings', async () => {
+    const problem = 'unreadable';
+    await open(personalState({ problem }), {
+      'POST /personal/power': { state: personalState({ problem, on: false }) },
+    });
+    await waitFor(() => button(PERSONAL.store.turnOff) !== undefined);
+    expect(byRole(document.body, 'link', PERSONAL.store.settings)!.getAttribute('href')).toBe(
+      '/settings?section=personal',
+    );
+    await next(PERSONAL.store.turnOff);
+    await waitFor(() => shows(SETTINGS_PERSONAL.turnOff.laterToo));
+    const dialog = byRole(document.body, 'dialog')!;
+    await press(byRole(dialog, 'button', SETTINGS_PERSONAL.turnOff.confirm)!);
+    await waitFor(() => posts('power').length === 1);
+    expect(posts('power')).toEqual([{ on: false }]);
+    await waitFor(() => byRole(document.body, 'dialog') === null && button(PERSONAL.store.turnOff) === undefined, 3_000);
+    expect(button(PERSONAL.store.unreadable.aside)).toBeDefined();
+  });
+
+  it('of another computer is set aside there, not from here', async () => {
     await open(personalState({ problem: 'unreadable' }));
     await waitFor(() => button(PERSONAL.store.unreadable.aside) !== undefined);
     onStudio();

@@ -7727,7 +7727,7 @@ describe('RemoteManager: pushes to a paired phone', () => {
     expect(await phone.call('PUT')).toBe(200);
     expect(pushOf(studio.states.at(-1))).toEqual([true]);
     expect(isRemoteState(studio.states.at(-1))).toBe(true);
-    expect(push.targets()).toEqual([{ deviceId: phone.id, needsPerson: true, finished: false, tells: 'off' }]);
+    expect(push.targets()).toEqual([{ deviceId: phone.id, needsPerson: true, finished: false }]);
 
     studio.states.length = 0;
     expect(await phone.call('DELETE')).toBe(200);

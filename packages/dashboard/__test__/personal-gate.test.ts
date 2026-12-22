@@ -147,7 +147,7 @@ describe('the end of a job', () => {
     expect(gate({}, { stop: true })).toMatchObject({ ends: false, text: 'The card is back.' });
     expect(gate({ stopWhen: 'it is sold out' }, { stop: true })).toMatchObject({
       ends: true,
-      text: expect.stringContaining('it has ended'),
+      text: expect.stringContaining('so it stops now'),
     });
   });
 
@@ -159,7 +159,14 @@ describe('the end of a job', () => {
       notifyAt: null,
       ends: true,
     });
-    expect(gate({ ...stop, delivery: 'brief' }, { stop: true })).toMatchObject({ to: 'brief', ends: true });
+    // The message has the whole of it, and the brief says it again, with the end before the cut.
+    expect(gate({ ...stop, delivery: 'brief' }, { stop: true })).toMatchObject({
+      to: 'message',
+      text: 'The card is back.\n\nThis is what you waited for, so it stops now.',
+      notifyAt: null,
+      ends: true,
+      briefLine: 'It has ended. The card is back.',
+    });
   });
 
   test('a failed run ends nothing', () => {

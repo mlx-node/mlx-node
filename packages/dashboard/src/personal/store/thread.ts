@@ -5,6 +5,7 @@ import type { ThreadHit } from '../types.js';
 import { foldWords, hasAll, rankTexts, snippetOf, wantedOf } from '../word-search.js';
 import { type Database, flag, json, ms, parsed, rows } from './database.js';
 import type { Forgetting } from './forget.js';
+import type { MessageWords } from './message-words.js';
 import type { SaidWords } from './said-words.js';
 
 export type ThreadStore = Pick<
@@ -92,7 +93,12 @@ export function leaveSession(db: Database, id: string | null): void {
   if (id !== null) db.run('INSERT INTO loose_sessions (id) VALUES (?) ON CONFLICT (id) DO NOTHING', id);
 }
 
-export function threadStore(db: Database, words: SaidWords, forgetting: Pick<Forgetting, 'hideAnswer'>): ThreadStore {
+export function threadStore(
+  db: Database,
+  words: SaidWords,
+  messages: MessageWords,
+  forgetting: Pick<Forgetting, 'hideAnswer'>,
+): ThreadStore {
   const marks = (): string => [...notesInPrompt(db)].sort().join(' ');
   const session = (id: string): SessionRow | null => {
     const row = db.one<SessionData>(`${SESSION} WHERE id = ?`, id);
@@ -225,15 +231,19 @@ export function threadStore(db: Database, words: SaidWords, forgetting: Pick<For
 
     findSaid(query, options) {
       const wanted = wantedOf(query);
+      if (wanted.length === 0) return [];
+      const limit = rows(options.limit);
+      const before = options.before ?? Number.MAX_SAFE_INTEGER;
       const hits: ThreadHit[] = [];
-      const shown = wanted.length === 0 ? [] : words.shown();
-      for (let i = shown.length - 1; i >= 0 && hits.length < rows(options.limit); i--) {
+      const shown = words.shown();
+      for (let i = shown.length - 1; i >= 0 && hits.length < limit; i--) {
         const { seq, at, words: folded } = shown[i];
-        if (at >= (options.before ?? Infinity) || !hasAll(folded, wanted)) continue;
+        if (at >= before || !hasAll(folded, wanted)) continue;
         const { sessionId, who, text } = saidRow(seq);
         hits.push({ sessionId, at, who, text: snippetOf(text, wanted, SNIPPET_CHARS) });
       }
-      return hits;
+      const cards = messages.find(wanted, { limit, before, snippet: SNIPPET_CHARS });
+      return [...hits, ...cards].sort((a, b) => b.at - a.at).slice(0, limit);
     },
   };
 }

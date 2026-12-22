@@ -32,8 +32,8 @@ import { languageName, LANGUAGES } from '../../lib/personal/languages';
 import { useSettings } from '../../lib/personal/lists';
 import { SETTINGS_PERSONAL } from '../../lib/personal/personal-settings-strings';
 import { PERSONAL } from '../../lib/personal/personal-strings';
-import { problemDetail, problemWords } from '../../lib/personal/problem-words';
-import { usePersonal } from '../../lib/personal/state';
+import { problemDetail, withDetail } from '../../lib/personal/problem-words';
+import { usePersonal, usePersonalValue } from '../../lib/personal/state';
 import { useTimes } from '../../lib/personal/times';
 import { PERSONAL_LIMITS, type PersonalSettings, type PersonalState, WRITING_STYLES } from '../../lib/personal/types';
 import { saveSettings, setPower } from '../../lib/personal/writes';
@@ -111,7 +111,8 @@ function ActionRow({ title, note, children }: { title?: string; note: string; ch
   );
 }
 
-function PowerSection({ isOn }: { isOn: boolean }): ReactElement {
+/** `hasProblem`: the data does not open, so the switch says what counts from then on. */
+function PowerSection({ isOn, hasProblem }: { isOn: boolean; hasProblem: boolean }): ReactElement {
   const [isTurningOn, setTurningOn] = useState(false);
   const [asks, setAsks] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -125,12 +126,14 @@ function PowerSection({ isOn }: { isOn: boolean }): ReactElement {
     setTurningOn(false);
   };
   const isShownOn = isOn || isTurningOn;
+  const { on, off, onLater, offAnyway } = words.power;
+  const note = isShownOn ? (hasProblem ? onLater : on) : hasProblem ? offAnyway : off;
   return (
     <PageSection>
       <div className={shared.group}>
         <SwitchRow
           title={words.power.title}
-          note={isShownOn ? words.power.on : words.power.off}
+          note={note}
           isOn={isShownOn}
           onChange={(on) => {
             if (!on) setAsks(isOn);
@@ -214,7 +217,7 @@ function AboutSection({ settings, host }: { settings: PersonalSettings; host: st
               onValueChange={(value) => change({ language: value === COMPUTER ? null : value })}
             />
           </CompactField>
-          <p className={styles.under}>{text.languageNote}</p>
+          <p className={styles.under}>{fill(text.languageNote, { agent: settings.agentName })}</p>
         </Row>
         <Row kind="font" label={text.timeZone}>
           <p className={styles.fact}>
@@ -277,6 +280,7 @@ function BriefSection({ brief }: { brief: PersonalSettings['brief'] }): ReactEle
               isLong
               onSave={(wishes) => saveSettings({ brief: { ...brief, wishes } })}
             />
+            <p className={styles.under}>{text.wishesNote}</p>
           </Row>
         </Collapse>
       </div>
@@ -321,10 +325,13 @@ function NotificationsSection({ quiet, perDay }: Pick<PersonalSettings, 'quiet' 
 function MemorySection({
   settings,
   elsewhere,
+  hasNotes,
   host,
 }: {
   settings: PersonalSettings;
   elsewhere: boolean;
+  /** The notes can be read. */
+  hasNotes: boolean;
   host: string | null;
 }): ReactElement {
   const text = words.memory;
@@ -345,11 +352,13 @@ function MemorySection({
             onChange={(notesElsewhere) => change({ notesElsewhere })}
           />
         ) : null}
-        <ActionRow title={text.notes} note={host === null ? text.notesNote : text.notesNoteThere}>
-          <ButtonLink to="/personal/memory" size="sm">
-            {text.open}
-          </ButtonLink>
-        </ActionRow>
+        {hasNotes ? (
+          <ActionRow title={text.notes} note={host === null ? text.notesNote : text.notesNoteThere}>
+            <ButtonLink to="/personal/memory" size="sm">
+              {text.open}
+            </ButtonLink>
+          </ActionRow>
+        ) : null}
       </div>
     </PageSection>
   );
@@ -479,7 +488,7 @@ function RemoveSection({ host }: { host: string | null }): ReactElement {
   );
 }
 
-/** A group with one sentence and the way on, where the settings cannot be shown. */
+/** A group with one sentence and the way on, where the settings cannot be shown or cannot say all. */
 function Instead({ text, children }: { text: string; children?: ReactNode }): ReactElement {
   return (
     <div className={shared.group}>
@@ -509,23 +518,37 @@ function Sections({ state }: { state: PersonalState }): ReactElement {
     return error === null ? (
       <Loading />
     ) : (
-      <Instead text={problemWords(error)}>
+      <Instead text={withDetail(words.loadFailed, error)}>
         <Button size="sm" variant="secondary" loading={isRefreshing} onClick={reload}>
           {words.again}
         </Button>
       </Instead>
     );
   }
+  // The settings and the switch are not in the data of Personal: they work also when it does not open.
+  const hasProblem = state.problem !== null;
   return (
     <>
-      <PowerSection isOn={state.on} />
+      {hasProblem ? (
+        <Instead text={words.instead.problem}>
+          <ButtonLink to="/personal" size="sm">
+            {words.instead.open}
+          </ButtonLink>
+        </Instead>
+      ) : null}
+      <PowerSection isOn={state.on} hasProblem={hasProblem} />
       <AboutSection settings={settings} host={host} />
       <BriefSection brief={settings.brief} />
       <NotificationsSection quiet={settings.quiet} perDay={settings.perDay} />
-      <MemorySection settings={settings} elsewhere={state.engineElsewhere !== null} host={host} />
+      <MemorySection
+        settings={settings}
+        elsewhere={state.engineElsewhere !== null}
+        hasNotes={!hasProblem}
+        host={host}
+      />
       <WorkSection settings={settings} />
       {webViewAvailable() && host === null ? <BackgroundSection /> : null}
-      <RemoveSection host={host} />
+      {hasProblem ? null : <RemoveSection host={host} />}
     </>
   );
 }
@@ -537,14 +560,14 @@ function Body(): ReactElement {
     return error === null ? (
       <Loading />
     ) : (
-      <Instead text={problemWords(error)}>
+      <Instead text={withDetail(words.instead.failed, error)}>
         <LookAgain />
       </Instead>
     );
   }
-  if (state.problem !== null || !state.isSetUp) {
+  if (!state.isSetUp) {
     return (
-      <Instead text={state.problem === null ? words.instead.firstRun : words.instead.problem}>
+      <Instead text={state.problem === null ? words.instead.firstRun : words.instead.problemAtFirst}>
         <ButtonLink to="/personal" size="sm">
           {state.problem === null ? words.instead.setUp : words.instead.open}
         </ButtonLink>
@@ -557,8 +580,18 @@ function Body(): ReactElement {
 /** Settings, Personal: how it writes, when it may disturb, what it keeps, and off. */
 export function PersonalTab(): ReactElement {
   const connection = useSyncExternalStore(subscribeConnection, getConnectionGeneration, getConnectionGeneration);
+  const isSetUp = usePersonalValue((state) => state?.isSetUp === true);
+  const root = useRef<HTMLDivElement>(null);
+  // Delete everything takes its own button away with the settings: the keyboard goes on from what stands there now.
+  const wasSetUp = useRef(isSetUp);
+  useLayoutEffect(() => {
+    if (wasSetUp.current && !isSetUp && document.activeElement === document.body) {
+      root.current?.focus({ preventScroll: true });
+    }
+    wasSetUp.current = isSetUp;
+  }, [isSetUp]);
   return (
-    <div key={connection} className={styles.body}>
+    <div key={connection} ref={root} className={styles.body} tabIndex={-1}>
       <Body />
     </div>
   );

@@ -10,6 +10,7 @@ import type { AskerDeps } from '../ask-json.js';
 import type { Clock } from '../clock.js';
 import type { DayClock } from '../day-words.js';
 import type { EngineGateDeps } from '../engine-gate.js';
+import type { Keeper } from '../keeper.js';
 import type { MemoryWriter } from '../memory-writer.js';
 import type { SearchBudget } from '../monitor/checker.js';
 import type {
@@ -70,6 +71,8 @@ export interface Room {
   runner: Runner;
   clock: Clock;
   writer: MemoryWriter;
+  /** Works as long as the store is open, also while Personal is off. */
+  keeper: Keeper;
 }
 
 const ZONE_MS = 60_000;
@@ -150,9 +153,8 @@ export class PersonalCore {
     return isPaused && (pausedUntil === null || pausedUntil > this.now());
   }
 
-  /** The file first, so what is told is what stays. With a problem of the store nothing in its folder is written. */
+  /** The file first, so what is told is what stays. It is not in the store, so a problem of the store does not matter. */
   save(change: Partial<PersonalSaved>): void {
-    this.refuseProblem();
     const saved = { ...this.saved, ...change };
     writePersonalSaved(this.path, saved);
     this.saved = saved;

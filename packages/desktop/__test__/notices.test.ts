@@ -11,7 +11,6 @@ import {
   IMAGES_SUBJECT,
   MIN_WORK_MS,
   type NoticeRouterDeps,
-  PERSONAL_SUBJECT,
   PHONE_AFTER_MS,
   POLL_MS,
   type SystemNotice,
@@ -20,7 +19,7 @@ import {
 } from '../src/main/notices.js';
 import type { NotificationSettings } from '../src/main/settings.js';
 import type { OpenTarget } from '../src/main/window-policy.js';
-import type { PushTarget } from '../src/remote/push-types.js';
+import { PERSONAL_SUBJECT, type PushTarget } from '../src/remote/push-types.js';
 
 const CONV = 'conv-1';
 const PHONE: PushTarget = { deviceId: 'phone', needsPerson: true, finished: true, tells: 'words' };
@@ -798,14 +797,27 @@ describe('a message of Personal', () => {
     expect(h.up()).toEqual([next.id]);
   });
 
-  it('is told nowhere else while a phone has Personal open, and once it is closed the phone gets what still waits', () => {
+  it('goes at once to every phone while one has Personal open, since only that phone knows what its page shows', () => {
     const h = harness();
+    h.fake.phones = [PHONE, { ...PHONE, deviceId: 'pocket' }, { ...PHONE, deviceId: 'quiet', tells: 'off' }];
     h.viewers({ peer: ['personal'] });
-    h.leave();
-    const told = h.tell();
+    const reminder = h.tell();
+    const report = h.tell({ ...REPORT, subject: 'tell:m2' });
+    const both = [reminder, report].flatMap(({ id }) => [`phone ${id}`, `pocket ${id}`]);
+    expect(h.fake.sent).toEqual(both);
     expect(h.fake.shown).toEqual([]);
-    expect(h.fake.sent).toEqual([]);
     h.viewers({});
+    expect(h.fake.sent).toEqual(both);
+    expect(h.up()).toEqual([reminder.id, report.id]);
+  });
+
+  it('still waits for the desk when a phone opens Personal later, and goes when its time comes', () => {
+    const h = harness();
+    const told = h.tell();
+    h.viewers({ peer: ['personal'] });
+    expect(h.up()).toEqual([]);
+    expect(h.fake.sent).toEqual([]);
+    h.advance(PHONE_AFTER_MS);
     expect(h.fake.sent).toEqual([`phone ${told.id}`]);
   });
 
@@ -876,6 +888,28 @@ describe('a message of Personal', () => {
 });
 
 describe('a turn of the thread of Personal', () => {
+  it('goes to a phone with the messages off, and not to an app that does not know Personal', () => {
+    const h = harness();
+    const { tells: _none, ...old } = PHONE;
+    h.fake.phones = [
+      { ...PHONE, deviceId: 'off', tells: 'off' },
+      { ...old, deviceId: 'old' },
+    ];
+    h.leave();
+    h.tell();
+    const done = h.end({ subject: 'personal', mode: null, title: 'Personal' });
+    const work = h.end();
+    expect(h.fake.sent).toEqual([`off ${done.id}`, `off ${work.id}`, `old ${work.id}`]);
+  });
+
+  it('is told nowhere while a phone has the thread open', () => {
+    const h = harness();
+    h.viewers({ peer: ['personal'] });
+    h.leave();
+    h.end({ subject: 'personal', mode: null, title: 'Personal' });
+    expect([h.fake.sent, h.fake.shown]).toEqual([[], []]);
+  });
+
   it('is told like the end of any work, and not on its open page', () => {
     const h = harness();
     const done = h.end({ subject: 'personal', mode: null, title: 'Personal' });

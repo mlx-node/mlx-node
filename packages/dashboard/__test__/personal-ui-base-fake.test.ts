@@ -4,7 +4,16 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { personalWorlds } from '../scripts/dev/fake-personal.js';
 import type { ChatHostEvent, ConversationEvent } from '../src/chat/types.js';
-import type { PersonalJob, PersonalState, PersonalToday, ThreadPartBody } from '../src/personal/types.js';
+import type {
+  NoteChange,
+  PersonalJob,
+  PersonalMessage,
+  PersonalRunBody,
+  PersonalState,
+  PersonalToday,
+  ThreadHit,
+  ThreadPartBody,
+} from '../src/personal/types.js';
 import type { RpcRuntime } from '../src/rpc/host.js';
 import { READY_CHAT_HOST } from './render.js';
 
@@ -39,6 +48,30 @@ describe('the fake Personal', () => {
     expect(new Set(jobs.map(({ kind }) => kind)).size).toBe(4);
     const part = await call<ThreadPartBody>(world, 'GET', `thread/${state.conversationId}`);
     expect(part.entries.some(({ kind }) => kind === 'tool')).toBe(true);
+  });
+
+  it('has an example of what is rare', async () => {
+    const world = personalWorlds(host)('full:rare');
+    const { state } = await call<{ state: PersonalState }>(world, 'GET', 'state');
+    expect(state.zone).not.toBe('');
+    const { changes } = await call<{ changes: NoteChange[] }>(world, 'GET', 'changes');
+    expect(new Set(changes.map(({ canUndo }) => canUndo))).toEqual(new Set([true, false]));
+    const { jobs } = await call<{ jobs: PersonalJob[] }>(world, 'GET', 'jobs');
+    expect(jobs.filter(({ neverOn }) => neverOn).map(({ title }) => title)).toEqual(['Weather at seven']);
+    const { messages } = await call<{ messages: PersonalMessage[] }>(world, 'GET', 'messages?limit=100');
+    const titles = (which: 'jobEnded' | 'jobGone'): string[] =>
+      messages.filter((message) => message[which]).map(({ title }) => title);
+    expect([titles('jobEnded'), titles('jobGone')]).toEqual([['Parcel with the lamp'], ['Football results']]);
+    const today = await call<PersonalToday>(world, 'GET', 'today');
+    expect(new Set(today.needs.map(({ asks }) => asks ?? false))).toEqual(new Set([true, false]));
+    expect(today.comingUp.find(({ messageId }) => messageId !== undefined)).toMatchObject({
+      title: 'Water the plants',
+    });
+    const kept = today.brief!.points.find((point) => typeof point.runId === 'string')!;
+    const run = await call<PersonalRunBody>(world, 'GET', `runs/${kept.runId}`);
+    expect(run).toMatchObject({ message: null, output: { message: expect.stringContaining('9B') } });
+    const { hits } = await call<{ hits: ThreadHit[] }>(world, 'GET', 'search?q=quiet');
+    expect(hits.map(({ messageId }) => messageId !== undefined)).toContain(true);
   });
 
   it('answers a message on the stream of the thread and keeps what it made', async () => {

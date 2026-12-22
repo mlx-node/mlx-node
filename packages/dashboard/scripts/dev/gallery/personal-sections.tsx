@@ -351,6 +351,7 @@ function note(over: Partial<MemoryNote<Kind>> & Pick<MemoryNote<Kind>, 'id' | 'k
   return {
     quote: null,
     by: 'writer',
+    createdAt: over.updatedAt ?? REAL_NOW - 2 * DAY,
     updatedAt: REAL_NOW - 2 * DAY,
     expiresAt: null,
     pinned: false,
@@ -372,6 +373,7 @@ const NOTES: readonly MemoryNote<Kind>[] = [
   note({
     id: 'long',
     kind: 'fact',
+    createdAt: REAL_NOW - 9 * DAY,
     text: `${LONG_TITLE}, and keeps the list at ${LONG_WORD}`,
     quote: 'I always look at the same four cards, the list is on that page, you can find it when you need it',
   }),
@@ -416,6 +418,7 @@ function MemoryDemo({
           onArrive={setArrival}
         />
         <MemoryGroups
+          agent="Ada"
           notes={notes}
           kinds={MEMORY_KINDS}
           view={view}
@@ -465,6 +468,7 @@ function change(over: Partial<MemoryChange> & Pick<MemoryChange, 'id' | 'op' | '
     before: null,
     batch: null,
     undone: false,
+    canUndo: over.undone !== true,
     ...over,
   };
 }
@@ -474,7 +478,7 @@ const CHANGES: readonly MemoryChange[] = [
   change({ id: 2, op: 'edit', by: 'person', text: 'Works from home on Mondays', before: 'Works from home on Fridays' }),
   change({ id: 3, op: 'merge', by: 'tidy', text: 'Flight to Oslo', batch: 'night' }),
   change({ id: 4, op: 'forget', by: 'tidy', text: 'Lives in Graz', batch: 'night' }),
-  change({ id: 5, op: 'end', by: 'agent', text: 'Dentist on 14 December' }),
+  change({ id: 5, op: 'end', by: 'agent', text: 'Dentist on 14 December', canUndo: false }),
   change({ id: 6, op: 'add', by: 'agent', text: 'Has a cat', undone: true }),
   change({ id: 7, op: 'add', text: `${LONG_TITLE}, on ${LONG_WORD}` }),
 ];
@@ -770,7 +774,7 @@ const PLAN: AgentPlanProps = {
   next: [NOW + 25 * MINUTE, NOW + 85 * MINUTE, NOW + 145 * MINUTE],
   target: 'https://shop.example/gpu',
   reads: 'web',
-  tellWhen: 'The price is under 900',
+  tellWhen: 'when the price is under 900',
   stopWhen: '',
   state: 'waiting',
   onTurnOn: nothing,
@@ -822,8 +826,8 @@ export function AgentPlanSection(): ReactElement {
             title={LONG_TITLE}
             task={`${LONG_TITLE}. Start with ${LONG_WORD}.`}
             target={LONG_WORD}
-            tellWhen="one of the four prices went down by more than ten percent"
-            stopWhen="I bought one of them"
+            tellWhen="when one of the four prices went down by more than ten percent"
+            stopWhen="when I bought one of them"
             problem="No search provider is set up, so this cannot look anything up."
           />
         </Cell>
@@ -1092,7 +1096,7 @@ function feedRun(over: Partial<FeedRun> = {}): FeedRun {
 }
 
 function feedChange(over: Partial<FeedChange> & Pick<FeedChange, 'id' | 'op' | 'text'>): FeedChange {
-  return { by: 'writer', before: null, batch: null, undone: false, ...over };
+  return { by: 'writer', before: null, batch: null, undone: false, canUndo: true, ...over };
 }
 
 function feedItem(over: Partial<FeedItem> & Pick<FeedItem, 'id' | 'at' | 'type' | 'title'>): FeedItem {

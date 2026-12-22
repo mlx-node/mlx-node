@@ -10,6 +10,7 @@ import {
   tidyDraft,
 } from '../../../components/arc-x/agent-routines/routine-form';
 import { LiveLabel } from '../../../components/arc-x/live-label/live-label';
+import { useSettings } from '../../../lib/personal/lists';
 import { problemWords } from '../../../lib/personal/problem-words';
 import { useTimes } from '../../../lib/personal/times';
 import { JOB_KINDS, type JobInput, type PersonalJob } from '../../../lib/personal/types';
@@ -84,6 +85,7 @@ export function JobForm({
   // As it was when the form opened: what the chat changes meanwhile is no change of this form.
   const [job] = useState(given);
   const times = useTimes();
+  const isBriefOff = useSettings().data?.brief.on === false;
   const wall = wallOf(times.zone);
   const now = wall.shown(times.now);
   const [first] = useState<RoutineDraft>(() => (job === null ? start! : draftOf(job, wall, now)));
@@ -98,7 +100,7 @@ export function JobForm({
     const tidy = tidyDraft(value);
     return { ...tidy, plan: movedPlan(tidy.plan, wall.real) };
   };
-  const preview = usePreview(inputOf(draft), times.now);
+  const preview = usePreview(inputOf(draft), times.now, job?.id);
 
   const save = async (input: JobInput): Promise<PersonalJob> => {
     if (job === null) return addJob(input);
@@ -149,12 +151,18 @@ export function JobForm({
         ) : preview.isFailed ? (
           <p className="text-secondary">{WORDS.noTimes}</p>
         ) : (
-          <NextTimes times={preview.next.map(wall.shown)} now={now} />
+          <NextTimes
+            times={preview.next.map(wall.shown)}
+            now={now}
+            looksAtOnce={job === null && draft.kind === 'monitor'}
+            isOld={preview.isOld}
+          />
         )
       }
       onPickFolder={() => pickFolder('watch')}
       submitLabel={submitLabel}
       busy={isBusy}
+      isBriefOff={isBriefOff}
       onSubmit={(value) => void submit(value)}
       onCancel={() => {
         isLeft.current = true;

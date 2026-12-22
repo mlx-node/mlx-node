@@ -42,6 +42,8 @@ export interface AgentRoutinesProps<T extends RoutineItem = RoutineItem> {
   current?: { runId: string; step: string } | null;
   /** All but reminders waits, so no row shows a next time that will not come. */
   pause?: RoutinesPause | null;
+  /** The brief is switched off, so what goes there comes as a message without a notification. */
+  isBriefOff?: boolean;
   /** The home folder, so a path reads as `~/…`. */
   home?: string | null;
   onToggle: (item: T, on: boolean) => void;
@@ -150,7 +152,7 @@ function RowBox(props: { open: boolean; id: string; children: ReactNode }): Reac
  * form that changes it. The page owns the data and the open row; every action is a callback.
  */
 export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentRoutinesProps<T>): ReactElement {
-  const { items, now, openId, runs, title, notes, editing = null, current = null } = props;
+  const { items, now, openId, runs, title, notes, isBriefOff = false, editing = null, current = null } = props;
   const still = useStaticMotion();
   const root = useRef<HTMLDivElement>(null);
   const names = useRef(new Map<string, HTMLButtonElement>());
@@ -215,6 +217,7 @@ export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentR
           now={now}
           home={props.home ?? null}
           pause={props.pause ?? null}
+          isBriefOff={isBriefOff}
           step={current !== null && live?.id === current.runId ? current.step : null}
           open={open}
           body={
@@ -228,6 +231,7 @@ export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentR
                 item={item}
                 now={now}
                 home={props.home ?? null}
+                isBriefOff={isBriefOff}
                 runs={runs}
                 runsProblem={props.runsProblem}
                 report={props.report}

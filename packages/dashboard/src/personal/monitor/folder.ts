@@ -84,7 +84,9 @@ export async function lookAtFolder(
   }
   const result = compare(known, scan, now);
   const next = seenText(of, result.entries);
-  if (result.fresh.length + result.changed.length + result.gone.length === 0) return { type: 'same', seen: next };
+  if (result.fresh.length + result.changed.length + result.gone.length === 0) {
+    return { type: 'same', seen: next, ...(result.isUnsettled ? { unsettled: true } : {}) };
+  }
   return { type: 'news', seen: next, news: changeNews(name, result) };
 }
 
@@ -166,6 +168,8 @@ interface FolderChange {
   fresh: Entry[];
   changed: Array<{ old: Known; now: Entry }>;
   gone: Known[];
+  /** A file is new or still being written, and is not told yet. */
+  isUnsettled: boolean;
   /** How many files there were. */
   count: number;
 }
@@ -178,7 +182,8 @@ interface FolderSeen {
 
 function compare(seen: FolderSeen, scan: Scan, now: number): FolderChange {
   const old = new Map(seen.entries.map((entry) => [entry.path, entry]));
-  const result: FolderChange = { entries: [], fresh: [], changed: [], gone: [], count: files(seen.entries).length };
+  const count = files(seen.entries).length;
+  const result: FolderChange = { entries: [], fresh: [], changed: [], gone: [], isUnsettled: false, count };
   const present = new Set(scan.entries.map((entry) => entry.path));
   /** Folders in which something came or went a moment ago, `` for the folder itself. */
   const busy = new Set(scan.entries.filter((e) => e.size < 0 && isMoving(e, now)).map((e) => e.path));
@@ -192,6 +197,7 @@ function compare(seen: FolderSeen, scan: Scan, now: number): FolderChange {
       result.entries.push(entry);
     } else if (waits) {
       // Not told yet: the next look sees it as this one did.
+      result.isUnsettled = true;
       if (before !== undefined) result.entries.push(before);
     } else {
       result.entries.push(entry);

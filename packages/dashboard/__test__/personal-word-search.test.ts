@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import {
   foldWords,
+  gistOf,
   hasAll,
+  holdsGist,
   holdsPhrase,
   phraseOf,
   rankTexts,
@@ -65,6 +67,35 @@ describe('the best texts', () => {
     expect(rankTexts('routers', texts, 5)).toEqual([3]);
   });
 
+  it('knows one and many of a short word, and the two spellings of an umlaut', () => {
+    for (const [query, text] of [
+      ['nuts', 'Lena has a nut allergy'],
+      ['nut', 'Lena is allergic to nuts'],
+      ['dogs', 'My dog is called Bo'],
+      ['cars', 'drives a car'],
+      ['boxes', 'the box in the hall'],
+      ['babies', 'the baby sleeps'],
+      ['Kinder', 'ein Kind in der Schule'],
+      ['Mueller', 'Termin bei Dr. Müller'],
+      ['Müller', 'Termin bei Dr. Mueller'],
+      ['strasse', 'Adresse: Lange Straße 5'],
+    ]) {
+      expect(rankTexts(query, [foldWords(text)], 5), query).toEqual([0]);
+    }
+    expect(rankTexts('car', ['a card came', 'the car is red'].map(foldWords), 5)[0]).toBe(1);
+    expect(rankTexts('cars', [foldWords('a card came')], 5)).toEqual([]);
+    expect(rankTexts('nuts', ['a nut', 'some nuts'].map(foldWords), 5)).toEqual([1, 0]);
+  });
+
+  it('knows a name that is an empty word in another language', () => {
+    const rows = ["Mia's birthday is on 3 May", "Lena's birthday is on 5 June"].map(foldWords);
+    expect(rankTexts("When is Mia's birthday?", rows, 2)[0]).toBe(0);
+    expect(rankTexts('Mia birthday', rows, 2)[0]).toBe(0);
+    expect(rankTexts('mia birthday', rows, 2)[0]).toBe(0);
+    // A word like "on" alone brings nothing.
+    expect(rankTexts('the plan on Friday', rows, 2)).toEqual([]);
+  });
+
   it('finds Chinese by pairs, also when the words around differ', () => {
     expect(rankTexts('花生可以吃嗎', texts, 5)).toEqual([4]);
   });
@@ -78,6 +109,22 @@ describe('the best texts', () => {
     expect(rankTexts('?!', texts, 5)).toEqual([]);
     expect(rankTexts('car', [], 5)).toEqual([]);
     expect(rankTexts('school', texts, 0)).toEqual([]);
+  });
+});
+
+describe('what a sentence is about', () => {
+  const holds = (text: string, note: string): boolean => holdsGist(foldWords(text), gistOf(note)!);
+
+  it('is in a text with one of the thing for many, and in a joined word', () => {
+    expect(holds('Something without a nut, because of your allergy', 'Allergic to nuts')).toBe(true);
+    expect(holds('Wegen deiner Nussallergie ohne Mandeln', 'Allergisch gegen Nüsse')).toBe(true);
+    expect(holds('The two cats sleep', 'cat')).toBe(true);
+  });
+
+  it('is not in a text that lacks a word, or has it by chance', () => {
+    expect(holds('A pharmacy sells allergy tests', 'Allergic to nuts')).toBe(false);
+    expect(holds('A category of its own', 'cat')).toBe(false);
+    expect(holds('I like nuts', 'Allergic to nuts')).toBe(false);
   });
 });
 

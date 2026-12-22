@@ -6,7 +6,16 @@
  * until they are removed. Skipped without the variable.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -219,6 +228,32 @@ describe.skipIf(BIN === undefined)('Personal on the real agent', () => {
       expect(summaryOf(fake, id)).toBeNull();
       expect(holdsWords()).toEqual([]);
       expect(readdirSync(personalPaths(fake.paths).webLedger)).toEqual([]);
+    });
+  }, 180_000);
+
+  it('a path in a message brings no file to the model, and the page shows the words as they were typed', async () => {
+    await withAgent(async ({ fake, seen, answer }) => {
+      answer(() => says('A letter.'));
+      const { threadHost, runHost } = fake.service;
+      const { conversationId: id } = await threadHost.create({ modelId: null, thinking: 'low', addresses: [] });
+      const view = page(fake.service, id);
+      await view.synced;
+      const file = join(fake.paths.root, 'letter.txt');
+      writeFileSync(file, 'WORDS OF THE FILE');
+      const up = `${'../'.repeat(30)}${file.slice(1)}`;
+      const ways = [`@${file}`, `@@${file}`, `@ ${file}`, `@${up}`, `@a/${up}`, `https://a.example/@${file}`];
+      const letter = `Dear Mara, write to a@b.example, look at https://v.example/@mara or see\n${ways.join('\n')}`;
+      const prompt = { text: `What is this?\n${letter}`, pasted: [letter], about: null };
+      const reply = await threadHost.prompt(id, prompt, null, false);
+      expect(await view.endOf((reply as { turnId: string }).turnId)).toMatchObject({ outcome: 'completed' });
+      view.off();
+      await runHost.run(runInput({ prompt: `Job: read ${ways.join(' ')}` }));
+      const sent = JSON.stringify(seen.map((q) => q.messages));
+      expect(sent).toContain('letter.txt');
+      expect(sent).toContain('a@b.example');
+      expect(sent).toContain('https://v.example/@mara');
+      expect(sent).not.toContain('WORDS OF THE FILE');
+      expect(JSON.stringify((await threadHost.entries(id)).entries)).toContain(JSON.stringify(letter).slice(1, -1));
     });
   }, 180_000);
 

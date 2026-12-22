@@ -2,10 +2,9 @@
 
 import type { PersonalStore } from '../ports.js';
 import type { Database } from './database.js';
-import type { SaidWords } from './said-words.js';
 import { leaveSession } from './thread.js';
 
-export type KeepStore = Pick<PersonalStore, 'meta' | 'setMeta' | 'trim' | 'reset'>;
+export type KeepStore = Pick<PersonalStore, 'meta' | 'setMeta' | 'dropDeleted' | 'trim' | 'reset'>;
 
 const DAY_MS = 86_400_000;
 /** Undo of a forgotten note and of a deleted job. */
@@ -32,19 +31,21 @@ const TABLES = [
   'meta',
 ] as const;
 
-export function keepStore(db: Database, said: SaidWords): KeepStore {
+/** `words`: the folded words in memory. */
+export function keepStore(db: Database, words: { drop(): void }): KeepStore {
   const idsOf = (sql: string, ...values: number[]): string[] =>
     db.all<{ id: string }>(sql, ...values).map((row) => row.id);
 
   /** Time to take back what the user deleted is over. A time far ahead is one from before the clock was put right. */
   const overdue = (column: string): string => `(${column} <= ?1 OR ${column} > ?2)`;
+  /** `now` can be a moment that is long past, so what is far ahead is asked of the clock. */
+  const undoTimes = (now: number): [number, number] => [now - UNDO_MS, db.now() + UNDO_MS];
 
-  /** Of a forgotten note only an empty line stays, so Activity still says that there was a change. */
-  function dropForgotten(now: number): void {
+  /** Of a forgotten note only an empty line stays, so Activity still says that there was a change. The answer: how many. */
+  function dropForgotten(now: number): number {
     const gone = db.all<{ n: number }>(
       `SELECT n FROM notes WHERE gone = 'forgot' AND ${overdue('gone_at')}`,
-      now - UNDO_MS,
-      now + UNDO_MS,
+      ...undoTimes(now),
     );
     for (const { n } of gone) {
       const { id } = db.one<{ id: number }>(
@@ -57,6 +58,17 @@ export function keepStore(db: Database, said: SaidWords): KeepStore {
       db.run('DELETE FROM notes WHERE n = ?', n);
     }
     if (gone.length > 0) db.moves('activity');
+    return gone.length;
+  }
+
+  /** The jobs the user deleted. The answer: how many. */
+  function dropGoneJobs(now: number): number {
+    const removed = db.run(
+      `DELETE FROM jobs WHERE deleted_at IS NOT NULL AND ${overdue('deleted_at')}`,
+      ...undoTimes(now),
+    );
+    if (removed > 0) db.moves('jobs');
+    return removed;
   }
 
   function dropNotes(now: number): void {
@@ -66,12 +78,8 @@ export function keepStore(db: Database, said: SaidWords): KeepStore {
   }
 
   function dropJobs(now: number): void {
+    dropGoneJobs(now);
     const removed =
-      db.run(
-        `DELETE FROM jobs WHERE deleted_at IS NOT NULL AND ${overdue('deleted_at')}`,
-        now - UNDO_MS,
-        now + UNDO_MS,
-      ) +
       db.run(`DELETE FROM jobs WHERE state = 'ended' AND ended_at <= ?`, now - RUNS_MS) +
       // Nobody answered the card.
       db.run(
@@ -159,6 +167,16 @@ export function keepStore(db: Database, said: SaidWords): KeepStore {
       });
     },
 
+    dropDeleted(at) {
+      const now = Math.round(at);
+      const dropped = db.write(() => {
+        const count = dropForgotten(now) + dropGoneJobs(now);
+        if (count > 0) words.drop();
+        return count;
+      });
+      if (dropped > 0) afterwards(() => db.emptyLog());
+    },
+
     trim(at, { saidDays }) {
       const now = Math.round(at);
       const sessions = db.write(() => {
@@ -166,7 +184,7 @@ export function keepStore(db: Database, said: SaidWords): KeepStore {
         dropRuns(now);
         dropJobs(now);
         dropThread(now, saidDays);
-        said.drop();
+        words.drop();
         return looseSessions();
       });
       afterwards(() => db.emptyLog());
@@ -175,7 +193,7 @@ export function keepStore(db: Database, said: SaidWords): KeepStore {
 
     reset(what) {
       const sessions = db.write(() => {
-        said.drop();
+        words.drop();
         return what === 'memory' ? forgetAll(db.now()) : deleteAll();
       });
       afterwards(() => db.shrink());

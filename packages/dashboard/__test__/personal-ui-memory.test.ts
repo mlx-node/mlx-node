@@ -6,11 +6,12 @@ import { act, createElement } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import type { NoteChange, PersonalNote } from '../src/personal/types.js';
+import type { TranscriptEntry } from '../src/agent-sessions/types.js';
+import type { NoteChange, PersonalNote, ThreadPartBody } from '../src/personal/types.js';
 import type { ApiCall } from '../src/runtime.js';
 import { MEMORY } from '../ui/src/components/arc-x/memory-notes/memory-words.js';
 import { fill } from '../ui/src/lib/chat-strings.js';
-import { PERSONAL } from '../ui/src/lib/personal/personal-strings.js';
+import { dayWords } from '../ui/src/lib/personal/moment-words.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
 import { toast } from '../ui/src/lib/toast.js';
 import type { RemoteState } from '../ui/src/lib/types.js';
@@ -19,7 +20,7 @@ import { keepOrder } from '../ui/src/pages/personal/memory/note-order.js';
 import { AppShell } from '../ui/src/shell/app-shell.js';
 import { APP_ROUTES } from '../ui/src/shell/routes.js';
 import { flush, mount, unmountAll } from './helpers/mount.js';
-import { personalNote, personalState } from './helpers/personal-ui.js';
+import { NOW, personalNote, personalState } from './helpers/personal-ui.js';
 import {
   accessibleName,
   allByRole,
@@ -55,6 +56,7 @@ const change = (more: Partial<NoteChange> = {}): NoteChange => ({
   before: null,
   batch: null,
   undone: false,
+  canUndo: true,
   ...more,
 });
 
@@ -182,9 +184,25 @@ describe('delete', () => {
 
   it('asks before the part of the conversation goes, and waits for an answer that runs in it', async () => {
     notes = [FLAT, CAT];
+    const said = (minutes: number, kind: 'user' | 'assistant', text: string): TranscriptEntry =>
+      ({ kind, ts: NOW + minutes * 60_000, text, promptIndex: null }) as TranscriptEntry;
+    const part = {
+      part: { sessionId: 's_1', startedAt: NOW, endedAt: null, why: 'first', closedFiles: [] },
+      entries: [
+        said(0, 'user', 'I look for a flat.'),
+        said(1, 'assistant', 'How big?'),
+        said(2, 'user', '80 m²'),
+        said(2, 'assistant', 'I keep that.'),
+      ],
+      turns: [],
+      messages: [],
+      about: {},
+      transcriptError: null,
+    } satisfies ThreadPartBody;
     await open('/personal/memory', {
       'DELETE /personal/notes/n_1': { change: change() },
       'DELETE /personal/thread/s_1': stubError('E_CONFLICT', 'busy'),
+      '/personal/thread/s_1': part,
     });
     await press(control('button', DELETE_FLAT));
     notes = [CAT];
@@ -195,6 +213,9 @@ describe('delete', () => {
     const confirm = (): Promise<void> =>
       press(byRole(document.body, 'dialog')!.querySelectorAll<HTMLElement>('button')[2] ?? document.body);
     await waitFor(() => byRole(document.body, 'dialog') !== null);
+    // It names the part, and how much of it goes.
+    const day = dayWords(NOW, Date.now(), 'Europe/Berlin');
+    await waitFor(() => shows(`${day} from 08:14 to 08:16: your 2 messages and their answers.`));
     await confirm();
     await waitFor(() => shows(fill(WORDS.left.busy, { agent: 'Ada' })));
 
@@ -270,6 +291,49 @@ describe('a link to one note', () => {
   });
 });
 
+describe('words that are not saved yet', () => {
+  const again = async (): Promise<void> => {
+    await act(() => router.navigate('/personal/activity'));
+    await waitFor(() => rows().length === 0);
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => rows().length > 0);
+  };
+
+  it('are there again after a look at another tab, until they are saved or given up', async () => {
+    notes = [CAT];
+    await open('/personal/memory');
+    const add = (): HTMLInputElement => byLabel(document.body, MEMORY.addField) as HTMLInputElement;
+    const editor = (): HTMLTextAreaElement | null => document.querySelector('li[data-note] textarea');
+    type(add(), 'half a note');
+    await press(control('button', MEMORY.edit(CAT.text)));
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor(), 'The cat is Mi');
+      editor()!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await again();
+    expect(add().value).toBe('half a note');
+    expect(editor()!.value).toBe('The cat is Mi');
+    await press(control('button', MEMORY.cancel));
+    await again();
+    expect(editor()).toBeNull();
+    expect(add().value).toBe('half a note');
+    act(() => forgetShown());
+    await again();
+    expect(add().value).toBe('');
+  });
+});
+
+describe('a list that does not load', () => {
+  it('says that it is the notes, not Personal', async () => {
+    notes = [CAT];
+    await open('/personal/memory');
+    held = { kind: 'fact', body: STUB_FAILURE };
+    act(() => forgetShown());
+    await waitFor(() => shows('The notes did not load'));
+    expect(shows('Personal did not load')).toBe(false);
+  });
+});
+
 describe('what was learned', () => {
   it('shows what others wrote in the last week, and its Undo takes the note out of the list', async () => {
     notes = [FLAT, CAT];
@@ -279,6 +343,7 @@ describe('what was learned', () => {
         changes: [
           change({ id: 10, by: 'person', op: 'edit', text: 'My own change' }),
           learned,
+          change({ id: 8, noteId: 'n_1', by: 'writer', op: 'add', text: FLAT.text, canUndo: false }),
           change({ id: 3, by: 'writer', op: 'add', text: 'Long ago', at: Date.now() - 8 * 86_400_000 }),
         ],
         hasMore: false,
@@ -315,7 +380,7 @@ describe('what was learned', () => {
   });
 });
 
-describe('Delete everything', () => {
+describe('Delete all of Memory', () => {
   it('says how many notes go, asks once, and leaves nothing to undo', async () => {
     notes = [FLAT, CAT, RULE, personalNote({ id: 'n_4', text: 'The bike is blue.' })];
     await open('/personal/memory', {
@@ -334,7 +399,7 @@ describe('Delete everything', () => {
     notes = [];
     const dialog = byRole(document.body, 'dialog')!;
     await press(
-      [...dialog.querySelectorAll('button')].find((button) => button.textContent === WORDS.removeAll.confirm)!,
+      [...dialog.querySelectorAll('button')].find((button) => button.textContent === WORDS.removeAll.memory.confirm)!,
     );
     await waitFor(() => rows().length === 0 && undo() === null, 3_000);
     expect(writes('POST').map(({ path, body }) => [path, body])).toEqual([['/api/personal/reset', { what: 'memory' }]]);
@@ -353,7 +418,6 @@ describe('Delete everything', () => {
     await press(control('button', WORDS.menu));
     await waitFor(() => shows(WORDS.exportNote));
     expect(shows(WORDS.removeNote)).toBe(false);
-    expect(PERSONAL.off.remove).toBe(WORDS.remove);
   });
 });
 

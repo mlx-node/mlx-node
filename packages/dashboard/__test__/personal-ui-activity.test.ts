@@ -79,6 +79,7 @@ const noteItem = (more: Partial<NoteChange> = {}): ActivityItem => {
     before: null,
     batch: null,
     undone: false,
+    canUndo: true,
     ...more,
   };
   return {
@@ -207,7 +208,7 @@ describe('"What it did"', () => {
     const run = runOf();
     await open('/personal/activity', {
       '/personal/activity': page(runItem(run)),
-      '/personal/runs/r_1': { run, message: null, entries },
+      '/personal/runs/r_1': { run, message: null, output: null, entries },
     });
     await waitFor(() => row('run:r_1') !== null);
     await press(heading('run:r_1'));
@@ -240,13 +241,13 @@ describe('"What it did"', () => {
     await open('/personal/activity', {
       '/personal/state': { state: working('Starting') },
       '/personal/activity': page(runItem(run)),
-      '/personal/runs/r_1': { run, message: null, entries: [] },
+      '/personal/runs/r_1': { run, message: null, output: null, entries: [] },
     });
     await waitFor(() => row('run:r_1') !== null);
     await press(heading('run:r_1'));
     await press(button('What it did')!);
     await waitFor(() => shows(ACTIVITY.steps.notYet));
-    host['/personal/runs/r_1'] = { run, message: null, entries };
+    host['/personal/runs/r_1'] = { run, message: null, output: null, entries };
     act(() => api!.emitChatHost({ type: 'personal', state: working('Reading a page') }));
     await waitFor(() => shows('evil.example'));
     expect(shows(ACTIVITY.steps.notYet)).toBe(false);
@@ -256,13 +257,32 @@ describe('"What it did"', () => {
     const run = runOf();
     await open('/personal/activity', {
       '/personal/activity': page(runItem(run)),
-      '/personal/runs/r_1': sequence(STUB_FAILURE, { run, message: null, entries: [] }),
+      '/personal/runs/r_1': sequence(STUB_FAILURE, { run, message: null, output: null, entries: [] }),
     });
     await waitFor(() => row('run:r_1') !== null);
     await press(heading('run:r_1'));
     await press(button('What it did')!);
     await waitFor(() => button(PERSONAL.load.again) !== undefined);
+    // The page itself works: only this did not load.
+    expect(shows(ACTIVITY.steps.failed)).toBe(true);
+    expect(shows(PERSONAL.load.title)).toBe(false);
     await press(button(PERSONAL.load.again)!);
     await waitFor(() => shows(ACTIVITY.steps.none));
+  });
+
+  it('shows what a run wrote that told no message', async () => {
+    const run = runOf({ result: 'brief', messageId: null });
+    const output = { message: 'The price is **back**.', report: 'Three shops have it.', question: 'Shall I go on?' };
+    await open('/personal/activity', {
+      '/personal/activity': page(runItem(run)),
+      '/personal/runs/r_1': { run, message: null, output, entries: [] },
+    });
+    await waitFor(() => row('run:r_1') !== null);
+    await press(heading('run:r_1'));
+    await press(button('What it did')!);
+    const wrote = (): HTMLElement | null => byRole(document.body, 'region', ACTIVITY.steps.wrote);
+    await waitFor(() => wrote()?.textContent.includes('Shall I go on?') === true, 4_000);
+    expect(wrote()!.textContent).toContain('The price is back.');
+    expect(wrote()!.textContent).toContain('Three shops have it.');
   });
 });

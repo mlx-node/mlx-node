@@ -16,6 +16,7 @@ import {
 import { AnimatePresence, motion, useIsPresent } from 'motion/react';
 import {
   useEffect,
+  useEffectEvent,
   useId,
   useRef,
   useState,
@@ -58,6 +59,12 @@ export interface OnboardingAnswers {
   learn: boolean;
 }
 
+/** How far the questions are. */
+export interface OnboardingProgress {
+  step: OnboardingStep;
+  answers: OnboardingAnswers;
+}
+
 export interface OnboardingOptionWords {
   label: string;
   description: string;
@@ -78,6 +85,8 @@ export interface OnboardingSurveyWords {
     label: string;
     placeholder: string;
     language: string;
+    /** What the language counts for. */
+    languageNote: string;
     /** The choice for null. */
     computerLanguage: string;
   };
@@ -97,6 +106,8 @@ export interface OnboardingSurveyWords {
   consent: {
     title: string;
     description: string;
+    /** On this question Skip is a no, whatever its switch shows. */
+    skip: string;
     learn: string;
     learnNote: string;
     points: readonly string[];
@@ -120,6 +131,8 @@ export const ONBOARDING_SURVEY_WORDS: OnboardingSurveyWords = {
     label: 'Your name',
     placeholder: 'Name',
     language: 'Language of messages',
+    languageNote:
+      'For what I write by myself. An answer is in the language you write in. Short lines of the app are in English.',
     computerLanguage: 'Same as this computer',
   },
   wants: {
@@ -156,6 +169,7 @@ export const ONBOARDING_SURVEY_WORDS: OnboardingSurveyWords = {
   consent: {
     title: 'May I keep notes from what you type?',
     description: 'So you do not have to say things twice.',
+    skip: 'Skip, keep no notes',
     learn: 'Keep notes from what I type',
     learnNote: 'You can turn this off at any time.',
     points: ['They stay on this computer.', 'You can read, change and delete each one.'],
@@ -177,6 +191,10 @@ export interface OnboardingSurveyProps {
   busy?: boolean;
   /** A full sentence when the answers did not arrive. */
   error?: string | null;
+  /** Where it goes on: what `onProgress` told before the page went away. */
+  start?: OnboardingProgress | null;
+  /** Each answer and each step. */
+  onProgress?: (progress: OnboardingProgress) => void;
   onFinish: (answers: OnboardingAnswers) => void;
   /** Longest name. Default 40. */
   nameLimit?: number;
@@ -371,6 +389,8 @@ export function OnboardingSurvey({
   languages,
   busy = false,
   error = null,
+  start = null,
+  onProgress,
   onFinish,
   nameLimit = NAME_LIMIT,
   words: ownWords,
@@ -379,13 +399,16 @@ export function OnboardingSurvey({
   const still = useStaticMotion();
   const id = useId();
   const rootRef = useRef<HTMLElement>(null);
-  const [index, setIndex] = useState(0);
-  const [answers, setAnswers] = useState<OnboardingAnswers>(defaults);
+  const [index, setIndex] = useState(() => (start === null ? 0 : Math.max(0, steps.indexOf(start.step))));
+  const [answers, setAnswers] = useState<OnboardingAnswers>(start?.answers ?? defaults);
   const [said, setSaid] = useState('');
   const step = steps[index]!;
   const last = index === steps.length - 1;
   const titleId = `${id}-${step}`;
   const errorId = `${id}-error`;
+
+  const tellProgress = useEffectEvent((progress: OnboardingProgress) => onProgress?.(progress));
+  useEffect(() => tellProgress({ step, answers }), [step, answers]);
 
   const [shownError, setShownError] = useState(error);
   if (shownError !== error) {
@@ -512,6 +535,7 @@ export function OnboardingSurvey({
           <div className={styles.language}>
             <Select
               label={words.name.language}
+              description={words.name.languageNote}
               value={answers.language ?? COMPUTER}
               options={[{ value: COMPUTER, label: words.name.computerLanguage }, ...languages]}
               onValueChange={(next) => patch({ language: next === COMPUTER ? null : next })}
@@ -654,7 +678,7 @@ export function OnboardingSurvey({
           {count}
         </Swap>
         <button type="button" className={styles.skip} disabled={busy} onClick={skip}>
-          {words.skip}
+          {step === 'consent' ? words.consent.skip : words.skip}
         </button>
       </div>
 

@@ -145,7 +145,7 @@ describe('a look at a topic', () => {
     const { checker, checks } = await setUp(() => ({ status, json: { error: 'key-1234567' } }));
     const look = as('failed', await checker.look(TARGET, null, signal()));
     expect(look).toMatchObject({ code: 'key-rejected', retryAt: null });
-    expect(look.reason).toBe('The search provider did not accept the key. Check it in Settings, Web search.');
+    expect(look.reason).toBe('The search provider did not accept the key. Check it on the Web Search page.');
     status = 402;
     expect(await checker.look(TARGET, null, signal())).toMatchObject({ code: 'no-credit' });
     expect(checks).toEqual(['brave rejected', 'brave no-credit']);
@@ -184,7 +184,7 @@ describe('a look at a topic', () => {
     expect(await checker.problem(TARGET, 'person')).toBeNull();
     web.searchProvider = 'none';
     expect(await checker.problem(TARGET, 'agent')).toBe(
-      'Web search is not set up. Choose a provider in Settings, Web search.',
+      'Web search is not set up. Choose a provider on the Web Search page.',
     );
     expect(requests).toEqual([]);
   });

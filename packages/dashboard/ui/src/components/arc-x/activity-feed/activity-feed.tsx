@@ -35,10 +35,10 @@ import {
   formatCount,
   formatCountNoun,
   formatDay,
-  formatDayLong,
   formatDuration,
 } from '../../../lib/format';
 import { parseModelDisplay } from '../../../lib/model-display';
+import { dayWords } from '../../../lib/personal/moment-words';
 import { Button } from '../../arc/button/button';
 import SegmentedControl from '../../arc/segmented-control/segmented-control';
 import { Disclosure } from '../disclosure/disclosure';
@@ -55,7 +55,7 @@ export interface FeedRun {
   id: string;
   jobId: string | null;
   kind: FeedRunKind;
-  /** `late`: the time passed while the computer was off. `change`: something new was seen. */
+  /** `late`: the time had passed before it could start. `change`: something new was seen. */
   cause: 'time' | 'late' | 'change' | 'person';
   state: 'waiting' | 'running' | 'done' | 'failed' | 'cancelled';
   startedAt: number | null;
@@ -82,6 +82,8 @@ export interface FeedChange {
   /** Changes made in one go share a batch and can be undone together. */
   batch: string | null;
   undone: boolean;
+  /** An undo would work now. Without it the row offers none. */
+  canUndo?: boolean;
 }
 
 export interface FeedItem {
@@ -170,15 +172,15 @@ const DONE: Sign = { words: 'Done', icon: Check, tone: 'success' };
 
 const CAUSES: Record<FeedRun['cause'], string> = {
   time: 'It was time',
-  late: 'Late, the computer was off or asleep',
+  late: 'Later than planned',
   change: 'Something changed',
   person: 'You started it',
 };
 
 const AUTHORS: Record<FeedChange['by'], string> = {
   person: 'By you',
-  agent: 'In the chat',
-  writer: 'After a chat',
+  agent: 'In the conversation',
+  writer: 'From your messages',
   tidy: 'Nightly tidy',
 };
 
@@ -211,11 +213,12 @@ function dayStart(ms: number): number {
   return day.getTime();
 }
 
-function dayWords(day: number, now: number): { title: string; date: string | null } {
-  const today = dayStart(now);
-  if (day >= today) return { title: 'Today', date: formatDay(day) };
-  if (day === dayStart(today - 1)) return { title: 'Yesterday', date: formatDay(day) };
-  return { title: formatDayLong(day), date: null };
+/** "Friday" with its date beside it; an older day is its date. */
+function dayTitle(day: number, now: number): { title: string; date: string | null } {
+  const words = dayWords(Math.min(day, now), now);
+  const title = words.charAt(0).toUpperCase() + words.slice(1);
+  const date = formatDay(day);
+  return { title, date: words.includes(date) ? null : date };
 }
 
 function groupByDay(items: readonly FeedItem[]): { day: number; items: FeedItem[] }[] {
@@ -233,12 +236,15 @@ function groupByDay(items: readonly FeedItem[]): { day: number; items: FeedItem[
 function UndoButton({
   label,
   doneLabel,
+  name,
   undone,
   onUndo,
   onError,
 }: {
   label: string;
   doneLabel: string;
+  /** What it takes back, for a screen reader: there are many on one page. */
+  name?: string;
   undone: boolean;
   onUndo: () => Promise<unknown>;
   onError: (text: string | null) => void;
@@ -266,6 +272,7 @@ function UndoButton({
       className={cn(styles.undo, isDone && styles.undoDone)}
       loading={state === 'busy' && !isDone}
       aria-disabled={isDone || undefined}
+      aria-label={name === undefined ? undefined : `${isDone ? doneLabel : label}: ${name}`}
       onClick={isDone ? undefined : press}
     >
       {isDone ? doneLabel : label}
@@ -355,6 +362,13 @@ function Steps({ run, render }: { run: FeedRun; render: (run: FeedRun) => ReactN
   );
 }
 
+/** The batch of a change, when its Undo can take back this one or a neighbour of it. */
+function batchToUndo(change: FeedChange | null, items: readonly FeedItem[]): string | null {
+  if (change === null || change.batch === null) return null;
+  const { batch, undone } = change;
+  return undone || items.some((item) => item.change?.batch === batch && item.change.canUndo === true) ? batch : null;
+}
+
 function Row({
   item,
   feed,
@@ -394,7 +408,7 @@ function Row({
   if (reason === '' && looks !== null) reason = `Looked ${formatCountNoun(looks.count, 'time', 'times')}, nothing new.`;
 
   const before = change !== null && change.before !== null && change.before !== change.text ? change.before : null;
-  const batch = feed.onUndoBatch === undefined ? null : (change?.batch ?? null);
+  const batch = feed.onUndoBatch === undefined ? null : batchToUndo(change, feed.items);
   let detail: ReactNode = null;
   if (run !== null) detail = <RunDetail run={run} feed={feed} />;
   else if (change !== null && (before !== null || batch !== null))
@@ -422,11 +436,17 @@ function Row({
         </Button>
       </div>
     );
-  const canUndo =
-    change !== null &&
-    feed.onUndo !== undefined &&
-    (change.undone || (change.op !== 'restore' && change.text.trim() !== ''));
+  const canUndo = change !== null && feed.onUndo !== undefined && (change.undone || change.canUndo === true);
   const isOpen = open && detail !== null;
+
+  // A newer change of the note takes the Undo away, also under the finger: the focus stays in the row.
+  const body = useRef<HTMLDivElement>(null);
+  const undoHadFocus = useRef(false);
+  useEffect(() => {
+    if (canUndo || !undoHadFocus.current) return;
+    undoHadFocus.current = false;
+    body.current?.focus({ preventScroll: true });
+  }, [canUndo]);
 
   const head = (
     <>
@@ -477,7 +497,7 @@ function Row({
             </span>
           )}
         </span>
-        <div className={styles.body}>
+        <div ref={body} className={styles.body} tabIndex={-1}>
           <div className={styles.top}>
             {detail === null ? (
               <div className={styles.head}>{head}</div>
@@ -493,10 +513,19 @@ function Row({
               </button>
             )}
             {canUndo ? (
-              <span className={styles.action}>
+              <span
+                className={styles.action}
+                onFocus={() => {
+                  undoHadFocus.current = true;
+                }}
+                onBlur={() => {
+                  undoHadFocus.current = false;
+                }}
+              >
                 <UndoButton
                   label="Undo"
                   doneLabel="Undone"
+                  name={change.text}
                   undone={change.undone}
                   onUndo={() => feed.onUndo!(change)}
                   onError={setError}
@@ -678,7 +707,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
     list = (
       <>
         {groupByDay(shown).map((group) => {
-          const words = dayWords(group.day, now);
+          const words = dayTitle(group.day, now);
           const id = `${headingId}-${String(group.day)}`;
           return (
             <section key={group.day} className={styles.group} aria-labelledby={id}>

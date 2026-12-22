@@ -60,7 +60,7 @@ export const SETTINGS = {
       fixed: 'A notification says only “A reminder is due”, “A question for you” or “Something for you”.',
       off: 'No notifications. The messages still come to Personal.',
     },
-    tellWords: { words: 'Words', fixed: 'Fixed words', off: 'Off' },
+    tellWords: { words: 'With their words', fixed: 'Without their words', off: 'Off' },
     phone: 'On your iPhone',
     phoneNote:
       'Turn notifications on in Portato on your iPhone, under Settings. Portato on this computer then tells your phone when you are away or do not answer here.',

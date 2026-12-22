@@ -1,7 +1,6 @@
 /** One function for each route of Personal (docs/personal-agent.md, Contract). A refusal is a {@link DashboardApiError}. */
 
 import { DashboardApiError, getJson, getMark, mutate } from '../api';
-import type { TranscriptEntry } from '../types';
 import type {
   ActivityFilter,
   ActivityItem,
@@ -16,6 +15,7 @@ import type {
   PersonalNote,
   PersonalPromptBody,
   PersonalRun,
+  PersonalRunBody,
   PersonalSettings,
   PersonalStart,
   PersonalState,
@@ -29,7 +29,7 @@ import type {
 /** The turn the message started, or its row in the queue of a busy thread. */
 export type PromptReply = { turnId: string } | { queued: string };
 export type JobDetail = { job: PersonalJob; runs: PersonalRun[] };
-export type RunDetail = { run: PersonalRun; message: PersonalMessage | null; entries: TranscriptEntry[] };
+export type RunDetail = PersonalRunBody;
 export type MessagePage = { messages: PersonalMessage[]; hasMore: boolean };
 export type NotePage = { notes: PersonalNote[]; hasMore: boolean; total: number };
 export interface NoteQuery {
@@ -130,8 +130,13 @@ export const getEndedJobs = (before: string | null = null): Promise<{ jobs: Pers
   read(path('jobs/ended', { before }));
 export const postJob = (input: JobInput): Promise<{ job: PersonalJob }> =>
   mutate('POST', path('jobs'), input, { timeoutMs: LOOK_TIMEOUT_MS });
-export const previewJob = (input: JobInput, signal?: AbortSignal): Promise<JobPreview> =>
-  mutate('POST', path('jobs/preview'), input, { timeoutMs: LOOK_TIMEOUT_MS, keepsCache: true, signal });
+/** `jobId`: the job whose card or form this is. An address that the agent chose for it is then not opened. */
+export const previewJob = (input: JobInput, signal?: AbortSignal, jobId?: string): Promise<JobPreview> =>
+  mutate('POST', path('jobs/preview'), jobId === undefined ? input : { ...input, jobId }, {
+    timeoutMs: LOOK_TIMEOUT_MS,
+    keepsCache: true,
+    signal,
+  });
 export const getJob = (id: string): Promise<JobDetail> => read(at('jobs', id));
 export const patchJob = (id: string, change: Partial<JobInput>): Promise<{ job: PersonalJob }> =>
   mutate('PATCH', at('jobs', id), change, { timeoutMs: LOOK_TIMEOUT_MS });

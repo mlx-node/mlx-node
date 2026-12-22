@@ -1,4 +1,4 @@
-import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
+import { type KeyboardEvent, type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
 
 import { CompactField } from '../../components/arc-x/compact-field/compact-field';
 import { Button } from '../../components/arc/button/button';
@@ -28,7 +28,8 @@ export interface TextSettingProps {
 }
 
 /**
- * A text that is saved when the typing rests, with Enter, and when the field or the page is left. A text that was not
+ * A text that is saved when the typing rests, with Enter, and when the field or the page is left; Escape brings the
+ * saved one back before that. A text that was not
  * saved stays in the field with the reason. Mount it with a key per connection.
  */
 export function TextSetting(props: TextSettingProps): ReactElement {
@@ -92,6 +93,17 @@ export function TextSetting(props: TextSettingProps): ReactElement {
     };
   }, [save]);
 
+  /** Escape gives up a text that is not on its way yet. */
+  const onEscape = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing || unsent.current === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    unsent.current = null;
+    setDraft(null);
+  };
+
   const field = {
     label,
     placeholder,
@@ -117,13 +129,14 @@ export function TextSetting(props: TextSettingProps): ReactElement {
     <div className={styles.field}>
       <CompactField className={styles.text}>
         {isLong ? (
-          <Textarea {...field} rows={3} />
+          <Textarea {...field} rows={3} onKeyDown={onEscape} />
         ) : (
           <Input
             {...field}
             autoComplete="off"
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.nativeEvent.isComposing) save();
+              onEscape(event);
             }}
           />
         )}

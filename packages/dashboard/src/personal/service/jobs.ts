@@ -11,6 +11,7 @@ import { jobProblem } from '../route-input.js';
 import {
   type JobInput,
   type JobPreview,
+  type MonitorTarget,
   type PersonalJob,
   type PersonalRun,
   PERSONAL_LIMITS,
@@ -30,8 +31,9 @@ const ENDED_PAGE = 30;
 const RUNS_SHOWN = 20;
 const ADDRESSES_MAX = 100;
 
-const NO_JOB = 'This job is gone.';
-const NO_WEB = 'Web search is not set up, so this cannot read the web. Choose a provider in Settings, Web search.';
+export const NO_JOB = 'It is not there any more.';
+const NO_WEB = 'Web search is not set up, so this cannot read the web. Choose a provider on the Web Search page.';
+export const NO_RUN = 'This is not kept any more.';
 
 export class JobDesk {
   constructor(
@@ -97,6 +99,14 @@ export class JobDesk {
     };
   }
 
+  /** Whose target it is: one that the agent chose is the person's once they accepted it. */
+  targetBy({ target }: JobInput, jobId?: string): 'person' | 'agent' {
+    const job = this.core.live().store.job(jobId ?? '');
+    if (job === null || target === null) return 'person';
+    const open = [job.state === 'draft' ? job.target : null, job.proposal?.input.target ?? null];
+    return open.some((chosen) => chosen !== null && placeOf(chosen) === placeOf(target)) ? 'agent' : 'person';
+  }
+
   /** A monitor looks without the web's rules too, so only its search needs a provider, and the checker says that. */
   private webProblem({ kind, reads }: JobInput): string | null {
     return kind !== 'monitor' && reads === 'web' && this.core.deps.webRules() === null ? NO_WEB : null;
@@ -119,7 +129,9 @@ export class JobDesk {
   private refuseFull(room: Room, kind: JobInput['kind']): void {
     const jobs = room.store.jobs({ states: LIVE_STATES });
     if (jobs.length >= PERSONAL_LIMITS.jobs) {
-      throw ApiError.unprocessable(`There can be ${PERSONAL_LIMITS.jobs} jobs. Stop or delete one first.`);
+      throw ApiError.unprocessable(
+        `There can be ${PERSONAL_LIMITS.jobs} routines, monitors, reminders and tasks in all. Stop or delete one first.`,
+      );
     }
     if (kind === 'monitor' && jobs.filter((job) => job.kind === 'monitor').length >= PERSONAL_LIMITS.monitors) {
       throw ApiError.unprocessable(`There can be ${PERSONAL_LIMITS.monitors} monitors. Stop or delete one first.`);
@@ -156,7 +168,7 @@ export class JobDesk {
   async change(id: string, patch: Partial<JobInput>): Promise<PersonalJob> {
     const before = this.need(id);
     if (patch.kind !== undefined && patch.kind !== before.kind) {
-      throw ApiError.unprocessable('A job keeps its kind. Make a new one instead.');
+      throw ApiError.unprocessable(`A ${before.kind} stays a ${before.kind}. Make a new one instead.`);
     }
     const plan = patch.plan === undefined ? undefined : startingAt(patch.plan, this.core.now());
     const change = changedFields(before, { ...patch, ...(plan === undefined ? {} : { plan }) });
@@ -298,9 +310,14 @@ export class JobDesk {
 
   stopRun(id: string): PersonalRun {
     const run = this.core.live().runner.stopRun(id);
-    if (run === null) throw ApiError.notFound('This run is gone.');
+    if (run === null) throw ApiError.notFound(NO_RUN);
     return run;
   }
+}
+
+/** Where a monitor looks. What to look for there does not make the place another one. */
+function placeOf(target: MonitorTarget): string {
+  return target.type === 'search' ? target.query : target.type === 'folder' ? target.path : target.url;
 }
 
 /** A task that starts at once starts now: the plan keeps the moment for its words. */

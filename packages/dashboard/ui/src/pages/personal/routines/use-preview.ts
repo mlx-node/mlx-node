@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
-import { previewJob } from '../../../lib/personal/api';
+import { personalProblem, previewJob } from '../../../lib/personal/api';
+import { problemWords } from '../../../lib/personal/problem-words';
 import type { JobInput, JobPreview } from '../../../lib/personal/types';
 
 /** One request after a pause in typing: the host looks at the page behind an address. */
@@ -11,6 +12,8 @@ export const PREVIEW_SLOW_MS = 700;
 export interface Preview {
   /** The next times. Those of the last plan stay until the new ones are there. */
   next: readonly number[];
+  /** They are those of the last plan. */
+  isOld: boolean;
   /** A full sentence when the job cannot work as it is now. */
   problem: string | null;
   /** The host has been looking for a while. */
@@ -19,10 +22,12 @@ export interface Preview {
   isFailed: boolean;
 }
 
+type Seen = Pick<JobPreview, 'next' | 'problem'>;
+
 interface Answer {
   asked: string;
   /** Null: the host did not answer. */
-  preview: JobPreview | null;
+  preview: Seen | null;
 }
 
 function targetText(input: JobInput): string | null {
@@ -32,8 +37,16 @@ function targetText(input: JobInput): string | null {
   return target.type === 'folder' ? target.path : target.url;
 }
 
-/** What the host says about a form while the user fills it in. Only the answer to the newest one counts. */
-export function usePreview(input: JobInput, now: number): Preview {
+/** A refusal says what is wrong with the form, for example that an address is too long. Any other error says nothing. */
+function refusalOf(error: unknown): Seen | null {
+  return personalProblem(error) === 'unworkable' ? { next: [], problem: problemWords(error) } : null;
+}
+
+/**
+ * What the host says about a form while the user fills it in. Only the answer to the newest one counts. `jobId`: the
+ * job that the form changes.
+ */
+export function usePreview(input: JobInput, now: number, jobId?: string): Preview {
   const { kind, plan, reads, target } = input;
   // The host does not look at the words of a job, so typing them asks nothing.
   const asked = JSON.stringify({ kind, plan, reads, target });
@@ -54,7 +67,7 @@ export function usePreview(input: JobInput, now: number): Preview {
     const ask = async (): Promise<void> => {
       isFirst.current = false;
       slow = setTimeout(() => setLooking(asked), PREVIEW_SLOW_MS);
-      const preview = await previewJob(latest.current, asks.signal).catch(() => null);
+      const preview = await previewJob(latest.current, asks.signal, jobId).catch(refusalOf);
       clearTimeout(slow);
       if (asks.signal.aborted) return;
       setLooking(null);
@@ -66,7 +79,7 @@ export function usePreview(input: JobInput, now: number): Preview {
       clearTimeout(slow);
       asks.abort();
     };
-  }, [asked, isAnswered]);
+  }, [asked, isAnswered, jobId]);
 
   const isBlank = targetText(input)?.trim() === '';
   const preview = answer?.preview ?? null;
@@ -75,6 +88,7 @@ export function usePreview(input: JobInput, now: number): Preview {
   const problem = answer?.asked !== asked || (isBlank && next.length > 0) ? null : (preview?.problem ?? null);
   return {
     next,
+    isOld: answer?.asked !== asked,
     problem,
     isLooking: !isAnswered && looking === asked && !isBlank && target !== null,
     isFailed: answer?.asked === asked && preview === null,

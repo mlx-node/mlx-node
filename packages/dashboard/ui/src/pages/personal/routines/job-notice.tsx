@@ -1,6 +1,7 @@
 import { type ReactElement, type ReactNode, useEffect, useRef, useState } from 'react';
 
 import { ROUTINES } from '../../../components/arc-x/agent-routines/agent-routines';
+import { placeOf, readsText, stopsText, tellsText } from '../../../components/arc-x/agent-routines/routine-words';
 import { NoticeLine } from '../../../components/arc-x/notice-line/notice-line';
 import { Button } from '../../../components/arc/button/button';
 import { tildePath } from '../../../lib/paths';
@@ -27,22 +28,24 @@ function targetWords(input: JobInput, home: string | null): string {
 }
 
 /** Each thing the proposal changes, as it is and as it would be. */
-export function changesOf(job: PersonalJob, home: string | null): Line[] {
+export function changesOf(job: PersonalJob, home: string | null, isBriefOff = false): Line[] {
   const { proposal } = job;
   if (proposal === null) return [];
-  const { facts, reads, goes, tellsAlways, tellsChange, tellsDone, stopsNever, allPage } = ROUTINES;
-  const usual = job.kind === 'monitor' ? tellsChange : job.kind === 'task' ? tellsDone : tellsAlways;
+  const { facts, goes, allPage } = ROUTINES;
+  // A task and a reminder tell in the quiet hours too, always.
+  const night = ({ kind, atNight }: JobInput): string =>
+    kind === 'task' || kind === 'reminder' ? '' : atNight ? WORDS.night.on : WORDS.night.off;
   const wordsOf = (input: JobInput, when: string): string[] => [
     input.title,
     when,
     targetWords(input, home),
     input.target?.type === 'page' ? (input.target.lookFor ?? allPage) : '',
     input.task,
-    reads[input.reads],
-    input.tellWhen || usual,
-    goes[input.delivery],
-    input.atNight ? WORDS.night.on : WORDS.night.off,
-    input.stopWhen || stopsNever,
+    readsText(input),
+    tellsText(input),
+    goes[placeOf(input, isBriefOff)],
+    night(input),
+    stopsText(input),
   ];
   const labels = [
     WORDS.name,
@@ -131,12 +134,13 @@ function Problem({ text }: { text: string | null }): ReactNode {
 export interface JobNoticeProps {
   job: PersonalJob;
   home: string | null;
+  isBriefOff: boolean;
   /** The buttons are gone: the page gives the focus a place. */
   onAnswered: () => void;
 }
 
 /** What the open row of a job asks first: turn on a draft, or decide about a change that Personal proposes. */
-export function JobNotice({ job, home, onAnswered }: JobNoticeProps): ReactNode {
+export function JobNotice({ job, home, isBriefOff, onAnswered }: JobNoticeProps): ReactNode {
   const { pressed, problem, answer } = useAnswer(job, onAnswered);
   const times = useTimes();
   if (job.state === 'draft') {
@@ -154,7 +158,7 @@ export function JobNotice({ job, home, onAnswered }: JobNoticeProps): ReactNode 
     );
   }
   if (job.proposal === null) return null;
-  const lines = changesOf(job, home);
+  const lines = changesOf(job, home, isBriefOff);
   return (
     <section className={styles.proposal} aria-label={WORDS.title}>
       <header>

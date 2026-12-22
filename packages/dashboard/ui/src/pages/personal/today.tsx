@@ -1,5 +1,5 @@
 import { CalendarClock, ChevronRight, CircleAlert, Eye, MessageCircle, Newspaper, PencilLine } from 'lucide-react';
-import { type ReactElement, type ReactNode, useId, useRef, useState } from 'react';
+import { type ReactElement, type ReactNode, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { dayInWords, partsOf } from '../../../../src/personal/zone-time.js';
@@ -11,11 +11,13 @@ import { shortMoment } from '../../components/personal/short-moment';
 import { THREAD } from '../../components/personal/thread-strings';
 import { fill } from '../../lib/chat-strings';
 import { useToday } from '../../lib/personal/lists';
+import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemWords } from '../../lib/personal/problem-words';
 import { useTimes } from '../../lib/personal/times';
 import type { ComingItem, NeedItem, PersonalMessage, PersonalToday } from '../../lib/personal/types';
 import { markDone } from '../../lib/personal/writes';
 import { toast } from '../../lib/toast';
+import { RunSheet, type SheetRun } from './activity/run-sheet';
 import { jobAddress, MONITORS, PERSONAL_SETTINGS } from './addresses';
 import { LiveList } from './live-list';
 import styles from './today.module.css';
@@ -49,6 +51,8 @@ function Row(props: {
   detail?: string;
   tone?: 'danger';
   isWrapped?: boolean;
+  /** The detail may take two lines. */
+  isDetailWrapped?: boolean;
   onOpen: () => void;
 }): ReactElement {
   return (
@@ -59,7 +63,11 @@ function Row(props: {
       <span className={styles.text}>
         <span className={props.isWrapped === true ? styles.lines : styles.line}>{props.text}</span>
         {props.detail === undefined || props.detail === '' ? null : (
-          <span className={styles.detail} title={props.detail}>
+          <span
+            className={styles.detail}
+            data-wrap={props.isDetailWrapped === true ? '' : undefined}
+            title={props.detail}
+          >
             {props.detail}
           </span>
         )}
@@ -69,7 +77,16 @@ function Row(props: {
   );
 }
 
-function Brief({ brief, onOpen }: { brief: PersonalMessage; onOpen: () => void }): ReactElement {
+function Brief({
+  brief,
+  onOpen,
+  onOpenRun,
+}: {
+  brief: PersonalMessage;
+  onOpen: () => void;
+  /** What a point came from has more to say than the brief. */
+  onOpenRun: (run: SheetRun) => void;
+}): ReactElement {
   const times = useTimes();
   return (
     <Section title={WORDS.brief} end={times.clock(brief.at)}>
@@ -77,14 +94,14 @@ function Brief({ brief, onOpen }: { brief: PersonalMessage; onOpen: () => void }
         <Row icon={<Newspaper {...ICON} />} text={brief.text} isWrapped onOpen={onOpen} />
       ) : (
         <ol className={styles.rows}>
-          {brief.points.map(({ text, actBy }, index) => (
+          {brief.points.map(({ text, actBy, runId = null }, index) => (
             <li key={index}>
               <Row
                 icon={index + 1}
                 text={text}
                 detail={actBy === null ? undefined : fill(THREAD.card.actBy, { when: shortMoment(actBy, times) })}
                 isWrapped
-                onOpen={onOpen}
+                onOpen={runId === null ? onOpen : () => onOpenRun({ id: runId, title: text })}
               />
             </li>
           ))}
@@ -114,6 +131,8 @@ export function Today({
   const [plan, setPlan] = useState<{ jobId: string; kind: 'draft' | 'change' } | null>(null);
   const [isPlanOpen, setPlanOpen] = useState(false);
   const [isClearing, setClearing] = useState(false);
+  const [said, setSaid] = useState('');
+  const [run, setRun] = useState<SheetRun | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement | null>(null);
 
@@ -127,14 +146,28 @@ export function Today({
       setPlanOpen(true);
     }
   };
+  const isCleared = useRef(false);
   const clearAll = (ids: readonly string[]): void => {
     setClearing(true);
+    setSaid('');
+    isCleared.current = true;
     markDone(ids)
-      .catch((error: unknown) => toast.error(problemWords(error)))
+      .then(
+        () => setSaid(ids.length === 1 ? WORDS.closedOne : fill(WORDS.closedMany, { n: ids.length })),
+        (error: unknown) => toast.error(problemWords(error)),
+      )
       .finally(() => setClearing(false));
   };
-  const openComing = ({ jobId }: ComingItem): void =>
-    void navigate(jobId === null ? PERSONAL_SETTINGS : jobAddress(jobId));
+  // The button goes away with the messages: the keyboard goes on from Today.
+  useLayoutEffect(() => {
+    if (!isCleared.current) return;
+    if (document.activeElement === document.body) root.current?.focus({ preventScroll: true });
+    if (!isClearing) isCleared.current = false;
+  });
+  const openComing = ({ jobId, messageId }: ComingItem): void => {
+    if (messageId !== undefined) onOpenMessage(messageId);
+    else void navigate(jobId === null ? PERSONAL_SETTINGS : jobAddress(jobId));
+  };
 
   return (
     <div ref={root} tabIndex={-1} className={styles.root} data-in-sheet={isDocked ? undefined : ''}>
@@ -148,6 +181,7 @@ export function Today({
         live={live}
         isEmpty={isSettled}
         empty={WORDS.empty}
+        failed={PERSONAL.load.today}
         placeholder={
           <div className={styles.loading}>
             <Placeholder width="40%" />
@@ -159,10 +193,14 @@ export function Today({
         }
       >
         {({ brief, needs, comingUp, watching }) => {
-          const open = needs.flatMap(({ messageId }) => (messageId === null ? [] : [messageId]));
+          // A question ends with its answer.
+          const hasQuestion = needs.some(({ asks }) => asks === true);
+          const open = needs.flatMap(({ messageId, asks }) => (messageId === null || asks === true ? [] : [messageId]));
           return (
             <div className={styles.sections}>
-              {brief === null ? null : <Brief brief={brief} onOpen={() => onOpenMessage(brief.id)} />}
+              {brief === null ? null : (
+                <Brief brief={brief} onOpen={() => onOpenMessage(brief.id)} onOpenRun={setRun} />
+              )}
               {needs.length === 0 ? null : (
                 <Section title={WORDS.needs} end={needs.length}>
                   <ul className={styles.rows}>
@@ -187,7 +225,7 @@ export function Today({
                       loading={isClearing}
                       onClick={() => clearAll(open)}
                     >
-                      {WORDS.allDone}
+                      {hasQuestion ? WORDS.allButQuestions : WORDS.allDone}
                     </Button>
                   )}
                 </Section>
@@ -196,7 +234,7 @@ export function Today({
                 <Section title={WORDS.comingUp}>
                   <ul className={styles.times}>
                     {comingUp.map((item) => (
-                      <li key={`${item.kind} ${String(item.jobId)} ${item.at}`}>
+                      <li key={`${item.kind} ${item.messageId ?? String(item.jobId)} ${item.at}`}>
                         <button type="button" className={styles.coming} onClick={() => openComing(item)}>
                           <time className={styles.time} dateTime={new Date(item.at).toISOString()}>
                             {shortMoment(item.at, times)}
@@ -221,6 +259,7 @@ export function Today({
                         ? []
                         : [fill(WORDS.changed, { when: times.ago(watching.changedAt) })]),
                     ].join(' · ')}
+                    isDetailWrapped
                     onOpen={() => void navigate(MONITORS)}
                   />
                 </Section>
@@ -229,6 +268,10 @@ export function Today({
           );
         }}
       </LiveList>
+      <p className="sr-only" role="status">
+        {said}
+      </p>
+      <RunSheet run={run} onClose={() => setRun(null)} />
       <Dialog open={isPlanOpen} onOpenChange={setPlanOpen}>
         {plan === null ? null : (
           <DialogContent

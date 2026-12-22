@@ -303,6 +303,62 @@ describe('notes', () => {
   });
 });
 
+describe('the looks of a monitor', () => {
+  // A look that found nothing moves no rev.
+  const MINUTE = 60_000;
+  const today = (count: number) => ({
+    brief: null,
+    needs: [],
+    comingUp: [],
+    watching: { count, checkedAt: null, changedAt: null },
+  });
+  function Both(): ReactElement {
+    const [jobs, day] = [useJobs().data, useToday().data];
+    return createElement('p', null, jobs === null || day === null ? 'nothing' : 'both');
+  }
+  /** How often each list loaded in the next two minutes. */
+  async function loadsOf(job: Parameters<typeof personalJob>[0], count: number): Promise<number[]> {
+    serve({
+      '/personal/state': { state: personalState() },
+      '/personal/jobs': { jobs: [personalJob(job)] },
+      '/personal/today': today(count),
+    });
+    await show(Both);
+    await shows('both');
+    const lists = ['GET /api/personal/jobs', 'GET /api/personal/today'];
+    const before = lists.map(countOf);
+    await act(() => vi.advanceTimersByTimeAsync(2 * MINUTE));
+    await flush();
+    return lists.map((call, index) => countOf(call) - before[index]!);
+  }
+  const due = { kind: 'monitor', nextAt: Date.now() - MINUTE } as const;
+
+  it('bring the jobs and Today again once a minute when their time has passed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    const [jobs, days] = await loadsOf(due, 1);
+    expect(jobs).toBe(2);
+    expect(days).toBe(2);
+  });
+
+  it('load nothing while no monitor looks, while the next look is ahead, or while nobody sees the page', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    expect(await loadsOf({ kind: 'routine', nextAt: due.nextAt }, 0)).toEqual([0, 0]);
+    const again = async (): Promise<void> => {
+      unmountAll();
+      act(() => forgetShown());
+      const closed = api!.closed;
+      api!();
+      await closed;
+    };
+    await again();
+    expect((await loadsOf({ ...due, nextAt: Date.now() + 60 * MINUTE }, 1))[0]).toBe(0);
+    await again();
+    const seen = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    expect(await loadsOf(due, 1)).toEqual([0, 0]);
+    seen.mockRestore();
+  });
+});
+
 describe('today', () => {
   it('is read at most once in 5 seconds, and the last move is not lost', async () => {
     const today = { brief: null, needs: [], comingUp: [], watching: { count: 0, checkedAt: null, changedAt: null } };

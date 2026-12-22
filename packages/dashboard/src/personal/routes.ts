@@ -28,6 +28,7 @@ import {
   numberQuery,
   oneOf,
   pauseInput,
+  previewedJob,
   promptInput,
   settingsInput,
   startInput,
@@ -56,7 +57,7 @@ function always(run: Run): Handler<MainApiContext> {
     });
 }
 
-/** Works while Personal is off: the switches, the settings and the notes. */
+/** Works while Personal is off: the first run and the notes. */
 function withStore(run: Run): Handler<MainApiContext> {
   return always((api, req) => {
     refuseProblem(api.state());
@@ -77,9 +78,11 @@ function whileOn(run: Run): Handler<MainApiContext> {
 
 export const handlePersonalState = always((api) => ({ state: api.state() }));
 
-export const handlePersonalSettings = withStore((api) => ({ settings: api.settings() }));
+// The settings and the switch are not in the store: they work also when it does not open.
 
-export const handlePersonalSettingsPut = withStore((api, req) => ({
+export const handlePersonalSettings = always((api) => ({ settings: api.settings() }));
+
+export const handlePersonalSettingsPut = always((api, req) => ({
   settings: api.setSettings(settingsInput(bodyOf(req), api.settings())),
 }));
 
@@ -87,7 +90,7 @@ export const handlePersonalStart = withStore((api, req) => ({
   state: api.start(startInput(bodyOf(req), api.settings())),
 }));
 
-export const handlePersonalPower = withStore(async (api, req) => ({
+export const handlePersonalPower = always(async (api, req) => ({
   state: await api.power(flag(bodyOf(req).on, 'on')),
 }));
 
@@ -181,8 +184,9 @@ export const handlePersonalJobAdd = whileOn(async (api, req) => {
 });
 
 export const handlePersonalJobPreview = whileOn(async (api, req) => {
-  const input = jobInput(bodyOf(req));
-  const preview = await api.previewJob(input);
+  const body = bodyOf(req);
+  const input = jobInput(body);
+  const preview = await api.previewJob(input, previewedJob(body));
   return { ...preview, problem: targetProblem(input) ?? preview.problem };
 });
 

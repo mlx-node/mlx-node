@@ -4326,10 +4326,9 @@ describe('push registration of a phone', () => {
     finished: false,
   });
 
-  /** What the store holds after a body without `tells`. */
   const registered = (body: ReturnType<typeof newBody>) => {
     const { v: _v, ...registration } = body;
-    return { ...registration, tells: 'off' };
+    return registration;
   };
 
   async function pairPhone(host: HostFixture, scope: RemoteScope = 'control') {
@@ -4420,13 +4419,14 @@ describe('push registration of a phone', () => {
 
     const body = newBody();
     expect(await call(host, phone.deviceToken, 'PUT', body)).toMatchObject({ status: 200, rest: { ok: true } });
-    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(body) }]);
+    // An app from before Personal sends no `tells`, and the store keeps that.
+    expect(host.store.listDevicePushes()).toStrictEqual([{ deviceId: phone.deviceId, ...registered(body) }]);
     expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: true, tells: true });
     expect(await ping(host, computer.deviceToken)).toEqual(answer);
 
     const next = { ...newBody(), needsPerson: false, finished: true, tells: 'words' };
     expect((await call(host, phone.deviceToken, 'PUT', next)).status).toBe(200);
-    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(next), tells: 'words' }]);
+    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(next) }]);
 
     // A computer has nothing to end, and ends nothing of the phone.
     expect((await call(host, computer.deviceToken, 'DELETE')).status).toBe(200);

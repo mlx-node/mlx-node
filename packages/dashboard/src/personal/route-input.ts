@@ -274,6 +274,13 @@ export function jobInput(body: Fields): JobInput {
   return allOf(body, JOB_FIELDS);
 }
 
+/** The job that a preview is for; none for a new one. */
+export function previewedJob({ jobId }: Fields): string | undefined {
+  if (jobId === undefined) return undefined;
+  if (typeof jobId !== 'string' || !isIdShape(jobId)) throw wrong('jobId');
+  return jobId;
+}
+
 export function jobChange(body: Fields): Partial<JobInput> {
   const change = changeOf(body, JOB_FIELDS);
   if (change.title === '') throw ApiError.unprocessable(NO_TITLE);

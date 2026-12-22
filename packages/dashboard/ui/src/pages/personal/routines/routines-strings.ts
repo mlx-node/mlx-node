@@ -25,9 +25,10 @@ export const ROUTINES_PAGE = {
     topic: { label: 'Watch a topic', note: 'Tells you about new search results' },
     folder: { label: 'Watch a folder', note: 'Tells you about new and changed files' },
     posts: { label: 'New posts of a site', note: 'Follows the feed of a site' },
+    remind: { label: 'Remind me', note: 'Tells you something at a time' },
     tonight: {
       label: 'Look something up tonight',
-      note: 'Works at night, the answer is in your next brief',
+      note: 'Works at night, the answer comes as a message',
       title: 'Look it up tonight',
       task: 'Look this up and sum it up in a few lines: ',
       asks: 'Write what to look up first.',
@@ -36,7 +37,7 @@ export const ROUTINES_PAGE = {
 
   empty: {
     title: 'No routines yet',
-    description: 'Start with one of these, or ask for one in the chat.',
+    description: 'Start with one of these, or ask {agent} for one.',
     all: 'All',
     tabs: 'Show ideas for',
   },
@@ -89,7 +90,7 @@ export const ROUTINES_PAGE = {
     loading: 'Loading the last result',
     report: 'Full report',
     question: 'It asks: {question}',
-    open: 'Show in the thread',
+    open: 'Show in the conversation',
   },
 
   ended: {

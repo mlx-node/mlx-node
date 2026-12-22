@@ -12,7 +12,7 @@ import styles from './agent-routines.module.css';
 import { wayBack } from './routine-row';
 import { RESULT_ICONS } from './routine-ticks';
 import type { RoutineAnswer, RoutineItem, RoutineRun } from './routine-types';
-import { capital, pastText, ROUTINES, targetText } from './routine-words';
+import { capital, pastText, placeOf, readsText, ROUTINES, stopsText, targetText, tellsText } from './routine-words';
 
 /** Runs shown before "Show more runs". */
 const RUNS_SHOWN = 5;
@@ -21,6 +21,7 @@ function factsOf(
   item: RoutineItem,
   now: number,
   home: string | null,
+  isBriefOff: boolean,
 ): Array<{ key: string; label: string; text: string }> {
   const { facts } = ROUTINES;
   const rows: Array<{ key: string; label: string; text: string }> = [];
@@ -32,12 +33,11 @@ function factsOf(
     if (target.type === 'page') add('lookFor', target.lookFor ?? ROUTINES.allPage);
   }
   if (item.kind !== 'reminder') {
-    add('reads', ROUTINES.reads[item.reads]);
-    const usual =
-      item.kind === 'task' ? ROUTINES.tellsDone : target === null ? ROUTINES.tellsAlways : ROUTINES.tellsChange;
-    add('tells', item.tellWhen === '' ? usual : capital(item.tellWhen));
-    add('goes', ROUTINES.goes[item.delivery]);
-    if (item.atNight && item.delivery === 'message') add('night', ROUTINES.nightAlso);
+    add('reads', readsText(item));
+    add('tells', tellsText(item));
+    add('goes', ROUTINES.goes[placeOf(item, isBriefOff)]);
+    // A task tells at night too, always.
+    if (item.atNight && item.delivery === 'message' && item.kind !== 'task') add('night', ROUTINES.nightAlso);
   }
   if (item.checkedAt != null && item.kind === 'monitor') {
     const looks = item.looksToday ?? 0;
@@ -47,7 +47,7 @@ function factsOf(
   if (item.changedAt !== undefined && item.kind === 'monitor') {
     add('changed', item.changedAt === null ? ROUTINES.noChangeYet : capital(pastText(item.changedAt, now)));
   }
-  if (item.plan.type !== 'once') add('stops', item.stopWhen === '' ? ROUTINES.stopsNever : capital(item.stopWhen));
+  if (item.plan.type !== 'once') add('stops', stopsText(item));
   return rows;
 }
 
@@ -62,13 +62,7 @@ function RunRow(props: {
   const result = run.result ?? (isLive ? 'live' : run.state === 'cancelled' ? 'cancelled' : 'failed');
   const Icon = RESULT_ICONS[result];
   const word =
-    result === 'live'
-      ? run.state === 'running'
-        ? ROUTINES.live
-        : ROUTINES.liveWaits
-      : result === 'quiet' && props.isMonitor
-        ? ROUTINES.noChange
-        : ROUTINES.results[result];
+    result === 'live' ? (run.state === 'running' ? ROUTINES.live : ROUTINES.liveWaits) : ROUTINES.results[result];
   const time = pastText(run.startedAt ?? run.createdAt, now);
   const meta = [time];
   if (run.startedAt !== null && run.endedAt !== null) meta.push(formatDuration(run.endedAt - run.startedAt));
@@ -120,6 +114,7 @@ export interface RoutineDetailsProps {
   item: RoutineItem;
   now: number;
   home: string | null;
+  isBriefOff: boolean;
   /** Newest first; undefined while they load. */
   runs: readonly RoutineRun[] | undefined;
   /** In the place of the runs that did not load. */
@@ -178,7 +173,7 @@ export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
           <div className={styles.sectionActions}>
             {back === 'on' && props.onAgain !== undefined ? (
               <Button type="button" size="sm" variant="ghost" className={styles.quietButton} onClick={props.onAgain}>
-                {ROUTINES.again}
+                {item.neverOn === true ? ROUTINES.turnOn : ROUTINES.again}
               </Button>
             ) : null}
             {props.onEdit !== undefined ? (
@@ -205,7 +200,7 @@ export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
           </div>
         )}
         <dl className={styles.facts}>
-          {factsOf(item, now, props.home).map((fact) => (
+          {factsOf(item, now, props.home, props.isBriefOff).map((fact) => (
             <div key={fact.key} className={styles.fact}>
               <dt>{fact.label}</dt>
               <dd>{fact.text}</dd>

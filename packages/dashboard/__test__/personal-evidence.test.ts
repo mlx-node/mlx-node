@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { changeIn } from '../src/personal/change-words.js';
 import {
   coveredBy,
   findWords,
@@ -9,11 +10,10 @@ import {
   noteEvidence,
   privateForWeb,
   privateRefusal,
-  saysAlready,
   withoutAddresses,
   writerEvidence,
-  saysChange,
 } from '../src/personal/evidence.js';
+import { saysAlready } from '../src/personal/two-notes.js';
 
 const fact = (text: string, quote: string | null = null) => ({ kind: 'fact', text, quote }) as const;
 
@@ -149,7 +149,7 @@ describe('saysAlready', () => {
   });
 });
 
-describe('saysChange', () => {
+describe('changeIn', () => {
   it('hears that something is no longer as it was', () => {
     for (const quote of [
       'Lena lives in Graz now',
@@ -161,7 +161,7 @@ describe('saysChange', () => {
       '我现在住在上海',
       'もう肉は食べません',
     ]) {
-      expect(saysChange(quote), quote).toBe(true);
+      expect(changeIn(quote), quote).not.toBeNull();
     }
   });
 
@@ -172,7 +172,7 @@ describe('saysChange', () => {
       'Lena ist jetzt auch gegen Eier allergisch',
       '莉娜现在也对鸡蛋过敏',
     ]) {
-      expect(saysChange(quote), quote).toBe(false);
+      expect(changeIn(quote), quote).toBeNull();
     }
   });
 });

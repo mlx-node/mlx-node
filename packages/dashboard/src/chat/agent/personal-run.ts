@@ -5,8 +5,10 @@
  */
 
 import type { UpdateLine } from '../../agent-sessions/transcript.js';
+import { awakeTimer } from '../../personal/awake-timer.js';
 import type { HostRunEnd, HostRunInput, RunHost } from '../../personal/ports.js';
 import type { PersonalSource } from '../../personal/types.js';
+import { withoutFileMarks } from '../file-marks.js';
 import { needleList, redactText } from '../redact.js';
 import type { TurnOutcome } from '../types.js';
 import type { WebResult } from '../web/result-text.js';
@@ -23,11 +25,6 @@ const ASKS_AGAIN: ReadonlySet<TurnOutcome> = new Set<TurnOutcome>([
   'tool-loop',
   'tool-refused',
 ]);
-
-/** `@` starts a path the agent would read into the message. */
-function withoutPaths(text: string): string {
-  return text.replaceAll('@', '＠');
-}
 
 /** What a run said and which pages it saw. */
 class RunWatch implements RunTap {
@@ -76,31 +73,31 @@ class RunWatch implements RunTap {
   }
 }
 
-/** One run's clock: a time for the start, then the run's own from its first prompt on. */
+/** One run's clock: a time for the start, then the run's own from its first prompt on. A sleep counts for neither. */
 class RunClock {
   timedOut = false;
-  private timer: ReturnType<typeof setTimeout>;
+  private stopTimer: () => void;
   private sent = false;
 
   constructor(
     private readonly maxMs: number,
     private readonly over: () => void,
   ) {
-    this.timer = setTimeout(over, RUN_START_MAX_MS);
+    this.stopTimer = awakeTimer(RUN_START_MAX_MS, over);
   }
 
   promptSent(): void {
     if (this.sent) return;
     this.sent = true;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
+    this.stopTimer();
+    this.stopTimer = awakeTimer(this.maxMs, () => {
       this.timedOut = true;
       this.over();
-    }, this.maxMs);
+    });
   }
 
   stop(): void {
-    clearTimeout(this.timer);
+    this.stopTimer();
   }
 }
 
@@ -189,7 +186,7 @@ export class PersonalRuns implements RunHost {
     };
     try {
       const load = { modelId: input.modelId, thinking: input.thinking, unlinkedOnly: true };
-      const { done } = this.host.startTurn(sessionId, withoutPaths(text), load, [], {
+      const { done } = this.host.startTurn(sessionId, withoutFileMarks(text), load, [], {
         outputSchema: input.schema,
         sendable,
       });

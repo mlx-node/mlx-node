@@ -55,12 +55,16 @@ export type Verdict = Decision &
         /** Null: no notification. */
         notifyAt: number | null;
         counts: boolean;
+        /** What the next brief says of it, beside the message. */
+        briefLine: string | null;
       }
     | { to: 'brief'; text: string }
     | { to: 'log'; failed: boolean }
   );
 
-const ENDED = 'This was what the job waited for, so it has ended.';
+export const ENDED = 'This is what you waited for, so it stops now.';
+/** In front, because a line of the brief can be cut. */
+const ENDED_LINE = 'It has ended.';
 
 export function judge(input: GateInput): Verdict {
   const { outcome, now } = input;
@@ -81,6 +85,7 @@ export function judge(input: GateInput): Verdict {
     failed: false,
     notifyAt: null,
     counts: false,
+    briefLine: null,
   } as const;
   // 3. Nothing new. A job never ends without a word.
   if (!ends && told.result === 'silent') return { ...decision, to: 'log', failed: false };
@@ -91,7 +96,13 @@ export function judge(input: GateInput): Verdict {
   if (input.delivery === 'log') {
     return ends ? quiet : { ...decision, to: 'log', failed: false, why: `Only for this page. ${decision.why}`.trim() };
   }
-  if (input.delivery === 'brief') return input.briefOn ? { ...decision, to: 'brief', text } : quiet;
+  if (input.delivery === 'brief') {
+    if (!input.briefOn) return quiet;
+    // An answer needs a message, and the brief takes an open question by itself. An end is told in full.
+    if (told.question !== null) return quiet;
+    if (ends) return { ...quiet, briefLine: `${ENDED_LINE} ${messageText(told)}` };
+    return { ...decision, to: 'brief', text };
+  }
   // 5. A message, and its notification when it may come.
   if (input.perDay > 0 && input.notified >= input.perDay) {
     return {
@@ -111,6 +122,7 @@ function asked(input: GateInput, told: RunOutput): Verdict {
     failed: false,
     notifyAt: input.now,
     counts: false,
+    briefLine: null,
     why: whyOf(told),
     fails: 0,
     pauses: false,
@@ -127,6 +139,7 @@ function askedAndFailed(input: GateInput): Verdict {
     failed: true,
     notifyAt: input.now,
     counts: false,
+    briefLine: null,
     why,
     fails: input.fails,
     pauses: false,
@@ -145,6 +158,7 @@ function failed(input: GateInput): Verdict {
     failed: true,
     notifyAt: input.quietUntil ?? input.now,
     counts: false,
+    briefLine: null,
     why,
     fails,
     pauses: true,

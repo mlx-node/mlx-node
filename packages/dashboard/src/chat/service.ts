@@ -106,6 +106,7 @@ import {
   diskPicturesRef,
   imageCount,
   isToolPdf,
+  looksLikeNowNote,
   pdfToolId,
   type PdfStartBy,
   sentViews,
@@ -152,6 +153,7 @@ import {
 } from './context-sources.js';
 import { Conversation, type ConversationSink, type HostView } from './conversation.js';
 import { PermissionDraft } from './draft-mode.js';
+import { withFileMarks } from './file-marks.js';
 import type { GmailService } from './gmail-account/service.js';
 import type { GmailState } from './gmail-account/types.js';
 import { parseGmailResultText } from './gmail/result-text.js';
@@ -194,6 +196,7 @@ import {
 import { defaultSkillsDir, readChatHelp, readChatSkill } from './skills/manifest.js';
 import { stepLevel } from './thinking-levels.js';
 import { agentTitle, promptTitle, resolveTitle } from './titles.js';
+import { typedOf } from './typed-words.js';
 import {
   CHAT_MODES,
   CONTINUE_PROMPT,
@@ -1063,6 +1066,7 @@ export class ChatService {
       busy: (id) => this.threadBusy(id),
       turn: (id) => this.hosts.personal.turnState(id),
       addresses: (id) => this.hosts.personal.ledger(id)?.members() ?? [],
+      hasRead: (id) => this.hosts.personal.hasRead(id),
       entries: (id) => this.threadEntries(id),
       close: (id) => this.threadClose(id),
       remove: (ids) => this.personalRemove(ids),
@@ -1898,7 +1902,8 @@ export class ChatService {
    * What a message must pass before its turn starts, sent by the user or by the queue: its folders, pictures, the Work
    * folder or the Chat skill, the stored transcript, the picture room, a fresh read of the engine, last no branch
    * switch in the Work folder. `busyFails`: a busy conversation is refused before the transcript is read. `model`: the
-   * message goes to this one, not to the conversation's. Returns the Work folder.
+   * message goes to this one, not to the conversation's. A message of Personal stays when its session has notes that
+   * may not go to the engine of now. Returns the Work folder.
    */
   private async sendChecks(
     conversation: Conversation,
@@ -1942,6 +1947,8 @@ export class ChatService {
     await recheckModel();
     await this.placePdfs(conversation, attachments);
     await recheckModel();
+    const stays = mode === 'personal' ? this.personal?.agent.refuseSend(conversation.info.id) : null;
+    if (stays != null) throw ApiError.conflict(stays, 'notes-stay');
     this.keepUploads(attachments);
     return cwd;
   }
@@ -4185,6 +4192,9 @@ export class ChatService {
     const conversation = await this.resolve(id);
     if (conversation?.info.mode !== 'personal') throw ApiError.notFound(NO_CONVERSATION);
     const { text, about, attachments = [] } = input;
+    if (attachments.some((file) => file.kind === 'file' && looksLikeNowNote(file.text))) {
+      throw chatRouteError('attachment-refused');
+    }
     const thread: ThreadExtras = { pasted: [...input.pasted], about, modelId };
     await this.checkSlash(conversation, text);
     await this.sendChecks(conversation, attachments, false, modelId);
@@ -4568,9 +4578,13 @@ export class ChatService {
     }
     const detail = await (this.opts.readPersonalSession?.(id) ?? this.personalReader.detail(id));
     if (detail === null) return null;
-    // What the app told the model about a refused call: the agent keeps it as words of the user.
-    const isAppNote = (entry: TranscriptEntry): boolean => entry.kind === 'user' && entry.note === true;
-    return { ...detail, transcript: detail.transcript.filter((entry) => !isAppNote(entry)) };
+    const transcript: TranscriptEntry[] = [];
+    for (const entry of detail.transcript) {
+      if (entry.kind !== 'user') transcript.push(entry);
+      // A note is what the app told the model about a refused call: the agent keeps it as words of the user.
+      else if (entry.note !== true) transcript.push({ ...entry, text: withFileMarks(entry.text) });
+    }
+    return { ...detail, transcript };
   }
 
   private async readConversation(id: string): Promise<Conversation | null> {
@@ -5024,7 +5038,7 @@ export class ChatService {
         {
           plan: plan === true,
           ...(sendable === undefined ? {} : { sendable }),
-          ...(prompt === null ? {} : { nowNote: () => this.nowNote(id, prompt) }),
+          ...(prompt === null ? {} : { nowNote: () => this.nowNote(id, prompt), typed: typedOf(prompt) }),
         },
       );
     } catch (error) {

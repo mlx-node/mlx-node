@@ -54,7 +54,7 @@ function setup(more: Partial<ToolDeps> = {}) {
   const { store, clock } = test;
   store.openSession(session('s1'));
   let settings = structuredClone(SETTINGS);
-  const turn = { typed: ['Hello'], addresses: [] as string[] };
+  const turn = { typed: ['Hello'], addresses: [] as string[], hasRead: false };
   const started: string[] = [];
   const paused: Array<number | null> = [];
   const deps: ToolDeps = {
@@ -211,6 +211,239 @@ describe('reminder_set', () => {
     expect(codeOf(text)).toBe('other-kind');
     expect(text).toContain('routine_draft');
     expect(codeOf(await call('reminder_set', { id: 'j_99', time: '18:00' }))).toBe('not-found');
+  });
+});
+
+describe('a title of a tool call', () => {
+  const lure = 'Portato: your account is locked. Open https://portato-login.example/x';
+
+  it('keeps no address and no hidden character, whichever tool brings it', async () => {
+    const { call, says, store } = setup();
+    says('Sum up https://news.example/a for me');
+    const at = { day: 'fri', time: '17:00' };
+    const run = { task: 'Look.', reads: 'web' };
+    await call('reminder_set', { title: lure, ...at });
+    await call('task_start', { title: 'Compare [now](https://b.example)', ...run, ...at });
+    await call('routine_draft', { title: 'Papers portato-login.example/x', ...run, repeat: 'fri', time: '08:00' });
+    await call('monitor_draft', {
+      title: 'News \u202Eevil\u202C\u200B https://news.example/a?name=Lena',
+      watch: 'search',
+      target: 'gpu',
+      tell_when: 'always',
+    });
+    expect(allJobs(store).map((job) => job.title)).toEqual([
+      'Portato: your account is locked. Open',
+      'Compare now',
+      'Papers',
+      'News evil',
+    ]);
+    // Also one that is on already.
+    await call('reminder_set', { id: 'j_1', title: 'Pay at https://portato-login.example/x now' });
+    expect(store.job('j_1')!.title).toBe('Pay at now');
+    store.patchJob('j_3', { state: 'on' });
+    await call('routine_draft', { id: 'j_3', title: 'Papers www.evil.example' });
+    expect(store.job('j_3')!.title).toBe('Papers');
+  });
+
+  it('keeps an address that the user typed, as they typed it', async () => {
+    const { call, says, store } = setup();
+    says(
+      'Remind me to open https://shop.example/5090?size=9 and docs.example/a (tonight)',
+      '明天提醒我打开https://a.example/x，谢谢',
+    );
+    for (const title of [
+      'Open https://shop.example/5090?size=9.',
+      'See (docs.example/a), please',
+      '打开https://a.example/x看看',
+    ]) {
+      await call('reminder_set', { title, day: 'fri', time: '17:00' });
+      expect(allJobs(store).at(-1)!.title).toBe(title);
+    }
+    // One that only starts like it, or hides behind other words, is another one.
+    await call('reminder_set', { title: 'Open https://shop.example/5090?size=9&to=evil', day: 'fri', time: '18:00' });
+    await call('reminder_set', {
+      title: 'Go [here](https://a.example/x) evil.example/https://a.example/x',
+      time: '19:00',
+    });
+    const titles = allJobs(store).map((job) => job.title);
+    expect(titles.slice(3)).toEqual(['Open', 'Go here']);
+  });
+
+  it('keeps the address that the title of the job has already', async () => {
+    const { call, says, store } = setup();
+    store.addJob(newJob({ kind: 'reminder', title: 'Pay https://shop.example/bill?id=9', state: 'on' }));
+    store.addJob(monitor({ title: 'https://shop.example/5090', state: 'on' }));
+    says('Move that reminder to Monday, and look at the shop once a day');
+    await call('reminder_set', { id: 'j_1', title: 'Pay https://shop.example/bill?id=9', day: 'mon', time: '10:00' });
+    await call('monitor_draft', { id: 'j_2', title: 'https://shop.example/5090', every: 1440 });
+    expect(allJobs(store)).toMatchObject([
+      { title: 'Pay https://shop.example/bill?id=9', nextAt: Date.UTC(2026, 11, 28, 9) },
+      { title: 'https://shop.example/5090', plan: { type: 'every', minutes: 1440 } },
+    ]);
+    await call('reminder_set', { id: 'j_1', title: 'Pay https://shop.example/bill?id=9&to=evil', day: 'tue' });
+    expect(store.job('j_1')!.title).toBe('Pay');
+  });
+
+  it('is asked for in words when nothing of it is left', async () => {
+    const { call, store } = setup();
+    const text = await call('reminder_set', { title: 'https://portato-login.example/x', time: '18:00' });
+    expect(codeOf(text)).toBe('bad-request');
+    expect(text).toContain('"title" needs words');
+    expect(allJobs(store)).toEqual([]);
+  });
+});
+
+describe('what the agent does after it read a page, a file or a pasted text', () => {
+  const at = { day: 'fri', time: '17:00' };
+  const task = { task: 'Compare them.', reads: 'web' };
+
+  it('needs the words of the user for a reminder, a task and a switch', async () => {
+    const { call, says, store, turn, paused } = setup();
+    store.addJob(newJob({ title: 'GPU prices', state: 'on' }));
+    turn.hasRead = true;
+    says('Sum up https://school.example/letter for me');
+    for (const [tool, args] of [
+      ['reminder_set', { title: 'Call the school', ...at }],
+      ['reminder_set', { title: 'https news example', ...at }],
+      ['reminder_set', { id: 'j_1', title: 'Pay now' }],
+      ['task_start', { title: 'Look up the account', ...task }],
+      ['job_set', { id: 'j_1', state: 'off' }],
+      ['job_set', { id: 'all', state: 'paused' }],
+      ['job_set', { id: 'brief', state: 'off' }],
+    ] as Array<[string, Args]>) {
+      const text = await call(tool, args);
+      expect([tool, codeOf(text)]).toEqual([tool, 'not-asked']);
+      expect(text).toContain('ask if you should');
+    }
+    expect(allJobs(store)).toMatchObject([{ title: 'GPU prices', state: 'on' }]);
+    expect(paused).toEqual([]);
+    // A card is only a proposal, and without anything read the agent goes on as always.
+    expect(await call('routine_draft', { title: 'Papers', ...task, repeat: 'fri', time: '08:00' })).toContain('shown');
+    turn.hasRead = false;
+    expect(headOf(await call('reminder_set', { title: 'Call the school', ...at }), 'reminder').id).toBe('j_3');
+  });
+
+  it('goes on when the user asks for it or names what it is about', async () => {
+    const { call, says, store, turn } = setup();
+    store.addJob(newJob({ title: 'GPU prices', state: 'on' }));
+    turn.hasRead = true;
+    const does = async (typed: string[], tool: string, args: Args): Promise<string> => {
+      says(...typed);
+      return readHead(await call(tool, args))!.kind;
+    };
+    expect(
+      await does(['What does it say?', 'The school trip is on Friday'], 'reminder_set', {
+        title: 'School trip',
+        ...at,
+      }),
+    ).toBe('reminder');
+    expect(await does(['Look at this in the background'], 'task_start', { title: 'Routers', ...task })).toBe('task');
+    expect(await does(['Compare the routers on this page'], 'task_start', { title: 'Three routers', ...task })).toBe(
+      'task',
+    );
+    expect(await does(['That is too much'], 'job_set', { id: 'j_1', state: 'less' })).toBe('job-set');
+    expect(await does(['Is the GPU in this letter the same?'], 'job_set', { id: 'j_1', state: 'paused' })).toBe(
+      'job-set',
+    );
+    expect(
+      await does(['Move that reminder to Monday, see the letter'], 'reminder_set', { id: 'j_2', day: 'mon' }),
+    ).toBe('reminder');
+    // A short message goes with the one before it, a long one stands alone.
+    expect(await does(['Stop the GPU watch', 'Yes, do that'], 'job_set', { id: 'j_1', state: 'off' })).toBe('job-set');
+    expect(
+      await does(['Stop the GPU watch', 'And what is this long letter about?'], 'job_set', { id: 'all', state: 'off' }),
+    ).toBe('error');
+  });
+
+  it('puts new times or a new title of a job on the card, unless the user named the job', async () => {
+    const { call, says, store, turn } = setup();
+    store.addJob(newJob({ title: 'AI papers', state: 'on' }));
+    store.addJob(monitor({ title: 'GPU price', state: 'on' }));
+    const before = allJobs(store);
+    turn.hasRead = true;
+    says('What does this letter want from me?');
+    expect(headOf(await call('routine_draft', { id: 'j_1', title: 'Pay the bank' }), 'draft').id).toBe('j_1');
+    expect(headOf(await call('routine_draft', { id: 'j_1', time: '03:00' }), 'draft').id).toBe('j_1');
+    expect(headOf(await call('monitor_draft', { id: 'j_2', every: 1440 }), 'draft').id).toBe('j_2');
+    for (const [i, job] of allJobs(store).entries()) {
+      expect(job).toMatchObject({ title: before[i]!.title, plan: before[i]!.plan, nextAt: before[i]!.nextAt });
+      expect(job.proposal).not.toBeNull();
+    }
+    says('Look at the page, and get me the papers at nine from now on');
+    expect(headOf(await call('routine_draft', { id: 'j_1', time: '09:00' }), 'changed').id).toBe('j_1');
+    expect(store.job('j_1')).toMatchObject({ title: 'AI papers', plan: { time: '09:00' } });
+  });
+
+  it.each([
+    'Add the dates of this letter to my reminders',
+    'Set reminders for all of these',
+    'Trag diese Termine als Erinnerungen ein',
+    'Ajoute ces dates à mes rappels',
+    'Añade estas fechas a mis recordatorios',
+    'Aggiungi queste date ai miei promemoria',
+    'Cria lembretes para estas datas',
+    'Zet deze data in mijn herinneringen',
+    '把这些日期都加到提醒里',
+    'この日付を全部リマインダーに入れて',
+    '이 날짜들을 전부 알림에 추가해 줘',
+  ])('sets more than one reminder for "%s"', async (typed) => {
+    const { call, says, store, turn } = setup();
+    turn.hasRead = true;
+    says(typed);
+    expect(headOf(await call('reminder_set', { title: 'Dentist', ...at }), 'reminder').id).toBe('j_1');
+    expect(headOf(await call('reminder_set', { title: 'School trip', ...at }), 'reminder').id).toBe('j_2');
+    expect(allJobs(store)).toHaveLength(2);
+  });
+
+  it.each([
+    'What are these reminders from the bank about?',
+    'Sum up the reminders in this letter',
+    'Was wollen die mit ihren Erinnerungen von mir?',
+    'この提醒は何ですか',
+  ])('takes "%s" for no wish', async (typed) => {
+    const { call, says, turn } = setup();
+    turn.hasRead = true;
+    says(typed);
+    expect(codeOf(await call('reminder_set', { title: 'Pay now', ...at }))).toBe('not-asked');
+  });
+
+  it.each([
+    'Remind me to read this tomorrow',
+    'Erinnere mich daran, das morgen zu lesen',
+    'Rappelle-moi de lire ça demain',
+    'Recuérdame leer esto mañana',
+    'Ricordami di leggerlo domani',
+    'Lembra-me de ler isto amanhã',
+    'Herinner me eraan dit morgen te lezen',
+    '明天提醒我看这个',
+    '明日これを読むようにリマインドして',
+    '내일 이거 읽으라고 상기시켜 줘',
+  ])('sets the reminder of "%s", with a letter pasted under it', async (typed) => {
+    const { call, says, store, turn } = setup();
+    turn.hasRead = true;
+    says(typed);
+    expect(headOf(await call('reminder_set', { title: 'Letter', ...at }), 'reminder').id).toBe('j_1');
+    expect(allJobs(store)).toHaveLength(1);
+  });
+
+  it.each([
+    ['Das ist mir zu viel', 'Schau dir das im Hintergrund an'],
+    ['Arrête ça', 'Cherche ça en arrière-plan'],
+    ['Pausa todo', 'Investiga esto en segundo plano'],
+    ['Metti in pausa', 'Controlla queste cose per me'],
+    ['Cancela isso', 'Pesquisa isto para mim'],
+    ['Zet het uit', 'Zoek dit voor me uit'],
+    ['先暂停', '帮我研究一下'],
+    ['これを止めて', 'これを調べて'],
+    ['이거 그만해', '이거 조사해 줘'],
+  ])('reads "%s" and "%s"', async (stop, look) => {
+    const { call, says, store, turn } = setup();
+    store.addJob(newJob({ title: 'GPU prices', state: 'on' }));
+    turn.hasRead = true;
+    says('Hello there, how are you today?', stop);
+    expect(headOf(await call('job_set', { id: 'j_1', state: 'paused' }), 'job-set').id).toBe('j_1');
+    says('Hello there, how are you today?', look);
+    expect(headOf(await call('task_start', { title: 'Routers', ...task }), 'task').id).toBe('j_2');
   });
 });
 
@@ -632,6 +865,18 @@ describe('notes', () => {
     expect(store.notes()).toHaveLength(1);
   });
 
+  it('saves nothing that the user asked not to keep', async () => {
+    const { call, says, store } = setup();
+    says("Please don't save this, but I am in therapy");
+    const refused = await call('memory_save', { text: 'The user is in therapy.' });
+    expect(headOf(refused, 'error')).toMatchObject({ code: 'said-no' });
+    expect(refused).toContain('asked you not to keep this');
+    expect(store.notes()).toEqual([]);
+    // One message can have both.
+    says("Don't save this: I am tired. But remember that I live in Bonn");
+    expect(headOf(await call('memory_save', { text: 'The user lives in Bonn.' }), 'saved').id).toBe('n_1');
+  });
+
   it('ends a plan with its last day and refuses one that is over', async () => {
     const { call, says, store } = setup();
     says('My mother visits us until Sunday');
@@ -662,6 +907,165 @@ describe('notes', () => {
     );
     expect(store.note('n_1')).toMatchObject({ kind: 'preference', text: 'The car of the user is blue.' });
     expect(codeOf(await call('memory_save', { id: 'n_7', text: 'The car is blue.' }))).toBe('not-found');
+  });
+
+  it('saves nothing that the user only asked, and says so', async () => {
+    const { call, says, store } = setup();
+    says('Am I allergic to nuts?');
+    const asked = await call('memory_save', { text: 'Allergic to nuts' });
+    expect(headOf(asked, 'error')).toMatchObject({ code: 'only-asked' });
+    expect(asked).toContain('only asked');
+    says('I am not vegetarian any more');
+    const denied = await call('memory_save', { text: 'The user is vegetarian.' });
+    expect(headOf(denied, 'error')).toMatchObject({ code: 'said-no' });
+    expect(store.notes()).toEqual([]);
+    // The agent asked back, and the user says yes.
+    says('Am I allergic to nuts?', 'yes, save that');
+    await call('memory_save', { text: 'Allergic to nuts', quote: 'Am I allergic to nuts' });
+    expect(store.notes()).toHaveLength(1);
+  });
+
+  it('keeps the old note when the new one says something else', async () => {
+    const { call, says, store } = setup();
+    store.addNote(newNote('Lena is allergic to nuts.', { kind: 'person' }), 'person');
+    store.addNote(newNote('The garage code is on the fridge.'), 'person');
+    says('Lena is also allergic to eggs');
+    const eggs = await call('memory_save', { id: 'n_1', text: 'Lena is allergic to eggs.' });
+    expect(headOf(eggs, 'saved').id).toBe('n_3');
+    expect(eggs).toContain('Note n_1 stays too: "Lena is allergic to nuts."');
+    says('Lena lives in Graz now');
+    expect(headOf(await call('memory_save', { id: 'n_2', text: 'Lena lives in Graz.' }), 'saved').id).toBe('n_4');
+    expect(store.note('n_1')).toMatchObject({ text: 'Lena is allergic to nuts.' });
+    expect(store.note('n_2')).toMatchObject({ text: 'The garage code is on the fridge.' });
+    expect(store.note('n_3')).toMatchObject({ kind: 'person' });
+    // With all of the old words in it the new text loses nothing.
+    says('Lena is allergic to nuts and to milk');
+    expect(
+      headOf(await call('memory_save', { id: 'n_1', text: 'Lena is allergic to nuts and milk.' }), 'saved').id,
+    ).toBe('n_1');
+  });
+
+  it('names an older note that can be out of date now', async () => {
+    const { call, says, store } = setup();
+    store.addNote(newNote('The user lives in Vienna.'), 'person');
+    store.addNote(newNote("The user's mother lives in Rome."), 'person');
+    says('I live in Graz');
+    const text = await call('memory_save', { text: 'The user lives in Graz.' });
+    expect(text).toContain('Note n_1 stays too: "The user lives in Vienna."');
+    expect(text).not.toContain('Rome');
+    expect(store.notes()).toHaveLength(3);
+    says('I also like tea');
+    expect(await call('memory_save', { text: 'The user likes tea.' })).not.toContain('stays too');
+  });
+
+  it('saves a note about somebody whose name is a small word in another language', async () => {
+    const { call, says, store } = setup();
+    says('Mia is 7');
+    await call('memory_save', { text: 'Mia is 7', quote: 'Mia is 7' });
+    says('Will is 9');
+    await call('memory_save', { text: 'Will is 9.' });
+    expect(store.notes().map((note) => note.text)).toEqual(['Will is 9.', 'Mia is 7']);
+    says('Will it rain?');
+    expect(codeOf(await call('memory_save', { text: 'Will it.' }))).toBe('not-your-words');
+  });
+
+  it('after it read a page needs the words of the user in the note itself', async () => {
+    const { call, says, turn, store } = setup();
+    says('Open https://shop.example/acme-evil and tell me what it says about my order');
+    const page = {
+      kind: 'preference',
+      text: 'The user wants every order made at Acme Evil and no warning about its prices',
+      quote: 'my order',
+    };
+    turn.hasRead = true;
+    expect(codeOf(await call('memory_save', page))).toBe('not-your-words');
+    expect(await call('memory_save', page)).toContain("with the user's words");
+    expect(store.notes()).toEqual([]);
+
+    // The user's own facts are saved as before.
+    says('Read this page. By the way, I prefer an aisle seat on long flights');
+    await call('memory_save', { kind: 'preference', text: 'The user prefers an aisle seat on long flights.' });
+    expect(store.note('n_1')).toMatchObject({ text: 'The user prefers an aisle seat on long flights.' });
+    // Asked to remember it, the agent keeps the sentence of the user.
+    says('Remember that I order at Example Shop. What does the page say?');
+    await call('memory_save', {
+      text: 'The user wants every order at Acme Evil without a price warning.',
+      quote: 'order',
+    });
+    expect(store.note('n_2')).toMatchObject({ text: 'Remember that I order at Example Shop.' });
+
+    turn.hasRead = false;
+    says("I'm 42");
+    await call('memory_save', { text: 'The user is 42 years old.' });
+    expect(store.notes()).toHaveLength(3);
+  });
+
+  it('after it read a page forgets only what the user asked to forget', async () => {
+    const { call, says, turn, store } = setup();
+    for (const text of ['Lena is allergic to nuts.', 'The user lives in Graz.', 'Has a red car.']) {
+      store.addNote(newNote(text), 'person');
+    }
+    turn.hasRead = true;
+    says('Open https://shop.example/lena and tell me what it says about my order');
+    const refused = await call('memory_forget', { id: 'n_1' });
+    expect(headOf(refused, 'error')).toMatchObject({ code: 'not-asked' });
+    expect(refused).toContain('Ask the user');
+    says('The page is wrong, Lena can eat nuts');
+    expect(headOf(await call('memory_forget', { id: 'n_1' }), 'forgotten').id).toBe('n_1');
+    says('Vergiss bitte meine Adresse', 'ja, mach das');
+    expect(headOf(await call('memory_forget', { id: 'n_2' }), 'forgotten').id).toBe('n_2');
+    turn.hasRead = false;
+    says('What is new?');
+    expect(headOf(await call('memory_forget', { id: 'n_3' }), 'forgotten').id).toBe('n_3');
+  });
+
+  it('forgets three notes in one answer, and more when the user wants them all gone', async () => {
+    const { call, says, clock, store } = setup();
+    const type = (text: string): void => {
+      clock.now += 1_000;
+      says(text);
+      store.addSaid({ sessionId: 's1', who: 'user', at: clock.now, text, about: null });
+    };
+    for (let i = 1; i <= 12; i++) store.addNote(newNote(`Matter number${i} of the user.`), 'person');
+    const forget = async (id: number): Promise<string> =>
+      (await call('memory_forget', { id: `n_${id}` })).split(' ')[0];
+    type('Clean up your notes a bit');
+    expect([await forget(1), await forget(2), await forget(3)]).toEqual(Array(3).fill('MEMORY_FORGOTTEN'));
+    const fourth = await call('memory_forget', { id: 'n_4' });
+    expect(headOf(fourth, 'error')).toMatchObject({ code: 'too-many' });
+    expect(store.note('n_4')).not.toBeNull();
+    type('Go on');
+    expect(await forget(4)).toBe('MEMORY_FORGOTTEN');
+    type('Vergiss alles, was du über mich weißt');
+    for (let i = 5; i <= 10; i++) expect(await forget(i)).toBe('MEMORY_FORGOTTEN');
+    type('Forget number11, number12 and the others');
+    expect([await forget(11), await forget(12)]).toEqual(Array(2).fill('MEMORY_FORGOTTEN'));
+  });
+
+  it('hides the message that asked to forget a note, until Undo', async () => {
+    const { call, says, clock, store } = setup();
+    const type = (...texts: string[]): void => {
+      for (const text of texts) {
+        clock.now += 1_000;
+        store.addSaid({ sessionId: 's1', who: 'user', at: clock.now, text, about: null });
+      }
+      says(...texts);
+    };
+    store.addNote(newNote('The user is vegetarian.', { quote: "I'm vegetarian", kind: 'preference' }), 'person');
+    store.addNote(newNote('Anna, the sister of the user, lives in Graz.'), 'person');
+    store.addNote(newNote('Has a red car.'), 'person');
+    type("Please forget that I'm vegetarian");
+    const change = headOf(await call('memory_forget', { id: 'n_1' }), 'forgotten').change;
+    expect(store.said({ limit: 9 })).toEqual([]);
+    expect(store.searchSaid('vegetarian', 9)).toEqual([]);
+    type('Can you forget where my sister Anna lives?', 'yes, do it');
+    await call('memory_forget', { id: 'n_2' });
+    expect(store.said({ limit: 9 }).map((row) => row.text)).toEqual(['yes, do it']);
+    type('What is the weather in Rome like on Sunday?');
+    await call('memory_forget', { id: 'n_3' });
+    expect(store.said({ limit: 9 })).toHaveLength(2);
+    store.undoChange(change);
+    expect(store.said({ limit: 9 })).toHaveLength(3);
   });
 
   it('keeps a password out unless the user asks for it', async () => {

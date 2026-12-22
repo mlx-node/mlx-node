@@ -55,7 +55,7 @@ export function EmptyThread({
       {live.data === null
         ? null
         : [...live.data.rows].reverse().map((message) => <CardRow key={message.id} message={message} />)}
-      {live.error === null ? null : <LoadProblem live={live} />}
+      {live.error === null ? null : <LoadProblem live={live} title={PERSONAL.load.messages} />}
       {blocker?.panel === undefined ? null : <BlockedPanel panel={blocker.panel} onAction={act} />}
       <StarterPrompts
         title={fill(WORDS.title, { name })}

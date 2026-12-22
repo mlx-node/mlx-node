@@ -7,11 +7,29 @@ import { ApiError } from '../src/api/errors.js';
 import { readHead } from '../src/chat/personal/result-text.js';
 import type { SaidRow } from '../src/personal/ports.js';
 import { aboutOf } from '../src/personal/service/parts.js';
-import { news, settle } from './helpers/personal-fakes.js';
+import { news, settle, told } from './helpers/personal-fakes.js';
 import { pushed, testService, type TestService } from './helpers/personal-service.js';
 import { HOUR, jobInput, MINUTE, monitor, START } from './helpers/personal-store.js';
 
 const at = (hour: number, minute = 0, day = 0): number => Date.UTC(2026, 11, 22 + day, hour - 1, minute);
+
+/** The agent saves a note out of the words of the message. */
+async function saves(test: TestService, words: string, text: string): Promise<string> {
+  await test.say(words);
+  const said = await test.thread.tool('memory_save', { kind: 'fact', text, quote: words });
+  await test.thread.answer('I will keep that in mind.');
+  const head = readHead(said);
+  if (head?.kind !== 'saved') throw new Error(said);
+  return head.id;
+}
+
+/** Long enough for a hand-over note, which the model writes when the thread is quiet. */
+async function longTalk(test: TestService, words: string, open: string): Promise<void> {
+  await test.talk(words, 'The router arrives on Friday and costs 90 euros. '.repeat(120));
+  test.answers.push(JSON.stringify({ open: [open], facts: [], done: [] }));
+  await test.after(9 * MINUTE);
+  expect(test.answers).toEqual([]);
+}
 
 /** Why each session began, the oldest first. */
 const reasons = (test: TestService): string[] =>
@@ -87,6 +105,84 @@ describe('which session a message goes to', () => {
     await test.talk('What can Lena eat?');
     expect(reasons(test)).toEqual(['first', 'forgot', 'forgot']);
     expect(test.thread.note).toContain('allergic to milk');
+  });
+
+  it('starts a new one without a note that the agent saved and the user forgot, also after a restart', async () => {
+    const test = await testService({ start: { learn: true } });
+    const id = await saves(test, 'I have an affair with Sam', 'Has an affair with Sam.');
+    await test.talk('What a day');
+    expect(reasons(test)).toEqual(['first']);
+    await test.restart();
+    test.service.forgetNote(id);
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first', 'forgot']);
+    expect(test.thread.note).not.toContain('Sam');
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first', 'forgot']);
+
+    // Undo of the row under the answer is a forget too, and one that the agent did itself is none.
+    await saves(test, 'I live in Kiel now', 'Lives in Kiel.');
+    test.service.undoChange(test.service.changes().changes[0]!.id);
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first', 'forgot', 'forgot']);
+    const cats = await saves(test, 'I have two cats', 'Has two cats.');
+    await test.say('Forget the cats');
+    expect(readHead(await test.thread.tool('memory_forget', { id: cats }))).toMatchObject({ kind: 'forgotten' });
+    await test.thread.answer('Gone.');
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first', 'forgot', 'forgot']);
+  });
+
+  it('starts a new one without a note that was learned from this chat and the user forgot', async () => {
+    const test = await testService({ start: { learn: true } });
+    await test.talk('My sister Lena has two cats');
+    const note = { op: 'add', id: '', kind: 'person', text: 'Lena has two cats.', message: '1', expires: '' };
+    test.answers.push(JSON.stringify({ notes: [{ ...note, quote: 'My sister Lena has two cats' }] }));
+    await test.after(2 * MINUTE);
+    const [learned] = test.service.notes({}).notes;
+    expect(learned).toMatchObject({ by: 'writer' });
+    await test.after(MINUTE);
+    test.service.forgetNote(learned!.id);
+    await test.after(MINUTE);
+    await test.talk('Good morning');
+    expect(reasons(test)).toEqual(['first', 'forgot']);
+    expect(test.thread.note).not.toContain('Lena');
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first', 'forgot']);
+  });
+
+  it('starts a new one when the user deletes the part whose words it began with', async () => {
+    const test = await testService();
+    await test.talk('My affair with Sam started in May');
+    await test.at(at(9, 0, 1));
+    await test.talk('Hello');
+    expect(test.thread.note).toContain('affair with Sam');
+    // The answer that runs ends as it is, and the next message after it begins a new session.
+    await test.say('What is new?');
+    await test.service.deletePart('thread-1');
+    await test.say('And then?');
+    await test.thread.answer('Nothing.');
+    await test.thread.answer('Nothing else.');
+    expect(test.thread.sessions.size).toBe(1);
+    await test.restart();
+    await test.talk('Good');
+    expect(reasons(test)).toEqual(['day', 'forgot']);
+    expect(test.thread.note).toContain('What is new?');
+    expect(test.thread.note).not.toContain('Sam');
+    await test.talk('Good');
+    expect(reasons(test)).toEqual(['day', 'forgot']);
+  });
+
+  it('goes on when the user deletes a part that it knows nothing of', async () => {
+    const test = await testService();
+    await test.talk('My affair with Sam started in May');
+    await test.at(at(9, 0, 1));
+    await test.talk('Hello');
+    await test.at(at(9, 0, 2));
+    await test.talk('Good morning');
+    await test.service.deletePart('thread-1');
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['day', 'day']);
   });
 
   it('knows after a restart which notes a search had shown', async () => {
@@ -193,6 +289,36 @@ describe('what a new session takes over', () => {
     expect(test.service.thread().parts[0]!.closedFiles).toEqual([]);
   });
 
+  it('gets the hand-over note of the days before when the session before was too short for one', async () => {
+    const test = await testService();
+    await longTalk(test, 'Book the hotel for 412 euros', 'Book the hotel by Friday, code QX71');
+    await test.at(at(9, 0, 1));
+    await test.talk('Good morning');
+    expect(test.thread.note).toContain('Your note about it:\nOpen:\n- Book the hotel by Friday, code QX71');
+    await test.at(at(9, 0, 2));
+    await test.talk('Good morning');
+    expect(test.thread.note).toContain(
+      'Your note of an earlier chat, Tuesday 2026-12-22:\nOpen:\n- Book the hotel by Friday, code QX71',
+    );
+    await test.at(at(9, 0, 8));
+    await test.talk('Good morning');
+    expect(test.thread.note).not.toContain('QX71');
+  });
+
+  it('gets no hand-over note that knows of a part which the user deleted', async () => {
+    const test = await testService();
+    await longTalk(test, 'My affair with Sam started in May', 'Tell Sam by Friday');
+    await test.at(at(9, 0, 1));
+    await longTalk(test, 'Which router should I buy?', 'Tell Sam by Friday, then pick a router');
+    await test.at(at(9, 0, 2));
+    await test.talk('Good morning');
+    expect(test.thread.note).toContain('Tell Sam by Friday');
+    await test.service.deletePart('thread-1');
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['day', 'day', 'forgot']);
+    expect(test.thread.note).not.toContain('Sam');
+  });
+
   it('hands nothing over of a part that the user deleted', async () => {
     const test = await testService();
     await test.talk('My code is 991122');
@@ -246,6 +372,26 @@ describe('an answer that only promised', () => {
   });
 });
 
+describe('an answer that read a page or a pasted text', () => {
+  it('sets a reminder only when the words of the user ask for one', async () => {
+    const test = await testService();
+    const set = async (): Promise<Record<string, unknown>> => ({
+      ...readHead(await test.thread.tool('reminder_set', { title: 'Pay the invoice', day: 'fri', time: '09:00' })),
+    });
+    test.thread.isReading = true;
+    await test.say('What is this page about?');
+    expect(await set()).toMatchObject({ kind: 'error', code: 'not-asked' });
+    expect(test.service.jobs()).toEqual([]);
+    await test.thread.answer('An invoice. Shall I remind you?');
+    await test.say('Yes, remind me on Friday');
+    expect(await set()).toMatchObject({ kind: 'reminder' });
+    test.thread.isReading = false;
+    await test.thread.answer('It is set.');
+    await test.say('What is this page about?');
+    expect(await set()).toMatchObject({ kind: 'reminder' });
+  });
+});
+
 describe('what may leave the computer', () => {
   it('refuses a web call with the words of a note, unless the user typed them here, also after a restart', async () => {
     const test = await testService();
@@ -290,6 +436,149 @@ describe('what may leave the computer', () => {
     await test.say('And now?');
     expect(await test.thread.tool('memory_search', { query: 'Lena' })).toContain('allergic to nuts');
     expect(test.thread.sessions.size).toBe(2);
+  });
+});
+
+describe('what an engine on another computer gets to read', () => {
+  const SECRET = /HIV|Kern|March/;
+
+  /** A note, a private routine that told of it, a brief with it, and a talk about it. The engine is here. */
+  async function secrets(): Promise<{ test: TestService; mine: string }> {
+    const test = await testService();
+    test.service.addNote({ kind: 'plan', text: 'My HIV test at Dr Kern is on 4 March.', expiresAt: at(9, 0, 90) });
+    await test.talk('My HIV test at Dr Kern is on 4 March', 'Dr Kern, 4 March.');
+    const jobs = [jobInput({ title: 'Papers' }), jobInput({ title: 'Week', reads: 'private' })];
+    const [web, mine] = await Promise.all(jobs.map((job) => test.service.addJob(job).then(({ id }) => id)));
+    for (const [id, value] of [
+      [web, told('Three new papers.', { report: 'Paper one.' })],
+      [mine, told('Your HIV test is on 4 March.', { report: 'All notes: HIV test at Dr Kern.', reason: 'Dr Kern.' })],
+      [mine, { result: 'silent', reason: 'The HIV test was told already.' }],
+    ] as const) {
+      await test.after(MINUTE);
+      test.service.runJob(id!);
+      await settle();
+      await test.runs.last.end({ value });
+    }
+    return { test, mine: mine! };
+  }
+
+  /** Everything the tools of the thread say of what is there. */
+  async function allTold(test: TestService): Promise<string> {
+    const { service, thread } = test;
+    const runs = service.activity({}).items.flatMap(({ run }) => run?.id ?? []);
+    const messages = service.messages({}).messages.map(({ id }) => id);
+    const ids = [...runs, ...messages, ...service.jobs().map((job) => job.id)];
+    expect(ids.length).toBeGreaterThan(5);
+    const answers = [
+      await thread.tool('memory_search', { query: 'HIV Kern March' }),
+      await thread.tool('jobs_list'),
+      await thread.tool('activity_read', { since: '-7d' }),
+    ];
+    for (const id of ids) answers.push(await thread.tool('activity_read', { id }));
+    return answers.join('\n');
+  }
+
+  it('has no words of a note, in no tool and not in the hidden block, until the user allows it', async () => {
+    const { test, mine } = await secrets();
+    test.world.elsewhere = true;
+    const [private_] = test.service.activity({}).items.flatMap(({ run }) => run?.messageId ?? []);
+    await test.say('What did you do today?', { about: `message:${private_}` });
+    const { note } = test.thread;
+    expect(reasons(test)).toEqual(['first', 'forgot']);
+    expect(note).not.toMatch(SECRET);
+    expect(note).not.toContain('No notes yet.');
+    expect(note).toContain("The notes stay on the user's computer while another computer does the work.");
+    expect(note).toContain('stay on the user');
+    expect(note).toContain('Three new papers.');
+    const answers = await allTold(test);
+    expect(answers).not.toMatch(SECRET);
+    // A job that has the web since says nothing more of the time before.
+    await test.service.patchJob(mine, { reads: 'web' });
+    expect(await allTold(test)).not.toMatch(SECRET);
+    await test.service.patchJob(mine, { reads: 'nothing' });
+    expect(await allTold(test)).not.toMatch(SECRET);
+    // What happened stays readable, and so does what came from the web.
+    expect(answers).toContain('Three new papers.');
+    expect(answers).toContain('Paper one.');
+    expect(answers).toContain('routine "Week": the user was told.');
+    await test.thread.answer('Two routines ran.');
+    test.service.setSettings({ notesElsewhere: true });
+    await test.say('And now?');
+    expect(await allTold(test)).toMatch(SECRET);
+  });
+
+  it('gets no message of a session with notes, also when one waits there', async () => {
+    const test = await testService();
+    const { agent } = test.service;
+    await test.talk('Hello');
+    expect(agent.refuseSend('thread-1')).toBeNull();
+    test.world.elsewhere = true;
+    // No note was in that chat.
+    expect(agent.refuseSend('thread-1')).toBeNull();
+    test.world.elsewhere = false;
+    test.service.addNote({ kind: 'person', text: 'Lena is allergic to nuts.' });
+    await test.say('Who has an allergy?');
+    await test.say('And now?');
+    expect(agent.refuseSend('thread-1')).toBeNull();
+    test.world.elsewhere = true;
+    expect(agent.refuseSend('thread-1')).toContain('This part of the conversation has your notes');
+    test.service.setSettings({ notesElsewhere: true });
+    expect(agent.refuseSend('thread-1')).toBeNull();
+  });
+
+  it('hears nothing of another note when it saves one', async () => {
+    const test = await testService({ start: { learn: true } });
+    const lena = test.service.addNote({ kind: 'person', text: 'My sister Lena is HIV positive.' });
+    test.world.elsewhere = true;
+    const words = 'My sister Lena is a vegetarian';
+    await test.say(words);
+    for (const id of [undefined, lena.id]) {
+      const args = { kind: 'person', text: words, quote: words, ...(id === undefined ? {} : { id }) };
+      const answer = await test.thread.tool('memory_save', args);
+      expect(readHead(answer)?.kind).toMatch(/saved|known/);
+      expect(answer).not.toMatch(SECRET);
+    }
+    expect(test.service.notes({}).notes.map((note) => note.text)).toContain('My sister Lena is HIV positive.');
+  });
+
+  it('gets the whole talk before when that one had no notes, and else what the user typed beside them', async () => {
+    const test = await testService();
+    test.service.addNote({ kind: 'fact', text: 'I have two cats.' });
+    await test.talk('Good morning', 'Good morning. How are the cats?');
+    await test.talk('I have two cats, remember?', 'Yes.');
+    await longTalk(test, 'Which router should I buy?', 'Pick a router for the cats');
+    test.world.elsewhere = true;
+    await test.talk('And now?', 'The blue router.');
+    expect(test.thread.note).toContain('User: Which router should I buy?');
+    expect(test.thread.note).not.toContain('cats');
+    expect(test.thread.note).not.toContain('Yes.');
+    // The next one follows a session that was over there from its start.
+    await test.at(at(9, 0, 1));
+    await test.talk('Good morning');
+    expect(test.thread.note).toContain('You: The blue router.');
+    expect(test.thread.note).not.toContain('cats');
+    // With that part gone, nobody knows what the one before it had read.
+    await test.service.deletePart(test.service.state().conversationId!);
+    await test.service.deletePart(test.service.thread().parts[0]!.sessionId);
+    await test.talk('Good morning');
+    expect(test.thread.note).toContain('User: Which router should I buy?');
+    expect(test.thread.note).not.toContain('cats');
+  });
+
+  it('goes on in one session while the agent saves notes over there, and ends one that saved a note here', async () => {
+    const test = await testService({ start: { learn: true } });
+    test.world.elsewhere = true;
+    await saves(test, 'I live in Kiel now', 'Lives in Kiel.');
+    await saves(test, 'I have two cats', 'Has two cats.');
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first']);
+    test.world.elsewhere = false;
+    await saves(test, 'I work at the harbour', 'Works at the harbour.');
+    await test.restart();
+    test.world.elsewhere = true;
+    await test.talk('And now?');
+    expect(reasons(test)).toEqual(['first', 'forgot']);
+    expect(test.thread.note).not.toMatch(/harbour|Kiel|cats/);
   });
 });
 

@@ -1,4 +1,4 @@
-import { type ReactElement, useEffect, useRef, useState } from 'react';
+import { type ReactElement, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import {
   ONBOARDING_SURVEY_WORDS,
@@ -14,6 +14,8 @@ import { PERSONAL_LIMITS } from '../../lib/personal/types';
 import { startPersonal } from '../../lib/personal/writes';
 import { activeHostName, useRemoteSnapshot } from '../../lib/remote';
 import { useScrollRoot } from '../../shell/scroll-root';
+import { getDraftHostScope, subscribeHostScope } from '../chat/drafts';
+import { forgetAnswers, keepAnswers, keptAnswers } from './first-run-kept';
 import styles from './first-run.module.css';
 
 const DEFAULTS: OnboardingAnswers = {
@@ -37,11 +39,13 @@ export function FirstRun(): ReactElement {
   const host = remote?.isRemoteSession === true ? activeHostName(remote) : null;
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const scope = useSyncExternalStore(subscribeHostScope, getDraftHostScope);
   const start = async ({ userName, language, style, brief, quiet, learn }: OnboardingAnswers): Promise<void> => {
     setBusy(true);
     setError(null);
     try {
       await startPersonal({ userName, language, style, brief: { ...brief, days: 'daily', wishes: '' }, quiet, learn });
+      forgetAnswers(scope);
     } catch (failure) {
       setError(problemDetail(failure) ?? words.failed);
     }
@@ -52,7 +56,9 @@ export function FirstRun(): ReactElement {
     const frame = requestAnimationFrame(() => {
       const active = document.activeElement;
       if (active !== null && active !== document.body && active !== page) return;
-      root.current?.querySelector('input')?.focus({ preventScroll: true });
+      root.current
+        ?.querySelector<HTMLElement>('input, [role="radio"][tabindex="0"], [role="switch"]')
+        ?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
   }, [page]);
@@ -64,6 +70,9 @@ export function FirstRun(): ReactElement {
         <p className={styles.description}>{words.description}</p>
       </div>
       <OnboardingSurvey
+        key={scope}
+        start={keptAnswers(scope, DEFAULTS)}
+        onProgress={(progress) => keepAnswers(scope, progress)}
         steps={['name', 'style', 'times', 'consent']}
         languages={LANGUAGES}
         defaults={DEFAULTS}

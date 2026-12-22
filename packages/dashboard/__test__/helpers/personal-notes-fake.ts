@@ -22,6 +22,7 @@ type Used = Pick<
   | 'said'
   | 'notes'
   | 'note'
+  | 'noteChanges'
   | 'searchNotes'
   | 'addNote'
   | 'editNote'
@@ -30,6 +31,7 @@ type Used = Pick<
   | 'setMeta'
   | 'currentSession'
   | 'session'
+  | 'sessions'
   | 'setHandover'
   | 'claimRun'
   | 'startRun'
@@ -43,6 +45,8 @@ export class NotesFake implements Used {
   readonly values = new Map<string, string>();
   readonly runs: Array<NewRun & Partial<RunEnd> & { id: string }> = [];
   open: SessionRow | null = null;
+  /** The sessions before it, oldest first. */
+  readonly past: SessionRow[] = [];
 
   constructor(readonly clock: { now: number }) {}
 
@@ -50,6 +54,7 @@ export class NotesFake implements Used {
 
   begin(sessionId: string): SessionRow {
     const { now } = this.clock;
+    if (this.open !== null) this.past.push(this.open);
     this.open = {
       sessionId,
       startedAt: now,
@@ -139,6 +144,19 @@ export class NotesFake implements Used {
     return this.changed(note, 'end', by, null, batch);
   }
 
+  /** Takes the note away. The rows that hold its words are for the test to hide. */
+  forgetNote(id: string, by: PersonalNote['by']): NoteChange | null {
+    const at = this.live.findIndex((row) => row.id === id);
+    return at === -1 ? null : this.changed(this.live.splice(at, 1)[0], 'forget', by, null, undefined);
+  }
+
+  noteChanges({ limit, since = 0 }: Parameters<PersonalStore['noteChanges']>[0]): NoteChange[] {
+    return this.changes
+      .filter((change) => change.at >= since)
+      .reverse()
+      .slice(0, limit);
+  }
+
   meta(key: string): string | null {
     return this.values.get(key) ?? null;
   }
@@ -154,6 +172,13 @@ export class NotesFake implements Used {
 
   session(id: string): SessionRow | null {
     return this.open?.sessionId === id ? { ...this.open } : null;
+  }
+
+  /** Newest first, before the session `before`. */
+  sessions(limit: number, before?: string): SessionRow[] {
+    const all = [...this.past, ...(this.open === null ? [] : [this.open])].reverse();
+    const from = before === undefined ? 0 : all.findIndex((row) => row.sessionId === before) + 1;
+    return all.slice(from, from + limit).map((row) => ({ ...row }));
   }
 
   setHandover(id: string, text: string | null, upTo: number): void {

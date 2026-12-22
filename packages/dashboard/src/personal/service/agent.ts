@@ -1,6 +1,7 @@
 /** What the agent host of Personal gets: the tools with their keys, the prompts, and the check of each web call. */
 
 import { readHead, refusalText } from '../../chat/personal/result-text.js';
+import { pastedTexts } from '../../chat/typed-words.js';
 import { PersonalBroker } from '../broker.js';
 import { privateForWeb, privateRefusal } from '../evidence.js';
 import { nowBlock } from '../now-block.js';
@@ -9,6 +10,7 @@ import { threadSystem } from '../prompts.js';
 import { type PersonalSkill, readPersonalSkills, skillLines } from '../skills.js';
 import { PersonalToolbox } from '../tools.js';
 import type { ComingItem, NoteChange, PersonalNote } from '../types.js';
+import { withoutNotes } from './away-store.js';
 import type { PersonalCore } from './core.js';
 import type { EngineDesk } from './engine.js';
 import type { JobDesk } from './jobs.js';
@@ -16,9 +18,12 @@ import { subjectOf } from './subject.js';
 import type { ThreadDesk } from './thread.js';
 
 const TOLD_ROWS = 50;
+const TYPED_ROWS = 400;
 const CHANGES_MAX = 200;
 const NOTES_STAY =
   'The model runs on another computer, and the user has not allowed notes to go there. Tell them that they can allow it in the settings of Personal.';
+const NOTES_IN_CHAT =
+  'This part of the conversation has your notes, and the engine is on another computer now. Your message starts a new part once no answer runs and no message waits here. You can also allow notes to go there in the settings of Personal.';
 const NOT_NOW = 'The web is not there for this chat now. Answer without it.';
 
 /** A call with one of these made or changed something, so the answer did not only promise. */
@@ -69,13 +74,15 @@ export class AgentSide implements PersonalAgentSource {
   private tools(): PersonalTools {
     const { core, parts } = this;
     const run = this.toolbox(() => core.store());
-    const thread = this.toolbox(() => this.readingStore(core.store()));
+    const thread = this.toolbox(() => this.readingStore(this.shownStore()));
     return {
       call: async (call, signal) => {
         if (call.kind !== 'thread') return run.call(call, signal);
         if (call.tool === 'memory_search' && core.notesStay()) return refusalText('notes-stay', NOTES_STAY);
         const answer = await thread.call(call, signal);
-        if (RECORDS.has(readHead(answer)?.kind ?? '')) parts.thread.madeRecord();
+        const head = readHead(answer);
+        if (RECORDS.has(head?.kind ?? '')) parts.thread.madeRecord();
+        if (head?.kind === 'saved' || head?.kind === 'known') parts.thread.gotNotes([head.id]);
         return answer;
       },
     };
@@ -93,9 +100,12 @@ export class AgentSide implements PersonalAgentSource {
       isOn: () => this.serves(),
       settings: () => core.settings(),
       webOn: () => core.deps.webRules() !== null,
+      notesStay: () => core.notesStay(),
       turn: (sessionId) => {
         const typed = thread.typed(sessionId);
-        return typed === null ? null : { typed, addresses: core.deps.thread.addresses(sessionId) };
+        if (typed === null) return null;
+        const host = core.deps.thread;
+        return { typed, addresses: host.addresses(sessionId), hasRead: host.hasRead(sessionId) };
       },
       reads: (runId) => engine.readsOf(runId),
       runs: { jobData: (runId, part) => core.room?.runner.jobData(runId, part) ?? null },
@@ -106,6 +116,12 @@ export class AgentSide implements PersonalAgentSource {
       homeDir: core.deps.homeDir,
       onFault: (tool) => core.deps.onFault?.(tool),
     });
+  }
+
+  /** What the agent of the thread may read of the store now. */
+  private shownStore(): PersonalStore {
+    const store = this.core.store();
+    return this.core.notesStay() ? withoutNotes(store) : store;
   }
 
   /** The store of the thread's tools: a note that a search found is one that this session knows from now on. */
@@ -182,7 +198,7 @@ export class AgentSide implements PersonalAgentSource {
     const { core, parts } = this;
     const session = this.serves() ? core.store().session(sessionId) : null;
     if (session === null) return null;
-    const store = core.store();
+    const store = this.shownStore();
     const isOn = store.jobs({ kinds: ['monitor', 'routine'], states: ['on'] });
     const monitors = isOn.filter((job) => job.kind === 'monitor').length;
     const noteChanges = core.notesStay()
@@ -195,7 +211,7 @@ export class AgentSide implements PersonalAgentSource {
       next: parts.next(),
       monitors,
       routines: isOn.length - monitors,
-      pasted: prompt.pasted,
+      pasted: pastedTexts(prompt.pasted),
       noteChanges,
       about: subjectOf(store, prompt.about),
       told: store.messages({ limit: TOLD_ROWS, since: this.lastTyped(store) }),
@@ -206,10 +222,23 @@ export class AgentSide implements PersonalAgentSource {
     return { text: block.text, addresses: block.addresses };
   }
 
+  /** What the host may open again after a restart. Any session: one that loads need not be the live one. */
+  typed(sessionId: string): string[] {
+    if (!this.serves()) return [];
+    const rows = this.core.store().said({ sessionId, limit: TYPED_ROWS, last: true, hidden: true });
+    return rows.filter((row) => row.who === 'user').map((row) => row.text);
+  }
+
   /** When the user wrote last, in this session or one before it. */
   private lastTyped(store: PersonalStore): number {
     const rows = store.said({ limit: 40, last: true, hidden: true });
     return rows.findLast((row) => row.who === 'user')?.at ?? 0;
+  }
+
+  /** A message that waited, or one behind it, still goes to the old session, which can hold notes. */
+  refuseSend(sessionId: string): string | null {
+    const session = this.serves() && this.core.notesStay() ? this.core.store().session(sessionId) : null;
+    return session !== null && this.parts.thread.hasNotes(session) ? NOTES_IN_CHAT : null;
   }
 
   refuseWeb({

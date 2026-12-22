@@ -104,8 +104,27 @@ describe('OnboardingSurvey', () => {
     await click(view, 'Skip');
     await press(byRole(view, 'switch', 'Quiet hours')!);
     await click(view, 'Skip');
-    await click(view, 'Skip');
+    // Its switch stands on, so the button says what it does instead.
+    expect(byRole(view, 'button', 'Skip')).toBeNull();
+    await click(view, 'Skip, keep no notes');
     expect(onFinish).toHaveBeenCalledExactlyOnceWith({ ...defaults, learn: false });
+  });
+
+  it('tells how far it is, and goes on from there', async () => {
+    const onProgress = vi.fn<NonNullable<OnboardingSurveyProps['onProgress']>>();
+    const view = mount(survey({ onProgress }));
+    type(byLabel(view, 'Your name')!, 'Sam');
+    await go(view, 2);
+    await press(byRole(view, 'radio', 'Warm')!);
+    const start = onProgress.mock.lastCall![0];
+    expect(start).toEqual({ step: 'style', answers: { ...defaults, userName: 'Sam', style: 'warm' } });
+    unmountAll();
+    const again = mount(survey({ start }));
+    expect(question(again)).toBe('How should I write?');
+    expect(checked(again, 'radio')).toEqual(['Warm']);
+    await click(again, 'Back');
+    await click(again, 'Back');
+    expect((byLabel(again, 'Your name') as HTMLInputElement).value).toBe('Sam');
   });
 
   it('goes back with every answer kept', async () => {

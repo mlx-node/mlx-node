@@ -37,6 +37,8 @@ export class Power {
   private stopRetry: (() => void) | null = null;
   private closing: Promise<void> | null = null;
   private hasAsked = false;
+  /** The local date at the last beat. "Tomorrow" in the plan of a job is "today" on the next one. */
+  private beatDay: string | null = null;
   private quits = (): void => undefined;
   private readonly quit = new Promise<void>((resolve) => (this.quits = resolve));
 
@@ -75,6 +77,7 @@ export class Power {
       await this.halt('quit');
       await core.attemptWait('broker', () => parts.agent.close());
       parts.board.close();
+      core.room?.keeper.stop();
       core.attempt('store', () => core.room?.store.close());
       core.room = null;
     });
@@ -93,7 +96,8 @@ export class Power {
     const { core } = this;
     // That copy may have changed the switches.
     core.readAgain();
-    this.wasOff = !core.saved.on;
+    // Turned on while it waited here: what passed before is not made up for.
+    this.wasOff ||= !core.saved.on;
     this.openStore();
     if (core.room === null) return core.moved();
     this.begin();
@@ -117,10 +121,9 @@ export class Power {
     this.wasOff = false;
     if (this.waitsForApp()) return;
     core.isAtWork = true;
-    core.attempt('start', () => {
-      room.runner.open();
-      room.clock.start();
-    });
+    // Each alone: without the clock's beat nothing would ever try again.
+    core.attempt('start', () => room.runner.open());
+    core.attempt('start', () => room.clock.start());
     core.moved();
   }
 
@@ -186,17 +189,20 @@ export class Power {
   /** The first card of the thread, for a new user only. They are looking at it, so it is no news. */
   private sayHello(store: PersonalStore): void {
     if (store.messages({ limit: 1 }).length > 0) return;
-    const { agentName } = this.core.saved.settings;
-    const text = `I am ${agentName}. I can remind you, watch a page for you, look things up at a time you choose, and keep notes of what you tell me. Your notes stay on this computer.`;
+    const { agentName, learn } = this.core.saved.settings;
+    const notes = learn ? 'keep notes of what you tell me' : 'keep the notes you ask me for';
+    const text = `I am ${agentName}. I can remind you, watch a page for you, look things up at a time you choose, and ${notes}. Your notes stay on this computer.`;
     const now = this.core.now();
     store.readMessages([store.addMessage(plainMessage('hello', 'Hello', text), now).id], now);
   }
 
+  /** Works also when the store has a problem: it opens again later, and what counts then is what the user wants. */
   async power(on: boolean): Promise<void> {
     const { core } = this;
-    core.refuseProblem();
+    this.readShared();
     if (on) {
-      core.store();
+      if (core.problem === null) core.openStore();
+      if (core.problem === null) core.store();
       if (core.saved.on) return;
       core.save({ ...NOT_PAUSED, on: true, isSetUp: true });
       this.begin();
@@ -230,9 +236,12 @@ export class Power {
     this.core.moved(['settings']);
   }
 
-  /** With each beat of the clock: a pause that has ended is over in the file too. */
+  /** With each beat of the clock: a pause that has ended is over in the file too, and a new day has other words. */
   beat(): void {
     const { core } = this;
+    const day = core.day();
+    if (this.beatDay !== null && this.beatDay !== day) core.moved(['jobs']);
+    this.beatDay = day;
     if (core.saved.isPaused && !core.isPaused()) {
       core.attempt('pause', () => core.save(NOT_PAUSED));
       core.moved(['settings']);
@@ -241,9 +250,14 @@ export class Power {
     core.moved();
   }
 
+  /** Another copy of the app that has the store may have written the settings too. */
+  private readShared(): void {
+    if (this.core.problem !== null) this.core.readAgain();
+  }
+
   change(patch: Partial<PersonalSettings>): void {
     const { core } = this;
-    core.refuseProblem();
+    this.readShared();
     const before = core.saved.settings;
     const settings = this.settingsWith(patch);
     core.save({ settings });

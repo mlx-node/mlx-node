@@ -97,11 +97,12 @@ interface JobData {
   seen: string | null;
   checked_at: number | null;
   changed_at: number | null;
+  was_on: number;
 }
 
 const JOB = `SELECT n, kind, title, task, tell_when, stop_when, reads, delivery, plan, target, at_night, state, by, quote,
   session_id, created_at, updated_at, version, next_at, paused_until, proposal, answers, addresses, fails, problem, seen,
-  checked_at, changed_at FROM jobs`;
+  checked_at, changed_at, was_on FROM jobs`;
 
 function toJob(row: JobData): JobRow {
   return {
@@ -132,6 +133,7 @@ function toJob(row: JobData): JobRow {
     seen: row.seen,
     checkedAt: row.checked_at,
     changedAt: row.changed_at,
+    neverOn: row.state === 'ended' && row.by === 'agent' && row.was_on === 0,
   };
 }
 
@@ -152,6 +154,11 @@ function differences(row: JobData, patch: JobPatch): Map<Patched, [string, SQLIn
   return changed;
 }
 
+/** Its runs get the web with this change. */
+function hasWebNow(row: JobData, patch: JobPatch): boolean {
+  return patch.reads === 'web' && row.reads !== 'web';
+}
+
 /** What follows from a change: a job that goes on has no end of its pause, and a new target was never looked at. */
 function whole(row: JobData, patch: JobPatch): JobPatch {
   const full = { ...patch };
@@ -161,12 +168,16 @@ function whole(row: JobData, patch: JobPatch): JobPatch {
     full.checkedAt ??= null;
     full.changedAt ??= null;
   }
+  // The questions it asked can hold words of the notes.
+  if (hasWebNow(row, patch)) full.answers = [];
   return full;
 }
 
 export function jobStore(db: Database): JobStore {
   const row = (n: number): JobData | null => db.one<JobData>(`${JOB} WHERE n = ? AND deleted_at IS NULL`, n);
   const wire = (n: number): JobRow => toJob(row(n)!);
+  /** A message says whether its job is over or gone. */
+  const hasMessages = (n: number): boolean => db.one('SELECT 1 FROM messages WHERE job = ? LIMIT 1', n) !== null;
 
   function patch(before: JobData, input: JobPatch): void {
     const changed = differences(before, whole(before, input));
@@ -183,6 +194,11 @@ export function jobStore(db: Database): JobStore {
     if (changed.has('state')) {
       set.push('ended_at = ?');
       values.push(input.state === 'ended' ? db.now() : null);
+      if (input.state === 'on') set.push('was_on = 1');
+      if (input.state === 'ended' || before.state === 'ended') db.moves('messages');
+    }
+    if (hasWebNow(before, input)) {
+      set.push('web_after = (SELECT coalesce(max(runs.n), 0) FROM runs WHERE runs.job = jobs.n)');
     }
     db.run(`UPDATE jobs SET ${set.join(', ')} WHERE n = ?`, ...values, before.n);
     if (fields.some((field) => !QUIET.has(field))) db.moves('jobs');
@@ -201,14 +217,15 @@ export function jobStore(db: Database): JobStore {
           (COLUMNS[field][1] as (value: unknown) => SQLInputValue)(fields[field as keyof NewJob]),
         );
         const n = db.insert(
-          `INSERT INTO jobs (${columns.join(', ')}, by, session_id, created_at, updated_at, ended_at)
-            VALUES (${columns.map(() => '?').join(', ')}, ?, ?, ?, ?, ?)`,
+          `INSERT INTO jobs (${columns.join(', ')}, by, session_id, created_at, updated_at, ended_at, was_on)
+            VALUES (${columns.map(() => '?').join(', ')}, ?, ?, ?, ?, ?, ?)`,
           ...values,
           job.by,
           job.sessionId,
           now,
           now,
           job.state === 'ended' ? now : null,
+          flag(job.state !== 'draft'),
         );
         db.moves('jobs');
         return wire(n);
@@ -270,6 +287,7 @@ export function jobStore(db: Database): JobStore {
         );
         // Its looks leave the Activity page with it.
         db.moves('jobs', 'activity');
+        if (hasMessages(n)) db.moves('messages');
         return true;
       });
     },
@@ -279,6 +297,7 @@ export function jobStore(db: Database): JobStore {
         const n = numberOf('j', id);
         if (db.run('UPDATE jobs SET deleted_at = NULL WHERE n = ?', n) === 0) return null;
         db.moves('jobs', 'activity');
+        if (hasMessages(n)) db.moves('messages');
         return wire(n);
       });
     },
@@ -311,12 +330,13 @@ export function jobStore(db: Database): JobStore {
     },
 
     looksOf(jobId, day) {
-      const found = db.one<{ count: number }>(
-        'SELECT count FROM looks WHERE job = ? AND day = ?',
+      // Each run of a monitor began with a look of its own: one that saw a change, that failed, or that the user asked for.
+      return db.one<{ count: number }>(
+        `SELECT (SELECT coalesce(sum(count), 0) FROM looks WHERE job = ?1 AND day = ?2)
+          + (SELECT count(*) FROM runs WHERE job = ?1 AND day = ?2) AS count`,
         numberOf('j', jobId),
         day,
-      );
-      return found?.count ?? 0;
+      )!.count;
     },
   };
 }

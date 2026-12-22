@@ -3,9 +3,10 @@ import { BellRing, BookOpen, CalendarClock, CircleAlert, CircleStop, Eye, type L
 import { AnimatePresence, motion, useIsPresent } from 'motion/react';
 import { useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode, type Ref } from 'react';
 
-import { formatClock, formatDayLong } from '../../../lib/format';
+import { momentWords } from '../../../lib/personal/moment-words';
 import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
+import { ROUTINES } from '../agent-routines/routine-words';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './agent-plan.module.css';
@@ -51,13 +52,14 @@ export interface AgentPlanWords {
 }
 
 export const AGENT_PLAN_WORDS: AgentPlanWords = {
-  kinds: { routine: 'Routine', monitor: 'Monitor', reminder: 'Reminder', task: 'Task' },
+  kinds: ROUTINES.one,
   when: 'When',
   next: 'Next times',
   target: 'Looks at',
   readsLabel: 'Reads',
-  reads: { web: 'The web, not your notes', private: 'Your notes and records, not the web', nothing: 'Only this text' },
-  readsTarget: 'Only what it looks at',
+  // The same words as in the details of a routine.
+  reads: ROUTINES.reads,
+  readsTarget: ROUTINES.readsTarget,
   tells: 'Tells you',
   tellsAlways: 'Each time',
   stops: 'Stops',
@@ -99,9 +101,9 @@ export interface AgentPlanProps {
   /** What a monitor looks at: an address, a search, a folder. */
   target?: string | null;
   reads: AgentPlanReads;
-  /** Empty: each time. */
+  /** What follows "it tells you": "when there is a new article". Empty: each time. */
   tellWhen: string;
-  /** Empty: until the user stops it. */
+  /** What follows "it stops": "when the talk is over". Empty: until the user stops it. */
   stopWhen: string;
   /** A full sentence when the plan cannot work. Turn on is off while it stands. */
   problem?: string | null;
@@ -230,9 +232,7 @@ function Fact({
   );
 }
 
-function clockText(at: number): string {
-  return `${formatDayLong(at)}, ${formatClock(at)}`;
-}
+const clockText = (at: number): string => momentWords(at, Date.now());
 
 /**
  * A routine or a monitor the agent made and the user has not turned on: the whole plan, then the answer. The footer

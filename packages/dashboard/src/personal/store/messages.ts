@@ -10,6 +10,7 @@ export type MessageStore = Pick<
   PersonalStore,
   | 'addMessage'
   | 'message'
+  | 'mayRepeat'
   | 'messages'
   | 'readMessages'
   | 'answerMessage'
@@ -45,11 +46,31 @@ interface MessageData {
   counts: number;
   notify_at: number | null;
   notified_at: number | null;
+  job_ended: number;
+  job_gone: number;
 }
+
+interface BriefData {
+  id: number;
+  at: number;
+  text: string;
+  act_by: number | null;
+  sources: string;
+  job: number | null;
+  run: number | null;
+}
+
+/** The run of the message ended its job by the condition, and the job is over still. */
+const JOB_ENDED = `EXISTS (SELECT 1 FROM jobs JOIN runs ON runs.job = jobs.n
+  WHERE runs.n = messages.run AND jobs.state = 'ended' AND jobs.stop_when <> '' AND jobs.deleted_at IS NULL
+    AND CASE WHEN json_valid(runs.output) THEN json_extract(runs.output, '$.stop') END)`;
+/** The user deleted its job. After a day the job's row goes, and the message has no job any more. */
+const JOB_GONE = 'EXISTS (SELECT 1 FROM jobs WHERE jobs.n = messages.job AND jobs.deleted_at IS NOT NULL)';
 
 const fields = (report: string): string =>
   `SELECT n, kind, title, text, ${report} AS report, report IS NOT NULL AS has_report, points, question, act_by, sources,
-    job, run, at, state, later_until, reply, read_at, silent, counts, notify_at, notified_at FROM messages`;
+    job, run, at, state, later_until, reply, read_at, silent, counts, notify_at, notified_at, ${JOB_ENDED} AS job_ended,
+    ${JOB_GONE} AS job_gone FROM messages`;
 const WHOLE = fields('report');
 /** A list has no reports: one can be 12,000 characters. */
 const LISTED = fields('NULL');
@@ -81,6 +102,8 @@ function toMessage(row: MessageData): MessageRow {
     read: row.read_at !== null,
     notifyAt: mayNotify ? row.notify_at : null,
     silent: row.silent === 1,
+    jobEnded: row.job_ended === 1,
+    jobGone: row.job_gone === 1,
     counts: row.counts === 1,
     notifiedAt: row.notified_at,
   };
@@ -163,9 +186,18 @@ export function messageStore(db: Database): MessageStore {
 
     message: one,
 
-    messages({ limit, before, since, until, open }) {
+    mayRepeat(messageId) {
+      const found = db.one(
+        `SELECT 1 FROM messages JOIN jobs ON jobs.n = messages.job
+          WHERE messages.n = ? AND (jobs.reads <> 'web' OR messages.run > jobs.web_after)`,
+        numberOf('m', messageId),
+      );
+      return found !== null;
+    },
+
+    messages({ limit, before, since, until, open, later }) {
       const place = before === undefined ? 'n > ?' : '(at, n) < (SELECT at, n FROM messages WHERE n = ?)';
-      const state = open === true ? `AND state = 'open'` : '';
+      const state = open === true ? `AND state = 'open'` : later === true ? `AND state = 'later'` : '';
       return db
         .all<MessageData>(
           `${LISTED} WHERE ${place} AND at >= ? AND at < ? ${state} ORDER BY at DESC, n DESC LIMIT ?`,
@@ -232,20 +264,23 @@ export function messageStore(db: Database): MessageStore {
         .map(toMessage);
     },
 
-    notified(ids, at) {
+    notified(ids, at, joined = false) {
       db.write(() => {
+        let counted = 0;
         for (const id of ids) {
           const n = numberOf('m', id);
           // A client shows "comes at 07:30" only for a message that had to wait.
           if (db.one('SELECT 1 FROM messages WHERE n = ? AND notified_at IS NULL AND notify_at > at', n) !== null) {
             db.moves('messages');
           }
-          db.run(
-            `UPDATE messages SET notified_at = ?1, counted_at = CASE counts WHEN 1 THEN ?1 ELSE counted_at END
-              WHERE n = ?2 AND notified_at IS NULL`,
-            ms(at),
-            n,
-          );
+          if (!joined || counted === 0) {
+            counted += db.run(
+              'UPDATE messages SET counted_at = ? WHERE n = ? AND notified_at IS NULL AND counts = 1',
+              ms(at),
+              n,
+            );
+          }
+          db.run('UPDATE messages SET notified_at = ? WHERE n = ? AND notified_at IS NULL', ms(at), n);
         }
       });
     },
@@ -264,12 +299,14 @@ export function messageStore(db: Database): MessageStore {
       db.write(() => {
         for (const item of items) {
           db.insert(
-            'INSERT INTO brief_items (at, text, act_by, sources, job) VALUES (?, ?, ?, ?, ?)',
+            `INSERT INTO brief_items (at, text, act_by, sources, job, run)
+              VALUES (?, ?, ?, ?, ?, (SELECT n FROM runs WHERE n = ?))`,
             ms(item.at),
             item.text,
             ms(item.actBy),
             json(item.sources),
             liveJob(db, item.jobId),
+            numberOf('r', item.runId ?? null),
           );
         }
       });
@@ -277,9 +314,7 @@ export function messageStore(db: Database): MessageStore {
 
     briefItems() {
       return db
-        .all<{ id: number; at: number; text: string; act_by: number | null; sources: string; job: number | null }>(
-          'SELECT id, at, text, act_by, sources, job FROM brief_items ORDER BY id',
-        )
+        .all<BriefData>('SELECT id, at, text, act_by, sources, job, run FROM brief_items ORDER BY id')
         .map((row): BriefItem => ({
           id: row.id,
           at: row.at,
@@ -287,6 +322,7 @@ export function messageStore(db: Database): MessageStore {
           actBy: row.act_by,
           sources: parsed(row.sources),
           jobId: idOf('j', row.job),
+          runId: idOf('r', row.run),
         }));
     },
 

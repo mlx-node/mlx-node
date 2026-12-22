@@ -3,7 +3,7 @@ import { type ReactElement, useContext, useEffect, useRef, useState } from 'reac
 import { useNavigate } from 'react-router-dom';
 
 import { personalProblem, previewJob } from '../../lib/personal/api';
-import { jobList, useJob, useJobs } from '../../lib/personal/lists';
+import { jobList, useJob, useJobs, useSettings } from '../../lib/personal/lists';
 import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemWords, withDetail } from '../../lib/personal/problem-words';
 import { useTimes } from '../../lib/personal/times';
@@ -98,6 +98,7 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
   const [isEdited, setEdited] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const { job, isGone, failed } = useLatestJob(jobId, answered);
+  const isBriefOff = useSettings().data?.brief.on === false;
   const state = job === null ? null : stateOf(job);
   const input = job === null ? null : (job.proposal?.input ?? job);
   const preview = usePreview(state === 'waiting' ? input : null, `${jobId} ${String(job?.updatedAt)}`);
@@ -162,9 +163,9 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
     <div ref={rootRef} tabIndex={-1} className="min-w-0">
       <AgentPlan
         kind={job.kind}
-        {...planFacts(input, job.proposal?.when ?? job.when)}
+        {...planFacts(input, job.proposal?.when ?? job.when, isBriefOff)}
         next={next}
-        was={job.proposal === null ? undefined : planFacts(job, job.when)}
+        was={job.proposal === null ? undefined : planFacts(job, job.when, isBriefOff)}
         timeText={times.moment}
         problem={preview?.problem ?? null}
         state={state}

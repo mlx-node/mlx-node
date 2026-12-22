@@ -1,9 +1,11 @@
 // Adapted from the Arc Pro component agent-routines (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
-import { formatClock, formatDay, formatDayLong } from '../../../lib/format';
+import { momentWords } from '../../../lib/personal/moment-words';
+import { PERSONAL } from '../../../lib/personal/personal-strings';
 import type {
   RoutineDay,
-  RoutineDelivery,
+  RoutineItem,
   RoutineKind,
+  RoutinePlace,
   RoutineReads,
   RoutineResult,
   RoutineTarget,
@@ -29,34 +31,28 @@ export const ROUTINES = {
   } satisfies Record<RoutineKind, string>,
   on: (on: number, all: number) => `${on} of ${all} on`,
 
-  next: 'Next',
+  // With its colon: "Next Friday" would be the one of the week after.
+  next: 'Next:',
   dueNow: 'due now',
   running: 'Running',
   draft: 'Waits for you to turn it on',
   paused: 'Paused',
   pausedUntil: (time: string) => `Paused until ${time}`,
   ended: 'Ended',
-  waits: {
-    'engine-off': 'Waits for the engine',
-    'no-model': 'Waits for a model',
-    loading: 'Waits while the model loads',
-    busy: 'Waits for the model',
-    memory: 'Waits for free memory',
-    battery: 'Waits for power',
-    offline: 'Waits for a connection',
-    'other-computer': 'Waits for the other computer',
-    limit: 'Waits for tomorrow, today is full',
-  } satisfies Record<RoutineWait, string>,
+  /** A proposal that the user refused: it never ran. */
+  notOn: 'Not turned on',
+  /** The same words as in the conversation. */
+  waits: PERSONAL.waiting satisfies Record<RoutineWait, string>,
   waitsTurn: 'Waits for its turn',
   proposal: 'Change suggested',
   proposalShort: 'Change',
-  noRuns: 'No runs yet',
-  lastRun: (time: string) => `Last run ${time}`,
+  noRuns: 'Has not run yet',
+  lastRun: (time: string) => `Ran ${time}`,
+  missedRun: (time: string) => `Missed ${time}`,
   noLooks: 'Not looked yet',
   lastLook: (time: string) => `Looked ${time}`,
   looksToday: (count: number) => (count === 1 ? '1 look today' : `${count} looks today`),
 
-  switchName: (title: string) => `${title} is on`,
   run: 'Run now',
   runName: (title: string) => `Run ${title} now`,
   stop: 'Stop',
@@ -73,6 +69,7 @@ export const ROUTINES = {
     tomorrow: 'Until tomorrow',
     open: 'Until I turn it on',
   },
+  turnOn: 'Turn on',
   again: 'Turn on again',
   setAgain: 'Set again',
 
@@ -84,15 +81,15 @@ export const ROUTINES = {
     cancelled: 'Stopped',
     missed: 'Missed',
   } satisfies Record<RoutineResult, string>,
-  /** A monitor's quiet day or run. */
+  /** A quiet day of a monitor. When it runs there was a change. */
   noChange: 'No change',
   live: 'Running',
   liveWaits: 'Waiting',
-  ticks: (title: string, count: number, unit: 'run' | 'day', parts: string) =>
+  ticks: (title: string, count: number, unit: 'time' | 'day', parts: string) =>
     `${title}, last ${count === 1 ? unit : `${count} ${unit}s`}: ${parts}`,
 
   /** The marks of a row, as one sentence for a screen reader. */
-  readsLine: { web: 'Reads the web', private: 'Reads your own records', nothing: '' } satisfies Record<
+  readsLine: { web: 'Reads the web', private: 'Reads your notes and records', nothing: '' } satisfies Record<
     RoutineReads,
     string
   >,
@@ -100,8 +97,12 @@ export const ROUTINES = {
     message: 'Sends a message',
     brief: 'Goes in the brief',
     log: 'Shows in Activity only',
-  } satisfies Record<RoutineDelivery, string>,
-  goesShort: { message: 'Message', brief: 'Brief', log: 'Activity' } satisfies Record<RoutineDelivery, string>,
+    silent: 'Sends a message without a notification',
+  } satisfies Record<RoutinePlace, string>,
+  goesShort: { message: 'Message', brief: 'Brief', log: 'Activity', silent: 'Message' } satisfies Record<
+    RoutinePlace,
+    string
+  >,
   watches: (what: string) => `Watches ${what}`,
 
   result: 'Last result',
@@ -120,15 +121,18 @@ export const ROUTINES = {
     stops: 'Stops',
   },
   reads: {
-    web: 'The web',
-    private: 'Your own notes and records',
-    nothing: 'Only its own data',
+    web: 'The web, not your notes',
+    private: 'Your notes and records, not the web',
+    nothing: 'Only this text',
   } satisfies Record<RoutineReads, string>,
+  /** For `nothing` with a target. */
+  readsTarget: 'Only what it looks at',
   goes: {
-    message: 'A message in the chat',
+    message: 'A message in Personal',
     brief: 'Your next brief',
     log: 'Activity only',
-  } satisfies Record<RoutineDelivery, string>,
+    silent: 'A message without a notification, the brief is off',
+  } satisfies Record<RoutinePlace, string>,
   tellsAlways: 'Each time',
   tellsChange: 'At each change',
   tellsDone: 'When it is done',
@@ -139,13 +143,13 @@ export const ROUTINES = {
   readMore: 'Show more',
   readLess: 'Show less',
 
-  runs: 'Last runs',
-  runsNone: 'No runs yet. Each run shows here with its reason.',
-  runsLoading: 'Loading the last runs',
-  runsMore: (count: number) => (count === 1 ? 'Show 1 more run' : `Show ${count} more runs`),
-  runsLess: 'Show fewer runs',
+  runs: 'History',
+  runsNone: 'Nothing yet. What it does shows here, with the reason.',
+  runsLoading: 'Loading the history',
+  runsMore: (count: number) => `Show ${count} more`,
+  runsLess: 'Show fewer',
   answers: 'Your answers',
-  causes: { late: 'late', change: 'after a change', person: 'started by you' },
+  causes: { late: 'later than planned', change: 'after a change', person: 'started by you' },
   runOpen: 'What it did',
   runOpenName: (time: string) => `What it did, ${time}`,
 } as const;
@@ -166,79 +170,87 @@ export function dayStart(ms: number, days = 0): number {
   return new Date(day.getFullYear(), day.getMonth(), day.getDate() + days).getTime();
 }
 
-/** A coming time as it reads inside a sentence: "in 25 min", "today at 17:00", "Fri, Dec 25 at 08:00". */
+/** A coming time as it reads inside a sentence: "in 25 min", "today at 17:00", "Friday at 08:00". */
 export function nextText(at: number, now: number): string {
   const left = at - now;
   if (left <= 0) return ROUTINES.dueNow;
   if (left < 60 * MINUTE) return `in ${Math.max(1, Math.round(left / MINUTE))} min`;
-  return clockText(at, now);
+  return momentWords(at, now);
 }
 
-/** Like {@link nextText}, always with the clock: "today at 17:00", "tomorrow at 08:00". */
-export function clockText(at: number, now: number): string {
-  const day = dayStart(at);
-  const name =
-    day === dayStart(now)
-      ? 'today'
-      : day === dayStart(now, 1)
-        ? 'tomorrow'
-        : day === dayStart(now, -1)
-          ? 'yesterday'
-          : formatDayLong(at);
-  return `${name} at ${formatClock(at)}`;
-}
-
-/** A past time inside a sentence: "just now", "12 min ago", "today at 08:00", "Dec 20 at 08:00". */
+/** A past time inside a sentence: "just now", "12 min ago", "today at 08:00", "Friday at 08:00". */
 export function pastText(at: number, now: number): string {
   const gone = now - at;
   if (gone < MINUTE) return 'just now';
   if (gone < 60 * MINUTE) return `${Math.floor(gone / MINUTE)} min ago`;
-  return at >= dayStart(now, -1) ? clockText(at, now) : `${formatDay(at)} at ${formatClock(at)}`;
+  return momentWords(at, now);
 }
 
 export function capital(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** Words that have a capital letter only at the start of a sentence. A name keeps its own. */
-const STARTS = new Set([
-  'a',
-  'all',
-  'an',
-  'any',
-  'at',
-  'each',
-  'it',
-  'more',
-  'new',
-  'no',
-  'one',
-  'only',
-  'something',
-  'the',
-  'there',
-  'they',
-]);
+/** Words that have a capital letter only at the start of a sentence. Any other keeps its own: it can be a name. */
+const STARTS = new Set(
+  (
+    'a all an another any anyone anything articles at each every everything files he it its more my new news no nothing ' +
+    'one only our people posts price prices she some someone something that the there these they this those tickets we ' +
+    'you your'
+  ).split(' '),
+);
+const JOINS = new Set(['when', 'if', 'until']);
 
-/** A whole sentence as the rest of another one: "There is a new article." reads "there is a new article". */
-export function clause(text: string): string {
+/** The first word in small letters, up to a space or an apostrophe: "It's sold out" begins with "it". */
+function firstWord(text: string): string {
+  let end = 0;
+  while (end < text.length && !" '’".includes(text.charAt(end))) end += 1;
+  return text.slice(0, end).toLowerCase();
+}
+
+/** A condition without the word that joins it: "Only if it rains" gives "it rains". */
+function withoutJoin(text: string): string {
+  const word = firstWord(text);
+  const rest = text.slice(word.length).trim();
+  if (rest === '') return text;
+  if (JOINS.has(word)) return rest;
+  return word === 'only' && JOINS.has(firstWord(rest)) ? withoutJoin(rest) : text;
+}
+
+/** A condition of the user as the rest of a sentence: "There is a new article." reads "when there is a new article". */
+export function whenText(condition: string): string {
+  const text = withoutJoin(condition.trim());
   const end = text.endsWith('.') && !text.endsWith('..') ? text.length - 1 : text.length;
-  const space = text.indexOf(' ');
-  const first = text.slice(0, space === -1 ? end : space).toLowerCase();
-  return STARTS.has(first) ? text.charAt(0).toLowerCase() + text.slice(1, end) : text.slice(0, end);
+  const isSmall = STARTS.has(firstWord(text.slice(0, end)));
+  return `when ${isSmall ? text.charAt(0).toLowerCase() : text.charAt(0)}${text.slice(1, end)}`;
+}
+
+/** When it tells, for a line of its own: "Each time", "When there is a new article". */
+export function tellsText(item: Pick<RoutineItem, 'kind' | 'tellWhen'>): string {
+  if (item.tellWhen !== '') return capital(whenText(item.tellWhen));
+  if (item.kind === 'task') return ROUTINES.tellsDone;
+  return item.kind === 'monitor' ? ROUTINES.tellsChange : ROUTINES.tellsAlways;
+}
+
+/** What ends it: "When you turn it off", "When the tickets are sold out". */
+export function stopsText({ stopWhen }: Pick<RoutineItem, 'stopWhen'>): string {
+  return stopWhen === '' ? ROUTINES.stopsNever : capital(whenText(stopWhen));
+}
+
+/** What it may read. A monitor without the web reads only what it looks at. */
+export function readsText({ reads, target }: Pick<RoutineItem, 'reads' | 'target'>): string {
+  return reads === 'nothing' && target !== null ? ROUTINES.readsTarget : ROUTINES.reads[reads];
+}
+
+/** Where a result ends up. A task and a reminder always tell, whatever they were given. */
+export function placeOf(item: Pick<RoutineItem, 'kind' | 'delivery'>, isBriefOff: boolean): RoutinePlace {
+  if (item.kind === 'task' || item.kind === 'reminder') return 'message';
+  return item.delivery === 'brief' && isBriefOff ? 'silent' : item.delivery;
 }
 
 /** The address, words or folder a monitor looks at. */
 export function targetText(target: RoutineTarget): string {
   if (target.type === 'page' || target.type === 'feed') return target.url;
   return target.type === 'search' ? target.query : target.path;
-}
-
-/** The day of a tick that stands for a whole day: "today", "yesterday", "Dec 20". */
-export function pastDay(at: number, now: number): string {
-  const day = dayStart(at);
-  if (day === dayStart(now)) return 'today';
-  return day === dayStart(now, -1) ? 'yesterday' : formatDay(at);
 }
 
 /** Words of the form. A chip's value is lower case; the first one of a sentence is drawn with a capital. */
@@ -282,6 +294,8 @@ export const ROUTINE_FORM = {
     year: 'Every year',
     every: 'Every few hours',
   },
+  /** `every` of a monitor. */
+  oftenLooks: 'Every few minutes or hours',
   later: 'later',
   laterChoice: 'Later',
 
@@ -292,7 +306,7 @@ export const ROUTINE_FORM = {
   monthDay: 'Day of the month',
   monthDayNote: 'A shorter month uses its last day.',
   month: 'Month',
-  interval: 'Time between two runs',
+  interval: 'Time in between',
   date: 'Day',
   otherDate: 'Another day',
   time: 'Time',
@@ -306,7 +320,7 @@ export const ROUTINE_FORM = {
   doThis: 'do this:',
   task: 'What to do',
   taskPlaceholder: {
-    routine: 'Find three good articles on battery research from the last day. Give each one line and a link.',
+    routine: 'Find three good articles on battery research from the last day. Give each one line and name the site.',
     task: 'Compare three routers under 200 euros and say which one fits a small flat.',
   },
 
@@ -339,12 +353,16 @@ export const ROUTINE_FORM = {
 
   reads: 'What it reads',
   itReads: 'It reads',
-  readsValue: { web: 'the web', private: 'my notes and records', nothing: 'nothing else' },
-  readsMonitor: { web: 'the change and the web', private: 'my notes and records', nothing: 'only the change' },
+  readsValue: { web: 'the web', private: 'my notes and records', nothing: 'only this text' },
+  readsMonitor: {
+    web: 'what it looks at and the web',
+    private: 'my notes and records',
+    nothing: 'only what it looks at',
+  },
   readsNote: {
     web: 'Searches and opens public pages',
-    private: 'Notes, earlier talks and jobs. No web',
-    nothing: 'Works from the text above only',
+    private: 'Notes, earlier conversations and routines. No web',
+    nothing: 'No web, no notes',
   },
   readsMonitorNote: {
     web: 'Can look up more about it',
@@ -357,32 +375,42 @@ export const ROUTINE_FORM = {
   andTells: 'and tells me',
   tellAlways: 'each time',
   tellChange: 'at each change',
-  tellIf: (words: string) => `when ${clause(words)}`,
+  tellDone: 'when it is done',
   tellChoice: 'Only when',
   tellField: 'Tell me when',
   tellPlaceholder: 'the price is under 300 euros',
 
   goes: 'Where it tells you',
-  goesValue: { message: 'in a message', brief: 'in the brief', log: 'in Activity only' },
+  goesChoice: { message: 'In a message', brief: 'In the brief', log: 'In Activity only' },
+  goesValue: {
+    message: 'in a message',
+    brief: 'in the brief',
+    log: 'in Activity only',
+    silent: 'in a message without a notification',
+  } satisfies Record<RoutinePlace, string>,
   goesNote: {
-    message: 'A message in the chat, with a notification',
+    message: 'A message in Personal, with a notification',
     brief: 'Kept for the next morning brief',
     log: 'No message, only a line in Activity',
-  },
+    silent: 'A message without a notification, the brief is off',
+  } satisfies Record<RoutinePlace, string>,
   night: 'Quiet hours',
-  nightValue: { wait: 'after quiet hours', also: 'at any hour' },
+  nightValue: { wait: 'but not in quiet hours', also: 'also in quiet hours' },
   nightNote: { wait: 'A notification waits until they end', also: 'It can notify you at night' },
 
   stops: 'When it stops',
   itStops: 'It stops',
   stopNever: 'when I turn it off',
-  stopIf: (words: string) => `when ${clause(words)}`,
   stopChoice: 'By itself, when',
   stopField: 'Stop when',
   stopPlaceholder: 'the tickets are sold out',
 
   next: 'Next:',
   atOnce: 'Starts as soon as you add it.',
+  /** Before the next times of a new monitor. */
+  looksAtOnce: 'It looks as soon as you add it.',
+  /** Under a text that comes near its limit. */
+  length: (length: number, max: number) => `${length} of ${max} characters`,
   missing: {
     title: 'Give it a name.',
     reminder: 'Say what to remind you of.',

@@ -59,7 +59,7 @@ One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page:
 │ Images   │  Show earlier                    [search]│  1 Papers for Friday …  │
 │ …        │  ── Yesterday ──                         │                         │
 │          │  you: remind me at 5 to call the school  │  NEEDS YOU          2   │
-│          │  ✓ Reminder · today 17:00                │  ▢ Turn on "Papers"     │
+│          │  ✓ Reminder · today at 17:00             │  ▢ Turn on "Papers"     │
 │          │  Ada: I will tell you today at 17:00.    │  ▢ Which size?          │
 │          │  ┌ Monitor · GPU prices · 14:20 ───────┐ │                         │
 │          │  │ The card is back at list price.     │ │  COMING UP              │
@@ -75,7 +75,8 @@ One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page:
 
 - One endless conversation. There is no list and no New button. The page loads parts from the newest back until it has 20
   entries or messages, or three parts. **Show earlier** loads the next one and keeps the first visible row in place. A line names
-  the day where the day changes. Search opens the part that has the match.
+  the day where the day changes. Search reads what was said and what stands on the messages, and opens the part that has
+  the match (`messageId` names a message).
 - **Messages of Personal are part of the thread**: a card with what it came from (Reminder, Routine, Monitor, Task, Brief), the
   text, a report that opens, source chips and the buttons **Done**, **Later** (in an hour, this evening, tomorrow) and, for a
   routine or a monitor, **Less of this** with Undo. A question has **Answer**: it puts the cursor in the message box with "To: Which
@@ -84,7 +85,7 @@ One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page:
   interjection, no note) with `ts` greater than the card's `at`, else at the end. An entry with `ts` 0 is skipped. Before the first session
   the thread is the messages alone. The page and the phone test one shared fixture.
 - "New since Tuesday" stands above the first unread card. What was on the screen is read.
-- Tool rows say what happened in words: "Saved a note", "Reminder set for Friday 17:00", "Looked in memory". The row of a saved or
+- Tool rows say what happened in words: "Saved a note", "Reminder set for Friday at 17:00", "Looked in memory". The row of a saved or
   forgotten note has **Undo**. A row finds its record by the first line of the tool's result (`id=`, `change=`).
 - A proposed routine or monitor is a **card with the whole text**: title, plan in words, the next three times, the whole address or
   search words, what it reads, when it tells, when it stops. Buttons: **Turn on**, **Change** (opens the editor), **Not now**. For a job that
@@ -102,40 +103,55 @@ One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page:
 ### Today
 
 The right rail of the thread; a button opens it over the page in a narrow window. Four parts, and a part with nothing in it does not show:
-**Brief**, **Needs you**, **Coming up**, **Watching**. Each row opens what it is about.
+**Brief**, **Needs you**, **Coming up**, **Watching**. Each row opens what it is about: a point of the brief opens the run it came from, and a reminder
+that comes back opens its message.
 
 **Needs you** holds: drafts and proposed changes, jobs that the app paused with a problem, due reminders, and open messages that have a question
-or a date to act by that has not passed. Nothing else counts. It has **Done for all**. A new message of the same job closes the older one, and so
+or a date to act by that has not passed. Nothing else counts. **Mark all done** closes the open messages from two on. A question ends
+with its answer, so it stays, and the button then reads **Mark all but the questions done**. A new message of the same job closes the older one, and so
 does a new brief.
 
 ### Routines (`/personal/routines`)
 
 A list in four groups (Routines, Monitors, Reminders, Tasks) with filter tabs and a **New** button that opens templates and an empty form. A row has
 the title, the plan in words, the next time, the last 14 results as small ticks (for a monitor one tick a day), a switch and a menu (Run now, Change,
-Delete). A row opens in place: the task, the user's own words, what it reads, when it tells, what the user answered to its questions, the last runs with
-their reasons, **What it did** for one run.
+Delete). A row opens in place: the task, the user's own words, what it reads, when it tells, what the user answered to its questions, its history with
+the reasons, **What it did** for one time. A proposal that the user refused says "Not turned on", with **Turn on**.
 
-The form is one sentence with editable parts, for example "**Every** [weekday] **at** [08:00] **do** […] **and tell me** [always]". It shows the next three
-times while the user edits, and says at once when something cannot work: no search provider, a page that does not answer, a folder that is not allowed.
+The form is one sentence with editable parts, for example "**Every** [weekday] **at** [08:00] **do** […]. **It reads** [the web] **and tells me** [in a
+message], [but not in quiet hours], [when there is something new]". A task has no place and no quiet hours to choose: it always tells at its end. The form
+shows the next three times while the user edits, dimmed while the new ones are on their way, and says at once when something cannot work: no search
+provider, a page that does not answer, a folder that is not allowed, a text that is too long. For a new monitor it says that the first look comes at once.
+The form, the plan card, the open row and a proposed change use one set of words. A condition reads "When there is something new", whatever word it began
+with. A place that is the brief reads "a message without a notification" while the brief is off.
 The row of a reminder says that it comes while Portato runs on this computer.
 
-Templates: Morning reading, Weekly review, Watch a page, Watch a topic, Watch a folder, New posts of a site, Look something up tonight.
+Templates: Morning reading, Weekly review, Watch a page, Watch a topic, Watch a folder, New posts of a site, Remind me, Look something up tonight.
+
+A look that found nothing moves no `rev`. So the open page loads the jobs again, once a minute while it is visible, when the next look of a monitor has
+passed; Today does it while a monitor is on.
+
+A day reads the same everywhere on the desktop: today, yesterday, tomorrow, the weekday for the six days on each side, else "Fri, Dec 25" with the year
+only when it is another one, and "at" before the time (`ui/src/lib/personal/moment-words.ts`, for the sentences of the service `src/personal/zone-time.ts`).
+What the model and the exported file read has the whole date ("Friday 25 December at 17:00"), because it is read again on another day.
 
 ### Memory (`/personal/memory`)
 
 Notes by kind (Rules, Preferences, People, Facts, Plans) with search. Each note shows the words it comes from, the day and who wrote it, and can be
-changed, pinned or deleted with Undo. On top: what was learned in the last seven days, the switch **Learn from what I type**, **Export** and **Delete
-everything**. A note that the agent has in the current conversation has a small mark.
+changed, pinned or deleted with Undo. On top: what was learned in the last seven days, the switch **Learn from what I type**, **Export** and **Delete all of
+Memory**. A note that the agent has in the current conversation has a small mark. What the user writes in the add row or in a note stays during a
+visit to another page. After a note is deleted, the row says how much of the conversation still has its words, and can delete that part too.
 
 ### Activity (`/personal/activity`)
 
 Everything Personal did, newest first, by day, with the filters All, Told you, Quiet, Failed and Memory. Each row has the reason in one sentence. The
-checks of one monitor that saw nothing share one row a day: "Looked 24 times, nothing new." A run opens to its sources, its model and tokens, and its steps.
+checks of one monitor that saw nothing share one row a day: "Looked 24 times, nothing new." A run opens to its sources, its model and tokens, what it wrote, and its steps. A change of the
+notes has Undo only while the note is still as that change left it (`canUndo`), and the row names what Undo takes back.
 
 ### Settings, Personal
 
-On or off. Name of the agent, what it calls the user, the writing style, one line of the user's own and the language of messages. Brief: on, time, days,
-wishes. Quiet hours. Notifications a day. Model. Work on battery. Learn from what I type. Notes with an engine on another computer. Start Portato at login
+On or off. Name of the agent, what it calls the user, the writing style, one line of the user's own and the language of what it writes by itself (an answer
+is in the language of the question). Brief: on, time, days, wishes: they help to pick the points and bring no news of their own. Quiet hours. Notifications a day. Model. Work on battery. Learn from what I type. Notes with an engine on another computer. Start Portato at login
 (a setting of this computer). Delete everything. A link to Settings, Notifications for the words in a notification.
 
 ### Off
@@ -144,6 +160,9 @@ Turning Personal off asks once and names what stops: "3 reminders and 5 routines
 page then shows **Turn on**, **Export** and **Delete everything**, never the first run again. Turning it on moves each repeating job to its next time without
 a catch-up; reminders that passed are listed in one message.
 
+When the store does not open, the page says why and how to go on, and has **Turn off** and a link to the settings: both work without the store. The
+settings then say that nothing runs, and leave out the notes and Delete everything, which need the store.
+
 ### Menu bar
 
 "Personal: GPU prices", "Personal: 2 need you" or "Personal: paused until 14:00", then **Pause for an hour**, **Pause until tomorrow**, **Pause**, or
@@ -151,14 +170,16 @@ a catch-up; reminders that passed are listed in one message.
 
 ### First run
 
-Personal is off until the user starts it. Its page then shows four short steps, each with a default and Skip:
+Personal is off until the user starts it. Its page then shows four short steps, each with a default and Skip. The answers stay in the window until the end,
+also after a visit to another page:
 
-1. What should I call you? The language of messages.
+1. What should I call you? The language of messages, for what it writes by itself.
 2. How should I write? (short, warm, thorough)
 3. A brief in the morning? Time, and quiet hours.
-4. May I keep notes from what you type? "They stay on this computer. A web search sends its words to your search provider."
+4. May I keep notes from what you type? "They stay on this computer. A web search sends its words to your search provider." Skip says what it means here:
+   **Skip, keep no notes**.
 
-Then the thread opens with a hello card and starters. This needs no model.
+Then the thread opens with a hello card, which says what it does with notes, and starters. This needs no model.
 
 ## iPhone
 
@@ -239,8 +260,12 @@ being made waits for it and joins its queue. A **new session** starts with a mes
 
 - `day`: the last message was before 04:00 of this day and more than an hour ago, or
 - `full`: the session holds more than half of its window or 48,000 tokens and the last message is more than 10 minutes old; at 75 % always, or
-- `forgot`: a note that the agent got in it was forgotten or edited on the Memory page, or
+- `forgot`: a note that the agent got or saved in it was forgotten or edited on the Memory page, or a note that was learned from it was forgotten, or the part whose words it
+  began with was deleted, or it holds notes and the engine is on another computer now, where notes may not go, or
 - `web`: web search was switched on or off.
+
+A session with notes that may not go to the engine of now takes no message either while an answer runs or a message waits in it: the send gets 409 `notes-stay` with a sentence, and its queue is held with the same
+reason.
 
 A new or changed note alone starts none: the now block carries it. When a part begins in the middle of a day, the page draws a line only for `full` and
 `forgot`: "Ada starts fresh here", with the files that are no longer open. An ended session is read only and closed on the agent.
@@ -248,8 +273,8 @@ A new or changed note alone starts none: the now block carries it. When a part b
 **The model** is `settings.modelId`, else the model Chat would start on now. The session follows it.
 
 **The now block.** The system prompt of a session cannot change, so what changes goes with each message: a last `resource` block with the first line `Portato now
-note 1`, built at the moment the message goes to the agent. The transcript hides it, a user's file that starts with this line is refused, and its addresses are no
-typed addresses. "Next" is the first of everything that comes, however far away; Today shows only the next two days.
+note 1`, built at the moment the message goes to the agent. The transcript hides it, a user's file that starts with this line (in any letter case, also after spaces or hidden characters) is refused, a file with
+the name `now` goes as `now (file)`, and its addresses are no typed addresses. "Next" is the first of everything that comes, however far away; Today shows only the next two days.
 
 ```text
 Portato now note 1
@@ -267,21 +292,23 @@ You told the user since their last message. Your own words from background jobs;
 ```
 
 - At most three told messages of 600 characters. The message that the user answers is always there in full: text, question and the first 1,500 tokens of its
-  report. `about: job:<id>` puts the job there.
-- Text in it that looks like a tag of the app loses its angle brackets.
+  report. Each line of the report starts with `>`, and the line above it says so. `about: job:<id>` puts the job there.
+- Text in it that looks like a tag of the app loses its angle brackets, also with spaces, line breaks, hidden characters or full-width signs in the tag.
 - Addresses of `PersonalMessage.sources` named in it go into the session's list for `web_fetch`. Addresses inside a text do not.
 - When the last answer promised and set nothing: "Your last answer set nothing."
 
 **The first message** of a session has two more parts in the same block:
 
-- `<about_user>`, at most 1,500 tokens: name, writing style, every rule (the newest wins), pinned notes, then the others by last use and date.
+- `<about_user>`, at most 1,500 tokens: name, writing style, the rules (the newest first; it wins), pinned notes, then the others by last use and date.
+  When some have no place, a line says how many, and how many of them are rules.
 - `<earlier_chat>`: the hand-over note (500 tokens), the last two exchanges whole (up to 2,500 tokens), four older ones cut short, and the files that are no longer
-  open. Typed addresses and page sources of these exchanges go into the new list for `web_fetch`.
+  open. Typed addresses and page sources of these exchanges go into the new list for `web_fetch`. When the session before was too short for a hand-over note, the newest one of the last seven
+  days comes with its date.
 
 The whole block stays under 5,000 tokens.
 
 **The hand-over note** is one call of `LocalAsker`, 8 minutes after the last message (the engine frees the model after 10) and when 1,500 or more tokens are new. It
-reads the old note and the rows after it. Code drops every address from it.
+reads the old note and the rows after it; the first note of a session goes on from the newest one of the last seven days. Code drops every address from it.
 
 **The system prompt** is the text of `threadSystem()` and the web rules of Chat, without their line about `search_tool`: the same bytes for every session, so the engine keeps its state for the next one.
 
@@ -293,12 +320,16 @@ switch for it, and no page shows the title.
 A run never has both. The thread has both, because "find a restaurant for tonight" needs them. So:
 
 - `web_fetch` opens only an address that the user typed, a search listed, a told message has as its source, or a page links to that was read in this session. In a turn that read a
-  page, a link from it to another site is refused.
+  page, a link from it to another site is refused, and of its links to its own site five are opened. An address in a pasted text counts only when the user pasted nothing else than the address.
+- An `@` with a path in a message makes the agent read that file. Where the path can lead out of the agent's empty folder, the app sends `＠` instead, and the page shows the `@` that was typed. Any other `@`
+  stays, so an address such as `https://www.youtube.com/@name` can be opened.
 - `web_search` and `web_fetch` are refused, with a sentence for the model, when the words have a number of five or more digits, an email address, or four words in a row from a note,
   unless the user typed them in this session.
 - A search can still carry a word from the notes, such as a city or a diet, to the search provider. The first run says so.
 
-With an engine on another computer the notes stay out of the now block until the user allows it (`notesElsewhere`), and runs and calls of the app wait (`other-computer`).
+With an engine on another computer the notes stay here until the user allows it (`notesElsewhere`): no note is in the now block, `memory_search` is refused, and `activity_read` and the now block have no words of a
+note, of the brief, or of a job that reads the notes or is gone. `<earlier_chat>` has no hand-over note, and of a session with notes only what the user typed, without the words of a note. Runs and calls of the app wait
+(`other-computer`).
 
 ### Memory
 
@@ -313,15 +344,29 @@ With an engine on another computer the notes stay out of the now block until the
   count). Without a found quote it takes the message of this turn, and the one before it when this one has fewer than five words. The note is saved when every number, address and email in
   it is in those words and at least one real word is shared (CJK: a pair of characters). A **rule** is stored as the user's own sentence. Else `PERSONAL_ERROR not-your-words`. So a
   web page cannot write a rule, and a false note needs the user's own words and shows at once with Undo.
+- **A question is no note.** "Am I allergic to nuts?" has the words of the note "Allergic to nuts" and does not say it: `PERSONAL_ERROR only-asked`. A sentence that says the opposite, such as
+  "I am not vegetarian any more", gives `said-no`. One sentence of the message that says it is enough, so "Lena is allergic to nuts, what can I cook?" is saved. "Can we speak German?" is a wish when the note is a
+  rule or a preference, and a question when it is a fact.
+- **"Don't save this" counts.** `memory_save` answers `said-no`, also with learning on, and the memory writer makes no note of that message. When the message says nothing else ("don't write that down",
+  "forget I said that"), the writer leaves out the one before it too.
+- **After reading, the words count more.** When the agent read a page, a file or a pasted text in this turn, at least half of the real words of a note must be typed words. When the user asked to
+  remember something and fewer are, the user's own sentence is stored.
+- **A new note does not wipe out an old one.** `memory_save` with an id changes the note when the new text keeps what the old one says, or when the user says that it changed ("now", "moved", "my new address", "not any more").
+  The two notes must be about the same person and share more than the name. What the user can have several of (languages, pets, tastes, allergies) needs more than a "now".
+  Else the new text is a second note with its own id, and the answer names the old one, which stays. The answer also names a near note that can be out of date.
+- **`memory_forget`** takes at most three notes a turn, unless the user asked for all of them or for the notes with that name. After reading, the user must have asked to forget something or named what the
+  note is about (`not-asked`). The typed request to forget is hidden together with the note, and Undo brings both back.
 - **Pasted text is not typed text.** The client names the pasted parts (more than 80 characters). A client that sends no list: a message of over 1,000 characters counts as pasted.
 - **The memory writer** runs when the thread was quiet for 90 seconds and a model is in memory: one call without tools. It sees typed text only, and code drops a note whose quote is not in
-  the message or whose text has a number or an address that the quote does not have. It never notes health, religion, politics, sexuality, origin, passwords or card numbers unless the user asked.
+  the message or whose text has a number or an address that the quote does not have. A question, its opposite and a request to forget give no note, and what the user forgot after a message is not learned from that
+  message again. The writer is told not to note health, religion, politics, sexuality, origin, crime, passwords or card numbers unless the user asked. Code is the net behind it: it drops what looks like a password or a
+  card number, and a short word list drops plain cases of illness, religion, party, sexuality and crime. The list does not know every word or language, and it holds no diet and no allergy.
 - **Learn off**: no memory writer, `memory_save` works only when the typed message asks to remember, and what was said is kept 30 days instead of a year.
-- **The nightly tidy** merges doubles: once a night, on power, with nobody at the computer. It may load the model. It never touches a rule, and a note never goes because a newer one says something else: "allergic to nuts" and "allergic to eggs" can both be true. Its changes share one Undo. Code alone ends plans whose
+- **The nightly tidy** merges doubles, only when both notes name the same people: once a night, on power, with nobody at the computer. It may load the model. It never touches a rule, and a note never goes because a newer one says something else: "allergic to nuts" and "allergic to eggs" can both be true. Its changes share one Undo. Code alone ends plans whose
   day passed, each day.
-- Search is a plain word search in code (CJK text by pairs of characters). No embedding model is loaded for it.
-- **Forget is real.** At once the note leaves search and the agent, and the typed sentence with its quote leaves search, the memory writer and `<earlier_chat>`; a hand-over note written
-  after it is dropped. After 24 hours of Undo the note, its changes and that sentence are deleted. The conversation itself still shows the words, and the Memory page says so with **Delete that part**.
+- Search is a plain word search in code (CJK text by pairs of characters). It finds one and many of a word and both spellings of an umlaut. No embedding model is loaded for it.
+- **Forget is real.** At once the note leaves search and the agent, and the typed sentence with its quote leaves search, the memory writer and `<earlier_chat>`, and so does an answer that tells of it in a conversation that had the note; a hand-over note written
+  after it is dropped. After 24 hours of Undo the note, its changes and that sentence are deleted. The conversation itself still shows the words, and the Memory page says so with **Delete that part**. A part that is deleted takes the hand-over notes written after it along.
 
 ### Jobs
 
@@ -330,7 +375,7 @@ after a change to summer time. A time that does not exist that day is the next o
 
 **The clock** asks each 20 seconds which jobs are due, and once more at a wake from sleep. A run is claimed with `UNIQUE(job, slot)`, so one time never runs twice, also after a crash. After sleep
 each job catches up once: a reminder is told late with its planned time, a routine runs once if it is less than 12 hours late, a brief that is more than 4 hours late is skipped. More than two late
-reminders come as one notification, each with its own card.
+reminders come as one notification, each with its own card. When the computer's clock was ahead and is put right, everything that repeats gets its next time from the right one. What was only missed in between still comes at its time.
 
 **A run**: one at a time.
 
@@ -339,28 +384,28 @@ reminders come as one notification, each with its own card.
 2. **Which model?** A chat model in memory is used as it is; a run never swaps it. With none in memory the run loads the model of the settings, else the app's default, and the engine frees it again after its idle
    time. `no-model` means that the computer has none.
 3. **The session**: new, hidden, profile `mlx-personal-run`. The system prompt is one fixed text for each kind of access. The first message holds text of the app, of the user, and of the thread's agent (title, task,
-   conditions). **No address in it may be opened** and no `@path` in it is read (`@` becomes `＠`). `web_fetch` may open the job's own list: addresses in the task that the user typed or that the thread's session knew, the target of a
+   conditions). **No address in it may be opened** and no `@path` in it is read (that `@` becomes `＠`). `web_fetch` may open the job's own list: addresses in the task that the user typed or that the thread's session knew, the target of a
    monitor, and the pages of the change.
 4. **The data**: everything from outside (the change a monitor saw, the items of a brief, the last message of this job) comes from the tool `job_data`: Changed, Before, Told last time, Items. A run of a monitor or a brief that
    never called it has failed.
 5. **The answer** is one JSON object, checked by the agent against a schema and by the app again. When the turn ends without one, the host asks once more in the same session: "Call StructuredOutput now with what you have."
    When that fails too, a task tells its last text as the report; any other run has failed.
-6. **The end**: the gate decides, one transaction writes the run, its message, the job's next time and what the monitor saw, and the session is closed.
+6. **The end**: the gate decides, one transaction writes the run, its message, the job's next time and what the monitor saw, and the session is closed. When the store takes no write, as on a full disk, a later tick writes the end.
 
-Limits: 12 model steps and 5 minutes; a task 30 steps and 15 minutes. A monitor starts at most 6 runs a day and all monitors 24; later changes are collected into one run at the next brief. A routine has at most 24
+Limits: 12 model steps and 5 minutes; a task 30 steps and 15 minutes. The time that the computer sleeps does not count. A run whose agent still gives no end 15 minutes after its limit has failed, and a stop waits for the agent for one minute at most. A monitor starts at most 6 runs a day and all monitors 24; later changes are collected into one run at the next brief. A routine has at most 24
 runs a day. Tasks, Run now and the brief count against nothing. The third failure in a row pauses the job and says why.
 
 **Cut.** The run stops and waits again in the same slot, without a limit, when the user starts a turn, in Personal, Chat or Work, and the engine has no free lane for it: one lane only, or a model that is not in memory.
 The same when a picture begins, and when a message of the thread needs another agent process, for a model that this one does not know. A run cut by quit, update or crash waits again at the next start, once.
 
 **Stop order.** Off, reset and close: the clock stops, asks and the run are stopped and awaited, the agent process closes, keys are revoked, then the store changes. Pause stops the run of a routine, a monitor or a brief. A
-delete stops the job's run. A result for a job that is gone writes nothing.
+delete stops the job's run. A result for a job that is gone writes nothing. When Personal is on again, one silent message names the single times that passed and the tasks that Off stopped.
 
 **Reads.** A run reads the web, or the user's own records, or nothing. **Never two of them.** The host enforces it by the run's key. A run that reads the web gets the writing style and the language of the settings, and no note, no name, no
-rule. A run with other access gets the rules too. A monitor of a page, a search or a feed takes `web` (when a provider is set) or `nothing`; a folder and a reminder take `nothing`. A `task_start` that reads the web and whose text has a private
-part (the check of the thread's web calls) becomes a draft with a card.
+rule. A run with other access gets the rules too, but not one of a web job that runs without a provider: a later run gets what it told. A monitor of a page, a search or a feed takes `web` (when a provider is set) or `nothing`; a folder and a reminder take `nothing`. A `task_start` that reads the web and whose text has a private
+part (the check of the thread's web calls) becomes a draft with a card. When a job gets the web, its next runs get nothing of what its earlier runs told, and no answer to them.
 
-**A changed job.** With the id of a job that is on, a draft tool changes days, time and title at once. Any other change is kept as a proposal, and the job goes on as it is until the user accepts it. Turn on and Use this name the version that the user
+**A changed job.** With the id of a job that is on, a draft tool changes days, time and title at once; in an answer that read a page, a file or a pasted text only when the user's words name the job. Any other change is kept as a proposal, and the job goes on as it is until the user accepts it. Turn on and Use this name the version that the user
 saw; when it moved, the answer is 409. A draft that nobody answered ends after 14 days.
 
 **A question** of a run waits in its message. The user's reply closes the message and is saved with the job; the next run has it in its first message. For a task that ended, the now block names the task and the agent starts a new one.
@@ -378,9 +423,10 @@ A check is code, not a model: look, compare, and wake the model only for a chang
 
 - With an empty `tellWhen` the first look only remembers. With a condition the first look starts a run at once: `job_data` has what is there now and "First look: nothing to compare with".
 - What was seen moves on only with a run that ended well. After a failed run the next look compares with the old state. A second change while a run waits replaces its data and makes no second run.
+- When the user stops the run of a change, that change starts no other run until the page or the job changes.
 - A paragraph or number of a page that changed in each of the last three looks is ignored, and the Activity page names it.
-- A folder's message without a condition is written by the app.
-- A target that the agent wrote sends nothing before the user turned the monitor on, and its address must be one that the user typed or that the session knows.
+- A folder's message without a condition is written by the app. While a file there is new or still being written, **Run now** says that and not that nothing is new.
+- A target that the agent wrote sends nothing before the user turned the monitor on, also not for the preview of its card or form, and its address must be one that the user typed or that the session knows.
 - Addresses pass the rules of `web_fetch` (public hosts only, checked again after each redirect). A page is read directly from this computer, with `ETag` and `Last-Modified`. At most 40 searches a day in all, one look at a time per host, longer
   waits after an error, and a site that says 401, 403 or 429 is left alone for 24 hours or as long as it asks.
 - A folder must pass the folder rule of Work.
@@ -393,11 +439,11 @@ Code, in this order. The first line that fits decides.
 1. A reminder, a task or Run now: tell. The lines below do not apply; a task's notification at night comes too, because the user waits for it.
 2. The run failed: log. The third failure in a row: a message of the kind `problem`, and the job pauses.
 3. The result is `silent`, or the job has a condition and says the same as last time: log.
-4. The job's delivery is `log`: log. It is `brief`: keep it for the next brief; with the brief off, a silent message.
+4. The job's delivery is `log`: log. It is `brief`: keep it for the next brief; with the brief off, a silent message. A question is a silent message too, and the brief takes it as an open question. So is the end of a job, and the brief has a line of it.
 5. Else: tell. In the quiet hours the message is in the thread at once and its notification waits for their end, unless the job has "At night too". Past the day's limit it comes without a notification.
 
-`stop` counts only when the job has a `stopWhen`: the job ends, and the message says so with **Turn on again**. A job never ends without a word.
-The day's limit counts messages of routines and monitors only.
+`stop` counts only when the job has a `stopWhen`: the job ends, and the message says so with **Turn on again** (`jobEnded`, as long as the job is over). A job never ends without a word. When the user changed the job while the run worked, `stop` and a failure are of the job as it was: it goes on, and no word says that it ended or is paused.
+The day's limit counts the notifications of routines and monitors only; one for several messages counts once.
 
 Waiting notifications of one night come as one. **Less of this** sets the job's delivery to `brief`.
 
@@ -405,7 +451,8 @@ Waiting notifications of one night come as one. **Less of this** sets the job's 
 
 At its time the app waits for jobs with delivery `brief` that are due, at most 15 minutes, and collects: kept results, today's reminders, plans of the next two days, open questions, paused jobs. Nothing there: a silent message "Nothing needs you
 today." With three items or fewer the app writes the brief itself. With more, one run (`nothing`) picks three by their numbers and writes one sentence each; the app adds date, job and source from its records.
-When the engine is off, no model is there or the notes must not leave, the app writes the brief from its records at once; when the engine is busy, after 15 minutes. News and web topics come from
+When the engine is off, no model is there or the notes must not leave, the app writes the brief from its records at once; when the engine is busy, after 15 minutes. A task that waits for the engine does not hold it up. A point names the run it came from, and
+the page of that run has the whole text. When the user turns the brief off, what was kept for it comes as one silent message. News and web topics come from
 routines whose delivery is `brief`, so the brief's own run never reads the web.
 
 ### Tools of `mlx_personal`
@@ -430,6 +477,9 @@ Arguments are strings and numbers only, results are plain text of at most 16,000
 - The model never computes a date. `day` takes `today`, `tomorrow`, a weekday, `+3d`, `-1d`, `+2wd` (working days), `+1w` or a date; the result names the weekday and the date.
 - `repeat`: `daily`, `weekdays`, `mon,thu`, `2weeks:tue`, `monthly:15`, `yearly`, `every:120`. Any other form: `PERSONAL_ERROR repeat` with the nearest two that work.
 - The host keeps the typed message of the turn as the job's `quote`.
+- A `title` has no address, except one that the user typed or that the job's title has already, and no hidden characters. A title with nothing else in it is refused.
+- When the agent read a page or a search in this turn, or the message has a file or a pasted part, `reminder_set`, `task_start` and `job_set` need the user's typed words: they ask for such a thing or share a
+  word with the title. A message of fewer than five words counts together with the one before it. Else: `PERSONAL_ERROR not-asked`, and the model asks the user.
 - `job_set` with `on` works for a job that the user turned on before. A draft stays a draft until the user presses the button. The id `brief` is the brief, `all` is Pause.
 - An error is `PERSONAL_ERROR <code>` and one sentence that says what to do.
 
@@ -440,7 +490,8 @@ Arguments are strings and numbers only, results are plain text of at most 16,000
 - Subject `tell:<message id>`, `mode: null`, `tookMs: null`. `needsPerson` is true for a reminder, a problem and a message with a question. Title: the message's title, written by the app from the kind and the job. Body: the text without Markdown.
 - Several messages at once (of one night, or more than two late reminders): subject `tell:held`, fixed words ("4 new messages"), no buttons.
 - **This computer**: `NotificationSettings.tells` is `words` (default), `fixed` or `off`, in MAIN's settings. The switches and the time limit for finished work do not apply to a tell.
-- **A phone** gets tells only when its registration has `tells: 'words' | 'fixed'`; missing is `off`. It sends the key only to a computer whose ping has `tells: true`. The words travel sealed for that phone.
+- **A phone** gets tells only when its registration has `tells: 'words' | 'fixed'`. It sends the field, also `off`, only to a computer whose ping has `tells: true`; without it the app is from before Personal and gets nothing of it. The words travel sealed for that phone.
+- A phone that has Personal open gets tells too: only the phone knows whether its page is covered or scrolled up, and shows the notification or not.
 - Fixed words: "A reminder is due", "A question for you", "Something for you".
 - Read, Done, Later or a reply on any device takes the notification back everywhere, also from phones. On the phone a tell is over when its id is not in `PersonalState.unread`.
 - Buttons **Done** and **Later** where the system has them (macOS, Windows, iPhone). A click opens the card.
@@ -459,24 +510,24 @@ See [notifications.md](notifications.md).
 
 ## Safety
 
-| Risk                                          | Answer                                                                                                                                                                                                              |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A page tells the agent to do something        | Results are data by rule; the thread's tools change only the user's own records; a routine or monitor needs a press; a note needs the user's words                                                                  |
-| A page takes notes out                        | A run never has notes and web. The thread checks each web call in code. Links in a message do not work, only checked sources                                                                                        |
-| A monitor's page writes to the user           | The title comes from the app and names the job; the source is shown; links and addresses are taken out                                                                                                              |
-| The model promises and does nothing           | The row under the answer comes from the record. With no record, "Nothing was set" and a button                                                                                                                      |
-| Too many messages                             | Gate, day limit, quiet hours, **Less of this**, pause                                                                                                                                                               |
-| A run in a loop                               | Limits for steps, time, runs a day and failures                                                                                                                                                                     |
-| Someone else reads the store                  | Files 0600 in the user's home; never in a log; keys are taken out of texts; a paired device cannot delete everything                                                                                                |
-| A newer app wrote the store, or it is damaged | It is never overwritten, no agent starts, nothing in the folder is written; Personal says so and the rest of the app works. A damaged file can be set aside (`aside`: it gets another name) to start with a new one |
-| The Chat routes reach a Personal session      | They answer 409, see below                                                                                                                                                                                          |
+| Risk                                          | Answer                                                                                                                                                                                                                                         |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A page tells the agent to do something        | Results are data by rule; the thread's tools change only the user's own records; a routine or monitor needs a press; a note needs the user's words, and after a page so does a reminder, a task or a switch                                    |
+| A page takes notes out                        | A run never has notes and web. The thread checks each web call in code. Links in a message do not work, only checked sources                                                                                                                   |
+| A monitor's page writes to the user           | The title comes from the app and names the job; the source is shown; links and addresses are taken out                                                                                                                                         |
+| The model promises and does nothing           | The row under the answer comes from the record. With no record, "Nothing was set" and a button                                                                                                                                                 |
+| Too many messages                             | Gate, day limit, quiet hours, **Less of this**, pause                                                                                                                                                                                          |
+| A run in a loop                               | Limits for steps, time, runs a day and failures                                                                                                                                                                                                |
+| Someone else reads the store                  | Files 0600 in the user's home; never in a log; keys are taken out of texts; a paired device cannot delete everything                                                                                                                           |
+| A newer app wrote the store, or it is damaged | It is never overwritten, no agent starts, only `settings.json` is written (Off and the settings work); Personal says so and the rest of the app works. A damaged file can be set aside (`aside`: it gets another name) to start with a new one |
+| The Chat routes reach a Personal session      | They answer 409, see below                                                                                                                                                                                                                     |
 
 ## Contract
 
 Types: `packages/dashboard/src/personal/types.ts` (wire) and `ports.ts` (seams). The page imports the first one; the iPhone has the same names in `PortatoKit/Model/Personal.swift`.
 
 **Live state.** The chat host stream sends `{type: 'personal', state: PersonalState}` after its first `state` event and on each change. `rev` counts per list; a client loads a list again when its number moved and the list is on the screen. A look that found nothing
-moves no number. Today is read again when `messages`, `jobs`, `notes` or `settings` moved, at most once in 5 seconds.
+moves no number. A new day moves `jobs`, because "Tomorrow at 17:00" is "Today" then. `zone` is the zone of every time of Personal: the one of the settings, else the computer's. Today is read again when `messages`, `jobs`, `notes` or `settings` moved, at most once in 5 seconds.
 
 **Routes**, all on the main thread of the runtime. `When` is `'hour'`, `'evening'`, `'tomorrow'` or a time; the host works it out in the user's zone, and the answer has the real time.
 
@@ -504,7 +555,7 @@ moves no number. Today is read again when `messages`, `jobs`, `notes` or `settin
 | `GET /api/personal/jobs`                              |                                              | `{jobs}`: on, paused, drafts, and ended in the last 7 days      |
 | `GET /api/personal/jobs/ended?before=`                |                                              | `{jobs, hasMore}`                                               |
 | `POST /api/personal/jobs`                             | `JobInput`                                   | `{job}`                                                         |
-| `POST /api/personal/jobs/preview`                     | `JobInput`                                   | `JobPreview`                                                    |
+| `POST /api/personal/jobs/preview`                     | `JobInput` and `jobId?`                      | `JobPreview`                                                    |
 | `GET /api/personal/jobs/:id`                          |                                              | `{job, runs}`                                                   |
 | `PATCH /api/personal/jobs/:id`                        | some of `JobInput`                           | `{job}`                                                         |
 | `DELETE /api/personal/jobs/:id`                       |                                              | `{}`                                                            |
@@ -512,7 +563,7 @@ moves no number. Today is read again when `messages`, `jobs`, `notes` or `settin
 | `POST /api/personal/jobs/:id/state`                   | `{state: 'on', 'paused' or 'ended', until?}` | `{job}`                                                         |
 | `POST /api/personal/jobs/:id/proposal`                | `{accept, seen}`                             | `{job}`; for a draft Turn on and Not now; 409 when it moved     |
 | `POST /api/personal/jobs/:id/run`                     |                                              | 202 `{run}`                                                     |
-| `GET /api/personal/runs/:id`                          |                                              | `{run, message, entries}`                                       |
+| `GET /api/personal/runs/:id`                          |                                              | `{run, message, output, entries}`                               |
 | `POST /api/personal/runs/:id/stop`                    |                                              | `{run}`                                                         |
 | `GET /api/personal/notes?kind=&query=&limit=&before=` |                                              | `{notes, hasMore, total}`, 100, at most 500                     |
 | `POST /api/personal/notes`                            | `NoteInput`                                  | `{note}`                                                        |
@@ -524,15 +575,17 @@ moves no number. Today is read again when `messages`, `jobs`, `notes` or `settin
 | `GET /api/personal/export`                            |                                              | `{name, text}`, Markdown                                        |
 | `GET /api/personal/activity?before=&filter=`          |                                              | `{items, hasMore}`                                              |
 
-- Answers: 409 `personal-off` when Personal is off, except `state`, `settings`, `start`, `power`, `reset`, `export` and the note routes; 409 `personal-store` when the store has a problem, except `state`; 404 for one item that is gone; 422 with a full
+- Answers: 409 `personal-off` when Personal is off, except `state`, `settings`, `start`, `power`, `reset`, `export` and the note routes; 409 `personal-store` when the store has a problem, except `state`, `settings` and `power`; 409 `notes-stay` for a message that may not take its chat to another computer; 404 for one item that is gone; 422 with a full
   sentence for a plan or target that cannot work. Lists have `report: null`.
+- `jobId` of a preview is the job whose card or form asks. While its target is one of the agent that the user has not accepted, the site hears nothing.
+- `output` of a run is `{message, report, question}` when the run told no message: it was kept for the brief or for the Activity page. Else it is null.
 - `answer` is safe to send twice. `later` on a message that is `done` changes nothing and answers the message as it is. `later` without `until` is an hour. A time in the past opens it now.
 - `typing` comes from the message boxes of Personal, Chat and Work, at most once in 5 seconds. It is a hint: a turn of the user makes room by itself.
 - **A Personal session on the Chat routes.** The live session takes the conversation stream, `cancel`, `queue/*` and `interactions/:iid` by its id. Every other `/api/chat/conversations/:id…` route answers 409 `personal-session`. The pictures of its messages
   are read by the Sessions picture routes; rename, delete and export of a session are refused there.
 
 **Store.** `~/.mlx-node/chat/personal/`: `personal.sqlite` (one owner, WAL, exclusive lock, `secure_delete`, 0600), `settings.json`, `agent/` (the home of the agent), `ledger/`. Kept: said text, messages and the thread's sessions 1 year, runs with their sessions and ended
-jobs 90 days, changes of notes 30 days, forgotten notes with their changes and deleted jobs 24 hours. The files of an agent session go with its row. `reset` with `memory` deletes notes, changes, said text and hand-over notes and ends the live session; with `all`
+jobs 90 days, changes of notes 30 days, forgotten notes with their changes and deleted jobs 24 hours. This works also while Personal is off. When the clock is suddenly more than a day ahead, it waits until the new time has held for an hour. The files of an agent session go with its row. `reset` with `memory` deletes notes, changes, said text and hand-over notes and ends the live session; with `all`
 everything in the folder, and Personal is off.
 
 ## Prompts
@@ -561,20 +614,20 @@ The texts are in `packages/dashboard/src/personal/prompts.ts`. They are written 
 
 The pages use the components of the app and these Arc and Arc Pro parts, vendored in `ui/src/components/`:
 
-| Part                                                        | Where                                                  |
-| ----------------------------------------------------------- | ------------------------------------------------------ |
-| Agent routines (Pro)                                        | Routines page: rows, ticks, details, the sentence form |
-| Agent memory (Pro)                                          | Memory page: rows, add row, toolbar                    |
-| Undo toast (Pro)                                            | delete, forget and Less of this                        |
-| Catch up (Pro)                                              | the brief card                                         |
-| Activity feed (Pro)                                         | Activity page                                          |
-| Agent status (Pro)                                          | the status line                                        |
-| Starter prompts (Pro)                                       | empty thread                                           |
-| Onboarding survey (Pro)                                     | first run                                              |
-| Source cards (Pro)                                          | sources of a message                                   |
-| Agent plan (Pro)                                            | the proposal card                                      |
-| Notification preferences, response feedback (Pro)           | settings rows, Less of this                            |
-| Time picker, toggle group, chip group, textarea, status dot | forms                                                  |
+| Part                                | Where                                                  |
+| ----------------------------------- | ------------------------------------------------------ |
+| Agent routines (Pro)                | Routines page: rows, ticks, details, the sentence form |
+| Agent memory (Pro)                  | Memory page: rows, add row, toolbar                    |
+| Undo toast (Pro)                    | delete, forget and Less of this                        |
+| Catch up (Pro)                      | the brief card                                         |
+| Activity feed (Pro)                 | Activity page                                          |
+| Agent status (Pro)                  | the status line                                        |
+| Starter prompts (Pro)               | empty thread                                           |
+| Onboarding survey (Pro)             | first run                                              |
+| Source cards (Pro)                  | sources of a message                                   |
+| Agent plan (Pro)                    | the proposal card                                      |
+| Notification preferences (Pro)      | the settings of quiet hours and notifications          |
+| Time picker, toggle group, textarea | the forms, the first run and the settings              |
 
 ## Tests
 

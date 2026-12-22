@@ -86,6 +86,7 @@ export class StateBoard {
       isSetUp: saved.isSetUp,
       problem,
       agentName,
+      zone: core.zone(),
       isPaused,
       pausedUntil: isPaused ? saved.pausedUntil : null,
       conversationId: this.parts.thread.liveId(),

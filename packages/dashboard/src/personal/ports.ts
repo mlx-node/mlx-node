@@ -26,6 +26,7 @@ import type {
   PersonalMessage,
   PersonalNote,
   PersonalRun,
+  PersonalRunBody,
   PersonalSettings,
   PersonalSource,
   PersonalStart,
@@ -106,6 +107,8 @@ export interface JobRow extends JobInput {
   seen: string | null;
   checkedAt: number | null;
   changedAt: number | null;
+  /** The agent proposed it, and it ended before the user ever turned it on. */
+  neverOn: boolean;
 }
 
 export type NewJob = JobInput &
@@ -186,6 +189,8 @@ export interface BriefItem {
   actBy: number | null;
   sources: PersonalSource[];
   jobId: string | null;
+  /** The run that kept it, for all that it said. */
+  runId?: string | null;
 }
 
 export type Rev = 'thread' | 'messages' | 'jobs' | 'notes' | 'activity' | 'settings';
@@ -212,7 +217,7 @@ export interface PersonalStore {
   said(options: { sessionId?: string; after?: number; limit: number; last?: boolean; hidden?: boolean }): SaidRow[];
   /** Best match first. */
   searchSaid(query: string, max: number): SaidRow[];
-  /** Newest first, for the page's search. */
+  /** What was said and what the messages say, newest first, for the page's search. */
   findSaid(query: string, options: { limit: number; before?: number }): ThreadHit[];
 
   // Notes
@@ -226,8 +231,11 @@ export interface PersonalStore {
     by: NoteAuthor,
     batch?: string,
   ): { note: PersonalNote; change: NoteChange } | null;
-  /** Hides the said rows that hold its quote and clears the hand-over notes written after them. Undo brings them back. */
-  forgetNote(id: string, by: NoteAuthor, batch?: string): NoteChange | null;
+  /**
+   * Hides the said rows that hold its quote and clears the hand-over notes written after them. Undo brings them back.
+   * `asked`: the rows in which the user asked for it, which go with it.
+   */
+  forgetNote(id: string, by: NoteAuthor, batch?: string, asked?: readonly number[]): NoteChange | null;
   /** The note's day passed, or a newer one says something else. */
   endNote(id: string, by: NoteAuthor, batch?: string): NoteChange | null;
   /** Best match first. Marks nothing. */
@@ -246,13 +254,14 @@ export interface PersonalStore {
   endedJobs(limit: number, before?: string): JobRow[];
   /** A patch of `seen`, `checkedAt` or `nextAt` alone moves no `rev`. */
   patchJob(id: string, patch: JobPatch): JobRow | null;
-  /** Hides it at once; `restoreJob` works for a day, then `trim` removes it. */
+  /** Hides it at once; `restoreJob` works for a day, then `dropDeleted` or `trim` removes it. */
   deleteJob(id: string): boolean;
   restoreJob(id: string): JobRow | null;
   /** `on` jobs with `nextAt <= now`, oldest first. */
   dueJobs(now: number): JobRow[];
   /** A look that saw no change. Counts it for the day; moves no `rev`. */
   noteLook(jobId: string, look: { at: number; day: string; seen: string; nextAt: number }): void;
+  /** All its looks of the day, also those that saw a change. */
   looksOf(jobId: string, day: string): number;
 
   // Runs
@@ -278,6 +287,8 @@ export interface PersonalStore {
   ): { run: PersonalRun; message: MessageRow | null } | null;
   run(id: string): PersonalRun | null;
   runOutput(id: string): string | null;
+  /** The job changed after this run was claimed, so the run's result changes nothing in it any more. */
+  hasJobChanged(id: string): boolean;
   /** Waiting and running ones, oldest first. */
   openRuns(): PersonalRun[];
   runsOf(jobId: string, limit: number): PersonalRun[];
@@ -289,8 +300,25 @@ export interface PersonalStore {
   /** Closes the open message of the same job, and the brief before a new brief. */
   addMessage(message: NewMessage, at: number): MessageRow;
   message(id: string): MessageRow | null;
-  /** Newest first, without their reports. `open`: only those that nobody has dealt with. */
-  messages(options: { limit: number; before?: string; since?: number; until?: number; open?: boolean }): MessageRow[];
+  /**
+   * Whether the next run of its job may hear of this message. With the web it hears nothing from before the job had
+   * the web: the runs of that time could read the notes.
+   */
+  mayRepeat(messageId: string): boolean;
+  /** The same for a run, also one that told nothing. */
+  mayRepeatRun(runId: string): boolean;
+  /**
+   * Newest first, without their reports. `open`: only those that nobody has dealt with. `later`: only those that the user
+   * put off and that come back.
+   */
+  messages(options: {
+    limit: number;
+    before?: string;
+    since?: number;
+    until?: number;
+    open?: boolean;
+    later?: boolean;
+  }): MessageRow[];
   readMessages(ids: readonly string[], at: number): void;
   answerMessage(
     id: string,
@@ -302,7 +330,8 @@ export interface PersonalStore {
   returnMessages(now: number): MessageRow[];
   /** Messages whose notification is due and has not gone out. */
   dueNotices(now: number): MessageRow[];
-  notified(ids: readonly string[], at: number): void;
+  /** `joined`: they went out as one notification, so they count as one. */
+  notified(ids: readonly string[], at: number, joined?: boolean): void;
   /** Notifications since `since` that count against the day's limit. */
   countNotified(since: number): number;
   unread(limit: number): string[];
@@ -319,6 +348,8 @@ export interface PersonalStore {
   meta(key: string): string | null;
   setMeta(key: string, value: string | null): void;
 
+  /** Deletes the notes and jobs that the user deleted a day ago: the time for Undo is over. */
+  dropDeleted(now: number): void;
   /**
    * Deletes what is past its keeping time, once a day. The answer: agent sessions whose files go too. Each is named by
    * two trims, in case the app ended before its files were gone.
@@ -356,6 +387,10 @@ export interface PersonalAgentSource {
     first: boolean;
     prompt: ThreadPrompt;
   }): { text: string; addresses: string[] } | null;
+  /** What the user typed in the session, without the pasted parts: a session that loads again takes its addresses. */
+  typed(sessionId: string): readonly string[];
+  /** Null: a message may go to the agent in this session now. A sentence for the user: it may not, and stays here. */
+  refuseSend(sessionId: string): string | null;
   /** A web call of the thread: null lets it go, a sentence for the model refuses it. */
   refuseWeb(input: { sessionId: string; tool: 'web_search' | 'web_fetch'; value: string }): string | null;
   secretNeedles(): string[];
@@ -440,6 +475,8 @@ export interface ThreadHost {
   turn(conversationId: string): { startedAt: number } | null;
   /** The session's address ledger. */
   addresses(conversationId: string): readonly string[];
+  /** The running turn has text of somebody else: a page, a search result, a file or a pasted part. */
+  hasRead(conversationId: string): boolean;
   entries(sessionId: string): Promise<Pick<ThreadPartBody, 'entries' | 'turns' | 'transcriptError'>>;
   /** Ends the session on the agent; its files stay. */
   close(conversationId: string): Promise<void>;
@@ -514,7 +551,8 @@ export type MonitorLook =
   /** The first look: nothing to compare yet. `now`: what is there, for a job with a condition. */
   | { type: 'first'; seen: string; title: string | null; now: MonitorNews }
   /** `ignored`: parts of a page that change at each look and are left out from this look on. Names for the user. */
-  | { type: 'same'; seen: string; ignored?: string[] }
+  /** `unsettled`: a file is new or still being written, and counts from the next look on. */
+  | { type: 'same'; seen: string; ignored?: string[]; unsettled?: true }
   | { type: 'news'; seen: string; news: MonitorNews; ignored?: string[] }
   /** `retryAt`: the site or the provider asked to wait. `code`: `offline`, `blocked`, `limit`, `http-404`, … */
   | { type: 'failed'; code: string; reason: string; retryAt: number | null };
@@ -636,7 +674,8 @@ export interface PersonalApi {
   endedJobs(before?: string): { jobs: PersonalJob[]; hasMore: boolean };
   job(id: string): { job: PersonalJob; runs: PersonalRun[] };
   addJob(input: JobInput): Promise<PersonalJob>;
-  previewJob(input: JobInput): Promise<JobPreview>;
+  /** `jobId`: the job whose card or form asks. A target of the agent that nobody accepted yet gets no request. */
+  previewJob(input: JobInput, jobId?: string): Promise<JobPreview>;
   patchJob(id: string, patch: Partial<JobInput>): Promise<PersonalJob>;
   setJobState(id: string, state: 'on' | 'paused' | 'ended', until?: When): PersonalJob;
   /** `seen`: the `updatedAt` of the job as the user saw it. */
@@ -644,7 +683,7 @@ export interface PersonalApi {
   deleteJob(id: string): void;
   restoreJob(id: string): PersonalJob;
   runJob(id: string): PersonalRun;
-  run(id: string): Promise<{ run: PersonalRun; message: PersonalMessage | null } & Pick<ThreadPartBody, 'entries'>>;
+  run(id: string): Promise<PersonalRunBody>;
   stopRun(id: string): PersonalRun;
 
   notes(options: { kind?: NoteKind; query?: string; limit?: number; before?: string }): {

@@ -7,7 +7,7 @@
 import { needleList, redactText } from '../chat/redact.js';
 import { capChars, cleanText, oneLineField } from '../chat/web/normalize.js';
 import { readDeadline, type DayClock } from './day-words.js';
-import { PERSONAL_LIMITS, type PersonalSource } from './types.js';
+import { PERSONAL_LIMITS, type PersonalSource, type RunText } from './types.js';
 
 export const QUESTION_CHARS = 300;
 export const REASON_CHARS = 200;
@@ -27,6 +27,22 @@ export interface RunOutput {
   /** The model says that the job's end condition is true. */
   stop: boolean;
   reason: string;
+}
+
+/** What a run wrote, from its record. Null when it wrote nothing. */
+export function storedOutput(record: string | null): RunText | null {
+  if (record === null) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(record);
+  } catch {
+    return null;
+  }
+  if (typeof raw !== 'object' || raw === null) return null;
+  const { message, report, question } = raw as Record<string, unknown>;
+  const textOf = (value: unknown): string | null => (typeof value === 'string' && value !== '' ? value : null);
+  const text = { message: textOf(message) ?? '', report: textOf(report), question: textOf(question) };
+  return text.message === '' && text.report === null && text.question === null ? null : text;
 }
 
 export interface BriefOutput {

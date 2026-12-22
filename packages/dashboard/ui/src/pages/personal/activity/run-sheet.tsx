@@ -3,6 +3,7 @@ import { type ReactElement, useEffect, useLayoutEffect, useMemo, useRef } from '
 import { Placeholder } from '../../../components/arc-x/placeholder/placeholder';
 import { SourceCards } from '../../../components/arc-x/source-cards/source-cards';
 import { Drawer, DrawerContent, useDrawerItem } from '../../../components/arc/drawer/drawer';
+import { MessageWords } from '../../../components/personal/report-text';
 import { TranscriptStream } from '../../../components/transcript';
 import { fill } from '../../../lib/chat-strings';
 import { formatCount, formatDuration } from '../../../lib/format';
@@ -12,7 +13,7 @@ import type { RunDetail } from '../../../lib/personal/api';
 import { useRun } from '../../../lib/personal/lists';
 import { usePersonal } from '../../../lib/personal/state';
 import { useTimes } from '../../../lib/personal/times';
-import type { PersonalRun } from '../../../lib/personal/types';
+import type { PersonalRun, RunText } from '../../../lib/personal/types';
 import { shownEntry, wallOf } from '../../../lib/personal/wall-time';
 import { LoadProblem } from '../live-list';
 import { ACTIVITY } from './activity-strings';
@@ -37,7 +38,19 @@ function factsOf(run: PersonalRun): string {
   return facts.join(' · ');
 }
 
-function Steps({ run, entries }: Pick<RunDetail, 'run' | 'entries'>): ReactElement {
+/** What it wrote and told in no message: it was kept for the brief, or for this page alone. */
+function Wrote({ message, report, question }: RunText): ReactElement {
+  return (
+    <section className="grid min-w-0 gap-2" aria-label={WORDS.wrote}>
+      <h3 className="m-0 text-strong font-medium">{WORDS.wrote}</h3>
+      {message === '' ? null : <MessageWords text={message} />}
+      {report === null ? null : <MessageWords text={report} />}
+      {question === null ? null : <p className="text-strong font-medium">{question}</p>}
+    </section>
+  );
+}
+
+function Steps({ run, output, entries }: Pick<RunDetail, 'run' | 'output' | 'entries'>): ReactElement {
   const { zone } = useTimes();
   const facts = factsOf(run);
   const shown = useMemo(() => {
@@ -50,6 +63,7 @@ function Steps({ run, entries }: Pick<RunDetail, 'run' | 'entries'>): ReactEleme
         {run.why === '' ? null : <p className="text-body">{run.why}</p>}
         {facts === '' ? null : <p className="text-caption text-secondary tabular-nums">{facts}</p>}
       </div>
+      {output === null ? null : <Wrote {...output} />}
       <SourceCards sources={run.sources} />
       {entries.length === 0 ? (
         <p className="text-body text-secondary">{run.endedAt === null ? WORDS.notYet : WORDS.none}</p>
@@ -82,7 +96,7 @@ function SheetBody({ runId }: { runId: string }): ReactElement {
     reload();
   }, [step, reload]);
   if (live.data === null) {
-    if (live.error !== null) return <LoadProblem live={live} />;
+    if (live.error !== null) return <LoadProblem live={live} title={WORDS.failed} />;
     return (
       <div className="grid gap-3" role="status" aria-label={WORDS.loading}>
         <Placeholder width="60%" />
@@ -94,13 +108,15 @@ function SheetBody({ runId }: { runId: string }): ReactElement {
   }
   return (
     <>
-      <LoadProblem live={live} />
-      <Steps run={live.data.run} entries={live.data.entries} />
+      <LoadProblem live={live} title={WORDS.failed} />
+      <Steps {...live.data} />
     </>
   );
 }
 
-export type SheetRun = Pick<PersonalRun, 'id' | 'title' | 'state' | 'result' | 'createdAt' | 'startedAt'>;
+type Head = Pick<PersonalRun, 'title' | 'state' | 'result' | 'createdAt' | 'startedAt'>;
+/** `title` alone: the rest of the head comes with the run. */
+export type SheetRun = Pick<PersonalRun, 'id' | 'title'> & (Head | { state?: undefined });
 
 export interface RunSheetProps {
   /** Null: closed. The same object while it is open. */
@@ -111,6 +127,8 @@ export interface RunSheetProps {
 /** "What it did": one run step by step, read only. */
 export function RunSheet({ run, onClose }: RunSheetProps): ReactElement {
   const shown = useDrawerItem(run);
+  const read = useRun(shown?.id ?? null).data?.run;
+  const head: Head | null = read ?? (shown?.state === undefined ? null : shown);
   const times = useTimes();
   // The page opens the sheet, so the sheet has no button of its own to give the focus back to.
   const opener = useRef<HTMLElement | null>(null);
@@ -121,8 +139,10 @@ export function RunSheet({ run, onClose }: RunSheetProps): ReactElement {
     <Drawer open={run !== null} onOpenChange={(open) => (open ? undefined : onClose())}>
       {shown == null ? null : (
         <DrawerContent
-          title={shown.title}
-          description={`${resultOf(shown)} · ${times.moment(shown.startedAt ?? shown.createdAt)}`}
+          title={head?.title ?? shown.title}
+          description={
+            head === null ? undefined : `${resultOf(head)} · ${times.moment(head.startedAt ?? head.createdAt)}`
+          }
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             opener.current?.focus({ preventScroll: true });

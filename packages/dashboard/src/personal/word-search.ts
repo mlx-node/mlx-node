@@ -3,7 +3,7 @@
  * punctuation. Text that is written without spaces is compared by pairs of characters.
  */
 
-import { realWords } from './evidence.js';
+import { realWords } from './words.js';
 
 // ---- Words -------------------------------------------------------------------------------------------------------
 
@@ -75,13 +75,21 @@ interface Term {
   /** The start that a word of the same family has too: "allergi" of "allergies". */
   stem: string;
   solid: boolean;
+  /** The same word written another way: "nut" for "nuts", "muller" for "mueller". */
+  others?: readonly string[];
 }
 
 /** A question of a model can be a whole paragraph. */
 const MAX_TERMS = 16;
 
+/** `real`: the words that say what is asked. `rest`: words like "the" and "my", which only choose between two hits. */
+interface Terms {
+  real: Term[];
+  rest: Term[];
+}
+
 /** A user has a handful of notes at first, too few to tell from them alone that "the" is a common word. */
-function termsOf(query: string): Term[] {
+function termsOf(query: string): Terms {
   const all = new Map<string, Term>();
   const real = new Map<string, Term>();
   for (const typed of query.normalize('NFKC').match(WORDS) ?? []) {
@@ -89,12 +97,31 @@ function termsOf(query: string): Term[] {
     for (const part of solid ? pairsOf(typed) : [typed]) {
       const word = foldWords(part).trim();
       if (word === '') continue;
-      const term = { word, stem: solid ? word : stemOf(word), solid };
+      const term = { word, stem: solid ? word : stemOf(word), solid, others: solid ? [] : othersOf(part, word) };
       all.set(word, term);
       if (realWords(part).size > 0) real.set(word, term);
     }
   }
-  return [...(real.size > 0 ? real : all).values()].slice(0, MAX_TERMS);
+  if (real.size === 0) return { real: [...all.values()].slice(0, MAX_TERMS), rest: [] };
+  const rest = [...all.values()].filter((term) => !real.has(term.word));
+  return { real: [...real.values()].slice(0, MAX_TERMS), rest: rest.slice(0, MAX_TERMS) };
+}
+
+/** One thing for many of it, and the letters that German writes in two ways. */
+function othersOf(typed: string, word: string): string[] {
+  const umlauts = typed
+    .toLowerCase()
+    .replace(/[äöü]/g, (letter) => `${plain(letter)}e`)
+    .normalize('NFC');
+  const others = [...singularsOf(word), foldWords(umlauts).trim(), word.replace(/([aou])e/g, '$1')];
+  return [...new Set(others)].filter((other) => other !== word && other.length >= 3);
+}
+
+/** "nuts" → "nut", "boxes" → "box", "babies" → "baby", "Kinder" → "Kind". Too many are no harm: a text has to have it. */
+function singularsOf(word: string): string[] {
+  const cuts = ['s', 'es', 'e', 'en', 'er'].filter((end) => word.endsWith(end));
+  const shorter = cuts.map((end) => word.slice(0, -end.length));
+  return (word.endsWith('ies') ? [...shorter, `${word.slice(0, -3)}y`] : shorter).filter((other) => other.length >= 3);
 }
 
 function stemOf(word: string): string {
@@ -120,7 +147,8 @@ function strengthOf(words: string, term: Term): number {
     best = Math.max(best, term.solid ? SAME_WORD : fitAt(words, term.word, at));
     return best === SAME_WORD;
   });
-  return best;
+  if (best >= SAME_FAMILY || term.others === undefined) return best;
+  return term.others.some((other) => words.includes(` ${other} `)) ? SAME_FAMILY : best;
 }
 
 function fitAt(words: string, word: string, at: number): number {
@@ -130,6 +158,9 @@ function fitAt(words: string, word: string, at: number): number {
   return word.length > 3 || rest === 1 ? LONGER_WORD : CHANCE;
 }
 
+/** The part of its weight that a word like "my" has. */
+const SMALL_WORD = 0.1;
+
 /** What is far below the best text shares only words like "the" with the query. */
 const WORTH = 0.3;
 
@@ -138,18 +169,21 @@ const WORTH = 0.3;
  * newer one wins. A rare word counts more than one that is in most texts.
  */
 export function rankTexts(query: string, texts: readonly string[], max: number): number[] {
-  const terms = termsOf(query);
-  if (terms.length === 0 || texts.length === 0) return [];
+  const { real, rest } = termsOf(query);
+  if (real.length === 0 || texts.length === 0) return [];
   const scores = new Float64Array(texts.length);
-  for (const term of terms) {
+  const add = (term: Term, share: number, isAsked: (i: number) => boolean): void => {
     const found: Array<[number, number]> = [];
     texts.forEach((words, i) => {
-      const strength = strengthOf(words, term);
+      const strength = isAsked(i) ? strengthOf(words, term) : 0;
       if (strength > 0) found.push([i, strength]);
     });
-    const weight = Math.log(1 + texts.length / Math.max(1, found.length));
+    const weight = share * Math.log(1 + texts.length / Math.max(1, found.length));
     for (const [i, strength] of found) scores[i] += weight * strength;
-  }
+  };
+  for (const term of real) add(term, 1, () => true);
+  const hit = scores.map((score) => (score > 0 ? 1 : 0));
+  for (const term of rest) add(term, SMALL_WORD, (i) => hit[i] === 1);
   const mean = texts.reduce((sum, words) => sum + words.length, 0) / texts.length;
   const hits: Array<{ i: number; score: number }> = [];
   let best = 0;
@@ -215,14 +249,25 @@ const TELLING_WORDS = 3;
 export function gistOf(text: string): Gist | null {
   const terms = [...realWords(text)].map((part): Term => {
     const word = foldWords(part).trim();
-    return { word, stem: word, solid: isSolid(word) };
+    return { word, stem: word, solid: isSolid(word), others: singularsOf(word) };
   });
   return terms.length === 0 ? null : { terms, telling: terms.length >= TELLING_WORDS };
 }
 
-/** `words` are folded. "cat" is in "cats" and not in "category". */
+/** `words` are folded. "cat" is in "cats", and "nuts" in "nut allergy", but not "cat" in "category". */
 export function holdsGist(words: string, gist: Gist): boolean {
-  return gist.terms.every((term) => strengthOf(words, term) >= SAME_FAMILY);
+  return gist.terms.every((term) => strengthOf(words, term) >= SAME_FAMILY || isInside(words, term));
+}
+
+/** From so many letters on a word is hardly inside another one by chance, or at its start. */
+const LONG_WORD = 6;
+const SHORT_WORD = 4;
+
+/** German joins words: "Nussallergie" has "Nüsse" and "allergisch" in it. */
+function isInside(words: string, term: Term): boolean {
+  if (term.solid) return false;
+  if (term.word.length >= LONG_WORD && words.includes(term.word)) return true;
+  return singularsOf(term.word).some((word) => word.length >= SHORT_WORD && words.includes(` ${word}`));
 }
 
 /** At least one word of the same family: "your nut allergy" touches "Allergic to nuts". */

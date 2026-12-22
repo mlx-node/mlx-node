@@ -12,6 +12,7 @@ export function personalState(more: Partial<PersonalState> = {}): PersonalState 
     isSetUp: true,
     problem: null,
     agentName: 'Ada',
+    zone: 'Europe/Berlin',
     isPaused: false,
     pausedUntil: null,
     conversationId: null,

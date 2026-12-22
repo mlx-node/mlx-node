@@ -108,6 +108,7 @@ import {
 import { personalCallOf } from '../lib/personal/tools';
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
+import { leaveEnd } from '../lib/stick-to-bottom';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
 import {
   conversationHosts,
@@ -2481,11 +2482,12 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     if (jumpTarget === null) return;
     const box = entryBox(document.querySelector(`[data-entry-at="${String(jumpTarget.at)}"]`));
     if (box === null) return;
+    leaveEnd(root);
     box.scrollIntoView({ block: 'center', behavior: staticMotion ? 'auto' : 'smooth' });
     box.setAttribute('data-entry-flash', '');
     const timer = setTimeout(() => box.removeAttribute('data-entry-flash'), ENTRY_FLASH_MS);
     return () => clearTimeout(timer);
-  }, [jumpTarget, staticMotion]);
+  }, [root, jumpTarget, staticMotion]);
   const jumpRef = props.jumpRef;
   useLayoutEffect(() => {
     if (jumpRef === undefined) return;

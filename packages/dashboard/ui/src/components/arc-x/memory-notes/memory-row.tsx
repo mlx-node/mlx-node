@@ -15,7 +15,7 @@ import {
 } from 'react';
 import { Link } from 'react-router-dom';
 
-import { formatClock, formatDayLong } from '../../../lib/format';
+import { dayWords, momentWords } from '../../../lib/personal/moment-words';
 import { splitWhitespace } from '../../../lib/text-scan';
 import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
@@ -24,7 +24,7 @@ import { Tooltip } from '../../arc/tooltip/tooltip';
 import { CompactField } from '../compact-field/compact-field';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './memory-notes.module.css';
-import { AutoHeight, Facts, failureText, Matched, noteDay, presence } from './memory-parts';
+import { AutoHeight, Facts, failureText, Matched, presence } from './memory-parts';
 import { MEMORY, type MemoryAuthor, type MemoryKind } from './memory-words';
 
 export interface MemoryNote<K extends string = string> {
@@ -35,7 +35,9 @@ export interface MemoryNote<K extends string = string> {
   quote: string | null;
   /** The address of the place that has the words of the quote. Absent: the quote is plain text. */
   quoteTo?: string | null;
+  /** Who changed it last. */
   by: MemoryAuthor;
+  createdAt: number;
   updatedAt: number;
   /** The end of the last day a plan matters. */
   expiresAt: number | null;
@@ -49,7 +51,15 @@ export interface MemoryEdit<K extends string = string> {
   kind: K;
 }
 
-export interface MemoryRowProps<K extends string = string> {
+/** Whose notes these are, and where its days begin. */
+export interface MemoryOwner {
+  /** The name of the agent that uses the notes. Default "The agent". */
+  agent?: string;
+  /** Default the zone of this window. */
+  zone?: string;
+}
+
+export interface MemoryRowProps<K extends string = string> extends MemoryOwner {
   note: MemoryNote<K>;
   kinds: readonly MemoryKind<K>[];
   /** Words to mark in the text and the quote. */
@@ -66,6 +76,10 @@ export interface MemoryRowProps<K extends string = string> {
   /** Characters a note may have. Default 400. */
   maxLength?: number;
   onEditingChange: (editing: boolean) => void;
+  /** What the editor starts with, when its note was open before: words that were typed and not saved. */
+  draftOf?: () => MemoryEdit<K> | null;
+  /** Each change in the editor. */
+  onDraft?: (draft: MemoryEdit<K>) => void;
   /** A rejection shows its message in place and keeps the editor open. */
   onSave: (edit: MemoryEdit<K>) => Promise<void>;
   /** Omit to show no pin. */
@@ -172,12 +186,12 @@ function Face({ still, children }: { still: boolean; children: ReactNode }): Rea
 }
 
 function View<K extends string>(props: MemoryRowProps<K>): ReactElement {
-  const { note, onPin } = props;
+  const { note, onPin, agent = MEMORY.agent } = props;
   const pins = onPin !== undefined && props.kinds.find((kind) => kind.id === note.kind)?.pin !== false;
   return (
     <div className={styles.row} data-landing={props.landing === true ? '' : undefined}>
       {props.flash === undefined ? null : <span key={props.flash} className={styles.flash} aria-hidden="true" />}
-      <MemoryFace note={note} words={props.words} />
+      <MemoryFace note={note} words={props.words} agent={agent} zone={props.zone} />
       <div className={styles.rowActions}>
         <Tooltip content={MEMORY.editTip}>
           <button
@@ -202,7 +216,7 @@ function View<K extends string>(props: MemoryRowProps<K>): ReactElement {
           </button>
         </Tooltip>
         {pins ? (
-          <Tooltip content={note.pinned ? MEMORY.pinnedTip : MEMORY.pinTip}>
+          <Tooltip content={note.pinned ? MEMORY.pinnedTip(agent) : MEMORY.pinTip}>
             <button
               type="button"
               className={styles.iconButton}
@@ -220,33 +234,40 @@ function View<K extends string>(props: MemoryRowProps<K>): ReactElement {
   );
 }
 
+function authorWords({ by, createdAt, updatedAt }: MemoryNote): string {
+  return by === 'person' && updatedAt > createdAt ? MEMORY.changedByPerson : MEMORY.by[by];
+}
+
 /** The words of a note. The copy that flies in draws the same face, so it lands exactly on the row. */
 export function MemoryFace<K extends string>({
   note,
   words = [],
-}: {
+  agent = MEMORY.agent,
+  zone,
+}: MemoryOwner & {
   note: MemoryNote<K>;
   words?: readonly string[];
 }): ReactElement {
+  const now = Date.now();
   const facts: ReactNode[] = [
-    MEMORY.by[note.by],
+    authorWords(note),
     <time
       key="day"
       dateTime={new Date(note.updatedAt).toISOString()}
-      title={`${formatDayLong(note.updatedAt)}, ${formatClock(note.updatedAt)}`}
+      title={momentWords(note.updatedAt, now, zone)}
     >
-      {noteDay(note.updatedAt)}
+      {dayWords(note.updatedAt, now, zone)}
     </time>,
   ];
-  if (note.expiresAt !== null) facts.push(MEMORY.until(noteDay(note.expiresAt)));
+  if (note.expiresAt !== null) facts.push(MEMORY.until(dayWords(note.expiresAt, now, zone)));
   // One with the last fact, so it never stands alone on a line.
   if (note.inPrompt)
     facts.push(
       <Fragment key="last">
         {facts.pop()}
-        <span className={styles.inPrompt} title={MEMORY.inPrompt}>
+        <span className={styles.inPrompt} title={MEMORY.inPrompt(agent)}>
           <MessageCircle size={12} strokeWidth={2} aria-hidden="true" />
-          <span className={styles.srOnly}>, {MEMORY.inPrompt}</span>
+          <span className={styles.srOnly}>, {MEMORY.inPrompt(agent)}</span>
         </span>
       </Fragment>,
     );
@@ -284,9 +305,12 @@ function Editor<K extends string>({
   maxLength = NOTE_MAX,
   onSave,
   onEditingChange,
+  draftOf,
+  onDraft,
 }: MemoryRowProps<K>): ReactElement {
-  const [draft, setDraft] = useState(note.text);
-  const [kind, setKind] = useState<K>(note.kind);
+  const [start] = useState<MemoryEdit<K>>(() => draftOf?.() ?? note);
+  const [draft, setDraft] = useState(start.text);
+  const [kind, setKind] = useState<K>(start.kind);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const field = useRef<HTMLTextAreaElement>(null);
@@ -361,6 +385,7 @@ function Editor<K extends string>({
         onChange={(event) => {
           setDraft(event.target.value);
           setError('');
+          onDraft?.({ text: event.target.value, kind });
         }}
         onKeyDown={onKeyDown}
       />
@@ -372,7 +397,10 @@ function Editor<K extends string>({
             value={kind}
             disabled={saving}
             menuWidth="content"
-            onValueChange={(next) => setKind(next as K)}
+            onValueChange={(next) => {
+              setKind(next as K);
+              onDraft?.({ text: draft, kind: next as K });
+            }}
           />
         </CompactField>
         <p id={hintId} className={styles.editorHint} data-error={problem === '' ? undefined : ''} aria-live="polite">

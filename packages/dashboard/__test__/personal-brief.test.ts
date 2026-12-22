@@ -183,8 +183,11 @@ describe('its time', () => {
     expect(theBrief(parts)).toBeNull();
     await parts.host.last.end({ value: told('Three new papers.', { question: 'Read them?' }) });
     await parts.after(20_000);
-    expect(theBrief(parts)?.points).toMatchObject([{ text: 'Papers: Three new papers. Read them?', jobId: 'j_1' }]);
-    expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({ result: 'brief' });
+    // The question waits in a message of its own, which wakes nobody, and the brief names it once.
+    expect(parts.store.message('m_1')).toMatchObject({ kind: 'routine', question: 'Read them?', notifyAt: null });
+    expect(theBrief(parts)?.points).toMatchObject([{ text: 'Papers: Read them?', jobId: 'j_1', runId: 'r_1' }]);
+    expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({ result: 'told', messageId: 'm_1' });
+    expect(parts.store.briefItems()).toEqual([]);
 
     const slow = await setup((store) => store.addJob(newJob({ delivery: 'brief', nextAt: NINE, reads: 'nothing' })));
     await slow.at(NINE);
@@ -222,5 +225,86 @@ describe('its time', () => {
     paused.isPaused = true;
     await paused.at(NINE);
     expect(theBrief(paused)).toBeNull();
+  });
+});
+
+describe('beside other work', () => {
+  const task = newJob({ kind: 'task', title: 'Compare', reads: 'nothing', plan: { type: 'once', at: START } });
+
+  test('a task that waits for the engine does not hold it up: the app can write a short one alone', async () => {
+    const parts = await setup((store) => store.addJob(reminder('Call the school', at('2026-12-22T15:00'))));
+    parts.gate.now = { free: false, why: 'engine-off' };
+    parts.store.addJob(task);
+    await parts.at(NINE);
+    expect(theBrief(parts)?.points).toMatchObject([{ text: 'Reminder: Call the school' }]);
+    // The task still waits, and says why.
+    expect(parts.store.openRuns()).toMatchObject([{ kind: 'task', state: 'waiting' }]);
+    expect(parts.runner.waiting()).toEqual({ count: 1, why: 'engine-off' });
+  });
+
+  test('behind a task a long one waits a quarter of an hour for a busy engine, and one that is too old goes', async () => {
+    const parts = await setup(four);
+    parts.gate.now = { free: false, why: 'busy' };
+    parts.store.addJob(task);
+    await parts.at(NINE);
+    expect(theBrief(parts)).toBeNull();
+    await parts.after(15 * MINUTE);
+    expect(theBrief(parts)?.points).toHaveLength(3);
+
+    const late = await setup(four);
+    late.gate.now = { free: false, why: 'busy' };
+    late.store.addJob(task);
+    await late.at(NINE);
+    await late.after(5 * HOUR);
+    expect(theBrief(late)).toBeNull();
+    expect(late.store.openRuns()).toMatchObject([{ kind: 'task' }]);
+  });
+});
+
+describe('what a run kept for it', () => {
+  const kept = (store: PersonalStore): void => {
+    store.addJob(newJob({ delivery: 'brief', reads: 'nothing', nextAt: START, stopWhen: 'the tickets are on sale' }));
+  };
+
+  test('its line names the run, which has the whole text', async () => {
+    const parts = await setup(kept);
+    await parts.host.last.end({ value: told('Your week had three open things.', { report: '# All three' }) });
+    // The result says already that it was kept.
+    expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({ result: 'brief', why: 'It fits.', messageId: null });
+    await parts.at(NINE);
+    expect(theBrief(parts)?.points).toMatchObject([
+      { text: 'Papers: Your week had three open things.', jobId: 'j_1', runId: 'r_1' },
+    ]);
+    expect(parts.store.runOutput('r_1')).toContain('# All three');
+  });
+
+  test('the end of a job is a message in full, and the brief says it first', async () => {
+    const parts = await setup(kept);
+    const long = 'They are on sale now. '.repeat(18).trim();
+    await parts.host.last.end({ value: told(long, { stop: true }) });
+    expect(parts.store.message('m_1')).toMatchObject({
+      text: `${long}\n\nThis is what you waited for, so it stops now.`,
+      notifyAt: null,
+      jobEnded: true,
+    });
+    expect(parts.notices.told).toEqual([]);
+    await parts.at(NINE);
+    expect(theBrief(parts)?.points[0]?.text).toMatch(/^Papers: It has ended\. They are on sale now\./);
+    expect(parts.store.briefItems()).toEqual([]);
+  });
+
+  test('comes as one silent message when the user turns the brief off', async () => {
+    const parts = await setup(kept);
+    await parts.host.last.end({ value: told('They are on sale soon.') });
+    parts.settings.brief = { ...brief, on: false };
+    await parts.after(20_000);
+    await parts.after(20_000);
+    expect(parts.store.messages({ limit: 9 })).toMatchObject([{ title: 'Kept for the brief', notifyAt: null }]);
+    expect(theBrief(parts)).toMatchObject({
+      text: 'The brief is off. This was kept for it.',
+      points: [{ text: 'Papers: They are on sale soon.', jobId: 'j_1', runId: 'r_1' }],
+    });
+    expect(parts.notices.told).toEqual([]);
+    expect(parts.store.briefItems()).toEqual([]);
   });
 });

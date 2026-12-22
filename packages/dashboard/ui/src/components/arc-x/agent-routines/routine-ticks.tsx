@@ -12,12 +12,13 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
 
+import { dayWords } from '../../../lib/personal/moment-words';
 import { motionTokens } from '../../arc/motion-tokens';
 import { Tooltip } from '../../arc/tooltip/tooltip';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './agent-routines.module.css';
 import type { RoutineResult, RoutineTick } from './routine-types';
-import { pastDay, pastText, ROUTINES } from './routine-words';
+import { pastText, ROUTINES } from './routine-words';
 
 export const TICK_COUNT = 14;
 const TICK = 4;
@@ -49,7 +50,7 @@ function summaryOf(title: string, shown: readonly RoutineTick[], unit: 'run' | '
     .map(([result, count]) => `${count} ${wordOf(result, unit).toLowerCase()}`);
   const live = shown.filter((tick) => tick.result === null).length;
   if (live > 0) parts.push(`${live} ${ROUTINES.live.toLowerCase()}`);
-  return ROUTINES.ticks(title, shown.length, unit, parts.join(', '));
+  return ROUTINES.ticks(title, shown.length, unit === 'day' ? 'day' : 'time', parts.join(', '));
 }
 
 export interface RunTicksProps {
@@ -116,7 +117,7 @@ export function RunTicks({ title, ticks, now, unit, whyOf }: RunTicksProps): Rea
           const key = tick.result ?? 'live';
           const Icon = RESULT_ICONS[key];
           const word = tick.result === null ? ROUTINES.live : wordOf(tick.result, unit);
-          const time = unit === 'day' ? pastDay(tick.at, now) : pastText(tick.at, now);
+          const time = unit === 'day' ? dayWords(tick.at, now) : pastText(tick.at, now);
           const why = whyOf?.(tick.id) ?? '';
           return (
             <motion.span

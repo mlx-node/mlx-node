@@ -16,6 +16,10 @@ export const HANDOVER_QUIET_MS = 480_000;
 /** Less than this is short enough to stand in the next session as it is. */
 export const HANDOVER_NEW_TOKENS = 1_500;
 
+/** What was open stays known over short days without a note of their own, but not for ever. */
+const GOES_ON_MS = 7 * 86_400_000;
+const SESSIONS_MAX = 100;
+
 /** A note that found nothing worth a line, as `<session>:<seq>`: null in the store also means that Forget took it. */
 const EMPTY = 'handover.empty';
 const ROWS_MAX = 400;
@@ -29,12 +33,25 @@ const LINES_MAX = 8;
 const LINE_CHARS = 200;
 
 export interface HandoverDeps {
-  store: Pick<PersonalStore, 'currentSession' | 'session' | 'said' | 'setHandover' | 'meta' | 'setMeta'>;
+  store: Pick<PersonalStore, 'currentSession' | 'session' | 'sessions' | 'said' | 'setHandover' | 'meta' | 'setMeta'>;
   asker: Asker;
   /** A turn of the thread runs or a message waits. */
   busy: () => boolean;
   zone: () => string;
   now: () => number;
+}
+
+type OldNote = SessionRow & { handover: string };
+
+/**
+ * The session whose note stands after `session`: its own, or the newest one of the days before it when it was too short
+ * for a note. Null also when the model read them all and found nothing to keep.
+ */
+export function noteAfter(store: Pick<PersonalStore, 'sessions'>, session: SessionRow, now: number): OldNote | null {
+  const read = [session, ...store.sessions(SESSIONS_MAX, session.sessionId)].find((row) => (row.handoverSeq ?? 0) > 0);
+  if (read === undefined || read.handover === null) return null;
+  const isRecent = read === session || now - read.lastAt < GOES_ON_MS;
+  return isRecent ? { ...read, handover: read.handover } : null;
 }
 
 export class Handover {
@@ -76,23 +93,30 @@ export class Handover {
       if (session === null) return end;
       const rows = this.unread(session);
       if (!this.isEnough(rows)) return end;
+      const old = this.oldNote(session);
       let shown: SaidRow[] = [];
       const answer = await askWithLess(this.deps.asker, (share) => {
         shown = fitting(rows, ROWS_TOKENS * share);
-        return this.question(session, shown, signal);
+        return this.question(old, shown, signal);
       });
+      const isAsRead = this.oldNote(session)?.handover === old?.handover && this.isAsRead(session, shown);
       const upTo = shown[shown.length - 1].seq;
       if (!answer.ok) {
         if (this.again.failed(this.aboutOf(session), answer.why, this.deps.now()) === 'later') return 'later';
         // The model cannot read this part. The note before it stays, and the next part goes on after it.
-        if (this.isAsRead(session, shown)) this.save(session.sessionId, session.handover, upTo);
+        if (isAsRead) this.save(session.sessionId, old?.handover ?? null, upTo);
         return end;
       }
-      if (!this.isAsRead(session, shown)) return end;
+      if (!isAsRead) return end;
       this.save(session.sessionId, handoverText(answer.value), upTo);
       end = 'done';
     }
     return end;
+  }
+
+  /** The first note of a session goes on from the one before it. */
+  private oldNote(session: SessionRow): OldNote | null {
+    return noteAfter(this.deps.store, session, this.deps.now());
   }
 
   /** The place the next question starts at: moves with a note that was written and with one that Forget took. */
@@ -141,7 +165,7 @@ export class Handover {
   }
 
   private question(
-    session: SessionRow,
+    old: OldNote | null,
     rows: readonly SaidRow[],
     signal: AbortSignal | undefined,
   ): AskInput<HandoverLists> {
@@ -151,8 +175,8 @@ export class Handover {
       system: HANDOVER_SYSTEM,
       user: [
         `Today is ${dayLabel(dateIn(this.deps.now(), zone))}.`,
-        '<old_note>',
-        session.handover === null ? 'none' : defused(session.handover),
+        old === null ? '<old_note>' : `<old_note from="${dayLabel(dateIn(old.lastAt, zone))}">`,
+        old === null ? 'none' : defused(old.handover),
         '</old_note>',
         '<messages>',
         ...rows.map((row) => messageLine(row, zone)),

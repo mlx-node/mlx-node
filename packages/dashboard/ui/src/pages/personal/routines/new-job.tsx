@@ -4,6 +4,9 @@ import { type ReactElement, type RefObject, useState } from 'react';
 import { Menu, MenuItem, MenuSeparator } from '../../../components/arc-x/menu/menu';
 import { StarterPrompts } from '../../../components/arc-x/starter-prompts/starter-prompts';
 import { Button } from '../../../components/arc/button/button';
+import { fill } from '../../../lib/chat-strings';
+import { PERSONAL } from '../../../lib/personal/personal-strings';
+import { usePersonalValue } from '../../../lib/personal/state';
 import { JOB_KINDS, type JobKind } from '../../../lib/personal/types';
 import { ROUTINES_PAGE } from './routines-strings';
 import { type TemplateId, TEMPLATES } from './templates';
@@ -52,12 +55,13 @@ export function NewMenu(props: {
 
 /** The page before the first job: the templates as cards. */
 export function FirstJobs({ onPick }: { onPick: (template: TemplateId) => void }): ReactElement {
+  const agent = usePersonalValue((state) => state?.agentName ?? PERSONAL.title);
   const kinds: readonly JobKind[] = JOB_KINDS.filter((kind) => TEMPLATES.some((template) => template.kind === kind));
   return (
     <div className="grid justify-items-center">
       <StarterPrompts
         title={WORDS.empty.title}
-        description={WORDS.empty.description}
+        description={fill(WORDS.empty.description, { agent })}
         groups={kinds.map((kind) => ({ id: kind, label: WORDS.filters[kind] }))}
         prompts={TEMPLATES.map(({ id, kind, label, note }) => ({
           id,

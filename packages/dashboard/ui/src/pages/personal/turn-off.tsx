@@ -47,12 +47,13 @@ export interface TurnOffProps {
 export function TurnOff({ open, onOpenChange, returnFocus }: TurnOffProps): ReactElement {
   const jobs = useJobs();
   const settings = useSettings();
+  const hasProblem = usePersonalValue((state) => state !== null && state.problem !== null);
   const isRunning = usePersonalValue(
     (state) => state !== null && (state.now.running !== null || state.now.turn !== null),
   );
   const remote = useRemoteSnapshot();
   const kept = remote?.isRemoteSession === true ? fill(words.keptThere, { host: activeHostName(remote) }) : words.kept;
-  const stops = whatStops(jobs.data, settings.data?.brief.on === true);
+  const stops = hasProblem ? words.laterToo : whatStops(jobs.data, settings.data?.brief.on === true);
   return (
     <ConfirmDialog
       open={open}

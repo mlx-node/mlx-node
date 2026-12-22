@@ -238,9 +238,9 @@ export async function personalApp(options: PersonalAppOptions): Promise<Personal
       await atWork();
     },
   };
-  /** The work begins when the provider settings are read. */
+  /** The work begins when the provider settings are read. The keeper has its beat before, from the opening of the store. */
   const atWork = async (): Promise<void> => {
-    await until(() => beats.size > 0);
+    await until(() => beats.size > 1);
     await settle();
   };
   options.prepare?.(app.paths);

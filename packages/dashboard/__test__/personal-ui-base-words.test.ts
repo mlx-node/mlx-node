@@ -45,25 +45,27 @@ describe('times in words', () => {
     expect(words.ahead(NOW)).toBe('now');
     expect(words.ahead(NOW + 20_000)).toBe('in 1 minute');
     expect(words.ahead(NOW + 20 * MINUTE)).toBe('in 20 minutes');
-    expect(words.ahead(NOW + 5 * HOUR)).toBe('today 13:14');
-    expect(words.ahead(NOW + DAY)).toBe('tomorrow 08:14');
-    expect(words.ahead(NOW + 3 * DAY)).toBe('Friday 08:14');
-    expect(words.ahead(NOW + 7 * DAY)).toBe('29 December 08:14');
-    expect(words.ahead(NOW + 11 * DAY)).toBe('2 January 2027 08:14');
+    expect(words.ahead(NOW + 5 * HOUR)).toBe('today at 13:14');
+    expect(words.ahead(NOW + DAY)).toBe('tomorrow at 08:14');
+    expect(words.ahead(NOW + 3 * DAY)).toBe('Friday at 08:14');
+    expect(words.ahead(NOW + 7 * DAY)).toBe('Tue, Dec 29 at 08:14');
+    expect(words.ahead(NOW + 11 * DAY)).toBe('Sat, Jan 2, 2027 at 08:14');
   });
 
   it('does not call an evening of yesterday "hours ago"', () => {
     expect(words.ago(NOW - 30_000)).toBe('just now');
     expect(words.ago(NOW - 4 * MINUTE)).toBe('4 minutes ago');
     expect(words.ago(NOW - 3 * HOUR)).toBe('3 hours ago');
-    expect(words.ago(NOW - 10 * HOUR)).toBe('yesterday 22:14');
+    expect(words.ago(NOW - 10 * HOUR)).toBe('yesterday at 22:14');
   });
 
   it('takes the day from the zone of the settings, not of the computer', () => {
     const late = Date.UTC(2026, 11, 22, 23, 30);
     expect(timeWords(late, ZONE).dayLine(late - HOUR)).toBe('Yesterday');
     expect(timeWords(late, 'UTC').dayLine(late - HOUR)).toBe('Today');
-    expect(words.local('2026-12-25T17:00')).toBe('Friday 17:00');
+    expect(words.dayLine(NOW - 3 * DAY)).toBe('Saturday');
+    expect(words.dayLine(NOW - 10 * DAY)).toBe('Sat, Dec 12');
+    expect(words.local('2026-12-25T17:00')).toBe('Friday at 17:00');
   });
 });
 
@@ -85,7 +87,7 @@ describe('a tool row', () => {
 
   it('says the same for a call through use_tool, one with its input as text, and one by name', () => {
     const tool_name = 'mlx_personal__reminder_set';
-    const wanted = 'Reminder set for Friday 17:00';
+    const wanted = 'Reminder set for Friday at 17:00';
     expect(row({ input: JSON.stringify({ tool_name, tool_input: { time: '17:00' } }), output: reminder })).toBe(wanted);
     expect(row({ input: JSON.stringify({ tool_name, tool_input: '{"time":"17:00"}' }), output: reminder })).toBe(
       wanted,

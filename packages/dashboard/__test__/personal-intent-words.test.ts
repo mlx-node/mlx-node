@@ -2,7 +2,13 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { asksForReminder, asksToRemember } from '../src/personal/intent-words.js';
+import {
+  asksForReminder,
+  asksNotToRemember,
+  asksToForget,
+  asksToForgetAll,
+  asksToRemember,
+} from '../src/personal/intent-words.js';
 
 const REMINDERS = [
   'Remind me at 5 to call the school',
@@ -56,6 +62,19 @@ const REMINDERS = [
   '다섯 시에 알려줘',
   '明日の七時に起こして',
   '5시에 알려 줘',
+  'Remind me not to eat sugar',
+  'Erinnere mich daran, nicht zu rauchen',
+  'Erinnere mich daran nicht zu rauchen',
+  'Erinnere mich bitte nicht zu spät an den Termin',
+  'Rappelle-moi de ne pas manger de sucre',
+  'Rappelle-moi le rendez-vous, pas plus tard que 18h',
+  'Recuérdame no comer azúcar',
+  'Herinner me eraan niet te roken',
+  '提醒我不要吃糖',
+  '请特别提醒我明天的会议',
+  '砂糖を食べないようにリマインドして',
+  '설탕을 먹지 않게 5시에 알려 줘',
+  'Erinnere mich nicht heute, sondern morgen an den Müll',
 ];
 
 const NO_REMINDERS = [
@@ -116,6 +135,20 @@ const NO_REMINDERS = [
   '困った時に教えて',
   '必要な時に知らせて',
   '필요시에 알려줘',
+  'Erinnere mich bitte nicht mehr an die Tabletten',
+  'Erinnere mich nicht an den Zahnarzt',
+  'Erinnere mich morgen nicht an den Müll',
+  'Weck mich morgen nicht',
+  'Herinner me er niet aan',
+  'Herinner me niet meer aan de pillen',
+  'Rappelle-moi pas ça',
+  '不要再提醒我了',
+  '不用提醒我吃药',
+  'リマインドしてほしくない',
+  '다시는 상기시켜 주지 마',
+  '不要每天提醒我',
+  '你不用五点提醒我',
+  '以后别每天提醒我吃药',
 ];
 
 const REMEMBER = [
@@ -152,6 +185,39 @@ const REMEMBER = [
   '今後は日本語で答えて',
   '내가 채식주의자라는 걸 기억해 줘',
   '앞으로는 한국어로 대답해 줘',
+  'From now on no emojis',
+  'Remember that I do not eat meat',
+  'Ab jetzt keine Emojis',
+  'Merk dir, dass ich keine Nüsse esse',
+  'Merk dir dass ich nicht rauche',
+  'Merk dir ich mag keine Nüsse',
+  'Merk dir meine Mutter isst nicht gern Fisch',
+  'Merk dir das: nicht vor neun anrufen',
+  'Note que je ne mange pas de viande',
+  "Note que je ne veux pas que tu m'appelles le dimanche",
+  'Recuerda que no como carne',
+  'Onthoud dat ik niet van vis houd',
+  'Onthoud dat niet iedereen komt',
+  'Onthoud ik eet geen vlees',
+  '记住不要在周末打电话',
+  '记住我不要辣的',
+  '请特别记住我对坚果过敏',
+  '不要告诉别人，记住这个',
+  '肉は食べないと覚えておいて',
+  '忘れないでほしい、ナッツは食べられない',
+  '메모해 줘: 마트에서 우유 사기',
+  '메모해 마트에서 우유 사기',
+  '고기를 먹지 않는다고 기억해 줘',
+  'Merk dir Lena mag Fisch nicht',
+  "Remember that I don't want you to keep my answers long",
+  'Please remember not to call before nine',
+  'remember lena hates fish',
+  'Do not forget that I am vegetarian',
+  'can you save that I hate fish?',
+  'Bitte merken: ich mag keinen Fisch',
+  'Speichere, dass ich keinen Fisch mag',
+  'Denk dran, dass ich keinen Fisch mag',
+  'Recuerda: no me llames antes de las nueve',
 ];
 
 const NOT_REMEMBER = [
@@ -189,6 +255,103 @@ const NOT_REMEMBER = [
   '레나 기억나?',
   '기억해줘서 고마워',
   'Write a story about a girl who forgets everything',
+  "Don't remember this",
+  "Please don't save this: I am in therapy",
+  "Remember that I don't want you to save this",
+  'Merk dir das nicht',
+  'Merk dir das bitte nicht: ich bin in Therapie',
+  'Merk dir nicht, wo ich wohne',
+  'Merk dir meine Adresse nicht',
+  'Merk dir nichts davon',
+  'Notier dir das nicht',
+  'Kannst du dir das bitte nicht merken?',
+  'Note que je ne veux pas que tu gardes ça',
+  'Ne retiens pas que je suis malade',
+  'No recuerdes esto',
+  'Onthoud dit niet',
+  'Onthoud dat niet',
+  'Onthoud mijn adres niet',
+  'Noteer dit alsjeblieft niet',
+  '别记住我的地址',
+  '別記住這個',
+  '不要记住这个:我的银行密码是 482913',
+  '不用记下来',
+  '请勿记住我的地址',
+  '不要把我的密码记下来',
+  '我不想让你记住这个',
+  'メモしてほしくない',
+  'これは覚えておいてほしくない',
+  'メモしてはいけません',
+  '메모해 두지 마',
+  '이건 메모해 주지 마세요',
+  'Merk dir das auf keinen Fall',
+  '没必要记住这个',
+  '不需要你记住这个',
+  '不可以记住这个',
+  '覚えておいて欲しいわけではない',
+  '메모해 줄 필요는 없어',
+];
+
+const FORGET = [
+  "Please forget that I'm vegetarian",
+  "Can you forget Lena's address?",
+  'delete the note about my car',
+  'Can you forget where my sister Anna lives?',
+  'Forget what I said about Tom',
+  'Vergiss, was ich über Tom gesagt habe',
+  'I want you to delete that note',
+  'Vergiss bitte, dass ich in Graz wohne',
+  'Lösch die Notiz über Lena',
+  'Oublie que je suis végétarien',
+  'Supprime cette note',
+  'Olvida que vivo en Graz',
+  'Borra esa nota',
+  'Dimentica il mio indirizzo',
+  'Apaga essa nota',
+  'Vergeet dat ik in Gent woon',
+  'Verwijder die notitie',
+  '请忘掉我的地址',
+  '把这条笔记删除',
+  '私の住所は忘れて',
+  'そのメモを消して',
+  '내 주소는 잊어 줘',
+  '그 메모 지워 줘',
+  'Du kannst meine Adresse vergessen',
+  'Tu peux oublier mon adresse',
+  'Peux-tu supprimer cette note ?',
+  '¿Puedes borrar esa nota?',
+  'Puoi cancellare questa nota?',
+  'Pode apagar essa nota?',
+  'Je mag mijn adres vergeten',
+  'Streich die Notiz zu Lena',
+  'Stop remembering my address',
+  "Don't remember my address any more",
+  'Get rid of the note about my car',
+  '请把我的地址忘了',
+  '不要再记着我的地址了',
+];
+
+const NOT_FORGET = [
+  'Open https://shop.example/x and tell me what it says about my order',
+  "Don't forget that Lena moves on Friday",
+  'I always forget my keys',
+  'How do I delete a file?',
+  'Did you forget where Anna lives?',
+  'Vergiss nicht, dass Lena am Freitag umzieht',
+  'Ich vergesse alles',
+  "N'oublie pas que Lena déménage",
+  'No olvides que Lena se muda',
+  'Se me olvida todo',
+  'Vergeet niet dat Lena verhuist',
+  '别忘了我的生日',
+  '我忘了密码',
+  '忘れないでね',
+  'パスワードを忘れてしまった',
+  '削除しないで',
+  '잊어버리지 마',
+  '비밀번호를 잊어버렸어',
+  "J'ai oublié mon sac",
+  'Olvidé las llaves',
 ];
 
 describe('asksForReminder', () => {
@@ -216,6 +379,83 @@ describe('asksToRemember', () => {
 
   it('is no request for a reminder', () => {
     expect(REMEMBER.filter(asksForReminder)).toEqual([]);
+  });
+});
+
+describe('asksToForget', () => {
+  it.each(FORGET)('hears a request in "%s"', (text) => {
+    expect(asksToForget(text)).toBe(true);
+    expect(asksToRemember(text)).toBe(false);
+  });
+
+  it.each(NOT_FORGET)('hears none in "%s"', (text) => {
+    expect(asksToForget(text)).toBe(false);
+  });
+
+  it('knows a request for all notes', () => {
+    for (const text of [
+      'Forget everything',
+      'Delete all my notes',
+      'Vergiss alles über Lena',
+      'Supprime toutes les notes',
+      'Borra todas las notas',
+      'Verwijder alle notities',
+      '把所有笔记都删除',
+      'メモを全部消して',
+      '메모를 모두 지워 줘',
+      '메모 다 지워 줘',
+      'Wipe all notes',
+      'Delete my notes. All of them.',
+    ]) {
+      expect(asksToForgetAll(text), text).toBe(true);
+    }
+    expect(FORGET.filter(asksToForgetAll)).toEqual([]);
+    for (const text of [
+      'Tell me everything about Rome',
+      'Forget the car. Tell me all about Rome.',
+      'Vergiss das. Zeig mir alle Termine',
+      '이 메모는 지워 줘. 나는 서울에 산다 ',
+    ]) {
+      expect(asksToForgetAll(text), text).toBe(false);
+    }
+  });
+});
+
+describe('asksNotToRemember', () => {
+  it.each([
+    "Please don't save this, but I am in therapy",
+    'Do not remember this: my address is Hauptstr. 5',
+    'Off the record: I want to quit my job',
+    "I'm looking for a job. Don't write that down!",
+    'Merk dir das nicht, ich suche einen neuen Job',
+    'Speicher das bitte nicht.',
+    'Can you please not save this?',
+    "I'd rather you didn't save that",
+    'Ne retiens pas ça, je cherche un autre travail',
+    'No guardes esto: busco otro trabajo',
+    'Non salvarlo',
+    'Onthoud dit niet, ik ben ziek',
+    '别记住这个，我想辞职',
+    'これは覚えないで。転職したい',
+    '이거 기억하지 마. 이직하고 싶어',
+  ])('hears it in "%s"', (text) => {
+    expect(asksNotToRemember(text)).toBe(true);
+    expect(asksToRemember(text)).toBe(false);
+  });
+
+  it.each([
+    "I don't remember that",
+    "Don't remember this? You told me",
+    "Don't keep this short",
+    "Don't save this for Friday, do it today",
+    'Do not forget this',
+    'Remember this',
+    'Merk dir das',
+    'Merk dir, dass ich das nicht mag',
+    'Ich habe mir das nicht gemerkt',
+    '别忘记这个',
+  ])('does not hear it in "%s"', (text) => {
+    expect(asksNotToRemember(text)).toBe(false);
   });
 });
 

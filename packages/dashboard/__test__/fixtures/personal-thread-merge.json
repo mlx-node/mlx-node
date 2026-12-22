@@ -425,6 +425,44 @@
       ]
     },
     {
+      "name": "cards of the same moment stand by the number of the message",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "user",
+          "ts": 300,
+          "text": "Two",
+          "promptIndex": null
+        }
+      ],
+      "messages": [
+        {
+          "id": "m_10",
+          "at": 200
+        },
+        {
+          "id": "m_9",
+          "at": 200
+        },
+        {
+          "id": "m_2",
+          "at": 250
+        }
+      ],
+      "rows": [
+        0,
+        "m_9",
+        "m_10",
+        "m_2",
+        1
+      ]
+    },
+    {
       "name": "a turn that comes later in the file with an earlier time does not take a card back",
       "entries": [
         {

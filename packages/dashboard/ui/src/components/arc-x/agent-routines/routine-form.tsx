@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from 'react';
 
-import { formatDayLong } from '../../../lib/format';
+import { dayWords, momentWords } from '../../../lib/personal/moment-words';
 import { Button } from '../../arc/button/button';
 import { Input } from '../../arc/input/input';
 import { NumberField } from '../../arc/number-field/number-field';
@@ -55,13 +55,14 @@ import {
 } from './routine-types';
 import {
   capital,
-  clockText,
   DAY_NAMES,
   dayStart,
   intervalText,
   MONTHS,
+  placeOf,
   ROUTINE_FORM as FORM,
   ROUTINES,
+  whenText,
 } from './routine-words';
 
 export { AT_ONCE, type RoutineDraft } from './routine-types';
@@ -77,21 +78,36 @@ export interface NextTimesProps {
   /** The next times, soonest first. */
   times: readonly number[];
   now: number;
+  /** A new monitor: its first look comes before these times. */
+  looksAtOnce?: boolean;
+  /** The times are those of an earlier plan; the new ones are on their way. */
+  isOld?: boolean;
 }
 
-/** "Next: today at 17:00 · tomorrow at 17:00 · Thu, Dec 24 at 17:00", for the form's `preview`. */
-export function NextTimes({ times, now }: NextTimesProps): ReactElement | null {
+/** "Next: today at 17:00 · tomorrow at 17:00 · Thursday at 17:00", for the form's `preview`. */
+export function NextTimes({ times, now, looksAtOnce = false, isOld = false }: NextTimesProps): ReactElement | null {
   if (times.length === 0) return null;
+  const next = `${FORM.next} ${times.map((at) => momentWords(at, now)).join(' · ')}`;
   return (
-    <p className={styles.next}>
+    <p className={styles.next} data-old={isOld ? '' : undefined}>
       <CalendarClock size={14} strokeWidth={1.75} aria-hidden="true" />
       <span className={styles.nextSlot}>
         <Fade swapKey={times.join()} className={styles.nextTimes}>
-          {`${FORM.next} ${times.map((at) => clockText(at, now)).join(' · ')}`}
+          {looksAtOnce ? `${FORM.looksAtOnce} ${next}` : next}
         </Fade>
       </span>
     </p>
   );
+}
+
+function choiceLabel(kind: RoutineKind, often: Often): string {
+  if (kind === 'task' && often === 'once') return FORM.laterChoice;
+  return kind === 'monitor' && often === 'every' ? FORM.oftenLooks : FORM.oftenChoice[often];
+}
+
+/** Under a text that is nearly full: the field takes no more than `max`. */
+function lengthNote({ length }: string, max: number): string | undefined {
+  return length > max * 0.9 ? FORM.length(length, max) : undefined;
 }
 
 interface PlanChipsProps {
@@ -127,7 +143,7 @@ function PlanChips(props: PlanChipsProps): ReactElement {
         text={props.capitalize ? capital(word) : word}
         options={oftenChoices(kind, plan).map((value) => ({
           value,
-          label: kind === 'task' && value === 'once' ? FORM.laterChoice : FORM.oftenChoice[value],
+          label: choiceLabel(kind, value),
         }))}
         onChange={(next) => {
           setChosen(next);
@@ -217,7 +233,8 @@ function PlanChips(props: PlanChipsProps): ReactElement {
                 min={1}
                 max={31}
                 size="sm"
-                description={FORM.monthDayNote}
+                // Only a month can be too short: a year has the month too, and the page says when it has no such day.
+                description={plan.type === 'month' ? FORM.monthDayNote : undefined}
                 onValueChange={(day) => onChange({ ...plan, day })}
               />
             )}
@@ -234,17 +251,11 @@ function PlanChips(props: PlanChipsProps): ReactElement {
   );
 }
 
-function dayText(at: number, now: number): string {
-  const day = dayStart(at);
-  if (day === dayStart(now)) return 'today';
-  return day === dayStart(now, 1) ? 'tomorrow' : formatDayLong(at);
-}
-
 function DateChip(props: { at: number; now: number; onChange: (at: number) => void }): ReactElement {
   const { at, now } = props;
   const time = timeOf(at);
   return (
-    <Chip label={FORM.date} value={dayText(at, now)}>
+    <Chip label={FORM.date} value={dayWords(at, now)}>
       {(close) => (
         <>
           <Choices
@@ -252,7 +263,7 @@ function DateChip(props: { at: number; now: number; onChange: (at: number) => vo
             value={dayStart(at)}
             options={[0, 1, 2, 3, 4, 5, 6].map((days) => {
               const day = dayStart(now, days);
-              return { value: day, label: capital(dayText(day, now)) };
+              return { value: day, label: capital(dayWords(day, now)) };
             })}
             onPick={(day) => {
               close();
@@ -308,6 +319,8 @@ export interface RoutineFormProps {
   submitLabel?: string;
   /** It is being saved. */
   busy?: boolean;
+  /** The brief is switched off, so what goes there comes as a message without a notification. */
+  isBriefOff?: boolean;
   /** The task of a template, with a gap at its end: while it is still that text, `asks` stands under the field. */
   gap?: { task: string; asks: string };
   /** The draft holds texts from an earlier look at this form: Escape does not close it. */
@@ -321,7 +334,16 @@ export interface RoutineFormProps {
  * out through `onChange`; the page answers with the next times or a problem.
  */
 export function RoutineForm(props: RoutineFormProps): ReactElement {
-  const { value, onChange, now, kinds = [], problem = null, busy = false, autoFocus = true } = props;
+  const {
+    value,
+    onChange,
+    now,
+    kinds = [],
+    problem = null,
+    busy = false,
+    isBriefOff = false,
+    autoFocus = true,
+  } = props;
   const { kind, plan, target } = value;
   const form = useRef<HTMLFormElement>(null);
   const titleField = useRef<HTMLInputElement>(null);
@@ -338,6 +360,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
   const missing = missingField(value) ?? (isGap ? 'task' : null);
   const isMonitor = kind === 'monitor';
   const isReminder = kind === 'reminder';
+  const isTask = kind === 'task';
 
   const [focusOnMount] = useState(autoFocus);
   useEffect(() => {
@@ -408,7 +431,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
     <ConditionChip
       label={FORM.tell}
       value={value.tellWhen}
-      text={value.tellWhen.trim() === '' ? usualTell : FORM.tellIf(value.tellWhen.trim())}
+      text={value.tellWhen.trim() === '' ? usualTell : whenText(value.tellWhen)}
       usualChoice={capital(usualTell)}
       ownChoice={FORM.tellChoice}
       fieldLabel={FORM.tellField}
@@ -420,11 +443,11 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
     <ChoiceChip
       label={FORM.goes}
       value={value.delivery}
-      text={FORM.goesValue[value.delivery]}
+      text={FORM.goesValue[placeOf(value, isBriefOff)]}
       options={DELIVERIES.map((delivery) => ({
         value: delivery as RoutineDelivery,
-        label: capital(FORM.goesValue[delivery]),
-        note: FORM.goesNote[delivery],
+        label: FORM.goesChoice[delivery],
+        note: FORM.goesNote[placeOf({ kind, delivery }, isBriefOff)],
       }))}
       onChange={(delivery) => set({ delivery, atNight: delivery === 'message' && value.atNight })}
     />
@@ -446,7 +469,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
     <ConditionChip
       label={FORM.stops}
       value={value.stopWhen}
-      text={value.stopWhen.trim() === '' ? FORM.stopNever : FORM.stopIf(value.stopWhen.trim())}
+      text={value.stopWhen.trim() === '' ? FORM.stopNever : whenText(value.stopWhen)}
       usualChoice={capital(FORM.stopNever)}
       ownChoice={FORM.stopChoice}
       fieldLabel={FORM.stopField}
@@ -465,14 +488,21 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
         </>
       )}
       {`${isMonitor ? FORM.itTells : FORM.andTells} `}
-      {kind === 'task' ? null : <>{tellChip} </>}
-      {goesChip}
-      {value.delivery === 'message' ? (
+      {isTask ? (
+        FORM.tellDone
+      ) : (
         <>
+          {goesChip}
+          {value.delivery === 'message' ? (
+            <>
+              {', '}
+              {nightChip}
+            </>
+          ) : null}
           {', '}
-          {nightChip}
+          {tellChip}
         </>
-      ) : null}
+      )}
       {'.'}
       {plan.type === 'once' ? null : (
         <>
@@ -492,6 +522,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
       placeholder={isReminder ? FORM.reminderPlaceholder : FORM.titlePlaceholder[kind]}
       maxLength={DRAFT_LIMITS.title}
       autoComplete="off"
+      description={lengthNote(value.title, DRAFT_LIMITS.title)}
       error={errorOf('title')}
       onChange={(event) => set({ title: event.target.value })}
     />
@@ -516,7 +547,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
     ) : (
       props.preview
     );
-  const submitLabel = props.submitLabel ?? (kind === 'task' && !isNow ? FORM.submit.taskLater : FORM.submit[kind]);
+  const submitLabel = props.submitLabel ?? (isTask && !isNow ? FORM.submit.taskLater : FORM.submit[kind]);
 
   return (
     <form
@@ -615,7 +646,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
           {`, ${FORM.doThis}`}
         </div>
       ) : null}
-      {kind === 'task' ? (
+      {isTask ? (
         <div className={styles.sentence}>
           {`${FORM.start} `}
           {planChips(false)}
@@ -632,6 +663,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
           rows={2}
           maxLength={DRAFT_LIMITS.task}
           placeholder={FORM.onChangePlaceholder}
+          description={lengthNote(value.task, DRAFT_LIMITS.task)}
           onChange={(event) => set({ task: event.target.value })}
         />
       ) : (
@@ -644,6 +676,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
             rows={3}
             maxLength={DRAFT_LIMITS.task}
             placeholder={FORM.taskPlaceholder[kind]}
+            description={lengthNote(value.task, DRAFT_LIMITS.task)}
             error={errorOf('task')}
             onChange={(event) => set({ task: event.target.value })}
           />

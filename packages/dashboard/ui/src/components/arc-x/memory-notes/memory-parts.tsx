@@ -2,7 +2,6 @@
 import { animate, motion, useMotionValue, type Variants } from 'motion/react';
 import { Fragment, useLayoutEffect, useRef, type ReactElement, type ReactNode } from 'react';
 
-import { formatDay } from '../../../lib/format';
 import { splitWhitespace } from '../../../lib/text-scan';
 import { motionTokens } from '../../arc/motion-tokens';
 import { motionX } from '../motion/motion';
@@ -145,12 +144,6 @@ export function Facts({ facts }: { facts: readonly ReactNode[] }): ReactElement 
       </span>
     </span>
   );
-}
-
-/** `Dec 22`, and `Dec 22, 2025` for a day of another year. */
-export function noteDay(ms: number, now: number = Date.now()): string {
-  const year = new Date(ms).getFullYear();
-  return year === new Date(now).getFullYear() ? formatDay(ms) : `${formatDay(ms)}, ${year}`;
 }
 
 /** The message of a failed call, or `fallback` when it has none. */

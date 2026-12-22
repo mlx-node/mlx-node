@@ -139,6 +139,50 @@ describe('what was said', () => {
   });
 });
 
+describe('what stands on a card', () => {
+  it('is found with what was said, newest first and page by page, and opens at its message', () => {
+    const { store } = testStore();
+    store.openSession(session('s1'));
+    say(store, 's1', 'Is there a new router?', START);
+    const card = (more: Parameters<typeof newMessage>[0], at: number): string =>
+      store.addMessage(newMessage({ title: 'x', text: 'x', ...more }), at).id;
+    const inText = card({ text: 'The router costs 120 EUR.' }, START + 1);
+    say(store, 's1', 'Take that router.', START + 2);
+    const inTitle = card({ title: 'Router prices' }, START + 3);
+    const inPoint = card(
+      { points: [{ text: 'A router arrived.', actBy: null, jobId: null, source: null, runId: null }] },
+      START + 4,
+    );
+    const inQuestion = card({ question: 'Which router?' }, START + 5);
+    const inReport = card({ report: 'Router A, router B.' }, START + 6);
+    const pageOf = (before?: number) => store.findSaid('router', { limit: 3, before });
+    const first = pageOf();
+    expect(first.map((hit) => hit.messageId)).toEqual([inReport, inQuestion, inPoint]);
+    const second = pageOf(first.at(-1)!.at);
+    expect(second.map((hit) => hit.messageId)).toEqual([inTitle, undefined, inText]);
+    expect(second[2]).toEqual({
+      sessionId: 's1',
+      at: START + 1,
+      who: 'agent',
+      text: 'x The router costs 120 EUR.',
+      messageId: inText,
+    });
+    expect(pageOf(second.at(-1)!.at)).toMatchObject([{ who: 'user', text: 'Is there a new router?' }]);
+  });
+
+  it('opens the part that it stands in, and is found no more once it is deleted', () => {
+    const { store, clock } = testStore();
+    store.openSession(session('s1'));
+    store.addMessage(newMessage({ text: 'The first needle.' }), START - HOUR);
+    store.openSession(session('s2', { startedAt: START + HOUR }));
+    store.addMessage(newMessage({ text: 'The second needle.' }), START + 2 * HOUR);
+    const parts = (): string[] => store.findSaid('needle', { limit: 9 }).map((hit) => hit.sessionId);
+    expect(parts()).toEqual(['s2', 's1']);
+    store.trim((clock.now += 366 * DAY), YEAR);
+    expect(parts()).toEqual([]);
+  });
+});
+
 describe('activity', () => {
   it('has runs, notes, quiet looks and events in one list, and nothing that is not over', () => {
     const { store, clock } = testStore();

@@ -3,14 +3,15 @@
  * for the brief. A run that needs no model (a reminder, a short brief) begins and ends here.
  */
 
-import { briefMessage, collectBrief, type BriefLine } from './brief.js';
+import { briefMessage, collectBrief, keptMessage, type BriefLine } from './brief.js';
 import type { DayClock } from './day-words.js';
 import { judge, quietEnd, sentence, type GateInput, type Verdict } from './gate.js';
-import type { BriefOutput } from './output.js';
+import { namesOf } from './monitor/text.js';
+import { shownLine, type BriefOutput } from './output.js';
 import type { JobPatch, JobRow, MessageRow, NewMessage, PersonalNotices, PersonalStore, RunEnd } from './ports.js';
 import { sendDue } from './tell.js';
 import type { PersonalRun, PersonalSettings, PersonalSource, RunResult } from './types.js';
-import { dateIn, dayInWords, localOf, partsOf, startOfDay, zoneOf } from './zone-time.js';
+import { dateIn, localOf, momentWords, startOfDay, zoneOf } from './zone-time.js';
 
 export interface RunEndsDeps {
   store: PersonalStore;
@@ -34,14 +35,24 @@ export function plannedAt(slot: string): number | null {
 }
 
 /** What a monitor saw, kept beside its open run: it counts only when that run ends well. */
-interface PendingSeen {
+export interface PendingSeen {
   runId: string;
   seen: string;
   /** Nothing was compared: no change to date. */
   first: boolean;
+  /** The key of the change. */
+  slot: string;
+  /** Names of parts that count no more once this is the state to compare with. */
+  ignored: readonly string[];
 }
 
 const pendingKey = (jobId: string): string => `monitor.next:${jobId}`;
+/** The change whose run the user stopped. */
+const stoppedKey = (jobId: string): string => `monitor.stopped:${jobId}`;
+/** Titles of the tasks that ended because Personal went off. */
+const DROPPED_KEY = 'tasks.dropped';
+const NAMES_MAX = 5;
+const NAME_CHARS = 60;
 
 export class RunEnds {
   constructor(private readonly deps: RunEndsDeps) {}
@@ -54,23 +65,54 @@ export class RunEnds {
     this.deps.store.setMeta(pendingKey(jobId), JSON.stringify(pending));
   }
 
-  /** The newest message this job told. */
+  /** The newest message this job told, as far as its next run may hear of it. */
   lastTold(jobId: string): MessageRow | null {
     const { store } = this.deps;
     for (const run of store.runsOf(jobId, 50)) {
       const message = run.messageId === null ? null : store.message(run.messageId);
-      if (message !== null && message.kind !== 'problem') return message;
+      if (message !== null && message.kind !== 'problem' && store.mayRepeat(message.id)) return message;
     }
     return null;
+  }
+
+  /** The user stopped the run of this change: no look starts one for the same change again. */
+  passOver(run: PersonalRun): void {
+    const pending = run.cause === 'change' ? this.pendingSeen(run) : null;
+    const job = run.jobId === null ? null : this.deps.store.job(run.jobId);
+    if (pending !== null && job !== null) this.deps.store.setMeta(stoppedKey(job.id), stoppedChange(job, pending.slot));
+  }
+
+  /** Until the job is changed, turned on again or tells something else. */
+  isPassedOver(job: JobRow, slot: string): boolean {
+    return this.deps.store.meta(stoppedKey(job.id)) === stoppedChange(job, slot);
+  }
+
+  /** The page is as it was before the change. */
+  forgetStop(jobId: string): void {
+    if (this.deps.store.meta(stoppedKey(jobId)) !== null) this.deps.store.setMeta(stoppedKey(jobId), null);
+  }
+
+  /** The Activity page names what a monitor does not compare any more. */
+  noteIgnored(job: JobRow, names: readonly string[]): void {
+    if (names.length === 0) return;
+    const shown = namesOf(
+      names.map((name) => shownLine(name, NAME_CHARS)),
+      NAMES_MAX,
+      NAME_CHARS,
+    );
+    const detail = `Not compared any more, because it changes at each look: ${shown}.`;
+    this.deps.store.addEvent({ at: this.deps.now(), title: job.title, detail });
   }
 
   /** The result of a run of a job, through the gate. */
   finish(run: PersonalRun, outcome: GateInput['outcome'], use: RunUse = {}): void {
     const { store } = this.deps;
     const job = run.jobId === null ? null : store.job(run.jobId);
-    if (job === null) return this.cancel(run, 'The job is gone.');
+    if (job === null) return this.cancel(run, 'It was deleted.');
     const verdict = this.judged(job, run, outcome, use.byHand);
     const output = outcome.ok ? outcome.output : null;
+    const briefLine = verdict.to === 'brief' ? verdict.text : verdict.to === 'message' ? verdict.briefLine : null;
+    const pending = this.pendingSeen(run);
     store.finishRun(
       run.id,
       {
@@ -82,35 +124,29 @@ export class RunEnds {
       {
         job: this.patchAfter(job, run, verdict),
         ...(verdict.to === 'message' ? { message: messageFor(job, run, verdict, outcome) } : {}),
-        ...(verdict.to === 'brief' && output !== null
-          ? {
-              brief: [
-                {
-                  text: [verdict.text, output.question ?? ''].filter((part) => part !== '').join(' '),
-                  actBy: output.actBy,
-                  sources: output.sources,
-                  jobId: job.id,
-                },
-              ],
-            }
+        ...(briefLine !== null && output !== null
+          ? { brief: [{ text: briefLine, actBy: output.actBy, sources: output.sources, jobId: job.id }] }
           : {}),
       },
     );
     this.forgetSeen(run);
+    if (pending !== null && !hasFailed(verdict)) this.noteIgnored(job, pending.ignored);
   }
 
   private judged(job: JobRow, run: PersonalRun, outcome: GateInput['outcome'], byHand = false): Verdict {
     const { store } = this.deps;
     const settings = this.deps.settings();
     const { now, zone } = this.clock();
+    // The user changed it while it ran, and it goes on as it is now: nothing may say that it has ended or is paused.
+    const isOld = store.hasJobChanged(run.id);
     return judge({
       kind: job.kind,
       byHand: byHand || run.cause === 'person',
       delivery: job.delivery,
       tellWhen: job.tellWhen,
-      stopWhen: job.stopWhen,
+      stopWhen: isOld ? '' : job.stopWhen,
       atNight: job.atNight,
-      fails: job.fails,
+      fails: isOld ? 0 : job.fails,
       outcome,
       last: this.lastTold(job.id),
       briefOn: settings.brief.on,
@@ -123,7 +159,7 @@ export class RunEnds {
 
   /** What the run changes in its job. */
   private patchAfter(job: JobRow, run: PersonalRun, verdict: Verdict): JobPatch {
-    const failed = verdict.to !== 'brief' && verdict.failed;
+    const failed = hasFailed(verdict);
     const patch: JobPatch = { fails: verdict.fails, problem: failed ? verdict.why : null };
     if (verdict.pauses) Object.assign(patch, { state: 'paused', pausedUntil: null } satisfies JobPatch);
     if (verdict.ends || endsWith(job)) Object.assign(patch, ENDED);
@@ -142,16 +178,18 @@ export class RunEnds {
     const text = run.jobId === null ? null : this.deps.store.meta(pendingKey(run.jobId));
     if (text === null) return null;
     const pending = JSON.parse(text) as PendingSeen;
-    return pending.runId === run.id ? pending : null;
+    // One that the first version of the app wrote has no slot and no names.
+    return pending.runId === run.id ? { ...pending, slot: pending.slot ?? '', ignored: pending.ignored ?? [] } : null;
   }
 
   /** The job is gone or changed: what its monitor saw goes with it. */
   dropSeen(jobId: string): void {
     this.deps.store.setMeta(pendingKey(jobId), null);
+    this.forgetStop(jobId);
   }
 
   private forgetSeen(run: PersonalRun): void {
-    if (this.pendingSeen(run) !== null) this.dropSeen(run.jobId!);
+    if (this.pendingSeen(run) !== null) this.deps.store.setMeta(pendingKey(run.jobId!), null);
   }
 
   /** Stopped, or never started. A task has one run, so it ends with it. */
@@ -163,11 +201,25 @@ export class RunEnds {
     this.forgetSeen(run);
   }
 
+  /** Personal goes off: the user hears of these tasks when it is on again. */
+  keepDropped(titles: readonly string[]): void {
+    if (titles.length > 0) this.deps.store.setMeta(DROPPED_KEY, JSON.stringify([...this.dropped(), ...titles]));
+  }
+
+  dropped(): string[] {
+    const text = this.deps.store.meta(DROPPED_KEY);
+    return text === null ? [] : (JSON.parse(text) as string[]);
+  }
+
+  forgetDropped(): void {
+    this.deps.store.setMeta(DROPPED_KEY, null);
+  }
+
   /** A reminder tells its title. Late, it says for when it was. */
   remind(run: PersonalRun): void {
     const { store } = this.deps;
     const job = run.jobId === null ? null : store.job(run.jobId);
-    if (job === null) return this.cancel(run, 'The job is gone.');
+    if (job === null) return this.cancel(run, 'It was deleted.');
     const { now, zone } = this.clock();
     const planned = plannedAt(store.runInput(run.id)?.slot ?? '');
     const message: NewMessage = {
@@ -176,7 +228,7 @@ export class RunEnds {
       runId: run.id,
       notifyAt: now,
     };
-    const why = run.cause === 'late' ? 'Its time passed while this computer was off or asleep.' : 'It was time.';
+    const why = run.cause === 'late' ? 'It came later than planned.' : 'It was time.';
     store.startRun(run.id, { at: now, sessionId: null, model: null });
     store.finishRun(
       run.id,
@@ -222,6 +274,17 @@ export class RunEnds {
     };
   }
 
+  /** The brief was turned off: what was kept for it comes once, without a notification. */
+  tellKept(): void {
+    const { store } = this.deps;
+    const items = store.briefItems();
+    if (items.length === 0) return;
+    const now = this.deps.now();
+    const kept = keptMessage(store, now);
+    if (kept !== null) store.addMessage({ ...plainMessage('brief', 'Kept for the brief', kept.text), ...kept }, now);
+    store.dropBriefItems(items.map((item) => item.id));
+  }
+
   /** The app ended two times under this run, and the store has closed it. The user of a task or a brief still waits. */
   lost(run: PersonalRun): void {
     const { store } = this.deps;
@@ -245,6 +308,14 @@ export class RunEnds {
   }
 }
 
+function stoppedChange(job: JobRow, slot: string): string {
+  return JSON.stringify([slot, job.updatedAt, job.changedAt]);
+}
+
+function hasFailed(verdict: Verdict): boolean {
+  return verdict.to !== 'brief' && verdict.failed;
+}
+
 const ENDED = { state: 'ended', nextAt: null, pausedUntil: null } satisfies JobPatch;
 
 /** The job is over with this run: a task, and a plan with one time that came. A draft waits for the user. */
@@ -254,7 +325,7 @@ function endsWith(job: JobRow): boolean {
 }
 
 function endOf(verdict: Verdict, at: number): Pick<RunEnd, 'at' | 'state' | 'result' | 'why'> {
-  if (verdict.to === 'brief') return { at, state: 'done', result: 'brief', why: `Kept for the brief. ${verdict.why}` };
+  if (verdict.to === 'brief') return { at, state: 'done', result: 'brief', why: verdict.why };
   if (verdict.failed) return { at, state: 'failed', result: 'failed', why: verdict.why };
   return { at, state: 'done', result: verdict.to === 'message' ? 'told' : 'quiet', why: verdict.why };
 }
@@ -297,16 +368,10 @@ export function plainMessage(kind: NewMessage['kind'], title: string, text: stri
   };
 }
 
-/** `Monday 21 December at 17:00`. */
-export function momentWords(at: number, now: number, zone: string): string {
-  const { date, time } = localOf(at, zone);
-  return `${dayInWords(date, partsOf(dateIn(now, zone)).year)} at ${time}`;
-}
-
 function reminderText(run: PersonalRun, planned: number | null, now: number, zone: string): string {
   if (planned === null) return 'You asked for this reminder now.';
   if (run.cause !== 'late') return `Reminder for ${localOf(planned, zone).time}.`;
-  return `It was for ${momentWords(planned, now, zone)}. This computer was off or asleep then.`;
+  return `It was for ${momentWords(planned, now, zone)}. It comes late.`;
 }
 
 function dropLines(store: PersonalStore, lines: readonly BriefLine[]): void {

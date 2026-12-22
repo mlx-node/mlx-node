@@ -126,6 +126,11 @@ export function PersonalLayout({ tab, children }: { tab: PersonalTab; children: 
    * and that must not open its address.
    */
   const isByHand = useRef(false);
+  /** A click asks twice for its tab, with the press and with the focus. */
+  const asked = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    asked.current = null;
+  }, [tab]);
 
   const heading = <h1 className="sr-only font-heading">{title}</h1>;
   if (view !== 'tabs') {
@@ -144,7 +149,9 @@ export function PersonalLayout({ tab, children }: { tab: PersonalTab; children: 
         value={tab}
         onValueChange={(value) => {
           const next = TABS.find((item) => item.value === value);
-          if (next !== undefined && isByHand.current) void navigate(next.path);
+          if (next === undefined || !isByHand.current || asked.current === next.path) return;
+          asked.current = next.path;
+          void navigate(next.path);
         }}
       >
         <div

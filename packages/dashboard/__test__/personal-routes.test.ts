@@ -182,7 +182,7 @@ const CALLS: Array<{ route: string; body?: unknown; called?: Called; answer: unk
   {
     route: 'POST /jobs/preview',
     body: job,
-    called: ['previewJob', job],
+    called: ['previewJob', job, undefined],
     answer: { when: 'Every Friday at 08:00', next: [START], problem: null },
   },
   { route: 'GET /jobs/j_1', called: ['job', 'j_1'], answer: { job, runs: 'the runs' } },
@@ -288,10 +288,18 @@ describe('Personal is off, or its store does not open', () => {
     expect(personal.called).toEqual([]);
   });
 
-  it.each(CALLS.filter(({ route }) => route !== 'GET /state'))('no store: $route', async ({ route, body }) => {
+  /** The settings and the switch have a file of their own. */
+  const WITHOUT_STORE = ['GET /state', 'GET /settings', 'PUT /settings', 'POST /power'];
+
+  it.each(CALLS)('no store: $route', async ({ route, body, answer }) => {
     // The store comes first: the switch cannot help with it.
     const personal = side({ on: false, problem: 'newer' });
-    expect(await ask(personal, route, body)).toMatchObject(refused(409, 'personal-store'));
+    const reply = await ask(personal, route, body);
+    if (WITHOUT_STORE.includes(route)) {
+      expect(reply).toMatchObject({ ok: true, ...(route === 'GET /state' ? {} : { body: answer }) });
+      return;
+    }
+    expect(reply).toMatchObject(refused(409, 'personal-store'));
     expect(personal.called).toEqual([]);
   });
 
@@ -382,6 +390,7 @@ describe('a body of a wrong form', () => {
     ['POST /jobs', { ...job, atNight: 1 }],
     ['POST /jobs', { ...job, plan: { type: 'week', days: [SECRET], time: '08:00', every: 1, from: '2026-12-21' } }],
     ['POST /jobs/preview', { ...job, kind: 'reminder', plan: { type: 'once', at: 1e300 } }],
+    ['POST /jobs/preview', { ...job, jobId: [SECRET] }],
     ['POST /jobs', { ...job, target: { type: SECRET } }],
     ['POST /jobs', { ...job, target: { type: 'page', lookFor: null } }],
     ['PATCH /jobs/j_1', {}],
@@ -511,6 +520,12 @@ describe('a job', () => {
       body: { problem: null },
     });
     expect(await ask(personal, 'POST /jobs', { ...watching, task: '' })).toMatchObject({ ok: true });
+  });
+
+  it('says for which job a preview is', async () => {
+    const personal = side();
+    await ask(personal, 'POST /jobs/preview', { ...watching, jobId: 'j_1' });
+    expect(personal.called).toEqual([['previewJob', watching, 'j_1']]);
   });
 
   it('passes the problem that the service found', async () => {

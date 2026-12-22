@@ -4,15 +4,18 @@
  */
 
 import { ApiError } from '../../api/errors.js';
+import { typedWords } from '../../chat/typed-words.js';
 import { capChars } from '../../chat/web/normalize.js';
+import { repeatsNote } from '../evidence.js';
+import { noteAfter } from '../handover.js';
 import { asksForReminder, asksToRemember } from '../intent-words.js';
 import { type AboutUserInput, aboutPart, type EarlierInput, earlierPart } from '../now-block.js';
-import type { PersonalApi, SessionRow, ThreadEvents, ThreadPrompt } from '../ports.js';
+import type { PersonalApi, SaidRow, SessionRow, ThreadEvents, ThreadPrompt } from '../ports.js';
 import type { NoteChange, PersonalNote, PersonalState, ThreadPart } from '../types.js';
 import { addDays, dateIn, momentAt } from '../zone-time.js';
 import type { PersonalCore, Room } from './core.js';
 import type { EngineDesk } from './engine.js';
-import { type Subject, subjectOf, subjectWords, typedWords } from './subject.js';
+import { type Subject, subjectOf, subjectWords } from './subject.js';
 
 const MINUTE_MS = 60_000;
 /** The next message of the queue goes to the agent within this time after an answer. */
@@ -25,20 +28,31 @@ const FULL_TOKENS = 48_000;
 const TYPED_ROWS = 400;
 const EARLIER_ROWS = 12;
 const CHANGES_MAX = 1_000;
+const LATER_MAX = 10_000;
 const FILES_KEY = 'thread.files';
 const GOT_KEY = 'thread.got';
+/** The last session that ended without a note of the user in it. */
+const NO_NOTES_KEY = 'thread.no-notes';
+/** The session that began with words of a part that the user deleted since. */
+const PART_GONE_KEY = 'thread.part-gone';
 const FILES_MAX = 10;
 const NOT_SET_CHARS = 2_000;
 
 type Why = ThreadPart['why'];
+
+/** The newest change of any note when the agent got this one, and whether the notes stayed on this computer then. */
+interface Got {
+  change: number;
+  isAway: boolean;
+}
 
 /** What the app knows of the live session beside its rows. */
 interface Talk {
   sessionId: string;
   /** The typed words of each message, oldest first. */
   typed: string[];
-  /** Notes the agent read after its start, in a search or the now block, with the newest change of any note then. */
-  got: Map<string, number>;
+  /** Notes the agent read after its start, in a search or the now block, or saved itself. */
+  got: Map<string, Got>;
   /** The typed words of the message that is answered now. */
   asked: string | null;
   /** The answer made or changed a record. */
@@ -98,14 +112,15 @@ export class ThreadDesk {
     return this.talkOf(sessionId)?.typed ?? null;
   }
 
-  /** The agent of the thread reads these notes now. */
+  /** The agent of the thread reads these notes now, or saved them. */
   gotNotes(ids: readonly string[]): void {
     const id = this.liveId();
     const talk = id === null ? null : this.talkOf(id);
     if (talk === null || ids.length === 0) return;
     const store = this.core.store();
-    const newest = store.noteChanges({ limit: 1 })[0]?.id ?? 0;
-    for (const note of ids) talk.got.set(note, newest);
+    const change = store.noteChanges({ limit: 1 })[0]?.id ?? 0;
+    const isAway = this.core.notesStay();
+    for (const note of ids) talk.got.set(note, { change, isAway: isAway && (talk.got.get(note)?.isAway ?? true) });
     store.setMeta(GOT_KEY, JSON.stringify([talk.sessionId, [...talk.got]]));
   }
 
@@ -144,7 +159,7 @@ export class ThreadDesk {
     this.talk = {
       sessionId,
       typed,
-      got: new Map(this.keptFor<[string, number]>(GOT_KEY, sessionId)),
+      got: new Map(this.keptFor<[string, Got]>(GOT_KEY, sessionId)),
       asked: null,
       made: false,
     };
@@ -228,6 +243,7 @@ export class ThreadDesk {
     if (this.core.deps.thread.busy(live.sessionId)) return null;
     if (this.isOtherDay(live.lastAt)) return 'day';
     if (this.hasForgotten(live) || (this.core.notesStay() && this.hasNotes(live))) return 'forgot';
+    if (this.core.store().meta(PART_GONE_KEY) === live.sessionId) return 'forgot';
     if ((this.core.deps.webRules() !== null) !== live.web) return 'web';
     return this.isFull(live) ? 'full' : null;
   }
@@ -248,23 +264,28 @@ export class ThreadDesk {
     return (used > window / 2 || used > FULL_TOKENS) && this.core.now() - lastAt > FULL_PAUSE_MS;
   }
 
-  /** With the engine on another computer the whole session would go there, and its notes with it. */
-  private hasNotes({ sessionId, noteIds }: SessionRow): boolean {
-    return noteIds.length > 0 || (this.talkOf(sessionId)?.got.size ?? 0) > 0;
+  /**
+   * With the engine on another computer the whole session would go there, and its notes with it. What was saved while
+   * the engine was there already is known to it.
+   */
+  hasNotes({ sessionId, noteIds }: SessionRow): boolean {
+    return noteIds.length > 0 || [...(this.talkOf(sessionId)?.got.values() ?? [])].some(({ isAway }) => !isAway);
   }
 
   /** The person forgot or changed a note after the agent read it here. */
   private hasForgotten({ sessionId, startedAt, noteIds }: SessionRow): boolean {
     const store = this.core.store();
-    const read = new Map([...noteIds.map((id) => [id, 0] as const), ...(this.talkOf(sessionId)?.got ?? [])]);
+    const read = new Map(noteIds.map((id) => [id, 0]));
+    for (const [id, { change }] of this.talkOf(sessionId)?.got ?? []) read.set(id, change);
     const byNote = new Map<string, NoteChange[]>();
     // Newest first, so each note's list ends with its oldest change.
-    for (const change of store.noteChanges({ limit: CHANGES_MAX, since: startedAt })) {
+    const all = store.noteChanges({ limit: CHANGES_MAX, since: startedAt });
+    for (const change of all) {
       const after = read.get(change.noteId);
       if (after === undefined || change.id <= after) continue;
       byNote.set(change.noteId, [...(byNote.get(change.noteId) ?? []), change]);
     }
-    return [...byNote].some(([id, changes]) => isForgotten(changes, store.note(id)));
+    return [...byNote].some(([id, changes]) => isForgotten(changes, store.note(id))) || hasUnlearned(all);
   }
 
   /** The one before it ends only when the new one is there, so a failure leaves the thread as it was. */
@@ -274,6 +295,7 @@ export class ThreadDesk {
     const { deps } = this.core;
     const before = store.sessions(1)[0] ?? null;
     const web = deps.webRules() !== null;
+    if (before?.endedAt === null) store.setMeta(NO_NOTES_KEY, this.hasNotes(before) ? null : before.sessionId);
     const files = before === null ? [] : this.keptFor<string>(FILES_KEY, before.sessionId);
     const earlier = before === null ? null : earlierPart(this.earlier(before, files), this.core.zone());
     const { conversationId } = await deps.thread.create({
@@ -300,7 +322,7 @@ export class ThreadDesk {
   }
 
   aboutUser(): AboutUserInput {
-    return { settings: this.core.settings(), notes: this.core.notesStay() ? [] : this.core.store().notes() };
+    return { settings: this.core.settings(), notes: this.core.notesStay() ? null : this.core.store().notes() };
   }
 
   /** What a session takes over from the one before it. */
@@ -309,14 +331,29 @@ export class ThreadDesk {
     return before === undefined ? null : this.earlier(before, session.closedFiles);
   }
 
-  private earlier({ sessionId, handover, lastAt }: SessionRow, closedFiles: readonly string[]): EarlierInput {
+  private earlier(session: SessionRow, closedFiles: readonly string[]): EarlierInput {
+    const { sessionId, lastAt } = session;
+    const store = this.core.store();
+    const said = store.said({ sessionId, limit: EARLIER_ROWS, last: true });
+    const isAway = this.core.notesStay();
+    // A hand-over note is written on this computer, out of answers that can hold notes of the user.
+    const note = isAway ? null : noteAfter(store, session, this.core.now());
     return {
-      handover,
-      said: this.core.store().said({ sessionId, limit: EARLIER_ROWS, last: true }),
+      handover: note?.handover ?? null,
+      handoverAt: note === null || note.sessionId === sessionId ? null : note.lastAt,
+      said: isAway ? this.withoutNotes(sessionId, said) : said,
       endedAt: lastAt,
       closedFiles,
       addresses: this.core.deps.thread.addresses(sessionId),
     };
+  }
+
+  /** What may go to an engine on another computer: of a session with notes only what the user typed beside them. */
+  private withoutNotes(sessionId: string, said: SaidRow[]): SaidRow[] {
+    const store = this.core.store();
+    if (store.meta(NO_NOTES_KEY) === sessionId) return said;
+    const notes = store.notes();
+    return said.filter((row) => row.who === 'user' && !repeatsNote(row.text, notes));
   }
 
   private keepFiles(sessionId: string, { attachments = [] }: ThreadPrompt): void {
@@ -389,11 +426,44 @@ export class ThreadDesk {
         }
         this.forget();
       }
+      this.dropWordsOf(session);
       store.dropSession(id);
       // The row is gone; files that stay now go with the daily work of the clock.
       await this.core.attemptWait('session', () => thread.remove([id]));
     });
   }
+
+  /** What later sessions took over of a part that is deleted now: their notes, and the first block of the live one. */
+  private dropWordsOf(part: SessionRow): void {
+    const { store } = this.core.live();
+    const live = store.currentSession();
+    if (live !== null && live.sessionId !== part.sessionId && this.beganWith(live, part)) {
+      // A message that waits still goes to it. The next one after the answer begins a new session.
+      store.setMeta(PART_GONE_KEY, live.sessionId);
+    }
+    for (const later of store.sessions(LATER_MAX)) {
+      if (later.sessionId === part.sessionId) return;
+      if (later.handover !== null) store.setHandover(later.sessionId, null, 0);
+    }
+  }
+
+  /** Its last messages come from the part right before it. A hand-over note can go on from any part before the note. */
+  private beganWith(live: SessionRow, part: SessionRow): boolean {
+    const { store } = this.core.live();
+    const before = store.sessions(1, live.sessionId)[0];
+    if (before === undefined) return false;
+    if (before.sessionId === part.sessionId) return true;
+    const note = noteAfter(store, before, live.startedAt);
+    return note !== null && part.startedAt <= note.startedAt;
+  }
+}
+
+/** The person forgot a note that the memory writer made since the session began: its words were typed in this chat. */
+function hasUnlearned(changes: readonly NoteChange[]): boolean {
+  const learned = new Set(changes.filter((change) => change.by === 'writer').map((change) => change.noteId));
+  return changes.some(
+    ({ by, op, undone, noteId }) => by === 'person' && op === 'forget' && !undone && learned.has(noteId),
+  );
 }
 
 function asksForRecord(typed: string): boolean {

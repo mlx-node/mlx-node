@@ -4,6 +4,7 @@
  */
 
 import { Clock, type Chore } from '../../src/personal/clock.js';
+import { Keeper } from '../../src/personal/keeper.js';
 import type {
   HostRunEnd,
   HostRunInput,
@@ -141,6 +142,8 @@ export interface Parts extends Pick<TestStore, 'clock' | 'dir'> {
   store: PersonalStore;
   runner: Runner;
   ticker: Clock;
+  /** It never works by itself here. */
+  keeper: Keeper;
   host: FakeRunHost;
   checker: FakeChecker;
   notices: FakeNotices;
@@ -182,6 +185,7 @@ export async function personalParts(
     faults: [],
     runner: undefined as unknown as Runner,
     ticker: undefined as unknown as Clock,
+    keeper: undefined as unknown as Keeper,
     after: (ms) => parts.at(test.clock.now + ms),
     async at(moment) {
       test.clock.now = moment;
@@ -223,6 +227,10 @@ export async function personalParts(
       ...shared,
       runner: parts.runner,
       chores: parts.chores,
+      every: () => () => undefined,
+    });
+    parts.keeper = new Keeper({
+      ...shared,
       endPassed: () => void parts.ended++,
       removeSessions: (ids) => void parts.removed.push(...ids),
       every: () => () => undefined,

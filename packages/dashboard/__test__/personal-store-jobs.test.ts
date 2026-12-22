@@ -54,6 +54,34 @@ describe('jobs', () => {
     expect(store.jobs({ states: [] })).toEqual([]);
   });
 
+  it('that get the web forget what their runs asked before, and may repeat nothing from then', () => {
+    const { store } = testStore();
+    const tell = (id: string, slot: string): string => {
+      const run = store.claimRun(newRun(id, slot))!.id;
+      return store.finishRun(run, TOLD, { message: newMessage({ jobId: id }) })!.message!.id;
+    };
+    const { id } = store.addJob(newJob({ reads: 'private' }));
+    const answers = [{ question: 'Which doctor?', reply: 'Kern', at: START }];
+    const old = tell(id, 'a');
+    expect(store.patchJob(id, { answers })!.answers).toEqual(answers);
+    expect(store.mayRepeat(old)).toBe(true);
+    const atWork = store.claimRun(newRun(id, 'b'))!.id;
+    expect(store.patchJob(id, { reads: 'web' })!.answers).toEqual([]);
+    const meanwhile = store.finishRun(atWork, TOLD, { message: newMessage({ jobId: id }) })!.message!.id;
+    const after = tell(id, 'c');
+    const mayRepeat = (): boolean[] => [old, meanwhile, after].map((message) => store.mayRepeat(message));
+    expect(mayRepeat()).toEqual([false, false, true]);
+    // Without the web it may know all of it again.
+    store.patchJob(id, { reads: 'private' });
+    expect(mayRepeat()).toEqual([true, true, true]);
+    store.patchJob(id, { reads: 'web', title: 'Other' });
+    expect(store.mayRepeat(after)).toBe(false);
+    expect(store.mayRepeat('m_99')).toBe(false);
+    const web = store.addJob(newJob()).id;
+    expect(store.patchJob(web, { answers })!.answers).toEqual(answers);
+    expect(store.mayRepeat(tell(web, 'a'))).toBe(true);
+  });
+
   it('get a new updatedAt with each change that the user sees, also when the clock went back', () => {
     const { store, clock } = testStore();
     const { id, updatedAt } = store.addJob(newJob());
@@ -104,6 +132,36 @@ describe('jobs', () => {
     expect(store.endedJobs(9)).toHaveLength(4);
   });
 
+  it('of the agent say that they were never on, until the user turns them on', () => {
+    const test = testStore();
+    const { store } = test;
+    const draft = (): string => store.addJob(newJob({ state: 'draft', by: 'agent' })).id;
+    const [refused, used, made] = [draft(), draft(), store.addJob(newJob()).id];
+    const neverOn = (): Array<boolean | undefined> => [refused, used, made].map((id) => store.job(id)!.neverOn);
+    expect(neverOn()).toEqual([false, false, false]);
+    store.patchJob(used, { state: 'on' });
+    for (const id of [refused, used, made]) store.patchJob(id, { state: 'ended' });
+    expect(neverOn()).toEqual([true, false, false]);
+    store.patchJob(refused, { state: 'on' });
+    store.patchJob(refused, { state: 'ended' });
+    expect(neverOn()).toEqual([false, false, false]);
+    expect(test.reopen().job(refused)!.neverOn).toBe(false);
+  });
+
+  it('move the messages too when they are deleted or come back, because the card of one says it', () => {
+    const { store, moves } = testStore();
+    const [told, quiet] = [store.addJob(newJob()).id, store.addJob(newJob()).id];
+    const { id } = store.addMessage(newMessage({ jobId: told }), START);
+    expect(store.message(id)!.jobGone).toBe(false);
+    moves();
+    store.deleteJob(told);
+    expect(store.message(id)!.jobGone).toBe(true);
+    store.restoreJob(told);
+    expect(store.messages({ limit: 9 })[0]!.jobGone).toBe(false);
+    store.deleteJob(quiet);
+    expect(moves()).toEqual(['activity jobs messages', 'activity jobs messages', 'activity jobs']);
+  });
+
   it('come back after a delete for a day, and their run does not', () => {
     const { store, clock, moves } = testStore();
     const { job, run } = claimed(store);
@@ -148,6 +206,23 @@ describe('looks', () => {
     store.deleteJob(id);
     look(START + 2 * DAY, '2026-12-24');
     expect(store.looksOf(id, '2026-12-24')).toBe(0);
+  });
+});
+
+describe('the looks of a day', () => {
+  it('are also the ones that found a change, that failed and that the user asked for', () => {
+    const { store } = testStore();
+    const { id } = store.addJob(monitor());
+    const run = (slot: string, cause: 'change' | 'time' | 'person', at: number): void => {
+      const { id: made } = store.claimRun(newRun(id, slot, { kind: 'monitor', cause, at }))!;
+      store.finishRun(made, { ...TOLD, at });
+    };
+    store.noteLook(id, { at: START, day: '2026-12-22', seen: 's', nextAt: START + HOUR });
+    run('change:a', 'change', START + HOUR);
+    run('look:b', 'time', START + 2 * HOUR);
+    run('by-hand:c', 'person', START + 3 * HOUR);
+    run('change:d', 'change', START + DAY);
+    expect([store.looksOf(id, '2026-12-22'), store.looksOf(id, '2026-12-23')]).toEqual([4, 1]);
   });
 });
 
@@ -229,7 +304,7 @@ describe('a run', () => {
     });
     expect(end.message).toMatchObject({ runId: run, jobId: job, at: TOLD.at, report: '# Papers', hasReport: true });
     expect(store.runOutput(run)).toBe('{"result":"tell"}');
-    expect(store.briefItems()).toMatchObject([{ at: TOLD.at, text: 'A line', jobId: job }]);
+    expect(store.briefItems()).toMatchObject([{ at: TOLD.at, text: 'A line', jobId: job, runId: run }]);
     expect(store.finishRun(run, TOLD)).toBeNull();
     store.startRun(run, { at: START, sessionId: 'x', model: 'x' });
     expect(store.run(run)).toEqual(end.run);

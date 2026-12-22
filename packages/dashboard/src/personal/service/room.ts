@@ -1,7 +1,8 @@
-/** Opens the store and builds what works on it: the runner, the clock and the app's own questions to the model. */
+/** Opens the store and builds what works on it: the runner, the clock, the keeper and the app's own questions. */
 
 import { Clock } from '../clock.js';
 import { Handover } from '../handover.js';
+import { Keeper } from '../keeper.js';
 import { MemoryWriter } from '../memory-writer.js';
 import type { MonitorChecker } from '../ports.js';
 import { Runner } from '../runner.js';
@@ -34,6 +35,7 @@ export function openRoom(core: PersonalCore, parts: RoomParts): void {
   core.problem = null;
   core.room = furnish(core, parts, opened.store);
   opened.store.onChange = (moved) => core.moved(moved);
+  core.room.keeper.start();
 }
 
 function furnish(core: PersonalCore, parts: RoomParts, store: Room['store']): Room {
@@ -70,13 +72,17 @@ function furnish(core: PersonalCore, parts: RoomParts, store: Room['store']): Ro
     ...shared,
     runner,
     chores: [writer, new Handover(quiet), tidy],
-    endPassed: () => void tidy.endPassed(),
-    removeSessions: (ids) => void core.attemptWait('sessions', () => deps.thread.remove(ids)),
     every: (ms, run) =>
       core.every(ms, () => {
         run();
         parts.onBeat();
       }),
   });
-  return { store, runner, clock, writer };
+  const keeper = new Keeper({
+    ...shared,
+    endPassed: () => void tidy.endPassed(),
+    removeSessions: (ids) => void core.attemptWait('sessions', () => deps.thread.remove(ids)),
+    every: (ms, run) => core.every(ms, run),
+  });
+  return { store, runner, clock, writer, keeper };
 }

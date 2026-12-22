@@ -8,7 +8,10 @@ import { MEMORY_KINDS } from '../../components/arc-x/memory-notes/memory-words';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { type UndoEntry, UndoToast } from '../../components/arc-x/undo-toast/undo-toast';
 import { personalProblem } from '../../lib/personal/api';
+import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemDetail, problemWords } from '../../lib/personal/problem-words';
+import { usePersonalValue } from '../../lib/personal/state';
+import { useTimes } from '../../lib/personal/times';
 import type { NoteChange, NoteKind, PersonalNote } from '../../lib/personal/types';
 import { NOTE_KINDS, PERSONAL_LIMITS } from '../../lib/personal/types';
 import { addNote, changeNote, forgetNote, undoChange } from '../../lib/personal/writes';
@@ -23,6 +26,7 @@ import { MemoryMenu } from './memory/memory-menu';
 import { MemorySide } from './memory/memory-side';
 import { MEMORY_PAGE } from './memory/memory-strings';
 import styles from './memory/memory.module.css';
+import { useNoteDrafts } from './memory/note-draft';
 import { useKeptOrder } from './memory/note-order';
 import { SearchBar } from './memory/search-bar';
 import { type NoteLists, useMemoryNotes } from './memory/use-notes';
@@ -80,6 +84,9 @@ export default function Memory(): ReactElement {
   const [params, setParams] = useSearchParams();
   const view = kindOf(params.get('kind'));
   const query = params.get('q') ?? '';
+  const agent = usePersonalValue((state) => state?.agentName ?? PERSONAL.title);
+  const { zone } = useTimes();
+  const drafts = useNoteDrafts();
   const [arrival, setArrival] = useState<MemoryArrival | null>(null);
   const [deleted, setDeleted] = useState<readonly Deleted[]>([]);
   /** Deleted notes whose words the conversation still has; each one stands in its old place. */
@@ -221,8 +228,11 @@ export default function Memory(): ReactElement {
             />
           </div>
           <MemoryAddRow
+            key={drafts.host}
             kinds={MEMORY_KINDS}
-            defaultKind="fact"
+            defaultKind={view === 'all' ? 'fact' : view}
+            draft={drafts.add}
+            onDraft={drafts.keepAdd}
             maxLength={PERSONAL_LIMITS.noteText}
             onAdd={async (input) => (await inWords(addNote(input))).id}
             onArrive={setArrival}
@@ -232,11 +242,17 @@ export default function Memory(): ReactElement {
               live={live}
               isEmpty={() => false}
               empty={{ title: '', description: '' }}
+              failed={PERSONAL.load.notes}
               placeholder={<MemoryGroups notes={[]} kinds={MEMORY_KINDS} loading onEdit={edit} onDelete={remove} />}
             >
               {({ query: words, lists: shown }) => (
                 <MemoryGroups
+                  key={drafts.host}
                   notes={notes}
+                  agent={agent}
+                  zone={zone}
+                  draft={drafts.edit}
+                  onDraft={drafts.keepEdit}
                   kinds={MEMORY_KINDS}
                   view={view}
                   query={words}

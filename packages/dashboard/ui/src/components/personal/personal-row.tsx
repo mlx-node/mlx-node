@@ -15,21 +15,23 @@ import { THREAD } from './thread-strings';
 /** Undo of a saved or a forgotten note, while its change is still there to take back. */
 function UndoNote({ change }: { change: number }): ReactElement | null {
   const [isBusy, setIsBusy] = useState(false);
-  const isMine = useRef(false);
+  const [isMine, setIsMine] = useState(false);
   const settled = useRef<HTMLSpanElement>(null);
   const known = useChanges().data?.rows.find(({ id }) => id === change);
-  const isUndone = known?.undone === true;
+  const canUndo = known?.undone === false && known.canUndo === true;
   useLayoutEffect(() => {
     // The button that had the focus is gone.
-    if (isUndone && isMine.current && document.activeElement === document.body) {
+    if (!canUndo && isMine && document.activeElement === document.body) {
       settled.current?.focus({ preventScroll: true });
     }
-  }, [isUndone]);
+  }, [canUndo, isMine]);
   if (known === undefined) return null;
-  if (isUndone) {
+  if (!canUndo) {
+    // Of a note that changed again the row says so only where Undo was pressed.
+    if (!known.undone && !isMine) return null;
     return (
       <span ref={settled} tabIndex={-1} className="text-caption text-muted">
-        {THREAD.rows.undone}
+        {known.undone ? THREAD.rows.undone : THREAD.rows.changed}
       </span>
     );
   }
@@ -41,7 +43,7 @@ function UndoNote({ change }: { change: number }): ReactElement | null {
       loading={isBusy}
       onClick={() => {
         setIsBusy(true);
-        isMine.current = true;
+        setIsMine(true);
         undoChange(change)
           .catch((error: unknown) => toast.error(problemWords(error)))
           .finally(() => setIsBusy(false));
@@ -56,8 +58,24 @@ function textOf(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-/** What the call was about, from its input: the note, the title of the job, the words it looked for. */
-function subjectOf({ tool, input }: PersonalCall): string {
+/**
+ * The name of a changed job and when it runs now, from the second line of the result: `"New papers", weekdays at 09:30,
+ * next …`. The call itself often has only the id of the job. Null when the line is another one.
+ */
+function changedOf(output: string): string | null {
+  const line = output.split('\n')[1]?.trim() ?? '';
+  const end = line.lastIndexOf('", ');
+  if (!line.startsWith('"') || end < 1) return null;
+  const title = line.slice(1, end);
+  const rest = line.slice(end + 3);
+  const next = rest.lastIndexOf(', next ');
+  const when = next !== -1 ? rest.slice(0, next) : rest.endsWith('.') ? rest.slice(0, -1) : rest;
+  return title === '' || when === '' ? null : `${title} · ${when.charAt(0).toUpperCase()}${when.slice(1)}`;
+}
+
+/** What the call was about: the note, the title of the job, the words it looked for. */
+function subjectOf({ tool, input, head }: PersonalCall, output: string | undefined): string {
+  if (head?.kind === 'changed') return changedOf(output ?? '') ?? textOf(input.title);
   if (tool === 'memory_save') return textOf(input.text);
   if (tool === 'memory_search') return textOf(input.query);
   return textOf(input.title);
@@ -85,7 +103,7 @@ export function PersonalRow({
       name={personalCallWords(call, times.local)}
       nameStyle="word"
       icon={personalMark(call).icon}
-      title={status === 'failed' ? undefined : subjectOf(call)}
+      title={status === 'failed' ? undefined : subjectOf(call, entry.output)}
       status={status}
       statusText={isUnfinished ? THREAD.rows.unfinished : undefined}
       durationMs={isOpen ? null : durationOf(entry)}

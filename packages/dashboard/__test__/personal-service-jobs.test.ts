@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import { readHead } from '../src/chat/personal/result-text.js';
+import type { Runner } from '../src/personal/runner.js';
 import { openPersonalStore } from '../src/personal/store/open.js';
 import { type JobInput, PERSONAL_LIMITS } from '../src/personal/types.js';
 import { news, settle, told } from './helpers/personal-fakes.js';
@@ -57,14 +58,15 @@ describe('a job made by hand', () => {
     const test = await testService();
     const { service } = test;
     const { jobs, monitors } = PERSONAL_LIMITS;
+    const full = `There can be ${jobs} routines, monitors, reminders and tasks in all.`;
     for (let n = 0; n < monitors; n++) await service.addJob(monitor({ title: `M ${n}`, reads: 'nothing' }));
     await expect(service.addJob(monitor())).rejects.toThrow(`There can be ${monitors} monitors.`);
     for (let n = monitors; n < jobs; n++) await service.addJob(reminder(`R ${n}`, START + DAY));
-    await expect(service.addJob(reminder('Tea', START + DAY))).rejects.toThrow(`There can be ${jobs} jobs.`);
+    await expect(service.addJob(reminder('Tea', START + DAY))).rejects.toThrow(full);
     const [first] = service.jobs().filter((job) => job.kind === 'reminder');
     service.setJobState(first!.id, 'ended');
     await service.addJob(reminder('Tea', START + DAY));
-    expect(() => service.setJobState(first!.id, 'on')).toThrow(`There can be ${jobs} jobs.`);
+    expect(() => service.setJobState(first!.id, 'on')).toThrow(full);
   });
 
   it('moves its next time with its plan, and only then', async () => {
@@ -137,7 +139,7 @@ describe('the state of a job', () => {
     service.deleteJob(job.id);
     expect(test.runs.last.input.signal.aborted).toBe(true);
     expect(service.jobs()).toEqual([]);
-    expect(() => service.deleteJob(job.id)).toThrow('This job is gone.');
+    expect(() => service.deleteJob(job.id)).toThrow('It is not there any more.');
     await test.after(MINUTE);
     expect(service.restoreJob(job.id)).toMatchObject({ id: job.id, state: 'on', nextAt: job.nextAt });
     const run = service.runJob(job.id);
@@ -145,7 +147,64 @@ describe('the state of a job', () => {
     service.stopRun(run.id);
     await settle();
     expect(service.job(job.id).runs[0]).toMatchObject({ id: run.id, state: 'cancelled' });
-    expect(() => service.stopRun('r_999')).toThrow('This run is gone.');
+    expect(() => service.stopRun('r_999')).toThrow('This is not kept any more.');
+  });
+});
+
+describe('the preview of a target', () => {
+  const page = (url: string, lookFor: string | null = null) => ({ type: 'page', url, lookFor }) as const;
+
+  /** Who chose the target, by its address: the site hears only of one that the person chose. */
+  async function previews(): Promise<{
+    test: TestService;
+    asks: (url: string, jobId?: string, lookFor?: string) => Promise<string>;
+  }> {
+    const test = await testService();
+    let by = '';
+    Object.assign(test.checker, {
+      problem: async (_target: unknown, who: string) => {
+        by = who;
+        return null;
+      },
+    });
+    const asks = async (url: string, jobId?: string, lookFor?: string): Promise<string> => {
+      await test.service.previewJob(jobInput(monitor({ target: page(url, lookFor) })), jobId);
+      return by;
+    };
+    return { test, asks };
+  }
+
+  it('is a check of the agent as long as the user has not accepted it', async () => {
+    const { test, asks } = await previews();
+    await test.say('Watch the shop');
+    const url = 'https://shop.example/5090';
+    // A search of the agent listed it.
+    test.thread.last.addresses.add(url);
+    const { id } = headOf(await test.thread.tool('monitor_draft', { title: 'GPU', watch: 'page', target: url }));
+    await test.thread.answer('Turn it on.');
+    const { target, updatedAt } = test.service.job(id as string).job;
+    expect(target).toMatchObject({ url });
+    expect(await asks(url, id as string)).toBe('agent');
+    // The address stays the one of the agent when the user writes what to look for.
+    expect(await asks(url, id as string, 'price')).toBe('agent');
+    // Another one, that the user wrote into the form, and a form of its own.
+    expect(await asks('https://other.example/', id as string)).toBe('person');
+    expect(await asks(url)).toBe('person');
+    expect(await asks(url, 'j_99')).toBe('person');
+    test.service.answerProposal(id as string, true, updatedAt);
+    expect(await asks(url, id as string)).toBe('person');
+  });
+
+  it('is one also for a target that a change of the job proposes', async () => {
+    const { test, asks } = await previews();
+    const job = await test.service.addJob(jobInput(monitor({ target: page('https://a.example/') })));
+    await test.say('Watch the other shop');
+    test.thread.last.addresses.add('https://b.example/');
+    const draft = { id: job.id, title: 'GPU', watch: 'page', target: 'https://b.example/' };
+    await test.thread.tool('monitor_draft', draft);
+    await test.thread.answer('Use the card.');
+    expect(test.service.job(job.id).job.proposal?.input.target).toMatchObject({ url: 'https://b.example/' });
+    expect(await asks('https://b.example/', job.id)).toBe('agent');
   });
 });
 
@@ -237,6 +296,34 @@ describe('messages', () => {
     expect(test.runs.last.input.prompt).toContain('Size 42, please');
   });
 
+  it('gives a run that got the web nothing of what a private one said', async () => {
+    const test = await testService();
+    const { service } = test;
+    const { id } = await service.addJob(jobInput({ reads: 'private' }));
+    await ran(test, id, told('Your test at Dr Kern is on 4 March.', { question: 'Shall I move it?' }));
+    const [asked] = service.today().needs;
+    await service.patchJob(id, { reads: 'web' });
+    // The answer to the old question comes after the change.
+    await test.say('Yes, to 5 March', { about: `message:${asked!.messageId}` });
+    await test.thread.answer('Noted.');
+    expect(service.job(id).job.answers).toEqual([]);
+    await test.after(MINUTE);
+    service.runJob(id);
+    await settle();
+    const { input } = test.runs.last;
+    expect(input.web).toBe(true);
+    const { runner } = (test.service as unknown as { core: { room: { runner: Runner } } }).core.room;
+    const given = `${input.prompt}${runner.jobData(input.runId, 1)?.text}`;
+    expect(given).toContain('Told last time: nothing yet.');
+    expect(given).not.toMatch(/Kern|March/);
+    // From then on it hears of its own runs again.
+    await test.runs.last.end({ value: told('Three new papers.') });
+    await test.after(MINUTE);
+    service.runJob(id);
+    await settle();
+    expect(runner.jobData(test.runs.last.input.runId, 1)?.text).toContain('Three new papers.');
+  });
+
   it('sends less of this to the brief, also when a change of the job waits', async () => {
     const test = await testService();
     const { service } = test;
@@ -286,6 +373,28 @@ describe('what a run did', () => {
     test.thread.entries = () => Promise.reject(new Error('gone'));
     expect((await service.run(run!.id)).entries).toEqual([]);
     await expect(service.run('r_99')).rejects.toMatchObject({ code: 'E_NOT_FOUND' });
+  });
+});
+
+describe('what a run wrote without a message', () => {
+  it('is on its page: the text, the report and the question', async () => {
+    const test = await testService();
+    const { service } = test;
+    const { id } = await service.addJob(quietRoutine({ delivery: 'log', plan: { type: 'every', minutes: 60 } }));
+    const ends = async (value: Record<string, unknown>): Promise<string> => {
+      await test.after(HOUR);
+      await test.runs.last.end({ value });
+      return service.job(id).runs[0]!.id;
+    };
+    const run = await ends(told('One new paper.', { report: '# The paper', question: 'Read it?' }));
+    expect(await service.run(run)).toMatchObject({
+      run: { result: 'quiet', messageId: null },
+      message: null,
+      output: { message: 'One new paper.', report: '# The paper', question: 'Read it?' },
+    });
+    expect((await service.run(await ends({ result: 'silent', reason: 'Nothing.' }))).output).toBeNull();
+    await service.patchJob(id, { delivery: 'message' });
+    expect(await service.run(await ends(told('Two.')))).toMatchObject({ message: { text: 'Two.' }, output: null });
   });
 });
 

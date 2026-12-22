@@ -14,6 +14,7 @@ import { Database } from './database.js';
 import { forgetting } from './forget.js';
 import { jobStore } from './jobs.js';
 import { keepStore } from './keep.js';
+import { MessageWords } from './message-words.js';
 import { messageStore } from './messages.js';
 import { MIGRATIONS } from './migrations.js';
 import { noteStore } from './notes.js';
@@ -73,17 +74,23 @@ export function openPersonalStore(options: PersonalStoreOptions): { store: Perso
 
 function storeOn(db: Database, closed: () => void): PersonalStore {
   const words = new SaidWords(db);
+  const cards = new MessageWords(db);
   const forgets = forgetting(db, words);
   const jobs = jobStore(db);
   const messages = messageStore(db);
   return {
-    ...threadStore(db, words, forgets),
+    ...threadStore(db, words, cards, forgets),
     ...noteStore(db, forgets),
     ...jobs,
     ...messages,
     ...runStore(db, jobs, messages),
     ...activityStore(db),
-    ...keepStore(db, words),
+    ...keepStore(db, {
+      drop() {
+        words.drop();
+        cards.drop();
+      },
+    }),
     get onChange() {
       return db.onChange;
     },

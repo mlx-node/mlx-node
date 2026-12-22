@@ -28,6 +28,15 @@ export const PERSONAL = {
   loading: 'Personal is loading',
   load: {
     title: 'Personal did not load',
+    /** One list, while the rest of Personal works. */
+    today: 'Today did not load',
+    thread: 'The conversation did not load',
+    messages: 'The messages did not load',
+    message: 'The message did not load',
+    routines: 'The routines did not load',
+    routine: 'The routine did not load',
+    notes: 'The notes did not load',
+    activity: 'The activity did not load',
     again: 'Try again',
   },
   more: 'Show more',
@@ -50,6 +59,9 @@ export const PERSONAL = {
 
   /** `there`: the description for the Personal of another computer. */
   store: {
+    /** What works also then. */
+    turnOff: 'Turn off',
+    settings: 'Personal settings',
     locked: {
       title: 'Personal is open somewhere else',
       description: 'Another copy of Portato on this computer uses it now. Close that copy, then try again.',
@@ -95,12 +107,7 @@ export const PERSONAL = {
     hostLanguage: 'Same as {host}',
   },
 
-  thread: {
-    title: 'The thread',
-    empty: { title: 'Nothing here yet', description: 'Messages and answers show here.' },
-    earlier: 'Show earlier',
-    you: 'You',
-  },
+  thread: { earlier: 'Show earlier' },
   kinds: {
     reminder: 'Reminder',
     routine: 'Routine',
@@ -109,31 +116,19 @@ export const PERSONAL = {
     brief: 'Brief',
     problem: 'Problem',
     hello: 'Hello',
-    tidy: 'Tidy',
   },
-  jobGroups: { routine: 'Routines', monitor: 'Monitors', reminder: 'Reminders', task: 'Tasks' },
-  jobStates: { draft: 'Waits for you', on: 'On', paused: 'Paused', ended: 'Ended' },
   jobs: { empty: { title: 'No routines yet', description: 'Ask Personal to remind you or to watch something.' } },
-  noteKinds: { rule: 'Rules', preference: 'Preferences', person: 'People', fact: 'Facts', plan: 'Plans' },
-  noteAuthors: {
-    person: 'You wrote it',
-    agent: 'From the chat',
-    writer: 'Kept from what you typed',
-    tidy: 'From the nightly tidy',
-  },
-  notes: { empty: { title: 'No notes yet', description: 'Tell Personal something worth keeping.' } },
-  activity: { empty: { title: 'Nothing happened yet', description: 'Each run and each change of a note shows here.' } },
 
-  /** Why due work waits. */
+  /** Why due work waits: in the conversation, on Routines and on the iPhone. */
   waiting: {
     'engine-off': 'The engine is off',
     'no-model': 'No model on this computer',
-    busy: 'Waits until the engine is free',
+    busy: 'Starts when you and the engine are free',
     memory: 'Waits for free memory',
     battery: 'Waits until the computer has power',
     offline: 'Waits for the internet',
-    'other-computer': 'Waits for the engine of your other computer',
-    limit: 'No more runs today',
+    'other-computer': 'Waits until Portato uses the engine of this computer',
+    limit: "Today's limit is reached",
   },
 
   /** The rows under an answer. */

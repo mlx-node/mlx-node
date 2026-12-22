@@ -103,15 +103,11 @@ const PAUSE_ITEMS: PersonalPresentation['items'] = [
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-/** `14:00`, `tomorrow 08:00` or `Fri 08:00`, in the computer's zone. */
+/** `14:00` or `Fri 08:00`, in the computer's zone. No "tomorrow": the menu is not made again when a day begins. */
 function clockOf(at: number, now: number): string {
   const when = new Date(at);
   const clock = `${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
-  const today = new Date(now);
-  const dayAfter = (days: number): string =>
-    new Date(today.getFullYear(), today.getMonth(), today.getDate() + days).toDateString();
-  if (when.toDateString() === dayAfter(0)) return clock;
-  return `${when.toDateString() === dayAfter(1) ? 'tomorrow' : WEEKDAYS[when.getDay()]} ${clock}`;
+  return when.toDateString() === new Date(now).toDateString() ? clock : `${WEEKDAYS[when.getDay()]} ${clock}`;
 }
 
 /** The rows of Personal, or null while it is off. */

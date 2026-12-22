@@ -9,60 +9,59 @@ import type { JobReads, NoteKind, PersonalNote, PersonalSettings, WritingStyle }
 
 // ---- Fences ------------------------------------------------------------------------------------------------------
 
-/** The tags the app itself writes into a prompt. */
+/** The tags that the app and the agent write into a prompt. */
 export const PROMPT_TAGS = [
   'now',
   'about_user',
   'earlier_chat',
+  'old_note',
   'notes',
   'messages',
   'chat',
   'told',
   'user_query',
+  'user_info',
+  'attached_files',
+  'file_contents',
+  'system-reminder',
 ] as const;
+
+const HIDDEN = String.raw`\p{Cf}\p{Default_Ignorable_Code_Point}`;
+/** A character of a tag, or its full-width form. */
+const tagChar = (char: string): string => `[${char}${String.fromCharCode(char.charCodeAt(0) + 0xfee0)}]`;
+/** One of these tags, also with spaces, hidden characters or line breaks in it, or in full-width characters. */
+const APP_TAG = new RegExp(
+  String.raw`[<＜﹤][\s\p{C}${HIDDEN}/／]*(` +
+    PROMPT_TAGS.map((tag) => tag.split('').map(tagChar).join(`[${HIDDEN}]*`)).join('|') +
+    String.raw`)(?![\w０-９Ａ-Ｚａ-ｚ-])(?:[^>＞﹥]{0,80}[>＞﹥])?`,
+  'giu',
+);
+const ALL_HIDDEN = new RegExp(`[${HIDDEN}]`, 'gu');
 
 /**
  * Text of a model, a page or the user, safe inside one of the app's fences: a tag of the app in it loses its angle
  * brackets, so nothing can close a fence or bring a clock of its own.
  */
 export function defused(text: string): string {
-  let out = '';
-  let at = 0;
-  while (at < text.length) {
-    const open = text.indexOf('<', at);
-    if (open === -1) return out + text.slice(at);
-    out += text.slice(at, open);
-    let name = open + 1;
-    while (text[name] === '/' || text[name] === ' ') name++;
-    const rest = text.slice(name, name + 16).toLowerCase();
-    const tag = PROMPT_TAGS.find((known) => rest.startsWith(known) && !isWordCode(rest.charCodeAt(known.length)));
-    if (tag === undefined) {
-      out += '<';
-      at = open + 1;
-      continue;
-    }
-    const close = text.indexOf('>', name);
-    const end = close === -1 || close - name > 80 ? name + tag.length : close + 1;
-    out += `(${tag})`;
-    at = end;
-  }
-  return out;
+  return text.replace(APP_TAG, (_, tag: string) => `(${tag.replace(ALL_HIDDEN, '').normalize('NFKC').toLowerCase()})`);
 }
 
-function isWordCode(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code === 45
-  );
-}
+const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+const LINE_BREAKS_AND_TABS = /[\t\n\v\f\r\u0085\u2028\u2029]/g;
 
-/** One line of a list in a fence. */
+/** One line of a list in a fence. Flat first: a line break in a tag must not hide the tag. */
 export function oneLine(text: string, max: number): string {
-  const flat = defused(text).split('\n').join(' ').split('\r').join(' ').split('\t').join(' ').trim();
+  const flat = defused(text.replace(LINE_BREAKS_AND_TABS, ' ')).trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`;
+}
+
+/** A text of several lines in a fence: each line has a mark, so none of them looks like a line of the app. */
+export function quotedLines(text: string): string {
+  return defused(text)
+    .trim()
+    .split(LINE_BREAK)
+    .map((line) => `> ${line}`)
+    .join('\n');
 }
 
 // ---- The thread --------------------------------------------------------------------------------------------------
@@ -144,7 +143,7 @@ export interface SkillLine {
 }
 
 const NO_WEB =
-  '# Web\nThere is no web search now. If a question needs it, say that the user can set it up in Settings, Web search.';
+  '# Web\nThere is no web search now. If a question needs it, say that the user can choose a provider on the Web Search page.';
 
 /** The system prompt of a thread session. `web`: the text of Chat's web rules; null when no provider is set. */
 export function threadSystem(input: { agentName: string; skills: readonly SkillLine[]; web: string | null }): string {
@@ -179,11 +178,13 @@ const KIND_HEADS: Record<NoteKind, string> = {
 
 /**
  * The notes block, and the ids of the notes in it. `notes` come in the order they may be dropped from the end: rules,
- * pinned, then the others by use. `chars` holds the block to its budget; a rule is never dropped.
+ * pinned, then the others by use. `chars` holds the block to its budget. A note without a place is counted in a line of
+ * its own, a rule too: the agent has to know that there is more.
  */
 export function aboutUser(input: {
   settings: Pick<PersonalSettings, 'userName' | 'style' | 'styleNote'>;
-  notes: readonly PersonalNote[];
+  /** Null: they stay on the user's computer. */
+  notes: readonly PersonalNote[] | null;
   /** The day in words, such as "Tuesday 2026-12-22". */
   today: string;
   dayOf(at: number): string;
@@ -191,10 +192,14 @@ export function aboutUser(input: {
 }): { text: string; ids: string[] } {
   const lines = new Map<NoteKind, string[]>();
   const ids: string[] = [];
+  const without: PersonalNote[] = [];
   let left = input.chars;
-  for (const note of input.notes) {
+  for (const note of input.notes ?? []) {
     const line = `- ${oneLine(note.text, 400)} (${note.id}, ${input.dayOf(note.updatedAt)})`;
-    if (note.kind !== 'rule' && line.length > left) continue;
+    if (line.length > left) {
+      without.push(note);
+      continue;
+    }
     left -= line.length;
     ids.push(note.id);
     lines.set(note.kind, [...(lines.get(note.kind) ?? []), line]);
@@ -207,12 +212,20 @@ export function aboutUser(input: {
     const rows = lines.get(kind);
     if (rows !== undefined) out.push(`${KIND_HEADS[kind]}:`, ...rows);
   }
-  if (ids.length === 0) out.push('No notes yet.');
+  if (input.notes === null) out.push("The notes stay on the user's computer while another computer does the work.");
+  else if (input.notes.length === 0) out.push('No notes yet.');
+  if (without.length > 0) out.push(withoutLine(without));
   out.push(
     '</about_user>',
     "Notes can be old. If the user's message says something else, the message is right: change the note.",
   );
   return { text: out.join('\n'), ids };
+}
+
+function withoutLine(notes: readonly PersonalNote[]): string {
+  const rules = notes.filter((note) => note.kind === 'rule').length;
+  const more = notes.length === 1 ? '1 more note is' : `${notes.length} more notes are`;
+  return `${more} not shown here${rules === 0 ? '' : `, ${rules} of them rules`}: find more with memory_search.`;
 }
 
 /**
@@ -221,6 +234,8 @@ export function aboutUser(input: {
  */
 export function earlierChat(input: {
   handover: string | null;
+  /** The day of the note when it is of an older session. */
+  handoverOn: string | null;
   said: readonly Pick<SaidRow, 'who' | 'text'>[];
   endedOn: string;
   /** Files of it that the agent can no longer read. */
@@ -239,7 +254,11 @@ export function earlierChat(input: {
   }
   if (rows.length === 0 && input.handover === null) return null;
   const out = [`<earlier_chat until="${input.endedOn}">`];
-  if (input.handover !== null) out.push('Your note about it:', defused(input.handover).trim());
+  if (input.handover !== null) {
+    const head =
+      input.handoverOn === null ? 'Your note about it:' : `Your note of an earlier chat, ${input.handoverOn}:`;
+    out.push(head, defused(input.handover).trim());
+  }
   if (rows.length > 0) out.push('Its last messages. Yours can quote web pages:', ...rows);
   if (input.closedFiles.length > 0) {
     out.push(
@@ -416,7 +435,7 @@ export function briefTask(wishes: string): string {
   return [
     "Choose for the user's morning brief. job_data has numbered items.",
     'Take the points the user would regret missing today. First a deadline of today or tomorrow, then something that waits for a decision of the user, then news.',
-    'Fewer than 3 is fine. Do not fill up. No greeting, no weather, no summary of your own work.',
+    'Fewer than 3 is fine. Do not fill up. No greeting, no summary of your own work. Do not add anything that is not in job_data.',
     `Wishes of the user for the brief: ${wishes.trim() === '' ? 'none' : oneLine(wishes, 1_000)}`,
   ].join('\n');
 }

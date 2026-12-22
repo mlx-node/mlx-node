@@ -383,6 +383,11 @@
   white-space: nowrap;
 }
 
+/* The muted grey is too weak on the tint of the open row. */
+.row[data-open] .last {
+  color: var(--text-secondary);
+}
+
 .lastPhase {
   display: inline-flex;
   align-items: center;
@@ -677,7 +682,7 @@
 
 .none {
   margin: 0;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .fault {
@@ -709,7 +714,7 @@
 }
 
 .fact dt {
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .fact dd {
@@ -769,7 +774,7 @@
 }
 
 .runMeta {
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
@@ -834,9 +839,30 @@
     padding-inline: 0;
   }
 
-  /* What runs or what went wrong needs the line. The open row and the form have the plan. */
-  .when[data-tone='live'] .planPart,
-  .when[data-tone='fault'] .planPart {
+  /* A sentence that breaks between its words: a cut plan would be whole nowhere. */
+  .when {
+    display: block;
+    white-space: normal;
+  }
+
+  .when > .plan {
+    overflow: visible;
+  }
+
+  .when > .dot {
+    margin-inline: 6px;
+  }
+
+  .when .statusSlot.statusSlot {
+    display: inline-flex;
+    max-width: 100%;
+    vertical-align: bottom;
+    white-space: nowrap;
+  }
+
+  /* What runs or what went wrong needs the line. The open row has the plan. */
+  .row:not([data-open]) .when[data-tone='live'] .planPart,
+  .row:not([data-open]) .when[data-tone='fault'] .planPart {
     display: none;
   }
 

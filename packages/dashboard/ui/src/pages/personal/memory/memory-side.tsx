@@ -10,6 +10,7 @@ import { personalProblem } from '../../../lib/personal/api';
 import { useChanges, useSettings } from '../../../lib/personal/lists';
 import { useMinute } from '../../../lib/personal/minute';
 import { problemDetail, problemWords } from '../../../lib/personal/problem-words';
+import { useTimes } from '../../../lib/personal/times';
 import type { NoteChange } from '../../../lib/personal/types';
 import { saveSettings, undoBatch } from '../../../lib/personal/writes';
 import { toast } from '../../../lib/toast';
@@ -37,6 +38,7 @@ function Learned({
   onOpen: (noteId: string) => void;
 }): ReactElement {
   const live = useChanges();
+  const { zone } = useTimes();
   const since = useMinute() - WEEK_MS;
   const { data, error, isLoadingMore, loadMore } = live;
   const oldest = data?.rows.at(-1)?.at ?? 0;
@@ -84,6 +86,7 @@ function Learned({
       {failure}
       <MemoryLearned
         changes={changes}
+        zone={zone}
         limit={3}
         onOpen={onOpen}
         onUndo={async ({ id }) => {

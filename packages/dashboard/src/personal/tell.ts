@@ -6,6 +6,8 @@ import type { MessageRow, PersonalNotices, PersonalStore } from './ports.js';
 /** More of one kind than this come as one. */
 const SINGLE_MAX = 2;
 
+const idsOf = (messages: readonly MessageRow[]): string[] => messages.map((message) => message.id);
+
 /** What a notification says under its title. */
 function bodyOf(message: MessageRow): string {
   const points = message.points.map((point) => point.text).join(' · ');
@@ -26,7 +28,7 @@ function tellEach(notices: PersonalNotices, messages: readonly MessageRow[]): vo
 }
 
 function tellAsOne(notices: PersonalNotices, messages: readonly MessageRow[], now: number): void {
-  const ids = messages.map((message) => message.id);
+  const ids = idsOf(messages);
   notices.tellMany(ids.length, now, ids);
 }
 
@@ -34,19 +36,17 @@ function tellAsOne(notices: PersonalNotices, messages: readonly MessageRow[], no
 export function sendDue(store: PersonalStore, notices: PersonalNotices, now: number): void {
   const due = store.dueNotices(now).filter((message) => message.state === 'open' && !message.read);
   if (due.length === 0) return;
-  // First, so a notification that fails to go out never comes again with each tick.
-  store.notified(
-    due.map((message) => message.id),
-    now,
-  );
   const held = due.filter((message) => message.notifyAt !== null && message.notifyAt > message.at);
   const late = due.filter((message) => !held.includes(message) && isLate(store, message));
   const asOne = held.length > 1 || held.length + late.length > SINGLE_MAX ? [...held, ...late] : [];
-  if (asOne.length > 0) tellAsOne(notices, asOne, now);
-  tellEach(
-    notices,
-    due.filter((message) => !asOne.includes(message)),
-  );
+  const single = due.filter((message) => !asOne.includes(message));
+  // Marked first, so a notification that fails to go out never comes again with each tick.
+  if (asOne.length > 0) {
+    store.notified(idsOf(asOne), now, true);
+    tellAsOne(notices, asOne, now);
+  }
+  store.notified(idsOf(single), now);
+  tellEach(notices, single);
 }
 
 function isLate(store: PersonalStore, message: MessageRow): boolean {
@@ -57,10 +57,7 @@ function isLate(store: PersonalStore, message: MessageRow): boolean {
 export function sendReturned(store: PersonalStore, notices: PersonalNotices, now: number): void {
   const back = store.returnMessages(now);
   if (back.length === 0) return;
-  store.notified(
-    back.map((message) => message.id),
-    now,
-  );
+  store.notified(idsOf(back), now);
   if (back.length > SINGLE_MAX) tellAsOne(notices, back, now);
   else tellEach(notices, back);
 }

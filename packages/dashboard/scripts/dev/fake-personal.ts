@@ -29,8 +29,10 @@ import { dispatchMain } from '../../src/api/dispatch.js';
 import { ApiError, toFailure, type ApiResponse } from '../../src/api/errors.js';
 import type { ChatHostEvent, ChatHostState, ConversationEvent } from '../../src/chat/types.js';
 import { whenAt } from '../../src/personal/day-words.js';
+import { storedOutput } from '../../src/personal/output.js';
 import { firstTime, nextTimes, planProblem, planWords, timeAfter } from '../../src/personal/plan.js';
 import type { JobRow, MessageRow, PersonalApi, PersonalStore, Rev, ThreadPrompt } from '../../src/personal/ports.js';
+import { NO_JOB, NO_RUN } from '../../src/personal/service/jobs.js';
 import { defaultPersonalSettings } from '../../src/personal/settings.js';
 import { openPersonalStore } from '../../src/personal/store/open.js';
 import type {
@@ -92,7 +94,7 @@ const SLOW_MS = 1_500;
 const FAIL_MS = 400;
 const TICK_MS = 1_000;
 const PAGE = 20;
-const STEPS = ['Searching the web', 'Reading 3 pages', 'Comparing what they say', 'Writing the message'];
+const STEPS = ['Starts', 'Searches the web', 'Reads a page', 'Writes the result'];
 const REVS: readonly Rev[] = ['thread', 'messages', 'jobs', 'notes', 'activity', 'settings'];
 
 /** A run that works: `endsAt` is when the clock ends it. */
@@ -107,8 +109,8 @@ function paged<Row>(rows: Row[], limit: number): { rows: Row[]; hasMore: boolean
   return { rows: rows.slice(0, limit), hasMore: rows.length > limit };
 }
 
-function found<Row>(row: Row | null, name: string): Row {
-  if (row === null) throw ApiError.notFound(`This ${name} is gone.`);
+function found<Row>(row: Row | null, sentence: string): Row {
+  if (row === null) throw ApiError.notFound(sentence);
   return row;
 }
 
@@ -208,6 +210,7 @@ export class FakePersonal implements PersonalApi {
       isSetUp: this.isSetUp,
       problem: this.problem,
       agentName: this.saved.agentName,
+      zone: this.zone(),
       isPaused: this.isPaused,
       pausedUntil: this.pausedUntil,
       conversationId: works ? liveId : null,
@@ -315,7 +318,7 @@ export class FakePersonal implements PersonalApi {
     return {
       brief: brief === undefined ? null : this.wireMessage(brief),
       needs: this.needs(),
-      comingUp: this.coming(),
+      comingUp: this.coming(true),
       watching: {
         count: monitors.length,
         checkedAt: newest(monitors.map((job) => job.checkedAt)),
@@ -347,12 +350,14 @@ export class FakePersonal implements PersonalApi {
         at: item.at,
         jobId: item.jobId,
         messageId: item.id,
+        asks: item.question !== null,
       });
     }
     return items.sort((a, b) => b.at - a.at);
   }
 
-  private coming(): ComingItem[] {
+  /** `all`: with the messages that the user put off. They are not the next thing that the agent does. */
+  private coming(all = false): ComingItem[] {
     const now = Date.now();
     const zone = this.zone();
     const items: ComingItem[] = [];
@@ -365,6 +370,10 @@ export class FakePersonal implements PersonalApi {
       const today = momentAt(dateIn(now, zone), this.saved.brief.time, zone);
       const at = today > now ? today : momentAt(addDays(dateIn(now, zone), 1), this.saved.brief.time, zone);
       items.push({ jobId: null, kind: 'brief', title: 'Morning brief', at });
+    }
+    for (const { id, jobId, kind, title, laterUntil } of all ? this.store.messages({ limit: 200, later: true }) : []) {
+      const shown = kind === 'problem' || kind === 'hello' ? 'reminder' : kind;
+      items.push({ jobId, kind: shown, title, at: laterUntil!, messageId: id });
     }
     return items
       .filter((item) => item.at < now + 2 * DAY)
@@ -391,7 +400,7 @@ export class FakePersonal implements PersonalApi {
   async threadPart(id: string): Promise<ThreadPartBody> {
     const all = this.store.sessions(500);
     const index = all.findIndex((part) => part.sessionId === id);
-    if (index === -1) throw ApiError.notFound('This part of the chat is gone.');
+    if (index === -1) throw ApiError.notFound('This part of the conversation is gone.');
     const { sessionId, startedAt, endedAt, why, closedFiles } = all[index]!;
     const messages = this.store.messages({
       limit: 500,
@@ -407,7 +416,7 @@ export class FakePersonal implements PersonalApi {
   }
 
   async deletePart(id: string): Promise<void> {
-    if (!this.store.dropSession(id)) throw ApiError.notFound('This part of the chat is gone.');
+    if (!this.store.dropSession(id)) throw ApiError.notFound('This part of the conversation is gone.');
     this.sessions.delete(id);
     if (this.thread_.liveId === id) this.thread_.drop();
   }
@@ -466,7 +475,7 @@ export class FakePersonal implements PersonalApi {
   }
 
   message(id: string): PersonalMessage {
-    return this.wireMessage(found(this.store.message(id), 'message'));
+    return this.wireMessage(found(this.store.message(id), 'This message is gone.'));
   }
 
   readMessages(ids: readonly string[]): void {
@@ -475,7 +484,7 @@ export class FakePersonal implements PersonalApi {
 
   answerMessage(id: string, answer: MessageAnswer, until?: When): PersonalMessage {
     const more = until === undefined ? {} : { until: this.at(until) };
-    return this.wireMessage(found(this.store.answerMessage(id, answer, Date.now(), more), 'message'));
+    return this.wireMessage(found(this.store.answerMessage(id, answer, Date.now(), more), 'This message is gone.'));
   }
 
   doneMessages(ids: readonly string[]): void {
@@ -510,7 +519,7 @@ export class FakePersonal implements PersonalApi {
   }
 
   private row(id: string): JobRow {
-    return found(this.store.job(id), 'job');
+    return found(this.store.job(id), NO_JOB);
   }
 
   jobs(): PersonalJob[] {
@@ -560,7 +569,7 @@ export class FakePersonal implements PersonalApi {
       patch.plan === undefined || job.state !== 'on'
         ? job.nextAt
         : firstTime({ ...job, ...patch }, Date.now(), this.zone());
-    return this.wireJob(found(this.store.patchJob(id, { ...patch, nextAt, problem: null }), 'job'));
+    return this.wireJob(found(this.store.patchJob(id, { ...patch, nextAt, problem: null }), NO_JOB));
   }
 
   setJobState(id: string, state: 'on' | 'paused' | 'ended', until?: When): PersonalJob {
@@ -573,7 +582,7 @@ export class FakePersonal implements PersonalApi {
       problem: null,
       fails: 0,
     });
-    return this.wireJob(found(patched, 'job'));
+    return this.wireJob(found(patched, NO_JOB));
   }
 
   answerProposal(id: string, accept: boolean, seen: number): PersonalJob {
@@ -584,7 +593,7 @@ export class FakePersonal implements PersonalApi {
     const change = accept
       ? { ...job.proposal.input, nextAt: firstTime(job.proposal.input, Date.now(), this.zone()) }
       : {};
-    return this.wireJob(found(this.store.patchJob(id, { ...change, proposal: null }), 'job'));
+    return this.wireJob(found(this.store.patchJob(id, { ...change, proposal: null }), NO_JOB));
   }
 
   deleteJob(id: string): void {
@@ -594,31 +603,32 @@ export class FakePersonal implements PersonalApi {
   }
 
   restoreJob(id: string): PersonalJob {
-    return this.wireJob(found(this.store.restoreJob(id), 'job'));
+    return this.wireJob(found(this.store.restoreJob(id), NO_JOB));
   }
 
   runJob(id: string): PersonalRun {
     const job = this.row(id);
     const open = this.store.runsOf(id, 5).find((run) => run.endedAt === null);
     if (open !== undefined) return open;
-    const run = found(this.claim(job, 'person'), 'job');
+    const run = found(this.claim(job, 'person'), NO_JOB);
     this.tick();
     return this.store.run(run.id) ?? run;
   }
 
   async run(id: string): ReturnType<PersonalApi['run']> {
-    const run = found(this.store.run(id), 'run');
+    const run = found(this.store.run(id), NO_RUN);
     const message_ = run.messageId === null ? null : this.store.message(run.messageId);
     const session = run.sessionId === null ? undefined : this.sessions.get(run.sessionId);
     return {
       run,
       message: message_ === null ? null : this.wireMessage(message_),
+      output: message_ === null ? storedOutput(this.store.runOutput(run.id)) : null,
       entries: session?.entries ?? [],
     };
   }
 
   stopRun(id: string): PersonalRun {
-    const run = found(this.store.run(id), 'run');
+    const run = found(this.store.run(id), NO_RUN);
     if (run.endedAt !== null) return run;
     if (this.work?.runId === id) this.work = null;
     this.store.finishRun(
@@ -626,7 +636,7 @@ export class FakePersonal implements PersonalApi {
       { at: Date.now(), state: 'cancelled', result: 'cancelled', why: 'You stopped it.' },
       this.nextOf(run),
     );
-    return found(this.store.run(id), 'run');
+    return found(this.store.run(id), NO_RUN);
   }
 
   private stopWork(why: string): void {
@@ -746,11 +756,11 @@ export class FakePersonal implements PersonalApi {
   }
 
   patchNote(id: string, patch: Partial<NoteInput>): PersonalNote {
-    return found(this.store.editNote(id, patch, 'person'), 'note').note;
+    return found(this.store.editNote(id, patch, 'person'), 'This note is gone.').note;
   }
 
   forgetNote(id: string): NoteChange {
-    return found(this.store.forgetNote(id, 'person'), 'note');
+    return found(this.store.forgetNote(id, 'person'), 'This note is gone.');
   }
 
   changes(before?: number): { changes: NoteChange[]; hasMore: boolean } {

@@ -672,9 +672,9 @@ describe('the end of the sender', () => {
 });
 
 describe('parsePushRegistration', () => {
-  it('takes the five fields of an app from before Personal, which gets no message of it', () => {
+  it('takes the five fields of an app from before Personal, and keeps that apart from off', () => {
     const { deviceId: _left, tells: _tells, ...registration } = newRegistration(PHONE);
-    expect(parsePushRegistration({ v: 1, ...registration })).toEqual({ ...registration, tells: 'off' });
+    expect(parsePushRegistration({ v: 1, ...registration })).toStrictEqual(registration);
   });
 
   it('takes exactly the six fields, with an address of the service and a key of 32 bytes', () => {

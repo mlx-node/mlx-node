@@ -87,7 +87,8 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
     },
   },
   memory_save: {
-    description: 'Save a note about the user, or change one with its id. It needs the words of the user.',
+    description:
+      'Save a note about the user, or change one with its id. It needs the words of the user. A question of theirs is no note.',
     example: '{"kind": "fact", "text": "Lena is allergic to nuts.", "quote": "Lena is allergic to nuts"}',
     args: {
       id: id('The note to change'),
@@ -109,7 +110,7 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
     },
   },
   memory_forget: {
-    description: 'Forget one note.',
+    description: 'Forget one note that the user names. At most 3 a turn, unless they ask for all.',
     example: '{"id": "n_31"}',
     args: { id: { ...id('The note id'), required: true } },
   },

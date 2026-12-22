@@ -7,12 +7,15 @@ export const SETTINGS_PERSONAL = {
   },
   saveFailed: 'The setting was not saved',
   loading: 'The settings of Personal load.',
+  loadFailed: 'The settings of Personal did not load.',
   again: 'Try again',
 
-  /** In the place of the settings. */
+  /** In the place of the settings, or over them. */
   instead: {
     missing: 'This Portato has no Personal yet. Update Portato on this computer.',
-    problem: 'The data of Personal does not open, so its settings cannot change now.',
+    failed: 'Personal did not load.',
+    problem: 'The data of Personal does not open, so nothing of it runs now. You can still change its settings.',
+    problemAtFirst: 'The data of Personal does not open, so it cannot be set up now.',
     firstRun: 'Personal is not set up yet. It asks four short questions first.',
     open: 'Open Personal',
     setUp: 'Set it up',
@@ -22,6 +25,9 @@ export const SETTINGS_PERSONAL = {
     title: 'Personal',
     on: 'It keeps your notes and runs its reminders, routines and monitors.',
     off: 'It is off. Nothing runs and no message comes. Your notes and routines are kept.',
+    /** Its data does not open. */
+    onLater: 'It is on, and works again when its data opens.',
+    offAnyway: 'It is off. Nothing runs and no message comes.',
   },
   turnOff: {
     title: 'Turn Personal off?',
@@ -30,6 +36,8 @@ export const SETTINGS_PERSONAL = {
     stopsOne: '{things} stops.',
     nothing: 'Nothing is planned now.',
     unknown: 'Its reminders, routines and monitors stop.',
+    /** Its data does not open. */
+    laterToo: 'Nothing of it runs now, and nothing starts when its data opens again.',
     running: 'What runs now ends.',
     kept: 'Your notes stay on this computer.',
     keptThere: 'Your notes stay on {host}.',
@@ -60,7 +68,8 @@ export const SETTINGS_PERSONAL = {
     language: 'Language',
     computerLanguage: 'Same as this computer',
     computerLanguageThere: 'Same as {host}',
-    languageNote: 'For messages that come by themselves. An answer is in the language you write in.',
+    languageNote:
+      'For what {agent} writes by itself. An answer is in the language you write in. Short lines of the app are in English.',
     timeZone: 'Time zone',
     timeZoneNote: 'From this computer',
     timeZoneThere: 'The one of {host}',
@@ -76,14 +85,15 @@ export const SETTINGS_PERSONAL = {
     days: 'Days',
     dayOptions: { daily: 'Every day', weekdays: 'Weekdays' },
     wishes: 'Your wishes',
-    wishesPlaceholder: 'For example: the weather in Vienna, and no sports',
-    sleep: 'Portato does not wake a sleeping computer. The brief comes when the computer is awake again.',
+    wishesPlaceholder: 'For example: deadlines first, and nothing about sports',
+    wishesNote: 'They help to pick the points. For news or the weather, make a routine that goes to the brief.',
+    sleep: 'Portato does not wake a sleeping computer. The brief comes when it wakes, up to 4 hours late.',
   },
 
   notifications: {
     title: 'Quiet hours and notifications',
     words: 'What a notification shows',
-    wordsNote: 'With the words of the message, with fixed words, or none.',
+    wordsNote: 'The words of the message, only what kind of message it is, or nothing.',
     open: 'Notifications',
   },
 
@@ -97,17 +107,19 @@ export const SETTINGS_PERSONAL = {
     notesNote: 'Read, change, export or delete them.',
     notesNoteThere: 'Read, change or export them.',
     elsewhere: 'Notes with the engine of another computer',
-    elsewhereOn: 'Your notes go to the other computer while Portato uses its engine.',
-    elsewhereOff: 'Personal waits while Portato uses the engine of another computer. Your notes stay here.',
+    elsewhereOn:
+      'Your notes go to the other computer when you write. Routines, tasks and monitors wait until Portato uses this computer again.',
+    elsewhereOff:
+      'Your notes stay here, and answers do without them. Routines, tasks and monitors wait until Portato uses this computer again.',
   },
 
   work: {
     title: 'Model and power',
     model: 'Model',
-    asChat: 'The one that Chat starts on.',
+    asChat: 'The same model as Chat.',
     ownModel: 'Only for Personal.',
-    useChat: 'Use the one of Chat',
-    modelGone: 'The model of Personal is not there any more. Until you pick another one, it uses the one of Chat.',
+    useChat: 'Same model as Chat',
+    modelGone: 'The model of Personal is not there any more. Until you pick another one, it uses the same model as Chat.',
     battery: 'Work on battery',
     batteryOn: 'Routines and monitors may use the model on battery.',
     batteryOff: 'Routines and monitors that need the model wait for power. Reminders still come.',

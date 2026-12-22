@@ -14,6 +14,11 @@ export interface ToolTurn {
   typed: readonly string[];
   /** The session's list for `web_fetch`: addresses the user typed, a search listed or a page linked to. */
   addresses: readonly string[];
+  /**
+   * Since the user's last message the agent has read a page, a search result, a file or pasted text. What it does now
+   * may be the wish of that text, so a tool that changes something looks for the wish in the user's own words.
+   */
+  hasRead?: boolean;
 }
 
 /** What the tools need from the rest of Personal. */
@@ -26,6 +31,8 @@ export interface ToolDeps {
   setSettings(patch: Partial<PersonalSettings>): void;
   /** A search provider is set. */
   webOn(): boolean;
+  /** The model is on another computer, and no words of a note go there. */
+  notesStay?(): boolean;
   /** Null for a session that is not the live one of the thread. */
   turn(sessionId: string): ToolTurn | null;
   /** What a run may read, as it was when the run started; null when it does not run now. */
@@ -56,6 +63,8 @@ export interface ToolContext {
   clock: DayClock;
   typed: readonly string[];
   addresses: readonly string[];
+  /** As in `ToolTurn`. */
+  hasRead: boolean;
   signal: AbortSignal;
 }
 

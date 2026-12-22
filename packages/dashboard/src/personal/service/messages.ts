@@ -71,7 +71,8 @@ export class MessageDesk {
     const reply = capChars(typed === '' ? prompt.text : typed, PERSONAL_LIMITS.message);
     store.answerMessage(message.id, 'answered', at, { reply });
     const { question } = message;
-    if (job !== null && question !== null && typed !== '') {
+    // What a run said before its job got the web stays out of the next runs, and an answer to it too.
+    if (job !== null && question !== null && typed !== '' && store.mayRepeat(message.id)) {
       const answer = { question, reply: capChars(typed, PERSONAL_LIMITS.message), at };
       store.patchJob(job.id, { answers: [...job.answers, answer].slice(-ANSWERS_KEPT) });
     }

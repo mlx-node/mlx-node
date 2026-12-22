@@ -28,7 +28,7 @@ function CardTitle({ message }: { message: PersonalMessage }): ReactNode {
   return (
     <>
       {kind} ·{' '}
-      {message.jobId === null ? (
+      {message.jobId === null || message.jobGone === true ? (
         message.title
       ) : (
         <Link className={styles.jobLink} to={jobAddress(message.jobId)}>
@@ -62,7 +62,11 @@ function PlainCard({ message }: { message: PersonalMessage }): ReactElement {
       </header>
       <div className={styles.body}>
         {shown.text === '' ? null : <MessageWords text={shown.text} />}
-        {question === null ? null : <p className={styles.question}>{question}</p>}
+        {question === null ? null : (
+          <p dir="auto" className={styles.question}>
+            {question}
+          </p>
+        )}
         {actBy === null || isOver ? null : (
           <p className={styles.when}>
             <Clock size={12} strokeWidth={1.75} aria-hidden="true" />

@@ -27,12 +27,13 @@ export type RoutineTarget =
 
 export type RoutineReads = 'web' | 'private' | 'nothing';
 export type RoutineDelivery = 'message' | 'brief' | 'log';
+/** Where a result ends up. `silent`: the brief is off, so what was for it comes as a message without a notification. */
+export type RoutinePlace = RoutineDelivery | 'silent';
 
 /** Why a due run has not started. `limit`: the day's runs are used up. */
 export type RoutineWait =
   | 'engine-off'
   | 'no-model'
-  | 'loading'
   | 'busy'
   | 'memory'
   | 'battery'
@@ -52,7 +53,7 @@ export interface RoutineTick {
 
 export interface RoutineRun {
   id: string;
-  /** `late`: its time passed while the computer was off. `change`: a monitor saw something new. */
+  /** `late`: later than planned. `change`: a monitor saw something new. */
   cause: 'time' | 'late' | 'change' | 'person';
   state: 'waiting' | 'running' | 'done' | 'failed' | 'cancelled';
   createdAt: number;
@@ -116,6 +117,8 @@ export interface RoutineItem {
   last: RoutineRun | null;
   /** Oldest first. The row draws the last 14. */
   ticks: readonly RoutineTick[];
+  /** The agent proposed it, and it ended before the user ever turned it on. */
+  neverOn?: boolean;
 }
 
 /** What a person sets when they make or change one. */

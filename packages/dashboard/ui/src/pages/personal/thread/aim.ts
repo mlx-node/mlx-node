@@ -5,6 +5,7 @@ import { THREAD } from '../../../components/personal/thread-strings';
 import { getMessage, personalProblem } from '../../../lib/personal/api';
 import { problemWords } from '../../../lib/personal/problem-words';
 import type { ThreadHit } from '../../../lib/personal/types';
+import { leaveEnd } from '../../../lib/stick-to-bottom';
 import type { Earlier, ShownPart } from './parts';
 import { entryNear } from './rows';
 
@@ -59,6 +60,7 @@ function show(
   const rect = target.getBoundingClientRect();
   const isFar = Math.abs(rect.top - root.getBoundingClientRect().top) > root.clientHeight * 2;
   const isTall = rect.height > root.clientHeight * 0.6;
+  leaveEnd(root);
   target.scrollIntoView({
     block: isStart || isTall ? 'start' : 'center',
     behavior: still || isFar ? 'instant' : 'smooth',

@@ -17,9 +17,11 @@ export type RunStore = Pick<
   | 'finishRun'
   | 'run'
   | 'runOutput'
+  | 'hasJobChanged'
   | 'openRuns'
   | 'runsOf'
   | 'countRuns'
+  | 'mayRepeatRun'
   | 'ticks'
 >;
 
@@ -83,7 +85,7 @@ const TICK_RUNS = MAX_TICKS * 10;
 export function runStore(
   db: Database,
   jobs: Pick<JobStore, 'patchJob'>,
-  messages: Pick<MessageStore, 'addMessage' | 'addBriefItems'>,
+  messages: Pick<MessageStore, 'addMessage' | 'message' | 'addBriefItems'>,
 ): RunStore {
   const wire = (n: number): PersonalRun => toRun(db.one<RunData>(`${RUN} WHERE n = ?`, n)!);
 
@@ -255,14 +257,17 @@ export function runStore(
         const sources = how.sources === undefined ? undefined : json(how.sources);
         end(run.n, { ...how, sources });
         const message = also.message === undefined ? null : messages.addMessage({ ...also.message, runId: id }, how.at);
-        if (also.brief !== undefined) messages.addBriefItems(also.brief.map((item) => ({ ...item, at: how.at })));
+        if (also.brief !== undefined) {
+          messages.addBriefItems(also.brief.map((item) => ({ ...item, at: how.at, runId: id })));
+        }
         if (run.job !== null) {
           db.moves('jobs');
           if (also.job !== undefined && isAsClaimed({ ...run, job: run.job })) {
             jobs.patchJob(idOf('j', run.job), also.job);
           }
         }
-        return { run: wire(run.n), message };
+        // Read again: it says whether its job has ended.
+        return { run: wire(run.n), message: message === null ? null : messages.message(message.id) };
       });
     },
 
@@ -277,6 +282,14 @@ export function runStore(
       );
     },
 
+    hasJobChanged(id) {
+      const run = db.one<{ job: number | null; job_version: number | null }>(
+        'SELECT job, job_version FROM runs WHERE n = ?',
+        numberOf('r', id),
+      );
+      return run !== null && run.job !== null && !isAsClaimed({ ...run, job: run.job });
+    },
+
     openRuns() {
       return db.all<RunData>(`${RUN} WHERE ended_at IS NULL ORDER BY n`).map(toRun);
     },
@@ -285,6 +298,15 @@ export function runStore(
       return db
         .all<RunData>(`${RUN} WHERE job = ? ORDER BY n DESC LIMIT ?`, numberOf('j', jobId), rows(limit))
         .map(toRun);
+    },
+
+    mayRepeatRun(id) {
+      const found = db.one(
+        `SELECT 1 FROM runs JOIN jobs ON jobs.n = runs.job
+          WHERE runs.n = ? AND (jobs.reads <> 'web' OR runs.n > jobs.web_after)`,
+        numberOf('r', id),
+      );
+      return found !== null;
     },
 
     countRuns({ since, jobId, kinds }) {

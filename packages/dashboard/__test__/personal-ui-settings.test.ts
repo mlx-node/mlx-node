@@ -6,6 +6,7 @@ import { act, createElement } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { BRIEF_LATE_MAX_MS } from '../src/personal/brief.js';
 import type { PersonalSettings, PersonalState } from '../src/personal/types.js';
 import type { ApiCall } from '../src/runtime.js';
 import { NOTIFICATION_PREFERENCES_WORDS as NOTIFY } from '../ui/src/components/arc-x/notification-preferences/notification-preferences.js';
@@ -195,6 +196,20 @@ describe('a text', () => {
     expect(saved()).toEqual([]);
   });
 
+  it('comes back with Escape while it is not saved yet', async () => {
+    await open();
+    await loaded();
+    const name = field(WORDS.about.agentName);
+    type(name, 'Mira');
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    act(() => void name.dispatchEvent(escape));
+    expect(escape.defaultPrevented).toBe(true);
+    expect(name.value).toBe('Ada');
+    act(() => name.blur());
+    await pause(900);
+    expect(saved()).toEqual([]);
+  });
+
   it('is saved when the page is left, and says it when that fails', async () => {
     const error = vi.spyOn(toast, 'error');
     refusals = 1;
@@ -297,6 +312,56 @@ describe('Off', () => {
   });
 });
 
+describe('with data that does not open', () => {
+  const problem = 'locked';
+
+  it('still offers the switch and the settings, and not what needs the data', async () => {
+    await open(
+      { 'POST /personal/power': { state: personalState({ problem, on: false }) } },
+      personalState({ problem }),
+    );
+    await loaded();
+    expect(shows(WORDS.instead.problem)).toBe(true);
+    expect(byRole(document.body, 'link', WORDS.memory.open)).toBeNull();
+    expect(byRole(document.body, 'button', WORDS.remove.action)).toBeNull();
+    await press(control('switch', WORDS.memory.learn));
+    await waitFor(() => saved().length === 1);
+    expect(saved()).toEqual([{ learn: false }]);
+
+    expect(shows(WORDS.power.onLater)).toBe(true);
+    await press(control('switch', WORDS.power.title));
+    await waitFor(() => shows(WORDS.turnOff.laterToo));
+    await press(control('button', WORDS.turnOff.confirm));
+    await waitFor(() => !isOn(WORDS.power.title));
+    expect(shows(WORDS.power.offAnyway)).toBe(true);
+  });
+});
+
+describe('Delete everything', () => {
+  it('leaves the keyboard at what stands there afterwards', async () => {
+    await open({ 'POST /personal/reset': { state: personalState({ on: false, isSetUp: false }) } });
+    await loaded();
+    const remove = control('button', WORDS.remove.action);
+    act(() => remove.focus());
+    await press(remove);
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    const confirm = byRole(byRole(document.body, 'dialog')!, 'button', WORDS.remove.action)!;
+    act(() => confirm.focus());
+    await press(confirm);
+    await waitFor(() => shows(WORDS.instead.firstRun) && byRole(document.body, 'dialog') === null, 3_000);
+    await pause(20);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement!.textContent).toContain(WORDS.instead.firstRun);
+  });
+});
+
+describe('the words about the brief', () => {
+  it('say how late it still comes', () => {
+    expect(BRIEF_LATE_MAX_MS / 3_600_000).toBe(4);
+    expect(WORDS.brief.sleep).toContain('up to 4 hours late');
+  });
+});
+
 describe('where the settings cannot be shown', () => {
   it('leads to the page of Personal before the first run', async () => {
     await open({}, personalState({ on: false, isSetUp: false }));
@@ -308,6 +373,7 @@ describe('where the settings cannot be shown', () => {
   it('tries again when they did not load', async () => {
     await open({ '/personal/settings': sequence(STUB_FAILURE, STUB_FAILURE, { settings: settings() }) });
     await waitFor(() => byRole(document.body, 'button', WORDS.again) !== null);
+    expect(shows(WORDS.loadFailed)).toBe(true);
     await press(control('button', WORDS.again));
     await waitFor(() => byRole(document.body, 'button', WORDS.again) !== null);
     await press(control('button', WORDS.again));

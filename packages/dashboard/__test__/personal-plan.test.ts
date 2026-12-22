@@ -1,6 +1,15 @@
 import { describe, expect, test } from 'vite-plus/test';
 
-import { lastMissed, nextTime, nextTimes, planProblem, planWords, readPlan, timeAfter } from '../src/personal/plan.js';
+import {
+  lastMissed,
+  nextTime,
+  nextTimes,
+  planLabel,
+  planProblem,
+  planWords,
+  readPlan,
+  timeAfter,
+} from '../src/personal/plan.js';
 import type { Plan } from '../src/personal/types.js';
 import { localOf, momentAt, momentLabel, offsetText, zoneOf } from '../src/personal/zone-time.js';
 
@@ -209,7 +218,21 @@ test('a plan in words', () => {
   expect(words({ type: 'month', day: 1, time: '09:00' })).toBe('Monthly on the 1st at 09:00');
   expect(words({ type: 'month', day: 12, time: '09:00' })).toBe('Monthly on the 12th at 09:00');
   expect(words({ type: 'month', day: 31, time: '09:00' })).toBe('On the last day of each month at 09:00');
-  expect(words({ type: 'year', month: 12, day: 24, time: '18:00' })).toBe('Every year on 24 December at 18:00');
-  expect(words({ type: 'once', at: at('2026-12-25T17:00') })).toBe('Friday 25 December at 17:00');
-  expect(words({ type: 'once', at: at('2027-01-05T17:00') })).toBe('Tuesday 5 January 2027 at 17:00');
+  expect(words({ type: 'year', month: 12, day: 24, time: '18:00' })).toBe('Every year on Dec 24 at 18:00');
+});
+
+test('a single time in words: near days by their name, for a model always with its date', () => {
+  const now = at('2026-12-22T08:14');
+  const once = (day: string): Plan => ({ type: 'once', at: at(`${day}T17:00`) });
+  const words = (day: string): string => planWords(once(day), now, BERLIN);
+  expect(words('2026-12-22')).toBe('Today at 17:00');
+  expect(words('2026-12-23')).toBe('Tomorrow at 17:00');
+  expect(words('2026-12-21')).toBe('Yesterday at 17:00');
+  expect(words('2026-12-28')).toBe('Monday at 17:00');
+  expect(words('2026-12-16')).toBe('Wednesday at 17:00');
+  expect(words('2026-12-29')).toBe('Tue, Dec 29 at 17:00');
+  expect(words('2027-01-05')).toBe('Tue, Jan 5, 2027 at 17:00');
+  expect(planLabel(once('2026-12-23'), now, BERLIN)).toBe('Wednesday 23 December at 17:00');
+  expect(planLabel(once('2027-01-05'), now, BERLIN)).toBe('Tuesday 5 January 2027 at 17:00');
+  expect(planLabel({ type: 'every', minutes: 60 }, now, BERLIN)).toBe('Every hour');
 });

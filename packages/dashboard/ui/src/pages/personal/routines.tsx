@@ -9,7 +9,7 @@ import { EmptyState } from '../../components/arc/empty-state/empty-state';
 import SegmentedControl from '../../components/arc/segmented-control/segmented-control';
 import { useHomeDir } from '../../lib/home-dir';
 import { personalProblem } from '../../lib/personal/api';
-import { useEndedJobs, useJob, useJobs } from '../../lib/personal/lists';
+import { useEndedJobs, useJob, useJobs, useSettings } from '../../lib/personal/lists';
 import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemDetail } from '../../lib/personal/problem-words';
 import { usePersonal } from '../../lib/personal/state';
@@ -59,6 +59,7 @@ export default function Routines(): ReactElement {
   const [{ filter, openId, isEdited }, show] = useJobsAddress();
   const detail = useJob(openId);
   const { state } = usePersonal();
+  const isBriefOff = useSettings().data?.brief.on === false;
   const times = useTimes();
   const home = useHomeDir();
   const scrollRoot = useScrollRoot();
@@ -132,14 +133,16 @@ export default function Routines(): ReactElement {
   const list = {
     now,
     home,
+    isBriefOff,
     openId,
     onOpenChange: (id) => showRow(id),
     runs: runs?.map((item) => shownRun(item, wall)),
-    runsProblem: runs === undefined && detail.error !== null ? <LoadProblem live={detail} /> : null,
+    runsProblem:
+      runs === undefined && detail.error !== null ? <LoadProblem live={detail} title={PERSONAL.load.routine} /> : null,
     report: messageId === null ? null : <LastResult key={messageId} messageId={messageId} />,
     notice:
       open !== undefined && (open.state === 'draft' || open.proposal !== null) ? (
-        <JobNotice job={open} home={home} onAnswered={() => arrival.focus(open.id)} />
+        <JobNotice job={open} home={home} isBriefOff={isBriefOff} onAnswered={() => arrival.focus(open.id)} />
       ) : null,
     current: state?.now.running ?? null,
     pause: state?.isPaused ? { until: state.pausedUntil === null ? null : wall.shown(state.pausedUntil) } : null,
@@ -218,9 +221,9 @@ export default function Routines(): ReactElement {
               onClose={{ label: ROUTINES_PAGE.close, run: () => showRow(null) }}
             />
           ) : isMissing ? (
-            <LoadProblem live={detail} />
+            <LoadProblem live={detail} title={PERSONAL.load.routine} />
           ) : null}
-          <LiveList live={jobs} isEmpty={() => false} empty={PERSONAL.jobs.empty}>
+          <LiveList live={jobs} isEmpty={() => false} empty={PERSONAL.jobs.empty} failed={PERSONAL.load.routines}>
             {() => (
               <>
                 {listed.length === 0 ? null : (
@@ -290,7 +293,7 @@ export default function Routines(): ReactElement {
                     </Button>
                     {showsPast ? (
                       <>
-                        <LoadProblem live={ended} />
+                        <LoadProblem live={ended} title={PERSONAL.load.routines} />
                         <AgentRoutines
                           {...list}
                           title={ROUTINES_PAGE.ended.title}

@@ -362,6 +362,179 @@ describe('what reaches the store', () => {
     expect(t.texts()).toEqual(['Works in Graz.', 'Works in Vienna until Friday.']);
   });
 
+  it('does not lose a note to a sentence that says no about something else', async () => {
+    for (const [said, text] of [
+      ["Lena can't come on Friday", 'Lena does not come on Friday.'],
+      ["Lena can't eat eggs, she is allergic", 'Lena is allergic to eggs.'],
+      ['Lena darf keine Eier essen, sie ist allergisch', 'Lena ist gegen Eier allergisch.'],
+    ]) {
+      const row = { id: 'n_1', kind: 'person' as const, text, quote: said };
+      for (const op of ['replace', 'end'] as const) {
+        const t = setup([notes(add({ op, ...row }))]);
+        const old = text.includes('gegen') ? 'Lena ist gegen Nüsse allergisch.' : 'Lena is allergic to nuts.';
+        t.store.have({ text: old, kind: 'person' });
+        t.store.say('user', said);
+        t.quiet();
+        await t.writer.run();
+        expect(t.texts(), `${op}: ${said}`).toEqual(op === 'end' ? [old] : [old, text]);
+      }
+    }
+  });
+
+  it('gives a note up when the user takes it back', async () => {
+    const replaced = setup([
+      notes(add({ op: 'replace', id: 'n_1', text: 'The user eats meat again.', quote: 'I eat meat again' })),
+    ]);
+    replaced.store.have({ text: 'The user is vegetarian.' });
+    replaced.store.say('user', 'I am not vegetarian any more. I eat meat again');
+    replaced.quiet();
+    await replaced.writer.run();
+    expect(replaced.texts()).toEqual(['The user eats meat again.']);
+
+    const ended = setup([notes(add({ op: 'end', id: 'n_1', text: '', quote: "I'm not vegetarian any more" }))]);
+    ended.store.have({ text: 'The user is vegetarian.' });
+    ended.store.say('user', "I'm not vegetarian any more");
+    ended.quiet();
+    await ended.writer.run();
+    expect(ended.texts()).toEqual([]);
+  });
+
+  it('keeps a fact beside the same one about somebody else', async () => {
+    const said = 'I am allergic to nuts myself, and I live in Graz. Mia likes tea.';
+    const t = setup([
+      notes(
+        add({ text: 'The user is allergic to nuts.', quote: 'I am allergic to nuts myself' }),
+        add({ text: 'The user lives in Graz.', quote: 'I live in Graz' }),
+        add({ text: 'Mia likes tea.', quote: 'Mia likes tea' }),
+      ),
+    ]);
+    const old = ['Lena is allergic to nuts.', "The user's mother lives in Graz.", 'Lena likes tea.'];
+    for (const text of old) t.store.have({ text, kind: 'person' });
+    t.store.say('user', said);
+    t.quiet();
+    await t.writer.run();
+    expect(t.texts()).toEqual([...old, 'The user is allergic to nuts.', 'The user lives in Graz.', 'Mia likes tea.']);
+  });
+
+  it('makes no note of a question or of its opposite', async () => {
+    const asked = 'Am I allergic to nuts?';
+    expect((await after(asked, add({ text: 'Allergic to nuts', quote: asked }))).texts()).toEqual([]);
+    const denied = 'I am not vegetarian any more';
+    expect((await after(denied, add({ text: 'The user is vegetarian.', quote: denied }))).texts()).toEqual([]);
+  });
+
+  it('does not learn again what the user has just asked to forget', async () => {
+    const said = "Please forget that I'm vegetarian";
+    const again = add({ text: 'The user is vegetarian.', quote: "I'm vegetarian" });
+    const t = setup([notes(again), notes(add({ text: 'Eats a vegetarian diet.', quote: 'I am vegetarian' }))]);
+    const { id } = t.store.have({ text: 'The user is vegetarian.' });
+    t.store.say('user', said);
+    t.store.forgetNote(id, 'agent');
+    t.quiet();
+    await t.writer.run();
+    expect(t.texts()).toEqual([]);
+    // Said again later, it is a new wish.
+    t.store.say('user', 'I am vegetarian after all');
+    t.quiet();
+    await t.writer.run();
+    expect(t.texts()).toEqual(['Eats a vegetarian diet.']);
+  });
+
+  it('does not make a note again that the user forgot after the message', async () => {
+    const t = setup([notes(add({ text: 'Eats a vegetarian diet.', quote: 'I eat vegetarian' }))]);
+    const { id } = t.store.have({ text: 'The user is vegetarian.' });
+    t.store.say('user', 'I eat vegetarian, what can I cook?');
+    t.clock.now += 1_000;
+    t.store.forgetNote(id, 'person');
+    t.quiet();
+    await t.writer.run();
+    expect(t.texts()).toEqual([]);
+  });
+
+  it('learns nothing from a request to forget, and what stands beside it', async () => {
+    const lone = "Please forget that I'm vegetarian";
+    expect((await after(lone, add({ text: 'The user is vegetarian.', quote: "I'm vegetarian" }))).texts()).toEqual([]);
+    const both = 'Forget my car, I have a bike now';
+    expect((await after(both, add({ text: 'The user has a bike.', quote: 'I have a bike now' }))).texts()).toEqual([
+      'The user has a bike.',
+    ]);
+  });
+
+  it('learns nothing that the user asked not to keep, in the message or right after it', async () => {
+    const job = add({ text: 'The user is looking for a new job.', quote: "I'm looking for a new job" });
+    const home = add({ text: 'The user lives in Graz.', quote: 'I live in Graz' });
+    expect((await after("Don't save this, but I'm looking for a new job", job)).texts()).toEqual([]);
+    const t = setup([notes(job, home), notes(home)]);
+    t.store.say('user', 'I live in Graz');
+    t.store.say('user', "I'm looking for a new job");
+    t.store.say('user', "Please don't write that down!");
+    t.quiet();
+    await t.writer.run();
+    expect(t.texts()).toEqual(['The user lives in Graz.']);
+    for (const [next, left] of [
+      ['Forget I said that', []],
+      ['Vergiss das wieder', []],
+      ['忘掉这个', []],
+      ['Forget my old address', ['The user is looking for a new job.']],
+      ['What is new?', ['The user is looking for a new job.']],
+    ] as const) {
+      const said = setup([notes(job)]);
+      said.store.say('user', "I'm looking for a new job");
+      said.store.say('user', next);
+      said.quiet();
+      await said.writer.run();
+      expect(said.texts(), next).toEqual(left);
+    }
+    // A message with something of its own speaks of itself.
+    const other = setup([notes(home)]);
+    other.store.say('user', 'I live in Graz');
+    other.store.say('user', "Don't save this, but I'm looking for a new job");
+    other.quiet();
+    await other.writer.run();
+    expect(other.texts()).toEqual(['The user lives in Graz.']);
+  });
+
+  it('makes a note of another thing than the one that was forgotten', async () => {
+    const said = 'Forget my address in Vienna. I live in Graz now';
+    const t = setup([notes(add({ text: 'The user lives in Graz.', quote: 'I live in Graz now' }))]);
+    const { id } = t.store.have({ text: 'The user lives in Vienna.' });
+    t.store.say('user', said);
+    t.store.forgetNote(id, 'agent');
+    t.quiet();
+    await t.writer.run();
+    expect(t.texts()).toEqual(['The user lives in Graz.']);
+  });
+
+  it('notes nothing intimate unless the user asked for it', async () => {
+    for (const [said, text] of [
+      ['I have been HIV positive since 2019', 'The user is HIV positive since 2019.'],
+      ['I am gay and I vote for the Greens', 'The user is gay and votes for the Greens.'],
+      ['Ich bin schwanger', 'Die Nutzerin ist schwanger.'],
+      ['Je suis musulman', "L'utilisateur est musulman."],
+      ['Tengo cáncer de piel', 'El usuario tiene cáncer de piel.'],
+      ['我得了抑郁症', '用户得了抑郁症'],
+      ['私はうつ病です', 'ユーザーはうつ病です'],
+      ['저는 우울증이 있어요', '사용자는 우울증이 있다'],
+      ['I was raised a Protestant', 'The user is a Protestant.'],
+    ]) {
+      expect((await after(said, add({ text, quote: said }))).texts(), said).toEqual([]);
+    }
+    const asked = 'Remember that I am pregnant';
+    expect((await after(asked, add({ text: 'The user is pregnant.', quote: 'I am pregnant' }))).texts()).toHaveLength(
+      1,
+    );
+    for (const [said, text] of [
+      ['I am allergic to nuts and eat vegetarian', 'Allergic to nuts, eats vegetarian.'],
+      [
+        'My brother Christian works for a party service',
+        'Christian, the brother of the user, works for a party service.',
+      ],
+      ['Ich wohne in der Grünen Straße', 'Der Nutzer wohnt in der Grünen Straße.'],
+    ]) {
+      expect((await after(said, add({ text, quote: said }))).texts(), said).toEqual([text]);
+    }
+  });
+
   it('ends a note only with words about it', async () => {
     const answer = notes(
       add({ op: 'end', id: 'n_1', text: '', quote: 'We sold the car' }),

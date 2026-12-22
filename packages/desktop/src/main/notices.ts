@@ -7,14 +7,15 @@
  * the person. This computer is asked once for each notice, and a phone gets each notice once.
  *
  * A `tell`, a message of Personal, follows the same table with its own setting on each device. It waits on Personal's
- * page and not in the Control Panel process, so it outlives that process, and only its end takes it back.
+ * page and not in the Control Panel process, so it outlives that process, and only its end takes it back. A page that is
+ * open on a phone holds no push of a tell back: the page can be covered or scrolled away, and only the phone knows that.
  *
  * Electron-free: the window, the notification, the idle time and the phones arrive through {@link NoticeRouterDeps}.
  */
 
 import type { Notice, NoticeEvent, NoticeViewers } from '@mlx-node/dashboard';
 
-import { fixedWords, type PushSender, type PushTarget, wantsPush } from '../remote/push-types.js';
+import { fixedWords, PERSONAL_SUBJECT, type PushSender, type PushTarget, wantsPush } from '../remote/push-types.js';
 import type { NotificationSettings } from './settings.js';
 import type { OpenTarget } from './window-policy.js';
 
@@ -36,7 +37,6 @@ const IMAGES_PAGE = '/images';
 const DOWNLOAD_PREFIX = 'download:';
 
 /** Kept equal to the names in `packages/dashboard/src/notices/types.ts`. */
-export const PERSONAL_SUBJECT = 'personal';
 export const TELL_PREFIX = 'tell:';
 export const TELLS_HELD_SUBJECT = 'tell:held';
 /** The route of Personal. */
@@ -109,6 +109,8 @@ interface Entry {
   shown: { close(): void } | null;
   /** The person looked at it in this window. */
   seen: boolean;
+  /** A message that came while a paired device had Personal open: the person is there, so no phone waits. */
+  readonly openThere: boolean;
   /** The phones that got it. */
   readonly pushed: Set<string>;
 }
@@ -147,7 +149,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     return subject.startsWith(DOWNLOAD_PREFIX) || viewers.local.includes(subject);
   }
 
-  /** A paired device shows the subject. Its page of Personal shows every message. */
+  /** A paired device has the subject open. Its page of Personal has every message. */
   function openOnPeer(subject: string): boolean {
     return viewers.peer.includes(isPersonal(subject) ? PERSONAL_SUBJECT : subject);
   }
@@ -223,7 +225,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     const { notice } = entry;
     const age = deps.now() - notice.at;
     if (!notice.needsPerson && age > END_FRESH_MS) return 'never';
-    if (notice.fromPeer) return 'now';
+    if (notice.fromPeer || entry.openThere) return 'now';
     if (!notice.needsPerson && entry.seen) return 'never';
     if (away) return 'now';
     return notice.needsPerson && !entry.seen && age >= PHONE_AFTER_MS ? 'now' : 'later';
@@ -237,8 +239,9 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
 
   function weigh(entry: Entry, away: boolean, targets: readonly PushTarget[]): void {
     const { notice } = entry;
-    if (openOnPeer(notice.subject)) {
-      hideHere(entry);
+    const isOpenThere = openOnPeer(notice.subject);
+    if (isOpenThere) hideHere(entry);
+    if (isOpenThere && notice.kind !== 'tell') {
       // A request still waits once the person leaves it there.
       if (!staysOpen(notice)) live.delete(notice.subject);
       return;
@@ -247,10 +250,10 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     if (looks) {
       entry.seen = true;
       hideHere(entry);
-    } else if (!entry.asked && tellsHere(notice, away)) {
+    } else if (!isOpenThere && !entry.asked && tellsHere(notice, away)) {
       entry.shown = attempt(() => showHere(notice), null);
     }
-    entry.asked = true;
+    if (!isOpenThere) entry.asked = true;
     if (phoneDue(entry, away) === 'now') {
       for (const { deviceId } of missing(entry, targets)) {
         entry.pushed.add(deviceId);
@@ -266,7 +269,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     for (const entry of entries) weigh(entry, away, targets);
     const waits = [...live.values()].some(
       (entry) =>
-        !openOnPeer(entry.notice.subject) &&
+        (entry.notice.kind === 'tell' || !openOnPeer(entry.notice.subject)) &&
         // The person comes back to a window that already shows the subject: no event tells that.
         ((entry.shown !== null && inFront(entry.notice.subject)) ||
           (phoneDue(entry, away) === 'later' && missing(entry, targets).length > 0)),
@@ -305,7 +308,8 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     const before = live.get(notice.subject);
     if (before?.notice.id === notice.id) return;
     if (before !== undefined) hideHere(before);
-    const entry: Entry = { notice, asked: false, shown: null, seen: false, pushed: new Set() };
+    const openThere = notice.kind === 'tell' && openOnPeer(notice.subject);
+    const entry: Entry = { notice, asked: false, shown: null, seen: false, openThere, pushed: new Set() };
     live.set(notice.subject, entry);
     pass([entry]);
     if (before !== undefined) end(before, entry.pushed);

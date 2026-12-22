@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { describe, expect, it, onTestFinished } from 'vite-plus/test';
 
+import { MIGRATIONS } from '../src/personal/store/migrations.js';
 import { openPersonalStore, PERSONAL_DB_FILE } from '../src/personal/store/open.js';
 import { berlinDay, newJob, newNote, newRun, START, tempDir, testStore } from './helpers/personal-store.js';
 
@@ -97,6 +98,25 @@ describe('the file of the store', () => {
     const again = openPersonalStore({ dir });
     expect('store' in again && again.store.notes().length).toBe(1);
     if ('store' in again) again.store.close();
+  });
+
+  it('of the first version opens with everything in it, and works like a new one', () => {
+    const dir = tempDir();
+    const db = new DatabaseSync(join(dir, PERSONAL_DB_FILE));
+    db.exec(`${MIGRATIONS[0]}; PRAGMA user_version = 1;
+      INSERT INTO jobs (kind, title, task, tell_when, stop_when, reads, delivery, plan, at_night, state, by, created_at,
+        updated_at, addresses) VALUES ('routine', 'Papers', 'The papers.', '', '', 'private', 'brief',
+        '{"type":"every","minutes":60}', 0, 'on', 'person', 1, 1, '[]');
+      INSERT INTO brief_items (at, text, sources, job) VALUES (${START}, 'A line', '[]', 1)`);
+    db.close();
+    const { store } = testStore(dir);
+    expect(store.job('j_1')).toMatchObject({ title: 'Papers', state: 'on', neverOn: false });
+    expect(store.briefItems()).toMatchObject([{ text: 'A line', jobId: 'j_1', runId: null }]);
+    const run = store.claimRun(newRun('j_1', 'a'))!;
+    store.patchJob('j_1', { reads: 'web' });
+    const end = { at: START, state: 'done', result: 'brief', why: '' } as const;
+    store.finishRun(run.id, end, { brief: [{ text: 'Another', actBy: null, sources: [], jobId: 'j_1' }] });
+    expect(store.briefItems()[1]).toMatchObject({ text: 'Another', runId: run.id });
   });
 
   it('is locked while another copy of the app has it, and opens when that one is gone', async () => {

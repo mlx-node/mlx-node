@@ -149,6 +149,13 @@ export class FakeThread implements ThreadHost {
     return this.sessions.get(id)?.turn ?? null;
   }
 
+  /** The running answer got a page or a search result. */
+  isReading = false;
+
+  hasRead(): boolean {
+    return this.isReading;
+  }
+
   addresses(id: string): readonly string[] {
     return [...(this.sessions.get(id)?.addresses ?? [])];
   }

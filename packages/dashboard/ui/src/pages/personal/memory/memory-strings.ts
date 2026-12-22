@@ -19,8 +19,11 @@ export const MEMORY_PAGE = {
     remove: 'Delete that part',
     close: 'Close',
     confirm: 'Delete that part of the conversation?',
-    confirmText:
-      'This deletes everything you and {agent} said in the part of {day}. Your other notes and your routines stay. You cannot undo it.',
+    part: 'This deletes everything you and {agent} said in the part of {day}.',
+    partOne: 'This deletes a part of your conversation with {agent}, {span}: your message and its answer.',
+    partMany: 'This deletes a part of your conversation with {agent}, {span}: your {n} messages and their answers.',
+    span: 'from {from} to {to}',
+    stays: 'Your other notes and your routines stay. You cannot undo it.',
     confirmLabel: 'Delete that part',
     working: 'Deleting',
     busy: '{agent} is answering in this part now. Try again when the answer is there.',
@@ -31,12 +34,14 @@ export const MEMORY_PAGE = {
   menu: 'More for Memory',
   export: 'Export',
   exportNote: 'One Markdown file with your notes and routines',
-  remove: 'Delete everything',
+  remove: 'Delete all of Memory',
   removeNote: 'Every note and its history',
 
   removeAll: {
     memory: {
-      title: 'Delete everything in Memory?',
+      title: 'Delete all of Memory?',
+      confirm: 'Delete all of Memory',
+      done: 'All of Memory is deleted',
       unknown:
         'This deletes all your notes, their history and what {agent} keeps of earlier conversations, so the search no longer finds them.',
       none: 'This deletes the history of your notes and what {agent} keeps of earlier conversations, so the search no longer finds them.',
@@ -46,11 +51,11 @@ export const MEMORY_PAGE = {
     },
     all: {
       title: 'Delete everything of Personal?',
+      confirm: 'Delete everything',
+      done: 'Everything is deleted',
       text: 'This deletes the notes, routines, reminders, messages and the whole conversation with {agent}, and turns Personal off. You cannot undo it.',
     },
-    confirm: 'Delete everything',
     working: 'Deleting',
     failed: 'Not everything was deleted',
-    done: 'Everything is deleted',
   },
 } as const;

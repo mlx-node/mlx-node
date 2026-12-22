@@ -4,11 +4,13 @@
  * a run cut by a crash starts again.
  */
 
+import { awakeTimer } from './awake-timer.js';
 import { BRIEF_LATE_MAX_MS, briefData, collectBrief, type BriefLine } from './brief.js';
 import { clockLines } from './day-words.js';
 import type { GateInput } from './gate.js';
 import { inParts, NO_DATA, toldLastTime } from './job-data.js';
 import { Looks } from './looks.js';
+import { NO_PROVIDER } from './monitor/search.js';
 import {
   BRIEF_POINTS,
   firstSources,
@@ -39,6 +41,10 @@ export const RUN_LIMITS = { turns: 12, ms: 5 * MINUTE_MS } as const;
 export const TASK_LIMITS = { turns: 30, ms: 15 * MINUTE_MS } as const;
 /** A run whose session could not start tries again after these waits, then it has failed. */
 const RETRY_MS = [MINUTE_MS, 5 * MINUTE_MS, 15 * MINUTE_MS];
+/** The host ends a run itself: 10 minutes for its start, then its own limit. This long after that nobody answers. */
+const HOST_LATE_MS = 15 * MINUTE_MS;
+/** The host lets go of a run that was stopped long before this. */
+const STOP_MAX_MS = MINUTE_MS;
 /** A brief waits this long for the engine, then the app writes it. */
 const BRIEF_WAIT_MS = 15 * MINUTE_MS;
 const RULES_MAX = 30;
@@ -105,6 +111,10 @@ export class Runner implements RunDataSource {
   private readonly retries = new Map<string, { tries: number; at: number }>();
   /** Runs that waited when the user pressed Run now. */
   private readonly pressed = new Set<string>();
+  /** Runs that ended, and the store could not take their end yet. */
+  private readonly owed = new Map<string, () => void>();
+  /** Runs that the app ended under. Null until the store has told of them. */
+  private cut: Set<string> | null = null;
   /** Nothing more comes of these runs, whatever the store still lists. */
   private readonly over = new Set<string>();
 
@@ -131,18 +141,37 @@ export class Runner implements RunDataSource {
   open(): void {
     if (this.isOpen) return;
     this.isOpen = true;
+    this.cut = null;
     this.looks.open();
-    for (const run of this.store.openRuns()) {
-      if (run.state === 'running') {
-        if (this.store.requeueRun(run.id, true) === null) {
-          this.ends.lost(run);
-          continue;
-        }
-      }
-      this.lookFor(run);
+    this.attempt('open', () => this.mend());
+    this.attempt('open', () => this.ends.send());
+    this.attempt('open', () => this.pump());
+  }
+
+  /**
+   * With each tick: a run that is at work only in the store waits again, and one that lost its look gets another. An
+   * error of the store left them behind, or the end of the app did.
+   */
+  mend(): void {
+    if (!this.isOpen) return;
+    const left = this.store.openRuns().filter((run) => !this.isInHand(run.id));
+    this.cut ??= new Set(left.filter((run) => run.state === 'running').map((run) => run.id));
+    for (const run of left) this.attempt('mend', () => this.goAgain(run));
+  }
+
+  /** Somebody here still ends it. */
+  private isInHand(runId: string): boolean {
+    return this.live?.run.id === runId || this.owed.has(runId) || this.over.has(runId);
+  }
+
+  private goAgain(run: PersonalRun): void {
+    if (run.state === 'running') {
+      const isCut = this.cut?.has(run.id) === true;
+      const waits = this.store.requeueRun(run.id, isCut);
+      this.cut?.delete(run.id);
+      if (waits === null) return this.ends.lost(run);
     }
-    this.ends.send();
-    this.pump();
+    this.lookFor(run);
   }
 
   /** For quit: the run keeps its place and starts again with the app. The store may close after it. */
@@ -150,15 +179,21 @@ export class Runner implements RunDataSource {
     this.isOpen = false;
     this.stopLive({ by: 'quit' });
     await Promise.all([this.live?.done, this.looks.close()]);
+    this.payOwed();
   }
 
   /** Personal goes off: nothing that waits comes later. */
   async off(): Promise<void> {
     const why = 'Personal was turned off.';
     this.isOpen = false;
+    this.payOwed();
+    this.attempt('off', () => {
+      const tasks = this.store.openRuns().filter((run) => run.kind === 'task' && !this.over.has(run.id));
+      this.ends.keepDropped(tasks.map((run) => run.title));
+    });
     this.stopLive({ by: 'person', why });
     await Promise.all([this.live?.done, this.looks.close()]);
-    for (const run of this.store.openRuns()) this.ends.cancel(run, why);
+    for (const run of this.store.openRuns()) this.attempt('off', () => this.ends.cancel(run, why));
     this.forgetWaiting();
     this.moved();
   }
@@ -167,6 +202,7 @@ export class Runner implements RunDataSource {
     this.blocked = null;
     this.retries.clear();
     this.pressed.clear();
+    this.owed.clear();
     this.over.clear();
   }
 
@@ -188,12 +224,10 @@ export class Runner implements RunDataSource {
   }
 
   /** The job was deleted, paused or ended: what it has at work stops. */
-  dropJob(jobId: string, why = 'The job was stopped.'): void {
+  dropJob(jobId: string, why = 'It was stopped.'): void {
     this.looks.drop(jobId);
     for (const run of this.store.openRuns()) {
-      if (run.jobId !== jobId || run.id === this.live?.run.id) continue;
-      this.ends.cancel(run, why);
-      this.over.add(run.id);
+      if (run.jobId === jobId && run.id !== this.live?.run.id) this.cancel(run, why);
     }
     if (this.live?.run.jobId === jobId) this.stopLive({ by: 'person', why });
     this.ends.dropSeen(jobId);
@@ -203,14 +237,22 @@ export class Runner implements RunDataSource {
   /** The user's Stop. */
   stopRun(runId: string): PersonalRun | null {
     const run = this.store.run(runId);
-    if (run === null) return null;
+    if (run === null || run.endedAt !== null) return run;
+    this.ends.passOver(run);
     if (this.live?.run.id === runId) this.stopLive({ by: 'person', why: 'You stopped it.' });
-    else if (run.state === 'waiting') {
+    else {
       this.looks.dropRun(runId);
-      this.ends.cancel(run, 'You stopped it.');
+      this.cancel(run, 'You stopped it.');
       this.moved();
     }
     return this.store.run(runId);
+  }
+
+  /** Ends a run that is not at work here. */
+  private cancel(run: PersonalRun, why: string): void {
+    this.ends.cancel(run, why);
+    this.owed.delete(run.id);
+    this.over.add(run.id);
   }
 
   private stopLive(stop: Stop): void {
@@ -226,9 +268,11 @@ export class Runner implements RunDataSource {
   runNow(jobId: string): PersonalRun | null {
     const job = this.store.job(jobId);
     if (job === null) return null;
-    const open = this.store.openRuns().find((run) => run.jobId === jobId);
+    const open = this.store.openRuns().find((run) => run.jobId === jobId && !this.isStopping(run.id));
     if (open !== undefined) {
       this.pressed.add(open.id);
+      // It may have waited to try again.
+      this.retries.delete(open.id);
       this.pump();
       return open;
     }
@@ -251,6 +295,11 @@ export class Runner implements RunDataSource {
     this.lookFor(run);
     this.pump();
     return this.store.run(run.id) ?? run;
+  }
+
+  /** The user stopped it, and the agent has not let go of it yet: no result comes of it. */
+  private isStopping(runId: string): boolean {
+    return this.live?.run.id === runId && this.live.stop?.by === 'person';
   }
 
   /** A monitor that the user runs looks first; its run starts with what the look saw. */
@@ -303,6 +352,7 @@ export class Runner implements RunDataSource {
   /** Starts what can start. Call it after each claim, when the user's work ends, and with each tick. */
   pump(): void {
     if (!this.isOpen) return;
+    this.payOwed();
     this.tellReminders();
     if (this.live !== null) return;
     if (this.isAsking) {
@@ -345,24 +395,32 @@ export class Runner implements RunDataSource {
 
   /** Tasks and Run now come first, then the brief, then the oldest. */
   private nextRun(): PersonalRun | null {
-    const now = this.options.now();
     const rank = (run: PersonalRun): number => (this.isAsked(run) ? 0 : run.kind === 'brief' ? 1 : 2);
-    const ready = this.store
+    const ready = this.readyRuns().sort((a, b) => rank(a) - rank(b) || a.createdAt - b.createdAt);
+    return ready.find((run) => !this.needsLook(run)) ?? null;
+  }
+
+  private readyRuns(): PersonalRun[] {
+    return this.store
       .openRuns()
       .filter((run) => run.state === 'waiting' && run.kind !== 'tidy' && !this.over.has(run.id) && this.isAllowed(run))
-      .filter((run) => (this.retries.get(run.id)?.at ?? 0) <= now)
-      .sort((a, b) => rank(a) - rank(b) || a.createdAt - b.createdAt);
-    return ready.find((run) => !this.needsLook(run)) ?? null;
+      .filter((run) => !this.isHeldBack(run.id));
+  }
+
+  /** It could not start and tries again later. A time further ahead than that is from before the clock was put right. */
+  private isHeldBack(runId: string): boolean {
+    const wait = (this.retries.get(runId)?.at ?? 0) - this.options.now();
+    return wait > 0 && wait <= RETRY_MS.at(-1)!;
   }
 
   private async tryStart(run: PersonalRun): Promise<void> {
     const job = run.jobId === null ? null : this.store.job(run.jobId);
-    if (run.kind !== 'brief' && job === null) return this.leave(run, 'The job is gone.');
-    if (this.isTooLate(run)) return this.leave(run, 'Its time was too long ago.', 'missed');
+    if (run.kind !== 'brief' && job === null) return this.leave(run, 'It was deleted.');
+    if (this.isTooLate(run)) return this.leaveLate(run);
     const lines = run.kind === 'brief' ? collectBrief(this.store, this.ends.clock()) : [];
     if (run.kind === 'brief' && lines.length <= BRIEF_POINTS) return this.writeBrief(run, lines);
     if (job !== null && job.reads === 'web' && job.kind !== 'monitor' && this.options.webRules() === null) {
-      this.ends.finish(run, { ok: false, why: 'Web search is off. You can set it up in Settings, Web search.' });
+      this.ends.finish(run, { ok: false, why: NO_PROVIDER });
       this.ends.send();
       return this.goOn(run);
     }
@@ -372,8 +430,22 @@ export class Runner implements RunDataSource {
     const isStill = this.store.run(run.id)?.state === 'waiting' && !this.over.has(run.id) && this.isAllowed(run);
     if (!isStill) return this.goOn();
     if (gate.free) return this.start(run, job, lines, gate.modelId);
-    if (run.kind === 'brief' && this.isTooLongFor(run, gate.why)) return this.writeBrief(run, lines);
+    // Also behind a task: a brief that needs no engine does not wait for one.
+    const brief = this.readyRuns().find((ready) => ready.kind === 'brief');
+    if (brief !== undefined && this.briefWithout(brief, gate.why)) return;
     this.block(gate.why);
+  }
+
+  /** The engine is not free: the app writes a short brief, and one that waited too long. False: it waits on. */
+  private briefWithout(run: PersonalRun, why: WaitReason): boolean {
+    if (this.isTooLate(run)) {
+      this.leaveLate(run);
+      return true;
+    }
+    const lines = collectBrief(this.store, this.ends.clock());
+    if (lines.length > BRIEF_POINTS && !this.isTooLongFor(run, why)) return false;
+    this.writeBrief(run, lines);
+    return true;
   }
 
   /** Nobody wants the morning brief at noon: without an engine soon, the app picks. */
@@ -386,6 +458,10 @@ export class Runner implements RunDataSource {
     this.ends.brief(run, lines, null);
     this.ends.send();
     this.goOn(run);
+  }
+
+  private leaveLate(run: PersonalRun): void {
+    this.leave(run, 'Its time was too long ago.', 'missed');
   }
 
   private leave(run: PersonalRun, why: string, result?: 'missed'): void {
@@ -449,27 +525,58 @@ export class Runner implements RunDataSource {
   }
 
   private async work(live: LiveRun, input: HostRunInput): Promise<void> {
-    let end: HostRunEnd;
-    try {
-      end = await this.options.host.run(input);
-    } catch {
-      end = {
-        sessionId: live.sessionId,
-        outcome: 'interrupted',
-        value: null,
-        text: null,
-        cut: null,
-        error: 'host',
-        pages: [],
-        tokens: null,
-      };
-    }
+    const end = await this.endOf(live, input);
     this.live = null;
+    this.end(live, end);
+  }
+
+  /** The host's answer. One that never comes, or not after a stop, must not hold up every other run. */
+  private async endOf(live: LiveRun, input: HostRunInput): Promise<HostRunEnd> {
+    const { controller } = live;
+    const timers: Array<() => void> = [];
+    const silence = new Promise<string>((resolve) => {
+      const wait = (ms: number, error: string): void => {
+        const over = (): void => {
+          resolve(error);
+          // It gets nothing more, also when it only took very long.
+          controller.abort();
+        };
+        timers.push(awakeTimer(ms, over));
+      };
+      controller.signal.addEventListener('abort', () => wait(STOP_MAX_MS, 'stopped'), { once: true });
+      wait(input.maxMs + HOST_LATE_MS, 'no-answer');
+    });
+    const failed = (error: string): HostRunEnd => ({
+      sessionId: live.sessionId,
+      outcome: 'interrupted',
+      value: null,
+      text: null,
+      cut: null,
+      error,
+      pages: [],
+      tokens: null,
+    });
     try {
-      this.ended(live, end);
+      return await Promise.race([this.options.host.run(input), silence.then(failed)]);
     } catch {
-      this.fault('run-end');
+      return failed('host');
+    } finally {
+      for (const stop of timers) stop();
     }
+  }
+
+  /** The end of a run is written once more with each pump until the store takes it. */
+  private end(live: LiveRun, end: HostRunEnd): void {
+    const write = (): void => {
+      this.ended(live, end);
+      this.owed.delete(live.run.id);
+    };
+    this.owed.set(live.run.id, write);
+    this.attempt('run-end', write);
+  }
+
+  private payOwed(): void {
+    for (const write of this.owed.values()) this.attempt('run-end', write);
   }
 
   private hostInput(live: LiveRun, slot: string, modelId: string): HostRunInput {
@@ -482,7 +589,7 @@ export class Runner implements RunDataSource {
       runId: run.id,
       modelId,
       system: runSystem(reads, job === null),
-      prompt: this.promptOf(live, slot, reads),
+      prompt: this.promptOf(live, slot),
       addresses: reads === 'web' && job !== null ? addressesOf(job, live.sources) : [],
       web: reads === 'web',
       schema: job === null ? BRIEF_SCHEMA : RUN_SCHEMA,
@@ -506,12 +613,12 @@ export class Runner implements RunDataSource {
     };
   }
 
-  private promptOf(live: LiveRun, slot: string, reads: JobReads): string {
+  private promptOf(live: LiveRun, slot: string): string {
     const { run, job } = live;
     const settings = this.options.settings();
     const clock = this.ends.clock();
-    // The notes of the user never meet the web in one run.
-    const rules = reads === 'web' ? [] : this.store.notes({ kind: 'rule' });
+    // The notes of the user never meet the web in one run. A run that has no web now tells its words to one that has it.
+    const rules = job?.reads === 'web' ? [] : this.store.notes({ kind: 'rule' });
     rules.sort((a, b) => b.updatedAt - a.updatedAt);
     return runMessage({
       title: job?.title ?? 'Morning brief',
@@ -533,10 +640,7 @@ export class Runner implements RunDataSource {
 
   private ended(live: LiveRun, end: HostRunEnd): void {
     const { run, stop } = live;
-    if (stop?.by === 'person') {
-      this.over.add(run.id);
-      return this.ends.cancel(run, stop.why);
-    }
+    if (stop?.by === 'person') return this.cancel(run, stop.why);
     // It was done before the stop reached it.
     const isDone = end.outcome === 'completed' && end.value !== null && end.value !== undefined;
     if (stop !== null && !isDone) {
@@ -544,7 +648,6 @@ export class Runner implements RunDataSource {
       return;
     }
     if (end.outcome === 'not-started' && this.triesAgain(run)) return this.waitAgain(live);
-    this.over.add(run.id);
     if (live.job === null) this.briefEnded(live, end);
     else {
       this.ends.finish(run, this.outcomeOf(live, live.job, end), {
@@ -553,6 +656,7 @@ export class Runner implements RunDataSource {
         byHand: this.isAsked(run),
       });
     }
+    this.over.add(run.id);
     this.retries.delete(run.id);
     this.pressed.delete(run.id);
     this.ends.send();
@@ -590,7 +694,7 @@ export class Runner implements RunDataSource {
     if (output === null)
       return { ok: false, why: failWords(end, job.kind === 'task' ? TASK_LIMITS.ms : RUN_LIMITS.ms) };
     if (job.kind !== 'monitor') return { ok: true, output };
-    if (!live.asked) return { ok: false, why: 'The run did not read what had changed.' };
+    if (!live.asked) return { ok: false, why: 'The model did not read what had changed.' };
     // The page of the change is the source, also when the model named none.
     const sources = output.sources.length > 0 ? output.sources : firstSources(live.sources, SOURCES_SHOWN);
     return { ok: true, output: { ...output, sources } };
@@ -610,6 +714,14 @@ export class Runner implements RunDataSource {
     this.options.onMove?.();
   }
 
+  private attempt(where: string, step: () => void): void {
+    try {
+      step();
+    } catch {
+      this.fault(where);
+    }
+  }
+
   private fault(where: string): void {
     this.options.onFault?.(where);
   }
@@ -622,24 +734,25 @@ function hasLastWords(job: JobRow, end: HostRunEnd): boolean {
 }
 
 function failWords(end: HostRunEnd, maxMs: number): string {
+  if (end.error === 'no-answer') return 'The agent did not answer any more.';
   if (end.cut === 'time' || end.outcome === 'turn-timeout') return `It took longer than ${maxMs / MINUTE_MS} minutes.`;
-  if (end.cut === 'steps' || end.outcome === 'tool-loop') return 'It needed more steps than a run may take.';
+  if (end.cut === 'steps' || end.outcome === 'tool-loop') return 'It took too many steps.';
   switch (end.outcome) {
     case 'not-started':
       return end.error === 'no-web' ? 'Web search was not ready.' : 'The agent could not start.';
     case 'inference-lost':
-      return 'The engine stopped during the run.';
+      return 'The engine stopped before it was done.';
     case 'agent-crashed':
-      return 'The agent stopped during the run.';
+      return 'The agent stopped before it was done.';
     case 'model-error':
       return 'The model could not answer.';
     case 'no-model':
-      return 'There was no model to run on.';
+      return 'There was no model.';
     case 'completed':
     case 'output-limit':
-      return 'The model gave no result in the asked form.';
+      return 'The model gave no clear answer.';
     default:
-      return 'The run ended without a result.';
+      return 'It ended without an answer.';
   }
 }
 
@@ -665,17 +778,18 @@ function languageName(tag: string): string {
 }
 
 const STEP_WORDS: Readonly<Record<string, string>> = {
-  job_data: 'Reads the data of the job',
+  job_data: 'Reads what it needs',
   web_search: 'Searches the web',
   web_fetch: 'Reads a page',
   memory_search: 'Looks in memory',
-  jobs_list: 'Looks at your jobs',
+  jobs_list: 'Looks at your routines',
   activity_read: 'Looks at the activity',
   StructuredOutput: 'Writes the result',
 };
 
 /** What a tool call means to the user. The name may have its server in front of it. */
 function stepWords(tool: string): string {
-  const name = tool.slice(tool.lastIndexOf('__') + (tool.includes('__') ? 2 : 0));
+  const at = tool.lastIndexOf('__');
+  const name = at === -1 ? tool : tool.slice(at + 2);
   return Object.hasOwn(STEP_WORDS, name) ? STEP_WORDS[name]! : 'Works';
 }

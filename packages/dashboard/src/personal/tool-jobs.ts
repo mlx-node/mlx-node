@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { PersonalArgs, PersonalToolName } from '../chat/personal/args.js';
 import { capChars } from '../chat/web/normalize.js';
 import { privateForWeb } from './evidence.js';
-import { nextTime, planProblem, planWords } from './plan.js';
+import { nextTime, planLabel, planProblem } from './plan.js';
 import type { JobRow, NewJob, PersonalStore } from './ports.js';
 import { addressesOf, knownAddresses } from './tool-addresses.js';
 import { answer, numberArg, refuse, refuseCall, textArg, typedNow, type ToolContext } from './tool-context.js';
@@ -96,7 +96,7 @@ export function hasPlanWords(words: PlanWords): boolean {
 export function whenLine(ctx: ToolContext, title: string, plan: Plan, nextAt: number | null): string {
   const { now, zone } = ctx.clock;
   const next = plan.type === 'once' || nextAt === null ? '' : `, next ${momentLabel(nextAt, zone)}`;
-  return `${quoted(title, PERSONAL_LIMITS.title)}, ${lowerFirst(planWords(plan, now, zone))}${next}.`;
+  return `${quoted(title, PERSONAL_LIMITS.title)}, ${lowerFirst(planLabel(plan, now, zone))}${next}.`;
 }
 
 /** `Every Monday` inside a line; a day name keeps its capital letter. */
@@ -112,7 +112,10 @@ export function localText(ctx: ToolContext, at: number): string {
 /** Without a search provider a run cannot read the web. */
 export function webProblem(ctx: ToolContext, reads: JobReads): string | null {
   if (reads !== 'web' || ctx.deps.webOn()) return null;
-  return refuse('no-web', 'Web search is off, so a run cannot read the web. Tell the user to set it up in Settings.');
+  return refuse(
+    'no-web',
+    'Web search is off, so a run cannot read the web. Tell the user to choose a provider on the Web Search page.',
+  );
 }
 
 /** Why a run that reads the web may not have this text without the user's yes; null when it may. */

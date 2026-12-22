@@ -56,6 +56,8 @@ export const MEMORY = {
     writer: 'Learned from your messages',
     tidy: 'Tidied up',
   } satisfies Record<MemoryAuthor, string>,
+  /** The person wrote it another way after somebody saved it. */
+  changedByPerson: 'Changed by you',
   /** The same authors beside one change, where the icon says what they did. */
   changeBy: {
     person: 'By you',
@@ -64,11 +66,12 @@ export const MEMORY = {
     tidy: 'Nightly tidy',
   } satisfies Record<MemoryAuthor, string>,
   until: (day: string) => `Until ${day}`,
-  inPrompt: 'In the current conversation',
+  agent: 'The agent',
+  inPrompt: (agent: string) => `${agent} has this in mind now`,
   quoteTip: 'Open this part of the conversation',
   pin: (text: string) => `Pin note: ${text}`,
   pinTip: 'Pin',
-  pinnedTip: 'Pinned: always in the conversation',
+  pinnedTip: (agent: string) => `Pinned: ${agent} always has this in mind`,
   edit: (text: string) => `Edit note: ${text}`,
   editTip: 'Edit',
   remove: (text: string) => `Delete note: ${text}`,

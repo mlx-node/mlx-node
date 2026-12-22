@@ -10,9 +10,9 @@ import { countsAsFailure } from './monitor/failure.js';
 import { shownText, type RunOutput } from './output.js';
 import { nextTime } from './plan.js';
 import type { JobPatch, JobRow, MonitorChecker, MonitorLook, MonitorNews, PersonalStore } from './ports.js';
-import { momentWords, type RunEnds } from './run-end.js';
+import type { PendingSeen, RunEnds } from './run-end.js';
 import { PERSONAL_LIMITS, type MonitorTarget, type PersonalRun, type WaitReason } from './types.js';
-import { addDays, dateIn, startOfDay } from './zone-time.js';
+import { addDays, dateIn, momentWords, startOfDay } from './zone-time.js';
 
 export const LOOKS_AT_ONCE = 2;
 /** Runs a day that one monitor, and all of them, may start by themselves. */
@@ -39,6 +39,15 @@ interface Wish {
   jobId: string;
   /** The run of Run now that waits for this look. */
   runId: string | null;
+}
+
+/** What a look saw, for the run that is told of it. */
+interface Sight {
+  news: MonitorNews;
+  seen: string;
+  /** Nothing was compared yet. */
+  first: boolean;
+  ignored?: readonly string[];
 }
 
 interface LiveLook extends Wish {
@@ -168,12 +177,13 @@ export class Looks {
       case 'failed':
         return this.lookFailed(job, result);
       case 'same':
-        return this.sawNothing(job, result.seen);
+        this.sawNothing(job, result.seen);
+        return this.deps.ends.noteIgnored(job, result.ignored ?? []);
       case 'first':
         if (tellsAlways(job.tellWhen)) return this.sawNothing(job, result.seen);
-        return this.sawChange(job, target, result.now, result.seen, true);
+        return this.sawChange(job, target, { news: result.now, seen: result.seen, first: true });
       case 'news':
-        return this.sawChange(job, target, result.news, result.seen, false);
+        return this.sawChange(job, target, { ...result, first: false });
     }
   }
 
@@ -182,17 +192,19 @@ export class Looks {
     const { now, zone } = ends.clock();
     this.blocked.delete(job.id);
     this.setHeld(job.id, false);
+    ends.forgetStop(job.id);
     const open = this.openRun(job.id);
     if (open?.state === 'waiting' && open.cause === 'change') {
-      ends.cancel(open, 'The change was gone again before the run could start.', 'quiet');
+      ends.cancel(open, 'The change was gone again, so there was nothing to tell.', 'quiet');
     }
     store.noteLook(job.id, { at: now, day: dateIn(now, zone), seen, nextAt: this.nextLook(job, now, zone) });
     if (job.fails > 0 || job.problem !== null) store.patchJob(job.id, { fails: 0, problem: null });
   }
 
-  private sawChange(job: JobRow, target: MonitorTarget, news: MonitorNews, seen: string, first: boolean): void {
+  private sawChange(job: JobRow, target: MonitorTarget, sight: Sight): void {
     const { store, ends } = this.deps;
     const { now, zone } = ends.clock();
+    const { news } = sight;
     const next: JobPatch = { checkedAt: now, nextAt: this.nextLook(job, now, zone) };
     const input = monitorData(target, news);
     const open = this.openRun(job.id);
@@ -201,8 +213,14 @@ export class Looks {
       if (open.state !== 'waiting' || open.cause !== 'change') store.patchJob(job.id, next);
       else {
         store.replaceInput(open.id, input, news.sources, next);
-        ends.keepSeen(job.id, { runId: open.id, seen, first });
+        ends.keepSeen(job.id, pendingOf(open, sight));
       }
+      return;
+    }
+    if (ends.isPassedOver(job, news.slot)) {
+      this.blocked.delete(job.id);
+      this.setHeld(job.id, false);
+      store.patchJob(job.id, next);
       return;
     }
     if (!this.released.has(job.id) && this.isOverLimit(job.id, now, zone)) {
@@ -211,8 +229,8 @@ export class Looks {
       store.patchJob(job.id, next);
       return;
     }
-    // The same change may come again: after a failed run, or when a page goes back and forth.
-    const slot = `change:${news.slot}:${job.changedAt ?? 0}:${job.fails}`;
+    // With the moment in it: the same change comes again after a failed run, and when a page goes back and forth.
+    const slot = `change:${news.slot}:${now}`;
     const run = store.claimRun(
       {
         jobId: job.id,
@@ -229,12 +247,8 @@ export class Looks {
     this.blocked.delete(job.id);
     this.released.delete(job.id);
     this.setHeld(job.id, false);
-    if (run === null) {
-      // The user stopped the run of this very change.
-      store.patchJob(job.id, next);
-      return;
-    }
-    ends.keepSeen(job.id, { runId: run.id, seen, first });
+    if (run === null) return;
+    ends.keepSeen(job.id, pendingOf(run, sight));
     this.finishOwn(run, job, news);
   }
 
@@ -247,16 +261,17 @@ export class Looks {
       return ends.send();
     }
     if (result.type === 'same') {
-      const since = job.changedAt === null ? 'the first look' : momentWords(job.changedAt, now, zone);
-      const why = `There is nothing new since ${since}.`;
+      const why = result.unsettled === true ? unsettledWords(job) : nothingNew(job, now, zone);
       store.patchJob(job.id, { seen: result.seen, checkedAt: now });
+      ends.forgetStop(job.id);
+      ends.noteIgnored(job, result.ignored ?? []);
       ends.finish(run, { ok: true, output: appOutput(why, why, []) });
       return ends.send();
     }
     const news = result.type === 'first' ? result.now : result.news;
     const first = result.type === 'first';
     store.replaceInput(run.id, monitorData(job.target!, news), news.sources, { checkedAt: now });
-    ends.keepSeen(job.id, { runId: run.id, seen: result.seen, first });
+    ends.keepSeen(job.id, pendingOf(run, { ...result, news, first }));
     this.finishOwn(run, job, news);
   }
 
@@ -342,8 +357,21 @@ export class Looks {
   }
 }
 
+function pendingOf(run: PersonalRun, { seen, first, news, ignored = [] }: Sight): PendingSeen {
+  return { runId: run.id, seen, first, slot: news.slot, ignored };
+}
+
 function appOutput(message: string, reason: string, sources: RunOutput['sources']): RunOutput {
   return { result: 'tell', message, report: null, question: null, actBy: null, sources, stop: false, reason };
+}
+
+function nothingNew({ changedAt }: JobRow, now: number, zone: string): string {
+  return `There is nothing new since ${changedAt === null ? 'the first look' : momentWords(changedAt, now, zone)}.`;
+}
+
+function unsettledWords({ state }: JobRow): string {
+  const next = state === 'on' ? 'The next look tells you.' : 'Look again in a moment.';
+  return `A file there is new or still being written. ${next}`;
 }
 
 /** What two looks must not ask at the same time. */

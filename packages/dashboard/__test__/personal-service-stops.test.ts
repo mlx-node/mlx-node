@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import type { Runner } from '../src/personal/runner.js';
 import { computerZone } from '../src/personal/service/computer-zone.js';
 import { openPersonalStore } from '../src/personal/store/open.js';
 import { settle } from './helpers/personal-fakes.js';
@@ -145,6 +146,30 @@ describe('the start of the app', () => {
     expect(settingsOf(test).on).toBe(true);
     expect(test.runs.runs).toHaveLength(0);
   });
+});
+
+it('has its clock also when the runs do not begin well, as on a full disk', async () => {
+  const test = await testService();
+  const { runner } = (test.service as unknown as { core: { room: { runner: Runner } } }).core.room;
+  await test.service.power(false);
+  const open = runner.open.bind(runner);
+  vi.spyOn(runner, 'open').mockImplementationOnce(() => {
+    open();
+    throw new Error('disk full');
+  });
+  await test.service.power(true);
+  expect(test.faults).toEqual(['start']);
+  await test.service.addJob(
+    jobInput({
+      kind: 'reminder',
+      title: 'Tea',
+      task: '',
+      reads: 'nothing',
+      plan: { type: 'once', at: START + MINUTE },
+    }),
+  );
+  await test.after(MINUTE);
+  expect(test.service.messages({ limit: 1 }).messages).toMatchObject([{ title: 'Tea' }]);
 });
 
 describe('the user works in another part of the app', () => {

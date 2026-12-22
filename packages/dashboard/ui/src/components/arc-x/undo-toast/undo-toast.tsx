@@ -34,6 +34,10 @@ export interface UndoKind {
   one: string;
   many: string;
   done: string;
+  /** `done` for several, where it is another form: "come". */
+  doneMany?: string;
+  /** What is true after Undo, a whole sentence. Default "Note restored". */
+  undone?: { one: string; many: string };
 }
 
 export interface UndoToastProps<E extends UndoEntry = UndoEntry> {
@@ -90,19 +94,22 @@ function describe(entries: readonly UndoEntry[], kinds: Readonly<Record<string, 
   if (groups.length === 1) {
     const { kind, count, words } = first;
     if (count === 1) return { key: `one:${kind}`, text: `${capital(words.one)} ${words.done}` };
-    return { key: `many:${kind}`, count, text: `${words.many} ${words.done}` };
+    return { key: `many:${kind}`, count, text: `${words.many} ${words.doneMany ?? words.done}` };
   }
   const same = groups.every(({ words }) => words.done === first.words.done);
-  const parts = groups.map(
-    ({ count, words }) => `${count} ${count === 1 ? words.one : words.many}${same ? '' : ` ${words.done}`}`,
-  );
-  const text = same ? `${parts.join(', ')} ${first.words.done}` : parts.join(', ');
+  const parts = groups.map(({ count, words }) => {
+    const done = count === 1 ? words.done : (words.doneMany ?? words.done);
+    return `${count} ${count === 1 ? words.one : words.many}${same ? '' : ` ${done}`}`;
+  });
+  const text = same ? `${parts.join(', ')} ${first.words.doneMany ?? first.words.done}` : parts.join(', ');
   return { key: `mixed:${text}`, text };
 }
 
 function describeRestored(entries: readonly UndoEntry[], kinds: Readonly<Record<string, UndoKind>>): Message {
   const kind = entries[0]?.kind ?? '';
   const words = entries.every((entry) => entry.kind === kind) ? kinds[kind] : undefined;
+  const sentence = words?.undone ?? kinds[kind]?.undone;
+  if (sentence !== undefined) return { key: 'restored', text: entries.length === 1 ? sentence.one : sentence.many };
   if (entries.length === 1) return { key: 'restored', text: `${capital(words?.one ?? 'item')} ${WORDS.restored}` };
   return { key: 'restored', count: entries.length, text: `${words?.many ?? WORDS.things} ${WORDS.restored}` };
 }

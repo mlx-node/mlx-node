@@ -160,6 +160,31 @@ describe('the tabs', () => {
     expect(router.state.location.pathname).toBe('/personal/memory');
   });
 
+  it('put a click into the history once, and open again after Back', async () => {
+    const container = await open('/personal/activity', { '/personal/state': { state: personalState() } });
+    await waitFor(() => allByRole(container, 'tab').length === 4);
+    const went: string[] = [];
+    const end = router.subscribe(({ location, historyAction, navigation }) => {
+      if (navigation.state === 'idle' && historyAction === 'PUSH') went.push(location.pathname);
+    });
+    // As the browser does it: the press and the focus come in one step.
+    const click = (name: string): Promise<void> =>
+      act(async () => {
+        const tab = control(container, 'tab', name);
+        tab.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }));
+        tab.focus();
+      });
+    await click(PERSONAL.tabs.memory);
+    await shows('80 m²');
+    expect(went).toEqual(['/personal/memory']);
+    await act(() => router.navigate(-1));
+    await waitFor(() => control(container, 'tab', PERSONAL.tabs.activity).getAttribute('aria-selected') === 'true');
+    await click(PERSONAL.tabs.memory);
+    await shows('80 m²');
+    end();
+    expect(went).toEqual(['/personal/memory', '/personal/memory']);
+  });
+
   it('show one sidebar item with what needs the user, else a word for new messages', async () => {
     const container = await open('/personal/activity', { '/personal/state': { state: personalState({ needs: 2 }) } });
     const link = (): Element | null => container.querySelector('nav[aria-label="Sections"] a[href="/personal"]');

@@ -51,6 +51,7 @@ export function wireJob(job: JobRow, { store, runner, clock, day, live }: JobCon
     looksToday: kind === 'monitor' ? store.looksOf(id, day) : 0,
     last: store.runsOf(id, LAST_RUNS).find((run) => run.endedAt !== null) ?? null,
     ticks: store.ticks(id).slice(-TICKS_SHOWN),
+    neverOn: job.neverOn,
   };
 }
 

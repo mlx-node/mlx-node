@@ -3,7 +3,8 @@
 import type { PersonalArgs } from '../chat/personal/args.js';
 import { MORNING_TIME, readDay, readSince, splitDay } from './day-words.js';
 import { inParts } from './job-data.js';
-import { nextTime, planWords } from './plan.js';
+import { storedOutput } from './output.js';
+import { nextTime, planLabel } from './plan.js';
 import type { JobRow, MessageRow } from './ports.js';
 import { answer, numberArg, refuse, textArg, type ToolContext } from './tool-context.js';
 import { jobOf, LIVE_STATES, localText, sameWords, whenLine } from './tool-jobs.js';
@@ -276,7 +277,7 @@ const RESULT_WORDS: Readonly<Record<NonNullable<PersonalRun['result']>, string>>
   quiet: 'nothing to tell',
   failed: 'failed',
   cancelled: 'stopped',
-  missed: 'missed, the computer was off or asleep',
+  missed: 'missed',
 };
 
 function itemWords(ctx: ToolContext, { title, detail, run, change, looks }: ActivityItem): string {
@@ -350,19 +351,8 @@ function messageText(ctx: ToolContext, message: MessageRow): string {
 
 /** What a run without a message found, from its own record. */
 function outputLines(output: string | null): string[] {
-  if (output === null) return [];
-  let raw: unknown;
-  try {
-    raw = JSON.parse(output);
-  } catch {
-    return [];
-  }
-  if (typeof raw !== 'object' || raw === null) return [];
-  const { message, report } = raw as Record<string, unknown>;
-  const lines: string[] = [];
-  if (typeof message === 'string' && message !== '') lines.push(`It wrote: ${message}`);
-  if (typeof report === 'string' && report !== '') lines.push('Report:', report);
-  return lines;
+  const { message, report } = storedOutput(output) ?? { message: '', report: null };
+  return [...(message === '' ? [] : [`It wrote: ${message}`]), ...(report === null ? [] : ['Report:', report])];
 }
 
 function sourceLines(sources: readonly PersonalSource[]): string[] {
@@ -382,7 +372,7 @@ function jobText(ctx: ToolContext, job: JobRow): string {
   if (job.proposal !== null) {
     const { input } = job.proposal;
     lines.push(
-      `The change that waits: ${quoted(input.title)}, ${planWords(input.plan, clock.now, clock.zone)}.`,
+      `The change that waits: ${quoted(input.title)}, ${planLabel(input.plan, clock.now, clock.zone)}.`,
       `Task: ${input.task}`,
     );
   }

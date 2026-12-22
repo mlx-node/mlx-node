@@ -1,22 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { markRead } from '../../../lib/personal/writes';
+import { type Looking, onCover } from './looking';
 
 /** On the screen this long, a card was read. */
 export const READ_MS = 1_000;
 /** After a write that failed. */
 const AGAIN_MS = 30_000;
 
-const isLooking = (): boolean => document.visibilityState === 'visible';
-
 /**
- * Marks the new cards under `box` as read once each one was on the screen for a second, half of it or half a window of
- * it. `keep` names the new cards that are drawn now; `covered` is how much of the window's foot the message box takes.
+ * Marks the new cards under `box` as read once each one was on the screen for a second in front of the user, half of it
+ * or half a window of it. `keep` names the new cards that are drawn now; `covered` is how much of the window's foot the
+ * message box takes.
  */
 export function useReadWhenSeen(
   root: HTMLElement | null,
   box: HTMLElement | null,
-  { keep, covered }: { keep: string; covered: number },
+  { looking, keep, covered }: { looking: Looking; keep: string; covered: number },
 ): void {
   const [round, setRound] = useState(0);
   const waitUntil = useRef(0);
@@ -30,7 +30,7 @@ export function useReadWhenSeen(
     const settle = (): void => {
       if (timer !== null) clearTimeout(timer);
       timer = null;
-      if (!isLooking()) return;
+      if (!looking.isLooking(box)) return;
       const now = Date.now();
       const due: string[] = [];
       let next = Infinity;
@@ -65,18 +65,18 @@ export function useReadWhenSeen(
     );
     for (const card of box.querySelectorAll('[data-message][data-unread]')) observer.observe(card);
 
-    // A card that waited behind another window was not read there.
-    const onVisible = (): void => {
-      if (isLooking()) for (const id of inView.keys()) inView.set(id, Date.now());
+    // A card that waited behind a sheet or another window, or for a user who was away, was not read meanwhile.
+    const again = (): void => {
+      if (looking.isLooking(box)) for (const id of inView.keys()) inView.set(id, Date.now());
       settle();
     };
-    document.addEventListener('visibilitychange', onVisible);
+    const ends = [looking.onBack(again), onCover(box, again)];
     return () => {
       observer.disconnect();
-      document.removeEventListener('visibilitychange', onVisible);
+      for (const end of ends) end();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [root, box, keep, covered, round]);
+  }, [root, box, looking, keep, covered, round]);
 }
 
 interface Visit {
@@ -90,17 +90,20 @@ interface Visit {
  * The first card that was new when the user came to the page, or came back to its window. What comes while they look is
  * no news. `clear` takes the line away.
  */
-export function useNewSince(unread: readonly { id: string; at: number }[]): { from: string | null; clear: () => void } {
+export function useNewSince(
+  unread: readonly { id: string; at: number }[],
+  looking: Looking,
+): { from: string | null; clear: () => void } {
   const [visit, setVisit] = useState<Visit>(() => ({ start: Date.now(), from: null, isChosen: false }));
   const first = unread.find(({ at }) => at <= visit.start);
   if (!visit.isChosen && first !== undefined) setVisit({ ...visit, from: first.id, isChosen: true });
-  useEffect(() => {
-    const onVisible = (): void => {
-      if (isLooking()) setVisit(({ from }) => ({ start: Date.now(), from, isChosen: false }));
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, []);
+  useEffect(
+    () =>
+      looking.onBack(() => {
+        if (looking.isLooking()) setVisit(({ from }) => ({ start: Date.now(), from, isChosen: false }));
+      }),
+    [looking],
+  );
   return {
     from: visit.from,
     clear: () => setVisit((now) => ({ ...now, from: null, isChosen: true })),

@@ -39,10 +39,13 @@ export function Chip({ label, value, children }: ChipProps): ReactElement {
         className={styles.panel}
         aria-label={label}
         onOpenAutoFocus={(event) => {
-          const first = panel.current?.querySelector<HTMLElement>('[data-first]') ?? null;
+          const box = panel.current;
+          const first = box?.querySelector<HTMLElement>('[data-first]') ?? box?.querySelector('input') ?? null;
           if (first === null) return;
           event.preventDefault();
           first.focus();
+          // A number is there to be typed over.
+          if (first instanceof HTMLInputElement && first.dataset.first === undefined) first.select();
         }}
       >
         {children(() => setOpen(false))}

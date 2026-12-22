@@ -1,4 +1,5 @@
 import {
+  BellRing,
   CalendarCheck,
   FolderSearch,
   Globe,
@@ -94,6 +95,14 @@ export const TEMPLATES: readonly Template[] = [
   },
   { id: 'posts', icon: Rss, kind: 'monitor', label: WORDS.posts.label, note: WORDS.posts.note, draft: watch('feed') },
   {
+    id: 'remind',
+    icon: BellRing,
+    kind: 'reminder',
+    label: WORDS.remind.label,
+    note: WORDS.remind.note,
+    draft: (now) => emptyRoutineDraft('reminder', now),
+  },
+  {
     id: 'tonight',
     icon: MoonStar,
     kind: 'task',
@@ -104,7 +113,6 @@ export const TEMPLATES: readonly Template[] = [
       ...emptyRoutineDraft('task', now),
       title: WORDS.tonight.title,
       task: WORDS.tonight.task,
-      delivery: 'brief',
       plan: { type: 'once', at: tonight(now) },
     }),
   },

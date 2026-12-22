@@ -6,10 +6,11 @@ import { NoticeLine } from '../../../components/arc-x/notice-line/notice-line';
 import { Button } from '../../../components/arc/button/button';
 import { fill } from '../../../lib/chat-strings';
 import { personalProblem } from '../../../lib/personal/api';
+import { useThreadPart } from '../../../lib/personal/lists';
 import { problemWords } from '../../../lib/personal/problem-words';
 import { usePersonalValue } from '../../../lib/personal/state';
-import { useTimes } from '../../../lib/personal/times';
-import type { PersonalNote } from '../../../lib/personal/types';
+import { type TimeWords, useTimes } from '../../../lib/personal/times';
+import type { PersonalNote, ThreadPartBody } from '../../../lib/personal/types';
 import { removeThreadPart } from '../../../lib/personal/writes';
 import { toast } from '../../../lib/toast';
 import { MEMORY_PAGE } from './memory-strings';
@@ -21,6 +22,25 @@ const SHOWN_CHARS = 90;
 function shortened(text: string): string {
   const chars = Array.from(text);
   return chars.length <= SHOWN_CHARS ? text : `${chars.slice(0, SHOWN_CHARS).join('').trimEnd()}…`;
+}
+
+/** "today from 09:12 to 10:40". */
+function spanWords(from: number, to: number, times: TimeWords): string {
+  if (times.moment(from) === times.moment(to)) return times.moment(from);
+  if (times.date(from) !== times.date(to)) {
+    return fill(words.span, { from: times.moment(from), to: times.moment(to) });
+  }
+  return `${times.day(from)} ${fill(words.span, { from: times.clock(from), to: times.clock(to) })}`;
+}
+
+/** When the part was and how much of it goes. Null: it did not load, or the user wrote nothing in it. */
+function partWords(body: ThreadPartBody | null, agent: string, times: TimeWords): string | null {
+  if (body === null) return null;
+  const { part, entries } = body;
+  const count = entries.filter((entry) => entry.kind === 'user' && entry.note !== true && entry.continued !== true);
+  if (count.length === 0) return null;
+  const span = spanWords(part.startedAt, entries.at(-1)?.ts || part.startedAt, times);
+  return fill(count.length === 1 ? words.partOne : words.partMany, { agent, span, n: count.length });
 }
 
 export interface LeftWordsProps {
@@ -46,6 +66,8 @@ export function LeftWords({ note, onClose, onRemoved, returnFocus }: LeftWordsPr
     root.current?.scrollIntoView({ block: 'nearest', behavior: still ? 'auto' : 'smooth' });
   }, [still]);
   const { sessionId, quote, createdAt } = note;
+  const part = useThreadPart(asks ? sessionId : null).data;
+  const goes = partWords(part, agent, times) ?? fill(words.part, { agent, day: times.day(createdAt) });
   const remove = async (): Promise<void> => {
     if (sessionId === null) return;
     try {
@@ -75,7 +97,7 @@ export function LeftWords({ note, onClose, onRemoved, returnFocus }: LeftWordsPr
         onOpenChange={setAsks}
         focusCancel
         title={words.confirm}
-        description={fill(words.confirmText, { agent, day: times.day(createdAt) })}
+        description={`${goes} ${words.stays}`}
         confirmLabel={words.confirmLabel}
         workingLabel={words.working}
         successLabel={words.done}

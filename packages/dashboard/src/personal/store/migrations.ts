@@ -220,4 +220,20 @@ CREATE TABLE events (
 CREATE INDEX events_at ON events(at);
 `;
 
-export const MIGRATIONS: readonly string[] = [VERSION_1];
+/**
+ * web_after: the newest run of the job when it got the web; 0 when it had the web from the start. The runs up to it
+ * could read the notes, so a run with the web is told nothing of them.
+ * brief_items.run: the run that kept the line.
+ */
+const VERSION_2 = `
+ALTER TABLE jobs ADD COLUMN web_after INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE brief_items ADD COLUMN run INTEGER REFERENCES runs(n) ON DELETE SET NULL;
+`;
+
+/** was_on: the user, or the agent for them, turned the job on at some time. */
+const VERSION_3 = `
+ALTER TABLE jobs ADD COLUMN was_on INTEGER NOT NULL DEFAULT 1 CHECK (was_on IN (0, 1));
+UPDATE jobs SET was_on = 0 WHERE state = 'draft';
+`;
+
+export const MIGRATIONS: readonly string[] = [VERSION_1, VERSION_2, VERSION_3];

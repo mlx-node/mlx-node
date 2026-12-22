@@ -10,6 +10,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Power,
   RotateCcw,
   Rss,
   ScrollText,
@@ -34,6 +35,7 @@ import {
 import { cn } from '../../../lib/cn';
 import { formatClock } from '../../../lib/format';
 import { pathParts, tildePath } from '../../../lib/paths';
+import { momentWords } from '../../../lib/personal/moment-words';
 import { hostLabel } from '../../../lib/web-address';
 import { Badge } from '../../arc/badge/badge';
 import { Button } from '../../arc/button/button';
@@ -47,10 +49,20 @@ import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './agent-routines.module.css';
 import { Collapse, cutTitle, Fade } from './routine-parts';
 import { RESULT_ICONS, RunTicks } from './routine-ticks';
-import type { RoutineDelivery, RoutineItem, RoutinePauseUntil, RoutineTarget } from './routine-types';
-import { capital, clockText, dayStart, nextText, pastText, ROUTINES, targetText } from './routine-words';
+import type {
+  RoutineItem,
+  RoutinePauseUntil,
+  RoutinePlace,
+  RoutineResult,
+  RoutineRun,
+  RoutineTarget,
+} from './routine-types';
+import { capital, dayStart, nextText, pastText, placeOf, ROUTINES, targetText } from './routine-words';
 
-const HOUR = 3_600_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+/** A look takes a moment, and the page reads its end within a minute: until then the next one comes "in 1 min". */
+const LOOK_ENDS = 2 * MINUTE;
 /** From this hour on "this evening" is over: the host would make it two hours. */
 const EVENING_ENDS = 18;
 
@@ -68,7 +80,12 @@ const TARGET_ICONS: Record<RoutineTarget['type'], LucideIcon> = {
   folder: Folder,
 };
 
-const GOES_ICONS: Record<RoutineDelivery, LucideIcon> = { message: MessageCircle, brief: Sunrise, log: ScrollText };
+const GOES_ICONS: Record<RoutinePlace, LucideIcon> = {
+  message: MessageCircle,
+  brief: Sunrise,
+  log: ScrollText,
+  silent: MessageCircle,
+};
 
 function targetShort(target: RoutineTarget): string {
   if (target.type === 'search') return target.query;
@@ -84,7 +101,7 @@ interface Status {
 
 function pausedText(until: number | null, now: number): string {
   if (until === null) return ROUTINES.paused;
-  return ROUTINES.pausedUntil(dayStart(until) === dayStart(now) ? formatClock(until) : clockText(until, now));
+  return ROUTINES.pausedUntil(dayStart(until) === dayStart(now) ? formatClock(until) : momentWords(until, now));
 }
 
 /** One line for where it stands: it runs, why it waits, what went wrong, or when it comes next. */
@@ -94,15 +111,22 @@ function statusOf(item: RoutineItem, now: number, pause: RoutinesPause | null): 
   if (item.waiting !== null) return { key: item.waiting, text: ROUTINES.waits[item.waiting], tone: 'wait' };
   if (live !== null) return { key: 'turn', text: ROUTINES.waitsTurn, tone: 'wait' };
   if (item.state === 'draft') return { key: 'draft', text: ROUTINES.draft, tone: 'wait' };
-  if (item.state === 'ended') return { key: 'ended', text: ROUTINES.ended };
+  if (item.state === 'ended') return { key: 'ended', text: item.neverOn === true ? ROUTINES.notOn : ROUTINES.ended };
   if (item.problem !== null) return { key: 'fault', text: item.problem, tone: 'fault' };
   if (item.state === 'paused') return { key: 'paused', text: pausedText(item.pausedUntil, now) };
   if (pause !== null && item.kind !== 'reminder') return { key: 'pause', text: pausedText(pause.until, now) };
   if (item.nextAt === null) return null;
+  const isLooking = item.kind === 'monitor' && item.nextAt <= now && now - item.nextAt < LOOK_ENDS;
+  if (isLooking) return { key: 'next', text: nextText(now + MINUTE, now) };
   if (item.nextAt <= now) return { key: 'due', text: capital(nextText(item.nextAt, now)) };
   if (item.plan.type !== 'once') return { key: 'next', text: nextText(item.nextAt, now) };
   // The plan of a one-time job already says its time.
   return item.nextAt - now < HOUR ? { key: 'soon', text: capital(nextText(item.nextAt, now)) } : null;
+}
+
+function lastText(last: RoutineRun, result: RoutineResult, now: number): string {
+  const time = pastText(last.startedAt ?? last.createdAt, now);
+  return result === 'missed' ? ROUTINES.missedRun(time) : ROUTINES.lastRun(time);
 }
 
 /** Run now and Stop share one button and one width: both labels sit in the same cell and crossfade. */
@@ -124,13 +148,15 @@ function RunLabel({ running }: { running: boolean }): ReactElement {
 }
 
 /** What it looks at and where a result goes, as small marks. A screen reader gets one sentence. */
-function Marks({ item, home }: { item: RoutineItem; home: string | null }): ReactElement {
+function Marks(props: { item: RoutineItem; home: string | null; isBriefOff: boolean }): ReactElement {
+  const { item, home } = props;
   const { target } = item;
-  const GoesIcon = GOES_ICONS[item.delivery];
+  const place = placeOf(item, props.isBriefOff);
+  const GoesIcon = GOES_ICONS[place];
   const full = target === null ? null : target.type === 'folder' ? tildePath(target.path, home) : targetText(target);
   const said = [
     full === null ? ROUTINES.readsLine[item.reads] : ROUTINES.watches(full),
-    ROUTINES.goesLine[item.delivery],
+    ROUTINES.goesLine[place],
   ].filter((part) => part !== '');
   const TargetIcon = target === null ? null : TARGET_ICONS[target.type];
   const ReadIcon = item.reads === 'web' ? Globe : NotebookText;
@@ -154,10 +180,10 @@ function Marks({ item, home }: { item: RoutineItem; home: string | null }): Reac
       {target !== null || item.reads !== 'nothing' ? (
         <ArrowRight size={12} strokeWidth={1.75} className={styles.metaArrow} aria-hidden="true" />
       ) : null}
-      <Tooltip content={ROUTINES.goesLine[item.delivery]}>
+      <Tooltip content={ROUTINES.goesLine[place]}>
         <span className={styles.goes} aria-hidden="true">
           <GoesIcon size={14} strokeWidth={1.75} />
-          <span className={styles.goesText}>{ROUTINES.goesShort[item.delivery]}</span>
+          <span className={styles.goesText}>{ROUTINES.goesShort[place]}</span>
         </span>
       </Tooltip>
     </div>
@@ -173,6 +199,7 @@ export interface RoutineRowProps {
   now: number;
   home: string | null;
   pause: RoutinesPause | null;
+  isBriefOff: boolean;
   /** The step of the run in progress. */
   step: string | null;
   open: boolean;
@@ -348,8 +375,14 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
               ) : null}
               {back === 'on' ? (
                 <MenuItem
-                  icon={<RotateCcw size={14} strokeWidth={1.75} />}
-                  label={ROUTINES.again}
+                  icon={
+                    item.neverOn === true ? (
+                      <Power size={14} strokeWidth={1.75} />
+                    ) : (
+                      <RotateCcw size={14} strokeWidth={1.75} />
+                    )
+                  }
+                  label={item.neverOn === true ? ROUTINES.turnOn : ROUTINES.again}
                   onSelect={() => props.onToggle(true)}
                 />
               ) : null}
@@ -382,7 +415,7 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
                 className={styles.switch}
                 checked={item.state === 'on'}
                 onCheckedChange={props.onToggle}
-                aria-label={ROUTINES.switchName(item.title)}
+                aria-label={item.title}
               />
             )}
           </div>
@@ -464,8 +497,10 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
                       data-result={lastResult}
                       aria-hidden="true"
                     />
-                    <span className={styles.srOnly}>{`${ROUTINES.results[lastResult]}, `}</span>
-                    <span>{ROUTINES.lastRun(pastText(last.startedAt ?? last.createdAt, now))}</span>
+                    {lastResult === 'missed' ? null : (
+                      <span className={styles.srOnly}>{`${ROUTINES.results[lastResult]}. `}</span>
+                    )}
+                    <span>{lastText(last, lastResult, now)}</span>
                   </>
                 ) : (
                   <span>{ROUTINES.noRuns}</span>
@@ -477,7 +512,7 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
 
         {isReminder ? null : (
           <div className={styles.line}>
-            <Marks item={item} home={props.home} />
+            <Marks item={item} home={props.home} isBriefOff={props.isBriefOff} />
             <div className={styles.ticksSlot} data-row-control="">
               {ticks}
             </div>

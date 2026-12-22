@@ -25,6 +25,7 @@ import {
   isDate,
   localOf,
   momentAt,
+  momentWords,
   MONTH_NAMES,
   partsOf,
   WEEKDAY_NAMES,
@@ -222,13 +223,27 @@ function shortestRepeat(kind: JobKind, target: MonitorTarget | null): [number, s
 
 // ---- Words -------------------------------------------------------------------------------------------------------
 
-/** `Weekdays at 08:00`, `Every hour`, `Friday 25 December at 17:00`; the year only when it is another one. */
+/** For the user, now: `Weekdays at 08:00`, `Every hour`, `Tomorrow at 17:00`, `Fri, Dec 25 at 17:00`. */
 export function planWords(plan: Plan, now: number, zone: string): string {
+  return plan.type === 'once' ? capital(momentWords(plan.at, now, zone)) : repeatWords(plan);
+}
+
+/**
+ * For a model and for a file, which are read again on another day: a single time has its date, `Friday 25 December at
+ * 17:00`, with the year only when it is another one.
+ */
+export function planLabel(plan: Plan, now: number, zone: string): string {
+  if (plan.type !== 'once') return repeatWords(plan);
+  const { date, time } = localOf(plan.at, zone);
+  return `${dayInWords(date, partsOf(dateIn(now, zone)).year)} at ${time}`;
+}
+
+function capital(words: string): string {
+  return words[0]!.toUpperCase() + words.slice(1);
+}
+
+function repeatWords(plan: Exclude<Plan, { type: 'once' }>): string {
   switch (plan.type) {
-    case 'once': {
-      const { date, time } = localOf(plan.at, zone);
-      return `${dayInWords(date, partsOf(dateIn(now, zone)).year)} at ${time}`;
-    }
     case 'every':
       return `Every ${durationText(plan.minutes)}`;
     case 'week':
@@ -238,7 +253,7 @@ export function planWords(plan: Plan, now: number, zone: string): string {
         ? `On the last day of each month at ${plan.time}`
         : `Monthly on the ${ordinal(plan.day)} at ${plan.time}`;
     case 'year':
-      return `Every year on ${plan.day} ${MONTH_NAMES[plan.month - 1]} at ${plan.time}`;
+      return `Every year on ${MONTH_NAMES[plan.month - 1]!.slice(0, 3)} ${plan.day} at ${plan.time}`;
   }
 }
 
@@ -258,7 +273,7 @@ function weekWords(given: readonly Weekday[], every: 1 | 2): string {
     if (group !== null) return `Every second week, ${group}`;
     return names.length === 1 ? `Every second ${names[0]}` : `Every second week on ${listWords(names)}`;
   }
-  return group === null ? `Every ${listWords(names)}` : group[0]!.toUpperCase() + group.slice(1);
+  return group === null ? `Every ${listWords(names)}` : capital(group);
 }
 
 function listWords(words: readonly string[]): string {

@@ -212,9 +212,11 @@ export function CatchUp({
                 </span>
                 <div className={styles.pointBody}>
                   {point.onOpen === undefined ? (
-                    <div className={styles.text}>{arrive(point.text)}</div>
+                    <div dir="auto" className={styles.text}>
+                      {arrive(point.text)}
+                    </div>
                   ) : (
-                    <button type="button" className={cn(styles.text, styles.open)} onClick={point.onOpen}>
+                    <button type="button" dir="auto" className={cn(styles.text, styles.open)} onClick={point.onOpen}>
                       {arrive(point.text)}
                     </button>
                   )}

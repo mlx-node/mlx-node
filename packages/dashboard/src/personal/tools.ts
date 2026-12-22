@@ -7,11 +7,22 @@
 import { isPersonalTool, readArgs, type PersonalArgs, type PersonalToolName } from '../chat/personal/args.js';
 import { errorText } from '../chat/personal/result-text.js';
 import type { PersonalTools, ToolCall } from './ports.js';
-import { answer, numberArg, refuse, textArg, type ToolContext, type ToolDeps } from './tool-context.js';
+import {
+  answer,
+  numberArg,
+  refuse,
+  refuseCall,
+  textArg,
+  type ToolContext,
+  type ToolDeps,
+  type ToolTurn,
+} from './tool-context.js';
 import { monitorDraft, routineDraft } from './tool-drafts.js';
-import { reminderSet, taskStart } from './tool-jobs.js';
+import { jobOf, reminderSet, taskStart } from './tool-jobs.js';
 import { memoryForget, memorySave, memorySearch } from './tool-notes.js';
 import { activityRead, jobSet, jobsList } from './tool-records.js';
+import { cleanTitle } from './tool-title.js';
+import { wishProblem } from './tool-wish.js';
 import type { JobReads } from './types.js';
 import { zoneOf } from './zone-time.js';
 
@@ -71,14 +82,15 @@ export class PersonalToolbox implements PersonalTools {
     const turn = this.deps.turn(call.sessionId);
     if (turn === null) return errorText('off');
     if (!read.ok) return refuse(read.code, read.sentence);
-    return TOOLS[tool](this.context(call, turn, signal), read.args);
+    const ctx = this.context(call, turn, signal);
+    const args = { ...read.args };
+    const title = textArg(args, 'title');
+    if (title !== undefined) args.title = cleanTitle(title, [...turn.typed, titleOf(ctx, args)]);
+    if (args.title === '') return refuseCall(tool, '"title" needs words, and no link.');
+    return wishProblem(ctx, tool, args) ?? TOOLS[tool](ctx, args);
   }
 
-  private context(
-    call: ToolCall,
-    turn: { typed: readonly string[]; addresses: readonly string[] },
-    signal: AbortSignal,
-  ): ToolContext {
+  private context(call: ToolCall, turn: ToolTurn, signal: AbortSignal): ToolContext {
     const { deps } = this;
     const settings = deps.settings();
     return {
@@ -89,6 +101,7 @@ export class PersonalToolbox implements PersonalTools {
       sessionId: call.sessionId,
       typed: turn.typed,
       addresses: turn.addresses,
+      hasRead: turn.hasRead ?? false,
       clock: { now: deps.now?.() ?? Date.now(), zone: zoneOf(settings.timeZone) },
     };
   }
@@ -102,6 +115,12 @@ export class PersonalToolbox implements PersonalTools {
       data.part < data.parts ? `For more call job_data with "part": ${data.part + 1}.` : null,
     );
   }
+}
+
+/** The title that the job has already, for a call that changes one: an address in it stays. */
+function titleOf({ store }: ToolContext, args: PersonalArgs): string {
+  const id = textArg(args, 'id');
+  return id === undefined ? '' : (jobOf(store, id)?.title ?? '');
 }
 
 function skillOpen(ctx: ToolContext, args: PersonalArgs): string {

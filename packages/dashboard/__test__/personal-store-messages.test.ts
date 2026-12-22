@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { DAY, HOUR, monitor, newJob, newMessage, START, testStore } from './helpers/personal-store.js';
+import { DAY, HOUR, monitor, newJob, newMessage, newRun, START, testStore } from './helpers/personal-store.js';
 
 describe('messages', () => {
   it('close the older one of the same job, and a brief the brief before it', () => {
@@ -78,6 +78,41 @@ describe('messages', () => {
     expect(store.countNotified(START)).toBe(1);
     expect(store.countNotified(START + 1)).toBe(0);
   });
+
+  it('that went out as one notification count as one', () => {
+    const { store } = testStore();
+    const add = (counts: boolean): string => store.addMessage(newMessage({ counts }), START).id;
+    store.notified([add(false), add(true), add(true), add(true)], START, true);
+    expect(store.countNotified(START)).toBe(1);
+    expect(store.dueNotices(START + HOUR)).toEqual([]);
+    store.notified([add(true), add(true)], START);
+    expect(store.countNotified(START)).toBe(3);
+  });
+
+  it('say that they ended their job, until the job goes on or is gone', () => {
+    const { store, moves } = testStore();
+    const { id } = store.addJob(monitor({ stopWhen: 'It is sold.' }));
+    const tell = (slot: string, stop: boolean): string => {
+      const run = store.claimRun(newRun(id, slot))!.id;
+      const end = { at: START, state: 'done', result: 'told', why: 'x', output: JSON.stringify({ stop }) } as const;
+      const job = stop ? { job: { state: 'ended' as const } } : {};
+      const { message } = store.finishRun(run, end, { message: newMessage({ jobId: id }), ...job })!;
+      expect(message!.jobEnded).toBe(stop);
+      return message!.id;
+    };
+    const ids = [tell('a', false), tell('b', true)];
+    const ended = (): Array<boolean | undefined> => ids.map((message) => store.message(message)!.jobEnded);
+    expect(ended()).toEqual([false, true]);
+    expect(store.messages({ limit: 9 }).map((message) => message.jobEnded)).toEqual([true, false]);
+    moves();
+    store.deleteJob(id);
+    expect(ended()).toEqual([false, false]);
+    store.restoreJob(id);
+    expect(ended()).toEqual([false, true]);
+    store.patchJob(id, { state: 'on' });
+    expect(ended()).toEqual([false, false]);
+    expect(moves()).toEqual(['activity jobs messages', 'activity jobs messages', 'jobs messages']);
+  });
 });
 
 describe('an answer', () => {
@@ -129,10 +164,28 @@ describe('an answer', () => {
   });
 });
 
+describe('what was put off', () => {
+  it('is listed by itself, and not once it is back or done', () => {
+    const { store } = testStore();
+    const [first, second, open] = ['Tea', 'Bins', 'Pills'].map(
+      (title, i) => store.addMessage(newMessage({ kind: 'reminder', title }), START + i).id,
+    );
+    store.answerMessage(first!, 'later', START, { until: START + 2 * HOUR });
+    store.answerMessage(second!, 'later', START, { until: START + HOUR });
+    const later = (): string[] => store.messages({ limit: 9, later: true }).map((message) => message.id);
+    expect(later().sort()).toEqual([first, second]);
+    expect(store.messages({ limit: 9 }).map((message) => message.id)).toContain(open);
+    store.returnMessages(START + HOUR);
+    expect(later()).toEqual([first]);
+    store.answerMessage(first!, 'done', START + HOUR);
+    expect(later()).toEqual([]);
+  });
+});
+
 describe('the lines for the brief', () => {
   it('stay until they were used', () => {
     const { store } = testStore();
-    const line = { text: 'A line', actBy: START + DAY, sources: [], jobId: null };
+    const line = { text: 'A line', actBy: START + DAY, sources: [], jobId: null, runId: null };
     store.addBriefItems([
       { ...line, at: START },
       { ...line, at: START + 1, jobId: 'j_9' },

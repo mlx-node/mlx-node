@@ -213,13 +213,19 @@ export function emptyRoutineDraft(kind: RoutineKind, now: number): RoutineDraft 
   };
 }
 
-/** `draft` as another kind: the words stay, the plan stays when the new kind can have it. */
+/** The plan is still the one that a new draft of its kind begins with: nobody chose it. */
+function isFreshPlan({ kind, plan }: RoutineDraft, now: number): boolean {
+  return JSON.stringify(plan) === JSON.stringify(emptyRoutineDraft(kind, now).plan);
+}
+
+/** `draft` as another kind: the words stay, a plan that the user chose stays when the new kind can have it. */
 export function changeKind(draft: RoutineDraft, kind: RoutineKind, now: number): RoutineDraft {
   if (draft.kind === kind) return draft;
   const fresh = emptyRoutineDraft(kind, now);
   const isPlanFit =
     kind !== 'monitor' &&
     draft.kind !== 'monitor' &&
+    !isFreshPlan(draft, now) &&
     OFTEN[kind].includes(oftenOf(draft.plan)) &&
     (draft.plan.type !== 'every' || draft.plan.minutes >= LEAST_MINUTES[kind]);
   const keepsRules = (it: RoutineKind): boolean => it === 'routine' || it === 'task';
@@ -229,9 +235,14 @@ export function changeKind(draft: RoutineDraft, kind: RoutineKind, now: number):
     task: draft.task,
     tellWhen: kind === 'routine' || kind === 'monitor' ? draft.tellWhen : '',
     reads: keepsRules(kind) && keepsRules(draft.kind) ? draft.reads : fresh.reads,
-    delivery: kind === 'reminder' ? 'message' : draft.delivery,
+    delivery: hasPlace(kind) ? draft.delivery : 'message',
     plan: isPlanFit ? draft.plan : fresh.plan,
   };
+}
+
+/** A task and a reminder always come as a message. */
+function hasPlace(kind: RoutineKind): boolean {
+  return kind === 'routine' || kind === 'monitor';
 }
 
 export type DraftField = 'title' | 'task' | 'target';
@@ -265,9 +276,9 @@ export function tidyDraft(draft: RoutineDraft): RoutineDraft {
     tellWhen: draft.tellWhen.trim(),
     stopWhen: draft.plan.type === 'once' ? '' : draft.stopWhen.trim(),
     reads: draft.reads,
-    delivery: draft.delivery,
+    delivery: hasPlace(draft.kind) ? draft.delivery : 'message',
     plan: draft.plan,
     target: draft.target === null ? null : trim(draft.target),
-    atNight: draft.atNight,
+    atNight: draft.kind !== 'task' && draft.atNight,
   };
 }

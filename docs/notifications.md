@@ -55,6 +55,9 @@ Personal decides itself when a message is told: its quiet hours and its limit fo
 
 - A tell follows the table of the next section, with its own setting in place of the two switches. `MIN_WORK_MS` does not
   count for it.
+- While a paired device has Personal open, this computer shows no tell, but every phone that wants tells gets it at once.
+  The page on the phone can be covered or scrolled up, so the app there decides whether it shows the notification. For the
+  end of a turn the table counts as for any work.
 - It waits until it is over: read, Done, Later or answered, on any device. Then it leaves every device, the phones too,
   also when it needs nobody. `tell:held` ends with the first of its messages.
 - It waits on Personal's page, so it stays when the Control Panel process ends, and the next process can still end it. When
@@ -70,7 +73,7 @@ that fits counts, but a conversation that a paired device leads is told to the p
 
 | Case                                       | This computer                                                 | A phone with notifications on                           |
 | ------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------- |
-| The subject is open on a paired device     | nothing                                                       | nothing                                                 |
+| The subject is open on a paired device     | nothing                                                       | nothing, but a tell now                                 |
 | `looking`                                  | nothing                                                       | only a request, once `away`                             |
 | A request, the computer in use             | now                                                           | after `PHONE_AFTER_MS`, or once `away`                  |
 | A request, `away`                          | now                                                           | now                                                     |
@@ -117,7 +120,7 @@ pick one for each device. A notice of several messages at once, such as those of
 | Sound                                       | Only when Portato needs you |
 
 They are for this computer: MAIN keeps them in `settings.json`, and a paired device cannot change them. Messages of
-Personal come with their words, with fixed words or not at all (`tells`: `words`, `fixed`, `off`). Each phone has its own
+Personal come with their words, without them (fixed words) or not at all (`tells`: `words`, `fixed`, `off`). Each phone has its own
 switches, which it sends with its push registration.
 
 ## The phone
@@ -228,7 +231,8 @@ after a restart, the generic words stay.
 - The ping also has `tells: true`: the computer takes `tells` in a registration. A phone sends it only to such a computer,
   because an older one refuses a field that it does not know.
 - `PUT /remote/push` with `{v: 1, address, key, needsPerson, finished, tells}` and the phone's token: Full control only.
-  `tells` is `words`, `fixed` or `off`; without it, as from an older phone, it is `off`. The call can answer 403
+  `tells` is `words`, `fixed` or `off`, and a phone that knows Personal always sends it, also `off`. Without it, the app is
+  from before Personal: it gets no message of Personal and no end of a turn there, since it cannot open the page. The call can answer 403
   `sharing_disabled`, `control_required` or `mobile_only`, and 503 `keychain_unavailable`: the computer keeps the
   registration sealed in the device's record, and never in plain text.
 - `DELETE /remote/push` ends it. Forget, Revoke, a new pairing of the same phone and the answer `gone` end it too.

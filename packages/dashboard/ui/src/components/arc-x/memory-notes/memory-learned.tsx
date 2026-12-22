@@ -14,12 +14,12 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 
 import { cn } from '../../../lib/cn';
-import { formatClock } from '../../../lib/format';
+import { momentWords } from '../../../lib/personal/moment-words';
 import { Button } from '../../arc/button/button';
 import { Swap } from '../connector-list/connector-list';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './memory-notes.module.css';
-import { Facts, failureText, noteDay, presence } from './memory-parts';
+import { Facts, failureText, presence } from './memory-parts';
 import { MEMORY, type MemoryAuthor } from './memory-words';
 
 /** One change of a note. */
@@ -37,6 +37,8 @@ export interface MemoryChange {
   /** The changes of one nightly tidy share a batch, and one Undo. */
   batch: string | null;
   undone: boolean;
+  /** An undo would work now. Without it the line offers none. */
+  canUndo?: boolean;
 }
 
 export interface MemoryLearnedProps {
@@ -48,6 +50,8 @@ export interface MemoryLearnedProps {
   headingLevel?: 2 | 3;
   /** Lines before "Show all". Default 5. */
   limit?: number;
+  /** Where a day begins. Default the zone of this window. */
+  zone?: string;
   /** A rejection shows its message in the line. */
   onUndo: (change: MemoryChange) => Promise<void>;
   /** Takes back every change of one tidy. Omit to offer no Undo for it. */
@@ -83,9 +87,9 @@ function linesOf(changes: readonly MemoryChange[]): Line[] {
   return lines;
 }
 
-const when = (change: MemoryChange): string[] => [
+const when = (change: MemoryChange, zone: string | undefined): string[] => [
   MEMORY.changeBy[change.by],
-  `${noteDay(change.at)}, ${formatClock(change.at)}`,
+  momentWords(change.at, Date.now(), zone),
 ];
 
 /** What was noted, changed or forgotten lately, each with Undo. It fits a side panel. */
@@ -122,9 +126,19 @@ export function MemoryLearned(props: MemoryLearnedProps): ReactElement {
               exit="gone"
             >
               {line.changes.length === 1 ? (
-                <ChangeLine change={line.changes[0]!} onUndo={undoOf(line, props)} onOpen={props.onOpen} />
+                <ChangeLine
+                  change={line.changes[0]!}
+                  zone={props.zone}
+                  onUndo={undoOf(line, props)}
+                  onOpen={props.onOpen}
+                />
               ) : (
-                <BatchLine changes={line.changes} onUndo={undoOf(line, props)} onOpen={props.onOpen} />
+                <BatchLine
+                  changes={line.changes}
+                  zone={props.zone}
+                  onUndo={undoOf(line, props)}
+                  onOpen={props.onOpen}
+                />
               )}
             </motion.li>
           ))}
@@ -147,9 +161,10 @@ export function MemoryLearned(props: MemoryLearnedProps): ReactElement {
   );
 }
 
+/** One of a batch is enough: its Undo takes back what it can. */
 function undoOf(line: Line, props: MemoryLearnedProps): (() => Promise<void>) | undefined {
-  const [first] = line.changes;
-  if (first === undefined || line.changes.every((change) => change.undone)) return undefined;
+  const first = line.changes.find((change) => !change.undone && change.canUndo === true);
+  if (first === undefined) return undefined;
   if (first.batch === null) return () => props.onUndo(first);
   const { batch } = first;
   const { onUndoBatch } = props;
@@ -158,17 +173,19 @@ function undoOf(line: Line, props: MemoryLearnedProps): (() => Promise<void>) | 
 
 function ChangeLine({
   change,
+  zone,
   onUndo,
   onOpen,
 }: {
   change: MemoryChange;
+  zone: string | undefined;
   onUndo: (() => Promise<void>) | undefined;
   onOpen?: (noteId: string) => void;
 }): ReactElement {
   return (
     <LearnedLine
       icon={ICONS[change.op]}
-      meta={when(change)}
+      meta={when(change, zone)}
       undone={change.undone}
       onUndo={onUndo}
       onUndoWord={MEMORY.undoOf(change.text)}
@@ -200,10 +217,12 @@ function ChangeText({ change, onOpen }: { change: MemoryChange; onOpen?: (noteId
 
 function BatchLine({
   changes,
+  zone,
   onUndo,
   onOpen,
 }: {
   changes: readonly MemoryChange[];
+  zone: string | undefined;
   onUndo: (() => Promise<void>) | undefined;
   onOpen?: (noteId: string) => void;
 }): ReactElement {
@@ -214,7 +233,7 @@ function BatchLine({
   return (
     <LearnedLine
       icon={ListChecks}
-      meta={when(changes[0]!)}
+      meta={when(changes[0]!, zone)}
       undone={changes.every((change) => change.undone)}
       onUndo={onUndo}
       onUndoWord={MEMORY.undoOf(name)}
@@ -275,11 +294,13 @@ function LearnedLine({
   const root = useRef<HTMLDivElement>(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
+  const hasUndo = !undone && onUndo !== undefined;
+  const undoButton = useRef<HTMLButtonElement>(null);
   // The Undo button goes away with the first news of it, which can come before the answer.
   useLayoutEffect(() => {
-    if (undone && working && root.current?.contains(document.activeElement) === true)
-      root.current.focus({ preventScroll: true });
-  }, [undone, working]);
+    const active = document.activeElement;
+    if (!hasUndo && active !== null && active === undoButton.current) root.current?.focus({ preventScroll: true });
+  }, [hasUndo]);
   const undo = (): void => {
     if (working || onUndo === undefined) return;
     setWorking(true);
@@ -305,11 +326,19 @@ function LearnedLine({
         </p>
         {after}
       </div>
-      <Swap swapKey={undone ? 'undone' : onUndo === undefined ? 'none' : 'undo'} className={styles.learnedEnd}>
+      <Swap swapKey={undone ? 'undone' : hasUndo ? 'undo' : 'none'} className={styles.learnedEnd}>
         {undone ? (
           <span className={styles.learnedUndone}>{MEMORY.undone}</span>
-        ) : onUndo === undefined ? null : (
-          <Button type="button" variant="ghost" size="sm" loading={working} aria-label={onUndoWord} onClick={undo}>
+        ) : !hasUndo ? null : (
+          <Button
+            ref={undoButton}
+            type="button"
+            variant="ghost"
+            size="sm"
+            loading={working}
+            aria-label={onUndoWord}
+            onClick={undo}
+          >
             {MEMORY.undo}
           </Button>
         )}

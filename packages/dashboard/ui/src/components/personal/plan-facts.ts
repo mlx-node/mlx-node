@@ -3,6 +3,7 @@
 import { fill } from '../../lib/chat-strings';
 import type { JobInput, MonitorTarget } from '../../lib/personal/types';
 import type { AgentPlanProps } from '../arc-x/agent-plan/agent-plan';
+import { placeOf, whenText } from '../arc-x/agent-routines/routine-words';
 import { THREAD } from './thread-strings';
 
 /** The whole address, the search words or the folder. */
@@ -25,15 +26,30 @@ export function targetWords(target: MonitorTarget | null): string | null {
 
 type Facts = Pick<AgentPlanProps, 'title' | 'task' | 'when' | 'target' | 'reads' | 'tellWhen' | 'stopWhen'>;
 
-/** When it tells, and what is not as usual: with the brief, or in the quiet hours too. */
-function tellWords({ kind, tellWhen, delivery, atNight }: JobInput): string {
+/** When it tells, and what is not as usual: with the brief, or in the quiet hours too. A task tells at its end. */
+function tellWords(input: JobInput, isBriefOff: boolean): string {
+  const { kind, tellWhen, atNight } = input;
   const { tells } = THREAD.plan;
   const usual = kind === 'monitor' ? tells.change : kind === 'task' ? tells.end : tells.each;
-  const more = [delivery === 'brief' ? tells.brief : '', atNight && kind !== 'reminder' ? tells.night : ''];
-  return [tellWhen === '' ? usual : tellWhen, ...more].filter((words) => words !== '').join(', ');
+  const place = placeOf(input, isBriefOff);
+  const isAlways = kind === 'task' || kind === 'reminder';
+  const more = [
+    place === 'brief' ? tells.brief : place === 'silent' ? tells.silent : '',
+    atNight && !isAlways ? tells.night : '',
+  ];
+  return [tellWhen === '' ? usual : whenText(tellWhen), ...more].filter((words) => words !== '').join(', ');
 }
 
-export function planFacts(input: JobInput, when: string): Facts {
-  const { title, task, reads, stopWhen, target } = input;
-  return { title, task, when, target: targetWords(target), reads, tellWhen: tellWords(input), stopWhen };
+/** `isBriefOff`: what goes in the brief comes as a message without a notification. */
+export function planFacts(input: JobInput, when: string, isBriefOff = false): Facts {
+  const { title, task, reads, target } = input;
+  return {
+    title,
+    task,
+    when,
+    target: targetWords(target),
+    reads,
+    tellWhen: tellWords(input, isBriefOff),
+    stopWhen: input.stopWhen === '' ? '' : whenText(input.stopWhen),
+  };
 }

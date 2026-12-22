@@ -56,6 +56,8 @@ export interface NoteChange {
   /** The changes of one nightly tidy share a batch. */
   batch: string | null;
   undone: boolean;
+  /** An undo would work now: the change is not undone, and nothing newer has changed the note. */
+  canUndo?: boolean;
 }
 
 export interface NoteInput {
@@ -125,7 +127,7 @@ export interface PersonalSource {
   url: string | null;
 }
 
-/** `told`: a message. `brief`: kept for the brief. `quiet`: nothing to tell. `missed`: the computer was off or asleep. */
+/** `told`: a message. `brief`: kept for the brief. `quiet`: nothing to tell. `missed`: it did not run in its time. */
 export type RunResult = 'told' | 'brief' | 'quiet' | 'failed' | 'cancelled' | 'missed';
 
 export interface RunTick {
@@ -141,7 +143,7 @@ export interface PersonalRun {
   /** What ran: a job of the user, or the app's own work. */
   kind: JobKind | 'brief' | 'tidy';
   title: string;
-  /** `late`: the time passed while the computer was off or asleep. `change`: a monitor saw something new. */
+  /** `late`: later than planned; the app does not know the reason. `change`: a monitor saw something new. */
   cause: 'time' | 'late' | 'change' | 'person';
   state: 'waiting' | 'running' | 'done' | 'failed' | 'cancelled';
   createdAt: number;
@@ -156,6 +158,23 @@ export interface PersonalRun {
   model: string | null;
   tokens: number | null;
   sources: PersonalSource[];
+}
+
+/** `GET /api/personal/runs/:id`: "What it did". */
+export interface PersonalRunBody {
+  run: PersonalRun;
+  message: PersonalMessage | null;
+  /** What the model wrote, when the run told no message: it was kept for the brief or for this page only. Else null. */
+  output: RunText | null;
+  /** The steps, while the agent has them. */
+  entries: TranscriptEntry[];
+}
+
+/** Markdown without links, as in a message. */
+export interface RunText {
+  message: string;
+  report: string | null;
+  question: string | null;
 }
 
 /** What a person may set when they make or change a job. */
@@ -208,9 +227,14 @@ export interface PersonalJob extends JobInput {
   last: PersonalRun | null;
   /** At most 14, oldest first. */
   ticks: RunTick[];
+  /** The agent proposed it, and it ended before the user ever turned it on. */
+  neverOn?: boolean;
 }
 
-/** `POST /api/personal/jobs/preview`. */
+/**
+ * `POST /api/personal/jobs/preview` with a {@link JobInput}. `jobId` in the body: the job whose card or form this is. A
+ * target that the agent chose for it is then checked without a word to the site, until the user accepts it.
+ */
 export interface JobPreview {
   when: string;
   /** The next three times. */
@@ -229,6 +253,8 @@ export interface MessagePoint {
   actBy: number | null;
   jobId: string | null;
   source: PersonalSource | null;
+  /** The run it came from, for all that the run said. Missing in a point of an older version. */
+  runId?: string | null;
 }
 
 /** Something Personal says without being asked. It is in the thread from the moment it exists. */
@@ -263,6 +289,10 @@ export interface PersonalMessage {
   notifyAt: number | null;
   /** It came without a notification: the day's limit was reached, or nothing in it needs the user. */
   silent: boolean;
+  /** This message ended its job by the condition of the job, and the job is over still: "Turn on again" fits. */
+  jobEnded?: boolean;
+  /** Its job was deleted. */
+  jobGone?: boolean;
 }
 
 /** `quieter`: "Less of this". The job's results go to the brief from now on; for a routine or a monitor only. */
@@ -281,6 +311,8 @@ export interface NeedItem {
   at: number;
   jobId: string | null;
   messageId: string | null;
+  /** A message with a question that has no answer yet. */
+  asks?: boolean;
 }
 
 export interface ComingItem {
@@ -289,6 +321,8 @@ export interface ComingItem {
   kind: JobKind | 'brief';
   title: string;
   at: number;
+  /** A message that the user put off and that comes back then. */
+  messageId?: string;
 }
 
 export interface PersonalToday {
@@ -327,6 +361,8 @@ export interface PersonalState {
   /** The store does not open: another copy of the app has it, it is damaged, or a newer app wrote it. */
   problem: 'locked' | 'unreadable' | 'newer' | null;
   agentName: string;
+  /** The IANA zone that every time of Personal is in: the one of the settings, else the computer's. */
+  zone: string;
   isPaused: boolean;
   /** With `isPaused`: when it goes on by itself; null is "until I resume". */
   pausedUntil: number | null;
@@ -435,6 +471,8 @@ export interface ThreadHit {
   who: 'user' | 'agent';
   /** The words around the match. */
   text: string;
+  /** The match stands in this message, a card of the thread. */
+  messageId?: string;
 }
 
 // ---- Activity ----------------------------------------------------------------------------------------------------

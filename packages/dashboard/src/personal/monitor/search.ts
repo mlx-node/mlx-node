@@ -55,13 +55,13 @@ export function searchBudget(options: {
   };
 }
 
-const SETTINGS = 'Settings, Web search';
-export const NO_PROVIDER = `Web search is not set up. Choose a provider in ${SETTINGS}.`;
-const NO_KEY = `Portato does not have the key of the search provider now. Check it in ${SETTINGS}.`;
+const CHECK_KEY = 'Check it on the Web Search page.';
+export const NO_PROVIDER = 'Web search is not set up. Choose a provider on the Web Search page.';
+const NO_KEY = `Portato does not have the key of the search provider now. ${CHECK_KEY}`;
 
 const REASONS: Readonly<Record<WebErrorCode, string>> = {
   'not-configured': NO_PROVIDER,
-  'key-rejected': `The search provider did not accept the key. Check it in ${SETTINGS}.`,
+  'key-rejected': `The search provider did not accept the key. ${CHECK_KEY}`,
   'no-credit': 'The account at the search provider has no credit left.',
   'rate-limited': 'The search provider asked Portato to come back later.',
   timeout: 'The search took too long.',

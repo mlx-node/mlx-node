@@ -1,9 +1,10 @@
-import { type ReactElement, useMemo } from 'react';
+import { type ReactElement, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { fill } from '../../lib/chat-strings';
 import { useTimes } from '../../lib/personal/times';
 import type { PersonalMessage, PersonalSource } from '../../lib/personal/types';
+import { RunSheet, type SheetRun } from '../../pages/personal/activity/run-sheet';
 import { jobAddress } from '../../pages/personal/addresses';
 import { CatchUp } from '../arc-x/catch-up/catch-up';
 import { MessageButtons } from './message-buttons';
@@ -33,10 +34,17 @@ export function BriefCard({ message }: { message: PersonalMessage }): ReactEleme
   const { shown, answers } = useMessageAnswer(message);
   const [isOpen, setIsOpen] = useReportOpen(message.id);
   const sources = useMemo(() => sourcesOf(shown), [shown]);
-  const points = shown.points.map(({ text, actBy, jobId }) => ({
+  const [run, setRun] = useState<SheetRun | null>(null);
+  const points = shown.points.map(({ text, actBy, jobId, runId = null }) => ({
     text,
     when: actBy === null ? null : fill(THREAD.card.actBy, { when: shortMoment(actBy, times) }),
-    onOpen: jobId === null ? undefined : () => void navigate(jobAddress(jobId)),
+    // The run has what it wrote and where it read that; its routine only says that it runs.
+    onOpen:
+      runId !== null
+        ? () => setRun({ id: runId, title: text })
+        : jobId !== null
+          ? () => void navigate(jobAddress(jobId))
+          : undefined,
   }));
   return (
     <div className={styles.brief} data-state={shown.state}>
@@ -58,6 +66,7 @@ export function BriefCard({ message }: { message: PersonalMessage }): ReactEleme
           {answers.error}
         </p>
       )}
+      <RunSheet run={run} onClose={() => setRun(null)} />
     </div>
   );
 }

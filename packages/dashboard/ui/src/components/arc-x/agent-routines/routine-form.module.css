@@ -254,11 +254,17 @@
 .nextSlot {
   position: relative;
   min-width: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
 }
 
 .nextTimes {
   display: block;
   font-variant-numeric: tabular-nums;
+}
+
+/* The new times are on their way. */
+.next[data-old] .nextSlot {
+  opacity: 0.5;
 }
 
 .problem {
@@ -276,7 +282,8 @@
 @media (prefers-reduced-motion: reduce) {
   .chip,
   .choice,
-  .choiceCheck {
+  .choiceCheck,
+  .nextSlot {
     transition: none;
   }
 }

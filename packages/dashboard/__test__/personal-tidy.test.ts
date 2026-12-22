@@ -143,6 +143,16 @@ describe('what it changes', () => {
     expect(t.texts()).toHaveLength(4);
   });
 
+  it('keeps the same fact about two people', async () => {
+    const t = setup([doubles(['n_1', 'n_2'], ['n_3', 'n_4'])]);
+    t.have({ text: 'Lena is allergic to nuts.' });
+    t.have({ text: 'The user is allergic to nuts.' });
+    t.have({ text: "The user's mother lives in Graz." });
+    t.have({ text: 'The user lives in Graz.' });
+    expect(await night(t)).toBe('nothing');
+    expect(t.texts()).toHaveLength(4);
+  });
+
   it('keeps two appointments with the same dentist', async () => {
     const t = setup([doubles(['n_2', 'n_1'])]);
     t.have({ text: 'Dentist on Monday 2026-12-28.', kind: 'plan', expiresAt: NIGHT + 6 * DAY });

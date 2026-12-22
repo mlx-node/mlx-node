@@ -13,7 +13,7 @@ import {
   phraseOf,
   touchesGist,
 } from '../word-search.js';
-import { type Database, parsed } from './database.js';
+import { type Database, idOf, parsed } from './database.js';
 import type { SaidWords } from './said-words.js';
 
 /** A hand-over note that a forget took away. */
@@ -41,7 +41,10 @@ export interface NoteWords {
   quotes: Phrase[];
   texts: Phrase[];
   gists: Gist[];
+  /** Where the user said it. */
   sessions: string[];
+  /** Where the agent had the note before it, or the note was made. */
+  known: string[];
 }
 
 interface Version {
@@ -68,7 +71,26 @@ function tellsNear(line: { who: string; words: string }, note: NoteWords): boole
   );
 }
 
+/** In a session that had the note an answer can tell of it in fewer words. One word that the user typed says nothing. */
+function tellsLater(line: { who: string; words: string }, note: NoteWords): boolean {
+  return note.gists.some((gist) => (line.who === 'agent' || gist.terms.length > 1) && holdsGist(line.words, gist));
+}
+
 export function forgetting(db: Database, said: SaidWords): Forgetting {
+  /** The sessions that got the note at their start, and the one that was open when it was made. */
+  function sessionsWith(note: number): string[] {
+    const made = db.one<{ at: number }>('SELECT created_at AS at FROM notes WHERE n = ?', note)?.at ?? 0;
+    const id = idOf('n', note);
+    return db
+      .all<{ id: string; note_ids: string; open: number }>(
+        'SELECT id, note_ids, started_at <= ? AND last_at >= ? AS open FROM sessions',
+        made,
+        made,
+      )
+      .filter((row) => row.open === 1 || parsed<string[]>(row.note_ids).includes(id))
+      .map((row) => row.id);
+  }
+
   function wordsOf(note: number): NoteWords {
     const past = db.all<{ was: string }>(
       `SELECT was FROM note_changes WHERE note = ? AND op IN ('edit', 'merge') AND was IS NOT NULL`,
@@ -85,6 +107,7 @@ export function forgetting(db: Database, said: SaidWords): Forgetting {
       texts: texts.flatMap((text) => phraseOf(text) ?? []),
       gists: texts.flatMap((text) => gistOf(text) ?? []),
       sessions: [...new Set(versions.flatMap((version) => version.session_id ?? []))],
+      known: sessionsWith(note),
     };
   }
 
@@ -106,12 +129,13 @@ export function forgetting(db: Database, said: SaidWords): Forgetting {
       for (const rows of [hidden, said.shown()]) {
         for (const { seq, words } of rows) if (tells(words, note)) found.add(seq);
       }
-      for (const id of note.sessions) {
+      for (const id of new Set([...note.sessions, ...note.known])) {
         const near = db.all<{ seq: number; who: string; words: string }>(
           `SELECT seq, who, words FROM said WHERE session_id = ? AND words <> ''`,
           id,
         );
-        for (const line of near) if (tellsNear(line, note)) found.add(line.seq);
+        const isTold = note.sessions.includes(id) ? tellsNear : tellsLater;
+        for (const line of near) if (isTold(line, note)) found.add(line.seq);
       }
       return [...found].sort((a, b) => a - b);
     },

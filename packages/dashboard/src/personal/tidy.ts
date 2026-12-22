@@ -5,12 +5,13 @@
  */
 
 import { AskAgain, askWithLess } from './ask-json.js';
-import { makesNeedless, realWords } from './evidence.js';
 import { tokensOf } from './json-text.js';
 import type { WorkEnd } from './memory-writer.js';
 import type { AskInput, Asker, PersonalStore } from './ports.js';
 import { oneLine, TIDY_SYSTEM } from './prompts.js';
+import { makesNeedless } from './two-notes.js';
 import { PERSONAL_LIMITS, type PersonalNote } from './types.js';
+import { realWords } from './words.js';
 import { dateIn, dayLabel, localOf } from './zone-time.js';
 
 /** The hours of the night, on the user's clock. */

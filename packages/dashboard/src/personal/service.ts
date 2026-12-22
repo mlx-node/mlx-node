@@ -6,6 +6,7 @@
 import { ApiError } from '../api/errors.js';
 import type { SearchBudget } from './monitor/checker.js';
 import { searchBudget } from './monitor/checker.js';
+import { storedOutput } from './output.js';
 import type {
   PersonalAgentSource,
   PersonalApi,
@@ -18,7 +19,7 @@ import { AgentSide } from './service/agent.js';
 import { StateBoard } from './service/board.js';
 import { PersonalCore, type PersonalDeps } from './service/core.js';
 import { EngineDesk } from './service/engine.js';
-import { JobDesk } from './service/jobs.js';
+import { JobDesk, NO_RUN } from './service/jobs.js';
 import { MessageDesk } from './service/messages.js';
 import { NoteDesk } from './service/notes.js';
 import { PartDesk } from './service/parts.js';
@@ -31,6 +32,7 @@ import type {
   JobInput,
   MessageAnswer,
   NoteInput,
+  PersonalRunBody,
   PersonalSettings,
   PersonalStart,
   PersonalState,
@@ -131,8 +133,8 @@ export class PersonalService implements PersonalApi {
     return this.board.watch(send);
   }
 
+  /** They are in a file of their own, so they are there when the store does not open. */
   settings(): PersonalSettings {
-    this.core.refuseProblem();
     return structuredClone(this.core.saved.settings);
   }
 
@@ -240,9 +242,8 @@ export class PersonalService implements PersonalApi {
     return this.jobDesk.add(input);
   }
 
-  async previewJob(input: JobInput): ReturnType<PersonalApi['previewJob']> {
-    this.core.live();
-    return this.jobDesk.preview(input, 'person');
+  async previewJob(input: JobInput, jobId?: string): ReturnType<PersonalApi['previewJob']> {
+    return this.jobDesk.preview(input, this.jobDesk.targetBy(input, jobId));
   }
 
   patchJob(id: string, patch: Partial<JobInput>): ReturnType<PersonalApi['patchJob']> {
@@ -269,16 +270,20 @@ export class PersonalService implements PersonalApi {
     return this.jobDesk.runNow(id);
   }
 
-  /** "What it did": the run with its message and its steps, while the agent still has them. */
+  /** "What it did": the run with what it said and its steps, while the agent still has them. */
   async run(id: string): ReturnType<PersonalApi['run']> {
     const { store } = this.core.live();
     const run = store.run(id);
-    if (run === null) throw ApiError.notFound('This run is gone.');
+    if (run === null) throw ApiError.notFound(NO_RUN);
     const message = run.messageId === null ? null : store.message(run.messageId);
     const { sessionId } = run;
-    const read = async (): Promise<Awaited<ReturnType<PersonalApi['run']>>['entries']> =>
+    const read = async (): Promise<PersonalRunBody['entries']> =>
       sessionId === null ? [] : (await this.core.deps.thread.entries(sessionId)).entries;
-    return { run, message: message === null ? null : wireMessage(message), entries: await read().catch(() => []) };
+    const said =
+      message === null
+        ? { message: null, output: storedOutput(store.runOutput(id)) }
+        : { message: wireMessage(message), output: null };
+    return { run, ...said, entries: await read().catch(() => []) };
   }
 
   stopRun(id: string): ReturnType<PersonalApi['stopRun']> {

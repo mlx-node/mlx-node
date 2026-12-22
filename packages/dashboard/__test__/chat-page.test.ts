@@ -39,6 +39,7 @@ import {
   writeDraft,
   writeFailed,
 } from '../ui/src/pages/chat/drafts.js';
+import { heldSentence } from '../ui/src/pages/chat/queue-actions.js';
 import { chatHostSnapshot } from '../ui/src/pages/chat/use-chat-host.js';
 import { type AppCommand, usePageCommands } from '../ui/src/shell/commands.js';
 import {
@@ -4318,6 +4319,13 @@ describe('Chat page: files and pictures', () => {
     expect(sendFailure('pictures-full', 'E_CONFLICT', 'chat')).toEqual({
       strip: { tone: 'danger', text: CHAT.sendErrors['pictures-full'][0], action: undefined },
     });
+  });
+
+  it('a message of Personal that may not go to another computer says why, sent or waiting', () => {
+    const [text] = CHAT.sendErrors['notes-stay'];
+    expect(sendFailure('notes-stay', 'E_CONFLICT', 'personal')).toMatchObject({ strip: { tone: 'warning', text } });
+    const held = { why: 'blocked', reason: text, code: 'notes-stay' } as const;
+    expect(heldSentence(held, null, null, 'personal')).toBe(fill(CHAT.queue.held.blocked, { reason: text }));
   });
 
   // Mutation: drop the page's count of the pictures the chat holds → Send posts the picture.

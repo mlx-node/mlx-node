@@ -1,7 +1,9 @@
+import { readdirSync, readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vite-plus/test';
 
 import type { PersonalStore } from '../src/personal/ports.js';
-import { DAY, HOUR, MINUTE, newNote, session, START, testStore } from './helpers/personal-store.js';
+import { DAY, HOUR, MINUTE, newJob, newNote, session, START, testStore } from './helpers/personal-store.js';
 
 let said = 0;
 const say = (store: PersonalStore, sessionId: string, text: string, who: 'user' | 'agent' = 'user'): number =>
@@ -150,6 +152,52 @@ describe('forget', () => {
     expect(store.searchSaid('gluten', 9).map((row) => row.seq)).toEqual([3]);
   });
 
+  it('hides an answer that tells of the note in a session that had it, also in fewer words', () => {
+    const { store, clock } = testStore();
+    store.openSession(session('s1'));
+    say(store, 's1', 'I am allergic to nuts');
+    const note = newNote('Allergic to nuts.', { quote: 'I am allergic to nuts', sessionId: 's1' });
+    const { id } = store.addNote(note, 'agent').note;
+    clock.now += DAY;
+    store.openSession(session('s2', { startedAt: clock.now, noteIds: [id] }));
+    say(store, 's2', 'What cake can I bake?');
+    say(store, 's2', 'Something without nuts, because of your nut allergy: a lemon cake.', 'agent');
+    say(store, 's2', 'Where can I buy nuts for the squirrels?');
+    clock.now += DAY;
+    store.openSession(session('s3', { startedAt: clock.now }));
+    say(store, 's3', 'A nut allergy is more frequent in children.', 'agent');
+    const change = store.forgetNote(id, 'person')!;
+    expect(store.searchSaid('nut allergy', 9).map((row) => row.sessionId)).toEqual(['s3']);
+    expect(store.said({ sessionId: 's2', limit: 9 }).map((row) => row.who)).toEqual(['user', 'user']);
+    store.undoChange(change.id);
+    expect(store.said({ sessionId: 's2', limit: 9 })).toHaveLength(3);
+  });
+
+  it('knows the session that was open when a note was made by hand', () => {
+    const { store, clock } = testStore();
+    store.openSession(session('s1'));
+    const { id } = store.addNote(newNote('Vegetarian.'), 'person').note;
+    say(store, 's1', 'What can I cook?');
+    say(store, 's1', 'As you are vegetarian: a mushroom risotto.', 'agent');
+    say(store, 's1', 'My guest is vegetarian too');
+    store.touchSession('s1', (clock.now += HOUR));
+    store.forgetNote(id, 'person');
+    // One word that the user typed can be about anybody.
+    expect(store.said({ limit: 9 }).map((row) => row.text)).toEqual(['What can I cook?', 'My guest is vegetarian too']);
+  });
+
+  it('hides the message that asked for it with the same change', () => {
+    const { store } = testStore();
+    store.openSession(session('s1'));
+    const { id } = store.addNote(newNote('The user is vegetarian.', { quote: "I'm vegetarian" }), 'agent').note;
+    store.openSession(session('s2'));
+    const asked = say(store, 's2', 'Drop what you know about my diet');
+    const change = store.forgetNote(id, 'agent', undefined, [asked])!;
+    expect(store.said({ limit: 9 })).toEqual([]);
+    store.undoChange(change.id);
+    expect(store.said({ limit: 9 }).map((row) => row.seq)).toEqual([asked]);
+  });
+
   it('with a short quote touches only the session it is from', () => {
     const { store } = testStore();
     store.openSession(session('s1'));
@@ -247,7 +295,7 @@ describe('forget', () => {
     expect(store.said({ limit: 9 })).toHaveLength(1);
   });
 
-  it('is real after a day: note, changes and sentence are gone, from the file too', async () => {
+  it('is real after a day: note, changes and sentence are gone, from the file too', () => {
     const test = testStore();
     const { store, clock } = test;
     store.openSession(session('s1'));
@@ -266,9 +314,34 @@ describe('forget', () => {
     expect(store.said({ limit: 9, hidden: true }).map((row) => row.text)).toEqual(['And the weather?']);
     expect(store.noteChanges({ limit: 9 })).toMatchObject([{ id: change.id, op: 'forget', text: '', before: null }]);
     expect(store.undoChange(change.id)).toBeNull();
-    const { readdirSync, readFileSync } = await import('node:fs');
     for (const name of readdirSync(test.dir)) {
       expect(readFileSync(`${test.dir}/${name}`).includes('Rumpelstilzchen')).toBe(false);
+    }
+  });
+
+  it('is real without the trim of the day too, with a deleted job, and nothing else goes', () => {
+    const { store, clock, dir } = testStore();
+    store.openSession(session('s1'));
+    say(store, 's1', 'My secret word is Rumpelstilzchen');
+    const quote = 'My secret word is Rumpelstilzchen';
+    const { id } = store.addNote(newNote('Rumpelstilzchen.', { quote, sessionId: 's1' }), 'agent').note;
+    store.endNote(store.addNote(newNote('An old plan.'), 'agent').note.id, 'tidy');
+    const job = store.addJob(newJob()).id;
+    store.forgetNote(id, 'person');
+    store.deleteJob(job);
+    store.dropDeleted(clock.now + DAY - 1);
+    expect(store.restoreJob(job)).not.toBeNull();
+    store.deleteJob(job);
+    store.dropDeleted(clock.now + DAY);
+    expect(store.restoreJob(job)).toBeNull();
+    expect(store.said({ limit: 9, hidden: true })).toEqual([]);
+    expect(store.noteChanges({ limit: 9 }).map((change) => [change.op, change.text])).toEqual([
+      ['forget', ''],
+      ['end', 'An old plan.'],
+      ['add', 'An old plan.'],
+    ]);
+    for (const name of readdirSync(dir)) {
+      expect(readFileSync(`${dir}/${name}`).includes('Rumpelstilzchen')).toBe(false);
     }
   });
 
@@ -307,6 +380,28 @@ describe('undo', () => {
     expect(store.undoChange(2)).toMatchObject({ text: 'A.' });
     expect(store.undoChange(1)).toBe('gone');
     expect(store.undoChange(99)).toBeNull();
+  });
+
+  it('is offered where it works, and nowhere else', () => {
+    const { store } = testStore();
+    const { id } = store.addNote(newNote('A.'), 'agent').note;
+    store.editNote(id, { text: 'B.' }, 'person');
+    store.editNote(id, { text: 'C.' }, 'person');
+    const offered = (): number[] =>
+      store
+        .noteChanges({ limit: 9 })
+        .filter((change) => change.canUndo)
+        .map((change) => change.id)
+        .sort();
+    expect(offered()).toEqual([3]);
+    expect([store.undoChange(1), store.undoChange(2)]).toEqual(['stale', 'stale']);
+    store.undoChange(3);
+    // The change before it can go back again, and the way back itself too.
+    expect(offered()).toEqual([2, 4]);
+    store.forgetNote(id, 'person');
+    expect(offered()).toEqual([5]);
+    store.undoChange(5);
+    expect(store.note(id)?.text).toBe('B.');
   });
 
   it('can be taken back too, and then counts as a change again', () => {

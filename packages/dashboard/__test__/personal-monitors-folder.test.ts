@@ -77,11 +77,12 @@ describe('a look at a folder', () => {
     write('a.txt', 'changed');
     busy();
     const early = as('same', await look(seen));
+    expect(early.unsettled).toBe(true);
     settle();
     const late = as('news', await look(early.seen));
     expect(late.news.summary).toBe('New in “Downloads”: “big.zip”. Changed: “a.txt”.');
     seen = late.seen;
-    expect((await look(seen)).type).toBe('same');
+    expect(as('same', await look(seen)).unsettled).toBeUndefined();
   });
 
   it('is quiet while a program saves a document by taking the old one away', async () => {

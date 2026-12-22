@@ -9,10 +9,11 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { NoteChange } from '../src/personal/types.js';
-import { MemoryAddRow } from '../ui/src/components/arc-x/memory-notes/memory-add.js';
+import { MemoryAddRow, type NoteDraft } from '../ui/src/components/arc-x/memory-notes/memory-add.js';
 import {
   MemoryGroups,
   type MemoryArrival,
+  type MemoryDraft,
   type MemoryGroupsProps,
 } from '../ui/src/components/arc-x/memory-notes/memory-groups.js';
 import { MemoryLearned, type MemoryChange } from '../ui/src/components/arc-x/memory-notes/memory-learned.js';
@@ -37,6 +38,7 @@ function note(id: string, over: Partial<MemoryNote<Kind>> = {}): MemoryNote<Kind
     text: `Fact ${id}`,
     quote: null,
     by: 'writer',
+    createdAt: DAY,
     updatedAt: DAY,
     expiresAt: null,
     pinned: false,
@@ -116,6 +118,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await settle();
   unmountAll();
   vi.resetAllMocks();
@@ -147,14 +150,29 @@ describe('MemoryGroups', () => {
     expect(page.textContent).toContain('No people yet.');
   });
 
-  it('says who wrote a note, when, until when, its quote, and that the current conversation has it', () => {
-    const page = mount(createElement(Page));
+  it('says who wrote a note, when, until when, its quote, and that the agent has it in mind', () => {
+    vi.setSystemTime(new Date(2026, 11, 22, 12));
+    const page = mount(createElement(Page, { agent: 'Nova' }));
     const row = (id: string): string => page.querySelector(`li[data-note="${id}"]`)?.textContent ?? '';
-    expect(row('rule')).toContain('Added by you Nov 3');
+    expect(row('rule')).toContain('Added by you Tue, Nov 3');
     expect(row('pref')).toContain('keep it short please');
-    expect(row('flat')).toContain('In the current conversation');
-    expect(row('trip')).toContain('Until Jan 5, 2027');
-    expect(row('rule')).not.toContain('In the current conversation');
+    expect(row('flat')).toContain('Nova has this in mind now');
+    expect(row('trip')).toContain('Until Tue, Jan 5, 2027');
+    expect(row('rule')).not.toContain('Nova has this in mind now');
+  });
+
+  it('tells a note that the person wrote from one they changed', () => {
+    const later = new Date(2026, 10, 5).getTime();
+    const notes = [
+      note('own', { by: 'person' }),
+      note('changed', { by: 'person', updatedAt: later }),
+      note('tidied', { updatedAt: later }),
+    ];
+    const page = mount(createElement(Page, { notes }));
+    const row = (id: string): string => page.querySelector(`li[data-note="${id}"]`)?.textContent ?? '';
+    expect(row('own')).toContain('Added by you');
+    expect(row('changed')).toContain('Changed by you');
+    expect(row('tidied')).toContain('Learned from your messages');
   });
 
   it('searches every kind, whatever the filter, and says how many match', () => {
@@ -203,6 +221,28 @@ describe('MemoryGroups', () => {
     await settle();
     expect(editor(page)).toBeNull();
     expect(onEdit).not.toHaveBeenCalled();
+  });
+
+  it('hands over what is typed, and opens again with it', async () => {
+    const onDraft = vi.fn<(draft: MemoryDraft<Kind> | null) => void>();
+    const page = mount(createElement(Page, { onDraft }));
+    click(byRole(page, 'button', 'Edit note: Lives in Vienna'));
+    type(editor(page), 'Lives in Li');
+    const draft = { id: 'flat', text: 'Lives in Li', kind: 'fact' as const };
+    expect(onDraft).toHaveBeenLastCalledWith(draft);
+    unmountAll();
+
+    const again = mount(createElement(Page, { onDraft, draft }));
+    expect(editor(again)?.value).toBe('Lives in Li');
+    press(editor(again)!, 'Escape');
+    expect(onDraft).toHaveBeenLastCalledWith(null);
+    setProps({ draft: null });
+    click(byRole(again, 'button', 'Edit note: Lives in Vienna'));
+    expect(editor(again)?.value).toBe('Lives in Vienna');
+    type(editor(again), 'Lives in Linz');
+    press(editor(again)!, 'Enter');
+    await waitFor(() => editor(again) === null);
+    expect(onDraft).toHaveBeenLastCalledWith(null);
   });
 
   it('keeps the words when a save fails, and refuses an empty or a too long note', async () => {
@@ -344,6 +384,34 @@ describe('MemoryAddRow', () => {
     expect(field.value).toBe('Has a cat');
     expect(onAdd).toHaveBeenCalledWith({ text: 'Has a cat', kind: 'rule' });
   });
+
+  it('takes the kind of the filter while it is empty, and keeps the kind of words that are there', async () => {
+    const onAdd = vi.fn(() => Promise.resolve('new'));
+    const row = (defaultKind: Kind): ReactElement =>
+      createElement(MemoryAddRow<Kind>, { kinds: MEMORY_KINDS, defaultKind, onAdd });
+    const page = mount(row('fact'));
+    const field = byLabel(page, 'Add a note') as HTMLInputElement;
+    rerender(row('person'));
+    type(field, 'Knows Tom');
+    rerender(row('plan'));
+    act(() => field.form?.requestSubmit());
+    await waitFor(() => field.value === '');
+    expect(onAdd).toHaveBeenCalledExactlyOnceWith({ text: 'Knows Tom', kind: 'person' });
+  });
+
+  it('hands over what is typed, starts with it again, and is empty after Add', async () => {
+    const onDraft = vi.fn<(draft: NoteDraft<Kind>) => void>();
+    const props = { kinds: MEMORY_KINDS, onAdd: () => Promise.resolve('new'), onDraft };
+    const draft = { text: 'half a note', kind: 'plan' as const };
+    const page = mount(createElement(MemoryAddRow<Kind>, { ...props, draft }));
+    const field = byLabel(page, 'Add a note') as HTMLInputElement;
+    expect(field.value).toBe('half a note');
+    type(field, 'half a note, done');
+    expect(onDraft).toHaveBeenLastCalledWith({ text: 'half a note, done', kind: 'plan' });
+    act(() => field.form?.requestSubmit());
+    await waitFor(() => field.value === '');
+    expect(onDraft).toHaveBeenLastCalledWith({ text: '', kind: 'plan' });
+  });
 });
 
 describe('MemoryToolbar and MemoryLearn', () => {
@@ -420,6 +488,7 @@ describe('MemoryLearned', () => {
     before: null,
     batch: null,
     undone: false,
+    canUndo: true,
     ...over,
   });
 
@@ -450,6 +519,21 @@ describe('MemoryLearned', () => {
     expect(onOpen).toHaveBeenCalledExactlyOnceWith('n4');
     // A note that is gone cannot open.
     expect(byRole(page, 'button', 'Learned 3')).toBeNull();
+  });
+
+  it('offers no Undo that cannot work, and one for a tidy while a part of it can go back', () => {
+    const night = { by: 'tidy', op: 'merge', batch: 'night' } as const;
+    const list = (changes: MemoryChange[]): ReactElement =>
+      createElement(MemoryLearned, { changes, onUndo: vi.fn(), onUndoBatch: vi.fn() });
+    const undos = (view: HTMLElement): string[] =>
+      allByRole(view, 'button')
+        .map((button) => button.getAttribute('aria-label') ?? '')
+        .filter((name) => name.startsWith('Undo'));
+    const old = { canUndo: false };
+    const page = mount(list([change(4, old), change(3, { ...night, ...old }), change(2, night)]));
+    expect(undos(page)).toEqual(['Undo: Tidied up 2 notes']);
+    unmountAll();
+    expect(undos(mount(list([change(3, { ...night, ...old }), change(2, { ...night, ...old })])))).toEqual([]);
   });
 
   it('says who changed a note and what came of it, and a note that is over does not open', () => {

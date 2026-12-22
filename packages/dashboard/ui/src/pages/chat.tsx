@@ -1251,7 +1251,9 @@ export default function Chat(): ReactElement {
   }, [setDraft]);
 
   const root = useScrollRoot();
-  const stick = useStickToBottom(root, threadKey);
+  const stick = useStickToBottom(root, threadKey, {
+    newest: conversationId === null ? [] : conv === null ? null : [conv.entries.at(-1)],
+  });
   const threadJump = useRef<((at: number) => void) | null>(null);
 
   const [exportOpen, setExportOpen] = useState(false);
@@ -4128,7 +4130,7 @@ export default function Chat(): ReactElement {
           ) : null
         }
         dock={
-          <div className="grid gap-2">
+          <div ref={stick.dockRef} className="grid gap-2">
             {conv !== null ? (
               <ConversationNotices
                 notices={conv.notices.filter(

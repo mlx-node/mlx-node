@@ -29,6 +29,8 @@ export interface BriefLine {
   source: PersonalSource | null;
   /** The kept line it comes from. */
   itemId: number | null;
+  /** The run that said it: its page has the whole text. */
+  runId: string | null;
 }
 
 /** The next time of the brief after `after`; null when it is off. */
@@ -53,12 +55,18 @@ export function collectBrief(store: PersonalStore, clock: DayClock): BriefLine[]
   const { now, zone } = clock;
   const today = dateIn(now, zone);
   const soon = endOfDay(addDays(today, 1), zone);
+  const kept = keptLines(store, now);
+  // A run can have both a message and a kept line: it stands here once, and the line is used with it.
+  const messages = openMessages(store, now, soon).map((message) => ({
+    ...message,
+    itemId: kept.find((item) => item.runId !== null && item.runId === message.runId)?.itemId ?? null,
+  }));
   const lines = [
-    ...openMessages(store, now, soon),
+    ...messages,
     ...remindersUntil(store, now, endOfDay(today, zone)),
     ...plansUntil(store, now, endOfDay(addDays(today, 2), zone)),
     ...pausedJobs(store),
-    ...keptLines(store, now),
+    ...kept.filter((item) => !messages.some((message) => message.itemId === item.itemId)),
   ];
   const presses = (line: BriefLine): number => (line.actBy !== null && line.actBy <= soon ? line.actBy : Infinity);
   // A stable sort: without a near date the order above stays.
@@ -70,7 +78,15 @@ function compare(a: number, b: number): number {
 }
 
 function line(text: string, rest: Partial<BriefLine>): BriefLine {
-  return { text: shownLine(text, POINT_CHARS), actBy: null, jobId: null, source: null, itemId: null, ...rest };
+  return {
+    text: shownLine(text, POINT_CHARS),
+    actBy: null,
+    jobId: null,
+    source: null,
+    itemId: null,
+    runId: null,
+    ...rest,
+  };
 }
 
 function openMessages(store: PersonalStore, now: number, soon: number): BriefLine[] {
@@ -86,6 +102,7 @@ function openMessages(store: PersonalStore, now: number, soon: number): BriefLin
         actBy: message.actBy !== null && message.actBy > now ? message.actBy : null,
         jobId: message.jobId,
         source: message.sources[0] ?? null,
+        runId: message.runId,
       }),
     );
 }
@@ -122,8 +139,21 @@ function keptLines(store: PersonalStore, now: number): BriefLine[] {
       jobId: item.jobId,
       source: item.sources[0] ?? null,
       itemId: item.id,
+      runId: item.runId ?? null,
     });
   });
+}
+
+/**
+ * The brief is off: what was kept for it, as one message. Null when nothing was kept, or only what is too old to tell.
+ */
+export function keptMessage(
+  store: PersonalStore,
+  now: number,
+): Pick<NewMessage, 'text' | 'report' | 'points' | 'sources'> | null {
+  const lines = keptLines(store, now).slice(-LINES_MAX);
+  if (lines.length === 0) return null;
+  return { ...briefMessage(lines, null), text: 'The brief is off. This was kept for it.' };
 }
 
 /** The numbered lines, for the run that picks. */
@@ -147,8 +177,8 @@ export function briefMessage(
     .filter((point) => lines[point.item - 1] !== undefined)
     .slice(0, BRIEF_POINTS);
   const points: MessagePoint[] = chosen.map(({ item, text }) => {
-    const { actBy, jobId, source } = lines[item - 1]!;
-    return { text, actBy, jobId, source };
+    const { actBy, jobId, source, runId } = lines[item - 1]!;
+    return { text, actBy, jobId, source, runId };
   });
   const rest = lines.filter((_line, i) => !chosen.some((point) => point.item === i + 1));
   return {

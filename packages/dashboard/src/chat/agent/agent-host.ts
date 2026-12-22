@@ -96,6 +96,7 @@ import {
   type AgentCommand,
   type AppWorkflow,
 } from '../commands.js';
+import { withoutFileMarks } from '../file-marks.js';
 import type { GmailSource } from '../gmail-account/source.js';
 import {
   ensureChatDirs,
@@ -213,6 +214,7 @@ import {
   type NeverOffer,
   type NeverRules,
 } from './never-rules.js';
+import { PageLinks } from './page-links.js';
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
   BROWSER_OPEN_DENIED_NOTE,
@@ -718,6 +720,8 @@ export interface TurnOptions {
   sendable?: () => boolean;
   /** Personal, the thread: made in the tick the prompt goes. */
   nowNote?: () => NowNote | null;
+  /** Personal, the thread: what the user typed of the message, and whether text of somebody else was pasted in it. */
+  typed?: { words: string; hasPasted: boolean };
   /** Personal, a run: what the turn must end with. */
   outputSchema?: Record<string, unknown>;
 }
@@ -1064,6 +1068,8 @@ interface TurnRecord {
   /** Personal: permission requests of this turn, and those that reached no tool of the session. */
   calls: number;
   refusals: number;
+  /** Personal: text of somebody else is in this turn: a page, a search result, a file or a pasted part. */
+  hasRead: boolean;
   /** Goes up at each allow by the user: a count given back after it would be counted twice. */
   approvalEpoch: number;
   /** Chat and the thread of Personal. */
@@ -1169,6 +1175,8 @@ interface HostSession {
   ledgerFile: string | null;
   /** The last write of `ledgerFile` failed: the file may miss members, so the next permission request writes it. */
   ledgerDirty: boolean;
+  /** Personal, the thread: the addresses of the ledger that came from a page. */
+  links: PageLinks;
   /** Work: per-session fail-closed consent gate file read by `mlx_web` (`MLX_WEB_GATE`). */
   gateFile: string | null;
   /** Work: single-use grants written to `gateFile` while Gmail web consent is active. */
@@ -1897,6 +1905,11 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.ledger ?? null;
   }
 
+  /** Personal: the running turn has text of somebody else: a page, a search result, a file or a pasted part. */
+  hasRead(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.turn?.hasRead === true;
+  }
+
   /**
    * The host's sessions with their flags. `busy`: a typed turn runs; `stopping`: it ends for a recorded cause;
    * `asks`: open requests; `background`: engine work (a workflow run, a wake turn, a helper) or a history op is live;
@@ -2554,6 +2567,7 @@ export class AgentHost {
       gmailApprovals: 0,
       calls: 0,
       refusals: 0,
+      hasRead: attachments.length > 0 || opts.typed?.hasPasted === true,
       approvalEpoch: 0,
       capTimer: null,
       capLeft: null,
@@ -4584,6 +4598,7 @@ export class AgentHost {
       ledgerEpoch: 0,
       ledgerFile,
       ledgerDirty: false,
+      links: new PageLinks(),
       gateFile,
       gateGrants: [],
       web: NO_WEB,
@@ -4698,7 +4713,10 @@ export class AgentHost {
       if (entry.kind !== 'tool' || entry.output === undefined) continue;
       if (isWebToolName(entry.name)) {
         const result = parseWebResultText(entry.output);
-        if (result !== null) applyWebResult(result, { ledger: session.ledger });
+        if (result !== null) {
+          if (this.mode === 'personal') session.links.learn(result, session.ledger, null);
+          applyWebResult(result, { ledger: session.ledger });
+        }
       }
       if (isBrowserResult(entry) && !toolOutputCut(entry)) {
         for (const add of ledgerAdds(entry.output)) learnBrowser(session.ledger, add);
@@ -4709,6 +4727,13 @@ export class AgentHost {
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (entries === undefined) return;
     if (entriesReadMail(entries)) this.markMailRead(session);
+    if (this.mode === 'personal') {
+      // The transcript does not say which part of a message was pasted.
+      for (const words of this.personal?.typed(session.id) ?? []) session.ledger.addUserText(words);
+      this.seedResults(session, entries);
+      this.saveLedger(session);
+      return;
+    }
     for (const entry of entries) {
       // The live ledger reads no note: an act deny note names the tab's site, and an agent build that does not mark
       // typed prompts keeps it as a bare user message.
@@ -5406,8 +5431,9 @@ export class AgentHost {
       return unsent({ failure: 'agent-crashed' });
     }
     for (const address of now?.addresses ?? []) session.ledger.addPageUrl(address);
+    session.links.known(now?.addresses ?? []);
     // The app writes the message of a run: an address in it is not one the user typed.
-    if (session.run === null) session.ledger.addUserText(text);
+    if (session.run === null) this.addTyped(session, opts.typed?.words ?? text);
     this.saveLedger(session);
     turn.abort = null;
     turn.phase = 'running';
@@ -5420,7 +5446,7 @@ export class AgentHost {
     };
     this.exitWaiters.add(onExit);
     try {
-      let prompt = text;
+      let prompt = this.mode === 'personal' ? withoutFileMarks(text) : text;
       let blocks = attachments;
       let promptMeta = meta;
       const note = this.modelNote(running, session) ?? undefined;
@@ -5459,6 +5485,15 @@ export class AgentHost {
       turn.gap = null;
       this.exitWaiters.delete(onExit);
     }
+  }
+
+  /** The addresses the user typed may be opened, also when a page gave them before. */
+  private addTyped(session: HostSession, words: string): void {
+    session.ledger.addUserText(words);
+    if (this.mode !== 'personal') return;
+    const typed = new AddressLedger();
+    typed.addUserText(words);
+    session.links.known(typed.members());
   }
 
   /**
@@ -6719,6 +6754,8 @@ export class AgentHost {
     const result = readWebToolResult(update);
     this.pruneGateGrantForUpdate(session, update, result !== null);
     if (result === null) return;
+    if (session.turn !== null && result.kind !== 'error') session.turn.hasRead = true;
+    if (this.mode === 'personal') session.links.learn(result, session.ledger, session.turn?.turnId ?? null);
     const before = session.ledger.size;
     applyWebResult(result, {
       ledger: session.ledger,
@@ -6898,8 +6935,7 @@ export class AgentHost {
       calls: turn.calls,
       callsMax: run === null ? PERSONAL_CALLS_PER_TURN_MAX : null,
       refusals: turn.refusals,
-      refuseWeb:
-        run === null ? (tool, value) => this.personal?.refuseWeb({ sessionId: session.id, tool, value }) ?? null : null,
+      refuseWeb: run === null ? (tool, value) => this.refuseWeb(session, turn, tool, value) : null,
     });
     turn.calls += 1;
     if (decision.kind === 'approve') {
@@ -6916,6 +6952,18 @@ export class AgentHost {
     if (turn.recorded === null) turn.recorded = cause;
     this.cancelTurnLater(session, cause);
     return PERMISSION_CANCELLED;
+  }
+
+  /** The thread's check of a web call: a sentence for the model refuses it. */
+  private refuseWeb(
+    session: HostSession,
+    turn: TurnRecord,
+    tool: 'web_search' | 'web_fetch',
+    value: string,
+  ): string | null {
+    const why = this.personal?.refuseWeb({ sessionId: session.id, tool, value }) ?? null;
+    if (why !== null || tool === 'web_search') return why;
+    return session.links.open(value, turn.turnId);
   }
 
   /** A request of a session with no turn of the host: the agent stops what it does there. */
