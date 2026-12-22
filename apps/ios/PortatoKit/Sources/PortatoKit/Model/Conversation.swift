@@ -146,6 +146,8 @@ public struct QueuedMessage: Sendable, Equatable, Identifiable {
   public var plan: Bool
   /// A person edits the row: the queue sends nothing meanwhile.
   public var isEditing: Bool
+  /// A view's action with its note: it runs as its own turn, so Send now is off.
+  public var isView: Bool
 
   public init?(_ json: JSON) {
     guard let id = json.id.string else { return nil }
@@ -155,6 +157,7 @@ public struct QueuedMessage: Sendable, Equatable, Identifiable {
     queuedAt = json.queuedAt.date ?? .now
     plan = json.plan.bool ?? false
     isEditing = json.editing.bool ?? false
+    isView = json.view.bool ?? false
   }
 }
 

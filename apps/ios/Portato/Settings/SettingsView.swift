@@ -75,8 +75,10 @@ struct SettingsView: View {
           if portato.session?.id != session.id { dismiss() }
         }
         Button("Cancel", role: .cancel) {}
-      } message: { _ in
-        Text("This device loses access until you pair again.")
+      } message: { host in
+        let hasPages = portato.pages.pages.contains { $0.hostId == host.id }
+        let more = hasPages ? " The pages that you kept from it are removed." : ""
+        Text("This device loses access until you pair again.\(more)")
       }
     }
     .foregroundStyle(Theme.foreground)

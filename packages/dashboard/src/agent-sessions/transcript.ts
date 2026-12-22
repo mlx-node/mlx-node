@@ -13,6 +13,7 @@ import {
   diskPicturesRef,
   isModelNoteText,
   isNowNoteText,
+  isUiNoteText,
   nameOfUri,
   readFileNote,
   readFolderNote,
@@ -3042,15 +3043,16 @@ function resourceText(block: unknown): string | null {
   return str(block.resource.text);
 }
 
+/** A resource block that holds the app's model note: the model reads it, the user never sees it. */
 function isModelNoteBlock(block: unknown): boolean {
   const text = resourceText(block);
   return text !== null && isModelNoteText(text);
 }
 
-/** A resource block with the app's model note or now block: the model reads it, the user never sees it. */
+/** A resource block that holds one of the app's hidden notes: a model note, a ui note or the now block of Personal. */
 function isHiddenNoteBlock(block: unknown): boolean {
   const text = resourceText(block);
-  return text !== null && (isModelNoteText(text) || isNowNoteText(text));
+  return text !== null && (isModelNoteText(text) || isUiNoteText(text) || isNowNoteText(text));
 }
 
 /**
@@ -3084,6 +3086,7 @@ export function promptModels(text: string): PromptModels {
       if (meta.promptIndex === firstIndex) start = null;
       continue;
     }
+    if (isHiddenNoteBlock(update.content)) continue;
     if (meta.promptIndex === lastIndex) continue;
     const model = str(meta.modelId);
     if (firstIndex === null) {

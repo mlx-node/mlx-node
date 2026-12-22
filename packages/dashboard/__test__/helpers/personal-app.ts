@@ -17,7 +17,12 @@ import type { ChatHostEvent, ConversationEvent } from '../../src/chat/types.js';
 import type { NoticeEvent } from '../../src/notices/types.js';
 import type { PersonalTests } from '../../src/personal/app.js';
 import type { PersonalState } from '../../src/personal/types.js';
-import { createDashboardRuntime, type ChatRuntimeOptions, type DashboardRuntime } from '../../src/runtime.js';
+import {
+  createDashboardRuntime,
+  type ChatRuntimeOptions,
+  type DashboardRuntime,
+  type DashboardRuntimeOptions,
+} from '../../src/runtime.js';
 import { endpointModel, INFERENCE_TOKEN, type Json, until } from './chat-fake.js';
 import { settle } from './personal-fakes.js';
 import { FakeMain, FIRST_RUN } from './personal-service.js';
@@ -120,6 +125,8 @@ export interface PersonalAppOptions {
   prepare?: (paths: ChatPaths) => void;
   env?: Record<string, string>;
   chat?: Partial<ChatRuntimeOptions>;
+  /** The engine of the views, as the real app has it. */
+  genui?: DashboardRuntimeOptions['genui'];
 }
 
 export async function personalApp(options: PersonalAppOptions): Promise<PersonalApp> {
@@ -145,6 +152,7 @@ export async function personalApp(options: PersonalAppOptions): Promise<Personal
       supervisorPath: join(base, 'supervisor.json'),
       agentHome: join(base, 'agent-home'),
       noticeControl: (event) => app.notices.push(event),
+      genui: options.genui,
       ...(app.main === null ? {} : { personal: app.main }),
       chat: {
         root: app.paths.root,

@@ -68,6 +68,7 @@ function gate(state: Partial<EngineState> = {}, over: Partial<EngineGateDeps> = 
     state: async () => ({ ...IDLE, ...state }),
     pressure: async () => 'normal',
     pictures: () => false,
+    views: () => false,
     threadBusy: () => false,
     runWorks: () => false,
     asks: () => false,
@@ -97,7 +98,7 @@ describe('the user comes first', () => {
     expect(await gate().forRun({ mayUseBattery: false })).toEqual({ free: true, modelId: 'big' });
   });
 
-  it('waits for a turn in any mode, a load, a picture, another program and a key just pressed', async () => {
+  it('waits for a turn in any mode, a view that is built, a load, a picture, another program and a key just pressed', async () => {
     const taken: Array<[Partial<EngineState>, Partial<EngineGateDeps>]> = [
       [{ active: [conversation({ busy: true, mode: 'work' })] }, {}],
       [{ active: [conversation({ background: true })] }, {}],
@@ -107,6 +108,7 @@ describe('the user comes first', () => {
       [{ answers: [{ ...IDLE.answers[0], queued: 1 }] }, {}],
       [{ loading: [{ modelId: 'big', startedAt: NOW, phase: 'weights', stepsDone: null, steps: null }] }, {}],
       [{}, { pictures: () => true }],
+      [{}, { views: () => true }],
       [{}, { threadBusy: () => true }],
       [{}, { typedAt: () => NOW - 1_000 }],
     ];

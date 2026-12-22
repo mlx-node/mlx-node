@@ -3,7 +3,8 @@
  * (or writes directly under reduced motion / width reflows). Only the user releases it: a wheel up, an upward touch
  * swipe or PageUp / ArrowUp / Home outside a text field, clicking/dragging the scrollbar backward, or a scroll that
  * ends more than `PIN_SLACK` px from the end. Scrolling back near the end pins again. A place that moved because the
- * page around it changed its size is not a scroll of the user.
+ * page around it changed its size is not a scroll of the user. `holdPlace` keeps the place while something that the user
+ * opened gets its height.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -17,6 +18,17 @@ export const JUMP_FAR = 400;
 export const CHASE_TAU_MS = 85;
 /** Snap directly to target and stop the chase loop below this distance (px). */
 export const CHASE_SNAP_PX = 0.75;
+const HOLD = 'thread:hold';
+/** The place is kept until the thread has one height for this long. */
+export const HOLD_MS = 400;
+/** An answer that streams never has one height for long. */
+export const HOLD_MOST_MS = 1_600;
+
+/** The user opens something at `node`: it stays where it is, and what is new shows under it. */
+export function holdPlace(node: Element | null): void {
+  node?.dispatchEvent(new Event(HOLD, { bubbles: true }));
+}
+
 /** Clamp large frame deltas (e.g. backgrounded tabs) so a single tick never teleports. */
 const MAX_DT_MS = 50;
 /** The first content of a thread comes in steps; it has all come once no step followed for this long. */
@@ -166,6 +178,15 @@ function isUserScrollBack(m: ScrollMetrics, lastWritten: number, lastScrollHeigh
   return drop > shrink + 2 && distanceToEnd(m) > 2;
 }
 
+/** A place that `holdPlace` keeps. */
+interface Hold {
+  timer: number | undefined;
+  /** When it ends at the latest. */
+  latest: number;
+  /** Something new came at the end meanwhile. */
+  isNew: boolean;
+}
+
 interface ChaseState {
   frame: number;
   pos: number;
@@ -198,6 +219,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
   const upHold = useRef<'touch' | 'step' | null>(null);
   /** Until when a scroll away from the end is on its way: its first steps are still near the end. */
   const awayUntil = useRef(0);
+  const hold = useRef<Hold | null>(null);
   /** Held on the scrollbar, or elsewhere on the page. */
   const pointer = useRef<'bar' | 'page' | null>(null);
   const tabbedAt = useRef(-TAB_MS);
@@ -251,6 +273,30 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
   const measure = useCallback((): void => {
     last.current = metrics();
   }, [metrics]);
+
+  const endHold = useCallback((): boolean => {
+    const held = hold.current;
+    if (held === null) return false;
+    window.clearTimeout(held.timer);
+    hold.current = null;
+    if (held.isNew) setFresh(true);
+    return true;
+  }, []);
+
+  /** Starts the wait for one height again; the end is followed after it when it is still near. */
+  const keepHold = useCallback(
+    (held: Hold): void => {
+      window.clearTimeout(held.timer);
+      held.timer = window.setTimeout(
+        () => {
+          endHold();
+          if (!pinnedRef.current) apply(distanceToEnd(metrics()) <= PIN_SLACK);
+        },
+        Math.min(HOLD_MS, held.latest - performance.now()),
+      );
+    },
+    [endHold, apply, metrics],
+  );
 
   /** The page around the place changed its size and no hand is on it: that moved the place, not the user. */
   const isLayout = useCallback(
@@ -390,6 +436,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
 
   useLayoutEffect(() => {
     stopChase();
+    setFresh(false);
     upHold.current = null;
     awayUntil.current = 0;
     pointer.current = null;
@@ -407,10 +454,11 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     }
     return () => {
       stopChase();
+      endHold();
       upHold.current = null;
       if (root !== null) places.set(key, { top: root.scrollTop, pinned: pinnedRef.current });
     };
-  }, [key, root, apply, putAt, toEnd, stopChase, measure]);
+  }, [key, root, apply, putAt, toEnd, stopChase, endHold, measure]);
 
   // Again in the render that follows at once: a message can be shorter once it has measured itself, and it stands above.
   useLayoutEffect(() => {
@@ -424,7 +472,10 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     if (before === null) {
       const now = performance.now();
       settling.current = { until: now + SETTLE_QUIET_MS, latest: now + SETTLE_MAX_MS };
-    } else if (!pinnedRef.current && !isSame(before, newest)) setFresh(true);
+    } else if (!pinnedRef.current && !isSame(before, newest)) {
+      if (hold.current !== null) hold.current.isNew = true;
+      else setFresh(true);
+    }
   });
 
   useEffect(() => {
@@ -433,11 +484,26 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     const release = (by: 'touch' | 'step'): void => {
       upHold.current = by;
       stopChase();
+      endHold();
       if (pinnedRef.current) apply(false);
+    };
+    const onHold = (): void => {
+      let held = hold.current;
+      if (held === null) {
+        if (!pinnedRef.current) return;
+        upHold.current = null;
+        stopChase();
+        apply(false);
+        held = { timer: undefined, latest: 0, isNew: false };
+        hold.current = held;
+      }
+      held.latest = performance.now() + HOLD_MOST_MS;
+      keepHold(held);
     };
     const clearUpHold = (): void => {
       awayUntil.current = 0;
-      if (upHold.current === null) return;
+      const held = endHold();
+      if (upHold.current === null && !held) return;
       upHold.current = null;
       if (!pinnedRef.current && distanceToEnd(metrics()) <= PIN_SLACK) apply(true);
     };
@@ -489,6 +555,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
         pointer.current = 'bar';
         awayUntil.current = 0;
         upHold.current = null;
+        endHold();
         if (chase.current !== null) stopChase();
       }
     };
@@ -639,7 +706,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
         follow();
         return;
       }
-      if (performance.now() < awayUntil.current) {
+      if (hold.current !== null || performance.now() < awayUntil.current) {
         look(m);
         return;
       }
@@ -661,6 +728,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     root.addEventListener('touchend', onTouchEnd, { passive: true });
     root.addEventListener('touchcancel', onTouchEnd, { passive: true });
     root.addEventListener('scroll', onScroll, { passive: true });
+    root.addEventListener(HOLD, onHold);
     return () => {
       pointer.current = null;
       letGo();
@@ -672,8 +740,9 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
       root.removeEventListener('touchend', onTouchEnd);
       root.removeEventListener('touchcancel', onTouchEnd);
       root.removeEventListener('scroll', onScroll);
+      root.removeEventListener(HOLD, onHold);
     };
-  }, [root, metrics, isLayout, look, apply, follow, stopChase]);
+  }, [root, metrics, isLayout, look, apply, follow, stopChase, endHold, keepHold]);
 
   useEffect(() => {
     // Follow the node from the render after the ref set it, not from the first one.
@@ -693,6 +762,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
       if (pinnedRef.current) {
         if (widthChanged) toEnd();
         else follow();
+      } else if (hold.current !== null) {
+        keepHold(hold.current);
       } else if (shrank && upHold.current === null && distanceToEnd(metrics()) <= NUDGE_PX) {
         // What was opened at the end is closed again, and no scroll tells that this is the end.
         apply(true);
@@ -704,7 +775,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [contentSet, metrics, measure, look, apply, toEnd, follow]);
+  }, [contentSet, metrics, measure, look, apply, toEnd, follow, keepHold]);
 
   useEffect(() => {
     const dock = dockSet === 0 ? null : dockNode.current;
@@ -727,25 +798,28 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
       upHold.current = null;
       settling.current.until = 0;
       awayUntil.current = 0;
+      endHold();
       apply(true);
       if (instant || staticMotionRef.current || typeof requestAnimationFrame !== 'function') toEnd();
       else chaseToEnd();
     },
-    [apply, toEnd, chaseToEnd],
+    [apply, endHold, toEnd, chaseToEnd],
   );
 
   const pin = useCallback((): void => {
     upHold.current = null;
     settling.current.until = 0;
     awayUntil.current = 0;
+    endHold();
     apply(true);
     chaseToEnd();
-  }, [apply, chaseToEnd]);
+  }, [apply, endHold, chaseToEnd]);
 
   useLayoutEffect(() => {
     if (root === null) return;
     const leave = (): void => {
       stopChase();
+      endHold();
       upHold.current = null;
       settling.current.until = 0;
       awayUntil.current = performance.now() + AWAY_MS;
@@ -755,7 +829,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     return () => {
       if (leaving.get(root) === leave) leaving.delete(root);
     };
-  }, [root, apply, stopChase]);
+  }, [root, apply, stopChase, endHold]);
 
   return {
     contentRef,

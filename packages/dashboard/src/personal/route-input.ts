@@ -8,6 +8,7 @@ import { requireBody, type ApiRequest } from '../api/context.js';
 import { ApiError } from '../api/errors.js';
 import { wellFormed } from '../chat/attachment-rule.js';
 import { TARGET_MAX } from '../chat/personal/args.js';
+import { personalSessionError } from '../chat/route-errors.js';
 import { checkAttachments, checkText, isIdShape } from '../chat/route-input.js';
 import { readPlan } from './plan.js';
 import type { ThreadPrompt } from './ports.js';
@@ -321,6 +322,8 @@ const TYPED_MAX = 1_000;
 const MAX_PARTS = 1_000;
 
 export function promptInput(body: Fields): ThreadPrompt {
+  // Personal draws no views: the words of a view's button are the model's, and typed words allow a note or a job here.
+  if (body.uiEvent !== undefined) throw personalSessionError();
   if (typeof body.text !== 'string') throw wrong('text');
   const text = checkText(body.text);
   const { attachments = [] } = body;

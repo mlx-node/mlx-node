@@ -1,0 +1,141 @@
+.root {
+  --notch: 8px;
+  --corner: var(--radius-panel);
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  min-width: 0;
+  overflow: clip;
+  border-radius: var(--corner);
+  color: var(--foreground);
+}
+
+.root[data-inset] {
+  --corner: var(--radius-inset);
+}
+
+.head,
+.stub {
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--space-3);
+  border-radius: var(--corner);
+}
+
+/* Each half loses a quarter circle at both ends of the line: the notches show what is behind the ticket. */
+.root[data-more] > .head {
+  padding-bottom: var(--space-3-5);
+  border-bottom: 0;
+  border-radius: var(--corner) var(--corner) 0 0;
+  mask:
+    radial-gradient(circle var(--notch) at 0 100%, transparent calc(100% - 0.5px), black),
+    radial-gradient(circle var(--notch) at 100% 100%, transparent calc(100% - 0.5px), black);
+  mask-composite: intersect;
+}
+
+.stub {
+  padding-top: var(--space-3-5);
+  border-top: 0;
+  border-radius: 0 0 var(--corner) var(--corner);
+  mask:
+    radial-gradient(circle var(--notch) at 0 0, transparent calc(100% - 0.5px), black),
+    radial-gradient(circle var(--notch) at 100% 0, transparent calc(100% - 0.5px), black);
+  mask-composite: intersect;
+}
+
+/* Over both halves: each paints its own ground up to the middle of the dots. */
+.tear {
+  position: relative;
+  z-index: 1;
+  height: 4px;
+  margin-block: -2px;
+  padding-inline: calc(var(--notch) * 2);
+  background: radial-gradient(circle, var(--border-strong) 1.25px, transparent 1.75px) 0 0 / 8px 4px space no-repeat
+    content-box;
+}
+
+/* The edge of the notches. The root cuts the outer half of each circle. */
+.tear::before,
+.tear::after {
+  position: absolute;
+  top: calc(2px - var(--notch));
+  width: calc(var(--notch) * 2);
+  height: calc(var(--notch) * 2);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  content: '';
+}
+
+.tear::before {
+  left: calc(var(--notch) * -1);
+}
+
+.tear::after {
+  right: calc(var(--notch) * -1);
+}
+
+.icon {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  align-self: start;
+  place-items: center;
+  border-radius: var(--radius-inset);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+}
+
+.words {
+  display: grid;
+  min-width: 0;
+}
+
+.title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.time {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+/* The button is higher than the line of the code: it reaches into the padding. */
+.code {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1);
+  margin-block: calc(var(--space-1) * -1);
+}
+
+.code:not(:last-child) {
+  margin-bottom: 0;
+}
+
+.codeText {
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: var(--text-base);
+  font-weight: 500;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.stub > .facts > :last-child {
+  min-height: 0;
+}

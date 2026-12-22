@@ -176,6 +176,7 @@ struct NotificationCare: ViewModifier {
 
   private func follow(_ notice: PushNotice) {
     guard let host = portato.vault.hosts.first(where: { $0.id == notice.host }) else { return }
+    if let open = portato.session { navigators.of(open).uncover() }
     portato.open(host)
     guard let session = portato.session, session.id == host.id else { return }
     navigators.of(session).go(to: notice)

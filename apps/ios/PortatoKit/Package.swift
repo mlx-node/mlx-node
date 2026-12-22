@@ -11,7 +11,7 @@ let package = Package(
   targets: [
     // The notification service extension links only this one: iOS gives it 24 MB of memory.
     .target(name: "PortatoPush"),
-    .target(name: "PortatoKit", dependencies: ["PortatoPush"]),
+    .target(name: "PortatoKit", dependencies: ["PortatoPush"], resources: [.copy("Demo/Fixtures")]),
     .testTarget(
       name: "PortatoKitTests", dependencies: ["PortatoKit", "PortatoPush"], resources: [.copy("Fixtures")]),
   ]

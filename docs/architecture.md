@@ -130,8 +130,10 @@ core ── native addon boundary
 ├── trl, vlm, server ── core + lm
 ├── agent ───────────── core + lm + server
 ├── cli ─────────────── agent + core + lm + privacy + server
-├── dashboard ───────── agent + lm (native-free catalog boundary; spawns mlx-agent for Chat / Work)
-└── desktop ─────────── dashboard + lm + server (process-isolated native)
+├── dashboard ───────── agent + lm + genui (native-free catalog boundary; spawns mlx-agent for Chat / Work)
+└── desktop ─────────── dashboard + genui + lm + server (process-isolated native)
+
+genui ── its own small addon (no core, no Metal); the Control Panel loads it to draw `ui` fences
 ```
 
 `internal-tools` is development tooling, not part of the runtime chain. The dashboard dependency remains a native-free catalog boundary; dependency edges are not permission to import native code into UI processes.
@@ -152,6 +154,7 @@ mlx-node/
 │   ├── mlx-core-tests/         mlx-core test suites built outside its lib (qwen4_exp)
 │   ├── mlx-paged-attn/         PagedAttention + Metal shaders — see paged-cache.md
 │   ├── mlx-db/                 SQLite training persistence
+│   ├── mlx-genui/              Intelligent UI engine (`ui` fences → view trees), NAPI addon of @mlx-node/genui
 │   ├── mlx-tts/                Tempo text-to-speech model
 │   └── mlx-metal/              narrow objc2-metal adapter
 │
@@ -184,6 +187,7 @@ mlx-node/
 │   ├── asr/                    @mlx-node/asr
 │   ├── privacy/                @mlx-node/privacy
 │   ├── dashboard/              @mlx-node/dashboard (native-free UI/catalog, Chat and Work host)
+│   ├── genui/                  @mlx-node/genui (private; the Control Panel's Intelligent UI addon) — see intelligent-ui.md
 │   ├── desktop/                @mlx-node/desktop (process-isolated native)
 │   └── internal-tools/         development tooling
 │
@@ -194,14 +198,14 @@ mlx-node/
 
 ## Build flow
 
-| Command               | Output                                                                                                                                                            |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vp run build`        | `vp run build:native && vp run build:ts`                                                                                                                          |
-| `vp run build:native` | macOS: `packages/core/index.cjs`, `mlx-core.darwin-arm64.node`, `mlx.metallib`, `paged_attn.metallib`. Linux/CUDA: `mlx-core.linux-arm64-gnu.node` (no metallibs) |
-| `vp run build:ts`     | `packages/*/dist/` via `tsc -b` (project references)                                                                                                              |
-| `vp run typecheck`    | TypeScript type-check only                                                                                                                                        |
+| Command               | Output                                                                                                                                                                                                                             |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vp run build`        | `vp run build:native && vp run build:ts`                                                                                                                                                                                           |
+| `vp run build:native` | macOS: `packages/core/index.cjs`, `mlx-core.darwin-arm64.node`, `mlx.metallib`, `paged_attn.metallib`. Linux/CUDA: `mlx-core.linux-arm64-gnu.node` (no metallibs). Then `packages/genui/index.cjs` and `mlx-genui.<platform>.node` |
+| `vp run build:ts`     | `packages/*/dist/` via `tsc -b` (project references)                                                                                                                                                                               |
+| `vp run typecheck`    | TypeScript type-check only                                                                                                                                                                                                         |
 
-`vp run build:native` is the **canonical native build** — runs the napi-rs pipeline through `packages/core/build.ts` (executed via `oxnode`). Running `cargo build` directly does **not** produce the `.node` addon.
+`vp run build:native` is the **canonical native build** — runs the napi-rs pipeline through `packages/core/build.ts`, then `packages/genui/build.ts` (both executed via `oxnode`). Running `cargo build` directly does **not** produce the `.node` addon.
 
 `crates/mlx-sys/build.rs` links upstream MLX from a prebuilt release artifact (`libmlx.a` + headers + `mlx.metallib`, pinned in `crates/mlx-sys/mlx-prebuilt.json`, downloaded once per machine into `target/mlx-prebuilt/`) when the submodule matches the pin, and otherwise cmake-builds the submodule (~10 min per profile). The bridge, its preambles and `paged_attn.metallib` are always built from source. Knobs and bump procedure: [mlx-fork.md](mlx-fork.md) "Prebuilt MLX".
 

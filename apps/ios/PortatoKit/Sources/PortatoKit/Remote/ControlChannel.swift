@@ -9,6 +9,8 @@ actor ControlChannel: LinkHolder {
     var openDirect: @Sendable () async -> (any MessageLink)? = { nil }
     var refresh: @Sendable () async -> Void = {}
     var networkChanged: @Sendable () async -> Void = {}
+    /// The host builds views from `ui` fences: its conversation streams then carry them.
+    var drawsUi: @Sendable () async -> Bool = { false }
   }
 
   private struct Pending {
@@ -55,6 +57,7 @@ actor ControlChannel: LinkHolder {
   private var pending: [Int: Pending] = [:]
   private var readers: [Int: Reader] = [:]
   private var readerOf: [Int: Int] = [:]
+  private var drawsUi = false
 
   init(
     source: Source, clock: any Clock<Duration> = ContinuousClock(),
@@ -151,13 +154,29 @@ actor ControlChannel: LinkHolder {
     let message: JSON =
       switch reader.topic {
       case .host: ["kind": "chat", "id": number, "scope": "host"]
-      case .conversation(let conversation):
-        ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation)]
+      case .conversation(let conversation, let views):
+        views && drawsUi
+          ? ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation), "ui": 1]
+          : ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation)]
       case .live: ["kind": "watch", "id": number, "topic": "live"]
       case .images: ["kind": "images", "id": number]
       }
     link.post(message.encodedData())
     return id
+  }
+
+  /// A host answers a ping without views until it knows that it builds them. Once a later ping says so, every
+  /// conversation that can have views asks again and starts from a new sync.
+  private func readViewsAgain() async {
+    let draws = await source.drawsUi()
+    guard draws != drawsUi, link != nil else { return }
+    drawsUi = draws
+    for (key, reader) in readers.sorted(by: { $0.key < $1.key }) {
+      guard case .conversation(_, views: true) = reader.topic, let id = reader.remoteId else { continue }
+      readerOf[id] = nil
+      post(["kind": "unsubscribe", "id": .number(Double(id))])
+      open(key)
+    }
   }
 
   private func closeReader(_ key: Int) {
@@ -179,11 +198,13 @@ actor ControlChannel: LinkHolder {
       return .direct
     }
     let opened = try await source.open()
+    let drawsUi = await source.drawsUi()
     if Task.isCancelled {
       opened.link.close()
       throw LinkFailure(problem: .unreachable)
     }
     link = opened.link
+    self.drawsUi = drawsUi
     for key in readers.keys.sorted() { open(key) }
     return opened.path
   }
@@ -199,6 +220,7 @@ actor ControlChannel: LinkHolder {
         await improve()
         if Task.isCancelled { return }
         await source.refresh()
+        await readViewsAgain()
       }
     }
     defer {

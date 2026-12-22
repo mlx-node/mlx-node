@@ -17,6 +17,8 @@ private final class PersonalHost: HostChannel {
   /// A call of this route waits until it is no longer here.
   let held = Mutex<String?>(nil)
   let isStopped = Mutex(false)
+  /// The streams that the phone opened.
+  let topics = Mutex<[StreamTopic]>([])
   private let links: AsyncStream<LinkState>
   let link: AsyncStream<LinkState>.Continuation
 
@@ -48,7 +50,10 @@ private final class PersonalHost: HostChannel {
     if let error = failure.withLock({ $0 }) { throw error }
     return try answer.withLock { $0 }(route, body).get()
   }
-  func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> { AsyncStream { $0.finish() } }
+  func stream(_ topic: StreamTopic) async -> AsyncStream<JSON> {
+    topics.withLock { $0.append(topic) }
+    return AsyncStream { _ in }
+  }
 }
 
 private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUND", reason: nil, status: 404)
@@ -476,6 +481,16 @@ private func note(_ id: String, _ text: String = "") -> JSON {
   }
 
   /// "Nothing was set" stays away once the person did it here, and comes for the next message.
+  /// A button of a view speaks as the person, so Personal asks for no views.
+  @Test func theLivePartAsksForNoViews() async {
+    let host = PersonalHost(), store = store(host)
+    store.take(state([:], ["conversationId": "s"]))
+    let page = Task { await store.thread.live?.follow() }
+    await rest()
+    #expect(host.topics.withLock { $0 } == [.conversation("s", views: false)])
+    page.cancel()
+  }
+
   @Test func nothingWasSetUntilItIs() async {
     func state(_ at: Double) -> JSON {
       self.state([:], ["notSet": ["sessionId": "s", "text": "Remind me", "at": .number(at)]])

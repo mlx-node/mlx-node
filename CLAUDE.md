@@ -27,6 +27,8 @@ There are already some wild used inference implementations for your reference:
 - [docs/cli.md](docs/cli.md) — `mlx download`, `mlx convert`, `mlx launch claude`
 - [docs/convert-quantize.md](docs/convert-quantize.md) — Convert/quantize internals: on-disk formats, recipe decision engine, GGUF import, provenance, gotchas
 - [docs/dashboard.md](docs/dashboard.md) — Control Panel window (Portato desktop app) for models/sessions/metrics/cache; `app://` + MessagePort, no HTTP server, no `mlx dashboard`
+- [docs/intelligent-ui.md](docs/intelligent-ui.md) — Intelligent UI: ` ```ui ` fences in chat answers become views; the `@mlx-node/genui` Rust addon (`crates/mlx-genui`) in the Control Panel, grammar, wire, host, clients, prompts, build plan
+- [docs/intelligent-ui-components.md](docs/intelligent-ui-components.md) — Look, interaction and motion of each Intelligent UI tag on the desktop (Arc) and the iPhone (SwiftUI)
 - [docs/ios-app.md](docs/ios-app.md) — Portato for iPhone (`apps/ios`): SwiftUI app + PortatoKit, a client of the desktop app's Remote access; pairing, pinned post-quantum TLS, relay, dev host, TestFlight
 - [docs/notifications.md](docs/notifications.md) — Notifications on the desktop and the iPhone: when, where, words, the push service on portato.si, sealed words, registration
 - [docs/personal-agent.md](docs/personal-agent.md) — Personal, the third agent: thread, notes, jobs and monitors, the engine it shares with the user, routes, prompts, safety

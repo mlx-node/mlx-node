@@ -101,8 +101,9 @@ public enum RemoteError: Error, Sendable, Equatable {
 public enum StreamTopic: Sendable, Equatable {
   /// `state` and `conversations-changed` events.
   case host
-  /// The events of one conversation, `sync` first.
-  case conversation(String)
+  /// The events of one conversation, `sync` first. With `views` they also have the views of its answers, from a host
+  /// that builds them.
+  case conversation(String, views: Bool = true)
   /// `runtime` events, about one per second.
   case live
   /// The picture runs. The first event has everything. Only for a host that answered `/api/images/state`.

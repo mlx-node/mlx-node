@@ -14,6 +14,7 @@ struct MainView: View {
   /// How far the sidebar was open when the finger took it.
   @State private var grip: CGFloat = 0
   @State private var room = Room()
+  @Namespace private var pageSpace
 
   /// With enough room the sidebar stays beside the page.
   private var isWide: Bool { width == .regular }
@@ -62,6 +63,11 @@ struct MainView: View {
     }
     .sensoryFeedback(.impact(weight: .light), trigger: navigator.isSidebarOpen)
     .environment(navigator)
+    .environment(\.pageSpace, pageSpace)
+    .fullScreenCover(item: $navigator.openView) { view in
+      UiPageView(view: view, session: session) { navigator.openView = nil }
+        .navigationTransition(.zoom(sourceID: view.id, in: pageSpace))
+    }
     .sheet(isPresented: $navigator.isPairing) {
       PairView(vault: portato.vault, isFirstRun: false) { host in
         navigator.isPairing = false
@@ -112,7 +118,7 @@ struct MainView: View {
       .allowsHitTesting(navigator.isSidebarOpen)
       .accessibilityHidden(!navigator.isSidebarOpen)
       .accessibilityElement(children: .contain)
-      .accessibilityAddTraits(.isModal)
+      .accessibilityAddTraits(navigator.isSidebarOpen ? .isModal : [])
       .accessibilityAction(.escape) { navigator.isSidebarOpen = false }
   }
 

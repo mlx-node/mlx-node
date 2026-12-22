@@ -303,6 +303,7 @@ export async function testService(
         state: async () => world.engine,
         pressure: async () => 'normal',
         pictures: () => false,
+        views: () => false,
       },
       webRules: () => world.web,
       startModel: () => world.model,

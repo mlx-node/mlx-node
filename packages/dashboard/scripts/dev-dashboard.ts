@@ -61,7 +61,11 @@
  * after 1 s; "hookblock" leaves only the hook's row and "Stopped by a hook.", and its text comes back to the box, with
  * the files it carried.
  * A retry, a picture and a hook row of a running answer show before its next call, else at its end, as on disk; the
- * words "retry" and "picture" play them. While a fork or a recap runs, Enter queues and the round button has no Stop.
+ * words "retry" and "picture" play them.
+ * Views (Chat): the word "genui" streams an answer with two views, a stat card and a choice (an Option sends its words),
+ * and a view the app builds after the turn; the harness has no engine for that pass, so it shows as failed with Try
+ * again. "genui-trip" streams a trip and a card of controls: the button on the top edge of each opens it as a page, and
+ * "One day less" on the second page closes it and sends its words. "genui-broken" streams a view that draws nothing (the code panel and Fix): Fix sends "Fix the broken view in your last answer.". While a fork or a recap runs, Enter queues and the round button has no Stop.
  * Files: qwen3.5-4b and qwen3.5-9b see images, so they take pictures in Chat and PDFs (up to 20 pages, drawn into page
  * images in the composer) in both modes; every other model refuses both. With `MLX_DEV_FLIGHT=chat`, a Work message
  * with a PDF and the word "pdfwait" waits 40 s before any work, so its wait line names the pages it reads.
@@ -579,6 +583,7 @@ async function main(): Promise<void> {
     codingAgents: { home, env: {} },
     prepareDelegation: async () => FIXTURE_COMMAND,
     chat,
+    genui: () => import('@mlx-node/genui'),
     whatsNew: harnessWhatsNew(
       process.env.MLX_DEV_WHATS_NEW,
       process.env.MLX_DEV_APP_VERSION,

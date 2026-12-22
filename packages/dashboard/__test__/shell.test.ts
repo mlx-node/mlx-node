@@ -27,6 +27,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
 import type { ApiCall } from '../src/runtime.js';
+import { motionX } from '../ui/src/components/arc-x/motion/motion.js';
 import { ToastStack } from '../ui/src/components/arc/toast-stack/toast-stack.js';
 import { CHAT } from '../ui/src/lib/chat-strings.js';
 import type { ChatHostState, ConversationInfo, ConversationRow, RewindPlan } from '../ui/src/lib/chat-types.js';
@@ -440,21 +441,44 @@ describe('page swap', () => {
   }
 
   /**
-   * Stops Motion's clock until the returned release: frames still run, but a page exit started meanwhile makes no
-   * progress, so the old page is still leaving at every step before the release. Without it a case races the exit's
-   * 180 ms of wall clock, which a loaded runner spends inside one `act()`.
+   * Holds a page exit that starts before the returned release, so the old page is still leaving at every step before
+   * it. Two clocks stop: Motion's (frames still run, but the fade makes no progress), and the wall-clock timer of the
+   * exit's length that TimedExit swaps the page on, which is armed only at the release. Without it a case races the
+   * exit's 180 ms of wall clock, which a loaded runner spends inside one `act()`.
    */
   function holdPageExit(): () => void {
     const previous = MotionGlobalConfig.useManualTiming;
     MotionGlobalConfig.useManualTiming = true;
+    const exitMs = motionX.page.out.duration * 1000;
+    const setTimer = window.setTimeout;
+    const clearTimer = window.clearTimeout;
+    const swaps = new Map<number, { run: () => void; timer?: number }>();
+    let lastId = 0;
     let held = true;
-    const release = (): void => {
-      if (!held) return;
+    vi.spyOn(window, 'setTimeout').mockImplementation(((run: () => void, ms?: number, ...args: unknown[]) => {
+      if (!held || ms !== exitMs) return setTimer(run, ms, ...args);
+      lastId -= 1;
+      swaps.set(lastId, { run });
+      return lastId;
+    }) as typeof window.setTimeout);
+    vi.spyOn(window, 'clearTimeout').mockImplementation(((id?: number) => {
+      const swap = id === undefined ? undefined : swaps.get(id);
+      if (id === undefined || swap === undefined) return clearTimer(id);
+      swaps.delete(id);
+      if (swap.timer !== undefined) clearTimer(swap.timer);
+    }) as typeof window.clearTimeout);
+    const stop = (): void => {
       held = false;
       MotionGlobalConfig.useManualTiming = previous;
     };
-    onTestFinished(release);
-    return release;
+    onTestFinished(() => {
+      if (held) stop();
+    });
+    return () => {
+      if (!held) return;
+      stop();
+      for (const swap of swaps.values()) swap.timer = setTimer(swap.run, exitMs);
+    };
   }
 
   function chatConvInfo(id: string, over: Partial<ConversationInfo> = {}): ConversationInfo {

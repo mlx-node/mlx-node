@@ -570,6 +570,7 @@ function agentInstaller(launcher: NonNullable<typeof cli>): () => Promise<void> 
 runtime = createDashboardRuntime({
   prepareDelegation: cli ? () => cli.prepare() : undefined,
   traceDir: process.env[TRACE_DIR_ENV],
+  genui: () => import('@mlx-node/genui'),
   chat: {
     ...(cli ? { installAgent: agentInstaller(cli) } : {}),
     appEnds: readAppEnds(process.env[LEDGER_DIR_ENV]),

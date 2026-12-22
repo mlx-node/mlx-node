@@ -41,6 +41,10 @@ export interface QueueRow {
   unlinkedOnly?: true;
   /** Personal. */
   thread?: ThreadExtras;
+  /** The hidden note of the view event that sent it (`UiDocs.sent`). Stored with the row; never in the page's view. */
+  uiNote?: string;
+  /** The view entry of the fence whose event made {@link uiNote}: a rewind that cuts it drops the note. */
+  uiEntry?: number;
 }
 
 /** A piece of a pasted part that proves the part still stands in a text, changed by hand. */
@@ -63,6 +67,14 @@ function pastedAfterEdit(thread: ThreadExtras, before: string, text: string): st
   };
   const grew = text.length > TYPED_MAX && text.length > before.length + PASTED_MIN;
   return grew || thread.pasted.some((part) => !whole.includes(part) && isChanged(part)) ? [text] : whole;
+}
+
+/** Characters of a queued row's ui note at most. */
+export const QUEUE_UI_NOTE_MAX = 256 * 1024;
+
+function dropUiNote(row: QueueRow): void {
+  delete row.uiNote;
+  delete row.uiEntry;
 }
 
 export class ConversationQueue {
@@ -131,15 +143,27 @@ export class ConversationQueue {
     return true;
   }
 
-  /** New text for a row; its edit ends. `peer`: a paired peer's words, so the row is the peer's. False when no row has this id. */
+  /** New text for a row (new words drop its ui note); its edit ends. `peer`: a paired peer's words, so the row is the peer's. False when no row has this id. */
   edit(id: string, text: string, peer = false): boolean {
     const row = this.row(id);
     if (row === undefined) return false;
     if (row.thread !== undefined) row.thread = { ...row.thread, pasted: pastedAfterEdit(row.thread, row.text, text) };
+    if (text !== row.text) dropUiNote(row);
     row.text = text;
     if (peer) row.unlinkedOnly = true;
     this.endEdit(id);
     return true;
+  }
+
+  /** A rewind cut the view from `entry` on: rows sent from views it removed keep their words, not their notes. */
+  cutUiNotes(entry: number): boolean {
+    let cut = false;
+    for (const row of this.rows) {
+      if (row.uiNote === undefined || (row.uiEntry ?? entry) < entry) continue;
+      dropUiNote(row);
+      cut = true;
+    }
+    return cut;
   }
 
   /** A page opened or closed the row for edit; `peer`: a paired peer's page opened it. False when no row has this id. */
@@ -272,6 +296,7 @@ export class ConversationQueue {
           ...(row.plan === undefined ? {} : { plan: row.plan }),
           queuedAt: row.queuedAt,
           editing: this.editing.has(row.id),
+          ...(row.uiNote === undefined ? {} : { view: true as const }),
         })),
       held: this.hold === null ? null : { ...this.hold },
       count: this.rows.length,

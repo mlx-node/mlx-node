@@ -161,6 +161,7 @@ async function createHostFixture(opts?: {
   getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
   onConnectionsChange?: (ids: ReadonlySet<string>, count: number) => void;
   getDeviceKind?: () => DeviceKind;
+  getUi?: () => boolean | undefined;
   getRelay?: () => RelayEndpoint | null;
   getEngineState?: () => HostEngineOff;
   callRuntime?: (request: RemoteHostApiRequest, stillAllowed: () => boolean) => Promise<HostControlOutcome>;
@@ -202,6 +203,7 @@ async function createHostFixture(opts?: {
     onConnectionsChange: opts?.onConnectionsChange,
     wsOptions: NO_KEEPALIVE,
     ...(opts?.getDeviceKind !== undefined ? { getDeviceKind: opts.getDeviceKind } : {}),
+    ...(opts?.getUi !== undefined ? { getUi: opts.getUi } : {}),
     ...(opts?.getRelay !== undefined ? { getRelay: opts.getRelay } : {}),
     ...(opts?.getEngineState !== undefined ? { getEngineState: opts.getEngineState } : {}),
     ...(opts?.callRuntime !== undefined ? { callRuntime: opts.callRuntime } : {}),
@@ -4435,6 +4437,19 @@ describe('push registration of a phone', () => {
       expect(await call(host, phone.deviceToken, 'DELETE')).toMatchObject({ status: 200, rest: { ok: true } });
       expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false, tells: true });
     }
+  });
+
+  it('tells every device whether this host sends view trees, and says nothing while it does not know', async () => {
+    let ui: boolean | undefined;
+    const host = await createHostFixture({ initialMode: 'control', getUi: () => ui });
+    const phone = await pairPhone(host);
+    const computer = await pairDevice(host, 'control');
+    expect('ui' in ((await ping(host, phone.deviceToken)) as object)).toBe(false);
+    ui = true;
+    expect(await ping(host, phone.deviceToken)).toMatchObject({ ui: true, tells: true });
+    expect(await ping(host, computer.deviceToken)).toMatchObject({ ui: true });
+    ui = false;
+    expect(await ping(host, phone.deviceToken)).toMatchObject({ ui: false });
   });
 
   it('takes a registration only from a phone with Full control, while this host shares', async () => {

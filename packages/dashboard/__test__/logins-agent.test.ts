@@ -31,6 +31,7 @@ import {
 import { readToolInputText, webInputKeys } from '../src/chat/agent/tool-input.js';
 import { CLIENT_WAIT_MS } from '../src/chat/logins/broker-wire.js';
 import { TOOL_DEFINITIONS } from '../src/chat/logins/tools.js';
+import { UI_CHAT_PROMPT } from '../src/chat/ui/prompt.js';
 import type { LoginsSource } from '../src/onepassword/agent-logins.js';
 import { fakeHost, noProviders, until, type FakeHost, type FakeHostOptions, type Json } from './helpers/chat-fake.js';
 
@@ -115,7 +116,9 @@ describe('session params', () => {
       ],
     });
     const meta = params._meta as { agentProfile: { promptBody: string }; mcpConfig?: unknown };
-    expect(meta.agentProfile.promptBody).toBe(`${chatPrompt({ help: 'H', web: 'W' }, 'A')}\n\n${loginsChatRules()}`);
+    expect(meta.agentProfile.promptBody).toBe(
+      `${chatPrompt({ help: 'H', web: 'W' }, 'A')}\n\n${UI_CHAT_PROMPT}\n\n${loginsChatRules()}`,
+    );
     for (const key of LOGINS_TOOL_KEYS) expect(loginsChatRules()).toContain(key);
     expect(meta.mcpConfig).toEqual(PIN.mcpConfig);
     expect(LOGINS_TOOL_TIMEOUT_MS).toBeGreaterThan(CLIENT_WAIT_MS);
@@ -126,7 +129,7 @@ describe('session params', () => {
     expect((params.mcpServers as Server[]).map((s) => s.name)).toEqual(['mlx_web', 'mlx_gmail', 'mlx_logins']);
     const body = (params._meta as { agentProfile: { promptBody: string } }).agentProfile.promptBody;
     expect(body).toBe(
-      `${chatPrompt({ help: 'H', web: 'W' }, 'A')}\n\n${gmailChatRules(GMAIL.accounts)}\n\n${loginsChatRules()}`,
+      `${chatPrompt({ help: 'H', web: 'W' }, 'A')}\n\n${UI_CHAT_PROMPT}\n\n${gmailChatRules(GMAIL.accounts)}\n\n${loginsChatRules()}`,
     );
   });
 

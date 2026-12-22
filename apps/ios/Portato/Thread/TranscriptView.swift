@@ -5,12 +5,16 @@ import SwiftUI
 struct TranscriptView: View {
   let session: HostSession
   let context: ThreadContext
+  /// Each new number brings the end into sight.
+  let toEnd: Int
   let openOriginal: (String) -> Void
 
   var body: some View {
     let state = context.store.state
     let rows = TranscriptRow.make(state)
-    EndScroll(rows: state.entries.count, isRunning: state.turn != nil, isGrowing: rows.last?.isLive ?? false) {
+    EndScroll(
+      rows: state.entries.count, isRunning: state.turn != nil, isGrowing: rows.last?.isLive ?? false, toEnd: toEnd
+    ) {
       if let fork = state.conversation?.forkOf { ForkLine(fork: fork, open: openOriginal) }
       if state.transcriptError != nil {
         ProblemLine(text: "Some messages could not be read", tone: .warning).padding(.top, 12)

@@ -1,0 +1,23 @@
+.flat {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.body {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.body > :last-child {
+  margin-top: var(--space-2);
+}

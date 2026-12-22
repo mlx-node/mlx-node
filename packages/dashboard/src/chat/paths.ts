@@ -84,6 +84,8 @@ export interface ChatPaths {
   gmailBroker: string;
   /** Gmail: what became of the drafts of a conversation and its forks (`gmail-account/drafts.ts`), mode 0600. */
   gmailDrafts: string;
+  /** The generated UI's view state of each conversation (`ui/store.ts`): values, sent marks, pass results, mode 0600. */
+  uiState: string;
   /** The 0700 folder of the local socket `mlx_browser` asks for its calls (`browser-host/broker.ts`). */
   browserBroker: string;
   /** Sidecar JPEG screenshots for `use_tool` browser screenshot calls (`browser-shots.ts`), mode 0700/0600. */
@@ -135,6 +137,7 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     gmail: join(root, 'gmail.json'),
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
+    uiState: join(root, 'ui-state'),
     browserBroker: join(root, 'browser'),
     browserShots: join(root, 'browser-shots'),
     onePassword: join(root, 'onepassword.json'),

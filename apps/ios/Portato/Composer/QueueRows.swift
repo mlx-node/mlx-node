@@ -72,7 +72,9 @@ struct QueueRows: View {
 
   private func sendNow(_ item: QueuedMessage) -> some View {
     let off =
-      !item.files.isEmpty
+      item.isView
+      ? "A view action runs as its own turn."
+      : !item.files.isEmpty
       ? "A message with files or folders runs as its own turn."
       : Slash.typed(item.text) != nil || item.text.hasPrefix("/")
         ? "A command runs as its own turn." : isAnswering ? nil : "Wait until the answer has started."

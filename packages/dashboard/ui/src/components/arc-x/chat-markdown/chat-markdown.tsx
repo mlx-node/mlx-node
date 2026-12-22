@@ -14,9 +14,12 @@ import { ChatMarkdownParser, RendererKeep } from '../../../lib/chat-markdown-par
 import { cn } from '../../../lib/cn';
 import { visibleText, type LinkRule } from '../../../lib/link-rule';
 import { paceHoldMs } from '../../../lib/markstream-config';
+import type { UiEntryState, UiFenceState } from '../../../lib/ui-store';
+import { alignFences } from '../gen-ui/align';
+import type { UiAct } from '../gen-ui/gen-ui-block';
 import { useRichMotion } from '../motion/use-entrance';
 import styles from './chat-markdown.module.css';
-import { ChatMdContext, NODES, type ChatMd } from './md-nodes';
+import { ChatMdContext, MD_ROOT, NODES, UiFencesContext, type ChatMd, type UiFences } from './md-nodes';
 
 export type { LinkRule } from '../../../lib/link-rule';
 
@@ -38,7 +41,24 @@ export interface ChatMarkdownProps {
   onCite?: (n: number) => void;
   /** 'alt': an image is drawn as its alt text, with no link. Default 'link': "Image: alt" as a link. */
   images?: 'link' | 'alt';
+  /** The generated UI of this answer: its `ui` fences draw as views. Without it every fence is code. */
+  ui?: UiEntryState;
+  /** The answer's entry index, which the views' events and routes name. */
+  uiEntry?: number;
+  uiAct?: UiAct;
   className?: string;
+}
+
+const NO_FENCES: ReadonlyMap<number, UiFenceState> = new Map();
+
+/** The same map while the same blocks draw the same fences, so a new chunk of text redraws no view. */
+function useStableFences(next: ReadonlyMap<number, UiFenceState>): ReadonlyMap<number, UiFenceState> {
+  const kept = useRef(next);
+  const previous = kept.current;
+  let same = previous.size === next.size;
+  if (same) for (const [at, fence] of next) if (previous.get(at) !== fence) same = false;
+  if (!same) kept.current = next;
+  return same ? previous : next;
 }
 
 /** The text the renderer was last handed, and until when the next streaming text waits. */
@@ -100,12 +120,26 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
   );
   const nodes = useMemo(() => parser.parse(content, !streaming), [parser, content, streaming]);
   const parseOptions = useMemo(() => keep.optionsFor(nodes), [keep, nodes]);
+  const ui = props.ui;
+  const aligned = useMemo(() => (ui === undefined ? NO_FENCES : alignFences(nodes, ui.fences)), [nodes, ui]);
+  const fences = useStableFences(aligned);
+  const markdownLinks = chat.links;
+  const views = useMemo<UiFences>(
+    () => ({
+      fences,
+      entry: props.uiEntry ?? -1,
+      act: props.uiAct,
+      markdown: (text) => <ChatMarkdown text={text} links={markdownLinks} />,
+    }),
+    [fences, props.uiEntry, props.uiAct, markdownLinks],
+  );
   useLayoutEffect(() => keep.committed(nodes, parseOptions), [keep, nodes, parseOptions]);
   // The same element while the text is held, so the renderer does not render again.
   const body = useMemo(
     () => (
       <NodeRenderer
         key={cites ? 'cites' : 'plain'}
+        indexKey={MD_ROOT}
         nodes={nodes}
         final={!streaming}
         customId={CUSTOM_ID}
@@ -127,7 +161,9 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
   );
   return (
     <div className={cn(styles.root, props.className)}>
-      <ChatMdContext.Provider value={chat}>{body}</ChatMdContext.Provider>
+      <ChatMdContext.Provider value={chat}>
+        <UiFencesContext.Provider value={views}>{body}</UiFencesContext.Provider>
+      </ChatMdContext.Provider>
     </div>
   );
 }

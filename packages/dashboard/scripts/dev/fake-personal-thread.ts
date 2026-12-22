@@ -336,6 +336,7 @@ function scriptOf(text: string, about: string | null, deps: ThreadDeps, sessionI
     };
   }
   if (has('fail')) return { steps: [], answer: '', fails: true };
+  if (has('genui')) return { steps: [], answer: VIEW_ANSWER };
   const draft = has('rather') ? store.jobs().findLast((row) => row.state === 'draft') : undefined;
   if (draft !== undefined && draft.kind !== 'reminder') {
     const { id, kind } = draft;
@@ -468,6 +469,21 @@ function scriptOf(text: string, about: string | null, deps: ThreadDeps, sessionI
         : `About "${about}": I took your answer over. You find it at the job, and the next run knows it.`,
   };
 }
+
+/** What a model can write in Personal too. Chat draws a view of it, Personal shows the code. */
+const VIEW_ANSWER = [
+  'The two cards in numbers:',
+  '```ui',
+  '<Card title="Graphics cards">',
+  '  <KeyValue>',
+  '    <Item label="Aurora 70">899 €</Item>',
+  '    <Item label="Aurora 80">1,199 €</Item>',
+  '  </KeyValue>',
+  '  <Button send="Watch the price of the Aurora 70">Watch the price</Button>',
+  '</Card>',
+  '```',
+  'The smaller one is back at its list price.',
+].join('\n');
 
 function titleOf(text: string): string {
   const line = text.split('\n')[0]!.trim();

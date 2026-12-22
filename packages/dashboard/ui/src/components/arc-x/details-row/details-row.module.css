@@ -1,0 +1,81 @@
+/* The rule under the part lies on the 1 px after it, where the next row has its own rule: two rows share one. */
+.root {
+  position: relative;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+}
+
+.root::after {
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 1px;
+  background: var(--border);
+  content: '';
+}
+
+.row {
+  box-sizing: border-box;
+  display: flex;
+  width: 100%;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  border: 0;
+  border-radius: var(--radius-chip);
+  padding: var(--space-2) 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+  text-align: start;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mark {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.root[data-state='open'] > .row > .mark {
+  color: var(--foreground);
+}
+
+/* Only up and down: the ring of a control at the side stays whole. */
+.panel {
+  min-width: 0;
+  overflow-y: clip;
+}
+
+.inside {
+  padding: var(--space-1) 0 var(--space-4);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:hover {
+    color: var(--text-secondary);
+  }
+  .row:hover > .mark {
+    color: var(--foreground);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row,
+  .mark {
+    transition: none;
+  }
+}

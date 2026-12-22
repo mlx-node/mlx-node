@@ -38,10 +38,9 @@ struct HostClient: Sendable {
     do {
       let wire = try await dialer.open(
         reached.route, webSocket: WebSocketLink.options(headers: headers, maxMessage: Self.maxMessage))
-      Task { [dialer] in
-        if case .success(let ping) = await ping.value { await dialer.learned(ping) }
-        http.close()
-      }
+      // The streams ask for views by what this ping says, so it must land before they open.
+      if case .success(let ping) = await ping.value { await dialer.learned(ping) }
+      http.close()
       return (WebSocketLink(wire: wire, content: .text), reached.route.path)
     } catch {
       defer { http.close() }

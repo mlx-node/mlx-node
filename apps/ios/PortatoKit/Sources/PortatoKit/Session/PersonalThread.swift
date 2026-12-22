@@ -59,7 +59,7 @@ public final class PersonalThread {
   private func store(_ session: String) -> ThreadStore? {
     if let store = stores[session] { return store }
     guard let channel else { return nil }
-    let store = ThreadStore(id: session, channel: channel)
+    let store = ThreadStore(id: session, channel: channel, hasViews: false)
     stores[session] = store
     return store
   }

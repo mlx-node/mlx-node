@@ -136,6 +136,19 @@ export function barPath(x: number, top: number, width: number, bottom: number, r
   );
 }
 
+/** `barPath` for a value under zero: from the zero line at `top` down to `bottom`, with the radius on its low end. */
+export function dropPath(x: number, top: number, width: number, bottom: number, radius: number): string {
+  const height = Math.max(0, bottom - top);
+  const r = Math.max(0, Math.min(radius, width / 2, height));
+  return (
+    `M${n(x)} ${n(top)}V${n(bottom - r)}` +
+    `Q${n(x)} ${n(bottom)} ${n(x + r)} ${n(bottom)}` +
+    `H${n(x + width - r)}` +
+    `Q${n(x + width)} ${n(bottom)} ${n(x + width)} ${n(bottom - r)}` +
+    `V${n(top)}Z`
+  );
+}
+
 /** One interval of a stacked step chart: flat from `x0` to `x1`, one value per band, bottom band first. */
 export interface StackStep {
   x0: number;

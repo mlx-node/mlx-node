@@ -73,6 +73,8 @@ export const FILE_NOTE_MARKER = 'Portato file note 1';
 export const MODEL_NOTE_MARKER = 'Portato model note 1';
 /** The first line of the block a message to Personal carries last; a text file that starts with it is refused. */
 export const NOW_NOTE_MARKER = 'Portato now note 1';
+/** The first line of the note a prompt carries for a view event; a text file that starts with it is refused. */
+export const UI_NOTE_MARKER = 'Portato ui event 1';
 /** Characters of an attached folder's or file's path at most. */
 export const FOLDER_PATH_MAX_CHARS = 4_096;
 /** Pages the PDF tool gives one reader agent. */
@@ -749,6 +751,12 @@ export function isFolderNoteText(text: string): boolean {
 export function isModelNoteText(text: string): boolean {
   const end = text.indexOf('\n');
   return lineAt([end === -1 ? text : text.slice(0, end)], 0) === MODEL_NOTE_MARKER;
+}
+
+/** Whether the first line of `text` is a ui note's first line. */
+export function isUiNoteText(text: string): boolean {
+  const end = text.indexOf('\n');
+  return lineAt([end === -1 ? text : text.slice(0, end)], 0) === UI_NOTE_MARKER;
 }
 
 /** Whether the first line of `text` is the first line of the now block. */

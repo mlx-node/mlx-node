@@ -64,7 +64,8 @@ describe('a held worker call', () => {
       modelsDir: join(dir, 'models'),
       supervisorPath: join(dir, 'supervisor.json'),
       workerUrl: HELD,
-      shutdownTimeoutMs: 100,
+      // Also the time a healthy new thread has to answer the close, so it is not the 100 ms of the tests below.
+      shutdownTimeoutMs: 2_000,
       workerRequestTimeoutMs: 200,
       onLifecycle: (event) => seen.push(event),
     });
@@ -146,7 +147,7 @@ describe('a held worker call while a Work turn runs', () => {
       modelsDir: join(dir, 'models'),
       supervisorPath: join(dir, 'supervisor.json'),
       workerUrl: HELD,
-      shutdownTimeoutMs: 100,
+      shutdownTimeoutMs: 2_000,
       workerRequestTimeoutMs: 200,
       onLifecycle: (event) => seen.push(event),
     });

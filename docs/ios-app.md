@@ -136,6 +136,8 @@ Sidebar (drag right, or the menu button)     Page
 | "+" and `/` in the message box            | Photo, video (Work), file, folder (Work), web search, Gmail, plan, the host's commands       |
 | Below the box of a new Work conversation  | The folder, or no folder, and the git branch of the folder                                   |
 | Long press on a row in the sidebar        | Rename, Delete                                                                               |
+| Long press on a page in the sidebar       | Remove from this iPhone                                                                      |
+| Long press on a view in an answer         | Open as a page, and the menu of the answer                                                   |
 | The permission sheet                      | The "never allow" rules                                                                      |
 | An email draft                            | Edit, Send, Discard                                                                          |
 | Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
@@ -225,12 +227,15 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   the file of the last export.
 - An answer that comes after a delete, a new start or a change of the search counts for nothing (`round` and `filter` in
   the stores), so it brings nothing back.
-- A card counts as read after one second on the screen, not under a sheet or the sidebar, and not after two minutes in
-  which nobody touched the phone (`Presence`). VoiceOver and Switch Control count as somebody.
+- A card counts as read after one second on the screen, not under a sheet, the sidebar or a kept page, and not after two
+  minutes in which nobody touched the phone (`Presence`). VoiceOver and Switch Control count as somebody.
 - VoiceOver says a card that comes while the page is open. The hand feels it at the end of the thread, where no
   notification shows.
 - The computer sends no end of an answer to a phone that reads the stream of the live part. So the page ends the stream
   while Today covers the thread.
+- Personal draws no views: a button of a view speaks as the person, and here only the person's own words count. So its
+  stream does not ask for views (`ThreadStore.hasViews`), its rows have no `UiAct`, and a `ui` fence is a code block that
+  Copy keeps.
 - The computer can have trouble with the data of Personal. The page then says it, and Turn off still works.
 - `GET /api/personal/state` answers 404 on an older computer, and the page says to update Portato there.
 - What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines without
@@ -456,7 +461,7 @@ Run the package tests in the simulator too after a change in `Remote/`. Network.
 does not keep `requiredLocalEndpoint`, and a listener with `acceptLocalOnly` refuses every connection.
 
 ```bash
-(cd apps/ios/PortatoKit && xcodebuild test -scheme PortatoKit \
+(cd apps/ios/PortatoKit && xcodebuild test -scheme PortatoKit-Package \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' -derivedDataPath ../build)
 ```
 
@@ -541,7 +546,9 @@ iOS Simulator reaches it at `127.0.0.1`. Useful flags: `--scope inference` (a ph
 `--relay` and `--relay-only`. While it runs, it takes commands such as `off`, `control`, `devices`, `forget` and `drop` to try a lost link.
 
 Some words in a prompt start a scripted scene: `run`, `edit`, `plan`, `question`, `mcp`, `slow`, `long`, `diff`,
-`background`, `agentview`, `twoagents`, `picture`, `leftpad`, `/goal <text>`. `packages/dashboard/scripts/dev-dashboard.ts` lists them all.
+`background`, `agentview`, `twoagents`, `picture`, `leftpad`, `genui`, `genui-broken`, `/goal <text>`.
+`packages/dashboard/scripts/dev-dashboard.ts` lists them all. `genui` and `genui-broken` also work in the demo, where
+they play an answer with views that the engine recorded.
 The host has no Gmail, so only `-demoScreen chat-mail` shows the email draft.
 
 The live tests pair with such a host by themselves:
@@ -589,8 +596,10 @@ The pictures of this host are fake, and `MLX_DEV_IMAGES` picks what the Images p
 
 Debug builds also have fixed screens without any host: start the app with `-demo`, and with `-demoScreen <name>` for one
 screen, such as `work-queue`, `chat-code`, `images-setup` or `pair-codes` (`Portato/Debug/Demo.swift`). `work-upload` has one
-finished upload and one that runs, and `chat-upload` has a video that only Work can open. They look like a real paired
-computer. They are not the demo that people open with "Try the demo".
+finished upload and one that runs, and `chat-upload` has a video that only Work can open. `chat-ui` shows answers with
+views, settled; `chat-ui-live` plays one while it streams; `chat-ui-broken` has views that did not draw. `sidebar-offline` opens the
+sidebar with kept pages while the computer does not answer. They look like
+a real paired computer. They are not the demo that people open with "Try the demo".
 
 Personal has these screens:
 
@@ -602,3 +611,8 @@ Personal has these screens:
 | `personal-draft`, `personal-unset`, `personal-paused`                     | A change that waits, "Nothing was set", the pause            |
 | `personal-today`, `personal-messages`, `personal-jobs`, `personal-memory` | The sheet and its lists                                      |
 | `personal-job`, `personal-editor`                                         | One monitor with its last runs, the editor of a new reminder |
+
+The views come from the engine's recordings in `crates/mlx-genui/fixtures`. After they change, run
+`oxnode packages/dashboard/scripts/dev/ui-fixtures.ts`: it writes the event lists of
+`PortatoKit/Sources/PortatoKit/Demo/Fixtures/ui-*.json`, and `packages/dashboard/__test__/genui-fixtures.test.ts`
+fails while the two differ.

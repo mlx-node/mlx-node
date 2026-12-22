@@ -661,6 +661,8 @@ export interface FakeServiceOptions {
   webServer?: ChatServiceOptions['webServer'];
   /** Added to the environment the agents start from. */
   env?: Record<string, string>;
+  /** The generated UI engine's loader (default: none, so views draw as code). */
+  genui?: ChatServiceOptions['genui'];
 }
 
 export interface FakeService {
@@ -780,6 +782,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
             browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
           }),
       ...(options.logins === undefined ? {} : { logins: options.logins }),
+      ...(options.genui === undefined ? {} : { genui: options.genui }),
     });
     if (options.personal !== undefined) service.attachPersonal(options.personal);
     return service;

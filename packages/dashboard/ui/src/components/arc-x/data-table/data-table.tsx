@@ -78,6 +78,15 @@ export interface DataTableProps<T> {
   virtualizeAbove?: number;
   /** "Showing the newest 500 of 1,204 …" */
   footer?: ReactNode;
+  /**
+   * 'content': columns as wide as their cells and the table scrolls sideways, so no cell is cut. Default 'fit': the
+   * table fits its box.
+   */
+  layout?: 'fit' | 'content';
+  /** Rows that arrive anywhere enter, not only the ones put on top: a list that grows at its end. */
+  revealNew?: boolean;
+  /** The rows of the first draw stand still: the box around the table has its own entrance, or none. */
+  stillFirst?: boolean;
   className?: string;
 }
 
@@ -117,12 +126,27 @@ interface Entrance {
   reveal: ReadonlyMap<string, number>;
 }
 
-function nextEntrance(previous: Entrance, rows: readonly unknown[], keys: readonly string[], ready: boolean): Entrance {
+function nextEntrance(
+  previous: Entrance,
+  rows: readonly unknown[],
+  keys: readonly string[],
+  ready: boolean,
+  anywhere: boolean,
+  stillFirst: boolean,
+): Entrance {
   if (!ready || keys.length === 0) return { ...previous, rows, ready };
   const reveal = new Map(previous.reveal);
   if (previous.seen.size === 0) {
-    for (let i = 0; i < keys.length && i < RICH_ROWS; i += 1)
-      reveal.set(keys[i], Math.min(i, motionX.reveal.maxSteps - 1));
+    if (!stillFirst)
+      for (let i = 0; i < keys.length && i < RICH_ROWS; i += 1)
+        reveal.set(keys[i], Math.min(i, motionX.reveal.maxSteps - 1));
+  } else if (anywhere) {
+    let step = 0;
+    for (const key of keys) {
+      if (previous.seen.has(key)) continue;
+      reveal.set(key, Math.min(step, motionX.reveal.maxSteps - 1));
+      step += 1;
+    }
   } else {
     for (let i = 0; i < keys.length && !previous.seen.has(keys[i]); i += 1) {
       reveal.set(keys[i], Math.min(i, motionX.reveal.maxSteps - 1));
@@ -245,7 +269,9 @@ export function DataTable<T>(props: DataTableProps<T>): ReactElement {
   const [entrance, setEntrance] = useState<Entrance>({ rows: null, ready: false, seen: new Set(), reveal: new Map() });
   const entranceReady = showRows && rich;
   if (entrance.rows !== props.rows || entrance.ready !== entranceReady) {
-    setEntrance(nextEntrance(entrance, props.rows, keys, entranceReady));
+    setEntrance(
+      nextEntrance(entrance, props.rows, keys, entranceReady, props.revealNew === true, props.stillFirst === true),
+    );
   }
 
   // The active row is a record, not a position: a refetch that prepends or re-sorts rows must not move the tab stop.
@@ -548,61 +574,68 @@ export function DataTable<T>(props: DataTableProps<T>): ReactElement {
     body = rendered;
   }
 
+  const table = (
+    <table
+      className={styles.table}
+      data-density={density}
+      aria-busy={loading ? true : undefined}
+      aria-rowcount={windowed ? rows.length + 1 : undefined}
+    >
+      <caption className={styles.caption}>{props.caption}</caption>
+      <colgroup>
+        {columns.map((column, index) => (
+          <col key={column.id} style={index === free ? undefined : columnStyle(column)} />
+        ))}
+      </colgroup>
+      <thead>
+        <tr aria-rowindex={windowed ? 1 : undefined}>
+          {columns.map((column) => {
+            const sorted = sort !== undefined && sort.id === column.id;
+            const ariaSort = sorted ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined;
+            return (
+              <th
+                key={column.id}
+                scope="col"
+                className={styles.head}
+                data-align={column.align ?? 'start'}
+                aria-sort={ariaSort}
+                title={column.headerTitle}
+              >
+                {column.sortValue !== undefined ? (
+                  <button
+                    type="button"
+                    className={styles.sortButton}
+                    data-sorted={sorted ? sort.direction : undefined}
+                    onClick={() => toggleSort(column)}
+                  >
+                    <span>{column.header}</span>
+                    <ArrowUp className={styles.arrow} size={12} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
+                ) : (
+                  column.header
+                )}
+              </th>
+            );
+          })}
+        </tr>
+      </thead>
+      <tbody ref={tbodyRef} className={styles.body} onKeyDown={onBodyKeyDown}>
+        {body}
+      </tbody>
+    </table>
+  );
   const tableContent = (
     <>
-      <table
-        className={styles.table}
-        data-density={density}
-        aria-busy={loading ? true : undefined}
-        aria-rowcount={windowed ? rows.length + 1 : undefined}
-      >
-        <caption className={styles.caption}>{props.caption}</caption>
-        <colgroup>
-          {columns.map((column, index) => (
-            <col key={column.id} style={index === free ? undefined : columnStyle(column)} />
-          ))}
-        </colgroup>
-        <thead>
-          <tr aria-rowindex={windowed ? 1 : undefined}>
-            {columns.map((column) => {
-              const sorted = sort !== undefined && sort.id === column.id;
-              const ariaSort = sorted ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined;
-              return (
-                <th
-                  key={column.id}
-                  scope="col"
-                  className={styles.head}
-                  data-align={column.align ?? 'start'}
-                  aria-sort={ariaSort}
-                  title={column.headerTitle}
-                >
-                  {column.sortValue !== undefined ? (
-                    <button
-                      type="button"
-                      className={styles.sortButton}
-                      data-sorted={sorted ? sort.direction : undefined}
-                      onClick={() => toggleSort(column)}
-                    >
-                      <span>{column.header}</span>
-                      <ArrowUp className={styles.arrow} size={12} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-                  ) : (
-                    column.header
-                  )}
-                </th>
-              );
-            })}
-          </tr>
-        </thead>
-        <tbody ref={tbodyRef} className={styles.body} onKeyDown={onBodyKeyDown}>
-          {body}
-        </tbody>
-      </table>
+      {props.layout === 'content' ? <div className={styles.scroll}>{table}</div> : table}
       {props.footer !== undefined ? <div className={styles.footer}>{props.footer}</div> : null}
     </>
   );
   return (
-    <div ref={panelRef} className={props.className === undefined ? styles.root : `${styles.root} ${props.className}`}>
+    <div
+      ref={panelRef}
+      className={props.className === undefined ? styles.root : `${styles.root} ${props.className}`}
+      data-layout={props.layout === 'content' ? 'content' : undefined}
+    >
       {inPanel ? tableContent : <Panel padding="none">{tableContent}</Panel>}
     </div>
   );

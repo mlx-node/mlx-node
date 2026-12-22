@@ -20,7 +20,7 @@
     init(screen: String) {
       self.init()
       self.screen = screen
-      isOffline = screen == "offline"
+      isOffline = screen.hasSuffix("offline")
       isEngineOn = screen != "engine-stopped" && screen != "new-stopped" && screen != "images-stopped"
       if screen.hasPrefix("images-") { images = .init(rawValue: String(screen.dropFirst(7))) ?? .gallery }
       if screen.hasPrefix("personal-") { personal = .init(rawValue: String(screen.dropFirst(9))) ?? .ready }

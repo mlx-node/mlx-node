@@ -100,7 +100,7 @@ public final class HostVault {
       source: ControlChannel.Source(
         open: { () async throws(LinkFailure) in try await client.openControl() },
         openDirect: { await client.openDirect() }, refresh: { await client.refresh() },
-        networkChanged: { await client.dialer.forgetPath() }))
+        networkChanged: { await client.dialer.forgetPath() }, drawsUi: { await client.dialer.drawsUi }))
   }
 
   func client(for host: SavedHost) -> HostClient {

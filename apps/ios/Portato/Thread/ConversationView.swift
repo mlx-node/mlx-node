@@ -13,6 +13,8 @@ struct ConversationView: View {
   @State private var edit = ConversationEdit()
   @State private var sheet: Sheet?
   @State private var isModelOpen = false
+  /// How often a message went out from the page of a view.
+  @State private var pageSends = 0
   @State private var room = CardRoom()
 
   private enum Sheet: Identifiable {
@@ -84,6 +86,7 @@ struct ConversationView: View {
     context.rewind = { rewind(to: $0) }
     context.fork = { fork(at: $0) }
     context.endTurn = { endTurn($0) }
+    context.ui?.goToEnd = { pageSends += 1 }
   }
 
   @ViewBuilder private func page(_ sheet: Sheet) -> some View {
@@ -192,7 +195,9 @@ struct ConversationView: View {
         gone == .deleted ? "This conversation was deleted." : "This conversation does not exist.",
         systemImage: "bubble.left.and.exclamationmark.bubble.right")
     } else if store.state.isLoaded {
-      TranscriptView(session: session, context: context) { navigator.open(.conversation($0), in: mode) }
+      TranscriptView(session: session, context: context, toEnd: pageSends) {
+        navigator.open(.conversation($0), in: mode)
+      }
         // Outside the bar: the blur of a bar grows with the text that scrolls inside a card.
         .safeAreaInset(edge: .bottom, spacing: 0) {
           AskStack(session: session, store: store, room: room.most(isLarge: type.isAccessibilitySize))
@@ -255,7 +260,7 @@ struct ConversationView: View {
     Menu("More", systemImage: "ellipsis") {
       if lastAnswer() != nil {
         Button("Copy last answer", systemImage: "square.on.square") {
-          UIPasteboard.general.string = lastAnswer(withNewest: true)
+          if let text = lastAnswer(withNewest: true, plain: true) { UIPasteboard.general.string = text }
         }
       }
       Section {
@@ -314,11 +319,14 @@ struct ConversationView: View {
     }
   #endif
 
-  private func lastAnswer(withNewest: Bool = false) -> String? {
+  private func lastAnswer(withNewest: Bool = false, plain: Bool = false) -> String? {
     let start = store.state.entries.lastIndex(where: \.startsTurn) ?? 0
     let texts = store.state.entries.enumerated().dropFirst(start).compactMap { index, entry -> String? in
       guard case .assistant(let text) = entry.body, !text.allSatisfy(\.isWhitespace) else { return nil }
-      return withNewest ? store.words(of: index) ?? text : text
+      let words = withNewest ? store.words(of: index) ?? text : text
+      guard plain else { return words }
+      let kept = UiSource.strip(words)
+      return kept.allSatisfy(\.isWhitespace) ? nil : kept
     }
     return texts.isEmpty ? nil : texts.joined(separator: "\n\n")
   }

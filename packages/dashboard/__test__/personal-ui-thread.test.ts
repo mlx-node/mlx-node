@@ -10,6 +10,7 @@ import type { TranscriptEntry, TurnMetric } from '../src/agent-sessions/types.js
 import { headLine } from '../src/chat/personal/result-text.js';
 import type { TranscriptOp, TurnState } from '../src/chat/types.js';
 import type { MessagePoint, PersonalMessage, PersonalRun, ThreadPart, ThreadPartBody } from '../src/personal/types.js';
+import type { ChatScope } from '../src/rpc/protocol.js';
 import type { ApiCall } from '../src/runtime.js';
 import { ROUTINE_FORM } from '../ui/src/components/arc-x/agent-routines/routine-words.js';
 import { THREAD } from '../ui/src/components/personal/thread-strings.js';
@@ -43,6 +44,7 @@ import {
 
 let api: StubbedApi | undefined;
 let calls: ApiCall[] = [];
+let watched: ChatScope[] = [];
 let router: ReturnType<typeof createMemoryRouter>;
 
 const user = (text: string, ts = NOW): TranscriptEntry => ({ kind: 'user', ts, text, promptIndex: null });
@@ -132,6 +134,7 @@ const BASE: ApiStub = {
 
 async function open({ path = '/personal', routes = {}, conversations = {}, state = {} }: World): Promise<HTMLElement> {
   calls = [];
+  watched = [];
   const ids = Object.keys(conversations);
   api = stubApi(
     {
@@ -139,7 +142,7 @@ async function open({ path = '/personal', routes = {}, conversations = {}, state
       '/personal/state': { state: personalState({ conversationId: ids[0] ?? null, ...state }) },
       ...routes,
     },
-    { onCall: (call) => calls.push(call), chat: { conversations } },
+    { onCall: (call) => calls.push(call), onWatch: (scope) => watched.push(scope), chat: { conversations } },
   );
   const children = APP_ROUTES.map(({ path: at, element }) => ({ path: at, element: createElement(element) }));
   router = createMemoryRouter([{ element: createElement(AppShell), children }], { initialEntries: [path] });
@@ -386,6 +389,57 @@ describe('a message on its way', () => {
     await waitFor(() => posts('/personal/prompt').length === 1);
     expect(isIn('And the bins')).toBe(0);
     expect(box()!.value).toBe('');
+  });
+});
+
+describe('an answer with the code of a view', () => {
+  const VIEW = '```ui\n<Card title="Cards">\n  <Button send="Buy the Aurora 70">Buy it</Button>\n</Card>\n```';
+  const ANSWER = `The two cards:\n\n${VIEW}\n\nThe smaller one is cheaper.`;
+  const about = (words: string): TranscriptEntry[] => [user('Which card?'), answer(words)];
+
+  it('shows it as code, in the live part and in an older one, and asks the host for no views', async () => {
+    const old = partOf('s0', NOW - 1_000, { endedAt: NOW - 500 });
+    await open({
+      routes: threadOf(bodyOf(S1, about(ANSWER)), bodyOf(old, about(ANSWER))),
+      conversations: { s1: sync('s1', about(ANSWER)) },
+      path: '/personal',
+    });
+    await shows('The smaller one is cheaper.');
+    // Two short parts: the older one comes with the page.
+    await waitFor(() => parts().length === 2, 4_000);
+    for (const part of document.querySelectorAll('[data-part]')) {
+      expect(part.querySelector('pre')!.textContent).toContain('<Button send="Buy the Aurora 70">Buy it</Button>');
+    }
+    expect(document.querySelector('[data-gen-ui]')).toBeNull();
+    const names = allByRole(document, 'button').map((node) => node.getAttribute('aria-label') ?? node.textContent);
+    for (const name of ['Buy it', CHAT.genui.fix, CHAT.genui.openPage]) expect(names).not.toContain(name);
+    expect(watched.filter(({ scope }) => scope === 'conversation')).toEqual([
+      { scope: 'conversation', conversationId: 's1' },
+    ]);
+  });
+
+  it('is code from its first line, with no place kept for a view, and is copied whole', async () => {
+    const writeText = vi.fn(async () => undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    try {
+      await open({
+        ...ONE(),
+        conversations: { s1: sync('s1', about('The two cards:\n\n```ui\n<Card ti'), { turn: turn('t1') }) },
+      });
+      await waitFor(() => (document.querySelector('[data-part] pre')?.textContent ?? '').includes('<Card ti'));
+      expect(text()).not.toContain(CHAT.genui.building);
+      ops('s1', 1, { op: 'text', index: 1, append: 'tle="Cards"/>\n```\n' });
+      ops('s1', 2, { op: 'push', entry: { kind: 'turn-end', ts: NOW, stopReason: 'end_turn' } });
+      chat('s1', { type: 'turn', seq: 3, turn: null, turnId: 't1' });
+      await waitFor(() => byRole(document, 'button', CHAT.copyAnswer) !== null, 4_000);
+      await press(button(CHAT.copyAnswer));
+      await waitFor(() => writeText.mock.calls.length === 1);
+      expect(writeText).toHaveBeenCalledWith('The two cards:\n\n```ui\n<Card title="Cards"/>\n```');
+    } finally {
+      if (original === undefined) Reflect.deleteProperty(navigator, 'clipboard');
+      else Object.defineProperty(navigator, 'clipboard', original);
+    }
   });
 });
 

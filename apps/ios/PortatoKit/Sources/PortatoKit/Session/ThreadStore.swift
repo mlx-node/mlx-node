@@ -12,6 +12,11 @@ public final class ThreadStore: Identifiable {
   public private(set) var feeds: [String: AgentFeed] = [:]
   /// No event came for three seconds.
   public private(set) var isQuiet = false
+  /// The views of the answers, from a host that builds them.
+  public let ui = UiStore()
+  /// False: the host sends no views, and a `ui` fence stays code. A button of a view speaks as the person, and in
+  /// Personal only the person's own words may set or change something.
+  public let hasViews: Bool
   /// By conversation or child session id.
   private var growth: [String: Growth] = [:]
 
@@ -49,14 +54,15 @@ public final class ThreadStore: Identifiable {
   var isInUse: Bool { followers > 0 || endingEdits > 0 || !openEdits.isEmpty }
   private var base: String { "/api/chat/conversations/\(id)" }
 
-  /// `stored` shows until ``follow()`` has the live state.
-  init(id: String, channel: any HostChannel, stored: ThreadState = ThreadState()) {
+  init(id: String, channel: any HostChannel, hasViews: Bool = true) {
     self.id = id
     self.channel = channel
-    state = stored
+    self.hasViews = hasViews
+    ui.post = { [weak self] (input: UiInput) async throws(RemoteError) in try await self?.uiInput(input) }
   }
 
-  /// The rows of a conversation that nobody follows, as its file has them now.
+  /// The rows of a conversation that nobody follows, as its file has them now. They show until ``follow()`` has the
+  /// live state.
   func show(_ stored: ThreadState) {
     if followers == 0 { state = stored }
   }
@@ -66,11 +72,11 @@ public final class ThreadStore: Identifiable {
     followers += 1
     defer { followers -= 1 }
     while !Task.isCancelled, state.gone == nil {
-      for await event in await channel.stream(.conversation(id)) {
+      for await event in await channel.stream(.conversation(id, views: hasViews)) {
         guard let next = await Self.reduce(newest, event) else { break }
         newest = next
-        if event.type.string == "agent-entries" {
-          // Only the feed below changes.
+        if event.type.string == "agent-entries" || event.type.string == "ops" && event.ops.array.isEmpty {
+          // Only the feed below, or only a view, changes.
         } else if let more = state.entries.growth(to: next.entries, by: event) {
           growth[id] = more
         } else {
@@ -80,6 +86,7 @@ public final class ThreadStore: Identifiable {
         hear()
         switch event.type.string {
         case "sync":
+          ui.reset(event.ui)
           for child in viewers.keys { watch(again: child) }
           let ends = lostEnds
           lostEnds = []
@@ -89,6 +96,7 @@ public final class ThreadStore: Identifiable {
           for row in next.queue.items where edits.contains(row.id) && !row.isEditing {
             Task { try? await startEdit(row.id) }
           }
+        case "ops", "runs": ui.apply(event.ui.array)
         case "agent-entries":
           if let child = event.childId.string, event.window.string == windows[child] {
             changeFeed(child, by: event) { $0.receive(event) }
@@ -167,15 +175,42 @@ public final class ThreadStore: Identifiable {
   public enum WhenBusy: String, Sendable { case queue, now }
 
   /// `whenBusy` is for a conversation that answers now: the message waits its turn, or it goes into the answer (Work).
+  /// `uiEvent` names the view part that sent the message.
   public func send(
-    _ text: String, attachments: [Attachment] = [], whenBusy: WhenBusy? = nil, plan: Bool? = nil
+    _ text: String, attachments: [Attachment] = [], whenBusy: WhenBusy? = nil, plan: Bool? = nil,
+    uiEvent: UiEvent? = nil
   ) async throws(RemoteError) {
     var body: [String: JSON] = ["text": .string(text)]
     if let whenBusy { body["whenBusy"] = .string(whenBusy.rawValue) }
     if let plan { body["plan"] = .bool(plan) }
     if !attachments.isEmpty { body["attachments"] = .array(attachments.map(\.json)) }
+    if let uiEvent { body["uiEvent"] = uiEvent.json }
     remember(Sent(text: text, attachments: attachments, plan: plan))
     _ = try await channel.call("POST", base + "/prompt", .object(body))
+  }
+
+  /// A `Button`, an `Option` or Fix. It goes once the host has every value that this phone set in that view, with the
+  /// message the host drew from them; not at all when the host refused one or the view no longer offers the press.
+  public func sendUi(_ text: String, _ event: UiEvent, plan: Bool? = nil) async throws(RemoteError) {
+    guard let event = await ui.settle(event) else { return }
+    let text = event.kind == .send ? ui.message(event) ?? text : text
+    try await send(text, whenBusy: state.isBusy ? .queue : nil, plan: plan, uiEvent: event)
+  }
+
+  /// A new value of a bound control. ``UiStore/input(_:name:value:)`` sends it.
+  public func uiInput(_ input: UiInput) async throws(RemoteError) {
+    _ = try await channel.call("POST", base + "/ui/input", input.json)
+  }
+
+  /// Builds the view of a `ui-request` fence again.
+  public func uiPass(_ fence: UiFenceRef) async throws(RemoteError) {
+    do throws(RemoteError) {
+      _ = try await channel.call("POST", base + "/ui/pass", fence.json)
+      ui.clearProblem(fence)
+    } catch {
+      ui.fail(fence, error)
+      throw error
+    }
   }
 
   public func stop() async throws(RemoteError) { _ = try await channel.call("POST", base + "/cancel", nil) }

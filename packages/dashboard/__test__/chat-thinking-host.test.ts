@@ -9,7 +9,8 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { endpointModel, fakeHost, type FakeHost, type FakeHostOptions, type Json } from './helpers/chat-fake.js';
+import { spawnAgent, type SpawnAgent } from '../src/chat/acp/process.js';
+import { endpointModel, fakeHost, until, type FakeHost, type FakeHostOptions, type Json } from './helpers/chat-fake.js';
 
 const MODEL = 'qwen3.5-4b';
 /** A model whose engine row lists no levels. */
@@ -68,6 +69,25 @@ const sets = (fake: FakeHost): Json[] =>
     .sent()
     .filter((m) => m.method === 'session/set_config_option')
     .map((m) => m.params as Json);
+
+// The tap reads each chunk in the same `data` emit as the host's reader, so a reply it holds is one the host has read.
+const tapStdout =
+  (chunks: Buffer[]): SpawnAgent =>
+  (command) => {
+    const child = spawnAgent(command);
+    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+    return child;
+  };
+
+const replied = (chunks: Buffer[], id: unknown): boolean =>
+  Buffer.concat(chunks)
+    .toString('utf8')
+    .split('\n')
+    .slice(0, -1)
+    .some((line) => {
+      const message = JSON.parse(line) as Json;
+      return message.id === id && 'result' in message;
+    });
 
 describe('Thinking level on the host', () => {
   it('lists the levels of each model as the agent lists them', async () => {
@@ -182,6 +202,7 @@ describe('Thinking level on the host', () => {
   }, 20_000);
 
   it('a set past its soft deadline gives the notice, the answer goes on, and the late OK records the level', async () => {
+    const stdout: Buffer[] = [];
     await withHost(
       async (fake) => {
         const cwd = fake.project;
@@ -192,13 +213,15 @@ describe('Thinking level on the host', () => {
         expect(fake.host.modeState().state).toBe('ready');
         expect(fake.events.cleared).toEqual([]);
         // The late reply lands: the next answer needs no call, and runs at the level, so the notice goes.
-        await new Promise((resolve) => setTimeout(resolve, 700));
+        const setId = fake.sent().find((m) => m.method === 'session/set_config_option')!.id;
+        await until(() => replied(stdout, setId), 10_000);
         expect((await fake.host.startTurn(id, 'two', low).done).outcome).toBe('completed');
         expect(sets(fake)).toHaveLength(1);
         expect(fake.events.cleared).toEqual([{ sessionId: id, code: 'thinking-not-set' }]);
       },
       {
         timings: { effortSetMs: 100 },
+        spawn: tapStdout(stdout),
         also: (scenario) => (scenario.faults = { delayMs: { 'session/set_config_option': 500 } }),
       },
     );

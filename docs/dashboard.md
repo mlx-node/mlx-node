@@ -11,8 +11,10 @@ the runtime over a MessagePort. That deletes a whole class of exposure rather th
 guarding it — there is no port to bind, nothing to firewall, and no `--host` that can
 put an unauthenticated control panel API on a LAN.
 
-The dashboard still never links the native addon (no Metal init, instant start), and
-all data still comes from disk under `~/.mlx-node`.
+The dashboard still never links the native addon `@mlx-node/core` (no Metal init, instant start). On first use it
+loads the small `@mlx-node/genui` addon (no Metal), which turns ` ```ui ` fences into views
+([intelligent-ui.md](intelligent-ui.md)), as it loads `@napi-rs/keyring` for secrets. All data still comes from disk
+under `~/.mlx-node`.
 
 [Portato](../packages/desktop/README.md) downloads app updates in the
 background. Use **Restart to Update…** from the tray when ready, or **Check for Updates…**
@@ -23,7 +25,7 @@ to check manually. On DGX Spark (Linux arm64) the app only tells you about a new
 ## Where it runs
 
 ```
-CONTROL PANEL  utilityProcess               no native addon
+CONTROL PANEL  utilityProcess               no @mlx-node/core
   createDashboardRuntime()
     main thread   DownloadManager + the RPC transport      async only
                   ChatService: one mlx-agent per mode (ACP over stdio)
@@ -2494,7 +2496,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   follows it while it grows, also when the message box gets taller. Only the user lets go of it, by wheel, key, touch or
   scrollbar, however slowly; coming back down to the end follows again. A held scrollbar is never moved. A place that
   moved because the page around it changed its size is no scroll of the user. "Jump to latest" says "new messages" for
-  a new last message, an answer that streams or a card that asks, not for an older part or a report that opened.
+  a new last message, an answer that streams, a view that comes after its answer or a card that asks, not for an older
+  part or a report that opened. While something the user opened in the thread (a tab or a Details of a view) gets its
+  height, the place is kept; the end is followed again when it is still near.
 - The actions of a user message (copy, and the menu in Chat and Work) stand left of its bubble at the last line, on hover
   and focus, so the answer follows the bubble without an empty line.
 - Wait line: while a turn runs and nothing moves on screen, the end of the thread shows one status line beside a 20 px
@@ -4137,7 +4141,8 @@ routes, the prompts and the limits. Here is only how it sits in the Control Pane
   providers, the folder rules of Work, the live watcher (models in memory, lanes, memory pressure), the Images queue and
   the port to MAIN. It opens after the start of the runtime. A failure of Personal leaves the rest of the app at work
   and logs the name of the step, never a text.
-- It gives way to the user. A turn in any mode, a picture and typing in any message box go before a run in the background.
+- It gives way to the user. A turn in any mode, a view being built for an answer, a picture and typing in any message box
+  go before a run in the background.
 - At quit Personal stops first (at most 3 s), then the Chat service, so a run that the quit cuts waits for the next start.
 - Its sessions are in no list. `/api/chat/conversations/:id…` answers 409 `personal-session` for all but the stream,
   Stop, the queue and the cards of the live one, and so do rename, delete and export of `/api/sessions/:id`. The database
@@ -4146,6 +4151,8 @@ routes, the prompts and the limits. Here is only how it sits in the Control Pane
   without tools and only with an engine on this computer: the memory writer, the nightly tidy of doubles and the hand-over
   note of the thread. They carry the model name `portato-personal` and go to a chat model that is in memory; only the
   tidy, at night with nobody there, may load one. They end when the user types.
+  Chat's UI pass, which builds a view of an answer on the conversation's own model ([intelligent-ui.md](intelligent-ui.md),
+  section 14), and the model check of Export for debug are the other two callers.
 
 ## Images
 

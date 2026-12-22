@@ -36,6 +36,7 @@ import type {
 import { getConnectionGeneration, getTransportUp, subscribeConnection } from './connection';
 import type { PersonalState } from './personal/types';
 import type { TranscriptEntry, TurnMetric } from './types';
+import { applyUiOps, type UiEntries, uiFromSnapshot } from './ui-store';
 
 export interface ConversationState {
   seq: number;
@@ -96,6 +97,8 @@ export interface ConversationState {
   queue: QueueState;
   /** Work: the agent's commands the loaded session may send; null while it holds no list (`sync`, `commands`). */
   commands: CommandView[] | null;
+  /** The generated UI's trees by entry; empty from a host that sends none. */
+  ui: UiEntries;
 }
 
 /** A conversation with nothing queued and nothing held. */
@@ -282,6 +285,7 @@ export function applyConversationEvent(
       live: event.live,
       queue: event.queue ?? NO_QUEUE,
       commands: event.commands ?? null,
+      ui: uiFromSnapshot(event.ui),
     };
   }
   if (state === null || event.seq !== state.seq + 1) return 'resync';
@@ -289,6 +293,7 @@ export function applyConversationEvent(
   switch (event.type) {
     case 'ops':
       applyOps(next, event.ops);
+      next.ui = applyUiOps(state.ui, event.ui);
       return next;
     case 'notice':
       next.notices = [...state.notices, event.notice];
@@ -351,6 +356,7 @@ export function applyConversationEvent(
       return next;
     case 'runs':
       if (event.ops !== undefined) applyOps(next, event.ops);
+      next.ui = applyUiOps(state.ui, event.ui);
       next.runs = [...event.runs];
       return next;
     case 'activity':
@@ -389,9 +395,9 @@ export interface ConversationStore extends ChatStore<ConversationSnapshot> {
 
 /**
  * One conversation's stream behind `useSyncExternalStore`. Open while it has readers, the window is visible and the
- * transport is up; re-opened after a reconnect and after a `seq` gap.
+ * transport is up; re-opened after a reconnect and after a `seq` gap. `views` false: it asks for no generated UI.
  */
-export function createConversationStore(conversationId: string): ConversationStore {
+export function createConversationStore(conversationId: string, options?: { views?: boolean }): ConversationStore {
   let snapshot: ConversationSnapshot = { state: null, gone: null };
   const listeners = new Set<() => void>();
   const hearers = new Set<(event: ConversationEvent) => void>();
@@ -434,7 +440,7 @@ export function createConversationStore(conversationId: string): ConversationSto
     boundGeneration = generation;
     if (subscription === null && wanted) {
       try {
-        subscription = subscribeConversation(conversationId, onEvent);
+        subscription = subscribeConversation(conversationId, onEvent, options);
       } catch {
         subscription = null;
       }

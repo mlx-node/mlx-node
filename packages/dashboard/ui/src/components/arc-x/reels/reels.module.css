@@ -1,0 +1,111 @@
+/* The drum: rows are laid on a cylinder by the script, in units of --reel-row. The lens, its window and every row share
+   one height and one middle line. The mask lets the far rows fall away. */
+.stage {
+  --reel-row: 36px;
+  position: relative;
+  display: flex;
+  height: calc(var(--reel-row) * 5.6);
+  min-width: 0;
+  isolation: isolate;
+  mask-image: linear-gradient(to bottom, transparent, black 24%, black 76%, transparent);
+  font-size: var(--text-lg);
+  font-variant-numeric: tabular-nums;
+}
+
+.lens,
+.window,
+.focus {
+  position: absolute;
+  top: calc(50% - var(--reel-row) / 2);
+  height: var(--reel-row);
+  pointer-events: none;
+}
+
+.lens {
+  z-index: -1;
+  right: 0;
+  left: 0;
+  border-radius: var(--radius-control);
+  background: var(--row-active);
+}
+
+/* A reel takes its half of the panel, so the wheel turns the one the pointer is over. */
+.reel {
+  /* The ring is on .focus: around the whole reel the mask would fade it. */
+  --focus-outline: transparent;
+  position: relative;
+  min-width: 0;
+  flex: 1 1 0;
+  cursor: grab;
+  touch-action: pan-x;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.reel:active {
+  cursor: grabbing;
+}
+
+.drum,
+.window {
+  right: var(--space-2);
+  left: var(--space-2);
+}
+
+/* Open where the lens is: the window draws those rows, and two weights on each other blur. */
+.drum {
+  --lens-top: calc(50% - var(--reel-row) / 2);
+  --lens-bottom: calc(50% + var(--reel-row) / 2);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  mask-image: linear-gradient(
+    to bottom,
+    black var(--lens-top),
+    transparent var(--lens-top) var(--lens-bottom),
+    black var(--lens-bottom)
+  );
+  pointer-events: none;
+}
+
+.window {
+  overflow: clip;
+}
+
+.focus {
+  right: 0;
+  left: 0;
+  border-radius: var(--radius-control);
+}
+
+.reel:focus-visible > .focus {
+  box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent-strong) 72%, transparent);
+}
+
+.row {
+  position: absolute;
+  top: calc(50% - var(--reel-row) / 2);
+  right: 0;
+  left: 0;
+  height: var(--reel-row);
+  color: var(--text-secondary);
+  line-height: var(--reel-row);
+  white-space: nowrap;
+  will-change: transform, opacity;
+}
+
+/* From the edge they stand on, so rows that get smaller keep a straight edge. */
+.reel[data-align='end'] .row {
+  text-align: right;
+  transform-origin: 100% 50%;
+}
+
+.reel[data-align='start'] .row {
+  text-align: left;
+  transform-origin: 0 50%;
+}
+
+.window > .row {
+  color: var(--foreground);
+  font-weight: 500;
+}

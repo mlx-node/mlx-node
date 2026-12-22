@@ -205,7 +205,7 @@ Personal page                      Today sheet
                                    └──────────────────────────────┘
 ```
 
-- The thread is the same thread, with the same cards and buttons. A proposed routine can be turned on here.
+- The thread is the same thread, with the same cards and buttons. A proposed routine can be turned on here. It asks for no views (`ThreadStore.hasViews`), so a ` ```ui ` fence is a code block here too.
 - **Today** is a sheet with its own navigation: Messages, Routines and monitors (switch, Run now, delete, the last runs), Memory (search, change,
   delete with Undo).
 - One small editor for title, days and time serves a reminder and **Change** on a plan. For anything else **Change** puts the cursor in the message
@@ -277,6 +277,11 @@ A new or changed note alone starts none: the now block carries it. When a part b
 `forgot`: "Ada starts fresh here", with the files that are no longer open. An ended session is read only and closed on the agent.
 
 **The model** is `settings.modelId`, else the model Chat would start on now. The session follows it.
+
+**No views.** Chat draws a ` ```ui ` fence of an answer as a live view ([intelligent-ui.md](intelligent-ui.md)); Personal draws none in this version. A button of a view sends a text as if the user typed it, and here the
+words of the user are the evidence for notes, routines and the gate. And the UI pass is one more call to the model beside the background runs. So the prompts of the thread and of a run say nothing of views, and a
+conversation of the mode `personal` never gets a view feed, a UI pass, a `ui-state` file or a view note, whatever a client asks (`ChatService.uiReady`). The page and the iPhone ask for the stream without `ui: 1`
+and draw the fence as a plain code panel; Copy keeps it.
 
 **The now block.** The system prompt of a session cannot change, so what changes goes with each message: a last `resource` block with the first line `Portato now
 note 1`, built at the moment the message goes to the agent. The transcript hides it, a user's file that starts with this line (in any letter case, also after spaces or hidden characters) is refused, a file with
@@ -385,7 +390,7 @@ reminders come as one notification, each with its own card. When the computer's 
 
 **A run**: one at a time.
 
-1. **May it start?** No turn of the user, no typing in the last 20 seconds, no load, no picture being made, enough memory, power when the setting asks for it. The row says why it waits. After a start of the app nothing
+1. **May it start?** No turn of the user, no typing in the last 20 seconds, no load, no picture being made, no view of an answer being built in Chat or Work, enough memory, power when the setting asks for it. The row says why it waits. After a start of the app nothing
    runs before the provider settings are read, so a job that reads the web does not fail because the app is new.
 2. **Which model?** A chat model in memory is used as it is; a run never swaps it. With none in memory the run loads the model of the settings, else the app's default, and the engine frees it again after its idle
    time. `no-model` means that the computer has none.
@@ -402,7 +407,7 @@ Limits: 12 model steps and 5 minutes; a task 30 steps and 15 minutes. The time t
 runs a day. Tasks, Run now and the brief count against nothing. The third failure in a row pauses the job and says why.
 
 **Cut.** The run stops and waits again in the same slot, without a limit, when the user starts a turn, in Personal, Chat or Work, and the engine has no free lane for it: one lane only, or a model that is not in memory.
-The same when a picture begins, and when a message of the thread needs another agent process, for a model that this one does not know. A run cut by quit, update or crash waits again at the next start, once.
+The same when a picture begins, when Chat or Work begins to build a view of an answer (by the same rule of lanes), and when a message of the thread needs another agent process, for a model that this one does not know. A run cut by quit, update or crash waits again at the next start, once.
 
 **Stop order.** Off, reset and close: the clock stops, asks and the run are stopped and awaited, the agent process closes, keys are revoked, then the store changes. Pause stops the run of a routine, a monitor or a brief. A
 delete stops the job's run. A result for a job that is gone writes nothing. When Personal is on again, one silent message names the single times that passed and the tasks that Off stopped.
@@ -527,6 +532,7 @@ See [notifications.md](notifications.md).
 | Someone else reads the store                  | Files 0600 in the user's home; never in a log; keys are taken out of texts; a paired device cannot delete everything                                                                                                                           |
 | A newer app wrote the store, or it is damaged | It is never overwritten, no agent starts, only `settings.json` is written (Off and the settings work); Personal says so and the rest of the app works. A damaged file can be set aside (`aside`: it gets another name) to start with a new one |
 | The Chat routes reach a Personal session      | They answer 409, see below                                                                                                                                                                                                                     |
+| A view in an answer speaks as the user        | Personal draws no views, and a `uiEvent` is refused                                                                                                                                                                                            |
 
 ### Known limits
 
@@ -595,8 +601,8 @@ moves no number. A new day and another zone move `jobs`: "Tomorrow at 17:00" is 
 - `output` of a run is `{message, report, question}` when the run told no message: it was kept for the brief or for the Activity page. Else it is null.
 - `answer` is safe to send twice. `later` on a message that is `done` changes nothing and answers the message as it is. `later` without `until` is an hour. A time in the past opens it now.
 - `typing` comes from the message boxes of Personal, Chat and Work, at most once in 5 seconds. It is a hint: a turn of the user makes room by itself.
-- **A Personal session on the Chat routes.** The live session takes the conversation stream, `cancel`, `queue/*` and `interactions/:iid` by its id. Every other `/api/chat/conversations/:id…` route answers 409 `personal-session`. The pictures of its messages
-  are read by the Sessions picture routes; rename, delete and export of a session are refused there.
+- **A Personal session on the Chat routes.** The live session takes the conversation stream, `cancel`, `queue/*` and `interactions/:iid` by its id. Every other `/api/chat/conversations/:id…` route answers 409 `personal-session`, `ui/input` and `ui/pass` too, and a stream that asks
+  with `ui: 1` gets no `ui`. `POST /api/personal/prompt` with a `uiEvent` answers 409 `personal-session` too: every other unknown field is ignored. The pictures of its messages are read by the Sessions picture routes; rename, delete and export of a session are refused there.
 
 **Store.** `~/.mlx-node/chat/personal/`: `personal.sqlite` (one owner, WAL, exclusive lock, `secure_delete`, 0600), `settings.json`, `agent/` (the home of the agent), `ledger/`. Kept: said text, messages and the thread's sessions 1 year, runs with their sessions and ended
 jobs 90 days, changes of notes 30 days, forgotten notes with their changes and deleted jobs 24 hours. This works also while Personal is off. When the clock is suddenly more than a day ahead, it waits until the new time has held for an hour. The files of an agent session go with its row. `reset` with `memory` deletes notes, changes, said text and hand-over notes and ends the live session; with `all`
@@ -647,6 +653,7 @@ The pages use the components of the app and these Arc and Arc Pro parts, vendore
 
 - `packages/dashboard/__test__/personal-*.test.ts`: the store, plans over summer time, the clock after sleep, the gate line by line, monitors on a local server, the broker and each tool, prompts, routes, one run on the fake agent.
 - `personal-e2e.test.ts`: the whole runtime over its routes with the fake agent, whose tool calls go through the real socket; `helpers/personal-app.ts` starts it with a clock that the test moves.
+- `personal-no-views.test.ts`: the whole runtime with the real engine of the views (project `addon`): the same answer is a view in Chat and text in Personal, and a run waits while a view is built.
 - `chat-agent-host*.test.ts`, `chat-guard.test.ts`: the third mode; `personal-real-agent.test.ts` and `personal-e2e-agent.test.ts` with a real `mlx-agent` (`MLX_AGENT_E2E_BIN`) and a scripted engine.
 - `personal-real-model.test.ts`: 18 sentences of a user on a real model, in the engine of a running Portato (`MLX_AGENT_E2E_BIN` and `MLX_PERSONAL_MODEL`). It measures the prompts and is not part of CI.
 - `packages/desktop/__test__`: messages, tray, notices.

@@ -48,9 +48,12 @@
 }
 
 .band {
+  --room: calc(100% - var(--band-least, 0px));
   position: absolute;
   top: -1px;
   bottom: -1px;
+  left: calc(var(--from) * var(--room));
+  width: calc((var(--to) - var(--from)) * var(--room) + var(--band-least, 0px));
   border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--c, var(--model-1)) 28%, transparent);
   border: 1px solid color-mix(in oklab, var(--c, var(--model-1)) 65%, transparent);

@@ -1,0 +1,795 @@
+[
+  {
+    "type": "sync",
+    "seq": 0,
+    "entries": [
+      {
+        "kind": "user",
+        "ts": 1766300000000,
+        "text": "Plan a five day trip and help me pick a hotel.",
+        "promptIndex": 0
+      }
+    ],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": []
+  },
+  {
+    "type": "ops",
+    "seq": 1,
+    "ops": [{ "op": "push", "entry": { "kind": "assistant", "ts": 1766300001000, "text": "Here is t" } }]
+  },
+  { "type": "ops", "seq": 2, "ops": [{ "op": "text", "index": 1, "append": "he trip a" }] },
+  { "type": "ops", "seq": 3, "ops": [{ "op": "text", "index": 1, "append": "t a glanc" }] },
+  { "type": "ops", "seq": 4, "ops": [{ "op": "text", "index": 1, "append": "e.\n\n```ui" }] },
+  {
+    "type": "ops",
+    "seq": 5,
+    "ops": [{ "op": "text", "index": 1, "append": "\n<Card ti" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card ti", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 6,
+    "ops": [{ "op": "text", "index": 1, "append": "tle=\"Trip" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card title=\"Trip", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 7,
+    "ops": [{ "op": "text", "index": 1, "append": "\">\n  <Col" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "0", "tag": "Card", "props": { "title": "Trip", "tone": "neutral" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Trip\">\n  <Col",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 8,
+    "ops": [{ "op": "text", "index": 1, "append": "umns>\n   " }],
+    "ui": [
+      { "op": "node", "e": 1, "f": 0, "node": { "id": "0/0", "tag": "Columns", "props": {}, "kids": [] } },
+      { "op": "kids", "e": 1, "f": 0, "id": "0", "append": ["0/0"] },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Trip\">\n  <Columns>",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 9,
+    "ops": [{ "op": "text", "index": 1, "append": " <Stat la" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Trip\">\n  <Columns>\n",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 10, "ops": [{ "op": "text", "index": 1, "append": "bel=\"Days" }] },
+  { "type": "ops", "seq": 11, "ops": [{ "op": "text", "index": 1, "append": "\" value={" }] },
+  {
+    "type": "ops",
+    "seq": 12,
+    "ops": [{ "op": "text", "index": 1, "append": "5}/>\n    " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "0/0/0", "tag": "Stat", "props": { "label": "Days", "value": 5, "tone": "neutral" } }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0/0", "append": ["0/0/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 13, "ops": [{ "op": "text", "index": 1, "append": "<Stat lab" }] },
+  { "type": "ops", "seq": 14, "ops": [{ "op": "text", "index": 1, "append": "el=\"Budge" }] },
+  { "type": "ops", "seq": 15, "ops": [{ "op": "text", "index": 1, "append": "t\" value=" }] },
+  { "type": "ops", "seq": 16, "ops": [{ "op": "text", "index": 1, "append": "{format(1" }] },
+  { "type": "ops", "seq": 17, "ops": [{ "op": "text", "index": 1, "append": "800, \"cur" }] },
+  { "type": "ops", "seq": 18, "ops": [{ "op": "text", "index": 1, "append": "rency\", \"" }] },
+  { "type": "ops", "seq": 19, "ops": [{ "op": "text", "index": 1, "append": "USD\")} de" }] },
+  { "type": "ops", "seq": 20, "ops": [{ "op": "text", "index": 1, "append": "lta=\"-5%\"" }] },
+  { "type": "ops", "seq": 21, "ops": [{ "op": "text", "index": 1, "append": " tone=\"su" }] },
+  {
+    "type": "ops",
+    "seq": 22,
+    "ops": [{ "op": "text", "index": 1, "append": "ccess\"/>\n" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/0/1",
+          "tag": "Stat",
+          "props": { "label": "Budget", "value": "$1,800.00", "delta": "-5%", "tone": "success" }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0/0", "append": ["0/0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 23, "ops": [{ "op": "text", "index": 1, "append": "  </Colum" }] },
+  { "type": "ops", "seq": 24, "ops": [{ "op": "text", "index": 1, "append": "ns>\n  <Ba" }] },
+  { "type": "ops", "seq": 25, "ops": [{ "op": "text", "index": 1, "append": "dge tone=" }] },
+  { "type": "ops", "seq": 26, "ops": [{ "op": "text", "index": 1, "append": "\"success\"" }] },
+  {
+    "type": "ops",
+    "seq": 27,
+    "ops": [{ "op": "text", "index": 1, "append": ">Booked</" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "0/1", "tag": "Badge", "props": { "tone": "success" }, "text": "Booked" }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0", "append": ["0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 28, "ops": [{ "op": "text", "index": 1, "append": "Badge>\n</" }] },
+  { "type": "ops", "seq": 29, "ops": [{ "op": "text", "index": 1, "append": "Card>\n```" }] },
+  {
+    "type": "ops",
+    "seq": 30,
+    "ops": [{ "op": "text", "index": 1, "append": "\n\nThen ch" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<Card title=\"Trip\">\n  <Columns>\n",
+          "roots": ["0"],
+          "errors": [],
+          "key": "1:0:555d855cb6d867e9"
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 31, "ops": [{ "op": "text", "index": 1, "append": "oose how " }] },
+  { "type": "ops", "seq": 32, "ops": [{ "op": "text", "index": 1, "append": "to travel" }] },
+  { "type": "ops", "seq": 33, "ops": [{ "op": "text", "index": 1, "append": " between " }] },
+  { "type": "ops", "seq": 34, "ops": [{ "op": "text", "index": 1, "append": "the citie" }] },
+  { "type": "ops", "seq": 35, "ops": [{ "op": "text", "index": 1, "append": "s.\n\n```ui" }] },
+  {
+    "type": "ops",
+    "seq": 36,
+    "ops": [{ "op": "text", "index": 1, "append": "\n<Choice " }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Choice ", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 37,
+    "ops": [{ "op": "text", "index": 1, "append": "prompt=\"H" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Choice prompt=\"H", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 38,
+    "ops": [{ "op": "text", "index": 1, "append": "ow do you" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Choice prompt=\"How do you",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 39,
+    "ops": [{ "op": "text", "index": 1, "append": " want to " }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Choice prompt=\"How do you want ",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 40,
+    "ops": [{ "op": "text", "index": 1, "append": "travel?\">" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": { "id": "0", "tag": "Choice", "props": { "prompt": "How do you want to travel?" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Choice prompt=\"How do you want ",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 41, "ops": [{ "op": "text", "index": 1, "append": "\n  <Optio" }] },
+  { "type": "ops", "seq": 42, "ops": [{ "op": "text", "index": 1, "append": "n send=\"S" }] },
+  { "type": "ops", "seq": 43, "ops": [{ "op": "text", "index": 1, "append": "how me tr" }] },
+  { "type": "ops", "seq": 44, "ops": [{ "op": "text", "index": 1, "append": "ain times" }] },
+  { "type": "ops", "seq": 45, "ops": [{ "op": "text", "index": 1, "append": ".\" detail" }] },
+  { "type": "ops", "seq": 46, "ops": [{ "op": "text", "index": 1, "append": "=\"2 h 15 " }] },
+  {
+    "type": "ops",
+    "seq": 47,
+    "ops": [{ "op": "text", "index": 1, "append": "min\">Trai" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": {
+          "id": "0/0",
+          "tag": "Option",
+          "props": { "detail": "2 h 15 min", "send": "Show me train times." },
+          "text": "Trai"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0", "append": ["0/0"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 48,
+    "ops": [{ "op": "text", "index": 1, "append": "n</Option" }],
+    "ui": [{ "op": "text", "e": 1, "f": 1, "id": "0/0", "append": "n" }]
+  },
+  { "type": "ops", "seq": 49, "ops": [{ "op": "text", "index": 1, "append": ">\n  <Opti" }] },
+  { "type": "ops", "seq": 50, "ops": [{ "op": "text", "index": 1, "append": "on send=\"" }] },
+  { "type": "ops", "seq": 51, "ops": [{ "op": "text", "index": 1, "append": "Show me f" }] },
+  { "type": "ops", "seq": 52, "ops": [{ "op": "text", "index": 1, "append": "lights.\" " }] },
+  { "type": "ops", "seq": 53, "ops": [{ "op": "text", "index": 1, "append": "detail=\"1" }] },
+  { "type": "ops", "seq": 54, "ops": [{ "op": "text", "index": 1, "append": " h 10 min" }] },
+  {
+    "type": "ops",
+    "seq": 55,
+    "ops": [{ "op": "text", "index": 1, "append": "\">Plane</" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": {
+          "id": "0/1",
+          "tag": "Option",
+          "props": { "detail": "1 h 10 min", "send": "Show me flights." },
+          "text": "Plane"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0", "append": ["0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 56, "ops": [{ "op": "text", "index": 1, "append": "Option>\n<" }] },
+  { "type": "ops", "seq": 57, "ops": [{ "op": "text", "index": 1, "append": "/Choice>\n" }] },
+  {
+    "type": "ops",
+    "seq": 58,
+    "ops": [{ "op": "text", "index": 1, "append": "```\n\nI ca" }],
+    "ui": [
+      { "op": "live", "e": 1, "f": 1, "live": { "values": {}, "sent": [] } },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<Choice prompt=\"How do you want ",
+          "roots": ["0"],
+          "errors": [],
+          "key": "1:1:56bddfc41e2212af"
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 59, "ops": [{ "op": "text", "index": 1, "append": "n also co" }] },
+  { "type": "ops", "seq": 60, "ops": [{ "op": "text", "index": 1, "append": "mpare the" }] },
+  { "type": "ops", "seq": 61, "ops": [{ "op": "text", "index": 1, "append": " hotels.\n" }] },
+  { "type": "ops", "seq": 62, "ops": [{ "op": "text", "index": 1, "append": "\n```ui-re" }] },
+  {
+    "type": "ops",
+    "seq": 63,
+    "ops": [{ "op": "text", "index": 1, "append": "quest\n{in" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": { "kind": "pass", "status": "waiting", "head": "{in", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 64,
+    "ops": [{ "op": "text", "index": 1, "append": "tent: \"co" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": { "kind": "pass", "status": "waiting", "head": "{intent: \"co", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 65,
+    "ops": [{ "op": "text", "index": 1, "append": "mpare the" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": { "kind": "pass", "status": "waiting", "head": "{intent: \"compare the", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 66,
+    "ops": [{ "op": "text", "index": 1, "append": " hotels b" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "pass",
+          "status": "waiting",
+          "head": "{intent: \"compare the hotels b",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 67,
+    "ops": [{ "op": "text", "index": 1, "append": "y price a" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "pass",
+          "status": "waiting",
+          "head": "{intent: \"compare the hotels by ",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 68, "ops": [{ "op": "text", "index": 1, "append": "nd distan" }] },
+  { "type": "ops", "seq": 69, "ops": [{ "op": "text", "index": 1, "append": "ce\", data" }] },
+  { "type": "ops", "seq": 70, "ops": [{ "op": "text", "index": 1, "append": ": {hotels" }] },
+  { "type": "ops", "seq": 71, "ops": [{ "op": "text", "index": 1, "append": ": [{name:" }] },
+  { "type": "ops", "seq": 72, "ops": [{ "op": "text", "index": 1, "append": " \"Sora\", " }] },
+  { "type": "ops", "seq": 73, "ops": [{ "op": "text", "index": 1, "append": "price: 12" }] },
+  { "type": "ops", "seq": 74, "ops": [{ "op": "text", "index": 1, "append": "0, km: 0." }] },
+  { "type": "ops", "seq": 75, "ops": [{ "op": "text", "index": 1, "append": "4}, {name" }] },
+  { "type": "ops", "seq": 76, "ops": [{ "op": "text", "index": 1, "append": ": \"Mori\"," }] },
+  { "type": "ops", "seq": 77, "ops": [{ "op": "text", "index": 1, "append": " price: 9" }] },
+  { "type": "ops", "seq": 78, "ops": [{ "op": "text", "index": 1, "append": "5, km: 1." }] },
+  { "type": "ops", "seq": 79, "ops": [{ "op": "text", "index": 1, "append": "8}]}}\n```" }] },
+  {
+    "type": "ops",
+    "seq": 80,
+    "ops": [{ "op": "text", "index": 1, "append": "\n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "pass",
+          "status": "waiting",
+          "head": "{intent: \"compare the hotels by ",
+          "roots": [],
+          "errors": [],
+          "key": "1:2:c74c559777ca1ad0"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 81,
+    "ops": [],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "pass",
+          "status": "streaming",
+          "head": "{intent: \"compare the hotels by ",
+          "roots": [],
+          "errors": [],
+          "key": "1:2:c74c559777ca1ad0"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 82,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "0", "tag": "Card", "props": { "title": "Hotels", "tone": "neutral" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "pass",
+          "status": "streaming",
+          "head": "{intent: \"compare the hotels by ",
+          "roots": ["0"],
+          "errors": [],
+          "key": "1:2:c74c559777ca1ad0"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 83,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "0/0",
+          "tag": "Table",
+          "props": {
+            "columns": [
+              { "label": "Hotel", "align": "start", "unit": null },
+              { "label": "Price", "align": "start", "unit": "$" },
+              { "label": "Distance", "align": "start", "unit": "km" }
+            ],
+            "sort": true
+          },
+          "kids": []
+        }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "0", "append": ["0/0"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 84,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "0/0",
+          "tag": "Table",
+          "props": {
+            "columns": [
+              { "label": "Hotel", "align": "start", "unit": null },
+              { "label": "Price", "align": "end", "unit": "$" },
+              { "label": "Distance", "align": "end", "unit": "km" }
+            ],
+            "sort": true
+          },
+          "kids": ["0/0/0"]
+        }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "0/0/0", "tag": "Row", "props": { "cells": ["Sora", 120, 0.4] } }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 85,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "0/0/1", "tag": "Row", "props": { "cells": ["Mori", 95, 1.8] } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "0/0", "append": ["0/0/1"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 86,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "0/1", "tag": "Choice", "props": { "prompt": "Which one?" }, "kids": [] }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "0", "append": ["0/1"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 87,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "0/1/0", "tag": "Option", "props": { "send": "Book Sora." }, "text": "Sor" }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "0/1", "append": ["0/1/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 88, "ops": [], "ui": [{ "op": "text", "e": 1, "f": 2, "id": "0/1/0", "append": "a" }] },
+  {
+    "type": "ops",
+    "seq": 89,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "0/1/1", "tag": "Option", "props": { "send": "Book Mori." }, "text": "Mori" }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "0/1", "append": ["0/1/1"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 90,
+    "ops": [],
+    "ui": [
+      { "op": "live", "e": 1, "f": 2, "live": { "values": {}, "sent": [] } },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "pass",
+          "status": "settled",
+          "head": "{intent: \"compare the hotels by ",
+          "roots": ["0"],
+          "errors": [],
+          "key": "1:2:c74c559777ca1ad0"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 91,
+    "ops": [],
+    "ui": [{ "op": "live", "e": 1, "f": 1, "live": { "values": {}, "sent": ["0/0"] } }]
+  },
+  {
+    "type": "sync",
+    "seq": 91,
+    "entries": [
+      {
+        "kind": "user",
+        "ts": 1766300000000,
+        "text": "Plan a five day trip and help me pick a hotel.",
+        "promptIndex": 0
+      },
+      {
+        "kind": "assistant",
+        "ts": 1766300001000,
+        "text": "Here is the trip at a glance.\n\n```ui\n<Card title=\"Trip\">\n  <Columns>\n    <Stat label=\"Days\" value={5}/>\n    <Stat label=\"Budget\" value={format(1800, \"currency\", \"USD\")} delta=\"-5%\" tone=\"success\"/>\n  </Columns>\n  <Badge tone=\"success\">Booked</Badge>\n</Card>\n```\n\nThen choose how to travel between the cities.\n\n```ui\n<Choice prompt=\"How do you want to travel?\">\n  <Option send=\"Show me train times.\" detail=\"2 h 15 min\">Train</Option>\n  <Option send=\"Show me flights.\" detail=\"1 h 10 min\">Plane</Option>\n</Choice>\n```\n\nI can also compare the hotels.\n\n```ui-request\n{intent: \"compare the hotels by price and distance\", data: {hotels: [{name: \"Sora\", price: 120, km: 0.4}, {name: \"Mori\", price: 95, km: 1.8}]}}\n```\n"
+      }
+    ],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": [
+      {
+        "e": 1,
+        "fences": [
+          {
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Trip\">\n  <Columns>\n",
+              "roots": ["0"],
+              "errors": [],
+              "key": "1:0:555d855cb6d867e9"
+            },
+            "nodes": [
+              { "id": "0", "tag": "Card", "props": { "title": "Trip", "tone": "neutral" }, "kids": ["0/0", "0/1"] },
+              { "id": "0/0", "tag": "Columns", "props": {}, "kids": ["0/0/0", "0/0/1"] },
+              { "id": "0/0/0", "tag": "Stat", "props": { "label": "Days", "value": 5, "tone": "neutral" } },
+              {
+                "id": "0/0/1",
+                "tag": "Stat",
+                "props": { "label": "Budget", "value": "$1,800.00", "delta": "-5%", "tone": "success" }
+              },
+              { "id": "0/1", "tag": "Badge", "props": { "tone": "success" }, "text": "Booked" }
+            ]
+          },
+          {
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Choice prompt=\"How do you want ",
+              "roots": ["0"],
+              "errors": [],
+              "key": "1:1:56bddfc41e2212af"
+            },
+            "nodes": [
+              {
+                "id": "0",
+                "tag": "Choice",
+                "props": { "prompt": "How do you want to travel?" },
+                "kids": ["0/0", "0/1"]
+              },
+              {
+                "id": "0/0",
+                "tag": "Option",
+                "props": { "detail": "2 h 15 min", "send": "Show me train times." },
+                "text": "Train"
+              },
+              {
+                "id": "0/1",
+                "tag": "Option",
+                "props": { "detail": "1 h 10 min", "send": "Show me flights." },
+                "text": "Plane"
+              }
+            ],
+            "live": { "values": {}, "sent": ["0/0"] }
+          },
+          {
+            "f": 2,
+            "meta": {
+              "kind": "pass",
+              "status": "settled",
+              "head": "{intent: \"compare the hotels by ",
+              "roots": ["0"],
+              "errors": [],
+              "key": "1:2:c74c559777ca1ad0"
+            },
+            "nodes": [
+              { "id": "0", "tag": "Card", "props": { "title": "Hotels", "tone": "neutral" }, "kids": ["0/0", "0/1"] },
+              {
+                "id": "0/0",
+                "tag": "Table",
+                "props": {
+                  "columns": [
+                    { "label": "Hotel", "align": "start", "unit": null },
+                    { "label": "Price", "align": "end", "unit": "$" },
+                    { "label": "Distance", "align": "end", "unit": "km" }
+                  ],
+                  "sort": true
+                },
+                "kids": ["0/0/0", "0/0/1"]
+              },
+              { "id": "0/0/0", "tag": "Row", "props": { "cells": ["Sora", 120, 0.4] } },
+              { "id": "0/0/1", "tag": "Row", "props": { "cells": ["Mori", 95, 1.8] } },
+              { "id": "0/1", "tag": "Choice", "props": { "prompt": "Which one?" }, "kids": ["0/1/0", "0/1/1"] },
+              { "id": "0/1/0", "tag": "Option", "props": { "send": "Book Sora." }, "text": "Sora" },
+              { "id": "0/1/1", "tag": "Option", "props": { "send": "Book Mori." }, "text": "Mori" }
+            ],
+            "live": { "values": {}, "sent": [] }
+          }
+        ]
+      }
+    ]
+  }
+]

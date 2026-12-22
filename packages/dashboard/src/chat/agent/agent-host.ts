@@ -154,6 +154,7 @@ import {
   type TurnOutcome,
   type TurnState,
 } from '../types.js';
+import { withUiFallback } from '../ui/note.js';
 import type { WebGateGrant, WebGateTool } from '../web/gate-file.js';
 import { parseWebResultText, type WebResult } from '../web/result-text.js';
 import { webGateSignature } from '../web/tools.js';
@@ -287,9 +288,9 @@ import {
   type LoginsServerInput,
   loadSessionParams,
   NO_WEB,
-  type PersonalPromptExtras,
   personalSessionParams,
   personalToolKeys,
+  type PromptExtras,
   type PromptMeta,
   promptParams,
   REJECT_ONCE_OPTION_ID,
@@ -718,6 +719,8 @@ export interface TurnOptions {
   plan?: boolean;
   /** Read in the tick the prompt would go: false ends the turn unsent, with no outcome. */
   sendable?: () => boolean;
+  /** Chat and Work: the hidden note of a view event, on the turn's first prompt only. */
+  uiNote?: string;
   /** Personal, the thread: made in the tick the prompt goes. */
   nowNote?: () => NowNote | null;
   /** Personal, the thread: what the user typed of the message, and whether text of somebody else was pasted in it. */
@@ -5446,13 +5449,18 @@ export class AgentHost {
     };
     this.exitWaiters.add(onExit);
     try {
-      let prompt = this.mode === 'personal' ? withoutFileMarks(text) : text;
+      // An agent that takes no embedded resources gets the ui note's lines in the text instead.
+      const embedded = running.embeddedContext === true;
+      const { uiNote, outputSchema } = opts;
+      const words = uiNote !== undefined && !embedded ? withUiFallback(text, uiNote) : text;
+      let prompt = this.mode === 'personal' ? withoutFileMarks(words) : words;
       let blocks = attachments;
       let promptMeta = meta;
-      const note = this.modelNote(running, session) ?? undefined;
-      const extras: PersonalPromptExtras = {
+      let note = this.modelNote(running, session) ?? undefined;
+      let extras: PromptExtras = {
+        ...(uiNote === undefined || !embedded ? {} : { uiNote }),
         ...(now === null ? {} : { nowNote: now.text }),
-        ...(opts.outputSchema === undefined ? {} : { outputSchema: opts.outputSchema }),
+        ...(outputSchema === undefined ? {} : { outputSchema }),
       };
       for (;;) {
         turn.between = false;
@@ -5460,11 +5468,11 @@ export class AgentHost {
         turn.endSeen = false;
         const sent = running.process.client.start(
           'session/prompt',
-          promptParams(session.id, prompt, blocks, promptMeta, turn.continues === 0 ? note : undefined, extras),
+          promptParams(session.id, prompt, blocks, promptMeta, note, extras),
           null,
         );
         turn.prompt = { client: running.process.client, id: sent.id };
-        if (note !== undefined && turn.continues === 0) session.noted = session.modelId;
+        if (note !== undefined) session.noted = session.modelId;
         if (turn.continues > 0) this.opts.listener?.onAutoContinue?.(session.id, turn.continues);
         const end = await this.promptEnd(sent.reply, turn, running, () => exited);
         if (end.outcome !== 'output-limit' || this.mode !== 'work') return this.withContinues(turn, end);
@@ -5476,9 +5484,12 @@ export class AgentHost {
         if (block !== null) return this.lengthEnd(turn, end, block, recordedAtReply);
         turn.continues += 1;
         this.emitTurn(session);
+        // An automatic continue carries none of what the turn's first prompt had.
         prompt = CONTINUE_PROMPT;
         blocks = [];
         promptMeta = undefined;
+        note = undefined;
+        extras = {};
       }
     } finally {
       turn.between = false;

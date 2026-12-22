@@ -226,6 +226,8 @@ export interface ApiStubOptions {
    * — so a test has to be able to read the calls, not only the DOM.
    */
   onCall?: (call: ApiCall) => void;
+  /** Every feed of chat the page asked for, in order. */
+  onWatch?: (scope: ChatScope) => void;
   /**
    * Stand in for the runtime's download subscribe, returning the unsubscribe
    * exactly as the real one does. Unlike the default no-op it can DELIVER
@@ -273,6 +275,7 @@ export function stubApi(routes: ApiStub, options: ApiStubOptions = {}): StubbedA
   const hostWatchers = new Set<(event: ChatHostEvent) => void>();
   const conversationWatchers = new Map<string, Set<(event: ConversationEvent) => void>>();
   const watchChat = (scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): (() => void) => {
+    options.onWatch?.(scope);
     if (scope.scope === 'host') {
       hostWatchers.add(send);
       send({ type: 'state', state: options.chat?.host ?? READY_CHAT_HOST });

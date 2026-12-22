@@ -1,0 +1,1683 @@
+[
+  {
+    "type": "sync",
+    "seq": 0,
+    "entries": [
+      {
+        "kind": "user",
+        "ts": 1766300000000,
+        "text": "Plan five nights in Kyoto and help me pick a hotel.",
+        "promptIndex": 0
+      }
+    ],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": []
+  },
+  {
+    "type": "ops",
+    "seq": 1,
+    "ops": [{ "op": "push", "entry": { "kind": "assistant", "ts": 1766300001000, "text": "Here is t" } }]
+  },
+  { "type": "ops", "seq": 2, "ops": [{ "op": "text", "index": 1, "append": "he trip i" }] },
+  { "type": "ops", "seq": 3, "ops": [{ "op": "text", "index": 1, "append": "n one pla" }] },
+  { "type": "ops", "seq": 4, "ops": [{ "op": "text", "index": 1, "append": "ce. First" }] },
+  { "type": "ops", "seq": 5, "ops": [{ "op": "text", "index": 1, "append": " the days" }] },
+  { "type": "ops", "seq": 6, "ops": [{ "op": "text", "index": 1, "append": " and the " }] },
+  { "type": "ops", "seq": 7, "ops": [{ "op": "text", "index": 1, "append": "money.\n\n`" }] },
+  {
+    "type": "ops",
+    "seq": 8,
+    "ops": [{ "op": "text", "index": 1, "append": "``ui\n<Car" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Car", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 9,
+    "ops": [{ "op": "text", "index": 1, "append": "d title=\"" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card title=\"", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 10,
+    "ops": [{ "op": "text", "index": 1, "append": "Kyoto in " }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Kyoto in ",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 11,
+    "ops": [{ "op": "text", "index": 1, "append": "May\" subt" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Kyoto in May\" subt",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 12,
+    "ops": [{ "op": "text", "index": 1, "append": "itle=\"5 n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Kyoto in May\" subti",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 13, "ops": [{ "op": "text", "index": 1, "append": "ights for" }] },
+  {
+    "type": "ops",
+    "seq": 14,
+    "ops": [{ "op": "text", "index": 1, "append": " two\">\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0",
+          "tag": "Card",
+          "props": { "title": "Kyoto in May", "subtitle": "5 nights for two", "tone": "neutral" },
+          "kids": []
+        }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Kyoto in May\" subti",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 15, "ops": [{ "op": "text", "index": 1, "append": "<Timeline" }] },
+  {
+    "type": "ops",
+    "seq": 16,
+    "ops": [{ "op": "text", "index": 1, "append": ">\n    <Ev" }],
+    "ui": [
+      { "op": "node", "e": 1, "f": 0, "node": { "id": "0/0", "tag": "Timeline", "props": {}, "kids": [] } },
+      { "op": "kids", "e": 1, "f": 0, "id": "0", "append": ["0/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 17, "ops": [{ "op": "text", "index": 1, "append": "ent time=" }] },
+  { "type": "ops", "seq": 18, "ops": [{ "op": "text", "index": 1, "append": "\"09:00\" t" }] },
+  { "type": "ops", "seq": 19, "ops": [{ "op": "text", "index": 1, "append": "itle=\"Lan" }] },
+  { "type": "ops", "seq": 20, "ops": [{ "op": "text", "index": 1, "append": "d at Kans" }] },
+  { "type": "ops", "seq": 21, "ops": [{ "op": "text", "index": 1, "append": "ai\" tone=" }] },
+  { "type": "ops", "seq": 22, "ops": [{ "op": "text", "index": 1, "append": "\"success\"" }] },
+  {
+    "type": "ops",
+    "seq": 23,
+    "ops": [{ "op": "text", "index": 1, "append": ">Take the" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/0/0",
+          "tag": "Event",
+          "props": { "title": "Land at Kansai", "time": "09:00", "tone": "success" },
+          "text": "Take the"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0/0", "append": ["0/0/0"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 24,
+    "ops": [{ "op": "text", "index": 1, "append": " **Haruka" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/0", "append": " **Haruka" }]
+  },
+  {
+    "type": "ops",
+    "seq": 25,
+    "ops": [{ "op": "text", "index": 1, "append": "** train " }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/0", "append": "** train" }]
+  },
+  {
+    "type": "ops",
+    "seq": 26,
+    "ops": [{ "op": "text", "index": 1, "append": "to Kyoto," }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/0", "append": " to Kyoto," }]
+  },
+  {
+    "type": "ops",
+    "seq": 27,
+    "ops": [{ "op": "text", "index": 1, "append": " 75 minut" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/0", "append": " 75 minut" }]
+  },
+  {
+    "type": "ops",
+    "seq": 28,
+    "ops": [{ "op": "text", "index": 1, "append": "es.</Even" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/0", "append": "es." }]
+  },
+  { "type": "ops", "seq": 29, "ops": [{ "op": "text", "index": 1, "append": "t>\n    <E" }] },
+  { "type": "ops", "seq": 30, "ops": [{ "op": "text", "index": 1, "append": "vent time" }] },
+  { "type": "ops", "seq": 31, "ops": [{ "op": "text", "index": 1, "append": "=\"13:00\" " }] },
+  { "type": "ops", "seq": 32, "ops": [{ "op": "text", "index": 1, "append": "title=\"Lu" }] },
+  { "type": "ops", "seq": 33, "ops": [{ "op": "text", "index": 1, "append": "nch at Ni" }] },
+  { "type": "ops", "seq": 34, "ops": [{ "op": "text", "index": 1, "append": "shiki mar" }] },
+  {
+    "type": "ops",
+    "seq": 35,
+    "ops": [{ "op": "text", "index": 1, "append": "ket\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/0/1",
+          "tag": "Event",
+          "props": { "title": "Lunch at Nishiki market", "time": "13:00", "tone": "neutral" },
+          "text": ""
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0/0", "append": ["0/0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 36, "ops": [{ "op": "text", "index": 1, "append": "  <Event " }] },
+  { "type": "ops", "seq": 37, "ops": [{ "op": "text", "index": 1, "append": "time=\"Day" }] },
+  { "type": "ops", "seq": 38, "ops": [{ "op": "text", "index": 1, "append": " 2\" title" }] },
+  { "type": "ops", "seq": 39, "ops": [{ "op": "text", "index": 1, "append": "=\"Fushimi" }] },
+  { "type": "ops", "seq": 40, "ops": [{ "op": "text", "index": 1, "append": " Inari\" t" }] },
+  { "type": "ops", "seq": 41, "ops": [{ "op": "text", "index": 1, "append": "one=\"info" }] },
+  {
+    "type": "ops",
+    "seq": 42,
+    "ops": [{ "op": "text", "index": 1, "append": "\">Go befo" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/0/2",
+          "tag": "Event",
+          "props": { "title": "Fushimi Inari", "time": "Day 2", "tone": "info" },
+          "text": "Go befo"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0/0", "append": ["0/0/2"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 43,
+    "ops": [{ "op": "text", "index": 1, "append": "re 8:00. " }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/2", "append": "re 8:00." }]
+  },
+  {
+    "type": "ops",
+    "seq": 44,
+    "ops": [{ "op": "text", "index": 1, "append": "The path " }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/2", "append": " The path" }]
+  },
+  {
+    "type": "ops",
+    "seq": 45,
+    "ops": [{ "op": "text", "index": 1, "append": "is quiet " }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/2", "append": " is quiet" }]
+  },
+  {
+    "type": "ops",
+    "seq": 46,
+    "ops": [{ "op": "text", "index": 1, "append": "then.</Ev" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/2", "append": " then." }]
+  },
+  { "type": "ops", "seq": 47, "ops": [{ "op": "text", "index": 1, "append": "ent>\n    " }] },
+  { "type": "ops", "seq": 48, "ops": [{ "op": "text", "index": 1, "append": "<Event ti" }] },
+  { "type": "ops", "seq": 49, "ops": [{ "op": "text", "index": 1, "append": "me=\"Day 5" }] },
+  { "type": "ops", "seq": 50, "ops": [{ "op": "text", "index": 1, "append": "\" title=\"" }] },
+  { "type": "ops", "seq": 51, "ops": [{ "op": "text", "index": 1, "append": "Rain in t" }] },
+  { "type": "ops", "seq": 52, "ops": [{ "op": "text", "index": 1, "append": "he foreca" }] },
+  { "type": "ops", "seq": 53, "ops": [{ "op": "text", "index": 1, "append": "st\" tone=" }] },
+  { "type": "ops", "seq": 54, "ops": [{ "op": "text", "index": 1, "append": "\"warning\"" }] },
+  {
+    "type": "ops",
+    "seq": 55,
+    "ops": [{ "op": "text", "index": 1, "append": ">Keep the" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/0/3",
+          "tag": "Event",
+          "props": { "title": "Rain in the forecast", "time": "Day 5", "tone": "warning" },
+          "text": "Keep the"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0/0", "append": ["0/0/3"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 56,
+    "ops": [{ "op": "text", "index": 1, "append": " museum f" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/3", "append": " museum f" }]
+  },
+  {
+    "type": "ops",
+    "seq": 57,
+    "ops": [{ "op": "text", "index": 1, "append": "or this d" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/3", "append": "or this d" }]
+  },
+  {
+    "type": "ops",
+    "seq": 58,
+    "ops": [{ "op": "text", "index": 1, "append": "ay.</Even" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "0/0/3", "append": "ay." }]
+  },
+  { "type": "ops", "seq": 59, "ops": [{ "op": "text", "index": 1, "append": "t>\n  </Ti" }] },
+  { "type": "ops", "seq": 60, "ops": [{ "op": "text", "index": 1, "append": "meline>\n " }] },
+  { "type": "ops", "seq": 61, "ops": [{ "op": "text", "index": 1, "append": " <Flow ti" }] },
+  { "type": "ops", "seq": 62, "ops": [{ "op": "text", "index": 1, "append": "tle=\"Wher" }] },
+  { "type": "ops", "seq": 63, "ops": [{ "op": "text", "index": 1, "append": "e the mon" }] },
+  { "type": "ops", "seq": 64, "ops": [{ "op": "text", "index": 1, "append": "ey goes\" " }] },
+  { "type": "ops", "seq": 65, "ops": [{ "op": "text", "index": 1, "append": "unit=\"$\" " }] },
+  { "type": "ops", "seq": 66, "ops": [{ "op": "text", "index": 1, "append": "links={[\n" }] },
+  { "type": "ops", "seq": 67, "ops": [{ "op": "text", "index": 1, "append": "    [\"Sav" }] },
+  { "type": "ops", "seq": 68, "ops": [{ "op": "text", "index": 1, "append": "ings\", \"T" }] },
+  { "type": "ops", "seq": 69, "ops": [{ "op": "text", "index": 1, "append": "rip\", 180" }] },
+  { "type": "ops", "seq": 70, "ops": [{ "op": "text", "index": 1, "append": "0], [\"Gif" }] },
+  { "type": "ops", "seq": 71, "ops": [{ "op": "text", "index": 1, "append": "t\", \"Trip" }] },
+  { "type": "ops", "seq": 72, "ops": [{ "op": "text", "index": 1, "append": "\", 400],\n" }] },
+  { "type": "ops", "seq": 73, "ops": [{ "op": "text", "index": 1, "append": "    [\"Tri" }] },
+  { "type": "ops", "seq": 74, "ops": [{ "op": "text", "index": 1, "append": "p\", \"Flig" }] },
+  { "type": "ops", "seq": 75, "ops": [{ "op": "text", "index": 1, "append": "hts\", 980" }] },
+  { "type": "ops", "seq": 76, "ops": [{ "op": "text", "index": 1, "append": "], [\"Trip" }] },
+  { "type": "ops", "seq": 77, "ops": [{ "op": "text", "index": 1, "append": "\", \"Hotel" }] },
+  { "type": "ops", "seq": 78, "ops": [{ "op": "text", "index": 1, "append": "\", 720], " }] },
+  { "type": "ops", "seq": 79, "ops": [{ "op": "text", "index": 1, "append": "[\"Trip\", " }] },
+  { "type": "ops", "seq": 80, "ops": [{ "op": "text", "index": 1, "append": "\"Food\", 5" }] },
+  { "type": "ops", "seq": 81, "ops": [{ "op": "text", "index": 1, "append": "00],\n    " }] },
+  { "type": "ops", "seq": 82, "ops": [{ "op": "text", "index": 1, "append": "{from: \"F" }] },
+  { "type": "ops", "seq": 83, "ops": [{ "op": "text", "index": 1, "append": "ood\", to:" }] },
+  { "type": "ops", "seq": 84, "ops": [{ "op": "text", "index": 1, "append": " \"Restaur" }] },
+  { "type": "ops", "seq": 85, "ops": [{ "op": "text", "index": 1, "append": "ants\", va" }] },
+  { "type": "ops", "seq": 86, "ops": [{ "op": "text", "index": 1, "append": "lue: 360}" }] },
+  { "type": "ops", "seq": 87, "ops": [{ "op": "text", "index": 1, "append": ", {from: " }] },
+  { "type": "ops", "seq": 88, "ops": [{ "op": "text", "index": 1, "append": "\"Food\", t" }] },
+  { "type": "ops", "seq": 89, "ops": [{ "op": "text", "index": 1, "append": "o: \"Marke" }] },
+  { "type": "ops", "seq": 90, "ops": [{ "op": "text", "index": 1, "append": "ts\", valu" }] },
+  { "type": "ops", "seq": 91, "ops": [{ "op": "text", "index": 1, "append": "e: 140}\n " }] },
+  {
+    "type": "ops",
+    "seq": 92,
+    "ops": [{ "op": "text", "index": 1, "append": " ]}/>\n  <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/1",
+          "tag": "Flow",
+          "props": {
+            "title": "Where the money goes",
+            "unit": "$",
+            "nodes": [
+              { "name": "Savings", "column": 0 },
+              { "name": "Trip", "column": 1 },
+              { "name": "Gift", "column": 0 },
+              { "name": "Flights", "column": 2 },
+              { "name": "Hotel", "column": 2 },
+              { "name": "Food", "column": 2 },
+              { "name": "Restaurants", "column": 3 },
+              { "name": "Markets", "column": 3 }
+            ],
+            "links": [
+              { "from": 0, "to": 1, "value": 1800 },
+              { "from": 2, "to": 1, "value": 400 },
+              { "from": 1, "to": 3, "value": 980 },
+              { "from": 1, "to": 4, "value": 720 },
+              { "from": 1, "to": 5, "value": 500 },
+              { "from": 5, "to": 6, "value": 360 },
+              { "from": 5, "to": 7, "value": 140 }
+            ]
+          }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0", "append": ["0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 93, "ops": [{ "op": "text", "index": 1, "append": "Chart kin" }] },
+  { "type": "ops", "seq": 94, "ops": [{ "op": "text", "index": 1, "append": "d=\"share\"" }] },
+  { "type": "ops", "seq": 95, "ops": [{ "op": "text", "index": 1, "append": " title=\"C" }] },
+  { "type": "ops", "seq": 96, "ops": [{ "op": "text", "index": 1, "append": "ost by pa" }] },
+  { "type": "ops", "seq": 97, "ops": [{ "op": "text", "index": 1, "append": "rt\" label" }] },
+  { "type": "ops", "seq": 98, "ops": [{ "op": "text", "index": 1, "append": "s={[\"Flig" }] },
+  { "type": "ops", "seq": 99, "ops": [{ "op": "text", "index": 1, "append": "hts\", \"Ho" }] },
+  { "type": "ops", "seq": 100, "ops": [{ "op": "text", "index": 1, "append": "tel\", \"Fo" }] },
+  { "type": "ops", "seq": 101, "ops": [{ "op": "text", "index": 1, "append": "od\"]} ser" }] },
+  { "type": "ops", "seq": 102, "ops": [{ "op": "text", "index": 1, "append": "ies={[{na" }] },
+  { "type": "ops", "seq": 103, "ops": [{ "op": "text", "index": 1, "append": "me: \"Cost" }] },
+  { "type": "ops", "seq": 104, "ops": [{ "op": "text", "index": 1, "append": "\", values" }] },
+  { "type": "ops", "seq": 105, "ops": [{ "op": "text", "index": 1, "append": ": [980, 7" }] },
+  { "type": "ops", "seq": 106, "ops": [{ "op": "text", "index": 1, "append": "20, 500]}" }] },
+  { "type": "ops", "seq": 107, "ops": [{ "op": "text", "index": 1, "append": "]} unit=\"" }] },
+  {
+    "type": "ops",
+    "seq": 108,
+    "ops": [{ "op": "text", "index": 1, "append": "$\"/>\n</Ca" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "0/2",
+          "tag": "Chart",
+          "props": {
+            "kind": "share",
+            "labels": ["Flights", "Hotel", "Food"],
+            "series": [{ "name": "Cost", "values": [980, 720, 500] }],
+            "unit": "$",
+            "title": "Cost by part"
+          }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "0", "append": ["0/2"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 109,
+    "ops": [{ "op": "text", "index": 1, "append": "rd>\n```\n\n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<Card title=\"Kyoto in May\" subti",
+          "roots": ["0"],
+          "errors": [],
+          "key": "1:0:dcbba72823a7af15"
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 110, "ops": [{ "op": "text", "index": 1, "append": "Two hotel" }] },
+  { "type": "ops", "seq": 111, "ops": [{ "op": "text", "index": 1, "append": "s are lef" }] },
+  { "type": "ops", "seq": 112, "ops": [{ "op": "text", "index": 1, "append": "t. Sora i" }] },
+  { "type": "ops", "seq": 113, "ops": [{ "op": "text", "index": 1, "append": "s close t" }] },
+  { "type": "ops", "seq": 114, "ops": [{ "op": "text", "index": 1, "append": "o everyth" }] },
+  { "type": "ops", "seq": 115, "ops": [{ "op": "text", "index": 1, "append": "ing, Mori" }] },
+  { "type": "ops", "seq": 116, "ops": [{ "op": "text", "index": 1, "append": " is quiet" }] },
+  {
+    "type": "ops",
+    "seq": 117,
+    "ops": [{ "op": "text", "index": 1, "append": ".\n\n```ui\n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": { "kind": "inline", "status": "streaming", "head": "", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 118,
+    "ops": [{ "op": "text", "index": 1, "append": "<Card tit" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card tit", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 119,
+    "ops": [{ "op": "text", "index": 1, "append": "le=\"Sora " }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card title=\"Sora ", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 120,
+    "ops": [{ "op": "text", "index": 1, "append": "or Mori\">" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": { "id": "0", "tag": "Card", "props": { "title": "Sora or Mori", "tone": "neutral" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Sora or Mori\">",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 121,
+    "ops": [{ "op": "text", "index": 1, "append": "\n  <Chart" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Sora or Mori\">\n  <C",
+          "roots": ["0"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 122, "ops": [{ "op": "text", "index": 1, "append": " kind=\"ra" }] },
+  { "type": "ops", "seq": 123, "ops": [{ "op": "text", "index": 1, "append": "dar\" titl" }] },
+  { "type": "ops", "seq": 124, "ops": [{ "op": "text", "index": 1, "append": "e=\"Scores" }] },
+  { "type": "ops", "seq": 125, "ops": [{ "op": "text", "index": 1, "append": " out of 1" }] },
+  { "type": "ops", "seq": 126, "ops": [{ "op": "text", "index": 1, "append": "0\" labels" }] },
+  { "type": "ops", "seq": 127, "ops": [{ "op": "text", "index": 1, "append": "={[\"Locat" }] },
+  { "type": "ops", "seq": 128, "ops": [{ "op": "text", "index": 1, "append": "ion\", \"Ro" }] },
+  { "type": "ops", "seq": 129, "ops": [{ "op": "text", "index": 1, "append": "oms\", \"Fo" }] },
+  { "type": "ops", "seq": 130, "ops": [{ "op": "text", "index": 1, "append": "od\", \"Qui" }] },
+  { "type": "ops", "seq": 131, "ops": [{ "op": "text", "index": 1, "append": "et\", \"Pri" }] },
+  { "type": "ops", "seq": 132, "ops": [{ "op": "text", "index": 1, "append": "ce\"]} ser" }] },
+  { "type": "ops", "seq": 133, "ops": [{ "op": "text", "index": 1, "append": "ies={[{na" }] },
+  { "type": "ops", "seq": 134, "ops": [{ "op": "text", "index": 1, "append": "me: \"Sora" }] },
+  { "type": "ops", "seq": 135, "ops": [{ "op": "text", "index": 1, "append": "\", values" }] },
+  { "type": "ops", "seq": 136, "ops": [{ "op": "text", "index": 1, "append": ": [9, 7, " }] },
+  { "type": "ops", "seq": 137, "ops": [{ "op": "text", "index": 1, "append": "8, 5, 6]}" }] },
+  { "type": "ops", "seq": 138, "ops": [{ "op": "text", "index": 1, "append": ", {name: " }] },
+  { "type": "ops", "seq": 139, "ops": [{ "op": "text", "index": 1, "append": "\"Mori\", v" }] },
+  { "type": "ops", "seq": 140, "ops": [{ "op": "text", "index": 1, "append": "alues: [6" }] },
+  { "type": "ops", "seq": 141, "ops": [{ "op": "text", "index": 1, "append": ", 8, 7, 9" }] },
+  { "type": "ops", "seq": 142, "ops": [{ "op": "text", "index": 1, "append": ", 8]}]} m" }] },
+  {
+    "type": "ops",
+    "seq": 143,
+    "ops": [{ "op": "text", "index": 1, "append": "ax={10}/>" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": {
+          "id": "0/0",
+          "tag": "Chart",
+          "props": {
+            "kind": "radar",
+            "labels": ["Location", "Rooms", "Food", "Quiet", "Price"],
+            "series": [
+              { "name": "Sora", "values": [9, 7, 8, 5, 6] },
+              { "name": "Mori", "values": [6, 8, 7, 9, 8] }
+            ],
+            "max": 10,
+            "title": "Scores out of 10"
+          }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0", "append": ["0/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 144, "ops": [{ "op": "text", "index": 1, "append": "\n  <Colum" }] },
+  {
+    "type": "ops",
+    "seq": 145,
+    "ops": [{ "op": "text", "index": 1, "append": "ns>\n    <" }],
+    "ui": [
+      { "op": "node", "e": 1, "f": 1, "node": { "id": "0/1", "tag": "Columns", "props": {}, "kids": [] } },
+      { "op": "kids", "e": 1, "f": 1, "id": "0", "append": ["0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 146, "ops": [{ "op": "text", "index": 1, "append": "Rating la" }] },
+  { "type": "ops", "seq": 147, "ops": [{ "op": "text", "index": 1, "append": "bel=\"Sora" }] },
+  { "type": "ops", "seq": 148, "ops": [{ "op": "text", "index": 1, "append": ", 1,204 r" }] },
+  { "type": "ops", "seq": 149, "ops": [{ "op": "text", "index": 1, "append": "eviews\" v" }] },
+  { "type": "ops", "seq": 150, "ops": [{ "op": "text", "index": 1, "append": "alue={4.3" }] },
+  {
+    "type": "ops",
+    "seq": 151,
+    "ops": [{ "op": "text", "index": 1, "append": "}/>\n    <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": { "id": "0/1/0", "tag": "Rating", "props": { "value": 4.3, "max": 5, "label": "Sora, 1,204 reviews" } }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0/1", "append": ["0/1/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 152, "ops": [{ "op": "text", "index": 1, "append": "Stat labe" }] },
+  { "type": "ops", "seq": 153, "ops": [{ "op": "text", "index": 1, "append": "l=\"Sora, " }] },
+  { "type": "ops", "seq": 154, "ops": [{ "op": "text", "index": 1, "append": "a night\" " }] },
+  { "type": "ops", "seq": 155, "ops": [{ "op": "text", "index": 1, "append": "value={14" }] },
+  { "type": "ops", "seq": 156, "ops": [{ "op": "text", "index": 1, "append": "4} unit=\"" }] },
+  { "type": "ops", "seq": 157, "ops": [{ "op": "text", "index": 1, "append": "$\" delta=" }] },
+  { "type": "ops", "seq": 158, "ops": [{ "op": "text", "index": 1, "append": "\"+12\" tre" }] },
+  { "type": "ops", "seq": 159, "ops": [{ "op": "text", "index": 1, "append": "nd={[118," }] },
+  { "type": "ops", "seq": 160, "ops": [{ "op": "text", "index": 1, "append": " 121, 119" }] },
+  { "type": "ops", "seq": 161, "ops": [{ "op": "text", "index": 1, "append": ", 126, 13" }] },
+  { "type": "ops", "seq": 162, "ops": [{ "op": "text", "index": 1, "append": "2, 129, 1" }] },
+  { "type": "ops", "seq": 163, "ops": [{ "op": "text", "index": 1, "append": "38, 144]}" }] },
+  {
+    "type": "ops",
+    "seq": 164,
+    "ops": [{ "op": "text", "index": 1, "append": "/>\n  </Co" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": {
+          "id": "0/1/1",
+          "tag": "Stat",
+          "props": {
+            "label": "Sora, a night",
+            "value": 144,
+            "unit": "$",
+            "delta": "+12",
+            "tone": "neutral",
+            "trend": [118, 121, 119, 126, 132, 129, 138, 144]
+          }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0/1", "append": ["0/1/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 165, "ops": [{ "op": "text", "index": 1, "append": "lumns>\n  " }] },
+  { "type": "ops", "seq": 166, "ops": [{ "op": "text", "index": 1, "append": "<Chart ki" }] },
+  { "type": "ops", "seq": 167, "ops": [{ "op": "text", "index": 1, "append": "nd=\"funne" }] },
+  { "type": "ops", "seq": 168, "ops": [{ "op": "text", "index": 1, "append": "l\" title=" }] },
+  { "type": "ops", "seq": 169, "ops": [{ "op": "text", "index": 1, "append": "\"How the " }] },
+  { "type": "ops", "seq": 170, "ops": [{ "op": "text", "index": 1, "append": "list got " }] },
+  { "type": "ops", "seq": 171, "ops": [{ "op": "text", "index": 1, "append": "short\" la" }] },
+  { "type": "ops", "seq": 172, "ops": [{ "op": "text", "index": 1, "append": "bels={[\"H" }] },
+  { "type": "ops", "seq": 173, "ops": [{ "op": "text", "index": 1, "append": "otels in " }] },
+  { "type": "ops", "seq": 174, "ops": [{ "op": "text", "index": 1, "append": "Kyoto\", \"" }] },
+  { "type": "ops", "seq": 175, "ops": [{ "op": "text", "index": 1, "append": "Two beds\"" }] },
+  { "type": "ops", "seq": 176, "ops": [{ "op": "text", "index": 1, "append": ", \"Under " }] },
+  { "type": "ops", "seq": 177, "ops": [{ "op": "text", "index": 1, "append": "$150\", \"F" }] },
+  { "type": "ops", "seq": 178, "ops": [{ "op": "text", "index": 1, "append": "ree in Ma" }] },
+  { "type": "ops", "seq": 179, "ops": [{ "op": "text", "index": 1, "append": "y\"]} seri" }] },
+  { "type": "ops", "seq": 180, "ops": [{ "op": "text", "index": 1, "append": "es={[{nam" }] },
+  { "type": "ops", "seq": 181, "ops": [{ "op": "text", "index": 1, "append": "e: \"Hotel" }] },
+  { "type": "ops", "seq": 182, "ops": [{ "op": "text", "index": 1, "append": "s\", value" }] },
+  { "type": "ops", "seq": 183, "ops": [{ "op": "text", "index": 1, "append": "s: [412, " }] },
+  { "type": "ops", "seq": 184, "ops": [{ "op": "text", "index": 1, "append": "168, 61, " }] },
+  {
+    "type": "ops",
+    "seq": 185,
+    "ops": [{ "op": "text", "index": 1, "append": "14]}]}/>\n" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": {
+          "id": "0/2",
+          "tag": "Chart",
+          "props": {
+            "kind": "funnel",
+            "labels": ["Hotels in Kyoto", "Two beds", "Under $150", "Free in May"],
+            "series": [{ "name": "Hotels", "values": [412, 168, 61, 14] }],
+            "title": "How the list got short"
+          }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0", "append": ["0/2"] }
+    ]
+  },
+  { "type": "ops", "seq": 186, "ops": [{ "op": "text", "index": 1, "append": "  <Rings " }] },
+  { "type": "ops", "seq": 187, "ops": [{ "op": "text", "index": 1, "append": "title=\"A " }] },
+  { "type": "ops", "seq": 188, "ops": [{ "op": "text", "index": 1, "append": "day on fo" }] },
+  {
+    "type": "ops",
+    "seq": 189,
+    "ops": [{ "op": "text", "index": 1, "append": "ot\">\n    " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": { "id": "0/3", "tag": "Rings", "props": { "title": "A day on foot" }, "kids": [] }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0", "append": ["0/3"] }
+    ]
+  },
+  { "type": "ops", "seq": 190, "ops": [{ "op": "text", "index": 1, "append": "<Ring lab" }] },
+  { "type": "ops", "seq": 191, "ops": [{ "op": "text", "index": 1, "append": "el=\"Steps" }] },
+  { "type": "ops", "seq": 192, "ops": [{ "op": "text", "index": 1, "append": "\" value={" }] },
+  { "type": "ops", "seq": 193, "ops": [{ "op": "text", "index": 1, "append": "11840} ma" }] },
+  { "type": "ops", "seq": 194, "ops": [{ "op": "text", "index": 1, "append": "x={10000}" }] },
+  { "type": "ops", "seq": 195, "ops": [{ "op": "text", "index": 1, "append": " unit=\"st" }] },
+  {
+    "type": "ops",
+    "seq": 196,
+    "ops": [{ "op": "text", "index": 1, "append": "eps\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": {
+          "id": "0/3/0",
+          "tag": "Ring",
+          "props": { "label": "Steps", "value": 11840, "max": 10000, "unit": "steps" }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0/3", "append": ["0/3/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 197, "ops": [{ "op": "text", "index": 1, "append": "  <Ring l" }] },
+  { "type": "ops", "seq": 198, "ops": [{ "op": "text", "index": 1, "append": "abel=\"Dis" }] },
+  { "type": "ops", "seq": 199, "ops": [{ "op": "text", "index": 1, "append": "tance\" va" }] },
+  { "type": "ops", "seq": 200, "ops": [{ "op": "text", "index": 1, "append": "lue={6.2}" }] },
+  { "type": "ops", "seq": 201, "ops": [{ "op": "text", "index": 1, "append": " max={8} " }] },
+  { "type": "ops", "seq": 202, "ops": [{ "op": "text", "index": 1, "append": "unit=\"km\"" }] },
+  {
+    "type": "ops",
+    "seq": 203,
+    "ops": [{ "op": "text", "index": 1, "append": "/>\n    <R" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": { "id": "0/3/1", "tag": "Ring", "props": { "label": "Distance", "value": 6.2, "max": 8, "unit": "km" } }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0/3", "append": ["0/3/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 204, "ops": [{ "op": "text", "index": 1, "append": "ing label" }] },
+  { "type": "ops", "seq": 205, "ops": [{ "op": "text", "index": 1, "append": "=\"Active\"" }] },
+  { "type": "ops", "seq": 206, "ops": [{ "op": "text", "index": 1, "append": " value={4" }] },
+  { "type": "ops", "seq": 207, "ops": [{ "op": "text", "index": 1, "append": "8} max={6" }] },
+  { "type": "ops", "seq": 208, "ops": [{ "op": "text", "index": 1, "append": "0} unit=\"" }] },
+  {
+    "type": "ops",
+    "seq": 209,
+    "ops": [{ "op": "text", "index": 1, "append": "min\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 1,
+        "node": { "id": "0/3/2", "tag": "Ring", "props": { "label": "Active", "value": 48, "max": 60, "unit": "min" } }
+      },
+      { "op": "kids", "e": 1, "f": 1, "id": "0/3", "append": ["0/3/2"] }
+    ]
+  },
+  { "type": "ops", "seq": 210, "ops": [{ "op": "text", "index": 1, "append": "</Rings>\n" }] },
+  { "type": "ops", "seq": 211, "ops": [{ "op": "text", "index": 1, "append": "</Card>\n`" }] },
+  {
+    "type": "ops",
+    "seq": 212,
+    "ops": [{ "op": "text", "index": 1, "append": "``\n\nPick " }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 1,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<Card title=\"Sora or Mori\">\n  <C",
+          "roots": ["0"],
+          "errors": [],
+          "key": "1:1:b21d4cdcc9aae29d"
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 213, "ops": [{ "op": "text", "index": 1, "append": "your days" }] },
+  { "type": "ops", "seq": 214, "ops": [{ "op": "text", "index": 1, "append": " here.\n\n`" }] },
+  {
+    "type": "ops",
+    "seq": 215,
+    "ops": [{ "op": "text", "index": 1, "append": "``ui\n<Sta" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Sta", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 216,
+    "ops": [{ "op": "text", "index": 1, "append": "te start=" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<State start=", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 217,
+    "ops": [{ "op": "text", "index": 1, "append": "\"2027-05-" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State start=\"2027-05-",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 218,
+    "ops": [{ "op": "text", "index": 1, "append": "03\" end=\"" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State start=\"2027-05-03\" end=\"",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 219,
+    "ops": [{ "op": "text", "index": 1, "append": "\" arrive=" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State start=\"2027-05-03\" end=\"\"",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 220, "ops": [{ "op": "text", "index": 1, "append": "\"15:10\" p" }] },
+  { "type": "ops", "seq": 221, "ops": [{ "op": "text", "index": 1, "append": "assport={" }] },
+  {
+    "type": "ops",
+    "seq": 222,
+    "ops": [{ "op": "text", "index": 1, "append": "true}/>\n<" }],
+    "ui": [
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": { "values": { "start": "2027-05-03", "end": "", "arrive": "15:10", "passport": true }, "sent": [] }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 223, "ops": [{ "op": "text", "index": 1, "append": "Card titl" }] },
+  { "type": "ops", "seq": 224, "ops": [{ "op": "text", "index": 1, "append": "e=\"Your p" }] },
+  {
+    "type": "ops",
+    "seq": 225,
+    "ops": [{ "op": "text", "index": 1, "append": "lan\">\n  <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1", "tag": "Card", "props": { "title": "Your plan", "tone": "neutral" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State start=\"2027-05-03\" end=\"\"",
+          "roots": ["1"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 226,
+    "ops": [{ "op": "text", "index": 1, "append": "Columns>\n" }],
+    "ui": [
+      { "op": "node", "e": 1, "f": 2, "node": { "id": "1/0", "tag": "Columns", "props": {}, "kids": [] } },
+      { "op": "kids", "e": 1, "f": 2, "id": "1", "append": ["1/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 227, "ops": [{ "op": "text", "index": 1, "append": "    <Date" }] },
+  { "type": "ops", "seq": 228, "ops": [{ "op": "text", "index": 1, "append": "Field bin" }] },
+  { "type": "ops", "seq": 229, "ops": [{ "op": "text", "index": 1, "append": "d=\"start\"" }] },
+  { "type": "ops", "seq": 230, "ops": [{ "op": "text", "index": 1, "append": " label=\"F" }] },
+  { "type": "ops", "seq": 231, "ops": [{ "op": "text", "index": 1, "append": "irst day\"" }] },
+  { "type": "ops", "seq": 232, "ops": [{ "op": "text", "index": 1, "append": " min=\"202" }] },
+  { "type": "ops", "seq": 233, "ops": [{ "op": "text", "index": 1, "append": "7-05-01\" " }] },
+  { "type": "ops", "seq": 234, "ops": [{ "op": "text", "index": 1, "append": "max=\"2027" }] },
+  {
+    "type": "ops",
+    "seq": 235,
+    "ops": [{ "op": "text", "index": 1, "append": "-05-31\"/>" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "1/0/0",
+          "tag": "DateField",
+          "props": { "bind": "start", "label": "First day", "min": "2027-05-01", "max": "2027-05-31" }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1/0", "append": ["1/0/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 236, "ops": [{ "op": "text", "index": 1, "append": "\n    <Dat" }] },
+  { "type": "ops", "seq": 237, "ops": [{ "op": "text", "index": 1, "append": "eField bi" }] },
+  { "type": "ops", "seq": 238, "ops": [{ "op": "text", "index": 1, "append": "nd=\"end\" " }] },
+  { "type": "ops", "seq": 239, "ops": [{ "op": "text", "index": 1, "append": "label=\"La" }] },
+  { "type": "ops", "seq": 240, "ops": [{ "op": "text", "index": 1, "append": "st day\" m" }] },
+  { "type": "ops", "seq": 241, "ops": [{ "op": "text", "index": 1, "append": "in={start" }] },
+  {
+    "type": "ops",
+    "seq": 242,
+    "ops": [{ "op": "text", "index": 1, "append": "}/>\n    <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "1/0/1",
+          "tag": "DateField",
+          "props": { "bind": "end", "label": "Last day", "min": "2027-05-03" }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1/0", "append": ["1/0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 243, "ops": [{ "op": "text", "index": 1, "append": "TimeField" }] },
+  { "type": "ops", "seq": 244, "ops": [{ "op": "text", "index": 1, "append": " bind=\"ar" }] },
+  { "type": "ops", "seq": 245, "ops": [{ "op": "text", "index": 1, "append": "rive\" lab" }] },
+  { "type": "ops", "seq": 246, "ops": [{ "op": "text", "index": 1, "append": "el=\"Check" }] },
+  { "type": "ops", "seq": 247, "ops": [{ "op": "text", "index": 1, "append": "-in\" step" }] },
+  {
+    "type": "ops",
+    "seq": 248,
+    "ops": [{ "op": "text", "index": 1, "append": "={15}/>\n " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/0/2", "tag": "TimeField", "props": { "bind": "arrive", "label": "Check-in", "step": 15 } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1/0", "append": ["1/0/2"] },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": { "values": { "start": "2027-05-03", "end": "", "arrive": "15:00", "passport": true }, "sent": [] }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 249, "ops": [{ "op": "text", "index": 1, "append": " </Column" }] },
+  { "type": "ops", "seq": 250, "ops": [{ "op": "text", "index": 1, "append": "s>\n  <Sta" }] },
+  { "type": "ops", "seq": 251, "ops": [{ "op": "text", "index": 1, "append": "t label=\"" }] },
+  { "type": "ops", "seq": 252, "ops": [{ "op": "text", "index": 1, "append": "Nights\" v" }] },
+  { "type": "ops", "seq": 253, "ops": [{ "op": "text", "index": 1, "append": "alue={day" }] },
+  { "type": "ops", "seq": 254, "ops": [{ "op": "text", "index": 1, "append": "s(start, " }] },
+  {
+    "type": "ops",
+    "seq": 255,
+    "ops": [{ "op": "text", "index": 1, "append": "end)}/>\n " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/1", "tag": "Stat", "props": { "label": "Nights", "value": "—", "tone": "neutral" } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1", "append": ["1/1"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 256,
+    "ops": [{ "op": "text", "index": 1, "append": " <Text>Yo" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/2", "tag": "Text", "props": { "muted": false }, "text": "Yo" }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1", "append": ["1/2"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 257,
+    "ops": [{ "op": "text", "index": 1, "append": "u land on" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": "u land on" }]
+  },
+  { "type": "ops", "seq": 258, "ops": [{ "op": "text", "index": 1, "append": " {format(" }] },
+  { "type": "ops", "seq": 259, "ops": [{ "op": "text", "index": 1, "append": "start, \"w" }] },
+  {
+    "type": "ops",
+    "seq": 260,
+    "ops": [{ "op": "text", "index": 1, "append": "eekday\")}" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": " Mon" }]
+  },
+  {
+    "type": "ops",
+    "seq": 261,
+    "ops": [{ "op": "text", "index": 1, "append": ", {format" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": "," }]
+  },
+  { "type": "ops", "seq": 262, "ops": [{ "op": "text", "index": 1, "append": "(start, \"" }] },
+  {
+    "type": "ops",
+    "seq": 263,
+    "ops": [{ "op": "text", "index": 1, "append": "date\")}. " }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": " May 3, 2027." }]
+  },
+  {
+    "type": "ops",
+    "seq": 264,
+    "ops": [{ "op": "text", "index": 1, "append": "Cancel fo" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": " Cancel fo" }]
+  },
+  {
+    "type": "ops",
+    "seq": 265,
+    "ops": [{ "op": "text", "index": 1, "append": "r free un" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": "r free un" }]
+  },
+  {
+    "type": "ops",
+    "seq": 266,
+    "ops": [{ "op": "text", "index": 1, "append": "til {form" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": "til" }]
+  },
+  { "type": "ops", "seq": 267, "ops": [{ "op": "text", "index": 1, "append": "at(addDay" }] },
+  { "type": "ops", "seq": 268, "ops": [{ "op": "text", "index": 1, "append": "s(start, " }] },
+  { "type": "ops", "seq": 269, "ops": [{ "op": "text", "index": 1, "append": "-7), \"dat" }] },
+  {
+    "type": "ops",
+    "seq": 270,
+    "ops": [{ "op": "text", "index": 1, "append": "e\")}.</Te" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/2", "append": " Apr 26, 2027." }]
+  },
+  { "type": "ops", "seq": 271, "ops": [{ "op": "text", "index": 1, "append": "xt>\n  <De" }] },
+  { "type": "ops", "seq": 272, "ops": [{ "op": "text", "index": 1, "append": "tails lab" }] },
+  { "type": "ops", "seq": 273, "ops": [{ "op": "text", "index": 1, "append": "el=\"What " }] },
+  { "type": "ops", "seq": 274, "ops": [{ "op": "text", "index": 1, "append": "to pack\" " }] },
+  {
+    "type": "ops",
+    "seq": 275,
+    "ops": [{ "op": "text", "index": 1, "append": "open>\n   " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/3", "tag": "Details", "props": { "label": "What to pack", "open": true }, "kids": [] }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1", "append": ["1/3"] }
+    ]
+  },
+  { "type": "ops", "seq": 276, "ops": [{ "op": "text", "index": 1, "append": " <Check b" }] },
+  { "type": "ops", "seq": 277, "ops": [{ "op": "text", "index": 1, "append": "ind=\"pass" }] },
+  { "type": "ops", "seq": 278, "ops": [{ "op": "text", "index": 1, "append": "port\" lab" }] },
+  { "type": "ops", "seq": 279, "ops": [{ "op": "text", "index": 1, "append": "el=\"Passp" }] },
+  {
+    "type": "ops",
+    "seq": 280,
+    "ops": [{ "op": "text", "index": 1, "append": "ort\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/3/0", "tag": "Check", "props": { "bind": "passport", "label": "Passport" } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1/3", "append": ["1/3/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 281, "ops": [{ "op": "text", "index": 1, "append": "  <Check " }] },
+  { "type": "ops", "seq": 282, "ops": [{ "op": "text", "index": 1, "append": "bind=\"ada" }] },
+  { "type": "ops", "seq": 283, "ops": [{ "op": "text", "index": 1, "append": "pter\" lab" }] },
+  { "type": "ops", "seq": 284, "ops": [{ "op": "text", "index": 1, "append": "el=\"Power" }] },
+  { "type": "ops", "seq": 285, "ops": [{ "op": "text", "index": 1, "append": " adapter\"" }] },
+  {
+    "type": "ops",
+    "seq": 286,
+    "ops": [{ "op": "text", "index": 1, "append": "/>\n    <C" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/3/1", "tag": "Check", "props": { "bind": "adapter", "label": "Power adapter" } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1/3", "append": ["1/3/1"] },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": { "start": "2027-05-03", "end": "", "arrive": "15:00", "passport": true, "adapter": false },
+          "sent": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 287, "ops": [{ "op": "text", "index": 1, "append": "heck bind" }] },
+  { "type": "ops", "seq": 288, "ops": [{ "op": "text", "index": 1, "append": "=\"shoes\" " }] },
+  { "type": "ops", "seq": 289, "ops": [{ "op": "text", "index": 1, "append": "label=\"Wa" }] },
+  { "type": "ops", "seq": 290, "ops": [{ "op": "text", "index": 1, "append": "lking sho" }] },
+  {
+    "type": "ops",
+    "seq": 291,
+    "ops": [{ "op": "text", "index": 1, "append": "es\"/>\n  <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/3/2", "tag": "Check", "props": { "bind": "shoes", "label": "Walking shoes" } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1/3", "append": ["1/3/2"] },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": {
+            "start": "2027-05-03",
+            "end": "",
+            "arrive": "15:00",
+            "passport": true,
+            "adapter": false,
+            "shoes": false
+          },
+          "sent": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 292, "ops": [{ "op": "text", "index": 1, "append": "/Details>" }] },
+  { "type": "ops", "seq": 293, "ops": [{ "op": "text", "index": 1, "append": "\n  <Ratin" }] },
+  { "type": "ops", "seq": 294, "ops": [{ "op": "text", "index": 1, "append": "g bind=\"s" }] },
+  { "type": "ops", "seq": 295, "ops": [{ "op": "text", "index": 1, "append": "tars\" lab" }] },
+  { "type": "ops", "seq": 296, "ops": [{ "op": "text", "index": 1, "append": "el=\"How i" }] },
+  { "type": "ops", "seq": 297, "ops": [{ "op": "text", "index": 1, "append": "s this pl" }] },
+  {
+    "type": "ops",
+    "seq": 298,
+    "ops": [{ "op": "text", "index": 1, "append": "an?\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/4", "tag": "Rating", "props": { "bind": "stars", "label": "How is this plan?", "max": 5 } }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1", "append": ["1/4"] },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": {
+            "start": "2027-05-03",
+            "end": "",
+            "arrive": "15:00",
+            "passport": true,
+            "adapter": false,
+            "shoes": false,
+            "stars": 0
+          },
+          "sent": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 299, "ops": [{ "op": "text", "index": 1, "append": "<Button t" }] },
+  { "type": "ops", "seq": 300, "ops": [{ "op": "text", "index": 1, "append": "one=\"info" }] },
+  { "type": "ops", "seq": 301, "ops": [{ "op": "text", "index": 1, "append": "\" send={\"" }] },
+  { "type": "ops", "seq": 302, "ops": [{ "op": "text", "index": 1, "append": "Book Kyot" }] },
+  { "type": "ops", "seq": 303, "ops": [{ "op": "text", "index": 1, "append": "o from \" " }] },
+  { "type": "ops", "seq": 304, "ops": [{ "op": "text", "index": 1, "append": "+ start +" }] },
+  { "type": "ops", "seq": 305, "ops": [{ "op": "text", "index": 1, "append": " \" to \" +" }] },
+  { "type": "ops", "seq": 306, "ops": [{ "op": "text", "index": 1, "append": " end + \"," }] },
+  { "type": "ops", "seq": 307, "ops": [{ "op": "text", "index": 1, "append": " check-in" }] },
+  { "type": "ops", "seq": 308, "ops": [{ "op": "text", "index": 1, "append": " at \" + a" }] },
+  { "type": "ops", "seq": 309, "ops": [{ "op": "text", "index": 1, "append": "rrive + \"" }] },
+  {
+    "type": "ops",
+    "seq": 310,
+    "ops": [{ "op": "text", "index": 1, "append": ".\"}>Book " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "info", "send": "Book Kyoto from 2027-05-03 to , check-in at 15:00." },
+          "text": "Book"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 2, "id": "1", "append": ["1/5"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 311,
+    "ops": [{ "op": "text", "index": 1, "append": "it</Butto" }],
+    "ui": [{ "op": "text", "e": 1, "f": 2, "id": "1/5", "append": " it" }]
+  },
+  { "type": "ops", "seq": 312, "ops": [{ "op": "text", "index": 1, "append": "n>\n</Card" }] },
+  {
+    "type": "ops",
+    "seq": 313,
+    "ops": [{ "op": "text", "index": 1, "append": ">\n```\n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 2,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<State start=\"2027-05-03\" end=\"\"",
+          "roots": ["1"],
+          "errors": [],
+          "reads": ["start", "end", "arrive"],
+          "key": "1:2:e337558b67e94596"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 314,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": { "id": "1/1", "tag": "Stat", "props": { "label": "Nights", "value": 5, "tone": "neutral" } }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "info", "send": "Book Kyoto from 2027-05-03 to 2027-05-08, check-in at 15:00." },
+          "text": "Book it"
+        }
+      },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": {
+            "start": "2027-05-03",
+            "end": "2027-05-08",
+            "arrive": "15:00",
+            "passport": true,
+            "adapter": false,
+            "shoes": false,
+            "stars": 0
+          },
+          "sent": [],
+          "echo": { "page-a": 1 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 315,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 2,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "info", "send": "Book Kyoto from 2027-05-03 to 2027-05-08, check-in at 16:30." },
+          "text": "Book it"
+        }
+      },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": {
+            "start": "2027-05-03",
+            "end": "2027-05-08",
+            "arrive": "16:30",
+            "passport": true,
+            "adapter": false,
+            "shoes": false,
+            "stars": 0
+          },
+          "sent": [],
+          "echo": { "page-a": 2 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 316,
+    "ops": [],
+    "ui": [
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": {
+            "start": "2027-05-03",
+            "end": "2027-05-08",
+            "arrive": "16:30",
+            "passport": true,
+            "adapter": true,
+            "shoes": false,
+            "stars": 0
+          },
+          "sent": [],
+          "echo": { "page-a": 3 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 317,
+    "ops": [],
+    "ui": [
+      {
+        "op": "live",
+        "e": 1,
+        "f": 2,
+        "live": {
+          "values": {
+            "start": "2027-05-03",
+            "end": "2027-05-08",
+            "arrive": "16:30",
+            "passport": true,
+            "adapter": true,
+            "shoes": false,
+            "stars": 4
+          },
+          "sent": [],
+          "echo": { "page-a": 4 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "sync",
+    "seq": 317,
+    "entries": [
+      {
+        "kind": "user",
+        "ts": 1766300000000,
+        "text": "Plan five nights in Kyoto and help me pick a hotel.",
+        "promptIndex": 0
+      },
+      {
+        "kind": "assistant",
+        "ts": 1766300001000,
+        "text": "Here is the trip in one place. First the days and the money.\n\n```ui\n<Card title=\"Kyoto in May\" subtitle=\"5 nights for two\">\n  <Timeline>\n    <Event time=\"09:00\" title=\"Land at Kansai\" tone=\"success\">Take the **Haruka** train to Kyoto, 75 minutes.</Event>\n    <Event time=\"13:00\" title=\"Lunch at Nishiki market\"/>\n    <Event time=\"Day 2\" title=\"Fushimi Inari\" tone=\"info\">Go before 8:00. The path is quiet then.</Event>\n    <Event time=\"Day 5\" title=\"Rain in the forecast\" tone=\"warning\">Keep the museum for this day.</Event>\n  </Timeline>\n  <Flow title=\"Where the money goes\" unit=\"$\" links={[\n    [\"Savings\", \"Trip\", 1800], [\"Gift\", \"Trip\", 400],\n    [\"Trip\", \"Flights\", 980], [\"Trip\", \"Hotel\", 720], [\"Trip\", \"Food\", 500],\n    {from: \"Food\", to: \"Restaurants\", value: 360}, {from: \"Food\", to: \"Markets\", value: 140}\n  ]}/>\n  <Chart kind=\"share\" title=\"Cost by part\" labels={[\"Flights\", \"Hotel\", \"Food\"]} series={[{name: \"Cost\", values: [980, 720, 500]}]} unit=\"$\"/>\n</Card>\n```\n\nTwo hotels are left. Sora is close to everything, Mori is quiet.\n\n```ui\n<Card title=\"Sora or Mori\">\n  <Chart kind=\"radar\" title=\"Scores out of 10\" labels={[\"Location\", \"Rooms\", \"Food\", \"Quiet\", \"Price\"]} series={[{name: \"Sora\", values: [9, 7, 8, 5, 6]}, {name: \"Mori\", values: [6, 8, 7, 9, 8]}]} max={10}/>\n  <Columns>\n    <Rating label=\"Sora, 1,204 reviews\" value={4.3}/>\n    <Stat label=\"Sora, a night\" value={144} unit=\"$\" delta=\"+12\" trend={[118, 121, 119, 126, 132, 129, 138, 144]}/>\n  </Columns>\n  <Chart kind=\"funnel\" title=\"How the list got short\" labels={[\"Hotels in Kyoto\", \"Two beds\", \"Under $150\", \"Free in May\"]} series={[{name: \"Hotels\", values: [412, 168, 61, 14]}]}/>\n  <Rings title=\"A day on foot\">\n    <Ring label=\"Steps\" value={11840} max={10000} unit=\"steps\"/>\n    <Ring label=\"Distance\" value={6.2} max={8} unit=\"km\"/>\n    <Ring label=\"Active\" value={48} max={60} unit=\"min\"/>\n  </Rings>\n</Card>\n```\n\nPick your days here.\n\n```ui\n<State start=\"2027-05-03\" end=\"\" arrive=\"15:10\" passport={true}/>\n<Card title=\"Your plan\">\n  <Columns>\n    <DateField bind=\"start\" label=\"First day\" min=\"2027-05-01\" max=\"2027-05-31\"/>\n    <DateField bind=\"end\" label=\"Last day\" min={start}/>\n    <TimeField bind=\"arrive\" label=\"Check-in\" step={15}/>\n  </Columns>\n  <Stat label=\"Nights\" value={days(start, end)}/>\n  <Text>You land on {format(start, \"weekday\")}, {format(start, \"date\")}. Cancel for free until {format(addDays(start, -7), \"date\")}.</Text>\n  <Details label=\"What to pack\" open>\n    <Check bind=\"passport\" label=\"Passport\"/>\n    <Check bind=\"adapter\" label=\"Power adapter\"/>\n    <Check bind=\"shoes\" label=\"Walking shoes\"/>\n  </Details>\n  <Rating bind=\"stars\" label=\"How is this plan?\"/>\n  <Button tone=\"info\" send={\"Book Kyoto from \" + start + \" to \" + end + \", check-in at \" + arrive + \".\"}>Book it</Button>\n</Card>\n```\n"
+      }
+    ],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": [
+      {
+        "e": 1,
+        "fences": [
+          {
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Kyoto in May\" subti",
+              "roots": ["0"],
+              "errors": [],
+              "key": "1:0:dcbba72823a7af15"
+            },
+            "nodes": [
+              {
+                "id": "0",
+                "tag": "Card",
+                "props": { "title": "Kyoto in May", "subtitle": "5 nights for two", "tone": "neutral" },
+                "kids": ["0/0", "0/1", "0/2"]
+              },
+              { "id": "0/0", "tag": "Timeline", "props": {}, "kids": ["0/0/0", "0/0/1", "0/0/2", "0/0/3"] },
+              {
+                "id": "0/0/0",
+                "tag": "Event",
+                "props": { "title": "Land at Kansai", "time": "09:00", "tone": "success" },
+                "text": "Take the **Haruka** train to Kyoto, 75 minutes."
+              },
+              {
+                "id": "0/0/1",
+                "tag": "Event",
+                "props": { "title": "Lunch at Nishiki market", "time": "13:00", "tone": "neutral" },
+                "text": ""
+              },
+              {
+                "id": "0/0/2",
+                "tag": "Event",
+                "props": { "title": "Fushimi Inari", "time": "Day 2", "tone": "info" },
+                "text": "Go before 8:00. The path is quiet then."
+              },
+              {
+                "id": "0/0/3",
+                "tag": "Event",
+                "props": { "title": "Rain in the forecast", "time": "Day 5", "tone": "warning" },
+                "text": "Keep the museum for this day."
+              },
+              {
+                "id": "0/1",
+                "tag": "Flow",
+                "props": {
+                  "title": "Where the money goes",
+                  "unit": "$",
+                  "nodes": [
+                    { "name": "Savings", "column": 0 },
+                    { "name": "Trip", "column": 1 },
+                    { "name": "Gift", "column": 0 },
+                    { "name": "Flights", "column": 2 },
+                    { "name": "Hotel", "column": 2 },
+                    { "name": "Food", "column": 2 },
+                    { "name": "Restaurants", "column": 3 },
+                    { "name": "Markets", "column": 3 }
+                  ],
+                  "links": [
+                    { "from": 0, "to": 1, "value": 1800 },
+                    { "from": 2, "to": 1, "value": 400 },
+                    { "from": 1, "to": 3, "value": 980 },
+                    { "from": 1, "to": 4, "value": 720 },
+                    { "from": 1, "to": 5, "value": 500 },
+                    { "from": 5, "to": 6, "value": 360 },
+                    { "from": 5, "to": 7, "value": 140 }
+                  ]
+                }
+              },
+              {
+                "id": "0/2",
+                "tag": "Chart",
+                "props": {
+                  "kind": "share",
+                  "labels": ["Flights", "Hotel", "Food"],
+                  "series": [{ "name": "Cost", "values": [980, 720, 500] }],
+                  "unit": "$",
+                  "title": "Cost by part"
+                }
+              }
+            ]
+          },
+          {
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Sora or Mori\">\n  <C",
+              "roots": ["0"],
+              "errors": [],
+              "key": "1:1:b21d4cdcc9aae29d"
+            },
+            "nodes": [
+              {
+                "id": "0",
+                "tag": "Card",
+                "props": { "title": "Sora or Mori", "tone": "neutral" },
+                "kids": ["0/0", "0/1", "0/2", "0/3"]
+              },
+              {
+                "id": "0/0",
+                "tag": "Chart",
+                "props": {
+                  "kind": "radar",
+                  "labels": ["Location", "Rooms", "Food", "Quiet", "Price"],
+                  "series": [
+                    { "name": "Sora", "values": [9, 7, 8, 5, 6] },
+                    { "name": "Mori", "values": [6, 8, 7, 9, 8] }
+                  ],
+                  "max": 10,
+                  "title": "Scores out of 10"
+                }
+              },
+              { "id": "0/1", "tag": "Columns", "props": {}, "kids": ["0/1/0", "0/1/1"] },
+              { "id": "0/1/0", "tag": "Rating", "props": { "value": 4.3, "max": 5, "label": "Sora, 1,204 reviews" } },
+              {
+                "id": "0/1/1",
+                "tag": "Stat",
+                "props": {
+                  "label": "Sora, a night",
+                  "value": 144,
+                  "unit": "$",
+                  "delta": "+12",
+                  "tone": "neutral",
+                  "trend": [118, 121, 119, 126, 132, 129, 138, 144]
+                }
+              },
+              {
+                "id": "0/2",
+                "tag": "Chart",
+                "props": {
+                  "kind": "funnel",
+                  "labels": ["Hotels in Kyoto", "Two beds", "Under $150", "Free in May"],
+                  "series": [{ "name": "Hotels", "values": [412, 168, 61, 14] }],
+                  "title": "How the list got short"
+                }
+              },
+              {
+                "id": "0/3",
+                "tag": "Rings",
+                "props": { "title": "A day on foot" },
+                "kids": ["0/3/0", "0/3/1", "0/3/2"]
+              },
+              {
+                "id": "0/3/0",
+                "tag": "Ring",
+                "props": { "label": "Steps", "value": 11840, "max": 10000, "unit": "steps" }
+              },
+              { "id": "0/3/1", "tag": "Ring", "props": { "label": "Distance", "value": 6.2, "max": 8, "unit": "km" } },
+              { "id": "0/3/2", "tag": "Ring", "props": { "label": "Active", "value": 48, "max": 60, "unit": "min" } }
+            ]
+          },
+          {
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<State start=\"2027-05-03\" end=\"\"",
+              "roots": ["1"],
+              "errors": [],
+              "reads": ["start", "end", "arrive"],
+              "key": "1:2:e337558b67e94596"
+            },
+            "nodes": [
+              {
+                "id": "1",
+                "tag": "Card",
+                "props": { "title": "Your plan", "tone": "neutral" },
+                "kids": ["1/0", "1/1", "1/2", "1/3", "1/4", "1/5"]
+              },
+              { "id": "1/0", "tag": "Columns", "props": {}, "kids": ["1/0/0", "1/0/1", "1/0/2"] },
+              {
+                "id": "1/0/0",
+                "tag": "DateField",
+                "props": { "bind": "start", "label": "First day", "min": "2027-05-01", "max": "2027-05-31" }
+              },
+              {
+                "id": "1/0/1",
+                "tag": "DateField",
+                "props": { "bind": "end", "label": "Last day", "min": "2027-05-03" }
+              },
+              { "id": "1/0/2", "tag": "TimeField", "props": { "bind": "arrive", "label": "Check-in", "step": 15 } },
+              { "id": "1/1", "tag": "Stat", "props": { "label": "Nights", "value": 5, "tone": "neutral" } },
+              {
+                "id": "1/2",
+                "tag": "Text",
+                "props": { "muted": false },
+                "text": "You land on Mon, May 3, 2027. Cancel for free until Apr 26, 2027."
+              },
+              {
+                "id": "1/3",
+                "tag": "Details",
+                "props": { "label": "What to pack", "open": true },
+                "kids": ["1/3/0", "1/3/1", "1/3/2"]
+              },
+              { "id": "1/3/0", "tag": "Check", "props": { "bind": "passport", "label": "Passport" } },
+              { "id": "1/3/1", "tag": "Check", "props": { "bind": "adapter", "label": "Power adapter" } },
+              { "id": "1/3/2", "tag": "Check", "props": { "bind": "shoes", "label": "Walking shoes" } },
+              { "id": "1/4", "tag": "Rating", "props": { "bind": "stars", "label": "How is this plan?", "max": 5 } },
+              {
+                "id": "1/5",
+                "tag": "Button",
+                "props": { "tone": "info", "send": "Book Kyoto from 2027-05-03 to 2027-05-08, check-in at 16:30." },
+                "text": "Book it"
+              }
+            ],
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "2027-05-08",
+                "arrive": "16:30",
+                "passport": true,
+                "adapter": true,
+                "shoes": false,
+                "stars": 4
+              },
+              "sent": [],
+              "echo": { "page-a": 4 }
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

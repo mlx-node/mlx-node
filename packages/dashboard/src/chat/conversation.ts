@@ -1,8 +1,12 @@
 /**
  * One conversation's event stream: the transcript reducer (seeded from disk, then fed live lines), the redacted view
- * every attached page has been sent, the per-conversation `seq`, and the 33 ms op batching. Every string bound for
- * the page passes the redactor; an open text entry holds back its last characters so a secret split over two chunks
- * is still caught.
+ * every attached page has been sent, each page's `seq`, and the 33 ms op batching. Every string bound for the page
+ * passes the redactor; an open text entry holds back its last characters so a secret split over two chunks is still
+ * caught.
+ *
+ * A page that asks for the generated UI (`ui: 1`) gets the trees of the UI feed: a `sync` with `ui`, `ops` and `runs`
+ * with `ui`, and ui-only `ops` events (no transcript op). Any other page gets the same events without `ui` and never a
+ * ui-only one, so its `seq` moves exactly as it would with no UI at all.
  */
 
 import { mergeRunState, type RunState } from '../agent-sessions/run-state.js';
@@ -45,6 +49,8 @@ import type {
   TurnEnd,
   TurnState,
 } from './types.js';
+import type { UiFeed } from './ui/feed.js';
+import type { UiEntry, UiOp } from './ui/types.js';
 
 export const CHAT_FLUSH_MS = 33;
 /** Permission marks that keep their card text; older ones keep only the metadata. */
@@ -55,6 +61,12 @@ export const COMMAND_TEXT_MAX = 80;
 export const LOGIN_ENDS_KEPT = 50;
 
 export type ConversationSink = (event: ConversationEvent) => void;
+
+/** One attached page: its own `seq`, and whether it draws the generated UI. */
+interface SinkState {
+  seq: number;
+  ui: 0 | 1;
+}
 
 export interface ConversationDeps {
   /** Redaction needles: provider keys (current and retired) and the inference token. */
@@ -155,8 +167,12 @@ export class Conversation {
   info: ConversationInfo;
   private readonly deps: ConversationDeps;
   private readonly flushMs: number;
+  /** The `seq` of a page that draws no UI: it counts every numbered event but the ui-only ones. */
   private seq = 0;
-  private readonly sinks = new Set<ConversationSink>();
+  private readonly sinks = new Map<ConversationSink, SinkState>();
+  /** The generated UI, while a page that draws it is attached or a pass or an input holds it. */
+  private uiFeed: UiFeed | null = null;
+  private uiHolds = 0;
   private base: Base | null = null;
   private version = 0;
   private readonly open = new Map<number, StreamRedactor>();
@@ -283,6 +299,7 @@ export class Conversation {
       contextUsed,
       measured: measured && contextUsed !== null,
     };
+    this.refeedUi();
   }
 
   dropBase(): void {
@@ -293,34 +310,84 @@ export class Conversation {
     this.clearTimer();
   }
 
-  /** Adds a page. It gets a complete `sync` first, carrying the current `seq`. */
-  attach(sink: ConversationSink, host: HostView): () => void {
+  /**
+   * Adds a page. It gets a complete `sync` first, carrying the current `seq`. `ui: 1`: the page draws the generated UI;
+   * it gets the trees only while the conversation has a UI feed ({@link setUiFeed}).
+   */
+  attach(sink: ConversationSink, host: HostView, opts: { ui?: 1 } = {}): () => void {
     if (this.base !== null) {
       const fixes: TranscriptOp[] = [];
       this.rekeyOpen(this.needles(), fixes);
       this.commit(fixes);
     }
     this.flush();
-    this.sinks.add(sink);
-    this.safeSend(sink, this.syncEvent(host, this.seq));
+    const state: SinkState = { seq: this.seq, ui: opts.ui === 1 && this.uiFeed !== null ? 1 : 0 };
+    this.sinks.set(sink, state);
+    this.safeSend(sink, this.syncEvents(host)(state.seq, state.ui === 1));
     return () => {
       this.sinks.delete(sink);
       if (this.sinks.size === 0) {
+        if (this.uiFeed !== null && this.queue.length > 0) this.uiFeed.changes(mergeTextOps(this.queue), this.open);
         this.queue = [];
         this.clearTimer();
       }
+      this.closeUiIfIdle();
     };
   }
 
-  /** A fresh `sync` to every attached page (after a hot → cold switch re-read the disk). */
+  /** A fresh `sync` to every attached page, each with its own next `seq` (after a hot → cold switch re-read the disk). */
   resync(host: HostView): void {
     this.flush();
     if (this.base !== null) {
       const fixes: TranscriptOp[] = [];
       this.rekeyOpen(this.needles(), fixes);
       for (const op of fixes) applyOp(this.base.view, this.base.turns, op);
+      if (fixes.length > 0) this.refeedUi();
     }
-    this.broadcast(this.syncEvent(host, this.seq + 1), true);
+    if (this.sinks.size === 0) return;
+    this.seq += 1;
+    const sync = this.syncEvents(host);
+    for (const [sink, state] of Array.from(this.sinks)) {
+      state.seq += 1;
+      this.safeSend(sink, sync(state.seq, state.ui === 1));
+    }
+  }
+
+  /**
+   * The UI feed, given before the first page that draws the UI attaches: it reads every answer that holds a fence.
+   * False when the conversation has one (or is gone). The feed is closed and dropped once no such page is attached and
+   * no hold ({@link holdUi}) is out.
+   */
+  setUiFeed(feed: UiFeed): boolean {
+    if (this.uiFeed !== null || this.closed) return false;
+    this.flush();
+    this.uiFeed = feed;
+    this.refeedUi();
+    return true;
+  }
+
+  /** The conversation has a UI feed now. */
+  get uiOn(): boolean {
+    return this.uiFeed !== null;
+  }
+
+  /** Keeps the UI feed open while a pass or an input runs, until the returned release. */
+  holdUi(): () => void {
+    this.uiHolds += 1;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      this.uiHolds -= 1;
+      this.closeUiIfIdle();
+    };
+  }
+
+  /** The ops of an input or a pass: one ui-only event, after the queued text, to the pages that draw the UI. */
+  uiOps(ui: readonly UiOp[]): void {
+    if (this.closed || ui.length === 0) return;
+    this.flush();
+    this.broadcast({ type: 'ops', seq: 0, ops: [], ui: [...ui] }, true);
   }
 
   /**
@@ -331,6 +398,7 @@ export class Conversation {
   cut(index: number, host: HostView): TranscriptEntry[] {
     if (this.base === null) return [];
     this.flush();
+    this.uiFeed?.cut(Math.max(0, index));
     const { entries, turns } = this.base.reducer.snapshot();
     const kept = entries.slice(0, Math.max(0, index)).map((e) => ({ ...e }));
     let ends = 0;
@@ -530,7 +598,17 @@ export class Conversation {
     this.clearTimer();
     const ops = this.queue.length === 0 ? null : mergeTextOps(this.queue);
     this.queue = [];
-    this.broadcast({ type: 'runs', seq: 0, runs: runs.map((r) => ({ ...r })), ...(ops === null ? {} : { ops }) }, true);
+    const ui = ops === null ? undefined : this.uiFeed?.changes(ops, this.open);
+    this.broadcast(
+      {
+        type: 'runs',
+        seq: 0,
+        runs: runs.map((r) => ({ ...r })),
+        ...(ops === null ? {} : { ops }),
+        ...(ui === undefined ? {} : { ui }),
+      },
+      true,
+    );
   }
 
   /** Work: a run's `state.json`, read live: merged into its entry by the reader's rule, so the page gets its history. */
@@ -656,6 +734,7 @@ export class Conversation {
     this.closed = true;
     this.sinks.clear();
     this.clearTimer();
+    this.dropUi();
   }
 
   /** The title as the list row shows it. */
@@ -673,10 +752,16 @@ export class Conversation {
   /** Sends what is queued now. */
   flush(): void {
     this.clearTimer();
-    if (this.queue.length === 0) return;
+    if (this.queue.length === 0) {
+      // An answer that ended with no last text: its fences still settle.
+      const ui = this.uiFeed?.changes([], this.open);
+      if (ui !== undefined) this.broadcast({ type: 'ops', seq: 0, ops: [], ui }, true);
+      return;
+    }
     const ops = mergeTextOps(this.queue);
     this.queue = [];
-    this.broadcast({ type: 'ops', seq: 0, ops }, true);
+    const ui = this.uiFeed?.changes(ops, this.open);
+    this.broadcast({ type: 'ops', seq: 0, ops, ...(ui === undefined ? {} : { ui }) }, true);
   }
 
   // ── internals ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -685,7 +770,38 @@ export class Conversation {
     return needleList(this.deps.needles());
   }
 
-  private syncEvent(host: HostView, seq: number): ConversationEvent {
+  /** The `sync` of each page: one body, its own `seq`, and the trees for a page that draws the UI. */
+  private syncEvents(host: HostView): (seq: number, ui: boolean) => ConversationEvent {
+    const body = this.syncEvent(host, 0);
+    let trees: UiEntry[] | null = null;
+    return (seq, ui) => {
+      if (!ui || this.uiFeed === null) return { ...body, seq };
+      trees ??= this.uiFeed.snapshot();
+      return { ...body, seq, ui: trees };
+    };
+  }
+
+  /** The feed reads the whole view again: after a reseed, or fixes applied straight to the view. */
+  private refeedUi(): void {
+    if (this.uiFeed === null || this.base === null) return;
+    const ops: TranscriptOp[] = this.base.view.map((entry, index) => ({ op: 'set', index, entry }));
+    this.uiFeed.changes(ops, this.open);
+  }
+
+  private closeUiIfIdle(): void {
+    if (this.uiFeed === null || this.uiHolds > 0) return;
+    for (const state of this.sinks.values()) if (state.ui === 1) return;
+    this.dropUi();
+  }
+
+  private dropUi(): void {
+    const feed = this.uiFeed;
+    if (feed === null) return;
+    this.uiFeed = null;
+    void feed.close().catch(() => {});
+  }
+
+  private syncEvent(host: HostView, seq: number): Extract<ConversationEvent, { type: 'sync' }> {
     const needles = this.needles();
     return {
       type: 'sync',
@@ -787,7 +903,9 @@ export class Conversation {
 
   /**
    * A key that became known while a text entry streams: the whole entry is rescanned, and a `set` op replaces the
-   * text the page already has (part of the key may have been sent before it was a needle).
+   * text the page already has (part of the key may have been sent before it was a needle). An answer that ended
+   * before the key was known gets a `set` op too: the UI feed draws its views from the view's text, and its stored
+   * pass results are drawn again from their redacted text.
    */
   private rekeyOpen(needles: readonly string[], out: TranscriptOp[]): void {
     if (needles.length === this.openNeedles.length && needles.every((n, i) => n === this.openNeedles[i])) return;
@@ -801,6 +919,13 @@ export class Conversation {
         out.push({ op: 'set', index, entry: { ...entry, text: next.text } });
       }
     }
+    for (const [index, entry] of this.base.view.entries()) {
+      if (entry.kind !== 'assistant' || this.open.has(index)) continue;
+      const text = redactText(entry.text, needles);
+      if (text !== entry.text) out.push({ op: 'set', index, entry: { ...entry, text } });
+    }
+    const ui = this.uiFeed?.rekey((text) => redactText(text, needles)) ?? [];
+    if (ui.length > 0) this.broadcast({ type: 'ops', seq: 0, ops: [], ui }, true);
   }
 
   private closeOpenTextInto(out: TranscriptOp[]): void {
@@ -836,7 +961,11 @@ export class Conversation {
         }
       }
     }
-    if (this.sinks.size === 0 || this.closed) return;
+    if (this.closed) return;
+    if (this.sinks.size === 0) {
+      this.uiFeed?.changes(ops, this.open);
+      return;
+    }
     this.queue.push(...ops);
     if (this.timer === null) {
       this.timer = setTimeout(() => {
@@ -853,11 +982,20 @@ export class Conversation {
     this.broadcast(event, true);
   }
 
+  /**
+   * Per page: one that draws the UI gets the event as it is; another gets it without `ui`, and never a ui-only event.
+   * Each page's `seq` moves only with a numbered event it gets.
+   */
   private broadcast(event: ConversationEvent, numbered: boolean): void {
     if (this.sinks.size === 0) return;
-    if (numbered) this.seq += 1;
-    const out = { ...event, seq: this.seq } as ConversationEvent;
-    for (const sink of Array.from(this.sinks)) this.safeSend(sink, out);
+    const uiOnly = event.type === 'ops' && event.ops.length === 0 && event.ui !== undefined;
+    if (numbered && !uiOnly) this.seq += 1;
+    const plain = withoutUi(event);
+    for (const [sink, state] of Array.from(this.sinks)) {
+      if (uiOnly && state.ui !== 1) continue;
+      if (numbered) state.seq += 1;
+      this.safeSend(sink, { ...(state.ui === 1 ? event : plain), seq: state.seq });
+    }
   }
 
   private safeSend(sink: ConversationSink, event: ConversationEvent): void {
@@ -865,6 +1003,7 @@ export class Conversation {
       sink(event);
     } catch {
       this.sinks.delete(sink);
+      this.closeUiIfIdle();
     }
   }
 
@@ -872,6 +1011,13 @@ export class Conversation {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
   }
+}
+
+/** The event as a page that draws no UI gets it. */
+function withoutUi(event: ConversationEvent): ConversationEvent {
+  if (!('ui' in event)) return event;
+  const { ui: _ui, ...rest } = event;
+  return rest as ConversationEvent;
 }
 
 function countPushes(ops: readonly TranscriptOp[]): number {

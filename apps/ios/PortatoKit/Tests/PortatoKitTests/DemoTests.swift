@@ -85,6 +85,52 @@ import Testing
     #expect(answers(thread)[0] != answers(thread)[1])
   }
 
+  @Test func theWordPlaysAnAnswerWithViews() async throws {
+    let conversation = try await session.create(NewConversation(place: .chat, text: "Show me genui"))
+    let thread = try await open(conversation.id)
+    try await ends(thread)
+    let fixture = UiFixture(.genui)
+    #expect(answers(thread) == fixture.end.entries.array.compactMap { $0.kind == "assistant" ? $0.text.string : nil })
+    #expect(thread.ui.entries == UiTrees(fixture.end.ui).entries)
+
+    let broken = try await session.create(NewConversation(place: .chat, text: "Show me genui-broken"))
+    let again = try await open(broken.id)
+    // The fix prompt inside this answer ends one turn and starts the next, so "not busy" alone comes too soon.
+    try await eventually("the second answer") { @MainActor in
+      !again.state.isBusy && answers(again).count == 2 && again.ui.entries.keys.sorted() == [1, 4]
+    }
+  }
+
+  #if DEBUG
+    @Test func aViewTakesInputAndPresses() async throws {
+      let channel = DemoChannel(DemoScene(screen: "chat-ui"), picture: Data(), pace: 0)
+      let thread = HostSession(host: .demo, channel: channel, isDemo: true).thread("chat-ui")
+      Task { await thread.follow() }
+      try await eventually("the views") { @MainActor in !thread.ui.entries.isEmpty }
+      #expect(thread.ui.entries == DemoData.settled([.tokyo, .genui, .budget, .widgets]).ui.entries)
+      let fence = try #require(thread.ui.fences(1).first)
+      let ref = UiFenceRef(entry: 1, ordinal: fence.f, key: try #require(fence.meta.key))
+      thread.ui.input(ref, name: "nights", value: 7)
+      try await eventually("the host has the value") { @MainActor in
+        thread.ui.entries[1]?.fences.first?.live.map { $0.values["nights"] == 7 && $0.echo[thread.ui.client] == 1 }
+          == true
+      }
+
+      // The budget answer is the third one.
+      let budget = try #require(thread.ui.fences(7).first)
+      let press = try #require(budget.nodes.values.first { $0.tag == "Button" })
+      let pressed = UiFenceRef(entry: 7, ordinal: budget.f, key: try #require(budget.meta.key))
+      #expect(budget.live?.sent == [])
+      try await thread.send("Go", uiEvent: UiEvent(pressed, node: press.id, kind: .send))
+      try await eventually("the mark") { @MainActor in
+        thread.ui.fences(7).first?.live?.sent == [press.id] && thread.ui.isFresh(7, key: pressed.key, node: press.id)
+      }
+      try await eventually("the answer") { @MainActor in !thread.state.isBusy && answers(thread).count == 7 }
+      await #expect(throws: RemoteError.self) { try await thread.uiPass(ref) }
+      #expect(thread.ui.problem(1, key: ref.key) != nil)
+    }
+  #endif
+
   /// Fails when the demo refuses a video, or when its transcript does not show the file.
   @Test func takesAnUpload() async throws {
     let url = FileManager.default.temporaryDirectory.appending(path: "demo-\(UUID().uuidString).mp4")

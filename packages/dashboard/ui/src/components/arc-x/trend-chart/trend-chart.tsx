@@ -14,7 +14,7 @@ import type { ChartPoint, ChartSeries } from '../chart/types';
 import { useArrivals } from '../chart/use-arrivals';
 import { useChartSize } from '../chart/use-chart-size';
 import { useReshape } from '../chart/use-reshape';
-import { defaultChartFormat, labelWidthPx, withUnit } from '../chart/value-format';
+import { defaultChartFormat, headWithUnit, labelWidthPx, withUnit } from '../chart/value-format';
 import { motionX } from '../motion/motion';
 import { useRichMotion } from '../motion/use-entrance';
 import styles from './trend-chart.module.css';
@@ -49,6 +49,8 @@ export interface TrendChartProps {
    */
   ghost?: { label: string; values: readonly (number | null)[] };
   emptyLabel?: string;
+  /** The tint under the lines. 'auto' (default): under a lone series only. 'none': lines only. 'all': under every line. */
+  fill?: 'auto' | 'none' | 'all';
   className?: string;
 }
 
@@ -204,8 +206,8 @@ function TrendPlot(props: TrendPlotProps): ReactElement {
   const table: ChartTableSpec = {
     head: [
       'Period',
-      ...series.map((item) => `${item.label} (${props.unit})`),
-      ...(ghost !== undefined ? [`${ghost.label} (${props.unit})`] : []),
+      ...series.map((item) => headWithUnit(item.label, props.unit)),
+      ...(ghost !== undefined ? [headWithUnit(ghost.label, props.unit)] : []),
     ],
     rows: data.map((point, index) => ({
       key: point.key,
@@ -340,7 +342,7 @@ function TrendPlot(props: TrendPlotProps): ReactElement {
               aria-hidden="true"
               data-entrance-last={ends.length === 0 ? '' : undefined}
             >
-              {lines.length === 1 ? (
+              {lines.length === 1 && props.fill !== 'none' ? (
                 rich ? (
                   <MorphPath
                     className={styles.area}
@@ -354,6 +356,15 @@ function TrendPlot(props: TrendPlotProps): ReactElement {
                 ) : (
                   <path className={styles.area} d={areaPath(lines[0].points, height, curve)} style={lines[0].style} />
                 )
+              ) : props.fill === 'all' ? (
+                lines.map((line) => (
+                  <path
+                    key={line.item.key}
+                    className={styles.area}
+                    d={areaPath(line.points, height, curve)}
+                    style={line.style}
+                  />
+                ))
               ) : null}
               {lines.map((line) => {
                 const arriving = arrivals.arriving.has(line.item.key);

@@ -49,12 +49,18 @@ final class ManualClock: Clock, Sendable {
 }
 
 /// Lets other tasks run until `condition` holds.
+///
+/// Yields alone end too soon for a real loopback dial when the whole suite runs at once in the simulator,
+/// so the wait also lasts at least five seconds and sleeps a moment now and then.
 func eventually(
   _ what: String, _ location: SourceLocation = #_sourceLocation, _ condition: @Sendable () async -> Bool
 ) async throws {
-  for _ in 0..<200_000 {
+  let clock = ContinuousClock(), end = clock.now.advanced(by: .seconds(5))
+  var turns = 0
+  while turns < 200_000 || clock.now < end {
     if await condition() { return }
-    await Task.yield()
+    turns += 1
+    if turns.isMultiple(of: 1_000) { try? await Task.sleep(for: .milliseconds(1)) } else { await Task.yield() }
   }
   try #require(Bool(false), "never: \(what)", sourceLocation: location)
 }

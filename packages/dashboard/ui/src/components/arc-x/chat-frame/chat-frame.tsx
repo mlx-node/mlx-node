@@ -31,6 +31,8 @@ type NoList = { [Key in keyof ChatFrameList]?: undefined };
 export type ChatFrameProps = ChatFrameBody & (ChatFrameList | NoList);
 
 interface ChatFrameBody {
+  /** Something covers all of it: it takes no input. */
+  covered?: boolean;
   /** The messages. */
   children: ReactNode;
   /** Sits 12 px above the dock, centered in the column. */
@@ -217,7 +219,7 @@ export function ChatFrame(props: ChatFrameProps): ReactElement {
   const drawnView = useDrawerItem(viewDrawer) ?? undefined;
   const railOpen = viewColumn || rail?.open === true;
   return (
-    <div ref={rootRef} className={styles.root}>
+    <div ref={rootRef} className={styles.root} inert={props.covered}>
       <div
         className={styles.grid}
         data-docked={docked ? '' : undefined}

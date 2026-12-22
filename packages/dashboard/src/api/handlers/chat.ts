@@ -37,6 +37,8 @@ import {
   subagentMessageInput,
   subagentParam,
   taskParam,
+  uiFenceInput,
+  uiInputInput,
   uploadChunkInput,
   uploadParam,
   workGitQuery,
@@ -126,6 +128,14 @@ export function handleChatState(ctx: MainApiContext, req: ApiRequest): Promise<u
   });
 }
 
+/** `GET /api/chat/ui`: whether this host draws views (its generated UI engine loads). Remote access tells phones. */
+export function handleChatUi(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', async () => {
+    noBody(req.body);
+    return { available: await service(ctx).uiAvailable() };
+  });
+}
+
 export function handleChatCreate(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => service(ctx).create(createConversationInput(requireBody(req)), req.peer === true));
 }
@@ -137,9 +147,25 @@ export function handleChatPrompt(ctx: MainApiContext, req: ApiRequest): Promise<
     const chat = service(ctx);
     const peer = req.peer === true;
     if (input.whenBusy === undefined) {
-      return chat.prompt(id, input.text, input.attachments, input.plan, undefined, peer);
+      return chat.prompt(id, input.text, input.attachments, input.plan, undefined, peer, input.uiEvent);
     }
-    return chat.prompt(id, input.text, input.attachments, input.plan, input.whenBusy, peer);
+    return chat.prompt(id, input.text, input.attachments, input.plan, input.whenBusy, peer, input.uiEvent);
+  });
+}
+
+/** `POST …/:id/ui/input {entry, ordinal, key, name, value, client, n}`: a bound control of a view moved. */
+export function handleChatUiInput(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => {
+    const id = idParam(req.params.id);
+    return service(ctx).uiInput(id, uiInputInput(requireBody(req)));
+  });
+}
+
+/** `POST …/:id/ui/pass {entry, ordinal, key}`: Try again on a view the app builds for a marker. */
+export function handleChatUiPass(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => {
+    const id = idParam(req.params.id);
+    return service(ctx).uiPass(id, uiFenceInput(requireBody(req)));
   });
 }
 

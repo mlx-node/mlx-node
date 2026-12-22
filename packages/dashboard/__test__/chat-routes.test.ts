@@ -70,6 +70,7 @@ function start(
   const scenarioPath = join(base, `${scenarioName}.json`);
   writeFileSync(scenarioPath, JSON.stringify(scenario));
   runtime = createDashboardRuntime({
+    shutdownTimeoutMs: 30_000,
     dbPath: ':memory:',
     tracesDir: join(base, 'traces'),
     modelsDir: join(base, 'models'),
@@ -173,9 +174,12 @@ describe('Chat routes — threads', () => {
     );
     expect(chat).toEqual([
       'main GET /api/chat/state',
+      'main GET /api/chat/ui',
       'worker GET /api/chat/conversations',
       'main POST /api/chat/conversations',
       'main POST /api/chat/conversations/:id/prompt',
+      'main POST /api/chat/conversations/:id/ui/input',
+      'main POST /api/chat/conversations/:id/ui/pass',
       'main POST /api/chat/conversations/:id/cancel',
       'main PATCH /api/chat/conversations/:id/queue/:qid',
       'main DELETE /api/chat/conversations/:id/queue/:qid',

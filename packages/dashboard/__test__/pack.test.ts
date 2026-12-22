@@ -23,7 +23,8 @@ const assetsDir = join(webDir, 'assets');
  * copy of a dependency. Features grow the bundle and stay far below them (main JS 3.27 MB with pdf.js, the code
  * highlighter's worker 1.49 MB with Shiki and its 29 grammars, CSS 429 KB on 2026-11-30; main JS reached ~4.02 MB
  * after Settings > Coding Skills GUI with no new dependencies; CSS 622 KB with the Images page; main JS went from 4.22 to
- * 4.56 MB and CSS from 633 to 729 KB with Personal on 2026-12-22, all of it the app's own code but 8 KB).
+ * 4.56 MB and CSS from 633 to 729 KB with Personal on 2026-12-22, all of it the app's own code but 8 KB; with the
+ * generated views beside it main JS is 4.77 MB and CSS 798 KB).
  */
 const JS_CAP_BYTES = 5_000_000;
 const WORKER_CAP_BYTES = 2_500_000;
@@ -73,6 +74,8 @@ const JS_URL_PREFIXES = [
   // Gmail: Open in Gmail on a sent draft and Check in Gmail (Sent mail) of a draft whose delivery is unknown, in the
   // draft's account (`/mail/?authuser=<address>`): links the person opens, not requests.
   'https://mail.google.com/mail/',
+  // Generated views: Open in Maps, a search for the place that the person opens.
+  'https://www.google.com/maps/search/',
   // The browser tools' bad-request sentence (`browser-result-text.ts`), which the transcript parses: an example the
   // model reads, not a request.
   'https://example.com',
@@ -210,6 +213,7 @@ function workerFile(): { name: string; path: string; text: string } {
 const DEPENDENCIES = [
   '@huggingface/hub',
   '@mlx-node/agent',
+  '@mlx-node/genui',
   '@mlx-node/image',
   '@mlx-node/lm',
   '@mlx-node/server',

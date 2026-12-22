@@ -4,71 +4,21 @@
  */
 
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 
-import { expect, it, onTestFinished } from 'vite-plus/test';
+import { expect, it } from 'vite-plus/test';
 
-import type { PersonalJob, PersonalMessage, PersonalRun, PersonalState } from '../src/personal/types.js';
-import { FAKE_AGENT, readRecords, readScenario, until, type Json } from './helpers/chat-fake.js';
-import { startFakeEngine } from './helpers/fake-engine.js';
-import { eventually, personalApp, type PersonalApp, type PersonalAppOptions } from './helpers/personal-app.js';
+import type { PersonalJob, PersonalMessage } from '../src/personal/types.js';
+import { until, type Json } from './helpers/chat-fake.js';
+import { eventually, type PersonalApp } from './helpers/personal-app.js';
 import { told } from './helpers/personal-fakes.js';
 import { FIRST_RUN } from './helpers/personal-service.js';
-import { DAY, HOUR, MINUTE, START, tempDir } from './helpers/personal-store.js';
+import { DAY, HOUR, MINUTE, START } from './helpers/personal-store.js';
+import { answers, app, DONE, now, runOf, task, working, WORKS, type Script } from './helpers/scripted-personal.js';
 
-const DONE = [
-  { turnCompleted: { inputTokens: 400, outputTokens: 30, totalTokens: 430 } },
-  { end: { stopReason: 'end_turn' } },
-];
 /** A call that goes to the app and comes back with its answer. */
 const calls = (tool: string, input: Json): Json => ({
   webCall: { tool_name: `mlx_personal__${tool}`, tool_input: input, ask: true },
 });
-const answers = (value: unknown, first: Json[] = []): Json => ({
-  steps: [...first, { end: { stopReason: 'end_turn', meta: { structuredOutput: value } } }],
-});
-
-interface Script {
-  prompts?: Json[];
-  runs?: Json[];
-  /** What Chat's agent answers. */
-  chat?: Json[];
-  /** The models the agent lists. */
-  models?: string[];
-}
-
-interface App extends PersonalApp {
-  /** For the next agent process: each reads its script when it starts. */
-  script(next: Script): void;
-  /** The process ids of the agents, oldest first. */
-  agents(): number[];
-}
-
-async function app(script: Script, more: Partial<PersonalAppOptions> = {}): Promise<App> {
-  const engine = await startFakeEngine();
-  onTestFinished(() => engine.close());
-  const dir = tempDir();
-  const scenario = join(dir, 'scenario.json');
-  const recordTo = join(dir, 'record.jsonl');
-  const basic = readScenario('chat-basic');
-  const write = ({ prompts, runs, chat, models = ['qwen3.5-4b'] }: Script): void => {
-    const listed = models.map((modelId) => ({ modelId, totalContextTokens: 32_768 }));
-    const own = { personal: { prompts, runs }, ...(chat === undefined ? {} : { prompts: chat }) };
-    const initialize = { ...(basic.initialize as Json), models: listed };
-    writeFileSync(scenario, JSON.stringify({ ...basic, recordTo, initialize, ...own }));
-  };
-  write(script);
-  const agent = { command: process.execPath, args: [FAKE_AGENT, scenario] };
-  const personal = await personalApp({ agent, engineUrl: engine.url, ...more });
-  return Object.assign(personal, {
-    script: write,
-    agents: () =>
-      readRecords(recordTo)
-        .filter((row) => row.kind === 'start')
-        .map((row) => row.pid as number),
-  });
-}
-
 const messages = async (it: PersonalApp): Promise<PersonalMessage[]> =>
   (await it.get('messages')).messages as PersonalMessage[];
 const jobs = async (it: PersonalApp): Promise<PersonalJob[]> => (await it.get('jobs')).jobs as PersonalJob[];
@@ -147,36 +97,6 @@ it('starts, keeps a note, reminds, takes a draft on, runs it now, and turns off'
   expect((await jobs(personal)).map((job) => job.title)).toContain('AI papers');
   expect(await messages(personal)).toHaveLength(3);
 });
-
-const LONG = 30_000;
-const WORKS: Json = { ...answers(told('Late.'), [{ sleepMs: LONG }]) };
-const task = (more: Json = {}): Json => ({
-  kind: 'task',
-  title: 'Compare routers',
-  task: 'Compare them.',
-  tellWhen: '',
-  stopWhen: '',
-  reads: 'nothing',
-  delivery: 'message',
-  plan: { type: 'once', at: 0 },
-  target: null,
-  atNight: false,
-  ...more,
-});
-const now = async (it: PersonalApp): Promise<PersonalState['now']> => (await it.state()).now;
-
-/** A task that is at work on the agent. */
-async function working(it: PersonalApp): Promise<string> {
-  await it.after(MINUTE);
-  const { job } = (await it.post('jobs', task())) as { job: PersonalJob };
-  await eventually(async () => (await now(it)).running?.step !== undefined);
-  await eventually(async () => (await runOf(it, job.id))?.sessionId !== null);
-  return job.id;
-}
-const runOf = async (it: PersonalApp, jobId: string): Promise<PersonalRun | null> => {
-  const { job, runs } = (await it.get(`jobs/${jobId}`)) as { job: PersonalJob; runs: PersonalRun[] };
-  return job.live ?? runs[0] ?? null;
-};
 
 it('a run gives way to a message in Chat, and waits until the user is done', async () => {
   const personal = await app({

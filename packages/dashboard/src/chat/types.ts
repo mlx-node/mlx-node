@@ -5,6 +5,7 @@ import type { PersonalState } from '../personal/types.js';
 import type { UserAttachment } from './attachment-rule.js';
 import type { GmailState } from './gmail-account/types.js';
 import type { FetchProviderId, KeyCheck, ProviderId, SearchProviderId } from './providers/types.js';
+import type { UiEntry, UiOp } from './ui/types.js';
 
 /** Each has an agent process of its own. Only Work reaches the user's machine: a guard asks `mode !== 'work'`. */
 export const CHAT_MODES = ['chat', 'work', 'personal'] as const;
@@ -909,6 +910,8 @@ export interface QueuedMessage {
   queuedAt: number;
   /** A page has the row open for edit: the queue sends nothing while one is. */
   editing: boolean;
+  /** A view's action with its note: it runs as its own turn, so Send now is off. */
+  view?: true;
 }
 
 /**
@@ -1013,8 +1016,14 @@ export type ConversationEvent =
       queue?: QueueState;
       /** The agent's commands the conversation may send; absent while the session is not loaded. */
       commands?: CommandView[];
+      /** The generated UI's trees, for a page that asked for them (`ui: 1`), of the newest 50 answers at most. */
+      ui?: UiEntry[];
     }
-  | { type: 'ops'; seq: number; ops: TranscriptOp[] }
+  /**
+   * `ui`: the generated UI's ops, applied after `ops`, only for a page that asked for them. An event whose `ops` is empty
+   * and that carries `ui` goes only to such a page.
+   */
+  | { type: 'ops'; seq: number; ops: TranscriptOp[]; ui?: UiOp[] }
   | { type: 'notice'; seq: number; notice: ConversationNotice }
   /** Every notice with this code is gone. */
   | { type: 'notice-cleared'; seq: number; code: ConversationNotice['code'] }
@@ -1047,7 +1056,7 @@ export type ConversationEvent =
    * Work: the workflow runs changed; the whole list. `ops`: the transcript ops queued before it, applied first, so a
    * run's status and the host's word on its wake reach the page in one step.
    */
-  | { type: 'runs'; seq: number; runs: RunView[]; ops?: TranscriptOp[] }
+  | { type: 'runs'; seq: number; runs: RunView[]; ops?: TranscriptOp[]; ui?: UiOp[] }
   /** Work: the live facts changed (at most one a second); the whole state. */
   | { type: 'activity'; seq: number; live: LiveActivity }
   /**

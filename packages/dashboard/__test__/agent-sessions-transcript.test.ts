@@ -2118,6 +2118,17 @@ describe('the model note in the transcript', () => {
     ]);
   });
 
+  it('every note of one prompt stays hidden, a view event and the now block beside the model note', () => {
+    const notes = { uiNote: 'Portato ui event 1\nThe person pressed "Train".', nowNote: 'Portato now note 1\n<now>\n' };
+    const parts = promptParams('sid', 'hi', [], undefined, NOTE, notes).prompt as object[];
+    expect(parts).toHaveLength(4);
+    const lines = parts.map((part, at) => chunk(part, { modelId: 'a', promptIndex: 0 }, at + 1));
+    const { transcript } = parseUpdates(text([...lines, agent('ok')]));
+    expect(transcript.filter((e) => e.kind === 'user')).toEqual([
+      { kind: 'user', ts: expect.any(Number), text: 'hi', promptIndex: 0 },
+    ]);
+  });
+
   it('the models: the first and last typed prompt, wakes and Send now aside', () => {
     expect(promptModels('')).toEqual({ start: null, heard: null });
     const wake = chunk({ type: 'text', text: 'woke' }, { modelId: 'w', promptIndex: 2, hideFromScrollback: true }, 50);

@@ -197,6 +197,8 @@ export interface RemotePingResponse {
   push?: boolean;
   /** For a phone or a tablet only: a registration here can have `tells`, and Personal's messages go there. */
   tells?: true;
+  /** Whether this host sends view trees (its generated UI engine loads). Absent while the host does not know yet. */
+  ui?: boolean;
 }
 
 export interface RemotePingResult extends RemotePingResponse {
@@ -227,6 +229,8 @@ export interface RemoteGatewayOptions {
   getRelay?: () => RelayEndpoint | null;
   /** What this host is, told to paired devices in pair and ping replies. */
   getDeviceKind?: () => DeviceKind;
+  /** Whether this host sends view trees, told in ping replies; undefined while unknown. */
+  getUi?: () => boolean | undefined;
 }
 
 export interface AcceptedConnectionMeta {
@@ -712,6 +716,10 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const deviceKind = opts.getDeviceKind?.();
     return deviceKind === undefined ? {} : { deviceKind };
   };
+  const uiReplyField = (): { ui?: boolean } => {
+    const ui = opts.getUi?.();
+    return ui === undefined ? {} : { ui };
+  };
   const activeSessions = new Set<ActiveControlSession>();
   const pendingUpgrades = new Set<PendingControlUpgrade>();
   const activeProxyCalls = new Set<ActiveProxyCall>();
@@ -1105,6 +1113,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       ...relayReplyField(),
       ...deviceKindReplyField(),
       ...(authed.device.mobile ? { push: store.hasDevicePush(authed.device.id), tells: true } : {}),
+      ...uiReplyField(),
     };
     sendJson(res, 200, payload);
   };

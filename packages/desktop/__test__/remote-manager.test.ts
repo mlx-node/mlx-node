@@ -458,10 +458,13 @@ async function createPeerHarness(
 
   const runtime: RpcRuntime = {
     async call(call: ApiCall): Promise<ApiResponse> {
-      studioCalls.push(call);
+      // The gateway asks this at a time of its own, so it is not one of the calls that a test counts.
+      const isUiQuestion = call.path === '/api/chat/ui';
+      if (!isUiQuestion) studioCalls.push(call);
       if (overrides.studioCallHandler !== undefined) {
         return await overrides.studioCallHandler(call);
       }
+      if (isUiQuestion) return { ok: true, status: 200, body: { available: false } };
       if (call.path.startsWith('/api/remote/fs')) {
         return {
           ok: true,
@@ -3232,7 +3235,9 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(seriesRes1).toEqual({ ok: true, status: 200, body: studioSeriesPayload });
     expect(hostControlPortOpens).toBe(1);
     expect(hostControlPortCloses).toBe(0);
+    // The gateway asks once at start whether this Mac draws views, for the ping replies.
     expect(hostTelemetryCalls.map((c) => `${c.method} ${c.path}`).sort()).toEqual([
+      'GET /api/chat/ui',
       'GET /api/runtime/live',
       'GET /api/runtime/live',
       'GET /api/runtime/series?from=1700000000000&to=1700000060000&bucketMs=5000',

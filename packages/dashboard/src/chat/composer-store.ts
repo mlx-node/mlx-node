@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import { writeFileAtomic } from './paths.js';
 import { safeId } from './permission-log.js';
-import type { QueueRow, ThreadExtras } from './queue.js';
+import { QUEUE_UI_NOTE_MAX, type QueueRow, type ThreadExtras } from './queue.js';
 import { checkAttachments, checkText } from './route-input.js';
 import { isThinkingLevel } from './thinking-levels.js';
 import { QUEUE_MAX, type ThinkingLevel } from './types.js';
@@ -44,6 +44,8 @@ function rowOf(value: unknown): QueueRow | null {
   if (r.unlinkedOnly !== undefined && r.unlinkedOnly !== true) return null;
   const thread = r.thread === undefined ? undefined : threadOf(r.thread);
   if (thread === null) return null;
+  if (r.uiNote !== undefined && (typeof r.uiNote !== 'string' || r.uiNote.length > QUEUE_UI_NOTE_MAX)) return null;
+  const uiEntry = typeof r.uiEntry === 'number' && Number.isSafeInteger(r.uiEntry) && r.uiEntry >= 0 ? r.uiEntry : null;
   try {
     const text = checkText(r.text);
     const attachments = checkAttachments(r.attachments, text) ?? [];
@@ -55,6 +57,7 @@ function rowOf(value: unknown): QueueRow | null {
       queuedAt: r.queuedAt,
       ...(r.unlinkedOnly === true ? { unlinkedOnly: true as const } : {}),
       ...(thread === undefined ? {} : { thread }),
+      ...(typeof r.uiNote === 'string' && uiEntry !== null ? { uiNote: r.uiNote, uiEntry } : {}),
     };
   } catch {
     return null;

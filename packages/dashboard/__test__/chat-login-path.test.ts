@@ -222,11 +222,11 @@ describe('resolveLoginPath', () => {
   // Mutation: the answer read only when the shell closes its output → an rc job holding the pipe runs into the limit.
   it('answers at the end marker while the shell still holds its output open', async () => {
     const shell = fakeShell('bash', `echo $$ > "${root}/shell.pid"\n/bin/sh -c "$2"\n/bin/sleep 30`);
-    const started = Date.now();
-    const path = await resolveLoginPath({ base: { HOME: home, PATH: '/x/bin' }, home, shell, timeoutMs: 2_000 });
+    // A call that waits for the timeout gives null, so the PATH alone proves the answer came first. A loaded machine
+    // can take over a second to start a shell; the timeout then kills the shell.
+    const path = await resolveLoginPath({ base: { HOME: home, PATH: '/x/bin' }, home, shell, timeoutMs: 3_000 });
     expect(path).toBe('/x/bin');
-    expect(Date.now() - started).toBeLessThan(1_500);
-    await until(() => gone(readPid('shell.pid')), 5_000);
+    await until(() => gone(readPid('shell.pid')), 6_000);
   });
 
   // Mutation: an exit with no marker taken as an empty answer.

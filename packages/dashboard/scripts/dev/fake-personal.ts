@@ -17,7 +17,7 @@
  * monitor to confirm, "every" a routine to confirm, "rather" changes the newest one that waits, "compare" and
  * "background" a run of 12 s that ends with a message, "remember", "always", "never" and "I am" a note, "forget" forgets
  * the newest note, "slow" answers after 20 s, "fail" fails, "notset" promises a reminder and sets none, "fresh" begins
- * the next session with this message.
+ * the next session with this message, "genui" answers with the code of a view, which Personal draws as code.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';

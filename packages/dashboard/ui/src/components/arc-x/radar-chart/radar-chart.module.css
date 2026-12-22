@@ -1,0 +1,136 @@
+.plot {
+  position: relative;
+  min-width: 0;
+  border-radius: var(--radius-inset);
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+}
+
+.ring {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.spoke {
+  stroke: var(--border);
+  stroke-width: 1;
+  transition: stroke var(--duration-fast) var(--ease-standard);
+}
+
+.spoke[data-on] {
+  stroke: color-mix(in oklab, var(--foreground) 45%, transparent);
+}
+
+.profile {
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.profile[data-back] {
+  opacity: 0.22;
+}
+
+.shape {
+  fill: var(--hue);
+  fill-opacity: 0.06;
+  stroke: var(--hue);
+  stroke-linejoin: round;
+  stroke-width: 2;
+  transition: fill-opacity var(--duration-fast) var(--ease-standard);
+}
+
+.profile[data-first] .shape {
+  fill-opacity: 0.12;
+}
+
+.profile[data-forward] .shape {
+  fill-opacity: 0.2;
+}
+
+.none {
+  fill: var(--hue);
+}
+
+.marker {
+  opacity: 0;
+  stroke: var(--surface);
+  stroke-width: 2;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.plot[data-picked] .marker {
+  opacity: 1;
+}
+
+.plot[data-picked] .marker[data-back] {
+  opacity: 0.22;
+}
+
+.label {
+  position: absolute;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.25;
+  overflow-wrap: break-word;
+  pointer-events: none;
+  text-wrap: balance;
+  /* Three lines fit between two of eight axes. The tip has the whole name. */
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+/* The width of a centered label: the shrunk one of a box at half the plot would be only half of the room. */
+.label[data-side='middle'] {
+  width: max-content;
+  text-align: center;
+  translate: -50% 0;
+}
+
+.label[data-side='end'] {
+  text-align: right;
+}
+
+.plot[data-picked] .label:not([data-on]) {
+  opacity: 0.55;
+}
+
+.label[data-on] {
+  color: var(--foreground);
+}
+
+/* Copies of the words beside the web, for the widest one. */
+.probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font-size: var(--text-xs);
+  pointer-events: none;
+  visibility: hidden;
+  white-space: nowrap;
+}
+
+.probe span {
+  position: absolute;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spoke,
+  .profile,
+  .shape,
+  .marker,
+  .label {
+    transition-duration: var(--duration-instant);
+  }
+}

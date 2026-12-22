@@ -74,6 +74,8 @@ export function steerRefusal(reason: string | undefined): string | null {
       return CHAT.queue.sendNowOffFiles;
     case 'steer-slash':
       return CHAT.queue.sendNowOffSlash;
+    case 'steer-view':
+      return CHAT.queue.sendNowOffView;
     default:
       return CHAT.queue.failed;
   }

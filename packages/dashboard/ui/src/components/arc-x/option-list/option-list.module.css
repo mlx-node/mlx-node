@@ -122,6 +122,12 @@
   white-space: normal;
 }
 
+.root[data-wrap-titles] .title {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .root[data-stacked] .text {
   display: grid;
   gap: var(--space-0-5);

@@ -113,7 +113,8 @@ function placeOf(wish: Wish, rows: readonly ThreadPart[], count: number, isAll: 
 /** The open parts of the thread. `liveId`: the session that takes the next message, whose words come by its stream. */
 export function useThreadOpen(liveId: string | null): ThreadParts {
   const list = useThreadParts();
-  const conversation = useConversation(liveId);
+  // Personal draws no views (docs/personal-agent.md).
+  const conversation = useConversation(liveId, { views: false });
   const rows = useMemo(() => list.data?.rows ?? [], [list.data]);
   const [oldest, setOldest] = useState(keptOldest);
   const [asked, setAsked] = useState<{ wish: Wish; before: ReadonlySet<Error> } | null>(null);

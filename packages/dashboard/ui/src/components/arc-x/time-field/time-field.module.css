@@ -1,0 +1,4 @@
+.panel.panel {
+  width: 200px;
+  padding: var(--space-3);
+}

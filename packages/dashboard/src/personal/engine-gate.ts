@@ -40,6 +40,8 @@ export interface EngineGateDeps {
   pressure: () => Promise<'normal' | 'warning' | 'critical' | null>;
   /** The Images page makes a picture. */
   pictures: () => boolean;
+  /** The app builds a view of an answer in Chat or Work (the UI pass): no list of turns shows that work. */
+  views: () => boolean;
   /** The thread answers or has a message in its queue: its sessions are not in `active`. */
   threadBusy: () => boolean;
   /** A background run is on the agent now. */
@@ -87,9 +89,10 @@ export class EngineGate {
     return now.free ? { free: true, modelId: now.modelId } : now;
   }
 
-  /** The user is at work: they typed a moment ago, or a turn of theirs runs in the thread. */
+  /** The user is at work: a turn of theirs runs in the thread, an answer gets its view, or they typed a moment ago. */
   private userWorks(): boolean {
-    return this.deps.threadBusy() || Math.abs(this.deps.now() - this.deps.typedAt()) < TYPING_HOLD_MS;
+    const { threadBusy, views, now, typedAt } = this.deps;
+    return threadBusy() || views() || Math.abs(now() - typedAt()) < TYPING_HOLD_MS;
   }
 
   private async look(): Promise<Now> {

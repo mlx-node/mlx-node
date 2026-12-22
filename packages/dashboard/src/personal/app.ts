@@ -62,6 +62,7 @@ export function createPersonal(parts: PersonalAppParts): PersonalService | null 
         state: () => chat.state(),
         pressure: () => pressureOf(parts.live),
         pictures: () => parts.images.isBusy(),
+        views: () => chat.buildsView(),
       },
       ready: () => parts.providers.settled(),
       webRules: () => chat.webRules(),

@@ -1,0 +1,79 @@
+.card {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-4) var(--space-4) var(--space-2);
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.sizer {
+  position: relative;
+}
+
+.face {
+  display: grid;
+  min-width: 0;
+  justify-items: stretch;
+  gap: var(--space-3);
+}
+
+.head {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: var(--space-3);
+}
+
+.name {
+  min-width: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* Its middle on the middle of the first line of the name. */
+.time {
+  margin-block: calc((var(--text-base) * var(--leading-body) - 24px) / 2);
+}
+
+.longTime {
+  min-width: 0;
+  color: var(--text-secondary);
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
+.way {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+  margin-top: var(--space-0-5);
+  color: var(--text-secondary);
+  grid-column: 1 / -1;
+}
+
+.way > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.open {
+  justify-self: start;
+  margin-inline-start: calc(var(--space-3) * -1);
+
+  --focus-outline-offset: -2px;
+}

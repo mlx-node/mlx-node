@@ -57,7 +57,8 @@ struct PersonalView: View {
 
   /// Nothing covers the thread.
   private var isOnTop: Bool {
-    sheet == nil && navigator.covers == 0 && !navigator.isSidebarOpen && !navigator.isPairing && !navigator.isSettingsOpen
+    sheet == nil && navigator.covers == 0 && !navigator.isSidebarOpen && !navigator.isPairing
+      && !navigator.isSettingsOpen && navigator.openView == nil
   }
   /// A phone that listens with VoiceOver or a switch touches nothing for a long time.
   private var isSeen: Bool { isOnTop && (presence.isHere || hasVoiceOver || hasSwitches) }
