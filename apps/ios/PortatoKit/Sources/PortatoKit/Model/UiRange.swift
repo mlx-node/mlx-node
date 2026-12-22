@@ -31,6 +31,12 @@ public struct UiRange: Sendable, Equatable {
     return min > 0 && min < step && abs(steps - steps.rounded()) >= 1e-9 ? 0 : min
   }
 
+  /// The next line of the steps, from a value between two lines too.
+  public func next(_ value: Double, up: Bool) -> Double {
+    let line = (value - gridStart) / step
+    return snap(gridStart + (up ? (line + 1e-7).rounded(.down) + 1 : (line - 1e-7).rounded(.up) - 1) * step)
+  }
+
   /// A value the person set. An end, or past it, is that end; between them it snaps to the steps. Float noise is rounded off only below 1e6, where the host rounds it too, before the clamp, so a
   /// `min` with more than 9 decimals is kept.
   public func snap(_ value: Double) -> Double {

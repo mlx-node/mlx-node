@@ -34,7 +34,7 @@ function roundHalfAway(value: number): number {
 
 /** Where the steps count from (`grid_start` in the engine): a min under one step that does not reach the max in whole
  *  steps is only a limit, so 1,000 to 1,000,000 by 5,000 goes 5,000, 10,000. */
-function gridStart({ min, max, step }: UiRange): number {
+export function gridStart({ min, max, step }: UiRange): number {
   if (min === undefined || max === undefined) return min ?? 0;
   const steps = (max - min) / step;
   const reaches = Math.abs(steps - Math.round(steps)) < 1e-9;

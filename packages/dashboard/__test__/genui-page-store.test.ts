@@ -10,7 +10,7 @@ import type { UiEntry, UiEvent, UiFenceMeta, UiFenceStatus, UiInput, UiNode, UiO
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { alignFences, rootIndex } from '../ui/src/components/arc-x/gen-ui/align.js';
-import { fixRange, rangeOf } from '../ui/src/components/arc-x/gen-ui/range.js';
+import { fixRange, gridStart, rangeOf } from '../ui/src/components/arc-x/gen-ui/range.js';
 import { ChatMarkdownParser } from '../ui/src/lib/chat-markdown-parser.js';
 import { answerMarkdown, conversationMarkdown } from '../ui/src/lib/chat-turns.js';
 import { createUiEcho, ECHO_LIFE_MS, pressRoute, type UiEcho } from '../ui/src/lib/ui-echo.js';
@@ -234,6 +234,10 @@ describe('fixRange', () => {
     expect(fixRange(5, { min: 1, max: 10, step: 3 })).toBe(4);
     const loan = { min: 1000, max: 1_000_000, step: 5000 };
     expect([300_000, 6000, 1200, 0].map((x) => fixRange(x, loan))).toEqual([300_000, 5000, 1000, 1000]);
+    // Where Arc's own steps count from: a min that is only a limit is not the first line.
+    expect(gridStart(loan)).toBe(0);
+    expect(gridStart({ min: 1, max: 9, step: 2 })).toBe(1);
+    expect(gridStart({ min: undefined, max: undefined, step: 1 })).toBe(0);
     expect(fixRange(-1, { min: undefined, max: undefined, step: 3 })).toBe(0);
     expect(Object.is(fixRange(-1, { min: undefined, max: undefined, step: 3 }), -0)).toBe(false);
     expect(fixRange(-4.5, { min: undefined, max: undefined, step: 3 })).toBe(-6);

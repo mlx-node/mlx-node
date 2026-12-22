@@ -18,6 +18,8 @@ export interface SliderProps<T extends SliderValue = number> {
   min?: number;
   max?: number;
   step?: number;
+  /** Where the steps count from. Defaults to `min`. */
+  stepBase?: number;
   /** PageUp, PageDown, and Shift with an arrow move this far. Defaults to a tenth of the range. */
   largeStep?: number;
   /** Ticks on the track. A number draws a tick; a mark with a label also prints it under the track, and clicking it moves there. */
@@ -149,7 +151,7 @@ function Thumb({ quiet, index, shown, value, text, low, high, ariaLabel, labelle
  * the velocity of the release; pressing the track springs the nearest thumb there. A bubble with rolling digits rides the thumb while
  * it is dragged or keyboard focused. Arrows, Shift+arrows, PageUp, PageDown, Home, and End work as in a native range input.
  */
-export function Slider<T extends SliderValue = number>({ label, value, defaultValue, onValueChange, onValueCommit, min = 0, max = 100, step: stepProp = 1, largeStep, marks, minStepsBetweenThumbs = 0, format, showValue = true, thumbLabels, start, end, name, disabled, className }: SliderProps<T>) {
+export function Slider<T extends SliderValue = number>({ label, value, defaultValue, onValueChange, onValueCommit, min = 0, max = 100, step: stepProp = 1, stepBase = min, largeStep, marks, minStepsBetweenThumbs = 0, format, showValue = true, thumbLabels, start, end, name, disabled, className }: SliderProps<T>) {
   const reduced = useReducedMotion();
   const labelId = useId();
   const step = stepProp > 0 ? stepProp : 1;
@@ -163,7 +165,9 @@ export function Slider<T extends SliderValue = number>({ label, value, defaultVa
   const gap = isRange ? minStepsBetweenThumbs * step : 0;
   const pct = (input: number) => ((input - min) / span) * 100;
   const valueAt = (percent: number) => min + (percent / 100) * span;
-  const snap = (input: number) => input >= max ? max : Number((min + Math.round((input - min) / step) * step).toFixed(decimals));
+  const snap = (input: number) => input >= max ? max : input <= min ? min : Number((stepBase + Math.round((input - stepBase) / step) * step).toFixed(decimals));
+  /** An arrow key goes to the next grid line, from a value off the grid too. */
+  const stepFrom = (from: number, toward: number) => { const line = (from - stepBase) / step; return stepBase + (toward > 0 ? Math.floor(line + 1e-7) + 1 : Math.ceil(line - 1e-7) - 1) * step; };
   const lowOf = (index: number, current: number[]) => index === 1 ? current[0]! + gap : min;
   const highOf = (index: number, current: number[]) => index === 0 && isRange ? current[1]! - gap : max;
   const settle = (index: number, input: number, current: number[]) => clamp(snap(clamp(input, min, max)), lowOf(index, current), highOf(index, current));
@@ -336,7 +340,7 @@ export function Slider<T extends SliderValue = number>({ label, value, defaultVa
     let wanted: number;
     if (event.key === "Home") wanted = lowOf(index, current);
     else if (event.key === "End") wanted = highOf(index, current);
-    else if (event.key in moves) wanted = now + (event.shiftKey && event.key.startsWith("Arrow") ? Math.sign(moves[event.key]!) * large : moves[event.key]!);
+    else if (event.key in moves) wanted = !event.key.startsWith("Arrow") ? now + moves[event.key]! : event.shiftKey ? now + Math.sign(moves[event.key]!) * large : stepFrom(now, moves[event.key]!);
     else return;
     event.preventDefault();
     setKeyFocus(index);

@@ -10,7 +10,7 @@ import { Slider } from '../../arc/slider/slider';
 import { Switch } from '../../arc/switch/switch';
 import { withUnit } from '../chart/value-format';
 import styles from './gen-ui.module.css';
-import { fixRange, rangeOf } from './range';
+import { fixRange, gridStart, rangeOf } from './range';
 import { numberStyle, numberText, optionsOf, stringProp, useUiScope, withUnitOnce, type UiOption } from './scope';
 
 /** The longest text an `Input` holds, as the engine cuts it. */
@@ -67,6 +67,7 @@ export function UiSlider({ node }: { node: UiNode }): ReactElement {
       min={min}
       max={max}
       step={range.step}
+      stepBase={gridStart(range)}
       disabled={!bound.live}
       format={(value) => withUnitOnce(numberText(value, { ...style, years }), unit)}
       onValueChange={(value: number) => bound.set(fixRange(value, range))}
@@ -149,7 +150,6 @@ export function UiNumberField({ node }: { node: UiNode }): ReactElement {
   const unit = stringProp(node, 'unit') ?? '';
   const years = range.min !== undefined && range.max !== undefined && numberStyle([range.min, range.max], unit).years;
   const [prefix = '', suffix = ''] = withUnit('0', unit).split('0');
-  // With no min the steps start at 0: Arc takes a finite min as the first step.
   return (
     <NumberField
       label={bound.label}
@@ -157,6 +157,7 @@ export function UiNumberField({ node }: { node: UiNode }): ReactElement {
       min={range.min ?? Number.NEGATIVE_INFINITY}
       max={range.max ?? Number.MAX_SAFE_INTEGER}
       step={range.step}
+      stepBase={gridStart(range)}
       formatOptions={years ? YEAR_DIGITS : NUMBER_DIGITS}
       prefix={prefix}
       suffix={suffix}

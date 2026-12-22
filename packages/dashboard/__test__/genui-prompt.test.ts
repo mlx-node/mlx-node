@@ -39,6 +39,12 @@ describe('the uiEvent parser', () => {
     expect(uiEventInput({ ...EVENT, kind: 'fix' })).toEqual({ ...EVENT, kind: 'fix' });
   });
 
+  it('takes the longest node id of the engine', () => {
+    const node = Array.from({ length: 25 }, () => 'k'.repeat(129)).join('/');
+    expect(node.length).toBe(3_249);
+    expect(uiEventInput({ ...EVENT, node })).toEqual({ ...EVENT, node });
+  });
+
   // Mutation: let any one of these through → red.
   it.each([
     ['an extra key', { ...EVENT, more: 1 }],
@@ -47,7 +53,7 @@ describe('the uiEvent parser', () => {
     ['a fraction', { ...EVENT, ordinal: 0.5 }],
     ['a string number', { ...EVENT, entry: '1' }],
     ['a long key', { ...EVENT, key: 'k'.repeat(65) }],
-    ['a long node', { ...EVENT, node: 'n'.repeat(257) }],
+    ['a long node', { ...EVENT, node: 'n'.repeat(3_250) }],
     ['another kind', { ...EVENT, kind: 'press' }],
     ['an array', [EVENT]],
     ['null', null],

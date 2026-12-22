@@ -76,6 +76,7 @@ import {
   type ThinkingLevel,
 } from './types.js';
 import type { UiFenceRef } from './ui/feed.js';
+import { UI_NODE_ID_MAX } from './ui/store.js';
 import type { UiEvent, UiInput, UiValue } from './ui/types.js';
 import { UPLOAD_CHUNK_MAX_BYTES, UPLOAD_MAX_BYTES, type UploadChunk } from './upload-store.js';
 
@@ -367,7 +368,6 @@ export interface PromptInput {
 
 const UI_INDEX_MAX = 0xffff_ffff;
 const UI_KEY_MAX = 64;
-const UI_NODE_MAX = 256;
 const UI_NAME_MAX = 256;
 const UI_CLIENT_MAX = 64;
 /** Characters of an input's value as JSON at most. */
@@ -386,7 +386,7 @@ export function uiEventInput(value: unknown): UiEvent {
   const shape = bad('Field "uiEvent" must be {entry, ordinal, key, node, kind}.');
   if (!isPlainObject(value) || !hasExactKeys(value, ['entry', 'ordinal', 'key', 'node', 'kind'])) throw shape;
   const { entry, ordinal, key, node, kind } = value;
-  if (!uiIndex(entry) || !uiIndex(ordinal) || !uiText(key, UI_KEY_MAX) || !uiText(node, UI_NODE_MAX)) throw shape;
+  if (!uiIndex(entry) || !uiIndex(ordinal) || !uiText(key, UI_KEY_MAX) || !uiText(node, UI_NODE_ID_MAX)) throw shape;
   if (kind !== 'send' && kind !== 'fix') throw shape;
   return { entry, ordinal, key, node, kind };
 }

@@ -22,7 +22,8 @@ export const UI_STATE_FENCES_MAX = 1_000;
 export const UI_STATE_TEXT_MAX = 2 * 1024 * 1024;
 const KEY_MAX = 64;
 const SENT_MAX = 1_000;
-const NODE_ID_MAX = 256;
+/** The longest node id of the engine: 25 segments of up to 129 bytes and 24 slashes (docs/intelligent-ui.md 6.2). */
+export const UI_NODE_ID_MAX = 3_249;
 const PASS_TEXT_MAX = 512 * 1024;
 const MODEL_MAX = 512;
 const ROUNDS_MAX = 16;
@@ -105,7 +106,7 @@ function readRecord(key: string, value: unknown): UiStoredFence | null {
   if (value.sent !== undefined) {
     const sent = value.sent;
     if (!Array.isArray(sent) || sent.length > SENT_MAX) return null;
-    if (!sent.every((id) => typeof id === 'string' && id.length > 0 && id.length <= NODE_ID_MAX)) return null;
+    if (!sent.every((id) => typeof id === 'string' && id.length > 0 && id.length <= UI_NODE_ID_MAX)) return null;
     record.sent = [...(sent as string[])];
   }
   if (value.pass !== undefined) {

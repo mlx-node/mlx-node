@@ -71,6 +71,8 @@ describe('the file text', () => {
   it('reads a whole file, and refuses one bad record', () => {
     const good = { v: 1, fences: { [key(1)]: rec(1, 5) } };
     expect(parseUiStateFile(JSON.stringify(good))[key(1)]).toEqual(rec(1, 5));
+    const deep = { ...rec(1, 5), sent: [Array.from({ length: 25 }, () => 'k'.repeat(129)).join('/')] };
+    expect(parseUiStateFile(JSON.stringify({ v: 1, fences: { [key(1)]: deep } }))[key(1)]).toEqual(deep);
     for (const text of [
       'not json',
       JSON.stringify({ v: 2, fences: {} }),

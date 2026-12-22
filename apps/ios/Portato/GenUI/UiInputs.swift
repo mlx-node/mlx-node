@@ -125,7 +125,7 @@ struct UiSlider: View {
     .accessibilityLabel(bound.label.isEmpty ? "Slider" : bound.label)
     .accessibilityValue(readout(value))
     .accessibilityAdjustableAction { direction in
-      bound.send(.number(range.snap(value + (direction == .increment ? range.step : -range.step))))
+      bound.send(.number(range.next(value, up: direction == .increment)))
     }
   }
 }
@@ -384,10 +384,10 @@ struct UiNumberField: View {
     return UiNumbers.withUnit(UiNumbers.text(value, style), unit)
   }
 
-  private func step(_ by: Double) {
+  private func step(up: Bool) {
     typed = nil
     isFocused = false
-    bound.send(.number(range.snap(value + by)))
+    bound.send(.number(range.next(value, up: up)))
   }
 
   var body: some View {
@@ -396,11 +396,11 @@ struct UiNumberField: View {
     VStack(alignment: .leading, spacing: 6) {
       FieldLabel(text: bound.label)
       HStack(spacing: 0) {
-        IconButton("Less", icon: "minus") { step(-range.step) }
+        IconButton("Less", icon: "minus") { step(up: false) }
           .disabled(!bound.isEnabled || atLow)
           .opacity(bound.isEnabled && !atLow ? 1 : 0.4)
         middle
-        IconButton("More", icon: "plus") { step(range.step) }
+        IconButton("More", icon: "plus") { step(up: true) }
           .disabled(!bound.isEnabled || atHigh)
           .opacity(bound.isEnabled && !atHigh ? 1 : 0.4)
       }
@@ -439,7 +439,7 @@ struct UiNumberField: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name)
         .accessibilityValue(text)
-        .accessibilityAdjustableAction { direction in step(direction == .increment ? range.step : -range.step) }
+        .accessibilityAdjustableAction { direction in step(up: direction == .increment) }
         .accessibilityAction(named: "Type a number") { if bound.isEnabled { typed = UiNumbers.editable(value) } }
     }
   }

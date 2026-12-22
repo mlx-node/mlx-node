@@ -25,6 +25,22 @@ import Testing
     #expect(UiRange(min: 5, max: 2, step: 0).max == 5 && UiRange(min: 5, max: 2, step: 0).step == 1)
   }
 
+  @Test func stepsGoFromLineToLine() {
+    func walk(_ range: UiRange, _ from: Double, up: Bool, _ count: Int) -> [Double] {
+      var value = from
+      return (0..<count).map { _ in
+        value = range.next(value, up: up)
+        return value
+      }
+    }
+    let loan = UiRange(min: 3000, max: 1_000_000, step: 5000)
+    #expect(walk(loan, 3000, up: true, 3) == [5000, 10_000, 15_000])
+    #expect(walk(loan, 10_000, up: false, 3) == [5000, 3000, 3000])
+    #expect(walk(UiRange(min: 0, max: 10, step: 3), 10, up: false, 4) == [9, 6, 3, 0])
+    #expect(walk(UiRange(min: 0, max: 1, step: 0.1), 0.2, up: true, 3) == [0.3, 0.4, 0.5])
+    #expect(walk(UiRange(min: nil, max: nil, step: 1), 0, up: false, 2) == [-1, -2])
+  }
+
   @Test func aMinWithManyDecimalsIsKept() {
     let fine = UiRange(min: 0.123456789123, max: 1, step: 0.5)
     #expect(fine.snap(0.2) == 0.123456789123 && fine.snap(fine.snap(0.2)) == 0.123456789123)

@@ -295,7 +295,8 @@ Changed in review 2:
   `min` (or 0; also 0 when 0 < `min` < `step` and whole steps from `min` do not reach `max`, so 1,000 to 1,000,000 by
   5,000 goes 5,000, 10,000), round float noise below 1e6, then clamp (the rounding comes before the clamp, so a `min` with more
   than 9 decimals is kept). Both clients show the host's value as it is and apply the rule only to the person's own
-  changes (page `gen-ui/range.ts` `fixRange`, phone `UiRange.snap`).
+  changes (page `gen-ui/range.ts` `fixRange`, phone `UiRange.snap`). A plus, a minus or an arrow key goes to the next
+  line of that grid, from a value off the grid too (Arc's `stepBase`, phone `UiRange.next`).
 - 12.2: an engine record's `values` are the values a reload starts from: the input, else the stored value, else the
   `State` value. A name that has only a control's default is left out. Session and reload then agree.
 
@@ -851,12 +852,12 @@ entry whose text contains ` ``` ` or `~~~` as a whole text (a plain substring te
 
 ### 8.5 Routes and inputs
 
-| Line                                              | Change                                                                                                                                                                                                                                              |
-| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chat/route-input.ts:355-372` `promptInput`       | Allow `uiEvent`. Parse it with an exact parser `uiEventInput` (`entry` and `ordinal` integers, `key` string of at most 64, `node` string of at most 256, `kind` `send` or `fix`). `FieldKind` (`:91`) has no object kind, so the parser is separate |
-| `chat/route-input.ts:346-352` `PromptInput`       | Add `uiEvent?: UiEvent`                                                                                                                                                                                                                             |
-| `api/handlers/chat.ts:133-144` `handleChatPrompt` | Pass `uiEvent` to both `chat.prompt` calls                                                                                                                                                                                                          |
-| `api/routes.ts:372`                               | Add `mainRoute('POST', '/api/chat/conversations/:id/ui/input', handleChatUiInput, { successStatus: 202 })` and `mainRoute('POST', '/api/chat/conversations/:id/ui/pass', handleChatUiPass, { successStatus: 202 })` beside the prompt route         |
+| Line                                              | Change                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chat/route-input.ts:355-372` `promptInput`       | Allow `uiEvent`. Parse it with an exact parser `uiEventInput` (`entry` and `ordinal` integers, `key` string of at most 64, `node` string of at most 3,249 (the longest id of 6.2), `kind` `send` or `fix`). `FieldKind` (`:91`) has no object kind, so the parser is separate |
+| `chat/route-input.ts:346-352` `PromptInput`       | Add `uiEvent?: UiEvent`                                                                                                                                                                                                                                                       |
+| `api/handlers/chat.ts:133-144` `handleChatPrompt` | Pass `uiEvent` to both `chat.prompt` calls                                                                                                                                                                                                                                    |
+| `api/routes.ts:372`                               | Add `mainRoute('POST', '/api/chat/conversations/:id/ui/input', handleChatUiInput, { successStatus: 202 })` and `mainRoute('POST', '/api/chat/conversations/:id/ui/pass', handleChatUiPass, { successStatus: 202 })` beside the prompt route                                   |
 
 The Remote scope blocks only named endpoints (`remote/scope.ts:1-8`, `:38-40`), so peers reach the new routes like
 `…/prompt`.
