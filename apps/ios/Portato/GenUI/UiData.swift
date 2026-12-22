@@ -167,16 +167,8 @@ struct UiChart: View {
     }
   }
 
-  /// The legend names two or more series; one series with no title is named by its name. A title that the card has
-  /// already is not said again.
-  private var title: String? {
-    let series = node.props["series"]?.array ?? []
-    let title = node.string("title") ?? (series.count == 1 ? series[0].name.string ?? "" : "")
-    return title.isEmpty || title.lowercased() == card?.lowercased() ? nil : title
-  }
-
   var body: some View {
-    let points = points, names = names, labels = labels
+    let points = points, names = names, labels = labels, title = node.chartTitle(card: card)
     let kind = node.string("kind") ?? "bar", unit = node.string("unit") ?? ""
     let low = points.map(\.value).min() ?? 0, high = points.map(\.value).max() ?? 0
     let isStacked = node.flag("stacked") && low >= 0
@@ -217,7 +209,7 @@ struct UiChart: View {
           Color.clear
             .contentShape(.rect)
             .gesture(
-              SidewaysPan(isOn: true, moved: { x in if let next = label(x) { picked = next } }, ended: { picked = nil })
+              SidewaysPan(isOn: true, moved: { if let next = label($0.x) { picked = next } }, ended: { picked = nil })
             )
             .onTapGesture { point in
               let next = label(point.x)
@@ -248,13 +240,12 @@ struct UiChart: View {
       }
       .frame(height: 180)
       .animation(Motion.pick(Motion.morph, reduce: reduce), value: points)
-      .accessibilityLabel(title ?? card.flatMap { $0.isEmpty ? nil : $0 } ?? "Chart")
+      .accessibilityLabel(node.chartName(card: card, else: "Chart"))
       if names.count > 1 {
         FlowLayout(spacing: 14) {
           ForEach(Array(names.enumerated()), id: \.offset) { index, name in
             HStack(spacing: 6) {
-              RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .fill(Theme.series[index % Theme.series.count]).frame(width: 9, height: 9)
+              UiKey(color: Theme.series[index % Theme.series.count])
               Text(name)
             }
           }
@@ -298,20 +289,15 @@ struct UiChart: View {
       Text(points.first?.label ?? "").font(.ui(.caption, .medium))
       ForEach(points) { point in
         HStack(spacing: 6) {
-          RoundedRectangle(cornerRadius: 3, style: .continuous)
-            .fill(Theme.series[(Int(point.line) ?? 0) % Theme.series.count]).frame(width: 9, height: 9)
+          UiKey(color: Theme.series[(Int(point.line) ?? 0) % Theme.series.count])
           Text(point.series).foregroundStyle(Theme.secondary)
           Text(text(point.value)).monospacedDigit()
         }
       }
       .font(.ui(.caption))
     }
-    .foregroundStyle(Theme.foreground)
-    .padding(.horizontal, 10)
-    .padding(.vertical, 6)
-    .card(radius: Theme.wellRadius)
     .fixedSize()
-    .accessibilityHidden(true)
+    .uiTip()
   }
 }
 

@@ -195,7 +195,21 @@ struct UiPartView: View {
     case "Stat": UiStat(node: part.node).arrives(part.id, scope)
     case "KeyValue": UiKeyValue(part: part, scope: scope).arrives(part.id, scope)
     case "Table": UiTable(part: part, scope: scope).arrives(part.id, scope)
-    case "Chart": UiChart(node: part.node).arrives(part.id, scope)
+    case "Chart":
+      switch part.node.string("kind") {
+      case "share": UiShare(node: part.node).arrives(part.id, scope)
+      case "radar": UiRadar(node: part.node).arrives(part.id, scope)
+      case "funnel": UiFunnel(node: part.node).arrives(part.id, scope)
+      default: UiChart(node: part.node).arrives(part.id, scope)
+      }
+    case "Flow": UiFlow(node: part.node).arrives(part.id, scope)
+    case "Rings": UiRings(part: part).arrives(part.id, scope)
+    case "Timeline": UiTimeline(part: part, scope: scope).arrives(part.id, scope)
+    case "Details": UiDetails(part: part, scope: scope).arrives(part.id, scope)
+    case "Rating": UiRating(part: part, scope: scope).arrives(part.id, scope)
+    case "Check": UiCheck(part: part, scope: scope).arrives(part.id, scope)
+    case "DateField": UiDateField(part: part, scope: scope).arrives(part.id, scope)
+    case "TimeField": UiTimeField(part: part, scope: scope).arrives(part.id, scope)
     case "Steps": UiSteps(part: part, scope: scope).arrives(part.id, scope)
     case "Diff": UiDiff(node: part.node).arrives(part.id, scope)
     case "Callout": UiCallout(node: part.node).arrives(part.id, scope)
@@ -274,6 +288,7 @@ private struct UiArrive: ViewModifier {
       .opacity(isIn ? 1 : 0)
       .offset(y: isIn || reduce ? 0 : 4)
       .blur(radius: isIn || reduce ? 0 : 4)
+      .environment(\.uiArrival, arrivals.delay(id))
       .onAppear {
         guard let delay = arrivals.delay(id) else { return }
         isIn = false

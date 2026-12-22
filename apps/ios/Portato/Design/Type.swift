@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 /// The desktop app's type: Inter for text, Geist for titles and big numbers, Geist Mono for code.
@@ -18,7 +19,7 @@ nonisolated extension Font {
   }
 
   /// Inter is wider than the system font, so the reading sizes are one point smaller.
-  private static func size(_ style: TextStyle) -> CGFloat {
+  fileprivate static func size(_ style: TextStyle) -> CGFloat {
     switch style {
     case .largeTitle: 32
     case .title: 28
@@ -29,6 +30,40 @@ nonisolated extension Font {
     case .footnote: 13
     case .caption: 12
     default: 11
+    }
+  }
+}
+
+/// The sizes of texts in the app's type before they are drawn, for a plot that makes room for its labels.
+nonisolated struct TextRuler: Equatable {
+  let typeSize: DynamicTypeSize
+
+  /// `width`: where the text wraps. SwiftUI also wraps a text that gets exactly the width it needs, so the size of a
+  /// text that can wrap has 1 point more.
+  func size(_ text: String, _ style: Font.TextStyle, _ face: Font.Face = .regular, width: CGFloat? = nil) -> CGSize {
+    let spare: CGFloat = width == nil ? 0 : 1
+    let box = (text as NSString).boundingRect(
+      with: CGSize(width: width.map { $0 - spare } ?? .greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
+      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font(style, face)], context: nil)
+    return CGSize(width: box.width.rounded(.up) + spare, height: box.height.rounded(.up))
+  }
+
+  private func font(_ style: Font.TextStyle, _ face: Font.Face) -> UIFont {
+    let size = Font.size(style)
+    let descriptor = UIFontDescriptor(name: "Inter-\(face.rawValue)", size: size).addingAttributes([
+      .featureSettings: [[UIFontDescriptor.FeatureKey.type: kNumberSpacingType, .selector: kMonospacedNumbersSelector]]
+    ])
+    let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+    return UIFontMetrics(forTextStyle: Self.style(style)).scaledFont(
+      for: UIFont(descriptor: descriptor, size: size), compatibleWith: traits)
+  }
+
+  private static func style(_ style: Font.TextStyle) -> UIFont.TextStyle {
+    switch style {
+    case .caption: .caption1
+    case .footnote: .footnote
+    case .subheadline: .subheadline
+    default: .body
     }
   }
 }

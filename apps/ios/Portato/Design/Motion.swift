@@ -10,6 +10,15 @@ enum Motion {
   static let thumb = Animation.spring(duration: 0.3, bounce: 0)
   /// The desktop's `spring.morph`: an indicator that slides, a chart that reshapes.
   static let morph = Animation.spring(duration: 0.42, bounce: 0)
+  /// The desktop's `duration.instant` and `duration.fast`: a mark or a word that changes in place.
+  static let instant = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.12)
+  static let fast = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)
+  /// What a person opens comes into focus.
+  static let reveal = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.24)
+  /// The arc of a ring.
+  static let sweep = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.48)
+  /// The first draw of a small line.
+  static let trace = Animation.timingCurve(0.65, 0, 0.35, 1, duration: 0.48)
   /// Between the parts that arrive together.
   static let stagger = 0.035
   /// The sidebar. The desktop's spring (0.576 s here) is too slow under a finger.

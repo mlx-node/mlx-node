@@ -5,7 +5,7 @@ import Foundation
 /// `packages/dashboard/scripts/dev/ui-fixtures.ts` writes them from `crates/mlx-genui/fixtures`.
 struct UiFixture: Sendable {
   enum Name: String, Sendable, CaseIterable {
-    case tokyo, genui, broken, budget, widgets, edits
+    case tokyo, genui, broken, budget, widgets, edits, parts
   }
 
   let events: [JSON]

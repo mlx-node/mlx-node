@@ -4,6 +4,8 @@ import SwiftUI
 extension EnvironmentValues {
   /// The title of the card a part is in, empty for a card without one. Nil outside every card.
   @Entry var uiCardTitle: String?
+  /// The parts stand side by side, in the middle or at the end: a row of a control is only as wide as its words.
+  @Entry var uiHugs = false
 }
 
 /// A titled surface: the panel of the desktop. A card inside a card has no surface of its own.
@@ -22,7 +24,7 @@ struct UiCard: View {
         }
         .fixedSize(horizontal: false, vertical: true)
       }
-      UiKids(parts: part.kids, scope: scope).environment(\.uiCardTitle, title)
+      UiRows(parts: part.kids, scope: scope, gap: 16).environment(\.uiCardTitle, title).environment(\.uiHugs, false)
     }
     if outer == nil {
       // Cards side by side end on one line.
@@ -34,7 +36,38 @@ struct UiCard: View {
   }
 }
 
+/// The parts of a column that has `gap` between its views. `Check` after `Check`, and `Details` after `Details`, read
+/// as one list: they have no gap.
+struct UiRows: View {
+  let parts: [UiPart]
+  let scope: UiScope
+  let gap: CGFloat
+
+  var body: some View {
+    let parts = UiPart.flat(parts)
+    ForEach(parts.enumerated(), id: \.element.id) { index, part in
+      UiPartView(part: part, scope: scope)
+        .padding(.top, index > 0 ? part.lift(after: parts[index - 1], gap: gap) : 0)
+    }
+  }
+}
+
 extension UiPart {
+  /// The parts with those of a `Group` in its place: the neighbors on the screen.
+  static func flat(_ parts: [UiPart]) -> [UiPart] {
+    parts.flatMap { $0.node.tag == "Group" ? flat($0.kids) : [$0] }
+  }
+
+  /// Takes back the gap over a row of the same list. Two `Details` share the rule between them.
+  func lift(after other: UiPart, gap: CGFloat) -> CGFloat {
+    guard node.tag == other.node.tag else { return 0 }
+    switch node.tag {
+    case "Check": return -gap
+    case "Details": return -gap - 1
+    default: return 0
+    }
+  }
+
   /// Only numbers: they stay side by side on a phone, in narrower columns.
   var isStats: Bool { kids.count > 1 && kids.allSatisfy { $0.node.tag == "Stat" } }
   /// Only small parts, which flow like words.
@@ -45,6 +78,7 @@ extension UiPart {
 struct UiStack: View {
   let part: UiPart
   let scope: UiScope
+  @Environment(\.uiHugs) private var hugs
 
   private var gap: CGFloat {
     switch part.node.string("gap") {
@@ -56,9 +90,12 @@ struct UiStack: View {
 
   var body: some View {
     let align = part.node.string("align")
-    let column = VStack(alignment: align == "center" ? .center : align == "end" ? .trailing : .leading, spacing: gap) {
-      UiKids(parts: part.kids, scope: scope)
+    let side: HorizontalAlignment = align == "center" ? .center : align == "end" ? .trailing : .leading
+    let column = VStack(alignment: side, spacing: gap) {
+      UiRows(parts: part.kids, scope: scope, gap: gap)
     }
+    .environment(\.uiHugs, align == "center" || align == "end")
+    .frame(maxWidth: hugs ? nil : .infinity, alignment: Alignment(horizontal: side, vertical: .top))
     if part.node.string("direction") == "row", part.isStats {
       ColumnsLayout(minimum: 140, spacing: 16) { UiKids(parts: part.kids, scope: scope) }
     } else if part.node.string("direction") == "row", part.isFlow {
@@ -66,7 +103,7 @@ struct UiStack: View {
     } else if part.node.string("direction") == "row" {
       ViewThatFits(in: .horizontal) {
         HStack(alignment: align == "center" ? .center : align == "end" ? .bottom : .top, spacing: gap) {
-          UiKids(parts: part.kids, scope: scope)
+          UiKids(parts: part.kids, scope: scope).environment(\.uiHugs, true)
         }
         column
       }
@@ -84,7 +121,7 @@ struct UiColumns: View {
 
   var body: some View {
     ColumnsLayout(minimum: part.isStats ? 140 : 220, spacing: part.isStats ? 16 : 12) {
-      UiKids(parts: part.kids, scope: scope)
+      UiKids(parts: part.kids, scope: scope).environment(\.uiHugs, false)
     }
   }
 }
@@ -148,7 +185,8 @@ struct UiTabs: View {
         name: "Views"
       ) { picked = $0 }
       if let shown {
-        VStack(alignment: .leading, spacing: 16) { UiKids(parts: shown.kids, scope: scope) }
+        VStack(alignment: .leading, spacing: 16) { UiRows(parts: shown.kids, scope: scope, gap: 16) }
+          .environment(\.uiHugs, false)
           .id(shown.id)
           .transition(.opacity.animation(Motion.pick(Motion.smooth, reduce: reduce)))
       }

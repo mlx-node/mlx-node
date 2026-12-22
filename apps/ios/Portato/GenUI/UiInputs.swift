@@ -2,7 +2,7 @@ import PortatoKit
 import SwiftUI
 
 /// What every bound control shares: its name in the fence state, and whether it can change it now.
-private struct Bound {
+struct Bound {
   let part: UiPart
   let scope: UiScope
 
@@ -17,7 +17,7 @@ private struct Bound {
   }
 }
 
-private struct FieldLabel: View {
+struct FieldLabel: View {
   let text: String
 
   var body: some View {
@@ -109,7 +109,7 @@ struct UiSlider: View {
         .contentShape(.rect)
         .gesture(
           SidewaysPan(
-            isOn: bound.isEnabled, moved: { move(to: ($0 - thumb / 2) / max(1, width - thumb)) }, ended: release)
+            isOn: bound.isEnabled, moved: { move(to: ($0.x - thumb / 2) / max(1, width - thumb)) }, ended: release)
         )
         .onTapGesture { point in
           guard bound.isEnabled else { return }
@@ -134,7 +134,7 @@ struct UiSlider: View {
 /// up.
 struct SidewaysPan: UIGestureRecognizerRepresentable {
   let isOn: Bool
-  let moved: (_ x: CGFloat) -> Void
+  let moved: (_ point: CGPoint) -> Void
   let ended: () -> Void
 
   final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -167,7 +167,7 @@ struct SidewaysPan: UIGestureRecognizerRepresentable {
 
   func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
     switch pan.state {
-    case .began, .changed: moved(context.converter.localLocation.x)
+    case .began, .changed: moved(context.converter.localLocation)
     case .ended, .cancelled, .failed: ended()
     default: break
     }
@@ -245,7 +245,7 @@ private struct ControlThumb: View {
 }
 
 /// The desktop's field: an outline on the surface it stands on.
-private struct FieldBox: ViewModifier {
+struct FieldBox: ViewModifier {
   let border: Color
 
   func body(content: Content) -> some View {

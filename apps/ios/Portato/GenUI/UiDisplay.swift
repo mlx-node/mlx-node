@@ -43,12 +43,38 @@ struct UiNumber: View {
 
 struct UiStat: View {
   let node: UiNode
+  /// Half the height of a digit of the value.
+  @ScaledMetric(relativeTo: .title2) private var digit: CGFloat = 7.8
 
   var body: some View {
+    let trend = (node.props["trend"]?.array ?? []).compactMap(\.double).prefix(60)
+    Group {
+      if trend.count > 1 {
+        StatTrendPlace {
+          words
+          StatTrend(values: Array(trend), tone: Tone(ui: node.props["tone"]))
+            .accessibilityElement()
+            .accessibilityLabel(spoken(Array(trend)))
+        }
+      } else {
+        words
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
+  private func spoken(_ trend: [Double]) -> String {
+    let numbers = UiFigureNumbers(trend, unit: node.string("unit"))
+    return "Trend of \(trend.count) values, from \(numbers.label(trend[0])) to \(numbers.label(trend[trend.count - 1]))"
+  }
+
+  private var words: some View {
     let value = node.props["value"] ?? "", tone = Tone(ui: node.props["tone"])
     let reading = UiNumbers.reading(value, unit: node.string("unit"))
     let delta = node.props["delta"].map(UiFormat.value) ?? ""
-    VStack(alignment: .leading, spacing: 4) {
+    let digit = digit
+    return VStack(alignment: .leading, spacing: 4) {
       Text(node.string("label") ?? "").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       HStack(alignment: .firstTextBaseline, spacing: 4) {
         UiNumber(text: reading.text, value: value.double ?? UiNumbers.number(in: reading.text) ?? 0)
@@ -59,6 +85,7 @@ struct UiStat: View {
           Text(unit).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
         }
       }
+      .alignmentGuide(.digits) { $0[.firstTextBaseline] - digit }
       if let change = node.props["delta"], !delta.isEmpty {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
           if let arrow = arrow(change) { Image(systemName: arrow).accessibilityHidden(true) }
@@ -69,8 +96,6 @@ struct UiStat: View {
       }
     }
     .fixedSize(horizontal: false, vertical: true)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .combine)
   }
 
   private func arrow(_ delta: JSON) -> String? {
