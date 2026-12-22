@@ -429,7 +429,7 @@ fn rings_go_past_their_max() {
     );
     assert_eq!(
         props(node(&n, "0/2")),
-        json!({"label": "Sleep", "value": 0, "max": 8})
+        json!({"label": "Sleep", "value": null, "max": 8})
     );
     let (_, n, m) = tree("<Rings><Ring label=\"a\" value={1} max={0}/></Rings>");
     assert_eq!(node(&n, "0/0").props["max"], 100);
@@ -512,7 +512,11 @@ fn a_rating_that_only_shows() {
         ),
         ("<Rating value={9}/>", json!({"value": 5, "max": 5}), 0),
         ("<Rating value={-1}/>", json!({"value": 0, "max": 5}), 0),
-        ("<Rating value={null}/>", json!({"value": 0, "max": 5}), 0),
+        (
+            "<Rating value={null}/>",
+            json!({"value": null, "max": 5}),
+            0,
+        ),
         (
             "<Rating value=\"7.5\" max={10}/>",
             json!({"value": 7.5, "max": 10}),

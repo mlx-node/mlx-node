@@ -548,6 +548,14 @@ impl<'a> Reader<'a, '_> {
         self.number("value")
     }
 
+    /// `value` of a part that shows a dash for one that has no value now: `Some(Null)`.
+    fn amount_or_null(&mut self, fix: impl Fn(f64) -> f64) -> Option<Value> {
+        if self.is_null("value") {
+            return Some(Value::Null);
+        }
+        self.number("value").map(|x| num(fix(x)))
+    }
+
     /// The `max` of a `value`: above 0, else 100.
     fn whole(&mut self) -> f64 {
         let max = self.number("max").unwrap_or(100.0);
@@ -846,12 +854,12 @@ pub fn resolve(
             let Some(label) = r.words("label") else {
                 return r.required("a label");
             };
-            let Some(value) = r.amount() else {
+            let Some(value) = r.amount_or_null(|x| x.max(0.0)) else {
                 return r.required("a value");
             };
             let max = r.whole();
             props.insert("label".into(), Value::String(label));
-            props.insert("value".into(), num(value.max(0.0)));
+            props.insert("value".into(), value);
             props.insert("max".into(), num(max));
             put(&mut props, "unit", r.unit());
         }
@@ -873,11 +881,11 @@ pub fn resolve(
         }
         Tag::Rating if bind_name(attrs).is_none() => {
             bind_error(&mut r);
-            let Some(value) = r.amount() else {
+            let max = rating_max(&mut r);
+            let Some(value) = r.amount_or_null(|x| x.clamp(0.0, max)) else {
                 return r.required("a value or a bind");
             };
-            let max = rating_max(&mut r);
-            props.insert("value".into(), num(value.clamp(0.0, max)));
+            props.insert("value".into(), value);
             props.insert("max".into(), num(max));
             put(&mut props, "label", r.words("label"));
         }

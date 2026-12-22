@@ -440,7 +440,7 @@ Changed in K1:
   `Broken`.
 - A `Button` or `Option` whose resolved `send` starts with `/` (also the label default) has no `send` prop and gets
   `disabled: true`, with error `prop`.
-- A `Progress` or `Ring` `max` of 0 or less is 100, with error `prop`. A `value` that is `null` now is 0, also for `Rating`.
+- A `Progress` or `Ring` `max` of 0 or less is 100, with error `prop`. A `value` that is `null` now is 0 for a `Progress`; a `Ring` and a `Rating` keep the `null` and show "—".
 - `Table` `columns` items send `unit: null` when absent.
 
 The chart kinds `share`, `radar` and `funnel`:
