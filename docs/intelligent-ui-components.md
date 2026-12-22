@@ -279,7 +279,7 @@ its height.
 point goes along its axis with `morph`. Markers go from axis to axis with `press`. Stepping back and coming forward: opacity
 `duration.fast`.
 
-**Cases.** One profile: no legend, its name is the title when there is none. A profile of zeros: a point at the center, no
+**Cases.** A label has 3 lines at most and then "…", so two of eight never touch; the tip has the whole name. One profile: no legend, its name is the title when there is none. A profile of zeros: a point at the center, no
 outline; its row says `0`. Values are held in 0 to `max`; the tip says the real value. 3 axes: a triangle, the box ends
 under its base. 8 axes: every label keeps its place, because the side labels are at three heights. Equal profiles lie on
 each other: the key brings one forward.
@@ -374,7 +374,8 @@ that drops to 0 leaves with the engine's node list; its bar closes to its middle
 
 **Accessible.** Desktop: group "Budget", `aria-roledescription="flow diagram"`; a polite live region reads "Rent, $1,500,
 30% of all, from Salary"; the hidden table has From, To, Value. Phone: one element for each name, by column and top to
-bottom, label "Rent", value "$1,500, 30% of all, from Salary".
+bottom, label "Rent", value "$1,500, 30% of all, from Salary". A name with more than one way in says the amount of each:
+"from Salary $4,200, Side work $800".
 
 ### Rings
 

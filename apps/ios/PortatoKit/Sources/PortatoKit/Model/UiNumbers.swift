@@ -19,6 +19,8 @@ public struct UiNumberStyle: Sendable, Equatable {
 /// The numbers of a view as text, always in the en-US form that the model and the engine write.
 public enum UiNumbers {
   private static let locale = Locale(identifier: "en_US")
+  /// A half goes away from zero, as in the engine and on the desktop.
+  private static let half = FloatingPointRoundingRule.toNearestOrAwayFromZero
 
   static func isMoney(_ unit: String?) -> Bool {
     guard let unit, unit.count == 1 else { return false }
@@ -42,13 +44,14 @@ public enum UiNumbers {
     let style = style ?? UiNumberStyle([value], unit: nil)
     let number = FloatingPointFormatStyle<Double>.number.locale(locale)
     if style.years { return value.formatted(number.grouping(.never)) }
-    return tidy(value).formatted(number.precision(.fractionLength(style.cents ? 2...2 : 0...15)))
+    return tidy(value).formatted(number.precision(.fractionLength(style.cents ? 2...2 : 0...15)).rounded(rule: half))
   }
 
   /// A tick of a chart's axis: 3M, 250K.
   public static func tick(_ value: Double) -> String {
     if abs(value) < 10_000 { return text(value) }
-    return value.formatted(.number.locale(locale).notation(.compactName).precision(.fractionLength(0...2)))
+    return value.formatted(
+      .number.locale(locale).notation(.compactName).precision(.fractionLength(0...2)).rounded(rule: half))
   }
 
   /// A currency sign goes before the number (-$250), `%` and `°C` follow it with no space, any other unit after a

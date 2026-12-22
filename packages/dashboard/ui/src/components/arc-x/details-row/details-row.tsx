@@ -93,6 +93,7 @@ export function DetailsRow({ label, defaultOpen, children }: DetailsRowProps): R
         role="region"
         aria-labelledby={buttonId}
         className={styles.panel}
+        inert={!open}
         initial={false}
         animate={state}
         variants={still ? PANEL_STILL : PANEL}

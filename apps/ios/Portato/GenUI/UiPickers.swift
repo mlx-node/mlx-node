@@ -319,7 +319,10 @@ private struct DayCalendar: UIViewRepresentable {
       verticalFittingPriority: .fittingSizeLevel)
   }
 
-  private var range: DateInterval { DateInterval(start: first.date(in: calendar), end: last.date(in: calendar)) }
+  /// From the start of the first day: the calendar reads a day with no time as its midnight.
+  private var range: DateInterval {
+    DateInterval(start: calendar.startOfDay(for: first.date(in: calendar)), end: last.date(in: calendar))
+  }
 
   private func parts(_ day: UiDay) -> DateComponents {
     DateComponents(calendar: calendar, era: 1, year: day.year, month: day.month, day: day.day)

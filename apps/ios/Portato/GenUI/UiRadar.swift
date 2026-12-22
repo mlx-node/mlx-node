@@ -86,6 +86,7 @@ struct UiRadar: View {
           .font(.ui(.caption))
           .foregroundStyle(picked == index ? Theme.foreground : Theme.secondary)
           .multilineTextAlignment(plan.alignment(index).text)
+          .lineLimit(RadarPlan.lines)
           .fixedSize(horizontal: false, vertical: true)
           .frame(width: frame.width, height: frame.height, alignment: plan.alignment(index).box)
           .opacity(picked == nil || picked == index ? 1 : 0.55)
@@ -188,6 +189,8 @@ nonisolated private struct RadarPlan {
   let height: CGFloat
   let width: CGFloat
   let labels: [CGRect]
+  /// The most lines of a label.
+  static let lines = 3
   /// How wide the words of each label are.
   private let wordWidths: [CGFloat]
 
@@ -205,7 +208,12 @@ nonisolated private struct RadarPlan {
       case .end: min(160, max(1, x[index]))
       }
     }
-    let sizes = axes.indices.map { ruler.size(axes[$0], .caption, width: rooms[$0]) }
+    // Three lines fit between two of eight axes. The tip has the whole name.
+    let most = ruler.size(Array(repeating: "A", count: Self.lines).joined(separator: "\n"), .caption).height
+    let sizes = axes.indices.map { index in
+      let size = ruler.size(axes[index], .caption, width: rooms[index])
+      return CGSize(width: size.width, height: min(size.height, most))
+    }
     let box = web.box(heights: sizes.map { Double($0.height) })
     labels = axes.indices.map { index in
       let left =

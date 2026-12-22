@@ -81,6 +81,11 @@
   overflow-wrap: break-word;
   pointer-events: none;
   text-wrap: balance;
+  /* Three lines fit between two of eight axes. The tip has the whole name. */
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   transition:
     color var(--duration-fast) var(--ease-standard),
     opacity var(--duration-fast) var(--ease-standard);

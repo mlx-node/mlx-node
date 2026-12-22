@@ -27,6 +27,15 @@ import Testing
     #expect(UiNumbers.withUnit("10", "%") == "10%" && UiNumbers.withUnit("3", "nights") == "3 nights")
   }
 
+  @Test func aHalfGoesAwayFromZeroAsOnTheDesktop() {
+    let cents: [(Double, String)] = [
+      (1.125, "$1.13"), (0.005, "$0.01"), (-1.125, "-$1.13"), (0.625, "$0.63"), (2.675, "$2.68"),
+    ]
+    for (value, text) in cents { #expect(UiNumbers.reading(.number(value), unit: "$").text == text) }
+    let ticks: [(Double, String)] = [(12345, "12.35K"), (1_234_500, "1.23M"), (-12345, "-12.35K"), (99999, "100K")]
+    for (value, text) in ticks { #expect(UiNumbers.tick(value) == text) }
+  }
+
   @Test func aColumnHeadNamesItsUnitOnce() {
     let heads = [("Done %", "%"), ("Weight (g)", "g"), ("Weight", "g"), ("Price", "$/mo"), ("City", "")]
     #expect(heads.map { UiNumbers.head($0.0, $0.1) } == ["Done %", "Weight (g)", "Weight (g)", "Price ($/mo)", "City"])

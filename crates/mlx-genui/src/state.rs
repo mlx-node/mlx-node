@@ -83,11 +83,12 @@ impl FenceState {
             .map(|r| r.cloned().unwrap_or(Value::Null))
             .collect();
         for _ in 0..MAX_PASSES {
-            let next: Vec<Value> = (0..count)
-                .map(|b| {
-                    if !parser.names.declared(b) {
-                        return Value::Null;
-                    }
+            let mut stable = true;
+            // In place: of two controls that limit each other the first gives way, and the second reads it.
+            for b in 0..count {
+                let next = if !parser.names.declared(b) {
+                    Value::Null
+                } else {
                     match (spec_of(parser, &cur, b), raw[b]) {
                         (Some((spec, default)), Some(raw)) => {
                             fix_value(&spec, raw).unwrap_or(default)
@@ -96,10 +97,10 @@ impl FenceState {
                         (None, Some(raw)) => raw.clone(),
                         (None, None) => Value::Null,
                     }
-                })
-                .collect();
-            let stable = next.iter().zip(&cur).all(|(a, b)| strict_eq(a, b));
-            cur = next;
+                };
+                stable &= strict_eq(&next, &cur[b]);
+                cur[b] = next;
+            }
             if stable {
                 break;
             }

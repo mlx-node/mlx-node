@@ -679,6 +679,25 @@ fn a_date_field_sends_its_good_limits() {
 }
 
 #[test]
+fn two_dates_that_limit_each_other_settle_on_a_good_pair() {
+    let fields = "<DateField bind=\"from\" max={addDays(to, -1)}/><DateField bind=\"to\" min={addDays(from, 1)}/>";
+    for (from, to, want) in [
+        ("2027-05-05", "2027-05-05", ("2027-05-04", "2027-05-05")),
+        ("2027-05-09", "2027-05-05", ("2027-05-04", "2027-05-05")),
+        ("2027-05-05", "2027-05-08", ("2027-05-05", "2027-05-08")),
+        ("2027-05-05", "", ("2027-05-05", "")),
+    ] {
+        let (d, _, m) = tree(&format!("<State from=\"{from}\" to=\"{to}\"/>{fields}"));
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        assert_eq!(
+            values(&d),
+            json!({"from": want.0, "to": want.1}),
+            "{from} {to}"
+        );
+    }
+}
+
+#[test]
 fn the_values_of_a_date_field() {
     let (mut d, _, m) = tree(
         "<State a=\"2027-05-20\" b=\"May 3\" c=\"2026-01-01\" e={null}/><DateField bind=\"a\"/><DateField bind=\"b\"/><DateField bind=\"c\" min={a}/><DateField bind=\"e\" min=\"2027-01-01\"/><DateField bind=\"f\"/>",

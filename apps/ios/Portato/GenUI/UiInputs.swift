@@ -136,6 +136,8 @@ struct SidewaysPan: UIGestureRecognizerRepresentable {
   let isOn: Bool
   let moved: (_ point: CGPoint) -> Void
   let ended: () -> Void
+  /// The system took the finger away, for a call or an alert. Without it that is an end like the others.
+  var cancelled: (() -> Void)?
 
   final class Coordinator: NSObject, UIGestureRecognizerDelegate {
     var isOn = false
@@ -168,7 +170,8 @@ struct SidewaysPan: UIGestureRecognizerRepresentable {
   func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
     switch pan.state {
     case .began, .changed: moved(context.converter.localLocation)
-    case .ended, .cancelled, .failed: ended()
+    case .ended: ended()
+    case .cancelled, .failed: (cancelled ?? ended)()
     default: break
     }
   }

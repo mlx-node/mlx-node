@@ -228,7 +228,12 @@ private struct FlowPlot: View {
   }
 
   private func spoken(_ index: Int) -> String {
-    let from = layout.links.filter { $0.to == index }.map { layout.names[$0.from].text }
+    let into = layout.links.filter { $0.to == index }
+    // One way in brings the whole value, which is said already.
+    let from = into.map { link in
+      let name = layout.names[link.from].text
+      return into.count == 1 && link.value == layout.values[index] ? name : "\(name) \(numbers.full(link.value))"
+    }
     let ways =
       from.isEmpty
       ? "to " + layout.ways(of: index).links.map { layout.names[$0.to].text }.joined(separator: ", ")

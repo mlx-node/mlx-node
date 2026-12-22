@@ -273,8 +273,8 @@ Changed in review 1:
   one search to the end of the body records the result for every unclosed `{` it passes, so a body full of
   unclosed braces settles in linear time.
 - 5.4: a control's range is evaluated with the values of the same refresh (`recompute` starts from the stored and
-  declared values and repeats until nothing changes, at most 8 passes), so the settled values do not depend on
-  chunking. Snapping rounds float noise only below 1e6.
+  declared values, fixes one name after the other in the order of the text, and repeats until nothing changes, at most
+  8 passes), so the settled values do not depend on chunking. Of two controls that limit each other the first gives way. Snapping rounds float noise only below 1e6.
 - 7.2: `input` and `new UiDocs(stored)` read their argument as `JSON.stringify` text parsed by serde_json, so numbers
   above 2^63 keep their value. A value `JSON.stringify` cannot write gives `bad-input` on input, or a throw on the
   constructor.

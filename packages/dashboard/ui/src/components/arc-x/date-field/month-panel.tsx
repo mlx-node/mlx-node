@@ -130,6 +130,23 @@ function MonthPane({ children }: { children: ReactNode }): ReactElement {
   );
 }
 
+/** The reels over the days. On their way out neither Tab nor a click reaches them. */
+function ReelsPane({ children }: { children: ReactNode }): ReactElement {
+  const still = useStaticMotion();
+  return (
+    <motion.div
+      className={styles.reels}
+      inert={!useIsPresent()}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={still ? STILL : spring.snappy}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
 /** One month of days; its title puts two reels in the place of the days, to go far. */
 export function MonthPanel({ value, min, max, onPick }: MonthPanelProps): ReactElement {
   const still = useStaticMotion();
@@ -382,14 +399,7 @@ export function MonthPanel({ value, min, max, onPick }: MonthPanelProps): ReactE
         </motion.div>
         <AnimatePresence initial={false}>
           {years === null ? null : (
-            <motion.div
-              key="reels"
-              className={styles.reels}
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={fade}
-            >
+            <ReelsPane key="reels">
               <Reels
                 ref={reels}
                 columns={columns}
@@ -400,7 +410,7 @@ export function MonthPanel({ value, min, max, onPick }: MonthPanelProps): ReactE
                   showDays();
                 }}
               />
-            </motion.div>
+            </ReelsPane>
           )}
         </AnimatePresence>
       </div>

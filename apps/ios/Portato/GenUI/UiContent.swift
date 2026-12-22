@@ -386,7 +386,7 @@ private struct ScoreInput: View {
         }
       }
       .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
-      .gesture(SidewaysPan(isOn: bound.isEnabled, moved: { drag(to: $0.x) }, ended: drop))
+      .gesture(SidewaysPan(isOn: bound.isEnabled, moved: { drag(to: $0.x) }, ended: drop, cancelled: { held = nil }))
       ZStack(alignment: .leading) {
         // The place is as wide as the longest words, so nothing moves while the score changes.
         Text("Not rated").hidden()
