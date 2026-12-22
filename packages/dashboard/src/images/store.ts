@@ -137,11 +137,13 @@ export function readImageRecord(text: string, id: string): StoredImage | null {
   } catch {
     return null;
   }
-  const { familyId, parentId, kind, prompt, leaveOut, width, height, seed, steps, speed, model } = value;
+  const { familyId, parentId, kind, prompt, rewrittenPrompt, leaveOut, width, height, seed, steps, speed, model } =
+    value;
   const { sourceIds, createdAt, elapsedMs, bytes, mimeType, file, pending } = value;
   if (value.id !== id || !isId(id) || !isId(familyId) || !(parentId === null || isId(parentId))) return null;
   if (kind !== 'create' && kind !== 'edit' && kind !== 'variation' && kind !== 'import') return null;
   if (typeof prompt !== 'string' || typeof leaveOut !== 'string') return null;
+  if (rewrittenPrompt !== undefined && rewrittenPrompt !== null && typeof rewrittenPrompt !== 'string') return null;
   if (!isCount(width) || width === 0 || !isCount(height) || height === 0) return null;
   if (!(seed === null || isCount(seed)) || !(steps === null || isCount(steps))) return null;
   if (speed !== null && speed !== 'fast' && speed !== 'fine') return null;
@@ -156,6 +158,7 @@ export function readImageRecord(text: string, id: string): StoredImage | null {
     parentId,
     kind,
     prompt,
+    ...(rewrittenPrompt !== undefined ? { rewrittenPrompt } : {}),
     leaveOut,
     width,
     height,

@@ -79,6 +79,8 @@ fn chat_cfg(max_new_tokens: i32, salt: &str) -> ChatConfig {
         mtp_depth: None,
         mtp_adaptive_depth: None,
         prefix_breakpoint_hints: None,
+        multimodal_content_order: None,
+        image_max_pixels: None,
     }
 }
 

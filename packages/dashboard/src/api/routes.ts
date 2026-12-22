@@ -106,6 +106,7 @@ import {
   handleImageFamilyDelete,
   handleImageFile,
   handleImageReveal,
+  handleImagesDeleteFolders,
   handleImagesFailureDelete,
   handleImagesFailureRetry,
   handleImagesFolderReveal,
@@ -502,6 +503,7 @@ export const ROUTES: Route[] = [
   mainRoute('POST', '/api/images/:id/reveal', handleImageReveal),
   mainRoute('POST', '/api/images/reveal-folder', handleImagesFolderReveal),
   mainRoute('POST', '/api/images/unload', handleImagesUnload),
+  mainRoute('POST', '/api/images/delete-folders', handleImagesDeleteFolders),
   // What's new after an update: one small file, read and written with async fs.
   mainRoute('GET', '/api/app/whats-new', handleWhatsNew),
   mainRoute('POST', '/api/app/whats-new/seen', handleWhatsNewSeen),

@@ -526,9 +526,10 @@ impl QwenStepExecutor<'_> {
                 }
             } else {
                 turn.payload.profiler.begin("rep_penalty");
-                logits = match engine::penalties::apply_all_penalties(
+                logits = match engine::penalties::apply_all_penalties_with_prompt_len(
                     logits,
                     &turn.token_history,
+                    turn.initial_prompt_tokens,
                     &turn.payload.params,
                 ) {
                     Ok(logits) => logits,
@@ -890,18 +891,20 @@ impl QwenStepExecutor<'_> {
                                 }
                             } else {
                                 turn.payload.preemption_replay = None;
-                                let penalized = match engine::penalties::apply_all_penalties(
-                                    row_logits,
-                                    &turn.token_history,
-                                    &turn.payload.params,
-                                ) {
-                                    Ok(logits) => logits,
-                                    Err(error) => {
-                                        results[row.plan_index] =
-                                            Some(Self::fail(turn, planned, error));
-                                        continue;
-                                    }
-                                };
+                                let penalized =
+                                    match engine::penalties::apply_all_penalties_with_prompt_len(
+                                        row_logits,
+                                        &turn.token_history,
+                                        turn.initial_prompt_tokens,
+                                        &turn.payload.params,
+                                    ) {
+                                        Ok(logits) => logits,
+                                        Err(error) => {
+                                            results[row.plan_index] =
+                                                Some(Self::fail(turn, planned, error));
+                                            continue;
+                                        }
+                                    };
                                 let mut sampled =
                                     match sample(&penalized, turn.payload.params.sampling_config) {
                                         Ok(sampled) => sampled,

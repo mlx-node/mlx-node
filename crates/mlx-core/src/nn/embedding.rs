@@ -772,6 +772,21 @@ impl Embedding {
         self.load_weight(weight)
     }
 
+    /// Cast a dense or pre-dequantized embedding table in place without
+    /// clearing `is_quantized_flag` (e.g. Qwen3.5 GGUF Q8_0 whose `Float16`
+    /// block scales dequantize to `Float16` while the model computes in
+    /// `BFloat16`).
+    pub(crate) fn cast_dense_weight(&mut self, dtype: DType) -> Result<()> {
+        if self.quantized_packed.is_none()
+            && self.sharded.is_none()
+            && self.gguf_q8_0_mmap.is_none()
+            && self.weight.dtype()? != dtype
+        {
+            self.weight = self.weight.astype(dtype)?;
+        }
+        Ok(())
+    }
+
     /// Get the embedding dimension
     pub fn embedding_dim(&self) -> u32 {
         self.embedding_dim

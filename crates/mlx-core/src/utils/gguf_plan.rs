@@ -1382,6 +1382,28 @@ pub mod test_hooks {
         crate::utils::gguf::native_gguf_preflight(input, family)
     }
 
+    pub fn native_gguf_preflight_with_mmproj(
+        input: &Path,
+        family: NativeGgufFamily,
+        explicit_mmproj: Option<&Path>,
+    ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+        crate::utils::gguf::native_gguf_preflight_with_mmproj(input, family, explicit_mmproj)
+    }
+
+    pub fn native_gguf_preflight_with_vision_options(
+        input: &Path,
+        family: NativeGgufFamily,
+        explicit_mmproj: Option<&Path>,
+        disable_vision: bool,
+    ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+        crate::utils::gguf::native_gguf_preflight_with_vision_options(
+            input,
+            family,
+            explicit_mmproj,
+            disable_vision,
+        )
+    }
+
     pub async fn prepare_gguf_assets_in(
         input: &Path,
         family: NativeGgufFamily,

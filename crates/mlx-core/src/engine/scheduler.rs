@@ -94,6 +94,10 @@ pub struct TurnState<P> {
     pub num_computed_tokens: u32,
     pub num_tokens: u32,
     pub prompt_tokens: u32,
+    /// Original prompt length when the turn was created; never mutated by
+    /// preemption replay so post-preemption penalties keep treating earlier
+    /// generated tokens as generated rather than prompt tokens.
+    pub initial_prompt_tokens: usize,
     /// Maximum additional hypothetical query rows; never part of token_history.
     pub decode_draft_allowance: u32,
     pub pinned_prefill_breaks: Vec<u32>,
@@ -294,6 +298,7 @@ impl<P> TurnState<P> {
             num_computed_tokens,
             num_tokens: prompt_tokens,
             prompt_tokens,
+            initial_prompt_tokens: prompt_tokens as usize,
             decode_draft_allowance: 0,
             pinned_prefill_breaks,
             exact_prefill_breaks: false,

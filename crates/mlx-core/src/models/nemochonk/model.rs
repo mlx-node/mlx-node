@@ -94,7 +94,7 @@ use crate::engine::params::{
     extract_chat_params, generated_capacity_hint,
 };
 use crate::engine::penalties::{
-    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+    ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
 };
 use crate::engine::plan::{
     ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
@@ -6286,7 +6286,12 @@ impl ChatBackend for NemoChonkInner {
 
             let y = {
                 let _stream_ctx = StreamContext::new(generation_stream);
-                let last_logits = apply_all_penalties(last_logits, &token_history, p)?;
+                let last_logits = apply_all_penalties_with_prompt_len(
+                    last_logits,
+                    &token_history,
+                    token_history.len(),
+                    p,
+                )?;
                 let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
                 let y = sampling::sample(&last_logits, p.sampling_config)?;
                 MxArray::eval_arrays_with_context(
@@ -7466,7 +7471,8 @@ impl FlatMtpBackend for NemoChonkInner {
         let reasoning_tracker = ReasoningTracker::from_setup(&args.thinking, &close);
         let y = {
             let _stream_ctx = StreamContext::new(stream);
-            let last_logits = apply_all_penalties(last_logits, history, params)?;
+            let last_logits =
+                apply_all_penalties_with_prompt_len(last_logits, history, history.len(), params)?;
             let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
             let y = sampling::sample(&last_logits, params.sampling_config)?;
             MxArray::eval_arrays_with_context(&[&y], "nemochonk flat MTP: first-token sample")?;

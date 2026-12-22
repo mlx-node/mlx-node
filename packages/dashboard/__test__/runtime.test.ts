@@ -889,6 +889,7 @@ describe('dashboard runtime — route ownership', () => {
       'POST /api/images/:id/reveal',
       'POST /api/images/reveal-folder',
       'POST /api/images/unload',
+      'POST /api/images/delete-folders',
       'GET /api/app/whats-new',
       'POST /api/app/whats-new/seen',
       'GET /api/app/update',

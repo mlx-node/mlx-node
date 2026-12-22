@@ -653,12 +653,67 @@ fn live_prompt_head_tokens<T: DFlash2Target>(
     }
 }
 
+/// Filter normalized explicit structural prefix breakpoints for a turn,
+/// keeping only block-aligned heads in `(0, prompt_replay]` whose covered
+/// blocks `0..(hb / block)` all carry empty `extra_keys[b]` (pure-text
+/// preamble strictly before the first media block).
+#[cfg(not(feature = "test-hooks"))]
+fn filter_explicit_heads(
+    raw_breakpoints: &[u32],
+    block: u32,
+    prompt_replay: u32,
+    extra_keys: &[Vec<u64>],
+) -> Vec<u32> {
+    filter_explicit_heads_inner(raw_breakpoints, block, prompt_replay, extra_keys)
+}
+
+/// Filter normalized explicit structural prefix breakpoints for a turn,
+/// keeping only block-aligned heads in `(0, prompt_replay]` whose covered
+/// blocks `0..(hb / block)` all carry empty `extra_keys[b]` (pure-text
+/// preamble strictly before the first media block).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn filter_explicit_heads(
+    raw_breakpoints: &[u32],
+    block: u32,
+    prompt_replay: u32,
+    extra_keys: &[Vec<u64>],
+) -> Vec<u32> {
+    filter_explicit_heads_inner(raw_breakpoints, block, prompt_replay, extra_keys)
+}
+
+fn filter_explicit_heads_inner(
+    raw_breakpoints: &[u32],
+    block: u32,
+    prompt_replay: u32,
+    extra_keys: &[Vec<u64>],
+) -> Vec<u32> {
+    let block = block.max(1);
+    let limit = match extra_keys.iter().position(|keys| !keys.is_empty()) {
+        Some(first_media_block) => u32::try_from(first_media_block)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(block)
+            .min(prompt_replay),
+        None => prompt_replay,
+    };
+    let mut heads: Vec<u32> = raw_breakpoints
+        .iter()
+        .copied()
+        .map(|hb| head_boundary_for(hb, block))
+        .filter(|&hb| hb > 0 && hb <= limit)
+        .collect();
+    heads.sort_unstable();
+    heads.dedup();
+    heads
+}
+
 /// Resolve `(explicit_heads, fallback_head)` for `seq` on `tokens` (first
 /// `prompt` rows are the prompt) resuming at `resume`.
 ///
 /// - `explicit_heads`: normalized explicit structural prefix breakpoints for
-///   `seq` in `(0, prompt_replay]`, block-aligned and deduplicated (empty on
-///   image lineages where `extra_keys` is non-empty).
+///   `seq` in `(0, prompt_replay]`, block-aligned and deduplicated, retaining
+///   only pure-text heads strictly before the first block with non-empty
+///   `extra_keys[b]`.
 /// - `fallback_head`: block-aligned fallback head from
 ///   [`live_prompt_head_tokens`] ONLY when NO explicit structural breakpoint
 ///   exists strictly below `prompt_replay`; otherwise `0` so `prompt_replay`
@@ -685,20 +740,12 @@ fn resolve_turn_heads<T: DFlash2Target>(
     let Ok(prompt_replay_u32) = u32::try_from(prompt_replay) else {
         return (Vec::new(), 0);
     };
-    let mut explicit_heads: Vec<u32> = if extra_keys.is_empty() {
-        target
-            .dflash2_states()
-            .seq_prefix_breakpoints(seq)
-            .iter()
-            .copied()
-            .map(|hb| head_boundary_for(hb, block))
-            .filter(|&hb| hb > 0 && hb <= prompt_replay_u32)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    explicit_heads.sort_unstable();
-    explicit_heads.dedup();
+    let explicit_heads = filter_explicit_heads(
+        target.dflash2_states().seq_prefix_breakpoints(seq),
+        block,
+        prompt_replay_u32,
+        extra_keys,
+    );
     let has_explicit_below_replay = explicit_heads.iter().any(|&hb| hb < prompt_replay_u32);
     let fallback_head = if has_explicit_below_replay {
         0
@@ -1185,22 +1232,16 @@ fn promote_explicit_heads_through_resume<T: DFlash2Target>(
     }
     let (cache_salt, matching_heads) = {
         let states = target.dflash2_states();
-        let Some(turn) = states
-            .turns
-            .get(&seq)
-            .filter(|turn| turn.reuse && turn.extra_keys.is_empty())
-        else {
+        let Some(turn) = states.turns.get(&seq).filter(|turn| turn.reuse) else {
             return false;
         };
-        let mut heads: Vec<u32> = states
-            .seq_prefix_breakpoints(seq)
-            .iter()
-            .copied()
-            .map(|hb| head_boundary_for(hb, block_size))
-            .filter(|&hb| hb > 0 && (hb as usize) <= prompt_replay && (hb as usize) <= cached)
-            .collect();
-        heads.sort_unstable();
-        heads.dedup();
+        let cap = u32::try_from(prompt_replay.min(cached)).unwrap_or(u32::MAX);
+        let heads = filter_explicit_heads(
+            states.seq_prefix_breakpoints(seq),
+            block_size,
+            cap,
+            &turn.extra_keys,
+        );
         (turn.cache_salt, heads)
     };
     if matching_heads.is_empty() {

@@ -10,9 +10,15 @@ use crate::engine::params::ChatParams;
 use crate::sampling::{apply_frequency_penalty, apply_presence_penalty, apply_repetition_penalty};
 
 /// Apply repetition + presence + frequency penalties to logits.
-pub fn apply_all_penalties(
+///
+/// `repetition_penalty` covers the full `token_history`, whereas
+/// `presence_penalty` and `frequency_penalty` follow OpenAI / vLLM / SGLang
+/// semantics and apply ONLY to generated tokens
+/// (`&token_history[prompt_len.min(token_history.len())..]`).
+pub fn apply_all_penalties_with_prompt_len(
     mut logits: MxArray,
     token_history: &[u32],
+    prompt_len: usize,
     params: &ChatParams,
 ) -> Result<MxArray> {
     if params.repetition_penalty != 1.0 && !token_history.is_empty() {
@@ -23,23 +29,37 @@ pub fn apply_all_penalties(
             Some(params.repetition_context_size),
         )?;
     }
-    if params.presence_penalty != 0.0 {
-        logits = apply_presence_penalty(
-            &logits,
-            token_history,
-            params.presence_penalty,
-            Some(params.presence_context_size),
-        )?;
-    }
-    if params.frequency_penalty != 0.0 {
-        logits = apply_frequency_penalty(
-            &logits,
-            token_history,
-            params.frequency_penalty,
-            Some(params.frequency_context_size),
-        )?;
+    let generated = &token_history[prompt_len.min(token_history.len())..];
+    if !generated.is_empty() {
+        if params.presence_penalty != 0.0 {
+            logits = apply_presence_penalty(
+                &logits,
+                generated,
+                params.presence_penalty,
+                Some(params.presence_context_size),
+            )?;
+        }
+        if params.frequency_penalty != 0.0 {
+            logits = apply_frequency_penalty(
+                &logits,
+                generated,
+                params.frequency_penalty,
+                Some(params.frequency_context_size),
+            )?;
+        }
     }
     Ok(logits)
+}
+
+/// Apply repetition + presence + frequency penalties to logits, treating all
+/// tokens in `token_history` as generated (`prompt_len = 0`).
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+pub fn apply_all_penalties(
+    logits: MxArray,
+    token_history: &[u32],
+    params: &ChatParams,
+) -> Result<MxArray> {
+    apply_all_penalties_with_prompt_len(logits, token_history, 0, params)
 }
 
 /// Mask `token_id` to `-INFINITY` along the vocabulary (last) axis of `logits`.

@@ -15,7 +15,7 @@ use crate::engine::decode::{DecodeLoopArgs, TurnStreaming, run_decode_loop};
 use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
 use crate::engine::penalties::{
-    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+    ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
 };
 use crate::engine::types::ChatConfig;
 use crate::stream::Stream;
@@ -388,8 +388,13 @@ pub fn run_paged_turn<B: PagedBackend>(
     profiler.end_prefill();
 
     // ---- first-token penalties + sample + eval (== chat_turn_core) ----
-    let last_logits = match apply_all_penalties(last_logits, &token_history, p)
-        .and_then(|l| apply_suppressed_open_token(l, &reasoning_tracker))
+    let last_logits = match apply_all_penalties_with_prompt_len(
+        last_logits,
+        &token_history,
+        token_history.len(),
+        p,
+    )
+    .and_then(|l| apply_suppressed_open_token(l, &reasoning_tracker))
     {
         Ok(l) => l,
         Err(e) => {

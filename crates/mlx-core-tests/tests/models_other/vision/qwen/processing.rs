@@ -397,3 +397,69 @@ fn process_many_with_decoded_parallel_matches_sequential_and_propagates_errors()
         .expect("mixed batch with multiple invalid images must fail");
     assert_eq!(mixed_multi_err.reason, corrupt_err.reason);
 }
+
+#[test]
+fn with_max_pixels_caps_resize_geometry_and_processing() {
+    // Default Qwen3.5-VL processor: min_pixels = 147384, max_pixels = 2822400,
+    // patch_size = 16, merge_size = 2 (resize factor = 32).
+    let base = QwenImageProcessor::new(None);
+    let large = png(2048, 2048);
+
+    let (base_grids, base_counts) = base
+        .plan_grids_and_token_counts(&[large.as_slice()], 2)
+        .expect("base geometry plan");
+    let base_pixels = (base_grids[0][1] * 16) as u64 * (base_grids[0][2] * 16) as u64;
+    assert!(
+        base_pixels > 1024 * 1024,
+        "default Qwen3.5-VL max_pixels (2822400) should exceed 1024*1024 for a 2048x2048 image, got {base_pixels}"
+    );
+
+    // Cap to upstream pe_core.py IMAGE_MAX_PIXELS = 1024 * 1024.
+    let cap = 1024u32 * 1024;
+    let capped = base.with_max_pixels(Some(cap));
+    let (capped_grids, capped_counts) = capped
+        .plan_grids_and_token_counts(&[large.as_slice()], 2)
+        .expect("capped geometry plan");
+    let capped_pixels = (capped_grids[0][1] * 16) as u64 * (capped_grids[0][2] * 16) as u64;
+    assert!(
+        capped_pixels <= u64::from(cap),
+        "capped resized pixels ({capped_pixels}) must be <= {cap}"
+    );
+    assert_eq!(capped_grids[0], [1, 64, 64]);
+    assert_eq!(capped_counts[0], 1024);
+    assert!(capped_counts[0] < base_counts[0]);
+
+    // Real image processing stays 100% consistent with capacity planning.
+    let processed = capped
+        .process_bytes(&large)
+        .expect("process capped large image");
+    assert_eq!(processed.image_grid_thw(), vec![1, 64, 64]);
+
+    // `None` and `Some(0)` leave the default cap unchanged.
+    assert_eq!(
+        base.with_max_pixels(None)
+            .plan_grid_thw(2048, 2048)
+            .unwrap(),
+        base_grids[0]
+    );
+    assert_eq!(
+        base.with_max_pixels(Some(0))
+            .plan_grid_thw(2048, 2048)
+            .unwrap(),
+        base_grids[0]
+    );
+
+    // Caps larger than processor default never raise above processor default.
+    assert_eq!(
+        base.with_max_pixels(Some(10_000_000))
+            .plan_grid_thw(2048, 2048)
+            .unwrap(),
+        base_grids[0]
+    );
+
+    // Caps smaller than `min_pixels` clamp up to `min_pixels` so resize stays valid.
+    let tiny_cap = base.with_max_pixels(Some(100));
+    let tiny_grid = tiny_cap.plan_grid_thw(2048, 2048).unwrap();
+    let tiny_pixels = (tiny_grid[1] * 16) * (tiny_grid[2] * 16);
+    assert!(tiny_pixels > 0 && tiny_pixels <= 147384);
+}

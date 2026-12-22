@@ -207,10 +207,14 @@ export function isBonsaiPq2GgufName(name: string): boolean {
 }
 
 const PROJECTOR_PREFIX = 'mmproj-';
+const PROJECTOR_INFIX = '.mmproj-';
 
-/** A `mmproj-*.gguf` name, the only names a GGUF loader scans for a vision projector. */
+/** A `mmproj-*.gguf` or `*.mmproj-*.gguf` name, the names a GGUF loader scans for a vision projector. */
 export function isGgufProjectorName(name: string): boolean {
-  return name.toLowerCase().startsWith(PROJECTOR_PREFIX) && withoutGgufExtension(name) !== undefined;
+  const base = withoutGgufExtension(name);
+  if (base === undefined) return false;
+  const lower = base.toLowerCase();
+  return lower.startsWith(PROJECTOR_PREFIX) || lower.indexOf(PROJECTOR_INFIX) > 0;
 }
 
 /** Precision words a loader ranks projectors by, best first, per GGUF `general.architecture`. */

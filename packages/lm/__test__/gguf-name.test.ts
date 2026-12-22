@@ -7,6 +7,7 @@ import {
   isBonsaiPq2GgufName,
   isGgufCompanionName,
   isGgufEngramName,
+  isGgufProjectorName,
   isQwen35XlGgufName,
   parseGgufFileName,
   pickGgufEngramName,
@@ -149,6 +150,34 @@ describe('isBonsaiPq2GgufName', () => {
   });
 });
 
+describe('isGgufProjectorName', () => {
+  it('matches mmproj-*.gguf and *.mmproj-*.gguf in any case', () => {
+    for (const name of [
+      'mmproj-BF16.gguf',
+      'MMPROJ-F16.GGUF',
+      'mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf',
+      'Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf',
+      'MODEL.MMPROJ-F16.GGUF',
+    ]) {
+      expect(isGgufProjectorName(name), name).toBe(true);
+    }
+  });
+
+  it('rejects non-gguf, empty stem, leading dotfile, and non-projector names', () => {
+    for (const name of [
+      '.gguf',
+      'mmproj.gguf',
+      '.mmproj-bf16.gguf',
+      'mmproj-BF16.txt',
+      'Qwen-Image-2.1-PE-I2I.mmproj-bf16.safetensors',
+      'Qwen-Image-2.1-PE-I2I-mmproj-bf16.gguf',
+      'Qwen-Image-2.1-PE-I2I-Q8_0.gguf',
+    ]) {
+      expect(isGgufProjectorName(name), name).toBe(false);
+    }
+  });
+});
+
 describe('pickGgufProjector', () => {
   const pick = (architecture: string, names: readonly string[], weight = 'M-UD-Q4_K_XL.gguf') =>
     pickGgufProjector(architecture, weight, [weight, ...names])?.name;
@@ -156,6 +185,7 @@ describe('pickGgufProjector', () => {
   it('takes BF16, then F16, then F32 beside a Qwen3.5 weight', () => {
     expect(pick('qwen35', ['mmproj-F32.gguf', 'mmproj-F16.gguf', 'mmproj-BF16.gguf'])).toBe('mmproj-BF16.gguf');
     expect(pick('qwen35', ['mmproj-F32.gguf', 'mmproj-F16.gguf'])).toBe('mmproj-F16.gguf');
+    expect(pick('qwen35', ['Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf'])).toBe('Qwen-Image-2.1-PE-I2I.mmproj-bf16.gguf');
   });
 
   it('takes F32 before F16 beside an Inkling2 weight', () => {

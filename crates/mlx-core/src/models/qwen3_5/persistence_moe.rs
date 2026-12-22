@@ -44,8 +44,8 @@ use super::model::{Qwen35Inner, qwen35_dense_vision_active};
 use super::mtp::Qwen3_5MTPModule;
 use super::persistence::{
     MTP_LAYER_LINEAR_SUFFIXES, apply_weights_inner_with_residency,
-    augment_mtplx_mtp_quantization_with_suffixes, compute_dtype_of, embedding_compute_dtype,
-    is_qwen35_mtp_norm_key, is_qwen35_norm_key, merge_split_projections, params_dtype,
+    augment_mtplx_mtp_quantization_with_suffixes, is_qwen35_mtp_norm_key, is_qwen35_norm_key,
+    merge_split_projections, params_dtype, qwen35_compute_dtype_for_gguf, raw_is_qwen35_gguf,
     sanitize_qwen35_common, shift_norm_plus_one, split_qwen35_vision_text_params,
     transpose_conv1d_if_needed,
 };
@@ -438,7 +438,7 @@ fn affine_embedding_cast(
 /// `dtype_of`, a sanitized key's dtype before alignment.
 pub fn settled_compute_dtype(raw: &Value, dtype_of: &dyn Fn(&str) -> Option<DType>) -> DType {
     affine_embedding_cast(dtype_of, residual_dtype_of(raw, dtype_of))
-        .unwrap_or_else(|| compute_dtype_of(dtype_of))
+        .unwrap_or_else(|| qwen35_compute_dtype_for_gguf(raw_is_qwen35_gguf(raw), dtype_of))
 }
 
 pub fn align_affine_embedding_dtype(
@@ -470,7 +470,11 @@ pub fn settle_compute_dtype(
              checkpoint's {residual_dtype:?} residual stream"
         );
     }
-    Ok(config.pin_kv_format(requested, embedding_compute_dtype(params)))
+    let compute = qwen35_compute_dtype_for_gguf(
+        config.qwen35_gguf_gdn_layout.is_some(),
+        &params_dtype(params),
+    );
+    Ok(config.pin_kv_format(requested, compute))
 }
 
 /// Load a pretrained Qwen3.5 MoE model into a dedicated model thread.
@@ -527,6 +531,7 @@ pub async fn load_moe_tool_source(
         crate::disk_tier::DiskTierOptions::default(),
         false,
         crate::engine::load_progress::LoadProgressCell::detached(),
+        false,
     )
     .await
 }
@@ -552,6 +557,35 @@ pub async fn load_moe_with_source(
     disk: crate::disk_tier::DiskTierOptions,
     progress: Arc<crate::engine::load_progress::LoadProgressCell>,
 ) -> Result<Qwen3_5MoeModel> {
+    load_moe_with_source_options(
+        source,
+        draft_model_path,
+        kv_format,
+        activations,
+        max_memory_bytes,
+        max_context,
+        decode_share,
+        disk,
+        progress,
+        false,
+    )
+    .await
+}
+
+/// The caller releases `source`'s lease when this fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_moe_with_source_options(
+    source: &CheckpointSource,
+    draft_model_path: Option<String>,
+    kv_format: Option<crate::transformer::KvFormat>,
+    activations: crate::transformer::Activations,
+    max_memory_bytes: Option<u64>,
+    max_context: Option<u32>,
+    decode_share: f64,
+    disk: crate::disk_tier::DiskTierOptions,
+    progress: Arc<crate::engine::load_progress::LoadProgressCell>,
+    disable_vision: bool,
+) -> Result<Qwen3_5MoeModel> {
     load_moe_with_source_impl(
         source,
         draft_model_path,
@@ -563,6 +597,7 @@ pub async fn load_moe_with_source(
         disk,
         true,
         progress,
+        disable_vision,
     )
     .await
 }
@@ -579,6 +614,7 @@ async fn load_moe_with_source_impl(
     disk: crate::disk_tier::DiskTierOptions,
     warm: bool,
     progress: Arc<crate::engine::load_progress::LoadProgressCell>,
+    disable_vision: bool,
 ) -> Result<Qwen3_5MoeModel> {
     let model_assets_path = source.asset_dir().to_string_lossy().into_owned();
     let model_path = model_assets_path.clone();
@@ -698,6 +734,14 @@ async fn load_moe_with_source_impl(
                 info!("Loaded {} raw tensors", raw_params.len());
 
                 let (text_raw_params, vision_params) = split_qwen35_vision_text_params(raw_params);
+                let vision_params = if disable_vision {
+                    if vision_params.is_some() {
+                        info!("Qwen3.5 MoE: disable_vision=true — skipping vision encoder load.");
+                    }
+                    None
+                } else {
+                    vision_params
+                };
                 let has_vision = vision_params.is_some();
 
                 let quant_cfg = select_quantization_block(&raw)?;

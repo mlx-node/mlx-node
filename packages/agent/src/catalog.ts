@@ -691,11 +691,24 @@ export interface CatalogPart {
   hfRepo: string;
   /** The exact repository paths to install. Every one is required. */
   files: readonly string[];
+  /**
+   * Optional companion HF repo supplying official tokenizer / `chat_template.jinja` / `processor_config.json` /
+   * `generation_config.json` sidecars for GGUF parts (so we do not use stripped sidecars from the GGUF repo).
+   */
+  assetsRepo?: string;
   /** Bytes of the weight files. The config and tokenizer files add about 5 MB and are not counted. */
   sizeBytes: number;
   /** The picture models that load it. */
   tasks: readonly CatalogPartTask[];
+  /** True for optional enhancements (like prompt rewriters) that improve quality without blocking core image generation. */
+  optional?: boolean;
   platforms?: readonly NodeJS.Platform[];
+  /**
+   * Minimum host unified memory in GiB required on macOS / unified-memory hosts.
+   * Parts exceeding a 16 GiB unified host's wired limit (e.g. 9.5–10.4 GB Q8_0 prompt rewriters)
+   * set this so they are neither offered for download nor marked ready on hosts that cannot load them.
+   */
+  minMemoryGb?: number;
   /**
    * Minimum CUDA device memory in GiB required on non-macOS hosts.
    * When set, non-darwin hosts offer this part only when the detected runtime backend is `'cuda'`
@@ -704,7 +717,7 @@ export interface CatalogPart {
   minGpuMemoryGb?: number;
 }
 
-/** The downloads of the picture model: transformer, text encoder and decoder. */
+/** The downloads of the picture model: transformer, text encoder, decoder, and optional prompt rewriters. */
 export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
   {
     label: 'Qwen-Image-2.1',
@@ -742,6 +755,30 @@ export const IMAGE_PART_CATALOG: readonly CatalogPart[] = [
     sizeBytes: 1_350_989_512,
     tasks: ['create', 'edit'],
     platforms: ['darwin', 'win32', 'linux'],
+    minGpuMemoryGb: 16,
+  },
+  {
+    label: 'Prompt rewriter (Create)',
+    hfRepo: 'lightx2v/Qwen-Image-2.1-PE-T2I-GGUF-Q8_0',
+    files: ['Qwen-Image-2.1-PE-T2I-Q8_0.gguf', 'system_prompt.txt'],
+    assetsRepo: 'Qwen/Qwen-Image-2.1-PE-T2I',
+    sizeBytes: 9_527_501_536,
+    tasks: ['create'],
+    optional: true,
+    platforms: ['darwin', 'win32', 'linux'],
+    minMemoryGb: 24,
+    minGpuMemoryGb: 16,
+  },
+  {
+    label: 'Prompt rewriter (Edit)',
+    hfRepo: 'lightx2v/Qwen-Image-2.1-PE-I2I-GGUF-Q8_0',
+    files: ['Qwen-Image-2.1-PE-I2I-Q8_0.gguf', 'mmproj-Qwen-Image-2.1-PE-I2I-BF16.gguf', 'system_prompt.txt'],
+    assetsRepo: 'Qwen/Qwen-Image-2.1-PE-I2I',
+    sizeBytes: 9_527_501_536 + 921_704_608,
+    tasks: ['edit'],
+    optional: true,
+    platforms: ['darwin', 'win32', 'linux'],
+    minMemoryGb: 24,
     minGpuMemoryGb: 16,
   },
 ];
@@ -951,12 +988,16 @@ export function catalogTargets(platform: NodeJS.Platform = process.platform): Ca
  * when `gpu.isUnifiedMemory` is true and `totalMemBytes` is supplied, else `gpu.totalMemoryBytes`).
  */
 export function catalogPartSupportedOnHost(
-  part: Pick<CatalogPart, 'platforms' | 'minGpuMemoryGb'>,
+  part: Pick<CatalogPart, 'platforms' | 'minMemoryGb' | 'minGpuMemoryGb'>,
   platform: NodeJS.Platform = process.platform,
   gpu?: CatalogGpuInfo,
   totalMemBytes?: number,
 ): boolean {
   if (!catalogSupportedOnPlatform(part, platform)) return false;
+  const isUnified = platform === 'darwin' || gpu?.isUnifiedMemory === true;
+  if (part.minMemoryGb !== undefined && isUnified && totalMemBytes !== undefined) {
+    if (totalMemBytes < part.minMemoryGb * GIB) return false;
+  }
   if (part.minGpuMemoryGb !== undefined && platform !== 'darwin') {
     if (gpu?.backend !== 'cuda') return false;
     const usableBytes =

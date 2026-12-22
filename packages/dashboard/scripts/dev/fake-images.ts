@@ -259,10 +259,14 @@ export function withFakeImages(runtime: RpcRuntime, env: NodeJS.ProcessEnv = pro
     label: part.label,
     sizeBytes: part.sizeBytes,
     tasks: [...part.tasks] as ImageTask[],
+    optional: Boolean(part.optional),
   }));
   const here = new Set(
     parts
-      .filter((part) => scenario !== 'setup' && !(scenario === 'edit-missing' && part.tasks.join() === 'edit'))
+      .filter(
+        (part) =>
+          !part.optional && scenario !== 'setup' && !(scenario === 'edit-missing' && part.tasks.join() === 'edit'),
+      )
       .map((part) => part.slug),
   );
   let engineRunning = scenario !== 'engine-off';
@@ -307,16 +311,19 @@ export function withFakeImages(runtime: RpcRuntime, env: NodeJS.ProcessEnv = pro
     const model = (task: ImageTask): ImagesState['models'][ImageTask] => {
       const missing = parts.filter(
         (part) =>
+          !part.optional &&
           part.tasks.includes(task) &&
           (!here.has(part.slug) ||
             (scenario === 'edit-missing' && task === 'edit' && part.slug === 'qwen3-vl-8b-instruct-gguf')),
       );
+      const rewriterReady = parts.some((part) => part.optional && part.tasks.includes(task) && here.has(part.slug));
       return {
         task,
         name: MODELS[task],
         ready: missing.length === 0,
         loaded: missing.length === 0 && loaded !== null,
         missing: missing.map((part) => part.slug),
+        promptRewriterReady: rewriterReady,
       };
     };
     return {

@@ -35,7 +35,7 @@ use crate::engine::decode::{DecodeLoopArgs, TurnStreaming, run_decode_loop};
 use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
 use crate::engine::penalties::{
-    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+    ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
 };
 use crate::engine::plan::{MediaCapabilities, MediaInputs, TurnPath, TurnPlan, TurnRequest};
 use crate::engine::prompt_parts::PendingPromptParts;
@@ -1440,7 +1440,7 @@ pub(crate) fn admit_paged_turn_ref_with_prerendered<B: ChatBackend>(
     } else {
         Vec::new()
     };
-    if is_delta || !images.is_empty() || !audio.is_empty() {
+    if is_delta {
         prefix_breakpoints.clear();
     }
     let input_media = MediaInputs {
@@ -1652,7 +1652,10 @@ fn run_admitted_turn<B: ChatBackend>(
 
     // --- specialized whole-turn execution ---
     {
-        if matches!(turn_plan.path(), TurnPath::Paged | TurnPath::Speculative) {
+        if matches!(
+            turn_plan.path(),
+            TurnPath::Paged | TurnPath::Speculative | TurnPath::Multimodal
+        ) {
             backend.set_pending_prefix_breakpoints(
                 u32::try_from(tokens.len()).unwrap_or(u32::MAX),
                 &prefix_breakpoints,
@@ -1839,7 +1842,12 @@ fn run_admitted_turn<B: ChatBackend>(
         let y = {
             let _stream_ctx = StreamContext::new(generation_stream);
             // --- first-token sample ---
-            let last_logits = apply_all_penalties(last_logits, &token_history, &p)?;
+            let last_logits = apply_all_penalties_with_prompt_len(
+                last_logits,
+                &token_history,
+                token_history.len(),
+                &p,
+            )?;
             let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
             let y = crate::sampling::sample(&last_logits, p.sampling_config)?;
             MxArray::eval_arrays_with_context(&[&y], "chat_turn_core: prefill first-token sample")?;

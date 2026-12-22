@@ -2930,7 +2930,12 @@ impl NemotronHInner {
         profiler.begin_prefill();
         let last_logits = ChatBackend::prefill(self, &prefill_tokens, generation_stream)?;
         profiler.end_prefill();
-        let last_logits = crate::engine::apply_all_penalties(last_logits, &token_history, &p)?;
+        let last_logits = crate::engine::apply_all_penalties_with_prompt_len(
+            last_logits,
+            &token_history,
+            token_history.len(),
+            &p,
+        )?;
         let y = crate::sampling::sample(&last_logits, p.sampling_config)?;
         y.eval();
         ChatBackend::eval_caches(self)?;
@@ -3185,7 +3190,12 @@ impl crate::engine::mtp_turn::FlatMtpBackend for NemotronHInner {
         let mut last_logits = fwd::slice_last_logits_keep_batch(&prefill_logits)?;
         profiler.end_prefill();
 
-        last_logits = crate::engine::apply_all_penalties(last_logits, history, params)?;
+        last_logits = crate::engine::apply_all_penalties_with_prompt_len(
+            last_logits,
+            history,
+            history.len(),
+            params,
+        )?;
         let y = crate::sampling::sample(&last_logits, params.sampling_config)?;
         y.eval();
         let y_id = y.item_at_int32(0)? as u32;

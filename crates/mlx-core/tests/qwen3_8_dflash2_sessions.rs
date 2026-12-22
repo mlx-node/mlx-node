@@ -1160,6 +1160,8 @@ async fn qwen38_dflash2_sessions_g1() {
             cache_disk: None,
             persist_paged_cache: None,
             cache_dir: None,
+            mmproj_path: None,
+            disable_vision: None,
         }),
     )
     .await

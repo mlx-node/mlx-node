@@ -1127,3 +1127,77 @@ fn safetensors_filtered_load_from_pinned_file_survives_atomic_replacement() {
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn checkpoint_safetensors_files_supports_official_indexed_shards_and_rejects_sidecars() {
+    let base = std::env::temp_dir().join(format!(
+        "st_indexed_shards_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let official_dir = base.join("official");
+    let sidecar_dir = base.join("sidecar_only");
+    let missing_dir = base.join("missing_shard");
+    std::fs::create_dir_all(&official_dir).unwrap();
+    std::fs::create_dir_all(&sidecar_dir).unwrap();
+    std::fs::create_dir_all(&missing_dir).unwrap();
+
+    // Official HF Qwen/Qwen-Image-2.1-PE-{T2I,I2I} layout: model-00001.safetensors .. model-00004.safetensors + index
+    for i in 1..=4 {
+        std::fs::write(official_dir.join(format!("model-{i:05}.safetensors")), b"x").unwrap();
+    }
+    std::fs::write(
+        official_dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"a":"model-00001.safetensors","b":"model-00002.safetensors","c":"model-00003.safetensors","d":"model-00004.safetensors"}}"#,
+    )
+    .unwrap();
+
+    let resolved =
+        checkpoint_safetensors_files(&official_dir).expect("official indexed shards must resolve");
+    let names: Vec<String> = resolved
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "model-00001.safetensors",
+            "model-00002.safetensors",
+            "model-00003.safetensors",
+            "model-00004.safetensors",
+        ]
+    );
+
+    // Sidecar-only index pointing to vision.safetensors must NOT be accepted.
+    std::fs::write(sidecar_dir.join("vision.safetensors"), b"x").unwrap();
+    std::fs::write(
+        sidecar_dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"visual.patch":"vision.safetensors"}}"#,
+    )
+    .unwrap();
+    let sidecar_resolved =
+        checkpoint_safetensors_files(&sidecar_dir).expect("sidecar dir scan succeeds");
+    assert!(
+        sidecar_resolved.is_empty(),
+        "sidecar-only index must return empty shard list"
+    );
+
+    // Canonical index referencing a missing shard must error clearly.
+    std::fs::write(missing_dir.join("model-00001.safetensors"), b"x").unwrap();
+    std::fs::write(
+        missing_dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"a":"model-00001.safetensors","b":"model-00002.safetensors"}}"#,
+    )
+    .unwrap();
+    let missing_err =
+        checkpoint_safetensors_files(&missing_dir).expect_err("missing shard in index must error");
+    assert!(
+        missing_err.to_string().contains("missing shard"),
+        "unexpected error: {missing_err}"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}

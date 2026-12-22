@@ -5,9 +5,9 @@
  * projector, and the RGBA VAE and tokenizer. Each file is found by name in any folder of the models folder, at most
  * {@link MAX_DEPTH} folders down, so one download per repository and one hand-made folder both work.
  */
-import type { BigIntStats } from 'node:fs';
+import { statSync, type BigIntStats } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 /** `create` draws from words, `edit` changes or combines pictures. */
 export type ImageTask = 'create' | 'edit';
@@ -68,7 +68,15 @@ export const MAX_INPUT_IMAGE_BYTES = 32 * 1024 * 1024;
 export const MAX_TOTAL_INPUT_IMAGE_BYTES = 256 * 1024 * 1024;
 
 /** The files an image model loads, by what they are. */
-export type ImageFileRole = 'transformer' | 'textEncoder' | 'visionProjector' | 'vae' | 'tokenizer';
+export type ImageFileRole =
+  | 'transformer'
+  | 'textEncoder'
+  | 'visionProjector'
+  | 'vae'
+  | 'tokenizer'
+  | 'promptRewriterCreate'
+  | 'promptRewriterEdit'
+  | 'promptRewriterEditProjector';
 
 /** The files each task needs. */
 export const IMAGE_TASK_ROLES = {
@@ -88,19 +96,24 @@ export interface DiscoveredImageModel {
 
 const MAX_DEPTH = 3;
 
+const isProjector = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  return (lower.startsWith('mmproj') || lower.includes('.mmproj-')) && lower.endsWith('.gguf');
+};
+
 /** Which file of an image model `name` is, when its name says so. */
 export function imageFileRole(name: string): ImageFileRole | undefined {
   const file = name.toLowerCase();
   if (file.endsWith('.gguf')) {
+    if (isProjector(file) || file.includes('mmproj')) return undefined;
+    if (file.startsWith('qwen-image-2.1-pe-t2i')) return 'promptRewriterCreate';
+    if (file.startsWith('qwen-image-2.1-pe-i2i')) return 'promptRewriterEdit';
     if (file.startsWith('qwen-image-2.1-')) return 'transformer';
     if (file.startsWith('qwen3-vl-8b-instruct-')) return 'textEncoder';
     return undefined;
   }
   return undefined;
 }
-
-const isProjector = (name: string): boolean =>
-  name.toLowerCase().startsWith('mmproj') && name.toLowerCase().endsWith('.gguf');
 
 const GGUF_HEADER_PROBE_BYTES = 64 * 1024;
 const MAX_GGUF_KV_COUNT = 65536n;
@@ -255,8 +268,8 @@ function parseVisionProjectorGgufHeader(
   return seenClipArch ? { projectionDims } : null;
 }
 
-/** Reads `qwen3vl.embedding_length` from a Qwen3-VL text-encoder GGUF header, or null if absent/unreadable. */
-function readQwen3VlEmbeddingLengthHeader(buf: Buffer): number | null {
+/** Reads an integer embedding-length metadata key (e.g. `qwen3vl.embedding_length` or `qwen35.embedding_length`) from a GGUF header, or null if absent/unreadable. */
+function readGgufEmbeddingLengthHeader(buf: Buffer, metadataKey: string): number | null {
   const len = buf.length;
   if (len < 24) return null;
   if (buf[0] !== 0x47 || buf[1] !== 0x47 || buf[2] !== 0x55 || buf[3] !== 0x46) return null;
@@ -321,7 +334,7 @@ function readQwen3VlEmbeddingLengthHeader(buf: Buffer): number | null {
     if (key === null) return null;
     const valueType = readU32();
     if (valueType === null) return null;
-    if (key === 'qwen3vl.embedding_length') {
+    if (key === metadataKey) {
       const parsed = readGgufIntScalar(buf, offset, valueType);
       return parsed !== null && parsed.value > 0 ? parsed.value : null;
     }
@@ -350,9 +363,13 @@ interface RootScanCacheEntry {
   result: ImageFiles;
 }
 
+type PromptRewriterDirRole = 'promptRewriterCreate' | 'promptRewriterEdit';
+
 const projectorProbeCache = new Map<string, CachedEntry<{ projectionDims: readonly number[] } | null>>();
 const embeddingLengthCache = new Map<string, CachedEntry<number | null>>();
 const vaeConfigCache = new Map<string, CachedEntry<boolean>>();
+const promptRewriterConfigCache = new Map<string, CachedEntry<PromptRewriterDirRole | null>>();
+const safetensorsIndexCache = new Map<string, CachedEntry<readonly string[] | null>>();
 const rootScanCache = new Map<string, RootScanCacheEntry>();
 
 function cacheSet<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -466,17 +483,22 @@ async function probeVisionProjectorHeader(
   return { value: parsed, ioError: false };
 }
 
-async function probeQwen3VlEmbeddingLength(path: string, knownStamp: string): Promise<ProbeOutcome<number>> {
-  const cached = embeddingLengthCache.get(path);
+async function probeGgufEmbeddingLength(
+  path: string,
+  knownStamp: string,
+  metadataKey: string,
+): Promise<ProbeOutcome<number>> {
+  const cacheKey = `${metadataKey}\0${path}`;
+  const cached = embeddingLengthCache.get(cacheKey);
   if (cached !== undefined && cached.stamp === knownStamp) {
-    cacheSet(embeddingLengthCache, path, cached, MAX_PROBE_CACHE);
+    cacheSet(embeddingLengthCache, cacheKey, cached, MAX_PROBE_CACHE);
     return { value: cached.value, ioError: false };
   }
   const probe = await readGgufProbe(path);
   if (probe.kind === 'absent') return { value: null, ioError: false };
   if (probe.kind === 'io-error') return { value: null, ioError: true, error: probe.error };
-  const value = readQwen3VlEmbeddingLengthHeader(probe.buf);
-  cacheSet(embeddingLengthCache, path, { stamp: probe.stamp, value }, MAX_PROBE_CACHE);
+  const value = readGgufEmbeddingLengthHeader(probe.buf, metadataKey);
+  cacheSet(embeddingLengthCache, cacheKey, { stamp: probe.stamp, value }, MAX_PROBE_CACHE);
   return { value, ioError: false };
 }
 
@@ -534,6 +556,113 @@ async function isQwenImage21VaeConfig(path: string, knownStamp?: string): Promis
   return valid;
 }
 
+function matchPromptRewriterRole(text: string): PromptRewriterDirRole | null {
+  const lower = text.toLowerCase();
+  if (lower.includes('qwen-image-2.1-pe-t2i')) return 'promptRewriterCreate';
+  if (lower.includes('qwen-image-2.1-pe-i2i')) return 'promptRewriterEdit';
+  return null;
+}
+
+/** Whether `dir`'s `config.json` identifies a Qwen-Image-2.1 PE-T2I or PE-I2I safetensors checkpoint (`model_type === 'qwen3_5'`). */
+async function identifyPromptRewriterConfig(
+  dir: string,
+  configPath: string,
+  knownStamp: string,
+): Promise<PromptRewriterDirRole | null> {
+  const cacheKey = `${dir}\0${configPath}`;
+  const cached = promptRewriterConfigCache.get(cacheKey);
+  if (cached !== undefined && cached.stamp === knownStamp) {
+    cacheSet(promptRewriterConfigCache, cacheKey, cached, MAX_PROBE_CACHE);
+    return cached.value;
+  }
+  let raw: string;
+  try {
+    raw = await readFile(configPath, 'utf8');
+  } catch (error) {
+    if (isAbsent(error)) return null;
+    throw error;
+  }
+  let role: PromptRewriterDirRole | null = null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const config = parsed as Record<string, unknown>;
+      if (config.model_type === 'qwen3_5') {
+        role = matchPromptRewriterRole(basename(dir));
+        if (role === null && typeof config._name_or_path === 'string') {
+          role = matchPromptRewriterRole(config._name_or_path);
+        }
+      }
+    }
+  } catch {
+    role = null;
+  }
+  cacheSet(promptRewriterConfigCache, cacheKey, { stamp: knownStamp, value: role }, MAX_PROBE_CACHE);
+  return role;
+}
+
+const CANONICAL_SAFETENSORS_SHARD_RE = /^(?:model(?:-\d+(?:-of-\d+)?)?|weights)\.safetensors$/i;
+
+/**
+ * Reads `model.safetensors.index.json` and returns its deduplicated canonical shard filenames
+ * when `weight_map` is non-empty and every referenced shard matches canonical language-model
+ * shard names (never accepting sidecar-only files like `vision.safetensors` or path traversal).
+ */
+async function readCanonicalSafetensorsIndex(indexPath: string, knownStamp: string): Promise<readonly string[] | null> {
+  const cached = safetensorsIndexCache.get(indexPath);
+  if (cached !== undefined && cached.stamp === knownStamp) {
+    cacheSet(safetensorsIndexCache, indexPath, cached, MAX_PROBE_CACHE);
+    return cached.value;
+  }
+  let raw: string;
+  try {
+    raw = await readFile(indexPath, 'utf8');
+  } catch (error) {
+    if (isAbsent(error)) return null;
+    throw error;
+  }
+  let shards: readonly string[] | null = null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const weightMap = (parsed as Record<string, unknown>).weight_map;
+      if (typeof weightMap === 'object' && weightMap !== null && !Array.isArray(weightMap)) {
+        const values = Object.values(weightMap as Record<string, unknown>);
+        if (values.length > 0) {
+          const unique = new Set<string>();
+          let allCanonical = true;
+          for (const value of values) {
+            if (typeof value !== 'string' || !CANONICAL_SAFETENSORS_SHARD_RE.test(value)) {
+              allCanonical = false;
+              break;
+            }
+            unique.add(value);
+          }
+          if (allCanonical && unique.size > 0) {
+            shards = [...unique].sort(compareNames);
+          }
+        }
+      }
+    }
+  } catch {
+    shards = null;
+  }
+  cacheSet(safetensorsIndexCache, indexPath, { stamp: knownStamp, value: shards }, MAX_PROBE_CACHE);
+  return shards;
+}
+
+function isPeI2iProjectorName(path: string): boolean {
+  return basename(path).toLowerCase().includes('pe-i2i');
+}
+
+function projectorPrecisionRank(path: string): number {
+  const lower = basename(path).toLowerCase();
+  if (lower.includes('bf16')) return 0;
+  if (lower.includes('f16')) return 1;
+  if (lower.includes('f32')) return 2;
+  return 3;
+}
+
 type DirScanItem =
   | { kind: 'dir'; child: DirScan }
   | { kind: 'file'; role: ImageFileRole; path: string; projector?: string };
@@ -541,6 +670,7 @@ type DirScanItem =
 interface DirScan {
   entries: readonly DirScanItem[];
   vaePair?: { vae: string; tokenizer: string };
+  promptRewriterDir?: { role: PromptRewriterDirRole; path: string };
 }
 
 async function isRootCacheFresh(
@@ -641,6 +771,8 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
       .sort((a, b) => compareNames(a.name, b.name));
     const here = new Set(visible.map((entry) => entry.name));
     const hasEncoderCandidate = visible.some((entry) => imageFileRole(entry.name) === 'textEncoder');
+    const hasPromptRewriterEditCandidate = visible.some((entry) => imageFileRole(entry.name) === 'promptRewriterEdit');
+    const needsProjector = hasEncoderCandidate || hasPromptRewriterEditCandidate;
 
     type Classified =
       | { kind: 'none' }
@@ -648,7 +780,7 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
       | { kind: 'role'; role: ImageFileRole; path: string; stamp: string }
       | { kind: 'projector'; path: string; stamp: string };
 
-    const [classified, vaePair] = await Promise.all([
+    const [classified, vaePair, promptRewriterDir] = await Promise.all([
       Promise.all(
         visible.map(async (entry): Promise<Classified> => {
           const path = join(dir, entry.name);
@@ -671,7 +803,7 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
               }
               const stamp = statStamp(info);
               const role = imageFileRole(entry.name);
-              const proj = hasEncoderCandidate && isProjector(entry.name);
+              const proj = needsProjector && isProjector(entry.name);
               // Track the target identity of every symlink at traversable depths so replacing a
               // symlinked regular file with a directory containing weights invalidates the cache.
               if (depth < MAX_DEPTH || role !== undefined || proj) {
@@ -689,7 +821,7 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
           }
           if (!entry.isFile()) return { kind: 'none' };
           const role = imageFileRole(entry.name);
-          const proj = hasEncoderCandidate && isProjector(entry.name);
+          const proj = needsProjector && isProjector(entry.name);
           if (role === undefined && !proj) return { kind: 'none' };
           try {
             const { valid, stamp } = await statWatchedFile(path);
@@ -749,25 +881,125 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
           return undefined;
         }
       })(),
+      (async (): Promise<{ role: PromptRewriterDirRole; path: string } | undefined> => {
+        if (!here.has('config.json')) return undefined;
+        // Match the native loader's canonical language-model weight files:
+        // 1. Single `model.safetensors` / `weights.safetensors`, OR
+        // 2. Complete contiguous `model-00001-of-NNNNN.safetensors` .. `model-NNNNN-of-NNNNN.safetensors`, OR
+        // 3. `model.safetensors.index.json` with a non-empty `weight_map` referencing only canonical
+        //    language-model shards (including official HF `model-00001.safetensors`..`model-00004.safetensors`),
+        //    all present as valid regular files.
+        const singleMain = visible.find((entry) => {
+          const lower = entry.name.toLowerCase();
+          return lower === 'model.safetensors' || lower === 'weights.safetensors';
+        });
+        const indexEntry = visible.find((entry) => entry.name.toLowerCase() === 'model.safetensors.index.json');
+        const shardSets = new Map<number, Map<number, string>>();
+        for (const entry of visible) {
+          const match = /^model-(\d+)-of-(\d+)\.safetensors$/i.exec(entry.name);
+          if (match === null) continue;
+          const idx = Number.parseInt(match[1]!, 10);
+          const total = Number.parseInt(match[2]!, 10);
+          if (total <= 0 || idx < 1 || idx > total) continue;
+          let set = shardSets.get(total);
+          if (set === undefined) {
+            set = new Map<number, string>();
+            shardSets.set(total, set);
+          }
+          set.set(idx, entry.name);
+        }
+        let completeShardNames: string[] | undefined;
+        for (const [total, ordinals] of [...shardSets.entries()].sort((a, b) => a[0] - b[0])) {
+          if (ordinals.size !== total) continue;
+          const names: string[] = [];
+          for (let i = 1; i <= total; i++) {
+            const name = ordinals.get(i);
+            if (name === undefined) break;
+            names.push(name);
+          }
+          if (names.length === total) {
+            completeShardNames = names;
+            break;
+          }
+        }
+        if (singleMain === undefined && completeShardNames === undefined && indexEntry === undefined) return undefined;
+        try {
+          const configPath = join(dir, 'config.json');
+          const configInfo = await statWatchedFile(configPath);
+          if (!configInfo.valid || configInfo.stamp === null) return undefined;
+          const role = await limit(() => identifyPromptRewriterConfig(dir, configPath, configInfo.stamp!));
+          if (role === null) return undefined;
+          if (singleMain !== undefined) {
+            const { valid } = await statWatchedFile(join(dir, singleMain.name));
+            if (valid) return { role, path: dir };
+          }
+          if (completeShardNames !== undefined) {
+            let allValid = true;
+            for (const name of completeShardNames) {
+              const { valid } = await statWatchedFile(join(dir, name));
+              if (!valid) {
+                allValid = false;
+                break;
+              }
+            }
+            if (allValid) return { role, path: dir };
+          }
+          if (indexEntry !== undefined) {
+            const indexPath = join(dir, indexEntry.name);
+            const indexInfo = await statWatchedFile(indexPath);
+            if (indexInfo.valid && indexInfo.stamp !== null) {
+              const indexShards = await limit(() => readCanonicalSafetensorsIndex(indexPath, indexInfo.stamp!));
+              if (indexShards !== null && indexShards.length > 0) {
+                let allValid = true;
+                for (const name of indexShards) {
+                  const { valid } = await statWatchedFile(join(dir, name));
+                  if (!valid) {
+                    allValid = false;
+                    break;
+                  }
+                }
+                if (allValid) return { role, path: dir };
+              }
+            }
+          }
+          return undefined;
+        } catch (error) {
+          if (!isAbsent(error)) hadFailure = true;
+          return undefined;
+        }
+      })(),
     ]);
 
     const encoders = classified.filter(
       (item): item is { kind: 'role'; role: ImageFileRole; path: string; stamp: string } =>
         item.kind === 'role' && item.role === 'textEncoder',
     );
+    const editRewriters = classified.filter(
+      (item): item is { kind: 'role'; role: ImageFileRole; path: string; stamp: string } =>
+        item.kind === 'role' && item.role === 'promptRewriterEdit',
+    );
     const projectors = classified.filter(
       (item): item is { kind: 'projector'; path: string; stamp: string } => item.kind === 'projector',
     );
 
-    // Probe all text encoders and sibling projectors in parallel when both exist in this folder.
+    // Probe all text encoders, PE-I2I rewriters, and sibling projectors in parallel when both exist in this folder.
     // Optional projector read failures stay local so an unreadable mmproj never aborts the scan,
     // while suppressing root-scan caching so transient I/O errors recover on the next scan.
     const matchedProjectorByEncoder = new Map<string, string>();
-    if (encoders.length > 0 && projectors.length > 0) {
-      const [encoderProbes, projectorProbes] = await Promise.all([
+    const matchedProjectorByEditRewriter = new Map<string, string>();
+    if ((encoders.length > 0 || editRewriters.length > 0) && projectors.length > 0) {
+      const [encoderProbes, editRewriterProbes, projectorProbes] = await Promise.all([
         Promise.all(
           encoders.map((enc) =>
-            limit(() => probeQwen3VlEmbeddingLength(enc.path, enc.stamp)).catch(
+            limit(() => probeGgufEmbeddingLength(enc.path, enc.stamp, 'qwen3vl.embedding_length')).catch(
+              (error: unknown): ProbeOutcome<number> =>
+                isAbsent(error) ? { value: null, ioError: false } : { value: null, ioError: true, error },
+            ),
+          ),
+        ),
+        Promise.all(
+          editRewriters.map((rewriter) =>
+            limit(() => probeGgufEmbeddingLength(rewriter.path, rewriter.stamp, 'qwen35.embedding_length')).catch(
               (error: unknown): ProbeOutcome<number> =>
                 isAbsent(error) ? { value: null, ioError: false } : { value: null, ioError: true, error },
             ),
@@ -788,6 +1020,9 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
         // not pin a degraded pairing result.
         if (encProbe.ioError) hadFailure = true;
       }
+      for (const rewriterProbe of editRewriterProbes) {
+        if (rewriterProbe.ioError) hadFailure = true;
+      }
       for (const projProbe of projectorProbes) {
         // Keep optional projector errors out of `onFailure` so an unreadable mmproj does not fail the scan callback,
         // while marking `hadFailure` so `rootScanCache` does not pin a degraded create-only result.
@@ -798,11 +1033,36 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
         if (encProbe.ioError) continue;
         const expectedDim = encProbe.value;
         for (let j = 0; j < projectors.length; j += 1) {
+          if (isPeI2iProjectorName(projectors[j]!.path)) continue;
           const header = projectorProbes[j]!.value;
           if (header !== null && (expectedDim === null || header.projectionDims.every((d) => d === expectedDim))) {
             matchedProjectorByEncoder.set(encoders[i]!.path, projectors[j]!.path);
             break;
           }
+        }
+      }
+      for (let i = 0; i < editRewriters.length; i += 1) {
+        const rewriterProbe = editRewriterProbes[i]!;
+        if (rewriterProbe.ioError) continue;
+        const expectedDim = rewriterProbe.value;
+        let bestPath: string | undefined;
+        let bestRank = Number.POSITIVE_INFINITY;
+        for (let j = 0; j < projectors.length; j += 1) {
+          const projPath = projectors[j]!.path;
+          // If Qwen3-VL text encoders share this folder, only pair PE-I2I-named projectors with PE-I2I so
+          // PE-I2I never steals Qwen3-VL-8B-Instruct's plain `mmproj-BF16.gguf`.
+          if (encoders.length > 0 && !isPeI2iProjectorName(projPath)) continue;
+          const header = projectorProbes[j]!.value;
+          if (header !== null && (expectedDim === null || header.projectionDims.every((d) => d === expectedDim))) {
+            const rank = projectorPrecisionRank(projPath);
+            if (rank < bestRank) {
+              bestRank = rank;
+              bestPath = projPath;
+            }
+          }
+        }
+        if (bestPath !== undefined) {
+          matchedProjectorByEditRewriter.set(editRewriters[i]!.path, bestPath);
         }
       }
     }
@@ -812,7 +1072,12 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
       if (item.kind === 'dir') {
         entries.push({ kind: 'dir', child: item.child });
       } else if (item.kind === 'role') {
-        const projector = item.role === 'textEncoder' ? matchedProjectorByEncoder.get(item.path) : undefined;
+        const projector =
+          item.role === 'textEncoder'
+            ? matchedProjectorByEncoder.get(item.path)
+            : item.role === 'promptRewriterEdit'
+              ? matchedProjectorByEditRewriter.get(item.path)
+              : undefined;
         entries.push({
           kind: 'file',
           role: item.role,
@@ -822,11 +1087,16 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
       }
     }
 
-    return { entries, ...(vaePair !== undefined ? { vaePair } : {}) };
+    return {
+      entries,
+      ...(vaePair !== undefined ? { vaePair } : {}),
+      ...(promptRewriterDir !== undefined ? { promptRewriterDir } : {}),
+    };
   };
 
   const tree = await scanDir(root, 0);
   const found: ImageFiles = {};
+  let promptRewriterEditIsDir = false;
   const add = (role: ImageFileRole, path: string): void => {
     found[role] ??= path;
   };
@@ -843,11 +1113,31 @@ export async function findImageFiles(root: string, onFailure?: (error: unknown) 
           found.textEncoder = item.path;
           found.visionProjector = item.projector;
         }
+        if (
+          item.role === 'promptRewriterEdit' &&
+          !promptRewriterEditIsDir &&
+          found.promptRewriterEditProjector === undefined &&
+          item.projector !== undefined
+        ) {
+          found.promptRewriterEdit = item.path;
+          found.promptRewriterEditProjector = item.projector;
+        }
       }
     }
     if (node.vaePair !== undefined) {
       add('vae', node.vaePair.vae);
       add('tokenizer', node.vaePair.tokenizer);
+    }
+    if (node.promptRewriterDir !== undefined) {
+      if (node.promptRewriterDir.role === 'promptRewriterCreate') {
+        add('promptRewriterCreate', node.promptRewriterDir.path);
+      } else if (
+        found.promptRewriterEdit === undefined ||
+        (!promptRewriterEditIsDir && found.promptRewriterEditProjector === undefined)
+      ) {
+        found.promptRewriterEdit = node.promptRewriterDir.path;
+        promptRewriterEditIsDir = true;
+      }
     }
   };
   merge(tree);
@@ -874,6 +1164,22 @@ function isAbsent(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `files` includes a usable Qwen-Image-2.1 prompt rewriter for `task`. */
+export function hasPromptRewriter(task: ImageTask, files: ImageFiles): boolean {
+  if (task === 'create') return Boolean(files.promptRewriterCreate);
+  return Boolean(
+    files.promptRewriterEdit && (isDirectory(files.promptRewriterEdit) || files.promptRewriterEditProjector),
+  );
+}
+
 /** The roles `task` still needs. */
 export function missingImageRoles(task: ImageTask, files: ImageFiles): ImageFileRole[] {
   return IMAGE_TASK_ROLES[task].filter((role) => files[role] === undefined);
@@ -896,6 +1202,17 @@ export async function discoverImageModels(
     }
     entry.tasks.push(task);
     for (const role of IMAGE_TASK_ROLES[task]) entry.files[role] = files[role];
+    if (task === 'create' && files.promptRewriterCreate !== undefined) {
+      entry.files.promptRewriterCreate = files.promptRewriterCreate;
+    }
+    if (task === 'edit') {
+      if (files.promptRewriterEdit !== undefined) {
+        entry.files.promptRewriterEdit = files.promptRewriterEdit;
+      }
+      if (files.promptRewriterEditProjector !== undefined) {
+        entry.files.promptRewriterEditProjector = files.promptRewriterEditProjector;
+      }
+    }
   }
   return [...byName.entries()].map(([name, { tasks, files: own }]) => ({
     name,

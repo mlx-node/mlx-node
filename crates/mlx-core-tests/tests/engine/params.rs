@@ -51,6 +51,8 @@ mod mtp_params_tests {
             mtp_depth: None,
             mtp_adaptive_depth: None,
             prefix_breakpoint_hints: None,
+            multimodal_content_order: None,
+            image_max_pixels: None,
         }
     }
 

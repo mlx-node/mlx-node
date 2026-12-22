@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 
 use crate::array::DType;
 use crate::utils::gguf::{
-    GgufFile, NativeGgufFamily, native_gguf_unlease_in_use, parse_gguf, prepare_gguf_assets,
-    prepare_gguf_assets_in, resolve_gemma4_gguf_source, resolve_inkling2_gguf_source,
-    resolve_muse_glimmer_gguf_source, resolve_qwen3_gguf_source, resolve_qwen3_moe_gguf_source,
-    source_file_identity_digest,
+    GgufFile, NativeGgufFamily, native_gguf_unlease_in_use, parse_gguf,
+    prepare_gguf_assets_in_with_vision_options, prepare_gguf_assets_with_vision_options,
+    resolve_gemma4_gguf_source, resolve_inkling2_gguf_source, resolve_muse_glimmer_gguf_source,
+    resolve_qwen3_gguf_source, resolve_qwen3_moe_gguf_source, source_file_identity_digest,
 };
 use crate::utils::gguf_import::{PreloadInput, PreloadMain};
 use crate::utils::gguf_plan::{
@@ -75,18 +75,55 @@ fn is_gguf_file(path: &Path) -> bool {
 
 impl CheckpointSource {
     pub async fn resolve(path: &Path, family: NativeGgufFamily) -> Result<Self> {
-        Self::resolve_in(path, family, None).await
+        Self::resolve_in_with_vision_options(path, family, None, None, false).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn resolve_with_mmproj(
+        path: &Path,
+        family: NativeGgufFamily,
+        mmproj_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::resolve_in_with_vision_options(path, family, None, mmproj_path, false).await
+    }
+
+    pub async fn resolve_with_vision_options(
+        path: &Path,
+        family: NativeGgufFamily,
+        mmproj_path: Option<&Path>,
+        disable_vision: bool,
+    ) -> Result<Self> {
+        Self::resolve_in_with_vision_options(path, family, None, mmproj_path, disable_vision).await
     }
 
     /// `cache_root` None = the default asset root.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn resolve_in(
         path: &Path,
         family: NativeGgufFamily,
         cache_root: Option<&Path>,
     ) -> Result<Self> {
+        Self::resolve_in_with_vision_options(path, family, cache_root, None, false).await
+    }
+
+    /// `cache_root` None = the default asset root.
+    pub async fn resolve_in_with_vision_options(
+        path: &Path,
+        family: NativeGgufFamily,
+        cache_root: Option<&Path>,
+        mmproj_path: Option<&Path>,
+        disable_vision: bool,
+    ) -> Result<Self> {
+        if disable_vision && mmproj_path.is_some() {
+            return Err(Error::from_reason(
+                "Cannot set both disableVision=true and mmprojPath",
+            ));
+        }
         if path.is_dir() && path.join(GGUF_SOURCE_FILE).is_file() {
             return Ok(Self::Gguf(Box::new(GgufCheckpoint::from_asset_dir(
-                path, family,
+                path,
+                family,
+                disable_vision,
             )?)));
         }
         let gguf = match family {
@@ -103,8 +140,20 @@ impl CheckpointSource {
             return Ok(Self::Dir(path.to_path_buf()));
         };
         let checkpoint = match cache_root {
-            Some(root) => prepare_gguf_assets_in(&gguf, family, root).await?,
-            None => prepare_gguf_assets(&gguf, family).await?,
+            Some(root) => {
+                prepare_gguf_assets_in_with_vision_options(
+                    &gguf,
+                    family,
+                    root,
+                    mmproj_path,
+                    disable_vision,
+                )
+                .await?
+            }
+            None => {
+                prepare_gguf_assets_with_vision_options(&gguf, family, mmproj_path, disable_vision)
+                    .await?
+            }
         };
         Ok(Self::Gguf(Box::new(checkpoint)))
     }
@@ -237,19 +286,23 @@ impl GgufCheckpoint {
 
     /// A directory holding `gguf-source.json`: re-open the recorded GGUFs and
     /// refuse if either changed since prepare.
-    fn from_asset_dir(dir: &Path, family: NativeGgufFamily) -> Result<Self> {
+    fn from_asset_dir(dir: &Path, family: NativeGgufFamily, disable_vision: bool) -> Result<Self> {
         let record = read_gguf_source_json(dir)?;
         let main = open_gguf_main_with(&record.main, open_recorded)?;
         family.check_main_header(&main.header, main.path())?;
-        let mut companion = match record.companion.as_ref().map(open_recorded).transpose() {
-            Ok(c) => c,
-            Err(err) if family == NativeGgufFamily::Inkling2 => {
-                tracing::warn!(
-                    "Inkling2: failed to reopen recorded vision projector companion ({err}); continuing in text-only mode"
-                );
-                None
+        let mut companion = if disable_vision {
+            None
+        } else {
+            match record.companion.as_ref().map(open_recorded).transpose() {
+                Ok(c) => c,
+                Err(err) if family == NativeGgufFamily::Inkling2 => {
+                    tracing::warn!(
+                        "Inkling2: failed to reopen recorded vision projector companion ({err}); continuing in text-only mode"
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
         let (opts, main_plan, companion_plan) = native_import_plans(
             family,

@@ -576,7 +576,10 @@ fn edge_cases_empty_collision_single_user_no_sys_media_and_tool_calls() {
             .starts_with("Second question")
     );
 
-    // 6. Media messages (images or audio) -> empty breakpoints, exact token parity.
+    // 6. Media messages (images or audio):
+    //    - Pure-text leading system prefix + media in later user messages emits
+    //      ONLY BP1 (BP2 stays disabled on media turns), with exact token parity.
+    //    - Media in the leading system message itself emits empty breakpoints.
     let mut with_image = vec![
         msg("system", &"S".repeat(80)),
         msg("user", &"U".repeat(80)),
@@ -591,9 +594,32 @@ fn edge_cases_empty_collision_single_user_no_sys_media_and_tool_calls() {
         tok.apply_chat_template_with_config(&with_image, true, &cfg, false)
             .unwrap()
     );
+    assert_eq!(
+        bps_img.len(),
+        1,
+        "image turn with pure-text system prompt must emit only BP1 (not BP2): {bps_img:?}"
+    );
     assert!(
-        bps_img.is_empty(),
-        "image turn must return empty breakpoints"
+        tok.decode_sync(&ids_img[bps_img[0] as usize..], false)
+            .unwrap()
+            .starts_with("UUUU"),
+        "BP1 on image turn must align before the first user message"
+    );
+
+    let mut sys_with_image = vec![msg("system", &"S".repeat(80)), msg("user", "Describe it")];
+    sys_with_image[0].images = Some(vec![Uint8Array::new(vec![1, 2, 3, 4])]);
+    let (_, bps_sys_img) = tok
+        .apply_chat_template_with_breakpoints_with_min_tokens(
+            &sys_with_image,
+            true,
+            &cfg,
+            false,
+            10,
+        )
+        .unwrap();
+    assert!(
+        bps_sys_img.is_empty(),
+        "system message containing image must return empty breakpoints"
     );
 
     let audio_tok = build_bpe_tokenizer(GEMMA4_LIKE_TEMPLATE, &[]);
@@ -612,9 +638,26 @@ fn edge_cases_empty_collision_single_user_no_sys_media_and_tool_calls() {
             .apply_chat_template_with_config(&with_audio, true, &cfg, false)
             .unwrap()
     );
+    assert_eq!(
+        bps_aud.len(),
+        1,
+        "audio turn with pure-text system prompt must emit only BP1: {bps_aud:?}"
+    );
+
+    let mut sys_with_audio = vec![msg("system", &"S".repeat(80)), msg("user", "Transcribe it")];
+    sys_with_audio[0].audio = Some(vec![Uint8Array::new(vec![5, 6, 7, 8])]);
+    let (_, bps_sys_aud) = audio_tok
+        .apply_chat_template_with_breakpoints_with_min_tokens(
+            &sys_with_audio,
+            true,
+            &cfg,
+            false,
+            10,
+        )
+        .unwrap();
     assert!(
-        bps_aud.is_empty(),
-        "audio turn must return empty breakpoints"
+        bps_sys_aud.is_empty(),
+        "system message containing audio must return empty breakpoints"
     );
 
     // Empty `images: Some(vec![])` is NOT media.
@@ -1832,6 +1875,132 @@ fn turn_token_history_preserves_qwen38_breakpoints_under_bpe_drift() {
     assert!(
         !p2_oneshot.starts_with(&expected_prefix),
         "one-shot render must bypass TurnTokenHistory"
+    );
+}
+
+#[test]
+fn multimodal_turn_bp1_pure_text_system_prompt() {
+    use mlx_core::engine::types::PrefixBreakpointHint;
+    use mlx_core::tokenizer::MultimodalContentOrder;
+
+    // Qwen-style multimodal template supporting both string and structured
+    // `[text, image]` content arrays.
+    const VLM_TEMPLATE: &str = "{%- for message in messages -%}<|im_start|>{{ message.role }}\n\
+{%- if message.content is string -%}{{ message.content }}\
+{%- else -%}{%- for part in message.content -%}\
+{%- if part.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>\
+{%- elif part.type == 'text' -%}{{ part.text }}{%- endif -%}\
+{%- endfor -%}{%- endif -%}<|im_end|>\n{%- endfor -%}\
+{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+    let tok = build_bpe_tokenizer(VLM_TEMPLATE, &[]);
+    let large_sys = "S".repeat(2500);
+    let short_sys = "S".repeat(100);
+
+    // 1. Large pure-text system prompt (>= 2048 tokens) + user message with image:
+    //    must emit [BP1] strictly before both the user text and `<|vision_start|><|image_pad|>`
+    //    under BOTH TextThenMedia and ImagesThenText, and even with empty user text.
+    for (order, user_text) in [
+        (MultimodalContentOrder::TextThenMedia, "Edit image A"),
+        (MultimodalContentOrder::ImagesThenText, "Edit image A"),
+        (MultimodalContentOrder::TextThenMedia, ""),
+        (MultimodalContentOrder::ImagesThenText, ""),
+    ] {
+        let cfg = ChatConfig {
+            multimodal_content_order: Some(order),
+            ..Default::default()
+        };
+        let mut turn_a = vec![msg("system", &large_sys), msg("user", user_text)];
+        turn_a[1].images = Some(vec![Uint8Array::new(vec![1, 2, 3, 4])]);
+        let mut turn_b = vec![
+            msg("system", &large_sys),
+            msg("user", "Completely different prompt B"),
+        ];
+        turn_b[1].images = Some(vec![Uint8Array::new(vec![9, 8, 7, 6])]);
+
+        let (ids_a, bps_a) = tok
+            .apply_chat_template_with_breakpoints(&turn_a, true, &cfg, false)
+            .unwrap();
+        let plain_a = tok
+            .apply_chat_template_with_config(&turn_a, true, &cfg, false)
+            .unwrap();
+        assert_eq!(
+            ids_a, plain_a,
+            "bit-exact token parity for order={order:?} user_text={user_text:?}"
+        );
+        assert_eq!(
+            bps_a.len(),
+            1,
+            "large pure-text system + user image must emit [BP1] for order={order:?} user_text={user_text:?}: {bps_a:?}"
+        );
+        let bp1 = bps_a[0] as usize;
+        assert!(bp1 >= 2048 && bp1 < ids_a.len(), "BP1 out of range: {bp1}");
+
+        let prefix_decoded = tok.decode_sync(&ids_a[..bp1], false).unwrap();
+        assert!(
+            !prefix_decoded.contains("<|image_pad|>")
+                && !prefix_decoded.contains("<|vision_start|>"),
+            "BP1 prefix must NOT contain any vision/image placeholder tokens: {prefix_decoded:?}"
+        );
+
+        let (ids_b, bps_b) = tok
+            .apply_chat_template_with_breakpoints(&turn_b, true, &cfg, false)
+            .unwrap();
+        assert_eq!(bps_b, bps_a, "same system prompt must yield identical BP1");
+        assert_eq!(
+            ids_a[..bp1],
+            ids_b[..bp1],
+            "tokens[..BP1] must be identical across turns with different images and prompts"
+        );
+    }
+
+    // 2. System prompt itself contains media -> empty breakpoints.
+    let cfg = ChatConfig::default();
+    let mut sys_media = vec![msg("system", &large_sys), msg("user", "Edit image")];
+    sys_media[0].images = Some(vec![Uint8Array::new(vec![1, 2, 3, 4])]);
+    let (_, bps_sys_media) = tok
+        .apply_chat_template_with_breakpoints(&sys_media, true, &cfg, false)
+        .unwrap();
+    assert!(
+        bps_sys_media.is_empty(),
+        "system prompt with media must return empty breakpoints: {bps_sys_media:?}"
+    );
+
+    // 3. Pure-text system prompt below default threshold (2048) + user image -> empty breakpoints.
+    let mut small_sys_turn = vec![msg("system", &short_sys), msg("user", "Edit image")];
+    small_sys_turn[1].images = Some(vec![Uint8Array::new(vec![1, 2, 3, 4])]);
+    let (_, bps_small) = tok
+        .apply_chat_template_with_breakpoints(&small_sys_turn, true, &cfg, false)
+        .unwrap();
+    assert!(
+        bps_small.is_empty(),
+        "system prompt below threshold must return empty breakpoints: {bps_small:?}"
+    );
+
+    // 4. Multiple leading user messages + intra-message hints on a media turn ->
+    //    only BP1 is emitted; BP2 and hints stay disabled.
+    let u0 = "U".repeat(2500);
+    let mut multi_user_media = vec![
+        msg("system", &large_sys),
+        msg("user", &u0),
+        msg("user", "Edit this photo"),
+    ];
+    multi_user_media[2].images = Some(vec![Uint8Array::new(vec![4, 3, 2, 1])]);
+    let cfg_with_hint = ChatConfig {
+        prefix_breakpoint_hints: Some(vec![PrefixBreakpointHint {
+            message_index: 1,
+            byte_offset: 2200,
+            priority: Some(true),
+        }]),
+        ..Default::default()
+    };
+    let (_, bps_multi) = tok
+        .apply_chat_template_with_breakpoints(&multi_user_media, true, &cfg_with_hint, false)
+        .unwrap();
+    assert_eq!(
+        bps_multi.len(),
+        1,
+        "media turn must suppress BP2 and intra-message hints, keeping only BP1: {bps_multi:?}"
     );
 }
 

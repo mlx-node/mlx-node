@@ -12017,3 +12017,372 @@ mod pre_evict_budget_tests {
         }
     }
 }
+
+#[test]
+fn preemption_replay_preserves_initial_prompt_tokens_for_penalties() {
+    use std::convert::Infallible;
+
+    use mlx_core::decode_profiler::DecodeProfiler;
+    use mlx_core::engine::backend::{
+        DecodeStep, PagedBackend, ResetScope, SaveStateArgs, TurnOutput, TurnSetup, WholeTurnArgs,
+    };
+    use mlx_core::engine::penalties::{ReasoningTracker, apply_all_penalties_with_prompt_len};
+    use mlx_core::engine::plan::{ExecutionPlan, PagedAttentionPlan};
+    use mlx_core::engine::scheduler::install_preemption_replay;
+    use mlx_core::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer;
+    use mlx_core::stream::DeviceType;
+    use mlx_core::tokenizer::ChatMessage;
+
+    const VOCAB: usize = 16;
+    const EOS_ID: u32 = 15;
+    // Distinct token ids outside prompt [0, 1, 2, 3]:
+    // base logits: tok 5 = 10.0, tok 6 = 9.0, tok 7 = 8.0, tok 8 = 7.0.
+    // With presence_penalty = 2.0, frequency_penalty = 1.5 (total drop 3.5 on first emit):
+    //   step 0 (prefill): 5 wins (10.0)
+    //   step 1 (decode):  5 -> 6.5, 6 wins (9.0)
+    //   <preempt + replay [0,1,2,3,5], turn.prompt_tokens = 5, initial_prompt_tokens = 4>
+    //   step 2 (decode):
+    //     with initial_prompt_tokens=4: generated=[5, 6] => 5->6.5, 6->5.5, 7 wins (8.0)
+    //     if mutated prompt_tokens=5 were used: generated=[6] => 5 stays 10.0 and WINS AGAIN (bug!)
+    fn fixed_logits() -> Vec<f32> {
+        let mut logits = vec![0.0f32; VOCAB];
+        logits[5] = 10.0;
+        logits[6] = 9.0;
+        logits[7] = 8.0;
+        logits[8] = 7.0;
+        logits
+    }
+
+    struct DummyDecode;
+    impl DecodeStep for DummyDecode {
+        fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+            unreachable!("unused")
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct Prefix {
+        cached: usize,
+        suffix: usize,
+    }
+    impl PagedPrefix for Prefix {
+        fn effective_cached_prefix_len(&self) -> usize {
+            self.cached
+        }
+        fn suffix_len(&self) -> usize {
+            self.suffix
+        }
+    }
+
+    struct PenaltyPreemptionBackend {
+        tokenizer: Arc<Qwen3Tokenizer>,
+    }
+    impl PenaltyPreemptionBackend {
+        fn new() -> Self {
+            Self {
+                tokenizer: tiny_qwen_tokenizer(),
+            }
+        }
+    }
+
+    impl ChatBackend for PenaltyPreemptionBackend {
+        type Decode<'a> = DummyDecode;
+        fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+            Ok(Arc::clone(&self.tokenizer))
+        }
+        fn family_name(&self) -> &'static str {
+            "penalty_preemption_mock"
+        }
+        fn has_live_session(&self) -> bool {
+            false
+        }
+        fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+            Ok(EOS_ID)
+        }
+        fn render_prompt(
+            &self,
+            _tok: &Qwen3Tokenizer,
+            _messages: &[ChatMessage],
+            _config: &ChatConfig,
+            _preserve_thinking: bool,
+        ) -> Result<Vec<u32>> {
+            Ok(vec![0, 1, 2, 3])
+        }
+        fn cached_token_history(&self) -> &[u32] {
+            &[]
+        }
+        fn reset_caches(&mut self, _scope: ResetScope) -> Result<()> {
+            Ok(())
+        }
+        fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+            0
+        }
+        fn save_cache_state(&mut self, _args: SaveStateArgs<'_>) {}
+        fn eval_caches(&self) -> Result<()> {
+            Ok(())
+        }
+        fn prefill(&mut self, _prompt_tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+            MxArray::from_float32(&fixed_logits(), &[1, VOCAB as i64])
+        }
+        fn begin_decode(&mut self, _turn: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+            Ok(DummyDecode)
+        }
+        fn execution_plan(&self) -> ExecutionPlan {
+            ExecutionPlan {
+                paged_attention: Some(PagedAttentionPlan {
+                    supports_delta: false,
+                }),
+                ..ExecutionPlan::TEXT_ONLY
+            }
+        }
+        fn run_paged_turn(&mut self, _args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+            unreachable!("unused")
+        }
+    }
+
+    impl PagedBackend for PenaltyPreemptionBackend {
+        type PagedDecode<'a> = DummyDecode;
+        type PrefixState = Prefix;
+        fn prime_prefix_state(
+            &mut self,
+            plan: &[u32],
+            _reuse_cache: bool,
+            _block_size: usize,
+            _extra_keys: &[u64],
+            _cache_salt: u64,
+        ) -> Result<Self::PrefixState> {
+            Ok(Prefix {
+                cached: 0,
+                suffix: plan.len(),
+            })
+        }
+        fn paged_prefill(
+            &mut self,
+            _suffix_tokens: &[u32],
+            _prefix: &Self::PrefixState,
+            _stream: Stream,
+        ) -> Result<MxArray> {
+            MxArray::from_float32(&fixed_logits(), &[1, VOCAB as i64])
+        }
+        fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+            Ok(DummyDecode)
+        }
+        fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+        fn abort_paged_turn(&mut self) {}
+        fn save_paged_history(
+            &mut self,
+            _save_tokens: &[u32],
+            _generated: &[u32],
+            _keep_all: bool,
+            _reuse_cache: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl HybridSchedulerBackend for PenaltyPreemptionBackend {
+        type FamilyCommand = Infallible;
+        type RestoreTicket = NoRestoreTicket;
+        type OwnerState = Vec<u32>;
+        type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+        const SCHEDULER_NAME: &'static str = "PenaltyPreemptionMock";
+
+        fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+            None
+        }
+        fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+            None
+        }
+        fn max_position_embeddings(&self) -> i32 {
+            1024
+        }
+        fn activate_paged_seq(&mut self, _seq_id: SeqId) -> Result<()> {
+            Ok(())
+        }
+        fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+            let mut flat = Vec::with_capacity(rows.len() * VOCAB);
+            let row = fixed_logits();
+            for _ in rows {
+                flat.extend_from_slice(&row);
+            }
+            MxArray::from_float32(&flat, &[rows.len() as i64, 1, VOCAB as i64])
+        }
+        fn replace_cached_token_history(&mut self, _history: Vec<u32>) {}
+        fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+            state
+        }
+        fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+            Vec::new()
+        }
+        fn release_owner_resources(
+            &mut self,
+            _seq_id: Option<SeqId>,
+            _state: Option<&Self::OwnerState>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn build_scheduled_prefix(
+            &self,
+            _base: &Self::PrefixState,
+            effective_cached_prefix_len: usize,
+            suffix_len: usize,
+            _full_tokens: Vec<u32>,
+            _first_chunk: bool,
+        ) -> Self::PrefixState {
+            Prefix {
+                cached: effective_cached_prefix_len,
+                suffix: suffix_len,
+            }
+        }
+        fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+            HybridStepExecutor::new(self)
+        }
+    }
+
+    let prompt = vec![0u32, 1, 2, 3];
+    let original_prompt_len = prompt.len();
+
+    let make_turn = |inner: &PenaltyPreemptionBackend| {
+        let config = ChatConfig {
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            presence_penalty: Some(2.0),
+            frequency_penalty: Some(1.5),
+            repetition_penalty: Some(1.0),
+            ..Default::default()
+        };
+        let params = inner.resolve_params(&config);
+        let thinking = inner.thinking_setup(&config);
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let payload = ScheduledTurn::new_for_test(
+            "owner-1".to_string(),
+            None,
+            Arc::clone(&inner.tokenizer),
+            EOS_ID,
+            config,
+            params,
+            thinking,
+            prompt.clone(),
+            Prefix {
+                cached: 0,
+                suffix: original_prompt_len,
+            },
+            false,
+            ScheduledReply::Sync(reply),
+            ReasoningTracker::new(false, None, &[]),
+            Stream::default(DeviceType::Gpu),
+            DecodeProfiler::new("preemption-penalty-test", "mock"),
+            16,
+        );
+        TurnState::new(
+            1,
+            prompt.clone(),
+            0,
+            Vec::new(),
+            Some(Arc::new(AtomicBool::new(false))),
+            payload,
+        )
+        .unwrap()
+    };
+
+    // 1. Uninterrupted baseline turn.
+    let baseline = {
+        let mut inner = PenaltyPreemptionBackend::new();
+        let mut scheduler = Scheduler::<_, (), ()>::new(1, 16).unwrap();
+        let turn = make_turn(&inner);
+        assert_eq!(turn.initial_prompt_tokens, original_prompt_len);
+        scheduler.enqueue_turn(turn).unwrap();
+        let mut out = None;
+        for _ in 0..32 {
+            if let SchedulerAction::Stepped { completed, .. } = scheduler
+                .drive_once(&mut HybridStepExecutor::new(&mut inner))
+                .unwrap()
+                && let Some(done) = completed.into_iter().next()
+            {
+                assert!(done.payload.failure.is_none(), "{:?}", done.payload.failure);
+                out = Some(done.payload.generated_tokens);
+                break;
+            }
+        }
+        out.expect("baseline turn must complete")
+    };
+    assert_eq!(baseline, vec![5, 6, 7, 8]);
+
+    // 2. Preempt mid-decode after tokens [5, 6] are in token_history so
+    //    `install_preemption_replay` sets `turn.prompt_tokens = 5` (covering
+    //    original prompt [0,1,2,3] + earlier generated token 5) while
+    //    `turn.initial_prompt_tokens` stays 4.
+    let mut inner = PenaltyPreemptionBackend::new();
+    let mut scheduler = Scheduler::<_, (), ()>::new(1, 16).unwrap();
+    scheduler.enqueue_turn(make_turn(&inner)).unwrap();
+
+    let mut preempted_once = false;
+    let mut resumed = None;
+    for _ in 0..64 {
+        if !preempted_once
+            && scheduler
+                .running_turn_mut(1)
+                .is_some_and(|t| t.num_tokens as usize == original_prompt_len + 2)
+        {
+            let mut victim = scheduler.preempt_running(1).expect("preempt running turn");
+            let replay = install_preemption_replay(&mut victim, &prompt, 16)
+                .expect("install decode preemption replay");
+            assert!(replay.suppress_sample);
+            assert_eq!(replay.tokens, vec![0, 1, 2, 3, 5]);
+            assert_eq!(victim.prompt_tokens, 5);
+            assert_eq!(
+                victim.initial_prompt_tokens, original_prompt_len,
+                "initial_prompt_tokens must stay at original prompt length after preemption replay"
+            );
+
+            // Direct check: using `initial_prompt_tokens` penalizes earlier
+            // generated token 5; using mutated `prompt_tokens` would miss it.
+            let logits = MxArray::from_float32(&fixed_logits(), &[1, VOCAB as i64]).unwrap();
+            let penalized_initial = apply_all_penalties_with_prompt_len(
+                logits.clone(),
+                &victim.token_history,
+                victim.initial_prompt_tokens,
+                &victim.payload.params,
+            )
+            .unwrap()
+            .to_float32()
+            .unwrap();
+            let penalized_mutated = apply_all_penalties_with_prompt_len(
+                logits,
+                &victim.token_history,
+                victim.prompt_tokens as usize,
+                &victim.payload.params,
+            )
+            .unwrap()
+            .to_float32()
+            .unwrap();
+            assert!((penalized_initial[5] - 6.5).abs() < 1e-4);
+            assert!((penalized_mutated[5] - 10.0).abs() < 1e-4);
+
+            victim.payload.prefix = Prefix {
+                cached: 0,
+                suffix: replay.tokens.len(),
+            };
+            victim.payload.preemption_replay = Some(replay);
+            victim.status = TurnStatus::Waiting;
+            scheduler.enqueue_turn(victim).unwrap();
+            preempted_once = true;
+        }
+
+        if let SchedulerAction::Stepped { completed, .. } = scheduler
+            .drive_once(&mut HybridStepExecutor::new(&mut inner))
+            .unwrap()
+            && let Some(done) = completed.into_iter().next()
+        {
+            assert!(done.payload.failure.is_none(), "{:?}", done.payload.failure);
+            resumed = Some(done.payload.generated_tokens);
+            break;
+        }
+    }
+    assert!(preempted_once, "turn must have been preempted mid-decode");
+    assert_eq!(
+        resumed.expect("preempted turn must complete"),
+        baseline,
+        "post-preemption decode must match uninterrupted turn when presence/frequency penalties are active"
+    );
+}

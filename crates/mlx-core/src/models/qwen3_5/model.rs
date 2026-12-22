@@ -37,7 +37,7 @@ use crate::transformer::paged_policy::record_decode_wave;
 use crate::engine;
 use crate::engine::mtp_decode;
 use crate::engine::{
-    apply_all_penalties, compute_performance_metrics, finalize_chat_result,
+    apply_all_penalties_with_prompt_len, compute_performance_metrics, finalize_chat_result,
     save_cache_state_direct, verify_cache_prefix_direct,
 };
 use crate::models::qwen3_5::config::Qwen3_5Config;
@@ -593,9 +593,30 @@ pub struct Qwen35LoadOptions {
     /// The persistent cache's root (`--cache-dir`), default
     /// `~/.cache/mlx-node/prefix-cache`; needs `persistPagedCache`.
     pub cache_dir: Option<String>,
+    /// Explicit vision projector GGUF path (`mmproj-*.gguf` or `*.mmproj-*.gguf`)
+    /// for a native Qwen3.5 GGUF load. When set, validates and loads this exact
+    /// projector instead of auto-discovering siblings in the model directory.
+    #[napi(ts_type = "string | undefined")]
+    pub mmproj_path: Option<String>,
+    /// Skip loading vision weights (both GGUF `mmproj` sibling discovery and
+    /// safetensors vision encoder weights), forcing a text-only load.
+    /// Rejects a conflicting `mmprojPath` when set to `true`.
+    #[napi(ts_type = "boolean | undefined")]
+    pub disable_vision: Option<bool>,
 }
 
 impl Qwen35LoadOptions {
+    /// Whether vision loading is explicitly disabled; rejects conflicting
+    /// `disableVision: true` + `mmprojPath`.
+    pub(crate) fn vision_disabled(&self, label: &str) -> Result<bool> {
+        let disable_vision = self.disable_vision.unwrap_or(false);
+        if disable_vision && self.mmproj_path.is_some() {
+            return Err(Error::from_reason(format!(
+                "{label} load: cannot set both disableVision=true and mmprojPath"
+            )));
+        }
+        Ok(disable_vision)
+    }
     /// The SSD tier these options ask for.
     pub(crate) fn disk_tier(&self, label: &str) -> Result<crate::disk_tier::DiskTierOptions> {
         let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
@@ -842,9 +863,14 @@ impl Qwen3_5Model {
         &self,
         prompt_tokens: Uint32Array,
         messages: Vec<ChatMessage>,
+        image_max_pixels: Option<u32>,
     ) -> Result<u32> {
+        let image_processor = match (self.image_processor.as_ref(), image_max_pixels) {
+            (Some(proc), Some(cap)) if cap > 0 => Some(Arc::new(proc.with_max_pixels(Some(cap)))),
+            (proc, _) => proc.cloned(),
+        };
         expanded_prompt_token_count(
-            self.image_processor.clone(),
+            image_processor,
             self.spatial_merge_size,
             prompt_tokens,
             messages,
@@ -864,6 +890,7 @@ impl Qwen3_5Model {
         let progress = crate::engine::load_progress::begin(&path);
         let options = options.unwrap_or_default();
         let disk = options.disk_tier("Qwen3.5")?;
+        let disable_vision = options.vision_disabled("Qwen3.5")?;
         let draft_model_path = options.draft_model_path;
         // Rejected here, before any weight is touched.
         let kv_format = options
@@ -890,12 +917,15 @@ impl Qwen3_5Model {
             "Qwen3.5",
             options.decode_share,
         )?;
-        let source = crate::engine::checkpoint_source::CheckpointSource::resolve(
-            std::path::Path::new(&path),
-            crate::utils::gguf::NativeGgufFamily::Qwen35,
-        )
-        .await?;
-        let loaded = persistence::load_with_source(
+        let source =
+            crate::engine::checkpoint_source::CheckpointSource::resolve_with_vision_options(
+                std::path::Path::new(&path),
+                crate::utils::gguf::NativeGgufFamily::Qwen35,
+                options.mmproj_path.as_deref().map(std::path::Path::new),
+                disable_vision,
+            )
+            .await?;
+        let loaded = persistence::load_with_source_options(
             &source,
             draft_model_path,
             kv_format,
@@ -905,6 +935,7 @@ impl Qwen3_5Model {
             decode_share,
             disk,
             progress.cell(),
+            disable_vision,
         )
         .await;
         if loaded.is_err() {

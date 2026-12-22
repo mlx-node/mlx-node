@@ -24,8 +24,8 @@ use crate::engine::mtp_decode::{
 };
 use crate::engine::params::{ChatParams, generated_capacity_hint, resolve_enable_thinking};
 use crate::engine::penalties::{
-    ReasoningTracker, ThinkingCut, apply_all_penalties, apply_suppressed_open_token,
-    mask_suppressed_token,
+    ReasoningTracker, ThinkingCut, apply_all_penalties_with_prompt_len,
+    apply_suppressed_open_token, mask_suppressed_token,
 };
 use crate::nn::Embedding;
 use crate::sampling;
@@ -104,6 +104,7 @@ pub fn run_mtp_cycle<S: MtpStepper>(
         last_committed_id,
         embedding,
         token_history,
+        0,
         params,
         rng,
         profiler,
@@ -123,6 +124,7 @@ fn run_mtp_cycle_inner<S: MtpStepper>(
     last_committed_id: u32,
     embedding: &Embedding,
     token_history: &[u32],
+    prompt_len: usize,
     params: &ChatParams,
     rng: &mut impl rand::Rng,
     profiler: &mut crate::decode_profiler::DecodeProfiler,
@@ -636,7 +638,12 @@ fn run_mtp_cycle_inner<S: MtpStepper>(
         for (i, &draft_id) in draft_ids.iter().enumerate() {
             let v_slice = verify_logits.slice(&[0, i as i64, 0], &[1, (i + 1) as i64, vocab])?;
             let v_logits_1d = v_slice.squeeze(Some(&[0, 1]))?;
-            let penalized = apply_all_penalties(v_logits_1d, &hist_extended, params)?;
+            let penalized = apply_all_penalties_with_prompt_len(
+                v_logits_1d,
+                &hist_extended,
+                prompt_len,
+                params,
+            )?;
             targets.push(
                 sampling::sampling_distribution(&penalized, params.sampling_config)?
                     .astype(DType::Float32)?,
@@ -736,7 +743,12 @@ fn run_mtp_cycle_inner<S: MtpStepper>(
                     let v_slice =
                         verify_logits.slice(&[0, i as i64, 0], &[1, (i + 1) as i64, vocab])?;
                     let v_logits_1d = v_slice.squeeze(Some(&[0, 1]))?;
-                    let penalized = apply_all_penalties(v_logits_1d, &hist_extended, params)?;
+                    let penalized = apply_all_penalties_with_prompt_len(
+                        v_logits_1d,
+                        &hist_extended,
+                        prompt_len,
+                        params,
+                    )?;
                     let bonus = sampling::sample(&penalized, params.sampling_config)?;
                     bonus.eval();
                     bonus.item_at_int32(0)? as u32
@@ -1187,6 +1199,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
         prompt_hidden_ids,
         cancel_flag,
     } = args;
+    let prompt_len = hist.len().saturating_sub(generated.len());
     // One closure for every cancel snapshot point below — sync turns poll
     // `cancel_flag` directly; streaming turns pass the same flag, so a
     // single ungated read covers both paths byte-identically.
@@ -1511,7 +1524,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
                 (MxArray::from_int32(&[forced as i32], &[1])?, true)
             } else {
                 profiler.begin("rep_penalty");
-                logits = apply_all_penalties(logits, hist, p)?;
+                logits = apply_all_penalties_with_prompt_len(logits, hist, prompt_len, p)?;
                 logits = apply_suppressed_open_token(logits, tracker)?;
                 profiler.end();
 
@@ -1791,6 +1804,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
             last_id,
             &embedding,
             hist,
+            prompt_len,
             p,
             rng,
             profiler,
@@ -2107,7 +2121,7 @@ pub(crate) trait FlatMtpBackend: MtpBackend {
         profiler.end_prefill();
         let close = self.think_end_for_turn(args.config, args.tokenizer);
         let reasoning_tracker = ReasoningTracker::from_setup(&args.thinking, &close);
-        let logits = apply_all_penalties(logits, history, params)?;
+        let logits = apply_all_penalties_with_prompt_len(logits, history, history.len(), params)?;
         let logits = apply_suppressed_open_token(logits, &reasoning_tracker)?;
         let y = sampling::sample(&logits, params.sampling_config)?;
         y.eval();

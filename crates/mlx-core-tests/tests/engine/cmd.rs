@@ -270,6 +270,12 @@ mod mock_backend_tests {
         speculative_max_new_tokens: Vec<Option<i32>>,
         /// Count the prompt's parts like a family on the shared Jinja render.
         count_prompt_knob: bool,
+        /// Use `apply_chat_template_with_breakpoints` in `render_prompt_counted`
+        /// (like Qwen3.5) and record `set_pending_prefix_breakpoints` before
+        /// `run_multimodal_turn`.
+        emit_breakpoints_knob: bool,
+        pending_breakpoints: Vec<u32>,
+        breakpoints_seen_in_multimodal: Vec<Vec<u32>>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -319,6 +325,9 @@ mod mock_backend_tests {
                 decode_max_new_tokens: Vec::new(),
                 speculative_max_new_tokens: Vec::new(),
                 count_prompt_knob: false,
+                emit_breakpoints_knob: false,
+                pending_breakpoints: Vec::new(),
+                breakpoints_seen_in_multimodal: Vec::new(),
             }
         }
     }
@@ -378,6 +387,15 @@ mod mock_backend_tests {
             Vec<u32>,
             Option<mlx_core::engine::prompt_parts::PendingPromptParts>,
         )> {
+            if self.emit_breakpoints_knob {
+                let (tokens, breakpoints) = tok.apply_chat_template_with_breakpoints(
+                    messages,
+                    true,
+                    config,
+                    preserve_thinking,
+                )?;
+                return Ok((tokens, breakpoints, None));
+            }
             let tokens = self.render_prompt(tok, messages, config, preserve_thinking)?;
             if !self.count_prompt_knob {
                 return Ok((tokens, Vec::new(), None));
@@ -390,6 +408,10 @@ mod mock_backend_tests {
             )?;
             assert_eq!(counted, tokens);
             Ok((tokens, Vec::new(), parts))
+        }
+
+        fn set_pending_prefix_breakpoints(&mut self, _prompt_tokens: u32, breakpoints: &[u32]) {
+            self.pending_breakpoints = breakpoints.to_vec();
         }
 
         fn cached_token_history(&self) -> &[u32] {
@@ -545,6 +567,8 @@ mod mock_backend_tests {
 
         fn run_multimodal_turn(&mut self, _args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
             self.multimodal_calls += 1;
+            self.breakpoints_seen_in_multimodal
+                .push(self.pending_breakpoints.clone());
             Err(Error::from_reason(
                 "mock vision encoder is not loaded for this checkpoint",
             ))
@@ -2949,6 +2973,95 @@ mod mock_backend_tests {
         assert!(
             replayed.starts_with(&expected_ws_h2),
             "Turn 2 completed after whitespace-drift live continuation must be recorded and replayable"
+        );
+    }
+
+    #[test]
+    fn multimodal_turn_forwards_pure_text_bp1_to_set_pending_prefix_breakpoints() {
+        let mut backend = MockBackend::new(vec![]);
+        backend.backend_validated_images_knob = true;
+        backend.emit_breakpoints_knob = true;
+
+        // Large pure-text system prompt (>= 2048 tokens) + user image message.
+        let large_sys = std::iter::repeat_n("hello", 2100)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let user_with_img = ChatMessage {
+            role: "user".to_string(),
+            content: "world".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: Some(vec![Uint8Array::new(vec![1, 2, 3, 4])]),
+            audio: None,
+        };
+        let sys_msg = ChatMessage {
+            role: "system".to_string(),
+            content: large_sys.clone(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        };
+
+        let _ = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: vec![sys_msg, user_with_img],
+            config: ChatConfig::default(),
+            reply,
+        });
+        assert_eq!(backend.multimodal_calls, 1);
+        assert_eq!(backend.breakpoints_seen_in_multimodal.len(), 1);
+        assert_eq!(
+            backend.breakpoints_seen_in_multimodal[0].len(),
+            1,
+            "TurnPath::Multimodal must forward pure-text BP1 to set_pending_prefix_breakpoints: {:?}",
+            backend.breakpoints_seen_in_multimodal[0]
+        );
+        assert!(
+            backend.breakpoints_seen_in_multimodal[0][0] >= 2048,
+            "BP1 must be >= 2048 tokens"
+        );
+
+        // If the system prompt itself contains an image, empty breakpoints are forwarded.
+        let user_plain = ChatMessage {
+            role: "user".to_string(),
+            content: "world".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        };
+        let sys_with_img = ChatMessage {
+            role: "system".to_string(),
+            content: large_sys,
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: Some(vec![Uint8Array::new(vec![9, 8, 7])]),
+            audio: None,
+        };
+        let _ = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: vec![sys_with_img, user_plain],
+            config: ChatConfig::default(),
+            reply,
+        });
+        assert_eq!(backend.multimodal_calls, 2);
+        assert!(
+            backend.breakpoints_seen_in_multimodal[1].is_empty(),
+            "system prompt with media must forward empty breakpoints: {:?}",
+            backend.breakpoints_seen_in_multimodal[1]
         );
     }
 }

@@ -24,7 +24,7 @@ use crate::engine::backend::{
 };
 use crate::engine::params::ChatParams;
 use crate::engine::penalties::{
-    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+    ReasoningTracker, apply_all_penalties_with_prompt_len, apply_suppressed_open_token,
 };
 use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::{Qwen3DecodeStream, Qwen3Tokenizer, TokenizerRef};
@@ -633,20 +633,23 @@ pub fn run_decode_loop<S: DecodeStep>(
                 }
                 profiler.end();
 
-                let (next_token, budget_forced) =
-                    if let Some(forced) = reasoning_tracker.take_forced_token() {
-                        (MxArray::from_int32(&[forced as i32], &[1])?, true)
-                    } else {
-                        profiler.begin("rep_penalty");
-                        logits = apply_all_penalties(logits, token_history, p)?;
-                        logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
-                        profiler.end();
+                let (next_token, budget_forced) = if let Some(forced) =
+                    reasoning_tracker.take_forced_token()
+                {
+                    (MxArray::from_int32(&[forced as i32], &[1])?, true)
+                } else {
+                    profiler.begin("rep_penalty");
+                    let prompt_len = token_history.len().saturating_sub(generated_tokens.len());
+                    logits =
+                        apply_all_penalties_with_prompt_len(logits, token_history, prompt_len, p)?;
+                    logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
+                    profiler.end();
 
-                        profiler.begin("sample");
-                        let t = crate::sampling::sample(&logits, p.sampling_config)?;
-                        profiler.end();
-                        (t, false)
-                    };
+                    profiler.begin("sample");
+                    let t = crate::sampling::sample(&logits, p.sampling_config)?;
+                    profiler.end();
+                    (t, false)
+                };
 
                 // `eval_step` only schedules the sampled token/logit graph for
                 // asynchronous evaluation. Cache materialization is performed by

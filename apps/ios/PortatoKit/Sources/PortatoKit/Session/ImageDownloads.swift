@@ -117,5 +117,8 @@ public final class ImageDownloads {
     }
   }
 
+  /// Clears cached download progress for a part that was deleted on the host.
+  public func forget(_ slug: String) { parts[slug] = nil }
+
   private func cancel(_ id: String) async { _ = try? await channel?.call("DELETE", "/api/downloads/\(id)", nil) }
 }

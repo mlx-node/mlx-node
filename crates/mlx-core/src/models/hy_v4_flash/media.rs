@@ -966,7 +966,7 @@ impl Inner {
         use crate::engine::decode::{DecodeLoopArgs, TurnStreaming, run_decode_loop};
         use crate::engine::finalize::compute_performance_metrics;
         use crate::engine::params::generated_capacity_hint;
-        use crate::engine::penalties::{ReasoningTracker, apply_all_penalties};
+        use crate::engine::penalties::{ReasoningTracker, apply_all_penalties_with_prompt_len};
         use crate::stream::Stream;
         use std::time::Instant;
 
@@ -1026,7 +1026,12 @@ impl Inner {
             let last_logits = self.prefill(&prefill_tokens, generation_stream)?;
             profiler.end_prefill();
 
-            let last_logits = apply_all_penalties(last_logits, &token_history, p)?;
+            let last_logits = apply_all_penalties_with_prompt_len(
+                last_logits,
+                &token_history,
+                token_history.len(),
+                p,
+            )?;
             let y = crate::sampling::sample(&last_logits, p.sampling_config)?;
             y.eval();
             if let Some(progress) = progress {

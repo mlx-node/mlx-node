@@ -66,11 +66,12 @@ const SAME_SHAPE_PIXELS = 1024 * 1024;
  */
 export function estimateMs(
   timing: ImageTiming | null | undefined,
-  run: { task: ImageTask; speed: ImageSpeed; size: ImageSize | null; sources: number },
+  run: { task: ImageTask; speed: ImageSpeed; size: ImageSize | null; sources: number; rewrite?: boolean },
 ): number | null {
   if (timing === null || timing === undefined) return null;
   const pixels = run.size === null ? SAME_SHAPE_PIXELS : run.size.width * run.size.height;
   const megapixels = pixels / 1_000_000;
   const amount = run.task === 'edit' ? (megapixels + Math.max(1, run.sources)) / 2 : megapixels;
-  return timing.fixedMs + IMAGE_STEPS[run.task][run.speed] * amount * timing.msPerMegapixelStep;
+  const rewriteMs = run.rewrite === true ? (timing.rewriteMs ?? 0) : 0;
+  return timing.fixedMs + IMAGE_STEPS[run.task][run.speed] * amount * timing.msPerMegapixelStep + rewriteMs;
 }

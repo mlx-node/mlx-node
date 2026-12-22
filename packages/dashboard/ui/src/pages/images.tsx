@@ -200,7 +200,8 @@ function Pictures({ state, downloads }: { state: ImagesState; downloads: PartDow
 
   const downloading = downloadPercent(state, downloads);
   const running = state.jobs.find((job) => job.status !== 'waiting') ?? null;
-  const shared = { state, downloads, onRun };
+  const openModels = (): void => setDrawer(true);
+  const shared = { state, downloads, onRun, onModels: openModels };
   const drawerView = <ModelsDrawer open={drawer} onOpenChange={setDrawer} state={state} downloads={downloads} />;
 
   if (shown !== null) {
@@ -212,37 +213,40 @@ function Pictures({ state, downloads }: { state: ImagesState; downloads: PartDow
     const stoppable = run ?? (record === null ? null : inFamily);
     const stops = stoppable === null ? null : { job: stoppable, back: boxOnScreen(stoppable, record) };
     return (
-      <PictureView
-        state={state}
-        shown={shown}
-        versions={familyId === null ? [] : familyVersions(state.images, familyId)}
-        jobs={jobs}
-        held={held.filter((item) => ids.has(item.afterJobId))}
-        onPick={(target) => go(target, true)}
-        onBack={() => go(null)}
-        onVary={vary}
-        onAgain={() => {
-          void drawAgain().then((jobId) => {
-            if (jobId !== null) openRun(jobId);
-          });
-        }}
-        onRun={openRun}
-        composer={
-          <ImageComposer
-            {...shared}
-            draftKey={record !== null ? record.familyId : run !== null ? runDraft(run.id) : NEW_DRAFT}
-            openId={record?.id ?? null}
-            openSeed={record?.seed ?? null}
-            follows={run}
-            stops={stops}
-            failure={
-              record === null
-                ? null
-                : (state.failures.find((failure) => failure.job.familyId === record.familyId) ?? null)
-            }
-          />
-        }
-      />
+      <>
+        <PictureView
+          state={state}
+          shown={shown}
+          versions={familyId === null ? [] : familyVersions(state.images, familyId)}
+          jobs={jobs}
+          held={held.filter((item) => ids.has(item.afterJobId))}
+          onPick={(target) => go(target, true)}
+          onBack={() => go(null)}
+          onVary={vary}
+          onAgain={() => {
+            void drawAgain().then((jobId) => {
+              if (jobId !== null) openRun(jobId);
+            });
+          }}
+          onRun={openRun}
+          composer={
+            <ImageComposer
+              {...shared}
+              draftKey={record !== null ? record.familyId : run !== null ? runDraft(run.id) : NEW_DRAFT}
+              openId={record?.id ?? null}
+              openSeed={record?.seed ?? null}
+              follows={run}
+              stops={stops}
+              failure={
+                record === null
+                  ? null
+                  : (state.failures.find((failure) => failure.job.familyId === record.familyId) ?? null)
+              }
+            />
+          }
+        />
+        {drawerView}
+      </>
     );
   }
 
@@ -290,7 +294,10 @@ export default function Images(): ReactElement {
   const source = useRemoteSnapshot()?.active.mode ?? '';
   const engine = live === undefined ? source : `${source}:${live.status}:${live.supervisor?.state ?? ''}`;
   const first = state?.jobs[0];
-  const line = first === undefined ? '' : `${first.task}:${first.status === 'waiting' || first.status === 'loading'}`;
+  const line =
+    first === undefined
+      ? ''
+      : `${first.task}:${first.status === 'waiting' || first.status === 'loading' || first.status === 'rewriting'}`;
   const seen = useRef({ engine, line });
   useEffect(() => {
     if (seen.current.engine === engine && seen.current.line === line) return;

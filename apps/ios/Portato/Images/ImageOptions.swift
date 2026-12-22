@@ -4,6 +4,7 @@ import SwiftUI
 /// The shape, the size, the speed and the rest of the next picture. They stay for the ones after it.
 struct ImageOptions: View {
   let session: HostSession
+  var onOpenModels: (() -> Void)?
   @Environment(\.dismiss) private var dismiss
 
   private var images: ImagesStore { session.images }
@@ -15,37 +16,106 @@ struct ImageOptions: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
           group("Shape") {
+            let canAuto = images.isRewritingPrompt
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
               if isEdit {
-                cell("Same", ratio: nil, isPicked: images.choices.editShape == nil) { images.choices.editShape = nil }
+                cell(
+                  "Same", ratio: nil,
+                  isPicked: images.choices.editShape == .same || (!canAuto && images.choices.editShape == .auto)
+                ) {
+                  images.choices.editShape = .same
+                }
+              }
+              if canAuto {
+                cell(
+                  "Auto", ratio: nil, icon: "sparkles", accessibility: "Automatic shape chosen by prompt rewriter",
+                  isPicked: isEdit ? images.choices.editShape == .auto : images.choices.shape == nil
+                ) {
+                  if isEdit { images.choices.editShape = .auto } else { images.choices.shape = nil }
+                }
               }
               ForEach(ImageShape.all) { shape in
-                cell(
-                  shape.id, ratio: shape.ratio.ratio,
-                  isPicked: (isEdit ? images.choices.editShape : images.choices.shape) == shape
-                ) {
-                  if isEdit { images.choices.editShape = shape } else { images.choices.shape = shape }
+                let picked: Bool =
+                  isEdit
+                  ? images.choices.editShape == .fixed(shape)
+                  : (images.choices.shape == shape || (!canAuto && images.choices.shape == nil && shape == .square))
+                cell(shape.id, ratio: shape.ratio.ratio, isPicked: picked) {
+                  if isEdit { images.choices.editShape = .fixed(shape) } else { images.choices.shape = shape }
                 }
               }
             }
           }
-          let size = images.choices.size(images.task)
-          if let size {
+          let isAuto = images.choices.isAutoShape(images.task, promptRewriterReady: images.isPromptRewriterReady)
+          let size = images.choices.size(images.task, promptRewriterReady: images.isPromptRewriterReady)
+          if isAuto || size != nil {
             group("Size") {
               Picker("Size", selection: $images.choices.isLarge) {
                 Text("Standard").tag(false)
                 Text("Large").tag(true)
               }
               .pickerStyle(.segmented)
-              note("\(ImageWords.size(size)) px")
+              if let size {
+                note("\(ImageWords.size(size)) px")
+              } else {
+                note("Target \(images.choices.isLarge ? "2048" : "1024") px · aspect ratio chosen from prompt")
+              }
             }
           }
           group("Speed") {
             Picker("Speed", selection: $images.choices.speed) {
-              ForEach(ImageSpeed.allCases, id: \.self) { Text($0.name).tag($0) }
+              ForEach([ImageSpeed.fine, .fast], id: \.self) { Text($0.name).tag($0) }
             }
             .pickerStyle(.segmented)
             note(speedNote)
+          }
+          group("Prompt") {
+            let isReady = images.isPromptRewriterReady
+            VStack(alignment: .leading, spacing: 0) {
+              Toggle(
+                isOn: Binding(
+                  get: { isReady && images.choices.rewritePrompt },
+                  set: { images.choices.rewritePrompt = $0 }
+                )
+              ) {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text("Rewrite prompt").font(.ui(.subheadline, .medium))
+                  Text(
+                    isReady
+                      ? "Expands your prompt for richer detail."
+                      : (onOpenModels == nil
+                        ? "Download in Picture models"
+                        : "Install a prompt rewriter to expand short prompts.")
+                  )
+                  .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+                }
+              }
+              .tint(Theme.success)
+              .disabled(!isReady)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 10)
+              .frame(minHeight: 44)
+              if !isReady, let onOpenModels {
+                Divider().overlay(Theme.border)
+                Button {
+                  onOpenModels()
+                  dismiss()
+                } label: {
+                  HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle").font(.ui(.subheadline))
+                    Text("Download in Picture models").font(.ui(.subheadline, .medium))
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+                  }
+                  .foregroundStyle(Theme.foreground)
+                  .padding(.horizontal, 12)
+                  .padding(.vertical, 10)
+                  .frame(minHeight: 44)
+                  .contentShape(.rect)
+                }
+                .buttonStyle(.row)
+              }
+            }
+            .card(radius: Theme.panelRadius)
           }
           group("Leave out") {
             TextField(
@@ -65,7 +135,9 @@ struct ImageOptions: View {
                 ChoiceRow(title: "New each time", isPicked: images.choices.seed == nil) { images.choices.seed = nil }
                 Divider().overlay(Theme.border)
                 ChoiceRow(
-                  title: "Keep \(String(seed))", detail: "The same words make the same picture.",
+                  title: "Keep \(String(seed))",
+                  detail: images.isRewritingPrompt
+                    ? "Keeps the same noise seed." : "The same words make the same picture.",
                   isPicked: images.choices.seed != nil
                 ) { images.choices.seed = seed }
               }
@@ -89,12 +161,13 @@ struct ImageOptions: View {
     .presentationDragIndicator(.visible)
     .sensoryFeedback(.selection, trigger: images.choices.shape)
     .sensoryFeedback(.selection, trigger: images.choices.editShape)
+    .sensoryFeedback(.selection, trigger: images.choices.rewritePrompt)
     .sensoryFeedback(.selection, trigger: images.choices.seed)
   }
 
   private var speedNote: String {
     let choices = images.choices, steps = images.task.steps(choices.speed)
-    let what = choices.speed == .fast ? "Good for most pictures." : "For small text and detail."
+    let what = choices.speed == .fast ? "Faster drafts." : "Recommended for quality and detail."
     let time = images.estimateMs.map { " About \(ImageWords.time(ms: $0)) on \(session.host.name)." } ?? ""
     return "\(steps) steps. \(what)\(time)"
   }
@@ -110,7 +183,10 @@ struct ImageOptions: View {
     }
   }
 
-  private func cell(_ name: String, ratio: Double?, isPicked: Bool, pick: @escaping () -> Void) -> some View {
+  private func cell(
+    _ name: String, ratio: Double?, icon: String = "photo", accessibility: String? = nil, isPicked: Bool,
+    pick: @escaping () -> Void
+  ) -> some View {
     Button(action: pick) {
       VStack(spacing: 6) {
         Group {
@@ -118,7 +194,7 @@ struct ImageOptions: View {
             RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(lineWidth: 1.5)
               .aspectRatio(ratio, contentMode: .fit)
           } else {
-            Image(systemName: "photo").font(.ui(.body))
+            Image(systemName: icon).font(.ui(.body))
           }
         }
         .frame(width: 24, height: 24)
@@ -134,7 +210,7 @@ struct ImageOptions: View {
       .contentShape(.rect)
     }
     .buttonStyle(.row)
-    .accessibilityLabel(ratio == nil ? "Same shape as the picture" : "Shape \(name)")
+    .accessibilityLabel(accessibility ?? (ratio == nil ? "Same shape as the picture" : "Shape \(name)"))
     .accessibilityAddTraits(isPicked ? .isSelected : [])
   }
 }

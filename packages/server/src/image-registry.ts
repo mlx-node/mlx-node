@@ -1,7 +1,15 @@
-import type { QwenImageEditOptions, QwenImageGenerateOptions, QwenImageResult, QwenImageStep } from '@mlx-node/image';
+import type {
+  QwenImageEditOptions,
+  QwenImageGenerateOptions,
+  QwenImageResult,
+  QwenImageStep,
+  RewritePromptOptions,
+  RewritePromptResult,
+} from '@mlx-node/image';
 import { IMAGE_MODEL_NAMES, type ImageModelName, type ImageSpeed, type ImageTask } from '@mlx-node/image/catalog';
 
 import type { PublicModelEntry } from './handler.js';
+import { resolveClearCache } from './idle-sweeper.js';
 
 /** A run's progress and stop signal, as `@mlx-node/image` takes them. */
 export interface ImageRunControl {
@@ -17,6 +25,25 @@ export interface ImagePipeline {
   dispose(): Promise<void>;
   isModelThreadHealthy?(): boolean;
   modelThreadPanicReason?(): string | null;
+}
+
+/** One loaded prompt rewriter (`PE-T2I` for `create` or `PE-I2I` for `edit`). */
+export interface ImagePromptRewriter {
+  readonly task: ImageTask;
+  rewrite(options: RewritePromptOptions): Promise<RewritePromptResult>;
+  dispose(): Promise<void>;
+}
+
+export interface ResidentPromptRewriter {
+  model: ImageModelName;
+  task: ImageTask;
+  rewriter: ImagePromptRewriter;
+  /** Whether the host has enough memory to keep this rewriter resident alongside the diffusion pipeline. */
+  coResident: boolean;
+  /** On-disk weights path when loaded from a discovered model entry. */
+  path?: string;
+  /** On-disk vision projector path when loaded for an edit GGUF entry. */
+  mmprojPath?: string;
 }
 
 export interface ResidentImageModel {
@@ -62,14 +89,18 @@ export const imageModelEntry = (
   capabilities: { tasks: [...tasks] },
 });
 
-/** At most one pipeline, and one line of runs for it. A pipeline changes only in the coordinator's writer slot. */
+/** At most one pipeline, one prompt rewriter, and one line of runs for them. State changes only in the coordinator's writer slot. */
 export class ImageRegistry {
   private current: ResidentImageModel | null = null;
+  private currentPromptRewriter: ResidentPromptRewriter | null = null;
   private tail: Promise<void> = Promise.resolve();
   private entered = 0;
 
   get resident(): ResidentImageModel | null {
     return this.current;
+  }
+  get promptRewriter(): ResidentPromptRewriter | null {
+    return this.currentPromptRewriter;
   }
   get pending(): number {
     return this.entered;
@@ -95,10 +126,46 @@ export class ImageRegistry {
     if (this.current !== null) throw new Error('An image model is already loaded');
     this.current = next;
   }
-  async disposeAll(): Promise<void> {
+  getPromptRewriter(task?: ImageTask): ResidentPromptRewriter | null {
+    if (task === undefined) return this.currentPromptRewriter;
+    return this.currentPromptRewriter?.task === task ? this.currentPromptRewriter : null;
+  }
+  holdsPromptRewriter(name: string, task: ImageTask): boolean {
+    return this.currentPromptRewriter?.model === name && this.currentPromptRewriter.task === task;
+  }
+  setPromptRewriter(next: ResidentPromptRewriter): void {
+    if (this.currentPromptRewriter !== null) throw new Error('A prompt rewriter is already loaded');
+    this.currentPromptRewriter = next;
+  }
+  async disposePipeline(): Promise<void> {
     const gone = this.current;
     this.current = null;
-    await gone?.pipeline.dispose();
+    if (gone === null) return;
+    await gone.pipeline.dispose();
+  }
+  async disposePromptRewriter(): Promise<void> {
+    const gone = this.currentPromptRewriter;
+    this.currentPromptRewriter = null;
+    if (gone === null) return;
+    try {
+      await gone.rewriter.dispose();
+    } finally {
+      resolveClearCache()();
+    }
+  }
+  async disposeAll(): Promise<void> {
+    let firstError: unknown;
+    try {
+      await this.disposePipeline();
+    } catch (error) {
+      firstError = error;
+    }
+    try {
+      await this.disposePromptRewriter();
+    } catch (error) {
+      firstError ??= error;
+    }
+    if (firstError !== undefined) throw firstError;
   }
 
   /** Take a place in the line; throws when the line is full. `turn` resolves when the runs before it have left. */

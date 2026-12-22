@@ -3600,4 +3600,201 @@ pub(super) mod tests {
             );
         }
     }
+
+    #[test]
+    fn speculative_preemption_replay_preserves_initial_prompt_tokens_for_penalties() {
+        use mlx_core::engine::penalties::apply_all_penalties_with_prompt_len;
+        use mlx_core::engine::scheduler::{PreemptionMode, TurnStatus, install_preemption_replay};
+
+        let prompt = vec![0, 1, 2, 3, 4, 5, 6];
+        let original_prompt_len = prompt.len();
+
+        let configure_penalties = |turn: &mut TurnState<ScheduledTurn<_>>| {
+            turn.payload.params.max_new_tokens = 12;
+            turn.payload
+                .params
+                .sampling_config
+                .as_mut()
+                .unwrap()
+                .temperature = Some(0.0);
+            turn.payload.params.presence_penalty = 2.0;
+            turn.payload.params.frequency_penalty = 1.5;
+            turn.payload.params.repetition_penalty = 1.0;
+        };
+
+        for speculate in [false, true] {
+            // 1. Baseline uninterrupted turn.
+            let baseline_tokens = {
+                let mut inner = seeded_tiny_paged_inner_with_draft(1729).unwrap();
+                let mut scheduler = Scheduler::<_, (), ()>::new(1, 16).unwrap();
+                let mut turn = request(
+                    &mut inner,
+                    51,
+                    prompt.clone(),
+                    speculate,
+                    Arc::new(AtomicBool::new(false)),
+                );
+                configure_penalties(&mut turn);
+                assert_eq!(turn.initial_prompt_tokens, original_prompt_len);
+                scheduler.enqueue_turn(turn).unwrap();
+
+                let mut generated = None;
+                for _ in 0..64 {
+                    if let SchedulerAction::Stepped { completed, .. } = scheduler
+                        .drive_once(&mut HybridStepExecutor::new(&mut inner))
+                        .unwrap()
+                        && let Some(done) = completed.into_iter().next()
+                    {
+                        assert!(
+                            done.payload.failure.is_none(),
+                            "baseline failed: {:?}",
+                            done.payload.failure
+                        );
+                        generated = Some(done.payload.generated_tokens);
+                        break;
+                    }
+                }
+                generated.expect("baseline turn must complete")
+            };
+            assert!(
+                baseline_tokens.len() >= 4,
+                "baseline must generate enough tokens to exercise mid-decode preemption"
+            );
+
+            // 2. Same turn preempted mid-decode after generating >= 2 tokens so
+            //    `install_preemption_replay` advances `turn.prompt_tokens` past
+            //    earlier generated tokens.
+            let mut inner = seeded_tiny_paged_inner_with_draft(1729).unwrap();
+            let mut scheduler = Scheduler::<_, (), ()>::new(1, 16).unwrap();
+            let mut turn = request(
+                &mut inner,
+                51,
+                prompt.clone(),
+                speculate,
+                Arc::new(AtomicBool::new(false)),
+            );
+            configure_penalties(&mut turn);
+            scheduler.enqueue_turn(turn).unwrap();
+
+            let mut preempted_once = false;
+            let mut resumed_tokens = None;
+            for _ in 0..128 {
+                if !preempted_once
+                    && scheduler
+                        .running_turn_mut(51)
+                        .is_some_and(|t| t.num_tokens as usize >= original_prompt_len + 2)
+                {
+                    let mut victim = scheduler.preempt_running(51).expect("preempt running turn");
+                    inner
+                        .preempt_scheduled_cache_with_prompt(
+                            51,
+                            original_prompt_len as u32,
+                            victim.payload.params.cache_salt,
+                            PreemptionMode::Recompute,
+                        )
+                        .unwrap();
+                    inner.release_scheduled_speculation(51);
+
+                    let replay = install_preemption_replay(&mut victim, &prompt, 16)
+                        .expect("install decode preemption replay");
+                    assert!(replay.suppress_sample);
+                    assert!(
+                        victim.prompt_tokens as usize > original_prompt_len,
+                        "decode preemption replay must advance turn.prompt_tokens ({}) past original prompt ({original_prompt_len})",
+                        victim.prompt_tokens
+                    );
+                    assert_eq!(
+                        victim.initial_prompt_tokens, original_prompt_len,
+                        "turn.initial_prompt_tokens must stay at original prompt length after preemption replay"
+                    );
+
+                    // Direct penalty check: the first generated token sits at index
+                    // `original_prompt_len < victim.prompt_tokens`, so using
+                    // `victim.initial_prompt_tokens` must still penalize it, whereas
+                    // the mutated `victim.prompt_tokens` would drop it.
+                    let earlier_gen = victim.token_history[original_prompt_len] as usize;
+                    const VOCAB: usize = 64;
+                    assert!(earlier_gen < VOCAB);
+                    let raw_logits =
+                        MxArray::from_float32(&[10.0f32; VOCAB], &[1, VOCAB as i64]).unwrap();
+                    let with_initial = apply_all_penalties_with_prompt_len(
+                        raw_logits.clone(),
+                        &victim.token_history,
+                        victim.initial_prompt_tokens,
+                        &victim.payload.params,
+                    )
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                    let with_mutated = apply_all_penalties_with_prompt_len(
+                        raw_logits,
+                        &victim.token_history,
+                        victim.prompt_tokens as usize,
+                        &victim.payload.params,
+                    )
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                    assert!(
+                        with_initial[earlier_gen] < 10.0,
+                        "earlier generated token {earlier_gen} must remain penalized via initial_prompt_tokens (got {})",
+                        with_initial[earlier_gen]
+                    );
+                    if victim.token_history[victim.prompt_tokens as usize..]
+                        .iter()
+                        .all(|&tok| tok as usize != earlier_gen)
+                    {
+                        assert_eq!(
+                            with_mutated[earlier_gen], 10.0,
+                            "mutated turn.prompt_tokens would have excluded earlier generated token {earlier_gen}"
+                        );
+                    }
+
+                    // Re-prepare cache for replay and resume the turn.
+                    let prefix = match inner
+                        .prepare_scheduled_prefix(51, &replay.tokens, &[], false, 0, 16)
+                        .unwrap()
+                    {
+                        ScheduledPrefixAdmission::Ready(prefix) => prefix,
+                        _ => unreachable!(),
+                    };
+                    if let Some(adapter) = inner.paged_adapter_mut() {
+                        let booked = adapter.current_token_count_for(51).unwrap_or(0);
+                        adapter
+                            .reserve_rows_for(
+                                51,
+                                (replay.tokens.len() as u32).saturating_sub(booked),
+                            )
+                            .unwrap();
+                    }
+                    victim.payload.prefix = prefix;
+                    victim.payload.preemption_replay = Some(replay);
+                    victim.status = TurnStatus::Waiting;
+                    scheduler.enqueue_turn(victim).unwrap();
+                    preempted_once = true;
+                }
+
+                if let SchedulerAction::Stepped { completed, .. } = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut inner))
+                    .unwrap()
+                    && let Some(done) = completed.into_iter().next()
+                {
+                    assert!(
+                        done.payload.failure.is_none(),
+                        "preempted turn failed: {:?}",
+                        done.payload.failure
+                    );
+                    resumed_tokens = Some(done.payload.generated_tokens);
+                    break;
+                }
+            }
+
+            assert!(preempted_once, "turn must have been preempted mid-decode");
+            let resumed_tokens = resumed_tokens.expect("preempted turn must complete");
+            assert_eq!(
+                resumed_tokens, baseline_tokens,
+                "post-preemption generation (speculate={speculate}) must match uninterrupted turn when presence/frequency penalties are active"
+            );
+        }
+    }
 }

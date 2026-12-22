@@ -79,7 +79,7 @@ private struct ImageTileView: View {
         }
       }
     case .run(let job):
-      button(job.id, "Drawing: \(ImageWords.title(job.prompt))") {
+      button(job.id, "\(ImageWords.status(job)): \(ImageWords.title(job.prompt))") {
         DrawingView(session: session, job: job, baseId: job.parentId)
       } label: {
         RunPill(images: images, job: job, isShort: true)

@@ -29,8 +29,8 @@ use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::paged_turn::FinishPagedTurnArgs;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
 use crate::engine::penalties::{
-    CutTargets, ReasoningTracker, ThinkingCut, apply_all_penalties, apply_suppressed_open_token,
-    mask_suppressed_token,
+    CutTargets, ReasoningTracker, ThinkingCut, apply_all_penalties_with_prompt_len,
+    apply_suppressed_open_token, mask_suppressed_token,
 };
 use crate::engine::plan::SpeculativeDraftWidth;
 use crate::engine::spec_paged::SpecTurnEpilogue;
@@ -46,6 +46,7 @@ fn penalized_greedy_accept(
     logits: &MxArray,
     drafts: &[i32],
     history: &[u32],
+    prompt_len: usize,
     params: &ChatParams,
     forced: Option<&CutTargets>,
 ) -> Result<(usize, u32)> {
@@ -56,7 +57,10 @@ fn penalized_greedy_accept(
         let row = logits
             .slice(&[0, i as i64, 0], &[1, i as i64 + 1, vocab])?
             .squeeze(Some(&[0, 1]))?;
-        decisions.push(apply_all_penalties(row, &prefix, params)?.argmax(0, None)?);
+        decisions.push(
+            apply_all_penalties_with_prompt_len(row, &prefix, prompt_len, params)?
+                .argmax(0, None)?,
+        );
         if let Some(&draft) = drafts.get(i) {
             prefix.push(draft as u32);
         }
@@ -86,7 +90,7 @@ pub fn penalized_greedy_accept_for_test(
     history: &[u32],
     params: &ChatParams,
 ) -> Result<(usize, u32)> {
-    penalized_greedy_accept(logits, drafts, history, params, None)
+    penalized_greedy_accept(logits, drafts, history, 0, params, None)
 }
 
 /// Budgeted greedy acceptance never reads target rows outside the valid prefix.
@@ -206,6 +210,18 @@ pub fn accept_dspark_proposal(
     rng: &mut dyn rand::Rng,
     cut: Option<&ThinkingCut>,
 ) -> Result<(usize, u32)> {
+    accept_dspark_proposal_with_prompt_len(logits, proposal, hist, 0, p, rng, cut)
+}
+
+pub(crate) fn accept_dspark_proposal_with_prompt_len(
+    logits: &MxArray,
+    proposal: &mut DsparkProposal,
+    hist: &[u32],
+    prompt_len: usize,
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+    cut: Option<&ThinkingCut>,
+) -> Result<(usize, u32)> {
     let draft_len = proposal.draft_len()?;
     if logits.ndim()? != 3
         || logits.shape_at(0)? != 1
@@ -242,7 +258,14 @@ pub fn accept_dspark_proposal(
         // device path (not produced under active penalties) must land first.
         proposal.materialize_draft_ids_only()?;
         let forced = cut_targets(cut, &proposal.draft_ids);
-        penalized_greedy_accept(logits, &proposal.draft_ids, hist, p, forced.as_ref())
+        penalized_greedy_accept(
+            logits,
+            &proposal.draft_ids,
+            hist,
+            prompt_len,
+            p,
+            forced.as_ref(),
+        )
     } else {
         // Sampled path: per-position Leviathan accept + residual
         // resample against the stepper's proposal densities.
@@ -305,7 +328,8 @@ pub fn accept_dspark_proposal(
                 for (i, &draft_id) in proposal.draft_ids.iter().enumerate().take(draft_len) {
                     let v_slice = logits.slice(&[0, i as i64, 0], &[1, (i + 1) as i64, vocab])?;
                     let v_1d = v_slice.squeeze(Some(&[0, 1]))?;
-                    let penalized = apply_all_penalties(v_1d, &hist_extended, p)?;
+                    let penalized =
+                        apply_all_penalties_with_prompt_len(v_1d, &hist_extended, prompt_len, p)?;
                     targets.push(
                         sampling::sampling_distribution(&penalized, p.sampling_config)?
                             .astype(DType::Float32)?,
@@ -360,7 +384,12 @@ pub fn accept_dspark_proposal(
                             let v_slice =
                                 logits.slice(&[0, i as i64, 0], &[1, (i + 1) as i64, vocab])?;
                             let v_1d = v_slice.squeeze(Some(&[0, 1]))?;
-                            let penalized = apply_all_penalties(v_1d, &hist_extended, p)?;
+                            let penalized = apply_all_penalties_with_prompt_len(
+                                v_1d,
+                                &hist_extended,
+                                prompt_len,
+                                p,
+                            )?;
                             sampling::sampling_distribution(&penalized, p.sampling_config)?
                                 .astype(DType::Float32)?
                         }
@@ -1185,13 +1214,14 @@ enum GreedyLaneDecisions {
 /// `[1, 1 + L, vocab]` without forcing evaluation. Supports both unpenalized
 /// and penalized greedy turns (using deterministic prefix `hist + drafts[..i]`).
 #[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 pub(crate) fn submit_greedy_lane(
     logits: &MxArray,
     proposal: &DsparkProposal,
     hist: &[u32],
     p: &ChatParams,
 ) -> Result<GreedyLane> {
-    submit_greedy_lane_impl(logits, proposal, hist, p)
+    submit_greedy_lane_impl(logits, proposal, hist, 0, p)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1202,13 +1232,24 @@ pub fn submit_greedy_lane(
     hist: &[u32],
     p: &ChatParams,
 ) -> Result<GreedyLane> {
-    submit_greedy_lane_impl(logits, proposal, hist, p)
+    submit_greedy_lane_impl(logits, proposal, hist, 0, p)
+}
+
+pub(crate) fn submit_greedy_lane_with_prompt_len(
+    logits: &MxArray,
+    proposal: &DsparkProposal,
+    hist: &[u32],
+    prompt_len: usize,
+    p: &ChatParams,
+) -> Result<GreedyLane> {
+    submit_greedy_lane_impl(logits, proposal, hist, prompt_len, p)
 }
 
 fn submit_greedy_lane_impl(
     logits: &MxArray,
     proposal: &DsparkProposal,
     hist: &[u32],
+    prompt_len: usize,
     p: &ChatParams,
 ) -> Result<GreedyLane> {
     let draft_len = proposal.draft_len()?;
@@ -1246,7 +1287,10 @@ fn submit_greedy_lane_impl(
             let row = logits
                 .slice(&[0, i as i64, 0], &[1, i as i64 + 1, vocab])?
                 .squeeze(Some(&[0, 1]))?;
-            decisions.push(apply_all_penalties(row, &prefix, p)?.argmax(0, None)?);
+            decisions.push(
+                apply_all_penalties_with_prompt_len(row, &prefix, prompt_len, p)?
+                    .argmax(0, None)?,
+            );
             if let Some(&draft) = proposal.draft_ids.get(i) {
                 prefix.push(draft as u32);
             }
@@ -1384,6 +1428,7 @@ pub use dense_sampled_lane_vis::DenseSampledLane;
 /// keys are drawn from `rng` before building the device graph; no GPU sync
 /// occurs until the caller evaluates [`DenseSampledLane::push_eval_arrays`].
 #[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 pub(crate) fn submit_dense_sampled_lane(
     logits: &MxArray,
     proposal: &DsparkProposal,
@@ -1392,7 +1437,7 @@ pub(crate) fn submit_dense_sampled_lane(
     rng: &mut dyn rand::Rng,
     cut: Option<&ThinkingCut>,
 ) -> Result<DenseSampledLane> {
-    submit_dense_sampled_lane_impl(logits, proposal, hist, p, rng, cut)
+    submit_dense_sampled_lane_impl(logits, proposal, hist, 0, p, rng, cut)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1405,13 +1450,26 @@ pub fn submit_dense_sampled_lane(
     rng: &mut dyn rand::Rng,
     cut: Option<&ThinkingCut>,
 ) -> Result<DenseSampledLane> {
-    submit_dense_sampled_lane_impl(logits, proposal, hist, p, rng, cut)
+    submit_dense_sampled_lane_impl(logits, proposal, hist, 0, p, rng, cut)
+}
+
+pub(crate) fn submit_dense_sampled_lane_with_prompt_len(
+    logits: &MxArray,
+    proposal: &DsparkProposal,
+    hist: &[u32],
+    prompt_len: usize,
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+    cut: Option<&ThinkingCut>,
+) -> Result<DenseSampledLane> {
+    submit_dense_sampled_lane_impl(logits, proposal, hist, prompt_len, p, rng, cut)
 }
 
 fn submit_dense_sampled_lane_impl(
     logits: &MxArray,
     proposal: &DsparkProposal,
     hist: &[u32],
+    prompt_len: usize,
     p: &ChatParams,
     rng: &mut dyn rand::Rng,
     cut: Option<&ThinkingCut>,
@@ -1475,7 +1533,7 @@ fn submit_dense_sampled_lane_impl(
         let penalized = if penalties_no_op {
             row
         } else {
-            apply_all_penalties(row, hist, p)?
+            apply_all_penalties_with_prompt_len(row, hist, prompt_len, p)?
         };
         let dist = sampling::sampling_distribution(&penalized, p.sampling_config)?
             .astype(DType::Float32)?;
@@ -1611,7 +1669,7 @@ fn submit_dense_sampled_lane_impl(
         } else {
             let mut hist_extended = hist.to_vec();
             hist_extended.extend(proposal.draft_ids.iter().map(|&d| d as u32));
-            apply_all_penalties(row, &hist_extended, p)?
+            apply_all_penalties_with_prompt_len(row, &hist_extended, prompt_len, p)?
         };
         let dist = sampling::sampling_distribution(&penalized, p.sampling_config)?
             .astype(DType::Float32)?;
@@ -1630,7 +1688,7 @@ fn submit_dense_sampled_lane_impl(
         let penalized = if penalties_no_op {
             row
         } else {
-            apply_all_penalties(row, history, p)?
+            apply_all_penalties_with_prompt_len(row, history, prompt_len, p)?
         };
         sampling::sampling_distribution(&penalized, p.sampling_config)?.astype(DType::Float32)
     };
@@ -2452,6 +2510,8 @@ fn run_dspark_turn_impl<B: DsparkBackend, R: rand::Rng>(
         cancel_flag,
         mut turn_token_observer,
     } = args;
+    // Prompt prefix length for generated-only presence/frequency penalties.
+    let prompt_len = hist.len().saturating_sub(generated.len());
     // One closure for every cancel snapshot point below — sync turns poll
     // `cancel_flag` directly; streaming turns pass the same flag, so a
     // single ungated read covers both paths byte-identically.
@@ -3051,10 +3111,11 @@ fn run_dspark_turn_impl<B: DsparkBackend, R: rand::Rng>(
                             {
                                 accept_device_sampled(&logits, &mut proposal, p, rng)
                             }
-                            Ok(None) => accept_dspark_proposal(
+                            Ok(None) => accept_dspark_proposal_with_prompt_len(
                                 &logits,
                                 &mut proposal,
                                 hist,
+                                prompt_len,
                                 p,
                                 rng,
                                 cut.as_ref(),
@@ -3556,8 +3617,13 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
         };
     profiler.end_prefill();
 
-    let last_logits = match apply_all_penalties(last_logits, &token_history, &p)
-        .and_then(|logits| apply_suppressed_open_token(logits, &reasoning_tracker))
+    let last_logits = match apply_all_penalties_with_prompt_len(
+        last_logits,
+        &token_history,
+        token_history.len(),
+        &p,
+    )
+    .and_then(|logits| apply_suppressed_open_token(logits, &reasoning_tracker))
     {
         Ok(logits) => logits,
         Err(error) => {
@@ -3976,9 +4042,14 @@ fn run_flat_dspark_turn_impl<B: FlatDsparkBackend>(
     };
     profiler.end_prefill();
 
-    let y = match apply_all_penalties(last_logits, &token_history, &params)
-        .and_then(|logits| apply_suppressed_open_token(logits, &reasoning_tracker))
-        .and_then(|logits| sampling::sample(&logits, params.sampling_config))
+    let y = match apply_all_penalties_with_prompt_len(
+        last_logits,
+        &token_history,
+        token_history.len(),
+        &params,
+    )
+    .and_then(|logits| apply_suppressed_open_token(logits, &reasoning_tracker))
+    .and_then(|logits| sampling::sample(&logits, params.sampling_config))
     {
         Ok(token) => token,
         Err(error) => return Err(backend.fail_closed_flat_dspark(error)),

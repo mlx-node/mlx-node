@@ -12,6 +12,8 @@ export interface ImageRecord {
   /** `import` = a picture the user gave; it has no prompt. `variation` = same words as its parent, new seed. */
   kind: 'create' | 'edit' | 'variation' | 'import';
   prompt: string;
+  /** Expanded prompt produced by the prompt rewriter, when enabled; null or absent otherwise. */
+  rewrittenPrompt?: string | null;
   leaveOut: string;
   width: number;
   height: number;
@@ -36,10 +38,16 @@ export interface ImageRunInput {
   sources: ImageSourceInput[];
   /** Absent for an edit = same shape as the last source, about 1 megapixel. */
   size?: { width: number; height: number };
+  /** Let the prompt rewriter choose the aspect ratio (`size: 'auto'`). Only used when `size` is omitted. */
+  autoSize?: boolean;
   speed: ImageSpeed;
   seed?: number;
   /** Optional words for things the picture should leave out. */
   leaveOut?: string;
+  /** Expand short prompts with the prompt rewriter when installed. */
+  rewritePrompt?: boolean;
+  /** Target resolution tier when letting the prompt rewriter choose the aspect ratio. */
+  targetResolution?: 1024 | 2048;
   /** Set by Vary: draw `variationOf`'s request again with a new seed. The other fields are ignored then. */
   variationOf?: string;
 }
@@ -49,13 +57,21 @@ export interface ImageJob {
   id: string;
   task: ImageTask;
   kind: 'create' | 'edit' | 'variation';
-  status: 'waiting' | 'loading' | 'drawing' | 'finishing';
+  status: 'waiting' | 'loading' | 'rewriting' | 'drawing' | 'finishing';
   prompt: string;
+  /** Expanded prompt produced by the prompt rewriter, when enabled; null or absent otherwise. */
+  rewrittenPrompt?: string | null;
   leaveOut: string;
   speed: ImageSpeed;
   seed: number | null;
   width: number;
   height: number;
+  /** True when the prompt rewriter picks the output aspect ratio (`size: 'auto'`). */
+  autoSize?: boolean;
+  /** Explicit prompt rewriter preference requested for this run, when set. */
+  rewritePrompt?: boolean;
+  /** Target resolution tier requested for Auto shape, when set. */
+  targetResolution?: 1024 | 2048;
   /** Ids of saved pictures; given pictures are saved as imports when the run is accepted. */
   sourceIds: string[];
   parentId: string | null;
@@ -92,7 +108,14 @@ export interface ImagePart {
    * hand, and other parts can be in it then too. Null: the files are not there, or not in one folder.
    */
   folder: string | null;
+  /**
+   * Whether this part can be deleted on its own without removing another part's files
+   * (including incomplete parts sharing the same directory).
+   */
+  deletable?: boolean;
   tasks: ImageTask[];
+  /** True for optional enhancements (such as prompt rewriters) not required to run the base model. */
+  optional?: boolean;
 }
 
 export interface ImageModelState {
@@ -101,12 +124,16 @@ export interface ImageModelState {
   ready: boolean; // every file is on disk (from any folder)
   loaded: boolean; // resident in the engine now
   missing: string[]; // slugs of the parts to download
+  /** Whether a usable prompt rewriter for this task is present on disk. */
+  promptRewriterReady?: boolean;
 }
 
 /** Time = fixedMs + steps * megapixels * msPerMegapixelStep. Measured on this Mac's last runs; null before the first. */
 export interface ImageTiming {
   fixedMs: number;
   msPerMegapixelStep: number;
+  /** Rolling median prompt rewrite time for this task, when measured. */
+  rewriteMs?: number;
 }
 
 export interface ImagesState {

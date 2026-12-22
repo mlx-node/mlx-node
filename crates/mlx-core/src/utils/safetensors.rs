@@ -902,9 +902,12 @@ fn check_no_passthrough_alias(
 /// The canonical checkpoint `.safetensors` under `dir`, matching exactly what
 /// the main loader (`crate::engine::persistence::load_all_safetensors`) reads:
 /// a single `weights.safetensors`/`model.safetensors` when present, otherwise
-/// the sorted `model-*-of-*.safetensors` shards. Stray or auxiliary
-/// `.safetensors` files in the directory are deliberately ignored so a sharded
-/// lookup resolves against the same files that produced the sanitized params.
+/// the sorted `model-*-of-*.safetensors` / `model.safetensors-*-of-*.safetensors`
+/// shards, and only if neither exists, canonical shards listed in
+/// `model.safetensors.index.json` (e.g. `model-00001.safetensors`). Stray or
+/// auxiliary `.safetensors` files in the directory are deliberately ignored so
+/// a sharded lookup resolves against the same files that produced the sanitized
+/// params.
 pub(crate) fn checkpoint_safetensors_files(
     dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
@@ -929,7 +932,82 @@ pub(crate) fn checkpoint_safetensors_files(
         }
     }
     shards.sort();
+    if !shards.is_empty() {
+        return Ok(shards);
+    }
+    let index_path = dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let raw = std::fs::read_to_string(&index_path).map_err(|e| {
+            Error::from_reason(format!(
+                "Failed to read safetensors index {}: {e}",
+                index_path.display()
+            ))
+        })?;
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(weight_map) = parsed.get("weight_map").and_then(|v| v.as_object())
+        {
+            let mut shard_names = std::collections::BTreeSet::new();
+            let mut all_canonical = !weight_map.is_empty();
+            for value in weight_map.values() {
+                let Some(name) = value.as_str() else {
+                    all_canonical = false;
+                    break;
+                };
+                if !is_canonical_safetensors_shard_name(name) {
+                    all_canonical = false;
+                    break;
+                }
+                shard_names.insert(name.to_string());
+            }
+            if all_canonical && !shard_names.is_empty() {
+                let mut indexed_shards = Vec::with_capacity(shard_names.len());
+                for name in shard_names {
+                    let shard_path = dir.join(&name);
+                    if !shard_path.is_file() {
+                        return Err(Error::from_reason(format!(
+                            "Safetensors index {} references missing shard {}",
+                            index_path.display(),
+                            shard_path.display()
+                        )));
+                    }
+                    indexed_shards.push(shard_path);
+                }
+                return Ok(indexed_shards);
+            }
+        }
+    }
     Ok(shards)
+}
+
+/// Canonical language-model safetensors shard filenames accepted from
+/// `model.safetensors.index.json` (no path separators, no sidecar-only names
+/// like `vision.safetensors`).
+fn is_canonical_safetensors_shard_name(name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "model.safetensors" || lower == "weights.safetensors" {
+        return true;
+    }
+    let Some(stem) = lower.strip_suffix(".safetensors") else {
+        return false;
+    };
+    let rest = if let Some(r) = stem.strip_prefix("model-") {
+        r
+    } else if let Some(r) = stem.strip_prefix("model.safetensors-") {
+        r
+    } else {
+        return false;
+    };
+    if let Some((idx, total)) = rest.split_once("-of-") {
+        !idx.is_empty()
+            && !total.is_empty()
+            && idx.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    }
 }
 
 pub(crate) fn load_bf16_tensor_sharded(

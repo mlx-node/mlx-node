@@ -10,9 +10,12 @@ import { mutate } from '../../lib/api';
 import { fill } from '../../lib/chat-strings';
 import { errMessage } from '../../lib/errors';
 import {
+  isPartPaused,
+  optionalParts,
   partsOf,
   partsProgress,
   pausePartDownloads,
+  requiredParts,
   sizeOf,
   startPartDownloads,
   type PartDownloads,
@@ -44,14 +47,35 @@ interface DeletePlan {
 
 /** A model goes with all of its own parts, and with the shared ones when the other model has nothing here. */
 function deletePlan(state: ImagesState, task: ImageTask, unified: boolean): DeletePlan {
+  const required = requiredParts(state);
   const otherHasOwn =
-    !unified && state.parts.some((part) => part.present && part.tasks.length === 1 && part.tasks[0] === other(task));
+    !unified && required.some((part) => part.present && part.tasks.length === 1 && part.tasks[0] === other(task));
   const goes = (part: ImagePart): boolean =>
-    unified || (part.tasks.includes(task) && (part.tasks.length === 1 || !otherHasOwn));
+    !part.optional && (unified || (part.tasks.includes(task) && (part.tasks.length === 1 || !otherHasOwn)));
   const folders = new Set<string>();
-  for (const part of state.parts) if (part.present && part.folder !== null && goes(part)) folders.add(part.folder);
+  for (const part of required) if (part.present && part.folder !== null && goes(part)) folders.add(part.folder);
   const parts = state.parts.filter((part) => part.present && part.folder !== null && folders.has(part.folder));
   return { task, folders: [...folders], parts, extra: parts.filter((part) => !goes(part)) };
+}
+
+type ConfirmDelete =
+  | { kind: 'model'; plan: DeletePlan }
+  | { kind: 'part'; label: string; folders: string[]; parts: ImagePart[]; extra: ImagePart[] };
+
+/** Whether an optional part's folder can be deleted safely without removing another part's files. */
+export function canDeleteOptionalPart(state: ImagesState, part: ImagePart): boolean {
+  if (!part.present || part.folder === null || part.deletable === false) return false;
+  return !state.parts.some((item) => item.present && item.slug !== part.slug && item.folder === part.folder);
+}
+
+function partDeletePlan(state: ImagesState, part: ImagePart): Extract<ConfirmDelete, { kind: 'part' }> {
+  if (!canDeleteOptionalPart(state, part) || part.folder === null) {
+    return { kind: 'part', label: part.label, folders: [], parts: [], extra: [] };
+  }
+  const folders = [part.folder];
+  const parts = state.parts.filter((item) => item.present && item.folder === part.folder);
+  const extra = parts.filter((item) => item.slug !== part.slug);
+  return { kind: 'part', label: part.label, folders, parts, extra };
 }
 
 function ModelCard({
@@ -76,8 +100,9 @@ function ModelCard({
     ? [...new Set([...state.models.create.missing, ...state.models.edit.missing])]
     : model.missing;
   const plan = deletePlan(state, task, unified);
-  const parts = unified ? state.parts : partsOf(state, task);
+  const parts = unified ? requiredParts(state) : partsOf(state, task);
   const progress = partsProgress(parts, downloads);
+  const cardPaused = downloads.paused || parts.some((part) => isPartPaused(downloads, part.slug));
   const missing = sizeOf(parts.filter((part) => !part.present));
   const own = unified
     ? parts.some((part) => part.present)
@@ -141,13 +166,18 @@ function ModelCard({
       {license === null ? null : <LicenseNotice license={license} variant="compact" />}
       <div className={styles.actions}>
         {progress.active ? (
-          <Button type="button" variant="secondary" size="sm" onClick={() => void pausePartDownloads()}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => void pausePartDownloads(parts.map((part) => part.slug))}
+          >
             {IMAGES.notice.pause}
           </Button>
         ) : ready ? null : (
           <Button type="button" size="sm" onClick={() => void startPartDownloads(missingSlugs)}>
             <Download size={14} strokeWidth={1.75} aria-hidden="true" />
-            {downloads.paused ? IMAGES.notice.resume : fill(IMAGES.setup.download, { size: bytesText(missing) })}
+            {cardPaused ? IMAGES.notice.resume : fill(IMAGES.setup.download, { size: bytesText(missing) })}
           </Button>
         )}
         {loaded ? (
@@ -172,6 +202,98 @@ function ModelCard({
   );
 }
 
+/** Optional prompt rewriters (PE-T2I / PE-I2I) that expand short prompts before drawing. */
+export function RewritersCard({
+  state,
+  parts,
+  downloads,
+  onDeletePart,
+}: {
+  state: ImagesState;
+  parts: readonly ImagePart[];
+  downloads: PartDownloads;
+  onDeletePart: (part: ImagePart, button: HTMLButtonElement) => void;
+}): ReactElement {
+  const busy = state.jobs.length > 0;
+  return (
+    <section className={styles.card} aria-label={W.rewritersTitle}>
+      <div className={styles.head}>
+        <div className={styles.names}>
+          <h3 className={styles.name}>{W.rewritersTitle}</h3>
+          <p className={styles.task}>{W.rewritersDescription}</p>
+        </div>
+      </div>
+      <ul className={styles.rewriters} aria-label={W.rewritersTitle}>
+        {parts.map((part) => {
+          const progress = partsProgress([part], downloads);
+          const partPaused = isPartPaused(downloads, part.slug);
+          const note = fill(IMAGES.setup.progress, {
+            done: bytesText(progress.received, progress.total),
+            total: bytesText(progress.total),
+          });
+          const taskText = part.tasks.includes('edit') ? W.rewriterTaskEdit : W.rewriterTaskCreate;
+          const deletable = canDeleteOptionalPart(state, part);
+          return (
+            <li key={part.slug} className={styles.rewriter}>
+              <div className={styles.head}>
+                <div className={styles.names}>
+                  <span className={styles.rewriterName}>{part.label}</span>
+                  <span className={styles.rewriterTask}>{taskText}</span>
+                </div>
+                <div className={styles.rewriterMeta}>
+                  <span className={styles.partSize}>{bytesText(part.sizeBytes)}</span>
+                  <Badge tone="neutral" size="sm">
+                    {part.present ? W.ready : W.missing}
+                  </Badge>
+                </div>
+              </div>
+              {progress.active || (partPaused && progress.received > 0) ? (
+                <PartsBar title={part.label} note={note} value={progress.received} total={progress.total} />
+              ) : null}
+              <div className={styles.actions}>
+                {progress.active ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void pausePartDownloads([part.slug])}
+                  >
+                    {IMAGES.notice.pause}
+                  </Button>
+                ) : part.present ? null : (
+                  <Button type="button" size="sm" onClick={() => void startPartDownloads([part.slug])}>
+                    <Download size={14} strokeWidth={1.75} aria-hidden="true" />
+                    {partPaused
+                      ? IMAGES.notice.resume
+                      : fill(IMAGES.setup.download, { size: bytesText(part.sizeBytes) })}
+                  </Button>
+                )}
+                {part.present && !progress.active ? (
+                  deletable ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className={styles.delete}
+                      disabled={busy}
+                      onClick={(event) => onDeletePart(part, event.currentTarget)}
+                    >
+                      <Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />
+                      {W.delete}
+                    </Button>
+                  ) : (
+                    <span className={styles.rewriterNote}>{W.partSharedFolder}</span>
+                  )
+                ) : null}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 /** The picture model(s): what is here, what is loaded, and how to get, free or delete them. */
 export function ModelsDrawer({
   open,
@@ -184,32 +306,40 @@ export function ModelsDrawer({
   state: ImagesState;
   downloads: PartDownloads;
 }): ReactElement {
-  const [deleting, setDeleting] = useState<DeletePlan | null>(null);
+  const [deleting, setDeleting] = useState<ConfirmDelete | null>(null);
   const unified = state.models.create.name === state.models.edit.name;
+  const rewriters = optionalParts(state);
   // The engine frees an idle model by itself, and no event says so.
   useEffect(() => {
     if (open) reloadImages();
   }, [open]);
   const button = useRef<HTMLButtonElement | null>(null);
   // Kept while the dialog closes.
-  const last = useRef<DeletePlan>({ task: 'create', folders: [], parts: [], extra: [] });
+  const last = useRef<ConfirmDelete>({
+    kind: 'model',
+    plan: { task: 'create', folders: [], parts: [], extra: [] },
+  });
   if (deleting !== null) last.current = deleting;
-  const { task, folders, parts, extra } = last.current;
-  const otherModel = modelTitle(state.models[other(task)].name);
+  const current = last.current;
+  const deleteLabel = current.kind === 'part' ? current.label : modelTitle(state.models[current.plan.task].name);
+  const folders = current.kind === 'part' ? current.folders : current.plan.folders;
+  const parts = current.kind === 'part' ? current.parts : current.plan.parts;
+  const extra = current.kind === 'part' ? current.extra : current.plan.extra;
+  const otherModel =
+    current.kind === 'part'
+      ? modelTitle(state.models.create.name)
+      : modelTitle(state.models[other(current.plan.task)].name);
   const size = bytesText(sizeOf(parts));
-  const keepsShared = !unified && parts.every((part) => part.tasks.length === 1);
+  const keepsShared = current.kind === 'model' && !unified && parts.every((part) => part.tasks.length === 1);
 
   const remove = async (): Promise<void> => {
-    const inUse = unified
-      ? state.models.create.loaded || state.models.edit.loaded
-      : state.models[task].loaded || (extra.length > 0 && state.models[other(task)].loaded);
-    if (inUse) await mutate('POST', '/images/unload');
+    if (folders.length === 0) return;
     try {
-      for (const folder of folders) await mutate('DELETE', `/models/${encodeURIComponent(folder)}`);
+      await mutate('POST', '/images/delete-folders', { folders });
     } finally {
       reloadImages();
     }
-    toast.success(fill(W.deleted, { model: modelTitle(state.models[task].name) }));
+    toast.success(fill(W.deleted, { model: deleteLabel }));
   };
 
   return (
@@ -225,10 +355,22 @@ export function ModelsDrawer({
               downloads={downloads}
               onDelete={(which, node) => {
                 button.current = node;
-                setDeleting(which);
+                setDeleting({ kind: 'model', plan: which });
               }}
             />
           ))}
+          {rewriters.length > 0 ? (
+            <RewritersCard
+              state={state}
+              parts={rewriters}
+              downloads={downloads}
+              onDeletePart={(part, node) => {
+                if (!canDeleteOptionalPart(state, part)) return;
+                button.current = node;
+                setDeleting(partDeletePlan(state, part));
+              }}
+            />
+          ) : null}
           {downloads.error === null ? null : (
             <p className={styles.error} role="status">
               {fill(IMAGES.notice.downloadFailed, { message: downloads.error })}
@@ -243,7 +385,7 @@ export function ModelsDrawer({
           onOpenChange={(next) => {
             if (!next) setDeleting(null);
           }}
-          title={fill(W.deleteTitle, { model: modelTitle(state.models[task].name) })}
+          title={fill(W.deleteTitle, { model: deleteLabel })}
           description={
             keepsShared && extra.length === 0
               ? fill(W.deleteShared, { size, other: otherModel })
