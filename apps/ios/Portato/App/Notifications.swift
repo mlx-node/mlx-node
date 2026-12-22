@@ -46,9 +46,14 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
 
   func requestToken() { UIApplication.shared.registerForRemoteNotifications() }
 
-  /// The page on the screen has what the notification says. The page of Personal has all of its messages.
+  /// The page on the screen has what the notification says. The thread of Personal has all of its messages, but only the
+  /// link brings a new one.
   private func isShown(_ notice: PushNotice) -> Bool {
-    shown == Subject(host: notice.host, id: notice.isPersonal ? PushNotice.personal : notice.subject)
+    guard notice.isPersonal else { return shown == Subject(host: notice.host, id: notice.subject) }
+    guard shown == Subject(host: notice.host, id: PushNotice.personal), let session = portato()?.session else {
+      return false
+    }
+    return session.link.isOnline || notice.messageId.map { session.personal.message($0) != nil } ?? false
   }
 
   // MARK: One notification
@@ -66,9 +71,10 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
     if notice?.role == .clear { return [] }
     // In the app switcher and on the way out, nobody reads the page.
     guard UIApplication.shared.applicationState == .active else { return [.banner, .list, .sound] }
-    if let notice, isShown(notice) { return [] }
     // Generic words still tell a request by its level.
     let isUrgent = notification.request.content.interruptionLevel == .timeSensitive
+    // The person reads the thread, but a reminder still makes itself heard.
+    if let notice, isShown(notice) { return notice.role == .tell && isUrgent ? .sound : [] }
     // A reminder, a problem and a question of Personal are as urgent as a request.
     let needsPerson = notice.map { $0.role == .request || $0.role == .tell && isUrgent } ?? isUrgent
     return needsPerson ? [.banner, .list, .sound] : .list

@@ -2,6 +2,7 @@
 import { CircleAlert, MessageCircle, PenLine, Pin, Trash2 } from 'lucide-react';
 import { AnimatePresence, motion, useIsPresent, type Variants } from 'motion/react';
 import {
+  Fragment,
   useEffect,
   useId,
   useLayoutEffect,
@@ -12,6 +13,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
+import { Link } from 'react-router-dom';
 
 import { formatClock, formatDayLong } from '../../../lib/format';
 import { splitWhitespace } from '../../../lib/text-scan';
@@ -31,6 +33,8 @@ export interface MemoryNote<K extends string = string> {
   text: string;
   /** The person's own words it comes from; null when it was typed on this page. */
   quote: string | null;
+  /** The address of the place that has the words of the quote. Absent: the quote is plain text. */
+  quoteTo?: string | null;
   by: MemoryAuthor;
   updatedAt: number;
   /** The end of the last day a plan matters. */
@@ -55,6 +59,10 @@ export interface MemoryRowProps<K extends string = string> {
   landing?: boolean;
   /** A new number shows the soft highlight once more. */
   flash?: number;
+  /** It comes with many others, so without motion. */
+  calm?: boolean;
+  /** Takes the place of what the row shows. */
+  instead?: ReactNode;
   /** Characters a note may have. Default 400. */
   maxLength?: number;
   onEditingChange: (editing: boolean) => void;
@@ -84,28 +92,31 @@ const face: Variants = {
 
 /** One note: its text, the words it comes from, who wrote it and when; it turns into its editor in place. */
 export function MemoryRow<K extends string>(props: MemoryRowProps<K>): ReactElement {
-  const { note, editing } = props;
+  const { note, editing, instead = null } = props;
   const still = useStaticMotion();
   const present = useIsPresent();
   const root = useRef<HTMLLIElement>(null);
-  const wasEditing = useRef(editing);
-  const focusNext = useRef<'field' | 'edit' | null>(null);
+  const shows = instead !== null ? 'instead' : editing ? 'field' : 'edit';
+  const showed = useRef(shows);
+  const focusNext = useRef<typeof shows | null>(null);
   /** An editor opened again while the last one still fades starts from the note, not from the dropped words. */
   const [session, setSession] = useState({ editing, n: 0 });
   if (session.editing !== editing) setSession({ editing, n: session.n + (editing ? 1 : 0) });
 
-  // The focus follows the row: into the field, and back to Edit when it closes.
+  // The focus follows the row: into the field, back to Edit when it closes, and to what took its place.
   useLayoutEffect(() => {
-    if (wasEditing.current === editing) return;
-    wasEditing.current = editing;
+    if (showed.current === shows) return;
+    showed.current = shows;
     const active = document.activeElement;
-    if (root.current?.contains(active) === true || active === document.body)
-      focusNext.current = editing ? 'field' : 'edit';
-  }, [editing]);
+    if (root.current?.contains(active) === true || active === document.body) focusNext.current = shows;
+  }, [shows]);
   useEffect(() => {
     const target = focusNext.current;
     if (target === null) return;
-    const nodes = root.current?.querySelectorAll<HTMLElement>(`[data-control="${target}"]`) ?? [];
+    const nodes =
+      root.current?.querySelectorAll<HTMLElement>(
+        target === 'instead' ? '[data-instead] button' : `[data-control="${target}"]`,
+      ) ?? [];
     const node = [...nodes].find((each) => each.closest('[inert]') === null);
     if (node === undefined) return;
     focusNext.current = null;
@@ -121,14 +132,20 @@ export function MemoryRow<K extends string>(props: MemoryRowProps<K>): ReactElem
       inert={!present}
       custom={still}
       variants={presence}
-      initial="hidden"
+      initial={props.calm === true ? false : 'hidden'}
       animate="shown"
       exit="gone"
     >
       <AutoHeight>
         <div className={styles.stack}>
           <AnimatePresence initial={false} custom={still}>
-            {editing ? (
+            {instead !== null ? (
+              <Face key="instead" still={still}>
+                <div className={styles.instead} data-instead="">
+                  {instead}
+                </div>
+              </Face>
+            ) : editing ? (
               <Face key={`edit:${session.n}`} still={still}>
                 <Editor {...props} />
               </Face>
@@ -222,12 +239,16 @@ export function MemoryFace<K extends string>({
     </time>,
   ];
   if (note.expiresAt !== null) facts.push(MEMORY.until(noteDay(note.expiresAt)));
+  // One with the last fact, so it never stands alone on a line.
   if (note.inPrompt)
     facts.push(
-      <span key="prompt" className={styles.inPrompt}>
-        <MessageCircle size={12} strokeWidth={2} aria-hidden="true" />
-        {MEMORY.inPrompt}
-      </span>,
+      <Fragment key="last">
+        {facts.pop()}
+        <span className={styles.inPrompt} title={MEMORY.inPrompt}>
+          <MessageCircle size={12} strokeWidth={2} aria-hidden="true" />
+          <span className={styles.srOnly}>, {MEMORY.inPrompt}</span>
+        </span>
+      </Fragment>,
     );
   return (
     <div className={styles.rowBody}>
@@ -236,9 +257,18 @@ export function MemoryFace<K extends string>({
       </p>
       {note.quote === null || note.quote === '' ? null : (
         <p className={styles.rowQuote}>
-          <q>
-            <Matched text={note.quote} words={words} />
-          </q>
+          {note.quoteTo === undefined || note.quoteTo === null ? (
+            <q>
+              <Matched text={note.quote} words={words} />
+            </q>
+          ) : (
+            <Link className={styles.quoteLink} to={note.quoteTo} title={MEMORY.quoteTip}>
+              <q>
+                <Matched text={note.quote} words={words} />
+              </q>
+              <span className={styles.srOnly}>{`. ${MEMORY.quoteTip}`}</span>
+            </Link>
+          )}
         </p>
       )}
       <p className={styles.rowMeta}>

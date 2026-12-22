@@ -44,6 +44,11 @@
   line-height: inherit;
 }
 
+/* It ends at the edges of the window, which would cut a ring around it. */
+.panel.panel:focus-visible {
+  --focus-outline-offset: -3px;
+}
+
 .instead {
   display: grid;
   min-height: calc(100vh - var(--shell-titlebar-height));

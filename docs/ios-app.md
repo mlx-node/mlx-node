@@ -193,23 +193,36 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   `packages/dashboard/__test__/personal-ios.test.ts` compares the two files: change them together.
 - The row of a call that made a record comes from the first line of its result (`PersonalHead`), as
   `src/chat/personal/result-text.ts` writes it, and never from the words of the model. The newest proposal of a job that
-  waits is a card with the whole plan. An older one is a line.
+  waits is a card with the whole plan. An older one on the page is a line, also from another part.
 - Turn on sends `seen`, the time of the version on the card. When the job changed meanwhile, the computer refuses, and the
-  card shows the new one.
+  card shows the new one. A plan with a value that this app does not know has no Turn on: the card says to update the
+  app.
+- The words of the person and of Personal go through `PlainText.words`, which keeps emoji and special spaces. An address,
+  a folder and a search of a monitor go through `PlainText.visible`, which shows them as codes.
 - A message has `pasted`: the parts that the person did not type. iOS does not say how a text came into the field, so
   `PastedParts` compares each change with the text before it. More than 80 characters at once are pasted, but not a
   dictation that repeats most of the words it replaces. The computer takes notes only from typed words.
-- Clock times are those of the computer. A time in a result has no zone, and the phone shows it as it is. The editor asks
-  the computer for the next three times.
+- Clock times are those of the computer. A time in a result has no zone, and the phone shows it as it is. In another zone,
+  the row of a new reminder also has the moment on the phone's clock. The numbers of a date are of the Gregorian calendar,
+  whatever calendar the phone has.
+- The editor and a proposal ask the computer for the next three times. For a proposal the phone leaves out what it
+  watches: the computer would look at it, and the person did not turn it on yet.
+- A new time turns a job on that ended.
 - Done and Later work without a link. `TellOutbox` keeps 50 answers for a day, the newest one for each message, and "in an
-  hour" counts from the press. They go with the next link. An answer that the computer can never take, because the
-  message is gone, is dropped.
+  hour" counts from the press. They go with the next link or the next state of the computer, and the card shows them
+  until then. An answer that the computer can never take, because the message is gone, is dropped.
 - The copy has the state and the first page of each list, and no transcript. It is closed while the phone is locked and in
-  no backup. The page says from when it is, and Forget deletes it.
+  no backup. Every page says from when it is, the thread says that the conversation comes with the link, and the search
+  in Memory looks at the saved notes. A note that the person deletes leaves the copy at once. Forget deletes the copy and
+  the file of the last export.
+- An answer that comes after a delete, a new start or a change of the search counts for nothing (`round` and `filter` in
+  the stores), so it brings nothing back.
 - A card counts as read after one second on the screen, and not under a sheet or the sidebar.
+- The computer sends no notification of a message to a phone that reads the stream of the live part. So the page ends the
+  stream while Today covers the thread, and the hand feels each new message on the page.
 - `GET /api/personal/state` answers 404 on an older computer, and the page says to update Portato there.
-- What the phone does not have: the settings of Personal, the Activity page, new routines without words, and Delete
-  everything, which the computer refuses to every paired device.
+- What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines without
+  words, and Delete everything, which the computer refuses to every paired device.
 
 ## Files that go to the computer
 
@@ -306,7 +319,8 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
   them without a window, and `TellOutbox.press` opens a connection of its own for at most 20 s. An answer that does not go
   waits for the next link. Several messages of a night have the category `tells` and no buttons.
 - Everything is off until the person turns a switch on. The first switch asks iOS. The line above the message box offers
-  it once, after the first message from this phone. The demo never registers.
+  it once, after the first message from this phone; in Personal it says that the notification shows the words of a message.
+  A reminder says when this phone does not notify, with the button that changes it. The demo never registers.
 - `PushRegistration` has the rules: a new address for each computer, after 7 days, with another token, after a new
   pairing, and when the computer lost it. The computer gets the new address first, and then the old one ends. After the
   service gave no answer, it rests until the app starts or comes back, or until a switch changes.
@@ -316,7 +330,8 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
   `PortatoPush`.
 - While the app is on the screen, the open conversation shows nothing, a request of another one shows a banner with
   sound, and an end goes only to the list. A reminder, a problem or a question of Personal is like a request, and its other
-  messages are like an end.
+  messages are like an end. Personal is open when the end of its thread is on the screen and nothing covers it; a reminder
+  then has its sound and no banner.
 - A tap opens the computer and the page, also over Settings or the pairing sheet. A finished download opens the Engine
   page. A computer that was forgotten meanwhile opens nothing.
 - The app removes a notification when its conversation is open, when the computer says that it no longer waits, when its

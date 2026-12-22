@@ -1,6 +1,6 @@
 // Adapted from the Arc Pro component agent-memory (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
 import { Search } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type ReactElement, type Ref } from 'react';
+import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from 'react';
 
 import { cn } from '../../../lib/cn';
 import { SearchField } from '../../arc/search-field/search-field';
@@ -18,8 +18,8 @@ export interface MemoryToolbarProps<K extends string = string> {
   onViewChange: (view: K | 'all') => void;
   query: string;
   onQueryChange: (query: string) => void;
-  /** The search input, for a page key that focuses it. */
-  searchRef?: Ref<HTMLInputElement>;
+  /** For a page key that focuses the search; on a narrow card it opens the field first. */
+  searchRef?: Ref<Pick<HTMLElement, 'focus'>>;
 }
 
 /**
@@ -30,9 +30,8 @@ export function MemoryToolbar<K extends string>(props: MemoryToolbarProps<K>): R
   const { query, onQueryChange, searchRef } = props;
   const [asked, setAsked] = useState(false);
   const open = asked || query !== '';
-  const input = useRef<HTMLInputElement | null>(null);
-  const toggle = useRef<HTMLButtonElement | null>(null);
-
+  const input = useRef<HTMLInputElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
   const back = useRef(false);
 
   // The field, and the button after Escape, take the focus only once they show.
@@ -46,11 +45,12 @@ export function MemoryToolbar<K extends string>(props: MemoryToolbarProps<K>): R
     toggle.current?.focus({ preventScroll: true });
   }, [open]);
 
-  const setInput = (node: HTMLInputElement | null): void => {
-    input.current = node;
-    if (typeof searchRef === 'function') searchRef(node);
-    else if (searchRef !== undefined && searchRef !== null) searchRef.current = node;
-  };
+  useImperativeHandle(searchRef, () => ({
+    focus: () => {
+      setAsked(true);
+      input.current?.focus();
+    },
+  }));
 
   return (
     <div className={cn(styles.part, styles.toolbar)} data-search={open ? '' : undefined}>
@@ -75,7 +75,7 @@ export function MemoryToolbar<K extends string>(props: MemoryToolbarProps<K>): R
       />
       <CompactField className={styles.search}>
         <SearchField
-          ref={setInput}
+          ref={input}
           label={MEMORY.search}
           placeholder={MEMORY.search}
           value={query}

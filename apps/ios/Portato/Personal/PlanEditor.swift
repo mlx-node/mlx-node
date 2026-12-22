@@ -14,6 +14,8 @@ struct PlanEditor: View {
   let saved: () -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var edit: PlanEdit
+  /// Before the person changed anything.
+  @State private var first: PlanEdit
   @State private var problem: String?
   @State private var isSaving = false
   @State private var failures = 0
@@ -25,16 +27,18 @@ struct PlanEditor: View {
     let edit =
       switch subject {
       case .job(let job): PlanEdit(job.input)
-      case .reminder(let words, _): PlanEdit(reminder: PlainText.oneLine(words))
+      case .reminder(let words, _):
+        PlanEdit(reminder: words.split(whereSeparator: \.isWhitespace).joined(separator: " "))
       }
-    _edit = State(initialValue: edit)
+    (_edit, _first) = (State(initialValue: edit), State(initialValue: edit))
   }
 
   private var store: PersonalStore { session.personal }
-  private var kind: JobKind { if case .job(let job) = subject { job.kind } else { .reminder } }
+  private var job: PersonalJob? { if case .job(let job) = subject { job } else { nil } }
+  private var kind: JobKind { job?.kind ?? .reminder }
 
   private var input: JobInput {
-    guard case .job(let job) = subject else { return JobInput(reminder: edit.cleanTitle, plan: edit.plan) }
+    guard let job else { return JobInput(reminder: edit.cleanTitle, plan: edit.plan) }
     var input = job.input
     (input.title, input.plan) = (edit.cleanTitle, edit.plan)
     return input
@@ -66,9 +70,16 @@ struct PlanEditor: View {
               Text("The time is that of \(session.host.name).").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
             }
           }
-          if edit.gap == nil { NextTimes(input: input, store: store, isOnline: session.link.isOnline) }
+          if edit.gap == nil {
+            NextTimes(
+              input: input, isProposal: job?.state == .draft, store: store, isOnline: session.link.isOnline)
+          }
+          if let job, job.state == .ended {
+            Text("It ended. A new time turns it on again.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          }
           if kind == .reminder {
             Text("It comes while Portato runs on \(session.host.name).").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            SilentLine(session: session)
           }
           if let line = problem ?? edit.gap { ProblemLine(text: line, tone: problem == nil ? .warning : .danger) }
         }
@@ -91,14 +102,14 @@ struct PlanEditor: View {
     .foregroundStyle(Theme.foreground)
     .tint(Theme.foreground)
     .presentationDetents([.medium, .large])
-    .interactiveDismissDisabled(isSaving)
+    // A pull does not lose what the person typed. Cancel does.
+    .interactiveDismissDisabled(isSaving || edit != first)
     .sensoryFeedback(.error, trigger: failures)
     .onChange(of: edit) { problem = nil }
   }
 
   private var title: String {
-    guard case .job(let job) = subject else { return "New reminder" }
-    return "Change \(PersonalWords.name(job.kind).lowercased())"
+    job.map { "Change \(PersonalWords.name($0.kind).lowercased())" } ?? "New reminder"
   }
 
   private func save() {
@@ -141,7 +152,7 @@ struct PlanEditor: View {
       Divider().overlay(Theme.border)
       ClockPicker(title: "Time", minutes: $edit.clock)
     case .year:
-      choice("Month", $edit.month, Array(1...12)) { Calendar.current.standaloneMonthSymbols[$0 - 1] }
+      choice("Month", $edit.month, Array(1...12)) { Calendar.current.gregorian.standaloneMonthSymbols[$0 - 1] }
       Divider().overlay(Theme.border)
       choice("Day", $edit.day, Array(1...31)) { "\($0)" }
       Divider().overlay(Theme.border)
@@ -153,16 +164,9 @@ struct PlanEditor: View {
   private func choice<Value: Hashable>(
     _ title: String, _ value: Binding<Value>, _ all: [Value], _ name: @escaping (Value) -> String
   ) -> some View {
-    HStack(spacing: 12) {
-      Text(title)
-      Spacer(minLength: 0)
+    MenuRow(title: title) {
       Picker(title, selection: value) { ForEach(all, id: \.self) { Text(name($0)).tag($0) } }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .padding(.vertical, -8)
-        .padding(.trailing, -12)
     }
-    .settingsRow()
   }
 
   private var days: some View {

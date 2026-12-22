@@ -229,7 +229,7 @@ async function readPath(
     return refuse(e.folderCheckFailed, name);
   }
   if (found === 'none' || found === 'remote') {
-    if (mode !== 'work') return refuse(long ? e.textTooLong : e.fileChat, name);
+    if (mode !== 'work') return refuse(long ? e.textTooLong : mode === 'personal' ? e.filePersonal : e.fileChat, name);
     return refuse(long ? e.textTooLongWork : found === 'none' ? e.fileNoPath : e.fileRemote, name);
   }
   if (!found.ok) return refuse(e.fileProblems[found.problem], name);

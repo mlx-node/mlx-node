@@ -14,7 +14,7 @@ struct NotSetRow: View {
           Image(systemName: "exclamationmark.triangle").foregroundStyle(Theme.warning).accessibilityHidden(true)
           Text("Nothing was set").font(.ui(.subheadline, .medium))
         }
-        Text("“\(PlainText.cutMiddle(PlainText.oneLine(text), to: 160))”").font(.ui(.footnote))
+        Text("“\(PlainText.cutMiddle(PlainText.wordsLine(text), to: 160))”").font(.ui(.footnote))
           .foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
       }
       FlowLayout(spacing: 8) {

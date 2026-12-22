@@ -5,6 +5,7 @@ import SwiftUI
 struct NotificationOffer: View {
   let push: PushRegistration
   let host: String
+  var text = "Get a notification when Portato needs you or is done?"
   @Environment(\.dynamicTypeSize) private var size
 
   var body: some View {
@@ -25,7 +26,7 @@ struct NotificationOffer: View {
     return layout {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         Image(systemName: "bell").foregroundStyle(Theme.secondary).accessibilityHidden(true)
-        Text("Get a notification when Portato needs you or is done?").fixedSize(horizontal: false, vertical: true)
+        Text(text).fixedSize(horizontal: false, vertical: true)
       }
       .padding(.vertical, 8)
       .padding(.trailing, isTall ? 14 : 0)

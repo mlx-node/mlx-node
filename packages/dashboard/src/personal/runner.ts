@@ -55,7 +55,7 @@ export interface RunnerOptions {
   settings: () => PersonalSettings;
   /** Whether a run may start now, and on which model. `mayUseBattery`: the setting allows it, or the user asked. */
   mayRun: (options: { mayUseBattery: boolean }) => Promise<RunGate>;
-  /** The web rules of Chat, for a run that reads the web; null when no search provider is set. */
+  /** The web rules of Chat; null when no search provider is set. A run has words of its own for the web. */
   webRules: () => string | null;
   /** Personal is paused: routines, monitors and the brief wait. Reminders, tasks and Run now do not. */
   isPaused: () => boolean;
@@ -179,6 +179,12 @@ export class Runner implements RunDataSource {
   /** The user started a turn and the engine has no place for both. */
   giveWay(): void {
     this.stopLive({ by: 'user-first' });
+  }
+
+  /** The user needs the agent that the run is on. Resolves once the run let go of it. */
+  async makeWay(): Promise<void> {
+    this.giveWay();
+    await this.live?.done;
   }
 
   /** The job was deleted, paused or ended: what it has at work stops. */
@@ -468,14 +474,14 @@ export class Runner implements RunDataSource {
 
   private hostInput(live: LiveRun, slot: string, modelId: string): HostRunInput {
     const { run, job } = live;
-    const web = this.options.webRules();
     // A monitor reads the web only when it can; its change is in the data anyway.
-    const reads: JobReads = job === null || (job.reads === 'web' && web === null) ? 'nothing' : job.reads;
+    const hasWeb = this.options.webRules() !== null;
+    const reads: JobReads = job === null || (job.reads === 'web' && !hasWeb) ? 'nothing' : job.reads;
     const limits = run.kind === 'task' ? TASK_LIMITS : RUN_LIMITS;
     return {
       runId: run.id,
       modelId,
-      system: runSystem(reads, reads === 'web' ? web : null, job === null),
+      system: runSystem(reads, job === null),
       prompt: this.promptOf(live, slot, reads),
       addresses: reads === 'web' && job !== null ? addressesOf(job, live.sources) : [],
       web: reads === 'web',
@@ -514,8 +520,8 @@ export class Runner implements RunDataSource {
       task: job === null ? briefTask(settings.brief.wishes) : job.task.trim() || MONITOR_TASK,
       rules: rules.slice(0, RULES_MAX).map((rule) => rule.text),
       answers: job?.answers ?? [],
-      tellWhen: job?.tellWhen ?? '',
-      stopWhen: job?.stopWhen ?? '',
+      tellWhen: job?.tellWhen ?? null,
+      stopWhen: job === null || job.kind === 'task' ? null : job.stopWhen,
       style: settings.style,
       language: languageName(settings.language ?? this.locale()),
       planned: plannedWords(run, plannedAt(slot), clock.zone),
@@ -620,7 +626,7 @@ function failWords(end: HostRunEnd, maxMs: number): string {
   if (end.cut === 'steps' || end.outcome === 'tool-loop') return 'It needed more steps than a run may take.';
   switch (end.outcome) {
     case 'not-started':
-      return 'The agent could not start.';
+      return end.error === 'no-web' ? 'Web search was not ready.' : 'The agent could not start.';
     case 'inference-lost':
       return 'The engine stopped during the run.';
     case 'agent-crashed':
@@ -646,7 +652,7 @@ function addressesOf(job: JobRow, sources: readonly PersonalSource[]): string[] 
 
 function plannedWords(run: PersonalRun, planned: number | null, zone: string): string {
   if (planned !== null) return `Planned for ${momentLabel(planned, zone)}.`;
-  return run.cause === 'change' ? 'It runs now because the app saw a change.' : 'The user started it now.';
+  return run.cause === 'change' ? 'It runs now because of what the app saw.' : 'The user started it now.';
 }
 
 /** "German" for `de`: a model follows the English name best. */

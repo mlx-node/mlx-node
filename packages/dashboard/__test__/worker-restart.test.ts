@@ -206,6 +206,7 @@ describe('a worker that keeps dying', () => {
       prefixCacheRoot: undefined,
       agentHome: join(dir, 'agent'),
       chatAgentHome: join(dir, 'chat-agent'),
+      personalAgentHome: join(dir, 'personal-agent'),
       chatIndexPath: join(dir, 'conversations.json'),
       scratchFolders: join(dir, 'scratch-folders.json'),
     });
@@ -258,6 +259,7 @@ describe('a worker that keeps dying', () => {
       prefixCacheRoot: undefined,
       agentHome: join(dir, 'agent'),
       chatAgentHome: join(dir, 'chat-agent'),
+      personalAgentHome: join(dir, 'personal-agent'),
       chatIndexPath: join(dir, 'conversations.json'),
       scratchFolders: join(dir, 'scratch-folders.json'),
     });

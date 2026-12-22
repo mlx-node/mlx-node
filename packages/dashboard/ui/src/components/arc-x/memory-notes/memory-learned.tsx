@@ -11,7 +11,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { useId, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 
 import { cn } from '../../../lib/cn';
 import { formatClock } from '../../../lib/format';
@@ -105,7 +105,7 @@ export function MemoryLearned(props: MemoryLearnedProps): ReactElement {
       {title === null ? null : (
         <Heading id={`${uid}-title`} className={styles.groupHeading}>
           {title}
-          <span className={styles.groupCount}>{lines.length}</span>
+          {lines.length === 0 ? null : <span className={styles.groupCount}>{lines.length}</span>}
         </Heading>
       )}
       {lines.length === 0 ? <p className={styles.empty}>{MEMORY.learnedNone}</p> : null}
@@ -275,6 +275,11 @@ function LearnedLine({
   const root = useRef<HTMLDivElement>(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
+  // The Undo button goes away with the first news of it, which can come before the answer.
+  useLayoutEffect(() => {
+    if (undone && working && root.current?.contains(document.activeElement) === true)
+      root.current.focus({ preventScroll: true });
+  }, [undone, working]);
   const undo = (): void => {
     if (working || onUndo === undefined) return;
     setWorking(true);

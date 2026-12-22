@@ -2,10 +2,12 @@
 import { SearchX } from 'lucide-react';
 import { AnimatePresence, motion, useIsPresent, type HTMLMotionProps } from 'motion/react';
 import {
+  memo,
   useEffect,
   useEffectEvent,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactElement,
@@ -13,6 +15,7 @@ import {
 } from 'react';
 
 import { cn } from '../../../lib/cn';
+import { formatNumber } from '../../../lib/format';
 import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
 import { motionX } from '../motion/motion';
@@ -20,13 +23,16 @@ import { useStaticMotion } from '../motion/use-static-motion';
 import { Placeholder } from '../placeholder/placeholder';
 import styles from './memory-notes.module.css';
 import { matchesWords, presence, searchWords } from './memory-parts';
-import { MemoryFace, MemoryRow, type MemoryEdit, type MemoryNote } from './memory-row';
+import { MemoryFace, MemoryRow, type MemoryEdit, type MemoryNote, type MemoryRowProps } from './memory-row';
 import { MEMORY, type MemoryKind } from './memory-words';
 
 /** A note to show: a new object each time. */
 export interface MemoryArrival {
   id: string;
-  /** In window coordinates, where a copy of the row starts its flight. Null: the row is scrolled into view instead. */
+  /**
+   * In window coordinates, where a copy of the row starts its flight. Null: something else points to the note, so its
+   * row comes into view and takes the focus.
+   */
   from: { x: number; y: number } | null;
 }
 
@@ -38,12 +44,21 @@ export interface MemoryGroupsProps<K extends string = string> {
   view?: K | 'all';
   /** Notes that hold every word in the text or the quote, from every kind. Default ''. */
   query?: string;
+  /** The caller has searched: `notes` are what it found for `query`, which only marks the words. */
+  isSearched?: boolean;
+  /** Notes of each kind in all, when `notes` holds only the first ones. "Show more" past them calls `onMore`. */
+  totals?: Partial<Readonly<Record<K, number>>>;
+  onMore?: (kind: K) => void;
+  /** Kinds whose next notes are on their way. */
+  loadingMore?: readonly K[];
   /** The notes are on their way. */
   loading?: boolean;
   /** The note just added or asked for; the row lights up once. It may come before the note is in `notes`. */
   arrival?: MemoryArrival | null;
   /** Rows of one kind before "Show more". Default 40. */
   limit?: number;
+  /** What stands in the place of a deleted note that is still in `notes`: a line about it. Null: its row. */
+  instead?: (note: MemoryNote<K>) => ReactNode;
   maxLength?: number;
   /** Of the groups' headings. Default 2. */
   headingLevel?: 2 | 3;
@@ -65,9 +80,66 @@ interface Flight {
 /** The flight's spring looks done a little before this; the row takes over then. */
 const FLIGHT_MS = motionTokens.duration.considered * 1000;
 
+/** Rows that "Show more" adds. */
+const STEP = 100;
+/** More rows than this come and go without motion: each one moves on its own spring. */
+const MOVES = 12;
+
+/** What a row can ask for; the same object for as long as the list is there. */
+interface RowActions {
+  editing: (id: string, isOpen: boolean) => void;
+  save: (id: string, edit: MemoryEdit) => Promise<void>;
+  pin: (id: string, pinned: boolean) => void;
+  remove: (id: string) => void;
+}
+
+interface RowProps extends Omit<MemoryRowProps, 'onEditingChange' | 'onSave' | 'onPin' | 'onDelete'> {
+  actions: RowActions;
+  hasPin: boolean;
+}
+
+function isSameNote(a: MemoryNote, b: MemoryNote): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(b) as Array<keyof MemoryNote>;
+  return keys.length === Object.keys(a).length && keys.every((key) => a[key] === b[key]);
+}
+
+/** A long list draws only the rows that changed. `calm` counts for a row that comes in, so a change of it is none. */
+const Row = memo(
+  function Row({ actions, hasPin, ...props }: RowProps): ReactElement {
+    const { id } = props.note;
+    return (
+      <MemoryRow
+        {...props}
+        onEditingChange={(isOpen) => actions.editing(id, isOpen)}
+        onSave={(edit) => actions.save(id, edit)}
+        onPin={hasPin ? (pinned) => actions.pin(id, pinned) : undefined}
+        onDelete={() => actions.remove(id)}
+      />
+    );
+  },
+  (before, after) =>
+    (Object.keys(after) as Array<keyof RowProps>).every(
+      (key) =>
+        key === 'calm' || (key === 'note' ? isSameNote(before.note, after.note) : Object.is(before[key], after[key])),
+    ),
+);
+
 const rowsIn = (root: HTMLElement): HTMLElement[] => [...root.querySelectorAll<HTMLElement>('[data-note]')];
 /** A row that is leaving stays in the page for a moment. */
 const isStaying = (row: HTMLElement): boolean => row.closest('[inert]') === null;
+
+/** False for a new search and for a change of many rows at once. `ids` are the rows shown now, one id on each line. */
+function useMoves(ids: string, query: string): boolean {
+  const [seen, setSeen] = useState({ ids, query, moves: true });
+  if (seen.ids === ids && seen.query === query) return seen.moves;
+  const before = new Set(seen.ids.split('\n'));
+  const after = new Set(ids.split('\n'));
+  const changed = [...after].filter((id) => !before.has(id)).length + [...before].filter((id) => !after.has(id)).length;
+  const next = { ids, query, moves: seen.query === query && changed <= MOVES };
+  setSeen(next);
+  return next.moves;
+}
 
 /** The notes in groups by kind. The caller holds the notes, the filter and the search; this holds which row is open. */
 export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): ReactElement {
@@ -82,18 +154,30 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
   const [said, setSaid] = useState('');
   const counter = useRef(0);
   const arrived = useRef<MemoryArrival | null>(null);
+  /** The last row before "Show more" was pressed. */
+  const lastRow = useRef<{ id: string; byKey: boolean } | null>(null);
 
-  const words = searchWords(query);
+  const words = useMemo(() => searchWords(query), [query]);
   const searching = words.length > 0;
   const headings = searching || view === 'all';
+  const isListedBy = (note: MemoryNote<K>, kind: K): boolean =>
+    note.kind === kind && (props.isSearched === true || matchesWords([note.text, note.quote], words));
   const groups = kinds
     .map((kind) => {
-      const all = notes.filter((note) => note.kind === kind.id && matchesWords([note.text, note.quote], words));
+      const all = notes.filter((note) => isListedBy(note, kind.id));
       const asked = all.findIndex((note) => note.id === arrival?.id);
-      return { kind, all, shown: Math.max(limits[kind.id] ?? limit, asked + 1) };
+      const gone = props.instead === undefined ? 0 : all.filter((note) => props.instead?.(note) != null).length;
+      const count = Math.max(props.totals?.[kind.id] ?? 0, all.length - gone);
+      const shown = Math.min(all.length, Math.max(limits[kind.id] ?? limit, asked + 1));
+      return { kind, all, count, shown, rest: count + gone - shown };
     })
     .filter(({ kind, all }) => (headings ? all.length > 0 : kind.id === view));
-  const found = groups.reduce((sum, group) => sum + group.all.length, 0);
+  const found = groups.reduce((sum, group) => sum + group.count, 0);
+  const moves = useMoves(
+    groups.flatMap(({ all, shown }) => all.slice(0, shown).map((note) => note.id)).join('\n'),
+    query,
+  );
+  const calm = still || !moves;
   const isListed = (id: string): boolean => groups.some((group) => group.all.some((note) => note.id === id));
   if (editing !== null && !isListed(editing)) setEditing(null);
 
@@ -113,6 +197,7 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
     const box = row.getBoundingClientRect();
     if (arrival.from === null) {
       row.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
+      row.querySelector<HTMLElement>('[data-control]')?.focus({ preventScroll: true });
       flash(arrival.id);
       return;
     }
@@ -140,6 +225,26 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
     return () => window.clearTimeout(timer);
   }, [flight]);
 
+  // The keyboard goes on with the first new row; so does a focus whose button left with the last rows.
+  useLayoutEffect(() => {
+    const last = lastRow.current;
+    if (last === null || root.current === null) return;
+    const rows = rowsIn(root.current).filter(isStaying);
+    const at = rows.findIndex((row) => row.dataset.note === last.id);
+    const next = at === -1 ? undefined : rows[at + 1];
+    if (next === undefined || next.parentElement !== rows[at]!.parentElement) return;
+    lastRow.current = null;
+    if (last.byKey || document.activeElement === document.body)
+      next.querySelector<HTMLElement>('[data-control]')?.focus({ preventScroll: true });
+  });
+
+  const showMore = (kind: K, all: readonly MemoryNote<K>[], shown: number, byKey: boolean): void => {
+    const next = shown + STEP;
+    lastRow.current = { id: all[shown - 1]?.id ?? '', byKey };
+    setLimits((current) => ({ ...current, [kind]: next }));
+    if (next > all.length) props.onMore?.(kind);
+  };
+
   // The focus of a row that leaves goes to the same note in its new group, else to the same control of the next row,
   // else of the one before, else to the list.
   useLayoutEffect(() => {
@@ -159,11 +264,20 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
     (control ?? root.current).focus({ preventScroll: true });
   });
 
-  const save = async (note: MemoryNote<K>, edit: MemoryEdit<K>): Promise<void> => {
-    await props.onEdit(note.id, edit);
-    flash(note.id);
-    setSaid(MEMORY.saved);
-  };
+  const latest = useRef(props);
+  useLayoutEffect(() => {
+    latest.current = props;
+  });
+  const [actions] = useState<RowActions>(() => ({
+    editing: (id, isOpen) => setEditing((current) => (isOpen ? id : current === id ? null : current)),
+    save: async (id, edit) => {
+      await latest.current.onEdit(id, edit as MemoryEdit<K>);
+      flash(id);
+      setSaid(MEMORY.saved);
+    },
+    pin: (id, pinned) => latest.current.onPin?.(id, pinned),
+    remove: (id) => latest.current.onDelete(id),
+  }));
 
   const Heading = props.headingLevel === 3 ? 'h3' : 'h2';
   const flying = flight === null ? undefined : notes.find((note) => note.id === flight.id);
@@ -196,12 +310,13 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
       // Only a script moves the focus here: the last row left while it had it.
       tabIndex={-1}
     >
-      <AnimatePresence initial={false} custom={still}>
-        {groups.map(({ kind, all, shown }) => {
+      <AnimatePresence initial={false} custom={calm}>
+        {groups.map(({ kind, all, count, shown, rest }) => {
           const headingId = `${uid}-${kind.id}`;
           return (
             <Fold
               key={kind.id}
+              calm={calm}
               className={styles.group}
               role="group"
               aria-labelledby={headings ? headingId : undefined}
@@ -212,42 +327,41 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
                   <Fold key="heading">
                     <Heading id={headingId} className={styles.groupHeading}>
                       {kind.label}
-                      <span className={styles.groupCount}>{all.length}</span>
+                      <span className={styles.groupCount}>{formatNumber(count)}</span>
                     </Heading>
                   </Fold>
                 ) : null}
               </AnimatePresence>
               <ul className={styles.rows}>
-                <AnimatePresence initial={false} custom={still}>
+                <AnimatePresence initial={false} custom={calm} presenceAffectsLayout={false}>
                   {all.slice(0, shown).map((note) => (
-                    <MemoryRow
+                    <Row
                       key={note.id}
                       note={note}
                       kinds={kinds}
                       words={words}
                       editing={editing === note.id}
                       landing={flight?.id === note.id}
+                      calm={calm}
+                      instead={props.instead?.(note)}
                       flash={flashes[note.id]}
                       maxLength={props.maxLength}
-                      onEditingChange={(open) =>
-                        setEditing((current) => (open ? note.id : current === note.id ? null : current))
-                      }
-                      onSave={(edit) => save(note, edit)}
-                      onPin={props.onPin === undefined ? undefined : (pinned) => props.onPin?.(note.id, pinned)}
-                      onDelete={() => props.onDelete(note.id)}
+                      actions={actions}
+                      hasPin={props.onPin !== undefined}
                     />
                   ))}
                 </AnimatePresence>
               </ul>
-              {all.length > shown ? (
+              {rest > 0 ? (
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
                   className={styles.more}
-                  onClick={() => setLimits((current) => ({ ...current, [kind.id]: shown + 100 }))}
+                  loading={props.loadingMore?.includes(kind.id)}
+                  onClick={(event) => showMore(kind.id, all, shown, event.detail === 0)}
                 >
-                  {MEMORY.more(all.length - shown)}
+                  {MEMORY.more(Math.min(rest, STEP))}
                 </Button>
               ) : null}
               <AnimatePresence initial={false} custom={still}>
@@ -260,7 +374,7 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
             </Fold>
           );
         })}
-        {searching && found === 0 ? (
+        {searching && groups.length === 0 ? (
           <Fold key="no-match">
             <div className={styles.noMatch}>
               <SearchX size={20} strokeWidth={1.75} aria-hidden="true" />
@@ -273,7 +387,7 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
             </div>
           </Fold>
         ) : null}
-        {!searching && view === 'all' && found === 0 ? (
+        {!searching && groups.length === 0 ? (
           <Fold key="none">
             <p className={styles.empty}>{MEMORY.none}</p>
           </Fold>
@@ -302,7 +416,12 @@ export function MemoryGroups<K extends string>(props: MemoryGroupsProps<K>): Rea
 }
 
 /** A block that opens and closes its height as it comes and goes. */
-function Fold({ className, children, ...rest }: HTMLMotionProps<'div'> & { children: ReactNode }): ReactElement {
+function Fold({
+  className,
+  calm = false,
+  children,
+  ...rest
+}: HTMLMotionProps<'div'> & { calm?: boolean; children: ReactNode }): ReactElement {
   const still = useStaticMotion();
   const present = useIsPresent();
   return (
@@ -312,7 +431,7 @@ function Fold({ className, children, ...rest }: HTMLMotionProps<'div'> & { child
       className={cn(styles.fold, className)}
       custom={still}
       variants={presence}
-      initial="hidden"
+      initial={calm ? false : 'hidden'}
       animate="shown"
       exit="gone"
     >

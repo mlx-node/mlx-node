@@ -257,6 +257,7 @@ import {
 import { handleRuntimeLive } from './handlers/runtime-live.js';
 import { handleRuntimeSeries } from './handlers/runtime.js';
 import {
+  handlePersonalSessionDetail,
   handleSessionDelete,
   handleSessionDetail,
   handleSessionPicture,
@@ -399,6 +400,8 @@ export const ROUTES: Route[] = [
   workerRoute('GET', '/api/sessions/:id/pictures/:call/:n', handleSessionPicture),
   // The transport answers its live keys from the Chat service first (`runtime.ts`); the worker reads the disk ones.
   workerRoute('GET', '/api/sessions/:id/prompt-pictures', handleSessionPromptPictures),
+  // For the Chat service only (`runtime.ts`): it answers the thread of Personal under the routes of Personal.
+  workerRoute('GET', '/api/sessions/:id/personal', handlePersonalSessionDetail),
   // Export for debug: the session files read and the zip written with synchronous fs. The transport adds the app's
   // secrets and the setup to the scan call before it goes to the worker (`runtime.ts`).
   workerRoute('POST', '/api/sessions/:id/export/scan', handleExportScan),

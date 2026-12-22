@@ -220,9 +220,20 @@ export async function addNote(input: NoteInput): Promise<PersonalNote> {
   return (await shown([noteList.patch((list) => list)], () => postNote(input))).note;
 }
 
+/** A note of another kind moves to the list of that kind at once. */
 export async function changeNote(id: string, change: Partial<NoteInput>): Promise<PersonalNote> {
-  const settle = noteList.patch(
-    inRows((notes) => notes.map((note) => (note.id === id ? { ...note, ...change } : note))),
+  const isIt = (note: PersonalNote): boolean => note.id === id;
+  const known = noteList
+    .known()
+    .flatMap(({ rows }) => rows)
+    .find(isIt);
+  const settle = noteList.patch((list, { kind }) =>
+    inRows<PersonalNote>((notes) => {
+      const next = notes.map((note) => (isIt(note) ? { ...note, ...change } : note));
+      if (kind === null || change.kind === undefined) return next;
+      if (kind !== change.kind) return next.filter((note) => !isIt(note));
+      return known === undefined || next.some(isIt) ? next : [{ ...known, ...change }, ...next];
+    })(list),
   );
   return (await shown([settle], () => patchNote(id, change))).note;
 }
@@ -239,12 +250,14 @@ function markUndone(isIt: (change: NoteChange) => boolean): Settle {
 
 /** Null when the note is gone again. Refused with `moved` when the note changed since. */
 export async function undoChange(id: number): Promise<PersonalNote | null> {
-  return (await shown([markUndone((change) => change.id === id)], () => postUndo(id))).note;
+  const settles = [markUndone((change) => change.id === id), noteList.patch((list) => list)];
+  return (await shown(settles, () => postUndo(id))).note;
 }
 
 /** The changes of one night. Answers how many went back. */
 export async function undoBatch(batch: string): Promise<number> {
-  return (await shown([markUndone((change) => change.batch === batch)], () => postUndoBatch(batch))).count;
+  const settles = [markUndone((change) => change.batch === batch), noteList.patch((list) => list)];
+  return (await shown(settles, () => postUndoBatch(batch))).count;
 }
 
 // ---- The thread --------------------------------------------------------------------------------------------------

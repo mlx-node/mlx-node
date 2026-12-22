@@ -150,6 +150,8 @@ export class FakePersonal implements PersonalSide {
   /** The sentence that refuses a web call, or null. */
   refusal: (value: string) => string | null = () => null;
   needles: string[] = [];
+  /** How often a run was asked to end for the user. */
+  madeWay = 0;
   current = personalState();
   readonly keys: Array<{ key: string; kind: KeyKind; runId: string | null; sessionId: string | null }> = [];
   readonly revoked: string[] = [];
@@ -187,6 +189,10 @@ export class FakePersonal implements PersonalSide {
       },
       refuseWeb: ({ value }) => this.refusal(value),
       secretNeedles: () => this.needles,
+      makeWay: () => {
+        this.madeWay += 1;
+        return Promise.resolve();
+      },
       ...more,
     };
   }

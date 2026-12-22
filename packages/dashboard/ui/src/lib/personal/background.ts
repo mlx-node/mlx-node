@@ -37,7 +37,8 @@ function send(message: { type: string; on?: boolean }): void {
   window.postMessage({ ...message, requestId: pending }, '*');
 }
 
-function ask(): void {
+/** Asks MAIN again, for a page that changed what the answer depends on. */
+export function askBackground(): void {
   if (webViewAvailable() && !isSetting) send({ type: BACKGROUND_GET_MESSAGE });
 }
 
@@ -67,16 +68,16 @@ function onMessage(event: MessageEvent): void {
 
 function start(): void {
   window.addEventListener('message', onMessage);
-  window.addEventListener('focus', ask);
+  window.addEventListener('focus', askBackground);
   // `<webview>` is defined at DOMContentLoaded, which a first render can come before.
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ask, { once: true });
-  else ask();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', askBackground, { once: true });
+  else askBackground();
 }
 
 function stop(): void {
   window.removeEventListener('message', onMessage);
-  window.removeEventListener('focus', ask);
-  document.removeEventListener('DOMContentLoaded', ask);
+  window.removeEventListener('focus', askBackground);
+  document.removeEventListener('DOMContentLoaded', askBackground);
   pending = null;
   isSetting = false;
 }

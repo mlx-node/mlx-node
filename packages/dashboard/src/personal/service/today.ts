@@ -2,8 +2,8 @@
 
 import { nextBriefAt } from '../brief.js';
 import { planWords } from '../plan.js';
-import { oneLine } from '../prompts.js';
 import type { JobRow, MessageRow, PersonalStore } from '../ports.js';
+import { oneLine } from '../prompts.js';
 import type { ComingItem, NeedItem, PersonalToday } from '../types.js';
 import type { PersonalCore } from './core.js';
 import { wireMessage } from './rows.js';
@@ -42,8 +42,21 @@ export class TodayDesk {
     return [...jobs, ...messages.map(messageNeed)].sort((a, b) => b.at - a.at);
   }
 
-  /** The next time of each job and of the brief in the next two days. A monitor has its own part. */
+  /** What comes in the next two days. */
   coming(): ComingItem[] {
+    const end = this.core.now() + COMING_MS;
+    return this.times()
+      .filter((row) => row.at <= end)
+      .slice(0, COMING_MAX);
+  }
+
+  /** The first of all that comes, however far away. */
+  next(): ComingItem | null {
+    return this.times()[0] ?? null;
+  }
+
+  /** The next time of each job and of the brief, the first one first. A monitor has its own part. */
+  private times(): ComingItem[] {
     const { room, saved } = this.core;
     if (room === null || !saved.on) return [];
     const { now, zone } = this.core.clock();
@@ -52,10 +65,7 @@ export class TodayDesk {
       .flatMap(({ id, kind, title, nextAt }) => (nextAt === null ? [] : [{ jobId: id, kind, title, at: nextAt }]));
     const brief = nextBriefAt(saved.settings.brief, now, zone);
     if (brief !== null) rows.push({ jobId: null, kind: 'brief', title: 'Brief', at: brief });
-    return rows
-      .filter((row) => row.at <= now + COMING_MS && !this.isHeld(row))
-      .sort((a, b) => a.at - b.at)
-      .slice(0, COMING_MAX);
+    return rows.filter((row) => !this.isHeld(row)).sort((a, b) => a.at - b.at);
   }
 
   /** In a pause only reminders and tasks come. */

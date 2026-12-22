@@ -4,6 +4,7 @@ import SwiftUI
 /// Everything that Personal said by itself, newest first.
 struct MessagesPage: View {
   let actions: PersonalActions
+  @Environment(\.dynamicTypeSize) private var type
   private var store: PersonalStore { actions.store }
 
   var body: some View {
@@ -19,7 +20,7 @@ struct MessagesPage: View {
               .frame(maxWidth: .infinity).padding(40)
           }
           if store.hasMoreMessages { more }
-        } else if store.failures[.messages] == nil {
+        } else if store.failures[.messages] == nil, actions.session.link.isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the messages")
         }
         if let failure = store.failures[.messages] { ProblemLine(text: failure).padding(16) }
@@ -50,19 +51,21 @@ struct MessagesPage: View {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         Image(systemName: PersonalWords.icon(message.kind)).iconColumn(22).foregroundStyle(Theme.secondary)
           .accessibilityLabel(PersonalWords.name(message.kind))
-        VStack(alignment: .leading, spacing: 2) {
-          Text(title(message)).font(.ui(.subheadline, .medium)).lineLimit(2)
-          let text = PlainText.oneLine(message.text)
-          if !text.isEmpty { Text(text).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lineLimit(2) }
-          if message.state == .later, let until = message.laterUntil {
-            Text("Comes back \(PersonalWords.time(until))").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+        SideBySide {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(title(message)).font(.ui(.subheadline, .medium)).lines(2)
+            let text = PlainText.wordsLine(message.text)
+            if !text.isEmpty { Text(text).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(2) }
+            if message.state == .later, let until = message.laterUntil {
+              Text("Comes back \(PersonalWords.time(until))").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+            }
           }
-        }
-        Spacer(minLength: 8)
-        VStack(alignment: .trailing, spacing: 6) {
-          Text(PersonalWords.time(message.at)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
-          if store.isUnread(message.id) {
-            Circle().fill(Theme.accentStrong).frame(width: 8, height: 8).accessibilityLabel("New")
+          .frame(maxWidth: .infinity, alignment: .leading)
+          VStack(alignment: type.isAccessibilitySize ? .leading : .trailing, spacing: 6) {
+            Text(PersonalWords.time(message.at)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+            if store.isUnread(message.id) {
+              Circle().fill(Theme.accentStrong).frame(width: 8, height: 8).accessibilityLabel("New")
+            }
           }
         }
       }
@@ -76,8 +79,18 @@ struct MessagesPage: View {
   }
 
   private func title(_ message: PersonalMessage) -> String {
-    let title = PlainText.oneLine(message.title)
+    let title = PlainText.wordsLine(message.title)
     return title.isEmpty ? PersonalWords.name(message.kind) : title
+  }
+}
+
+/// A page of something that this phone does not keep, while the computer is away.
+struct MissingLine: View {
+  let host: String
+
+  var body: some View {
+    Text("It shows when \(host) is connected again.").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+      .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 40)
   }
 }
 
@@ -103,9 +116,7 @@ struct MessagePage: View {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the message")
         }
         if let problem { ProblemLine(text: problem) }
-        if message == nil, !isOnline {
-          ProblemLine(text: "\(actions.session.host.name) is not connected.", tone: .warning)
-        }
+        if message == nil, !isGone, !isOnline { MissingLine(host: actions.session.host.name) }
       }
       .padding(16)
       .readableWidth()

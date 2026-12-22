@@ -61,8 +61,13 @@ export class MessageDesk {
   }
 
   /** The user answered with a message: it closes this one, and the job keeps what they typed for its next run. */
-  replied({ message, job }: Extract<Subject, { type: 'message' }>, typed: string, prompt: ThreadPrompt, at: number): void {
-    const { store } = this.core.live();
+  replied(
+    { message, job }: Extract<Subject, { type: 'message' }>,
+    typed: string,
+    prompt: ThreadPrompt,
+    at: number,
+  ): void {
+    const store = this.core.store();
     const reply = capChars(typed === '' ? prompt.text : typed, PERSONAL_LIMITS.message);
     store.answerMessage(message.id, 'answered', at, { reply });
     const { question } = message;

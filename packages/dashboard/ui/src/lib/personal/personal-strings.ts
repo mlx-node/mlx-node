@@ -48,15 +48,19 @@ export const PERSONAL = {
     other: 'It did not work. Try again.',
   },
 
+  /** `there`: the description for the Personal of another computer. */
   store: {
     locked: {
       title: 'Personal is open somewhere else',
       description: 'Another copy of Portato on this computer uses it now. Close that copy, then try again.',
+      there: 'Another copy of Portato on {host} uses it now. Close that copy, then try again.',
     },
     unreadable: {
       title: 'The data of Personal is damaged',
       description:
         'You can set the damaged file aside and start with an empty Personal. The file stays on this computer under another name.',
+      there:
+        'Open Portato on {host} itself. There you can set the damaged file aside and start with an empty Personal.',
       aside: 'Set it aside',
       confirm: 'Set the damaged file aside?',
       confirmText: 'Personal starts empty. Your notes, routines and messages stay in the old file.',
@@ -66,22 +70,19 @@ export const PERSONAL = {
     newer: {
       title: 'A newer Portato wrote this data',
       description: 'Update Portato on this computer to use Personal again. Nothing was changed.',
+      there: 'Update Portato on {host} to use Personal again. Nothing was changed.',
     },
   },
 
   off: {
     title: 'Personal is off',
-    description: 'Your notes and routines stay on this computer. Nothing runs and nothing is told.',
+    description: 'Nothing runs and no message comes. Your notes and routines are kept.',
     on: 'Turn on',
     turningOn: 'Turning on',
+    onFailed: 'Personal did not turn on',
     export: 'Export',
     exportFailed: 'The export did not work',
     remove: 'Delete everything',
-    confirm: 'Delete everything?',
-    confirmText: 'This deletes the notes, routines, messages and the thread of Personal. You cannot undo it.',
-    confirmLabel: 'Delete everything',
-    working: 'Deleting',
-    done: 'Deleted',
   },
 
   firstRun: {
@@ -89,6 +90,9 @@ export const PERSONAL = {
     description: 'It remembers what you tell it, reminds you, watches pages and prepares things.',
     /** The page's own words for a start that failed. */
     failed: 'Personal did not start. Try again.',
+    /** For the Personal of another computer. */
+    staysOn: 'They stay on {host}.',
+    hostLanguage: 'Same as {host}',
   },
 
   thread: {

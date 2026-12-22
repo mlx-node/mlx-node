@@ -137,6 +137,7 @@ import { loginAnswerPath } from '../lib/login-tools';
 import { parseModelDisplay } from '../lib/model-display';
 import { scratchShown } from '../lib/paths';
 import { folderName, modeRank, settingsToast, tempFor } from '../lib/permission-text';
+import { typingElsewhere } from '../lib/personal/typing';
 import { pickFolder } from '../lib/pick-folder';
 import { useRemoteSnapshot } from '../lib/remote';
 import { runStripOf } from '../lib/run-strip';
@@ -2195,6 +2196,7 @@ export default function Chat(): ReactElement {
 
   const onDraftChange = (text: string): void => {
     setDraft(text);
+    if (text !== '') typingElsewhere();
     if (
       onNewWork &&
       text !== '' &&

@@ -204,6 +204,7 @@ struct AskWell: View {
       }
     }
     .sheet(isPresented: $isOpen) { ExactSheet(title: title, text: shown) }
+    .covers(isOpen)
   }
 }
 

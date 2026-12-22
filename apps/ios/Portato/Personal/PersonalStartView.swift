@@ -63,38 +63,29 @@ struct PersonalStartView: View {
   // MARK: Questions
 
   private var you: some View {
-    section("What should it call you?") {
+    section("What should I call you?") {
       TextField("", text: $answers.userName, prompt: Text("Your name").foregroundStyle(Theme.tertiary))
         .textContentType(.givenName)
         .submitLabel(.done)
         .settingsRow()
         .accessibilityLabel("Your name")
       Divider().overlay(Theme.border)
-      HStack(spacing: 12) {
-        Text("Language of its messages")
-        Spacer(minLength: 0)
-        Picker("Language of its messages", selection: $answers.language) {
-          Text("As on the computer").tag(String?.none)
-          ForEach(Self.languages, id: \.tag) { Text($0.name).tag(Optional($0.tag)) }
+      MenuRow(title: "Language of messages") {
+        Picker("Language of messages", selection: $answers.language) {
+          Text("Same as the computer").tag(String?.none)
+          ForEach(PersonalStart.languages, id: \.self) { Text(Self.name(ofLanguage: $0)).tag(Optional($0)) }
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .padding(.vertical, -8)
-        .padding(.trailing, -12)
       }
-      .settingsRow()
     }
   }
 
-  /// In their own words. The computer takes any tag.
-  private static let languages: [(tag: String, name: String)] = [
-    ("en", "English"), ("de", "Deutsch"), ("es", "Español"), ("fr", "Français"), ("it", "Italiano"),
-    ("ja", "日本語"), ("ko", "한국어"), ("nl", "Nederlands"), ("pl", "Polski"), ("pt", "Português"),
-    ("sl", "Slovenščina"), ("zh", "中文"),
-  ]
+  /// In its own words.
+  private static func name(ofLanguage tag: String) -> String {
+    PersonalWords.line(Locale(identifier: tag).localizedString(forIdentifier: tag) ?? tag)
+  }
 
   private var style: some View {
-    section("How should it write?") {
+    section("How should I write?") {
       ForEach(WritingStyle.allCases, id: \.self) { style in
         ChoiceRow(title: Self.name(style), detail: Self.detail(style), isPicked: answers.style == style) {
           answers.style = style
@@ -113,36 +104,29 @@ struct PersonalStartView: View {
 
   private static func detail(_ style: WritingStyle) -> String {
     switch style {
-    case .short: "The answer first, in few words"
-    case .warm: "Friendly, like a colleague you like"
-    case .thorough: "With the reasons and the details"
+    case .short: "The answer first, few words"
+    case .warm: "Friendly, like a person you know"
+    case .thorough: "With reasons and details"
     }
   }
 
   private var morning: some View {
     section("A brief in the morning?") {
-      Toggle(isOn: $answers.hasBrief) { title("Brief", "At most three points: what matters today") }
+      Toggle(isOn: $answers.hasBrief) { title("Morning brief", "At most three points: what needs you and by when.") }
         .tint(Theme.success).settingsRow()
       if answers.hasBrief {
         Divider().overlay(Theme.border)
         ClockRow(title: "Time", time: $answers.briefTime)
         Divider().overlay(Theme.border)
-        HStack(spacing: 12) {
-          Text("Days")
-          Spacer(minLength: 0)
+        MenuRow(title: "Days") {
           Picker("Days", selection: $answers.briefDays) {
             Text("Every day").tag(PersonalStart.Days.daily)
             Text("Monday to Friday").tag(PersonalStart.Days.weekdays)
           }
-          .pickerStyle(.menu)
-          .labelsHidden()
-          .padding(.vertical, -8)
-          .padding(.trailing, -12)
         }
-        .settingsRow()
       }
       Divider().overlay(Theme.border)
-      Toggle(isOn: $answers.isQuietAtNight) { title("Quiet hours", "Only reminders and tasks notify you then") }
+      Toggle(isOn: $answers.isQuietAtNight) { title("Quiet hours", "Notifications wait. Reminders still come at their time.") }
         .tint(Theme.success).settingsRow()
       if answers.isQuietAtNight {
         Divider().overlay(Theme.border)
@@ -158,11 +142,12 @@ struct PersonalStartView: View {
   }
 
   private var notes: some View {
-    section("May it keep notes from what you type?") {
-      Toggle(isOn: $answers.learns) { title("Learn from what I type", "Each note shows your own words, with Undo") }
+    section("May I keep notes from what you type?") {
+      Toggle(isOn: $answers.learns) { title("Keep notes from what I type", "You can turn this off at any time.") }
         .tint(Theme.success).settingsRow()
     } note: {
-      Text("They stay on \(session.host.name). A web search sends its words to your search provider.")
+      Text("They stay on \(session.host.name). You can read, change and delete each one.")
+      Text("A web search sends its words to your search provider.")
     }
   }
 
@@ -181,6 +166,29 @@ struct PersonalStartView: View {
       VStack(alignment: .leading, spacing: 0, content: rows).card()
       note().font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
+  }
+}
+
+/// A name and its menu. With a large type the menu stands below the name.
+struct MenuRow<Choice: View>: View {
+  let title: String
+  @ViewBuilder let menu: Choice
+  @Environment(\.dynamicTypeSize) private var type
+
+  var body: some View {
+    let isLarge = type.isAccessibilitySize
+    let layout =
+      isLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 12))
+    layout {
+      Text(title).frame(maxWidth: .infinity, alignment: .leading)
+      menu
+        .pickerStyle(.menu)
+        .labelsHidden()
+        // The menu button has its own space around the text.
+        .padding(.vertical, -8)
+        .padding(isLarge ? .leading : .trailing, -12)
+    }
+    .settingsRow()
   }
 }
 

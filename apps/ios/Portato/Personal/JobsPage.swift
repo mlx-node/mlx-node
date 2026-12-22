@@ -44,7 +44,7 @@ struct JobsPage: View {
               .font(.ui(.subheadline)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
               .frame(maxWidth: .infinity).padding(.vertical, 40)
           }
-        } else if store.failures[.jobs] == nil {
+        } else if store.failures[.jobs] == nil, actions.session.link.isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the routines")
         }
         if let failure = store.failures[.jobs] { ProblemLine(text: failure) }
@@ -68,11 +68,11 @@ private struct JobRow: View {
         actions.openJob(job.id)
       } label: {
         VStack(alignment: .leading, spacing: 4) {
-          Text(PlainText.oneLine(job.title)).font(.ui(.subheadline, .medium)).lineLimit(2)
-          Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lineLimit(3)
+          Text(PlainText.wordsLine(job.title)).font(.ui(.subheadline, .medium)).lines(2)
+          Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(3)
           if job.isProposed { StateBadge(text: "Waits for you", tone: .warning) }
           if let problem = job.problem {
-            Text(PlainText.oneLine(problem)).font(.ui(.footnote)).foregroundStyle(Theme.warning).lineLimit(2)
+            Text(PlainText.wordsLine(problem)).font(.ui(.footnote)).foregroundStyle(Theme.warning).lines(2)
           }
         }
         .multilineTextAlignment(.leading)
@@ -101,7 +101,7 @@ private struct JobSwitch: View {
     Toggle("On", isOn: Binding(get: { picked ?? (job.state == .on) }, set: set))
       .tint(Theme.success)
       .disabled(picked != nil || !actions.session.link.isOnline)
-      .accessibilityLabel(PlainText.oneLine(job.title))
+      .accessibilityLabel(PlainText.wordsLine(job.title))
   }
 
   private func set(_ isOn: Bool) {
@@ -118,13 +118,15 @@ private struct JobSwitch: View {
 private enum JobWords {
   /// The plan and the next time.
   static func line(_ job: PersonalJob) -> String {
-    var parts = [PlainText.oneLine(job.when)]
+    var parts = [PlainText.wordsLine(job.when)]
     if let live = job.live {
       parts.append(live.state == .running ? "running" : PersonalWords.waits(job.waiting))
     } else if job.state == .paused {
       parts.append(job.pausedUntil.map { "paused until \(PersonalWords.time($0))" } ?? "paused")
     } else if job.state == .on, let next = job.nextAt {
       parts.append("next \(PersonalWords.time(next))")
+    } else if job.state == .ended {
+      parts.append("ended")
     }
     return parts.filter { !$0.isEmpty }.joined(separator: " · ")
   }
@@ -162,6 +164,7 @@ struct JobPage: View {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading")
         }
         if let problem { ProblemLine(text: problem) }
+        if job == nil, !isGone, !isOnline { MissingLine(host: actions.session.host.name) }
       }
       .padding(20)
       .readableWidth()
@@ -189,24 +192,25 @@ struct JobPage: View {
 
   @ViewBuilder private func content(_ job: PersonalJob) -> some View {
     VStack(alignment: .leading, spacing: 4) {
-      Text(PlainText.visible(job.title)).font(.display(.title3)).displayTracking(19).accessibilityAddTraits(.isHeader)
+      Text(PlainText.words(job.title)).font(.display(.title3)).displayTracking(19).accessibilityAddTraits(.isHeader)
       Text(JobWords.line(job)).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
     }
     .fixedSize(horizontal: false, vertical: true)
     if job.isProposed { ProposalCard(job: job, actions: actions) }
-    if let problem = job.problem { ProblemLine(text: PlainText.visible(problem), tone: .warning) }
+    if let problem = job.problem { ProblemLine(text: PlainText.words(problem), tone: .warning) }
     if let live = job.live { working(live, job) }
     if job.state != .draft {
       buttons(job)
       VStack(alignment: .leading, spacing: 12) {
         JobFacts(input: job.input, when: job.when)
         if let quote = job.quote, !quote.isEmpty {
-          Text("“\(PlainText.visible(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-            .fixedSize(horizontal: false, vertical: true).accessibilityLabel("Your words: \(PlainText.visible(quote))")
+          Text("“\(PlainText.words(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            .fixedSize(horizontal: false, vertical: true).accessibilityLabel("Your words: \(PlainText.words(quote))")
         }
         if job.kind == .reminder {
           Text("It comes while Portato runs on \(actions.session.host.name).")
             .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          if job.state != .ended { SilentLine(session: actions.session) }
         }
       }
       .padding(14)
@@ -284,16 +288,18 @@ struct JobPage: View {
   private func row(_ run: PersonalRun, _ kind: JobKind, isOpenable: Bool) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {
       StatusDot(color: PersonalWords.tone(run.result).color, isPulsing: run.state == .running)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(PersonalWords.name(run, of: kind)).font(.ui(.subheadline, .medium))
-        if !run.why.isEmpty {
-          Text(PlainText.visible(run.why)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+      SideBySide {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(PersonalWords.name(run, of: kind)).font(.ui(.subheadline, .medium))
+          if !run.why.isEmpty {
+            Text(PlainText.words(run.why)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          }
         }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Text(PersonalWords.time(run.at)).font(.ui(.caption)).foregroundStyle(Theme.tertiary).monospacedDigit()
       }
-      .multilineTextAlignment(.leading)
-      .fixedSize(horizontal: false, vertical: true)
-      Spacer(minLength: 8)
-      Text(PersonalWords.time(run.at)).font(.ui(.caption)).foregroundStyle(Theme.tertiary).monospacedDigit()
       if isOpenable {
         Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary).accessibilityHidden(true)
       }

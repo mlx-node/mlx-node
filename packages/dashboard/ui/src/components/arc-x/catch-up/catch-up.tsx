@@ -26,6 +26,8 @@ export interface CatchUpProps {
   title: string;
   /** When it was written, epoch ms. Null while there is none. */
   at: number | null;
+  /** That time in words, for a page with a time zone of its own. Default: the day and the clock of this computer. */
+  atText?: string;
   /** The one thing that matters most, above the points. */
   lead?: ReactNode;
   /** Three are drawn; a button opens more. */
@@ -129,6 +131,7 @@ function Bars(): ReactElement {
 export function CatchUp({
   title,
   at,
+  atText,
   lead,
   points = [],
   quietText = 'Nothing needs you today.',
@@ -254,7 +257,7 @@ export function CatchUp({
           </LiveLabel>
         ) : at === null ? null : (
           <p className={styles.date}>
-            <time dateTime={new Date(at).toISOString()}>{`${formatDayLong(at)} · ${formatClock(at)}`}</time>
+            <time dateTime={new Date(at).toISOString()}>{atText ?? `${formatDayLong(at)} · ${formatClock(at)}`}</time>
           </p>
         )}
       </header>

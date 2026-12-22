@@ -475,7 +475,7 @@ export function attachHarness(
         ? folders.work
         : purpose === 'model'
           ? folders.model
-          : purpose === 'attach'
+          : purpose === 'attach' || purpose === 'watch'
             ? folders.attach
             : purpose === 'skill'
               ? (folders.skill ?? null)

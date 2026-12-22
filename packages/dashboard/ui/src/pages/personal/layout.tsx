@@ -19,6 +19,7 @@ import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { EmptyState } from '../../components/arc/empty-state/empty-state';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/arc/tabs/tabs';
 import { PERSONAL } from '../../lib/personal/personal-strings';
+import { problemWords } from '../../lib/personal/problem-words';
 import { type PersonalSnapshot, usePersonal } from '../../lib/personal/state';
 import { useScrollRoot } from '../../shell/scroll-root';
 import { FirstRun } from './first-run';
@@ -75,7 +76,7 @@ function Instead({ view, snapshot }: { view: Exclude<View, 'tabs'>; snapshot: Pe
         <EmptyState
           icon={<CloudOff size={20} strokeWidth={1.75} />}
           title={PERSONAL.load.title}
-          description={snapshot.error?.message ?? PERSONAL.problems.other}
+          description={problemWords(snapshot.error)}
           action={<LookAgain />}
         />
       );
@@ -120,6 +121,12 @@ export function PersonalLayout({ tab, children }: { tab: PersonalTab; children: 
     }
   }, [view, root]);
 
+  /**
+   * The keyboard or the mouse is in the tab row. A tab also gets the focus when a dialog closes or the window comes back,
+   * and that must not open its address.
+   */
+  const isByHand = useRef(false);
+
   const heading = <h1 className="sr-only font-heading">{title}</h1>;
   if (view !== 'tabs') {
     return (
@@ -137,10 +144,21 @@ export function PersonalLayout({ tab, children }: { tab: PersonalTab; children: 
         value={tab}
         onValueChange={(value) => {
           const next = TABS.find((item) => item.value === value);
-          if (next !== undefined) void navigate(next.path);
+          if (next !== undefined && isByHand.current) void navigate(next.path);
         }}
       >
-        <div className={styles.bar}>
+        <div
+          className={styles.bar}
+          onKeyDownCapture={() => {
+            isByHand.current = true;
+          }}
+          onMouseDownCapture={() => {
+            isByHand.current = true;
+          }}
+          onBlurCapture={({ currentTarget, relatedTarget }) => {
+            if (!(relatedTarget instanceof Node && currentTarget.contains(relatedTarget))) isByHand.current = false;
+          }}
+        >
           <TabsList aria-label={PERSONAL.tabs.label} className={styles.tabList}>
             {TABS.map(({ value, label }) => (
               <TabsTrigger key={value} value={value} className={styles.tab}>

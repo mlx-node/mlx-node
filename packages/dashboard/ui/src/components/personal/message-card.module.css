@@ -1,0 +1,195 @@
+/* One message of Personal: what it came from, its words, its sources, and what the user can do. */
+.root {
+  container-type: inline-size;
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: 20px;
+}
+
+.header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  padding: var(--space-3) var(--space-4) 0;
+  gap: var(--space-2);
+}
+
+.mark {
+  display: grid;
+  flex: none;
+  color: var(--text-secondary);
+  place-items: center;
+}
+
+.root[data-kind='problem'] .mark {
+  color: var(--danger);
+}
+
+.title {
+  min-width: 0;
+  margin: 0;
+  flex: 1;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.jobLink {
+  border-radius: var(--radius-chip);
+  color: inherit;
+  text-decoration: underline transparent;
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--duration-fast) var(--ease-standard);
+}
+
+.jobLink:is(:hover, :active) {
+  text-decoration-color: currentcolor;
+}
+
+.time {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.body {
+  display: grid;
+  min-width: 0;
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  gap: var(--space-2-5);
+}
+
+.question {
+  margin: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.when {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  gap: var(--space-1-5);
+}
+
+.report {
+  padding-top: var(--space-2-5);
+  border-top: 1px solid var(--border-subtle);
+  animation: report-in var(--duration-standard) var(--ease-enter) both;
+}
+
+@keyframes report-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.error {
+  margin: 0;
+  padding: 0 var(--space-4) var(--space-2);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.footer {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  gap: var(--space-2);
+}
+
+.footer:empty {
+  display: none;
+}
+
+.toggle.toggle {
+  margin-inline-start: calc(-1 * var(--space-2-5));
+  color: var(--text-secondary);
+}
+
+.chevron {
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.chevron[data-open] {
+  transform: rotate(180deg);
+}
+
+.buttons {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.settled {
+  display: flex;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  flex: 1;
+  align-items: center;
+  margin: 0;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  gap: var(--space-1-5);
+}
+
+.settled > svg {
+  flex: none;
+}
+
+.settled > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A message that needs nothing any more steps back. */
+.root[data-state='done'] {
+  border-color: var(--border-subtle);
+  background: transparent;
+}
+
+.brief {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .report {
+    animation: none;
+  }
+
+  .jobLink,
+  .chevron {
+    transition: none;
+  }
+}

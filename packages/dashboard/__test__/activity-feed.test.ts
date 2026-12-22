@@ -166,6 +166,25 @@ describe('ActivityFeed', () => {
     expect(view.textContent).toContain('Steps of a');
   });
 
+  it('hands the steps over to a page that shows them in a sheet of its own', () => {
+    const onOpenSteps = vi.fn();
+    const view = mount(feed({ items: [runItem('a', NOW)], onOpenSteps }));
+    act(() => head(view, 'run:a').click());
+    act(() => button(view, 'What it did')!.click());
+    expect(onOpenSteps).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'a' }));
+    expect(button(view, 'What it did')!.getAttribute('aria-expanded')).toBeNull();
+  });
+
+  it('says why the list did not load: over its old rows, and in place of "nothing" when there are none', () => {
+    const problem = createElement('p', null, 'The app is not reachable.');
+    const view = mount(feed({ items: [runItem('a', NOW)], problem }));
+    expect(titles(view)).toEqual(['Run a']);
+    expect(view.textContent).toContain('The app is not reachable.');
+    rerender(feed({ items: [], filter: 'failed', problem }));
+    expect(view.textContent).toContain('The app is not reachable.');
+    expect(view.textContent).not.toContain('Nothing failed.');
+  });
+
   it('shows the old and the new text of an edit', () => {
     const view = mount(feed({ items: [noteItem(1, { op: 'edit', before: 'Eats fish', text: 'Vegetarian' })] }));
     act(() => head(view, 'note:1').click());
@@ -239,6 +258,19 @@ describe('ActivityFeed', () => {
     expect(titles(view)).toEqual(['Run d', 'Run c', 'Run a', 'Run b']);
     expect(status(view)).toBe('2 new entries shown');
     expect(document.activeElement).toBe(head(view, 'run:d'));
+  });
+
+  it('does not call what the user did here new', () => {
+    const first = [noteItem(1)];
+    const own = { ...noteItem(2, { by: 'person', op: 'forget' }), at: NOW };
+    const view = mount(feed({ items: first }));
+    rerender(feed({ items: [own, ...first] }));
+    expect(button(view, '1 new')).toBeUndefined();
+    expect(status(view)).toBe('');
+    rerender(feed({ items: [runItem('a', NOW), own, ...first] }));
+    act(() => button(view, '1 new')!.click());
+    expect(titles(view)).toEqual(['Run a', 'Note 2', 'Note 1']);
+    expect(status(view)).toBe('1 new entry shown');
   });
 
   it('does not hide a run that is on screen and moves up when it ends', () => {

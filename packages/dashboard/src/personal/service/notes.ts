@@ -130,7 +130,14 @@ function noteText({ text, quote, updatedAt, expiresAt }: PersonalNote, zone: str
 }
 
 function jobText({ title, task, tellWhen, stopWhen, target }: JobInput, when: string): string {
-  const watched = target === null ? '' : target.type === 'search' ? target.query : target.type === 'folder' ? target.path : target.url;
+  const watched =
+    target === null
+      ? ''
+      : target.type === 'search'
+        ? target.query
+        : target.type === 'folder'
+          ? target.path
+          : target.url;
   const more = [
     ['Watches', watched],
     ['Does', task],

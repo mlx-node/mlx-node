@@ -1,7 +1,7 @@
 /** What a message of the user is about, and which of its words the user typed. */
 
-import { oneLine } from '../prompts.js';
 import type { JobRow, MessageRow, PersonalStore, ThreadPrompt } from '../ports.js';
+import { oneLine } from '../prompts.js';
 
 export type Subject = { type: 'message'; message: MessageRow; job: JobRow | null } | { type: 'job'; job: JobRow };
 

@@ -15,7 +15,7 @@ const LISTS = ['thread', 'messages', 'jobs', 'notes', 'activity', 'settings'] as
 /** What the state says beside the store. */
 export interface BoardParts {
   thread: { liveId(): string | null; turn(): PersonalState['now']['turn']; readonly notSet: PersonalState['notSet'] };
-  today: { needs(): NeedItem[]; coming(): ComingItem[] };
+  today: { needs(): NeedItem[]; next(): ComingItem | null };
 }
 
 export class StateBoard {
@@ -58,11 +58,12 @@ export class StateBoard {
     this.timer = null;
     this.core.attempt('state', () => {
       const state = this.state();
-      this.tellMain(state);
+      this.core.attempt('main', () => this.tellMain(state));
       const text = JSON.stringify(state);
       if (text === this.pushed) return;
       this.pushed = text;
-      for (const send of [this.core.deps.changed, ...this.watchers]) this.core.attempt('state', () => send(state));
+      this.core.attempt('state', () => this.core.deps.changed(state));
+      for (const send of this.watchers) this.core.attempt('state', () => send(state));
     });
   }
 
@@ -71,7 +72,7 @@ export class StateBoard {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     this.watchers.clear();
-    this.keepAwake(false);
+    this.core.attempt('main', () => this.keepAwake(false));
   }
 
   state(): PersonalState {
@@ -92,7 +93,7 @@ export class StateBoard {
         turn: works ? this.parts.thread.turn() : null,
         running: works ? room.runner.running() : null,
         waiting: works ? room.runner.waiting() : null,
-        next: this.parts.today.coming()[0] ?? null,
+        next: this.parts.today.next(),
       },
       needs: this.parts.today.needs().length,
       unread: works ? room.store.unread(UNREAD_MAX) : [],

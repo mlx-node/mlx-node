@@ -8,7 +8,7 @@ import styles from './agent-routines.module.css';
 import { RoutineDetails } from './routine-details';
 import { Collapse, grow, useMovingClip } from './routine-parts';
 import { RoutineRow, type RowMove, type RoutinesPause } from './routine-row';
-import type { RoutineItem, RoutineKind, RoutineRun } from './routine-types';
+import type { RoutineItem, RoutineKind, RoutinePauseUntil, RoutineRun } from './routine-types';
 import { ROUTINES } from './routine-words';
 
 export type { RoutinesPause } from './routine-row';
@@ -26,8 +26,14 @@ export interface AgentRoutinesProps<T extends RoutineItem = RoutineItem> {
   /** The open row; null when none is. */
   openId: string | null;
   onOpenChange: (id: string | null) => void;
+  /** All of them in one card with this title, in the order they have. Default: one card for each kind. */
+  title?: string;
+  /** One quiet line under the title of a kind. */
+  notes?: Partial<Record<RoutineKind, string>>;
   /** The last runs of the open row, newest first; undefined while they load. */
   runs?: readonly RoutineRun[];
+  /** In their place when they did not load. */
+  runsProblem?: ReactNode;
   /** The last report of the open row, rendered by the page. */
   report?: ReactNode;
   /** First in the open row: what the user has to decide about it, such as a proposed change. */
@@ -41,6 +47,8 @@ export interface AgentRoutinesProps<T extends RoutineItem = RoutineItem> {
   onToggle: (item: T, on: boolean) => void;
   onRun?: (item: T) => void;
   onStop?: (item: T, run: RoutineRun) => void;
+  /** Off until a time. The switch pauses it until the user turns it on. */
+  onPause?: (item: T, until: RoutinePauseUntil) => void;
   onEdit?: (item: T) => void;
   onDelete?: (item: T) => void;
   /** "What it did" of one run. */
@@ -54,8 +62,13 @@ export interface AgentRoutinesProps<T extends RoutineItem = RoutineItem> {
   className?: string;
 }
 
-function Group(props: { kind: RoutineKind; items: readonly RoutineItem[]; children: ReactNode }): ReactElement {
-  const { kind, items } = props;
+function Group(props: {
+  title: string;
+  note?: string;
+  items: readonly RoutineItem[];
+  children: ReactNode;
+}): ReactElement {
+  const { items, note } = props;
   const id = useId();
   const still = useStaticMotion();
   const clip = useMovingClip<HTMLElement>();
@@ -75,9 +88,10 @@ function Group(props: { kind: RoutineKind; items: readonly RoutineItem[]; childr
       <div className={styles.group}>
         <header className={styles.header}>
           <h2 id={id} className={styles.title}>
-            {ROUTINES.groups[kind]}
+            {props.title}
           </h2>
           {all > 0 ? <p className={styles.count}>{ROUTINES.on(on, all)}</p> : null}
+          {note === undefined ? null : <p className={styles.note}>{note}</p>}
         </header>
         <ul className={styles.list} aria-labelledby={id}>
           <AnimatePresence initial={false} custom={still}>
@@ -136,12 +150,13 @@ function RowBox(props: { open: boolean; id: string; children: ReactNode }): Reac
  * form that changes it. The page owns the data and the open row; every action is a callback.
  */
 export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentRoutinesProps<T>): ReactElement {
-  const { items, now, openId, runs, editing = null, current = null } = props;
+  const { items, now, openId, runs, title, notes, editing = null, current = null } = props;
   const still = useStaticMotion();
   const root = useRef<HTMLDivElement>(null);
   const names = useRef(new Map<string, HTMLButtonElement>());
   const editId = editing?.id ?? null;
-  const rows = ROUTINE_KINDS.flatMap((kind) => items.filter((item) => item.kind === kind));
+  const rows =
+    title === undefined ? ROUTINE_KINDS.flatMap((kind) => items.filter((item) => item.kind === kind)) : [...items];
   const news = useRunNews(items);
   const hasComposer = props.composer !== undefined && props.composer !== null && props.composer !== false;
 
@@ -185,7 +200,7 @@ export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentR
     const isEdited = editId === item.id;
     const open = openId === item.id || isEdited;
     const { live, last } = item;
-    const { onRun, onStop, onEdit, onDelete } = props;
+    const { onRun, onStop, onPause, onEdit, onDelete } = props;
     const edit = onEdit === undefined ? undefined : () => onEdit(item);
     const whyOf = (id: string): string =>
       last?.id === id ? last.why : ((openId === item.id ? runs?.find((run) => run.id === id)?.why : undefined) ?? '');
@@ -214,19 +229,23 @@ export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentR
                 now={now}
                 home={props.home ?? null}
                 runs={runs}
+                runsProblem={props.runsProblem}
                 report={props.report}
                 notice={props.notice}
                 onEdit={edit}
+                onAgain={() => props.onToggle(item, true)}
                 onOpenRun={props.onOpenRun}
               />
             )
           }
           whyOf={whyOf}
+          isMixed={title !== undefined}
           onOpenChange={(next) => props.onOpenChange(next ? item.id : null)}
           onMove={(move) => onMove(item.id, move)}
           onToggle={(on) => props.onToggle(item, on)}
           onRun={onRun === undefined ? undefined : () => onRun(item)}
           onStop={onStop === undefined || live === null ? undefined : () => onStop(item, live)}
+          onPause={onPause === undefined ? undefined : (until) => onPause(item, until)}
           onEdit={edit}
           onDelete={
             onDelete === undefined
@@ -246,7 +265,7 @@ export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentR
       ref={root}
       className={cn(styles.root, props.className)}
       role="group"
-      aria-label={ROUTINES.list}
+      aria-label={title ?? ROUTINES.list}
       tabIndex={-1}
       data-routines=""
     >
@@ -254,14 +273,22 @@ export function AgentRoutines<T extends RoutineItem = RoutineItem>(props: AgentR
         <div className={styles.composer}>{props.composer}</div>
       </Collapse>
       <AnimatePresence initial={false} custom={still}>
-        {ROUTINE_KINDS.map((kind) => {
-          const own = rows.filter((item) => item.kind === kind);
-          return own.length === 0 ? null : (
-            <Group key={kind} kind={kind} items={own}>
-              {own.map(rowOf)}
+        {title !== undefined ? (
+          rows.length === 0 ? null : (
+            <Group key="all" title={title} items={rows}>
+              {rows.map(rowOf)}
             </Group>
-          );
-        })}
+          )
+        ) : (
+          ROUTINE_KINDS.map((kind) => {
+            const own = rows.filter((item) => item.kind === kind);
+            return own.length === 0 ? null : (
+              <Group key={kind} title={ROUTINES.groups[kind]} note={notes?.[kind]} items={own}>
+                {own.map(rowOf)}
+              </Group>
+            );
+          })
+        )}
       </AnimatePresence>
       {rows.length === 0 && !hasComposer ? props.empty : null}
       <p className={styles.srOnly} role="status">

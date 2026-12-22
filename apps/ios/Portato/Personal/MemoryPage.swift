@@ -30,7 +30,7 @@ struct MemoryPage: View {
           }
           if notes.isEmpty { empty }
           if store.hasMoreNotes { more }
-        } else if store.failures[.notes] == nil {
+        } else if store.failures[.notes] == nil, isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the notes")
         }
         if let failure = store.failures[.notes] { ProblemLine(text: failure) }
@@ -103,9 +103,9 @@ struct MemoryPage: View {
   private func row(_ note: PersonalNote) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 0) {
       VStack(alignment: .leading, spacing: 4) {
-        Text(PlainText.visible(note.text)).font(.ui(.subheadline))
+        Text(PlainText.words(note.text)).font(.ui(.subheadline))
         if let quote = note.quote, !quote.isEmpty, quote != note.text {
-          Text("“\(PlainText.visible(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          Text("“\(PlainText.words(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
         }
         Text(origin(note)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
       }

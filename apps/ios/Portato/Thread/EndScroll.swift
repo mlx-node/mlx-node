@@ -8,6 +8,8 @@ struct EndScroll<Content: View>: View {
   let isGrowing: Bool
   /// Older rows come in above the others now: what the person sees stays in its place.
   var growsUp = false
+  /// Hears whether the end is on the screen.
+  var atEnd: (Bool) -> Void = { _ in }
   @ViewBuilder let content: Content
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var isAtEnd = true
@@ -77,6 +79,7 @@ struct EndScroll<Content: View>: View {
       if isAtEnd, !isTouched { goToEnd(animated: false) }
     }
     .onChange(of: rows) { if !isAtEnd { hasNews = true } }
+    .onChange(of: isAtEnd, initial: true) { atEnd(isAtEnd) }
     .onChange(of: isRunning) {
       if !isRunning { withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { floor = 0 } }
     }

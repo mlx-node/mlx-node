@@ -82,9 +82,10 @@
 
 .header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: 2px var(--space-3);
   padding: var(--space-4) calc(var(--inset) + var(--pad)) var(--space-2);
 }
 
@@ -102,6 +103,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.note {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--text-secondary);
+}
+
 .list {
   margin: 0;
   padding: 0 var(--inset) var(--inset);
@@ -110,6 +117,7 @@
 
 .item {
   position: relative;
+  scroll-margin-top: calc(var(--routines-under, 0px) + var(--space-4));
   list-style: none;
 }
 
@@ -172,12 +180,22 @@
 .name {
   display: flex;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   margin: 0;
   font: inherit;
 }
 
+.suggested.suggested {
+  flex: none;
+  margin-left: calc(-1 * var(--space-2));
+}
+
+.suggestedShort {
+  display: none;
+}
+
 .nameButton {
+  scroll-margin-top: calc(var(--routines-under, 0px) + var(--space-6));
   display: inline-flex;
   min-width: 0;
   max-width: 100%;
@@ -224,6 +242,7 @@
   flex: none;
   align-items: center;
   gap: var(--space-1);
+  margin-left: auto;
   cursor: default;
 }
 
@@ -621,6 +640,12 @@
   line-height: var(--leading-body);
 }
 
+.sectionActions {
+  display: flex;
+  flex: none;
+  gap: var(--space-4);
+}
+
 .quietButton.quietButton {
   justify-self: start;
   color: var(--text-secondary);
@@ -688,6 +713,22 @@
 }
 
 .fact dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.answers {
+  display: grid;
+  max-width: 72ch;
+  margin: 0;
+  gap: var(--space-3);
+}
+
+.answer dt {
+  color: var(--text-secondary);
+}
+
+.answer dd {
   margin: 0;
   overflow-wrap: anywhere;
 }
@@ -771,6 +812,18 @@
 
 /* The menu has Run now too, so the button gives its room to the title. A run in progress keeps its Stop. */
 @container routines (max-width: 420px) {
+  .suggestedLong {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .suggestedShort {
+    display: inline;
+  }
+
   .runSlot:not([data-stop]),
   .runLabel {
     display: none;
@@ -827,5 +880,12 @@
     width: 100%;
     background: color-mix(in oklab, var(--accent) 36%, transparent);
     animation: none;
+  }
+}
+
+/* The mark alone says where it goes, so what it looks at keeps its room. */
+@container routines (max-width: 300px) {
+  .goesText {
+    display: none;
   }
 }

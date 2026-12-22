@@ -44,6 +44,17 @@ private struct PersonalLine: Identifiable, Equatable {
   var id: ID
   var body: Body
   var isLive: Bool { if case .entry(let row, _, _) = body { row.isLive } else { false } }
+  /// Only this and the lines above it are there before the person said anything.
+  var isHello: Bool {
+    switch body {
+    case .mark(.card(let message)): message.kind == .hello
+    case .mark: true
+    case .entry: false
+    }
+  }
+  private var call: PersonalCall? {
+    if case .entry(let row, _, _) = body, case .record(let call) = row.kind { call } else { nil }
+  }
 
   static func make(_ rows: [PersonalRow], _ store: PersonalStore) -> [PersonalLine] {
     let thread = store.thread
@@ -71,17 +82,29 @@ private struct PersonalLine: Identifiable, Equatable {
           PersonalLine(id: .entry(session: session, row.id), body: .entry(row, session: session, about: about)))
       }
     }
+    // Only one card of a job has buttons, in all that is on the page.
+    let newest = PersonalCall.newest(lines.lazy.compactMap(\.call))
+    for index in lines.indices {
+      guard case .entry(var row, let session, let about) = lines[index].body, var call = lines[index].call,
+        let job = call.head?.draft, newest[job] == call.call
+      else { continue }
+      call.isNewest = true
+      row.kind = .record(call)
+      lines[index].body = .entry(row, session: session, about: about)
+    }
     return lines
   }
 }
 
 extension PersonalStore {
-  /// The words of `message:<id>` or `job:<id>`.
+  /// The words of `message:<id>` or `job:<id>`, as above the message box.
   fileprivate func words(of subject: String) -> String? {
     let parts = subject.split(separator: ":", maxSplits: 1).map(String.init)
     guard parts.count == 2 else { return nil }
-    let text = parts[0] == "job" ? job(parts[1])?.title : message(parts[1]).map { $0.question ?? $0.title }
-    return text.map(PlainText.oneLine).flatMap { $0.isEmpty ? nil : $0 }
+    let isJob = parts[0] == "job"
+    let text = isJob ? job(parts[1])?.title : message(parts[1]).map { $0.question ?? $0.title }
+    let line = PlainText.wordsLine(text ?? "")
+    return line.isEmpty ? nil : "\(isJob ? "Change" : "To"): \(line)"
   }
 }
 
@@ -91,6 +114,7 @@ struct PersonalThreadView: View {
   let draft: Draft
   /// Nothing covers the thread, so what is on the screen is read.
   let isOnTop: Bool
+  @Binding var isAtEnd: Bool
   let setReminder: (PersonalState.NotSet) -> Void
   @Environment(Navigator.self) private var navigator
   @Environment(\.accessibilityReduceMotion) private var reduce
@@ -105,27 +129,32 @@ struct PersonalThreadView: View {
     let lines = PersonalLine.make(store.rows(), store)
     ScrollViewReader { scroll in
       Group {
-        if thread.isEmpty {
+        if thread.isEmpty, lines.allSatisfy(\.isHello) {
           ScrollView {
             LazyVStack(spacing: 0) {
               content(lines)
-              if session.link.isOnline { PersonalStarters(draft: draft) }
+              if thread.isLoaded, session.link.isOnline { PersonalStarters(draft: draft) }
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
             .readableWidth()
           }
           .scrollDismissesKeyboard(.interactively)
+          .onAppear { isAtEnd = true }
         } else {
           EndScroll(
             rows: lines.last?.id.hashValue ?? 0, isRunning: thread.live?.state.turn != nil,
-            isGrowing: lines.last?.isLive ?? false, growsUp: isGrowing
+            isGrowing: lines.last?.isLive ?? false, growsUp: isGrowing, atEnd: { isAtEnd = $0 }
           ) {
             content(lines)
           }
         }
       }
-      .task(id: navigator.openedMessage) { await show(navigator.openedMessage, scroll) }
+      .task(id: navigator.opened) {
+        guard let opened = navigator.opened else { return }
+        await show(opened, scroll)
+        if !Task.isCancelled { navigator.opened = nil }
+      }
     }
   }
 
@@ -133,6 +162,9 @@ struct PersonalThreadView: View {
     if store.hasEarlier { earlier }
     if let text = store.failures[.thread] ?? store.failures[.messages] {
       ProblemLine(text: text, tone: .warning).padding(.top, 12)
+    } else if !thread.isLoaded, session.tellsLinkIsDown {
+      // This phone keeps the messages, but not what was said.
+      NoteLine(text: "Your conversation shows when \(session.host.name) is connected again.").padding(.top, 12)
     }
     ForEach(lines) { line in
       switch line.body {
@@ -163,7 +195,7 @@ struct PersonalThreadView: View {
     let context = page.context(part)
     return VStack(alignment: .trailing, spacing: 0) {
       if let about {
-        Label("To: \(about)", systemImage: "arrowshape.turn.up.left").lineLimit(1)
+        Label(about, systemImage: "arrowshape.turn.up.left").lineLimit(1)
           .font(.ui(.caption)).foregroundStyle(Theme.tertiary).padding(.top, 24).padding(.bottom, -16)
       }
       TranscriptRowView(row: row, folder: nil, context: context).equatable()
@@ -178,14 +210,14 @@ struct PersonalThreadView: View {
     case .day(let day):
       QuietRow(text: QuietText(text: PersonalWords.line(PersonalWords.day(day)), isRule: true)).padding(.top, 24)
     case .fresh(let files):
-      let names = files.map(PlainText.oneLine).joined(separator: ", ")
+      let names = files.map(PlainText.wordsLine).joined(separator: ", ")
       let detail = files.isEmpty ? nil : "No longer open: \(names). Attach a file again to ask about it."
       QuietRow(text: QuietText(text: "\(PersonalWords.name(store.state)) starts fresh here", detail: detail))
         .padding(.top, 24)
     case .news(let since):
       HStack(spacing: 12) {
         Theme.accentStrong.frame(height: 1)
-        Text(since.map { "New since \(PersonalWords.day($0))" } ?? "New").font(.ui(.footnote, .medium)).layoutPriority(1)
+        Text(news(since)).font(.ui(.footnote, .medium)).layoutPriority(1)
         Theme.accentStrong.frame(height: 1)
       }
       .padding(.top, 24)
@@ -196,6 +228,11 @@ struct PersonalThreadView: View {
         .modifier(ReadOnScreen(id: message.id, store: store, isOnTop: isOnTop))
     case .turn: EmptyView()
     }
+  }
+
+  private func news(_ since: Date?) -> String {
+    guard let since else { return "New" }
+    return "New since \(Calendar.current.isDateInToday(since) ? PersonalWords.clock(since) : PersonalWords.day(since))"
   }
 
   private var earlier: some View {
@@ -217,24 +254,25 @@ struct PersonalThreadView: View {
 
   // MARK: Actions
 
-  /// The card of a notification that the person opened, or its own page when the thread does not show it.
-  private func show(_ message: String?, _ scroll: ScrollViewProxy) async {
-    guard let message else { return }
-    // The list can be on its way.
-    for _ in 0..<10 where store.message(message) == nil && !Task.isCancelled {
+  /// The card of a notification that the person opened, or its own page when the thread does not show it. The messages of
+  /// a night begin at the line "New".
+  private func show(_ opened: Navigator.Opened, _ scroll: ScrollViewProxy) async {
+    guard opened.message != nil || opened.isNews else { return }
+    let row = opened.message.map { "card:\($0)" } ?? "news"
+    // The list and the thread can be on their way.
+    for _ in 0..<15 where !Task.isCancelled {
+      if store.rows().contains(where: { $0.id == row }), thread.isLoaded || !session.link.isOnline { break }
       try? await Task.sleep(for: .milliseconds(200))
     }
     guard !Task.isCancelled else { return }
-    let card = "card:\(message)", isHere = store.rows().contains { $0.id == card }
-    if isHere {
+    if store.rows().contains(where: { $0.id == row }) {
       try? await Task.sleep(for: .milliseconds(200))
       withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) {
-        scroll.scrollTo(PersonalLine.ID.mark(card), anchor: .center)
+        scroll.scrollTo(PersonalLine.ID.mark(row), anchor: opened.isNews ? .top : .center)
       }
-    } else {
+    } else if let message = opened.message {
       actions.openMessage(message)
     }
-    navigator.openedMessage = nil
   }
 
   private func save(_ notSet: PersonalState.NotSet) async {

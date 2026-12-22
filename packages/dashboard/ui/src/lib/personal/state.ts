@@ -44,6 +44,8 @@ export function createPersonalState({ pushed, hold, load }: PersonalStateDeps): 
   let generation = getConnectionGeneration();
   /** Moves with each push and each answer shown: an answer counts only while it stands where it was asked. */
   let marker = 0;
+  /** A push can hold more than the answer of a write that was on its way. */
+  let pushes = 0;
   let end: (() => void) | null = null;
 
   const show = (next: PersonalSnapshot): void => {
@@ -58,7 +60,9 @@ export function createPersonalState({ pushed, hold, load }: PersonalStateDeps): 
 
   const onPush = (): void => {
     const state = pushed.getSnapshot();
-    if (state !== null && state !== snapshot.state) take(state);
+    if (state === null || state === snapshot.state) return;
+    pushes += 1;
+    take(state);
   };
 
   const read = async (): Promise<void> => {
@@ -111,10 +115,10 @@ export function createPersonalState({ pushed, hold, load }: PersonalStateDeps): 
     getSnapshot: () => snapshot,
     reload: read,
     async write(call) {
-      const asked = marker;
+      const asked = pushes;
       const from = generation;
       const { state } = await call();
-      if (marker === asked && from === generation) take(state);
+      if (pushes === asked && from === generation) take(state);
       return state;
     },
   };

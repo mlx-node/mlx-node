@@ -6,7 +6,7 @@ enum PersonalWords {
   static let agent = "Personal"
 
   static func name(_ state: PersonalState?) -> String {
-    let name = PlainText.oneLine(state?.agentName ?? "")
+    let name = PlainText.wordsLine(state?.agentName ?? "")
     return name.isEmpty ? agent : name
   }
 
@@ -29,6 +29,12 @@ enum PersonalWords {
   }
 
   static func time(_ date: Date, now: Date = .now) -> String { "\(day(date, now: now)) \(clock(date))" }
+
+  /// What stands on this phone is from `since`.
+  static func away(_ host: String, since: Date?) -> String {
+    let line = "\(host) is not connected."
+    return since.map { "From \(time($0)). \(line)" } ?? line
+  }
 
   /// The first letter in upper case, for a line that begins with a day.
   static func line(_ text: String) -> String { text.prefix(1).uppercased() + text.dropFirst() }
@@ -90,7 +96,7 @@ enum PersonalWords {
   }
 
   static func tells(_ input: JobInput) -> String {
-    let when = PlainText.visible(input.tellWhen)
+    let when = PlainText.words(input.tellWhen)
     if !when.isEmpty { return line(when) }
     return input.kind == .task ? "When it is done" : input.target == nil ? "Each time" : "At each change"
   }

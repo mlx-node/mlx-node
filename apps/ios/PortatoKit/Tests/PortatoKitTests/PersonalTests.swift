@@ -13,6 +13,21 @@ struct PersonalTests {
 
   private static func date(_ text: String) throws -> Date { try #require(ISO8601DateFormatter().date(from: text)) }
 
+  /// Phones count the years in other calendars too. The computer counts in this one.
+  private static let calendars: [Calendar.Identifier] = [.gregorian, .buddhist, .japanese, .persian, .hebrew]
+
+  @Test(arguments: calendars) func thePhoneCountsInAnotherCalendar(_ identifier: Calendar.Identifier) throws {
+    var phone = Calendar(identifier: identifier)
+    phone.timeZone = try #require(TimeZone(identifier: "Asia/Bangkok"))
+    let now = try Self.date("2026-12-24T09:20:00+07:00")
+    var edit = PlanEdit(reminder: "Bins", now: now, calendar: phone)
+    #expect(edit.day == 24 && edit.month == 12 && edit.clock == 10 * 60 && edit.days == [.thu])
+    edit.repeats = .week
+    #expect(edit.plan == .week(days: [.thu], time: "10:00", every: 1, from: "2026-12-21"))
+    #expect(LocalTime("2026-12-25T17:00")?.date(in: phone) == (try Self.date("2026-12-25T17:00:00+07:00")))
+    #expect(phone.gregorian.identifier == .gregorian && phone.gregorian.timeZone == phone.timeZone)
+  }
+
   // MARK: The place of a card
 
   private struct Case {
@@ -184,6 +199,32 @@ struct PersonalTests {
   }
 
   /// A source is the only thing that opens a page.
+  /// The card says so, and it has no Turn on: the person cannot see what the job does.
+  @Test func aJobWithSomethingNewIsMarked() throws {
+    let known: [String: JSON] = [
+      "id": "j", "state": "draft", "kind": "monitor", "title": "T", "reads": "web", "delivery": "message",
+      "plan": ["type": "every", "minutes": 60], "target": ["type": "feed", "url": "https://a.example"],
+    ]
+    func job(_ more: [String: JSON]) -> PersonalJob? { PersonalJob(.object(known.merging(more) { $1 })) }
+    #expect(job([:])?.input.isUnknown == false)
+    let news: [[String: JSON]] = [["reads": "mail"], ["delivery": "sms"], ["target": ["type": "mail"]], ["target": nil]]
+    for new in news { #expect(job(new)?.input.isUnknown == true, "\(new)") }
+    #expect(job(["kind": "routine", "target": nil])?.input.isUnknown == false)
+    // A change that this app cannot read is still a change.
+    let change = try #require(job(["state": "on", "proposal": ["input": ["kind": "dream"], "when": "At night"]]))
+    #expect(change.isProposed && change.proposal?.input.isUnknown == true && !change.input.isUnknown)
+  }
+
+  /// The same as the first run on the computer.
+  @Test func theFirstRunHasTheDefaultsOfTheComputer() throws {
+    let start = PersonalStart().json
+    #expect(start.quiet == ["on": true, "from": "22:00", "to": "07:30"])
+    #expect(start.brief.time == "08:00" && start.brief.days == "daily" && start.language.isNull && start.style == "short")
+    let tags = PersonalStart.languages
+    #expect(tags.count == 29 && Set(tags).count == 29 && tags == tags.sorted())
+    #expect(["en-GB", "pt-BR", "zh-Hans", "nb", "uk"].allSatisfy(tags.contains))
+  }
+
   @Test func aSourceOpensOnlyWebPages() {
     func url(_ text: String) -> URL? { PersonalSource(["title": "t", "url": .string(text)]).url }
     #expect(url("https://example.com/a") != nil && url("HTTP://example.com") != nil)
@@ -360,6 +401,20 @@ struct PersonalTests {
     let again = "Remind me every Monday evening that I have to put the bins out, and that I call the plumber."
     parts.change(from: first, to: again)
     #expect(parts.parts(of: again).isEmpty)
+  }
+
+  /// The words of a queued message came back: the app does not know who wrote them.
+  @Test @MainActor func aLongTextThatCameBackIsNotTyped() {
+    let long = String(repeating: "word ", count: 30), short = "Call her at five"
+    let draft = Draft(tracksPaste: true)
+    draft.giveBack(short)
+    #expect(draft.take().pasted.isEmpty)
+    draft.giveBack(long)
+    draft.text += "and this"
+    #expect(draft.take().pasted == [long.trimmingCharacters(in: .whitespaces)])
+    let chat = Draft()
+    chat.giveBack(long)
+    #expect(chat.take().pasted.isEmpty)
   }
 
   @Test func emojiKeepTheirPlace() {

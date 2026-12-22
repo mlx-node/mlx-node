@@ -60,6 +60,13 @@ public final class PersonalStore {
   static let todayPause: TimeInterval = 5
   private var settled: Date?
   @ObservationIgnored private var typedAt: Date?
+  /// Opened on this phone, and the computer did not say yet that it knows.
+  @ObservationIgnored private var read: Set<String> = []
+  @ObservationIgnored private var isFlushing = false
+  /// Goes up when the lists start again. An answer to a question from before it does not count.
+  @ObservationIgnored private var round = 0
+  /// Which notes ``notes`` has.
+  @ObservationIgnored private var listed: NoteFilter?
   private struct Sent {
     var text: String
     var attachments: [Attachment]
@@ -75,6 +82,8 @@ public final class PersonalStore {
   @ObservationIgnored private var copy: PersonalCopy?
   /// The answers behind the lists, as the copy keeps them.
   @ObservationIgnored private var raw: [String: JSON] = [:]
+  /// The number of the notes in ``raw``.
+  @ObservationIgnored private var savedNotes: Int?
   @ObservationIgnored private var writing: Task<Void, Never>?
   @ObservationIgnored private var isCopyOld = false
   @ObservationIgnored private let now: () -> Date
@@ -101,6 +110,8 @@ public final class PersonalStore {
   func connect(_ channel: any HostChannel, host: String) {
     self.channel = channel
     self.host = host
+    round += 1
+    (isAsking, isFlushing, todayAt) = (false, false, nil)
     loads = loads.mapValues { Load(users: $0.users) }
     thread.connect(channel)
     guard copy == nil, let copyFolder else { return }
@@ -108,9 +119,14 @@ public final class PersonalStore {
     if state == nil, let saved = copy?.read() { restore(saved) }
   }
 
-  /// After a new link: the answers that waited, and the state for a page that still has none.
+  /// After a new link: what waited, and the state for a page that still has none. A list that did not load is asked for
+  /// again with the state that the link brings.
   func linked() {
-    Task { await sendWaiting() }
+    Task {
+      await sendWaiting()
+      await sendRead()
+    }
+    for list in failures.keys { loads[list]?.seen = nil }
     if let live = thread.live { Task { await live.releaseEdits() } }
     if isInUse, state == nil || problem != nil { ask() }
   }
@@ -138,24 +154,30 @@ public final class PersonalStore {
   /// The state as the event `personal` or an answer has it.
   func take(_ json: JSON) {
     guard json.object != nil else { return }
-    let next = PersonalState(json)
+    var next = PersonalState(json)
+    let waiting = outbox.waiting(for: host), old = state
+    next.unread.removeAll { id in read.contains(id) || waiting.contains { $0.message == id } }
     problem = nil
     (stateAt, heardAt) = (now(), now())
-    if next != state { state = next }
+    if next != old { state = next }
     raw["state"] = json
     if !next.isSetUp {
-      forgetLists()
+      if old?.isSetUp != false { forgetLists() }
     } else {
       thread.follow(next.conversationId)
+      if next.problem == nil, next.rev.notes != savedNotes { renewNotes() }
     }
     save()
     for list in List.allCases { check(list) }
+    // The computer was too slow for these, and the link is still the same.
+    if !waiting.isEmpty { Task { await sendWaiting() } }
   }
 
   private func forgetLists() {
-    (today, jobs, notes, noteCount, hasMoreNotes) = (nil, nil, nil, 0, false)
+    round += 1
+    (today, jobs, notes, noteCount, hasMoreNotes, listed) = (nil, nil, nil, 0, false, nil)
     (newest, hasMoreMessages, known, changes, failures) = (nil, false, [:], [:], [:])
-    subject = nil
+    (subject, read, todayAt) = (nil, [], nil)
     thread.clear()
     raw = raw.filter { $0.key == "state" }
     loads = loads.mapValues { Load(users: $0.users) }
@@ -175,7 +197,11 @@ public final class PersonalStore {
 
   private func call(_ method: String, _ path: String, _ body: JSON? = nil) async throws(RemoteError) -> JSON {
     guard let channel else { throw .disconnected }
-    return try await channel.call(method, path, body)
+    let start = round
+    let answer = try await channel.call(method, path, body)
+    // Personal was deleted meanwhile: nothing of it may come back.
+    guard start == round else { throw .disconnected }
+    return answer
   }
 
   private func path(_ route: String, _ query: [String: String?]) -> String {
@@ -192,6 +218,7 @@ public final class PersonalStore {
   public func use(_ list: List) async {
     loads[list, default: Load()].users += 1
     defer { loads[list, default: Load(users: 1)].users -= 1 }
+    if failures[list] != nil { loads[list]?.seen = nil }
     if state == nil || problem != nil { ask() }
     check(list)
     while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
@@ -226,10 +253,11 @@ public final class PersonalStore {
   }
 
   public func reload(_ list: List) {
-    guard let channel else { return }
+    guard channel != nil else { return }
     if loads[list, default: Load()].isRunning { return loads[list, default: Load()].isStale = true }
     loads[list, default: Load()].isRunning = true
     if list == .today { todayAt = now() }
+    let start = round
     Task {
       var isAgain = true, isCut = false
       while isAgain {
@@ -237,14 +265,15 @@ public final class PersonalStore {
         let numbers = numbers(list)
         do throws(RemoteError) {
           try await load(list)
-          guard self.channel === channel else { return }
+          guard start == round else { return }
           failures[list] = nil
           heardAt = now()
           loads[list, default: Load()].seen = numbers
           save()
         } catch {
-          guard self.channel === channel else { return }
+          guard start == round else { return }
           isCut = error == .disconnected
+          if list == .notes { findHere() }
           if !isCut {
             // Not again before the number moves or the person asks.
             failures[list] = error.message
@@ -292,10 +321,13 @@ public final class PersonalStore {
   public func message(_ id: String) -> PersonalMessage? { known[id] }
 
   private func keep(_ messages: [PersonalMessage]) {
+    let waiting = outbox.waiting(for: host)
     for var message in messages {
       let old = known[message.id]
       // Lists come without the report.
       if message.report == nil, message.hasReport { message.report = old?.report }
+      if read.contains(message.id) { message.isRead = true }
+      if let answer = waiting.last(where: { $0.message == message.id })?.answer { show(answer, on: &message) }
       if message != old { known[message.id] = message }
     }
   }
@@ -315,8 +347,10 @@ public final class PersonalStore {
   }
 
   private func showMessages(_ list: [PersonalMessage], hasMore: Bool) {
-    keep(list)
     let ids = Set(list.map(\.id)), last = list.last?.at ?? .distantPast
+    // What the computer deleted: the page has everything that is newer than its end.
+    for (id, message) in known where !ids.contains(id) && (!hasMore || message.at > last) { known[id] = nil }
+    keep(list)
     let older = (messages ?? []).filter { !ids.contains($0.id) && $0.at < last }
     // The end of the new page touches the older ones only when nothing is between them.
     let isWhole = !older.isEmpty && newest.map { !ids.isDisjoint(with: $0) } == true
@@ -350,10 +384,23 @@ public final class PersonalStore {
   /// The cards that were on the screen.
   public func markRead(_ ids: [String]) {
     let unread = ids.filter(isUnread)
-    guard !unread.isEmpty, channel != nil else { return }
+    guard !unread.isEmpty else { return }
     state?.unread.removeAll { unread.contains($0) }
     for id in unread { known[id]?.isRead = true }
-    Task { _ = try? await call("POST", "/api/personal/messages/read", ["ids": .array(unread.map(JSON.string))]) }
+    read.formUnion(unread)
+    Task { await sendRead() }
+  }
+
+  /// Without a link the ids wait for the next one.
+  private func sendRead() async {
+    let ids = read.sorted()
+    guard !ids.isEmpty else { return }
+    do throws(RemoteError) {
+      _ = try await call("POST", "/api/personal/messages/read", ["ids": .array(ids.map(JSON.string))])
+    } catch {
+      guard case .refused = error else { return }
+    }
+    read.subtract(ids)
   }
 
   public enum Delivery: Sendable, Equatable {
@@ -376,6 +423,8 @@ public final class PersonalStore {
       switch error {
       case .disconnected, .unknownOutcome, .timeout:
         outbox.add(answer, to: id, host: host)
+        // The link can still be there, and then no new one sends it.
+        if error != .disconnected { sendLater() }
         return .waits
       case .refused(_, _, _, 404): return .sent
       case .refused:
@@ -389,6 +438,11 @@ public final class PersonalStore {
   private func show(_ answer: MessageAnswer, on id: String) {
     state?.unread.removeAll { $0 == id }
     guard var message = known[id] else { return }
+    show(answer, on: &message)
+    known[id] = message
+  }
+
+  private func show(_ answer: MessageAnswer, on message: inout PersonalMessage) {
     message.isRead = true
     switch answer {
     case .done, .quieter: message.state = .done
@@ -397,7 +451,6 @@ public final class PersonalStore {
       message.state = .later
       if case .at(let date) = until.fixed(now: now()) { message.laterUntil = date }
     }
-    known[id] = message
   }
 
   /// Done for all.
@@ -407,8 +460,17 @@ public final class PersonalStore {
   }
 
   func sendWaiting() async {
-    guard let channel, !outbox.waiting(for: host).isEmpty else { return }
+    guard let channel, !isFlushing, !outbox.waiting(for: host).isEmpty else { return }
+    isFlushing = true
+    defer { isFlushing = false }
     await outbox.flush(host: host, over: channel)
+  }
+
+  private func sendLater() {
+    Task { [weak self] in
+      try? await Task.sleep(for: .seconds(10))
+      await self?.sendWaiting()
+    }
   }
 
   // MARK: Thread
@@ -419,9 +481,10 @@ public final class PersonalStore {
   /// The person set the reminder or saved the note of the message of `at`.
   public func settle(_ at: Date) { settled = at }
 
-  /// The rows of the page, oldest first. Before the first session these are the messages alone.
+  /// The rows of the page, oldest first. Before the first session, and until the parts are here, these are the messages
+  /// alone.
   public func rows(now: Date = .now) -> [PersonalRow] {
-    if thread.isEmpty {
+    if thread.isEmpty || !thread.isLoaded {
       let part = ThreadPart(new: "", startedAt: .distantPast)
       let piece = ThreadPiece(part: part, entries: [], messages: messages ?? [])
       return PersonalRow.make([piece], news: thread.news, now: now)
@@ -429,7 +492,7 @@ public final class PersonalStore {
     return PersonalRow.make(thread.pieces(known.values), news: thread.news, now: now)
   }
 
-  public var hasEarlier: Bool { thread.isEmpty ? hasMoreMessages : thread.hasEarlier }
+  public var hasEarlier: Bool { thread.isLoaded && (thread.isEmpty ? hasMoreMessages : thread.hasEarlier) }
 
   public func showEarlier() async throws(RemoteError) {
     if thread.isEmpty { return try await loadMoreMessages() }
@@ -454,9 +517,7 @@ public final class PersonalStore {
       thread.follow(session)
       thread.live?.remember(sent)
     }
-    guard let about else { return }
-    if about.kind == .message { show(.done, on: about.id) }
-    await thread.readSubjects()
+    if let about, about.kind == .message { show(.done, on: about.id) }
   }
 
   /// Sends a message of the thread once more, as this phone sent it when it was the last one from here.
@@ -501,13 +562,15 @@ public final class PersonalStore {
     try take(job: try await call("POST", "/api/personal/jobs/\(id)/state", .object(body)).job)
   }
 
-  /// Changes the title and the plan. What stays the same is not sent.
+  /// Changes the title and the plan. What stays the same is not sent. A new time turns a job on that ended: the computer
+  /// keeps the time and nothing else.
   public func change(_ job: PersonalJob, title: String, plan: JobPlan) async throws(RemoteError) {
     var body: [String: JSON] = [:]
     if title != job.title { body["title"] = .string(title) }
     if plan != job.input.plan { body["plan"] = plan.json }
     guard !body.isEmpty else { return }
     try take(job: try await call("PATCH", "/api/personal/jobs/\(job.id)", .object(body)).job)
+    if job.state == .ended, body["plan"] != nil { try await setJob(job.id, .on) }
   }
 
   /// Undo of Less of this: the job tells with messages again.
@@ -521,6 +584,17 @@ public final class PersonalStore {
 
   public func preview(_ input: JobInput) async throws(RemoteError) -> JobPreview {
     JobPreview(try await call("POST", "/api/personal/jobs/preview", input.json))
+  }
+
+  /// The next times of a job that the agent wrote. The computer looks at the target in a question, and this one may get
+  /// nothing before the person turned the job on. So the target stays out, and what the computer says about it too.
+  public func times(of proposal: JobInput) async throws(RemoteError) -> JobPreview {
+    guard proposal.target != nil else { return try await preview(proposal) }
+    var input = proposal
+    input.target = nil
+    var answer = try await preview(input)
+    answer.problem = nil
+    return answer
   }
 
   /// A job with its last runs, newest first. One that ended long ago is in no list.
@@ -558,20 +632,34 @@ public final class PersonalStore {
   public func find(_ filter: NoteFilter) {
     guard filter != self.filter else { return }
     self.filter = filter
+    // Without a link the next one asks for it.
+    loads[.notes]?.seen = nil
     reload(.notes)
   }
 
-  private func query(before: String? = nil) -> String {
+  private func query(before: String? = nil, limit: Int? = nil) -> String {
     let words = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
     return path(
-      "notes", ["query": words.isEmpty ? nil : words, "kind": filter.kind?.rawValue, "before": before])
+      "notes",
+      [
+        "query": words.isEmpty ? nil : words, "kind": filter.kind?.rawValue, "before": before,
+        "limit": limit.map(String.init),
+      ])
   }
 
+  /// The most notes in one answer, and how many come without a number.
+  static let mostNotes = 500, notePage = 100
+
   private func loadNotes() async throws(RemoteError) {
-    let asked = filter
-    let answer = try await call("GET", query())
+    let asked = filter, numbers = numbers(.notes)
+    // What the person loaded with Show more stays on the page.
+    let count = asked == listed ? min(notes?.count ?? 0, Self.mostNotes) : 0
+    let answer = try await call("GET", query(limit: count > Self.notePage ? count : nil))
     guard asked == filter else { return }
-    if asked == NoteFilter() { raw["notes"] = answer }
+    if asked == NoteFilter(), numbers == self.numbers(.notes) {
+      raw["notes"] = answer
+      savedNotes = state?.rev.notes
+    }
     showNotes(answer)
   }
 
@@ -580,6 +668,26 @@ public final class PersonalStore {
     if next != notes { notes = next }
     noteCount = json.total.int ?? next.count
     hasMoreNotes = json.hasMore.bool ?? false
+    listed = filter
+  }
+
+  /// The computer did not answer: the notes of the copy that have the words.
+  private func findHere() {
+    guard filter != listed, let saved = raw["notes"] else { return }
+    let words = filter.query.split(whereSeparator: \.isWhitespace)
+    let found = saved.notes.array.compactMap(PersonalNote.init).filter { note in
+      (filter.kind == nil || note.kind == filter.kind) && words.allSatisfy { note.text.localizedStandardContains($0) }
+    }
+    (notes, noteCount, hasMoreNotes, listed) = (found, found.count, false, filter)
+  }
+
+  /// The notes changed. One that is gone from the computer must go from the copy too, so it is made again.
+  private func renewNotes() {
+    guard raw["notes"] != nil else { return }
+    raw["notes"] = nil
+    guard loads[.notes]?.users ?? 0 == 0 else { return }
+    (notes, noteCount, hasMoreNotes, filter, listed) = (nil, 0, false, NoteFilter(), nil)
+    reload(.notes)
   }
 
   public func loadMoreNotes() async throws(RemoteError) {
@@ -613,6 +721,11 @@ public final class PersonalStore {
     }
     if notes?.contains(where: { $0.id == id }) == true { noteCount = max(0, noteCount - 1) }
     notes?.removeAll { $0.id == id }
+    if var copy = raw["notes"]?.object {
+      copy["notes"] = copy["notes"].map { .array($0.array.filter { $0.id.string != id }) }
+      raw["notes"] = .object(copy)
+      save()
+    }
     return change?.id
   }
 
@@ -653,11 +766,16 @@ public final class PersonalStore {
   private func restore(_ saved: JSON) {
     raw = (saved.lists.object ?? [:])
     guard let state = raw["state"] else { return }
+    let waiting = outbox.waiting(for: host)
     self.state = PersonalState(state)
+    self.state?.unread.removeAll { id in waiting.contains { $0.message == id } }
     heardAt = saved.at.date
     if let today = raw["today"] { showToday(today) }
     if let jobs = raw["jobs"] { showJobs(jobs) }
-    if let notes = raw["notes"] { showNotes(notes) }
+    if let notes = raw["notes"] {
+      showNotes(notes)
+      savedNotes = self.state?.rev.notes
+    }
     if let messages = raw["messages"] {
       showMessages(messages.messages.array.compactMap(PersonalMessage.init), hasMore: messages.hasMore.bool ?? false)
     }

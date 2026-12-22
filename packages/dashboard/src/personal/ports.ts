@@ -359,6 +359,11 @@ export interface PersonalAgentSource {
   /** A web call of the thread: null lets it go, a sentence for the model refuses it. */
   refuseWeb(input: { sessionId: string; tool: 'web_search' | 'web_fetch'; value: string }): string | null;
   secretNeedles(): string[];
+  /**
+   * A message of the user needs a new agent process: the background run on the old one stops and waits again. Resolves
+   * once it is over; never throws.
+   */
+  makeWay(): Promise<void>;
 }
 
 /** One background run on the agent, from a new hidden session to its end. */
@@ -659,8 +664,8 @@ export interface PersonalApi {
   // From MAIN and the chat service
   setPresence(presence: Presence): void;
   command(command: PersonalCommand): void;
-  /** Work of the user started or ended somewhere in the app. */
-  busyChanged(): void;
+  /** Work of the user started or ended somewhere in the app. `models`: what answers them in Chat and Work now. */
+  busyChanged(models?: readonly string[]): void;
   close(): Promise<void>;
 }
 

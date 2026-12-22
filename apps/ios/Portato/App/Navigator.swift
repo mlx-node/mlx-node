@@ -47,8 +47,21 @@ final class Navigator {
   @ObservationIgnored private(set) var beginnings: [ChatMode: Int] = [:]
   /// By conversation: the text of the message that a started rewind removes.
   @ObservationIgnored var rewinding: [String: String] = [:]
-  /// The message of Personal whose notification the person opened. Its page takes it.
-  var openedMessage: String?
+  /// A notification of Personal that the person opened. Its page goes there and takes it.
+  struct Opened: Equatable {
+    /// Two taps on the same notification are two.
+    var number: Int
+    /// Nil for the messages of a night, and for the end of an answer.
+    var message: String?
+    /// It told several messages.
+    var isNews: Bool
+  }
+  var opened: Opened?
+  @ObservationIgnored private var taps = 0
+  /// The person sees the end of Personal's thread, where a new message comes. The page says it.
+  var seesPersonal = false
+  /// How many sheets and pickers are open above the page, from the message box and what stands with it.
+  var covers = 0
 
   init(host: String?) {
     self.host = host
@@ -77,7 +90,8 @@ final class Navigator {
   func go(to notice: PushNotice) {
     (isPairing, isSettingsOpen, isSidebarOpen) = (false, false, false)
     if notice.isPersonal {
-      openedMessage = notice.messageId
+      taps += 1
+      opened = Opened(number: taps, message: notice.messageId, isNews: notice.role == .tells)
       pick(.personal)
     } else if notice.subject == PushNotice.images {
       pick(.images)
@@ -95,7 +109,7 @@ final class Navigator {
   var subject: String? {
     guard !isPairing, !isSettingsOpen, !isSidebarOpen else { return nil }
     switch area {
-    case .personal: return PushNotice.personal
+    case .personal: return seesPersonal ? PushNotice.personal : nil
     case .images: return PushNotice.images
     case .engine: return nil
     case .mode(let mode): if case .conversation(let id) = page(mode) { return id } else { return nil }
@@ -149,4 +163,27 @@ final class Navigator {
     mails[key] = edit
     return edit
   }
+}
+
+/// Counts a sheet or a picker of the message box in ``Navigator/covers`` while it is open.
+private struct Covers: ViewModifier {
+  let isOpen: Bool
+  @Environment(Navigator.self) private var navigator
+  @State private var isCounted = false
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: isOpen, initial: true) { count(isOpen) }
+      .onDisappear { count(false) }
+  }
+
+  private func count(_ isOpen: Bool) {
+    guard isOpen != isCounted else { return }
+    isCounted = isOpen
+    navigator.covers += isOpen ? 1 : -1
+  }
+}
+
+extension View {
+  func covers(_ isOpen: Bool) -> some View { modifier(Covers(isOpen: isOpen)) }
 }

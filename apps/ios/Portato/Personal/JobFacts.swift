@@ -31,6 +31,11 @@ struct JobFacts: View {
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
       }
+      if input.isUnknown {
+        ProblemLine(
+          text: "This app does not know all that it does. Update Portato on this \(UIDevice.current.model).",
+          tone: .warning)
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -40,37 +45,40 @@ struct JobFacts: View {
   private var facts: [Fact] {
     let new = Self.facts(input, when)
     guard let old else { return new }
+    let isUnknown = input.isUnknown || old.input.isUnknown
     let before = Self.facts(old.input, old.when)
     let changed = new.compactMap { fact -> Fact? in
       let was = before.first { $0.name == fact.name }?.text
       guard was != fact.text else { return nil }
       var fact = fact
-      fact.old = was ?? "Nothing"
+      fact.old = was ?? (isUnknown ? nil : "Nothing")
       return fact
     }
+    // A fact that is not there can be one that this app does not know.
+    if isUnknown { return changed }
     let gone = before.filter { fact in !new.contains { $0.name == fact.name } }
       .map { Fact(name: $0.name, text: "Nothing", old: $0.text) }
     return changed + gone
   }
 
   private static func facts(_ input: JobInput, _ when: String) -> [Fact] {
-    var facts = [Fact(name: "Title", text: PlainText.visible(input.title)), Fact(name: "When", text: PlainText.visible(when))]
+    var facts = [Fact(name: "Title", text: PlainText.words(input.title)), Fact(name: "When", text: PlainText.words(when))]
     if let target = input.target {
       let words = PersonalWords.target(target)
       facts.append(Fact(name: words.name, text: words.text, isCode: true))
       if case .page(_, let lookFor) = target {
-        let words = PlainText.visible(lookFor ?? "")
+        let words = PlainText.words(lookFor ?? "")
         facts.append(Fact(name: "Looks for", text: words.isEmpty ? "The whole page" : words))
       }
     }
-    if !input.task.isEmpty { facts.append(Fact(name: "What it does", text: PlainText.visible(input.task))) }
+    if !input.task.isEmpty { facts.append(Fact(name: "What it does", text: PlainText.words(input.task))) }
     guard input.kind != .reminder else { return facts }
-    facts.append(Fact(name: "Reads", text: PersonalWords.reads(input)))
+    if !input.isUnknown { facts.append(Fact(name: "Reads", text: PersonalWords.reads(input))) }
     facts.append(Fact(name: "Tells you", text: PersonalWords.tells(input)))
-    facts.append(Fact(name: "Goes to", text: PersonalWords.goes(input.delivery)))
+    if !input.isUnknown { facts.append(Fact(name: "Goes to", text: PersonalWords.goes(input.delivery))) }
     if input.atNight { facts.append(Fact(name: "At night", text: "Notifies in the quiet hours too")) }
     if input.kind != .task {
-      let stop = PlainText.visible(input.stopWhen)
+      let stop = PlainText.words(input.stopWhen)
       facts.append(Fact(name: "Stops", text: stop.isEmpty ? "When you turn it off" : PersonalWords.line(stop)))
     }
     return facts
@@ -80,6 +88,8 @@ struct JobFacts: View {
 /// The next three times of a plan, asked from the computer, because it has the clock and the rules.
 struct NextTimes: View {
   let input: JobInput
+  /// The agent wrote the plan, and the person did not turn it on.
+  let isProposal: Bool
   let store: PersonalStore
   let isOnline: Bool
   @State private var preview: (input: JobInput, answer: JobPreview)?
@@ -101,7 +111,7 @@ struct NextTimes: View {
           }
           .accessibilityElement(children: .combine)
         }
-        if let problem = preview.answer.problem { ProblemLine(text: PlainText.visible(problem), tone: .warning) }
+        if let problem = preview.answer.problem { ProblemLine(text: PlainText.words(problem), tone: .warning) }
       }
     }
     .opacity(preview?.input == input ? 1 : 0.5)
@@ -111,7 +121,7 @@ struct NextTimes: View {
       if preview != nil { try? await Task.sleep(for: .milliseconds(400)) }
       guard !Task.isCancelled else { return }
       do throws(RemoteError) {
-        let answer = try await store.preview(input)
+        let answer = isProposal ? try await store.times(of: input) : try await store.preview(input)
         if !Task.isCancelled { preview = (input, answer) }
       } catch {
         // The facts of the plan stay on the screen, and the computer checks them again with the button.

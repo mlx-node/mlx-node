@@ -4118,6 +4118,26 @@ Chat / Work agent ─▶ mlx_browser (stdio MCP: src/chat/browser/)
 - **Address ledger:** `browser_open` opens only HTTPS addresses the user wrote, search results listed, or `browser_read` returned (plus `http://localhost:<port>` dev servers in Work); anything else fails `blocked`. Links listed in a snapshot are followed by clicking their `[eN]` ref.
 - **Ephemeral partitions and Peek tabs:** each conversation's agent tab attaches to an in-memory Electron session `agent-<16 hex>` (no `persist:`, cleared when the tab closes or the conversation is deleted; at most 4 agent tabs at once). Agent tabs load no 1Password frame preload (`mlx_logins__fill_login` fills only user-opened Peek tabs, never an agent tab), block file downloads and file pickers, and auto-answer JavaScript `confirm()` / `prompt()` dialogs with Cancel (even while the user has control). The agent bar under the tab toolbar offers **Take over** (pauses agent steps for up to 10 minutes while the user interacts), **Hand back** (resumes from the current page), and **Stop** (ends agent browsing for the current turn).
 
+## Personal
+
+The third agent: one endless conversation that remembers, reminds, watches pages and folders and works at times the user
+chooses. [personal-agent.md](personal-agent.md) has all of it: what it does, its pages, the thread, jobs, the store, the
+routes, the prompts and the limits. Here is only how it sits in the Control Panel.
+
+- `src/personal/app.ts` builds it from parts the runtime has: the Personal host of the Chat service, the search
+  providers, the folder rules of Work, the live watcher (models in memory, lanes, memory pressure), the Images queue and
+  the port to MAIN. It opens after the start of the runtime. A failure of Personal leaves the rest of the app at work
+  and logs the name of the step, never a text.
+- It gives way to the user. A turn in any mode, a picture and typing in any message box go before a run in the background.
+- At quit Personal stops first (at most 3 s), then the Chat service, so a run that the quit cuts waits for the next start.
+- Its sessions are in no list. `/api/chat/conversations/:id…` answers 409 `personal-session` for all but the stream,
+  Stop, the queue and the cards of the live one, and so do rename, delete and export of `/api/sessions/:id`. The database
+  worker reads their transcripts for the main thread by a route of its own, which no page can call.
+- **Callers of `POST /v1/messages`.** Beside the agents, the panel itself asks the engine three small questions, each
+  without tools and only with an engine on this computer: the memory writer, the nightly tidy of doubles and the hand-over
+  note of the thread. They carry the model name `portato-personal` and go to a chat model that is in memory; only the
+  tidy, at night with nobody there, may load one. They end when the user types.
+
 ## Images
 
 `/images` draws pictures from words and changes or combines 1 to 16 pictures with unified Qwen-Image-2.1.
@@ -4192,6 +4212,7 @@ Chat and Work add, under `~/.mlx-node/chat` (0700):
 | `web-ledger/work-<uuid>.gate`                          | Work: per-session fail-closed `mlx_web` consent gate (`MLX_WEB_GATE`, `{mode:'open'}` or `{mode:'ask', grants:[…]}` with single-use grants); 0600                |
 | `never-allow.json`                                     | Work: the never-allow rules, the command words and the Work folder's real path; 0600                                                                             |
 | `permission/<id>.jsonl`                                | Work: one conversation's permission record, metadata only; removed with the conversation                                                                         |
+| `personal/`                                            | Personal: its store, settings, ledger and the home of its agent; the user's words are in it, so 0600 in a 0700 folder (see [Personal](#personal))                |
 | `work-settings.json`                                   | Work: the app-wide Work settings, `{"version":1,"claudeCode":bool,"defaultPermissionMode":mode,"maxAnswerTokens":n}` (the last one for Chat too); 0600           |
 
 Work sessions are the agent's own, in `~/.mlx-agent/sessions/`, as from a terminal. Keys live in the Keychain only.
@@ -4204,7 +4225,8 @@ the developer folder and its `usr/bin/git` runs if it is executable, else the st
 looked for again at the next read.
 
 Every record on disk is metadata only: a number, a closed enum or an identifier. Prompt text, tool arguments, model
-output, error text, stderr and URLs are never written by the app, with four exceptions. `composer/<id>.json` holds
+output, error text, stderr and URLs are never written by the app, with five exceptions. `personal/personal.sqlite`
+holds what Personal is for: notes, jobs, messages and what was said, until the user deletes them. `composer/<id>.json` holds
 the messages the user queued (see Queue), with their file text and picture bytes, until they are sent, and goes with
 the last row and with the conversation. `web-ledger/<mode>-<uuid>.json` holds the normal forms of the addresses of a
 Chat or Work session's user messages, parsed search results and pages read, query and user info kept; it goes with the
@@ -4394,7 +4416,8 @@ load card and the thread's wait line (`components/wait-clock.tsx`) have a 1 s cl
 running helper's rows (the rail, the thread row and the run card: `useNow` in the same file); it changes only their
 elapsed-time and quiet-time text (the kernel step count, the engine's request phases and the helper's numbers come
 with the live snapshot and the host state). A Gmail draft card's Send countdown (`components/send-countdown.tsx`) ticks
-for its 5 s and reads nothing; the send route runs only when it ends. The 1Password row re-reads `GET /api/onepassword`
+for its 5 s and reads nothing; the send route runs only when it ends. The Undo toast of Personal
+(`components/arc-x/undo-toast`) counts down while its Undo is offered and reads nothing. The 1Password row re-reads `GET /api/onepassword`
 every 1 s only while it shows "Waiting for 1Password" (2 minutes at most; Connect answers at once, so the wait cannot
 ride one page call). The 1Password switch guide (`lib/onepassword-switch.ts`) re-reads `GET /api/onepassword/switch`
 every 2 s while it shows, the window is visible and the switch is not on yet.
@@ -5105,6 +5128,12 @@ before it, which the main lane draws as one `idle` span.
 The worker holds no keys, so the main thread redacts the answers of `GET /api/sessions`, `/api/sessions/:id`,
 `/api/sessions/:id/timeline` and `/api/chat/conversations` for every session with the provider keys and the inference
 token (a Work command may print one), waiting at most 10 s for the Keychain.
+
+### Personal routes
+
+All under `/api/personal/`, on the transport thread, with the same rules for bodies. The table is in
+[personal-agent.md](personal-agent.md#contract). The host stream carries `{type: 'personal', state}` after its first
+`state` and on each change.
 
 ## Web search providers
 

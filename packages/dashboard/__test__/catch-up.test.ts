@@ -26,6 +26,10 @@ describe('CatchUp', () => {
     expect(time.textContent).toBe(`${formatDayLong(AT)} · ${formatClock(AT)}`);
     expect(new Date(time.dateTime).getTime()).toBe(AT);
     expect(view.textContent).toContain('The school answers today.');
+    // A page with a time zone of its own writes the time; the machine-readable one stays.
+    rerender(brief({ atText: 'Tomorrow · 16:00' }));
+    expect(view.querySelector('time')!.textContent).toBe('Tomorrow · 16:00');
+    expect(new Date(view.querySelector('time')!.dateTime).getTime()).toBe(AT);
   });
 
   it('draws three points, each with its time, and opens the others', () => {

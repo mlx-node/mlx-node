@@ -491,6 +491,11 @@ export class ImagesService {
     }
   }
 
+  /** A picture is drawn now, or waits for its turn. */
+  isBusy(): boolean {
+    return this.runs.length > 0;
+  }
+
   /** Sends every change to `listener`, and everything there is now as soon as the folder is read. */
   watch(listener: (event: ImagesEvent) => void): () => void {
     if (this.closed) return () => {};

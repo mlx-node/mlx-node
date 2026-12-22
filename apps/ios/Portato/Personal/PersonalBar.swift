@@ -6,6 +6,7 @@ struct PersonalBar: View {
   let actions: PersonalActions
   let draft: Draft
   @Environment(Portato.self) private var portato
+  @Environment(Navigator.self) private var navigator
   @State private var queued: QueuedMessage?
   @State private var failures = 0
 
@@ -39,7 +40,9 @@ struct PersonalBar: View {
         ) { queued = $0 }
       }
       NoticeRow(notice: notice)
-      NotificationOffer(push: portato.push, host: session.id)
+      NotificationOffer(
+        push: portato.push, host: session.id,
+        text: "Get a notification when a reminder is due or an answer is ready? It shows the words of the message.")
       if session.link.isOnline, !draft.isEmpty, let blocked {
         ProblemLine(text: blocked, tone: .warning).padding(.horizontal, 12)
       }
@@ -61,6 +64,8 @@ struct PersonalBar: View {
     .sheet(item: $queued) { item in
       if let live { QueueEdit(store: live, item: item, giveBack: { draft.giveBack($0) }, notice: notice) }
     }
+    .covers(queued != nil)
+    .onChange(of: navigator.opened) { _, opened in if opened != nil { queued = nil } }
   }
 
   /// What the next message is about.
@@ -68,7 +73,7 @@ struct PersonalBar: View {
     HStack(spacing: 0) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Image(systemName: "arrowshape.turn.up.left").foregroundStyle(Theme.secondary).accessibilityHidden(true)
-        Text("\(subject.kind == .message ? "To" : "Change"): \(PlainText.oneLine(subject.title))").lineLimit(2)
+        Text("\(subject.kind == .message ? "To" : "Change"): \(PlainText.wordsLine(subject.title))").lineLimit(2)
         Spacer(minLength: 0)
       }
       .padding(.vertical, 8)

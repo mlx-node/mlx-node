@@ -54,6 +54,8 @@ public struct PlanEdit: Sendable, Equatable {
   }
 
   private init(title: String, kind: JobKind, target: MonitorTarget?, plan: JobPlan, calendar: Calendar, now: Date) {
+    // The computer counts days and months in this one, whatever the phone shows.
+    let calendar = calendar.gregorian
     self.title = title
     choices =
       switch kind {

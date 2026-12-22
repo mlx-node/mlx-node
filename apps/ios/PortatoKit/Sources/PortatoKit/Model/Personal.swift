@@ -328,6 +328,8 @@ public struct JobInput: Sendable, Equatable {
   public var target: MonitorTarget?
   /// Its notification comes in the quiet hours too.
   public var atNight: Bool
+  /// The computer wrote something here that this app does not know, so the app cannot show all that the job does.
+  public var isUnknown = false
 
   init?(_ json: JSON) {
     guard let kind = json.kind.string.flatMap(JobKind.init), let plan = JobPlan(json.plan) else { return nil }
@@ -336,11 +338,14 @@ public struct JobInput: Sendable, Equatable {
     task = json.task.string ?? ""
     tellWhen = json.tellWhen.string ?? ""
     stopWhen = json.stopWhen.string ?? ""
-    reads = json.reads.string.flatMap(JobReads.init) ?? .nothing
-    delivery = json.delivery.string.flatMap(JobDelivery.init) ?? .message
+    let reads = json.reads.string.flatMap(JobReads.init), delivery = json.delivery.string.flatMap(JobDelivery.init)
+    self.reads = reads ?? .nothing
+    self.delivery = delivery ?? .message
     self.plan = plan
     target = MonitorTarget(json.target)
     atNight = json.atNight.bool ?? false
+    let hasTarget = kind == .monitor || !json.target.isNull
+    isUnknown = reads == nil || delivery == nil || (hasTarget && target == nil)
   }
 
   /// A reminder comes in the quiet hours too: the person chose its time.
@@ -412,7 +417,12 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
     when = json.when.string ?? ""
     nextAt = json.nextAt.date
     pausedUntil = json.pausedUntil.date
-    proposal = JobInput(json.proposal.input).map { Proposal(input: $0, when: json.proposal.when.string ?? "") }
+    if !json.proposal.isNull {
+      let known = JobInput(json.proposal.input)
+      var change = known ?? input
+      if known == nil { change.isUnknown = true }
+      proposal = Proposal(input: change, when: json.proposal.when.string ?? "")
+    }
     live = PersonalRun(json.live)
     waiting = json.waiting.string.flatMap(WaitReason.init)
     problem = json.problem.string
@@ -489,6 +499,8 @@ public struct PersonalMessage: Sendable, Equatable, Identifiable {
   public var isRead: Bool
   /// It came without a notification.
   public var isSilent: Bool
+  /// The number in ``id``, such as `m_12`: the computer counts its messages, so it orders those of one moment.
+  var number: Int { id.split(separator: "_").last.flatMap { Int($0) } ?? 0 }
 
   init?(_ json: JSON) {
     guard let id = json.id.string else { return nil }
@@ -711,6 +723,11 @@ public struct PersonalStart: Sendable, Equatable {
   public var userName = ""
   /// A tag such as `de`; nil: the computer's language.
   public var language: String?
+  /// The languages of the first run, as on the computer (`ui/src/lib/personal/languages.ts`).
+  public static let languages = [
+    "cs", "da", "de", "el", "en-GB", "en-US", "es", "fi", "fr", "hi", "hr", "hu", "id", "it", "ja", "ko", "nb", "nl",
+    "pl", "pt-BR", "pt-PT", "ro", "sl", "sv", "tr", "uk", "vi", "zh-Hans", "zh-Hant",
+  ]
   public var style = WritingStyle.short
   public var hasBrief = true
   /// `HH:MM` in the zone of the computer.
@@ -718,7 +735,7 @@ public struct PersonalStart: Sendable, Equatable {
   public var briefDays = Days.daily
   public var isQuietAtNight = true
   public var quietFrom = "22:00"
-  public var quietTo = "07:00"
+  public var quietTo = "07:30"
   public var learns = true
 
   public init() {}

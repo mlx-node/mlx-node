@@ -69,8 +69,9 @@ public struct PersonalRow: Sendable, Equatable, Identifiable {
         add("card:\(message.id)", .card(message), at: message.at, before: fresh)
         fresh = []
       }
-      let messages = piece.messages.enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }
-        .map(\.element)
+      let messages = piece.messages.enumerated().sorted {
+        ($0.element.at, $0.element.number, $0.offset) < ($1.element.at, $1.element.number, $1.offset)
+      }.map(\.element)
       let places = places(of: messages, in: piece.entries)
       var next = 0
       var starts = piece.entries.indices.filter { piece.entries[$0].startsTurn }
@@ -209,9 +210,10 @@ public struct LocalTime: Sendable, Equatable {
     guard (1...12).contains(month), (1...31).contains(day), hour < 24, minute < 60 else { return nil }
   }
 
-  /// The same clock time in the zone of `calendar`, to write it with the words of this phone.
+  /// The same clock time in the zone of `calendar`, to write it with the words of this phone. The numbers are of the
+  /// Gregorian calendar, whatever the phone counts in.
   public func date(in calendar: Calendar = .current) -> Date? {
-    calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))
+    calendar.gregorian.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))
   }
 }
 
@@ -242,6 +244,8 @@ public struct PersonalCall: Sendable, Equatable {
   public var isFailed: Bool
   /// Nil while it runs, and for a call that made no record.
   public var head: PersonalHead?
+  /// Its card is the newest one of its job. Whoever has all the calls sets it.
+  public var isNewest = false
 
   public init?(_ tool: ToolCall) {
     let (name, input) = tool.inner
@@ -259,8 +263,24 @@ public struct PersonalCall: Sendable, Equatable {
 
   /// It made or changed a record, which gets a row of its own in the thread.
   public var hasRecord: Bool { head != nil }
+
+  /// The call with the newest card of each job that waits for the person. `calls` are oldest first.
+  public static func newest(_ calls: some Sequence<PersonalCall>) -> [String: String] {
+    var found: [String: String] = [:]
+    for call in calls { if let job = call.head?.draft { found[job] = call.call } }
+    return found
+  }
 }
 
 extension TranscriptEntry {
   public var personalCall: PersonalCall? { if case .tool(let call) = body { PersonalCall(call) } else { nil } }
+}
+
+extension Calendar {
+  /// The calendar of the computer's dates, with the zone, the language and the first weekday of this one.
+  public var gregorian: Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    (calendar.timeZone, calendar.locale, calendar.firstWeekday) = (timeZone, locale, firstWeekday)
+    return calendar
+  }
 }

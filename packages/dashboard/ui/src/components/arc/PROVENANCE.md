@@ -397,6 +397,7 @@ is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vend
 | `routine-ui.tsx` | `routine-parts.tsx` | Kept: `Fade`, `AutoWidth`, `AutoHeight` and `Collapse`, on `motionX` and `useStaticMotion`. |
 | none | `routine-types.ts`, `routine-words.ts` | The types and all copy. |
 | `agent-routines.module.css` | `agent-routines.module.css`, `routine-form.module.css` | Split in two; tokens and `var()` durations; narrow rules as container queries. |
+| none | all of them | Added for the Routines page: Pause with a time in the menu, "Turn on again" and "Set again" for what ended, a card that mixes the kinds under one title, a note under a card, the "Change suggested" badge, the looks of today, the user's answers, runs that did not load, and in the form the gap of a template. |
 | `routine-report.tsx`, `agent-routines-data.ts`, `agent-routines-marks.tsx` | none | Not taken. |
 
 `components/arc-x/memory-notes/` is adapted from the Arc Pro block `agent-memory`, version 1. Like `update-card` it is
@@ -411,10 +412,10 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `agent-memory.tsx` | `memory-groups.tsx`, `memory-pill.tsx` | Kept: groups by kind that fold when they empty, a new note that flies from the field to its row, the "Memory updated" pill with Undo. Gone: the card header, the storage meter, the list with its own scroll, the undo bars in the list (`arc-x/undo-toast` does it), the sample notes and all state. The setting rows are one switch, for learning from what the person types (`MemoryLearn` in `memory-toolbar.tsx`). |
+| `agent-memory.tsx` | `memory-groups.tsx`, `memory-pill.tsx` | Kept: groups by kind that fold when they empty, a new note that flies from the field to its row, the "Memory updated" pill with Undo. Gone: the card header, the storage meter, the list with its own scroll, the undo bars in the list (`arc-x/undo-toast` does it), the sample notes and all state. The setting rows are one switch, for learning from what the person types (`MemoryLearn` in `memory-toolbar.tsx`). Added: totals and "Show more" from the caller, a line in the place of a deleted note, no motion when many rows change. |
 | `memory-toolbar.tsx` | `memory-toolbar.tsx` | Kept: the filter, and the search that widens from a button over it. In a wide place the search field is always there. |
 | `memory-add.tsx` | `memory-add.tsx` | Kept: the field in the list. Gone: the guess of the kind from keywords; the person picks it. |
-| `memory-row.tsx` | `memory-row.tsx` | Kept: the row that turns into its editor, pin and delete. Gone: portraits. Added: the words it came from, who wrote it, how long it holds, "In the current chat". |
+| `memory-row.tsx` | `memory-row.tsx` | Kept: the row that turns into its editor, pin and delete. Gone: portraits. Added: the words it came from with a link to them, who wrote it, how long it holds, a mark for "In the current conversation". |
 | `memory-parts.tsx` | `memory-parts.tsx` | Kept: `AutoHeight`, the search marks. Gone: `CountdownRing`, `StorageMeter`. The search is a scanner over words, without a regex. |
 | none | `memory-learned.tsx`, `memory-words.ts` | The changes of the last days, each with Undo, and one Undo for a whole tidy; all copy. |
 | `agent-memory.module.css` | `memory-notes.module.css` | Tokens and `var()` durations; no header, meter or portrait rules. |
@@ -447,7 +448,7 @@ tokens, springs from `arc-x/motion/motion.ts`).
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `catch-up.tsx` | `catch-up.tsx` | Kept: the card, the numbered points, gray bars while it is written, the words that come in one after another, the foot with its actions. Gone: the range select, the counts, the apps read, the simulated generation with its phases, people and "mark as read". Added: a lead sentence, three points with "N more", the full text that opens in place, sources through `arc-x/source-cards`, the state with nothing to say. |
+| `catch-up.tsx` | `catch-up.tsx` | Kept: the card, the numbered points, gray bars while it is written, the words that come in one after another, the foot with its actions. Gone: the range select, the counts, the apps read, the simulated generation with its phases, people and "mark as read". Added: a lead sentence, three points with "N more", the full text that opens in place, sources through `arc-x/source-cards`, the state with nothing to say, the time in the caller's words. |
 | `catch-up.module.css` | `catch-up.module.css` | Card, points, bars and foot only; tokens and `var()` durations. |
 | `catch-up-data.ts`, `catch-up-marks.tsx` | none | Not taken. |
 
@@ -463,7 +464,7 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `activity-feed.tsx` | `activity-feed.tsx` | Kept: the card with its filter row, day headings, the rail with a mark and a badge per row, rows that spring open, the before and after of a text, the "N new" pill, the empty state. Gone: people, photos, comments, unread dots, "mark all read", the simulated arrivals and the list with its own scroll. Added: runs with why, how long, model and tokens, their sources and their steps from the caller; changes to notes with Undo; many quiet looks as one row; "Show earlier"; gray bars while it loads. |
+| `activity-feed.tsx` | `activity-feed.tsx` | Kept: the card with its filter row, day headings, the rail with a mark and a badge per row, rows that spring open, the before and after of a text, the "N new" pill, the empty state. Gone: people, photos, comments, unread dots, "mark all read", the simulated arrivals and the list with its own scroll. Added: runs with why, how long, model and tokens, their sources and their steps from the caller; changes to notes with Undo; many quiet looks as one row; "Show earlier"; gray bars while it loads. Added for the Activity page: a button that hands the steps to the caller, a line when the list does not load, and no "N new" for what the user did here. |
 | `activity-feed.module.css` | `activity-feed.module.css` | Rail, row, badge, diff and filter rules; tokens and `var()` durations; a container query for a narrow place. |
 | `activity-feed-data.ts`, `media.ts` | none | Not taken. |
 
@@ -544,7 +545,7 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `agent-plan.tsx` | `agent-plan.tsx` | Kept: the card with a status glyph, the foot that swaps between a question and its answer, the body that folds. Changed: from a list of steps with progress to one proposal, with its task, times, what it reads, when it tells and when it stops, in four states (waiting, on, not turned on, replaced). Gone: the steps with their drag, edit and retry, substeps, streamed text, the rolling count, the simulated run. |
+| `agent-plan.tsx` | `agent-plan.tsx` | Kept: the card with a status glyph, the foot that swaps between a question and its answer, the body that folds. Changed: from a list of steps with progress to one proposal, with its task, times, what it reads, when it tells and when it stops, in four states (waiting, on, not turned on, replaced). Added: the old value under each fact that a change replaces, other words for its times, and no Change button where the caller has none. Gone: the steps with their drag, edit and retry, substeps, streamed text, the rolling count, the simulated run. |
 | `agent-plan-parts.tsx` | `agent-plan.tsx`, `auto-height.tsx` | Kept: `StatusGlyph`, in the app's tones, and `AutoHeight`. |
 | `agent-plan.module.css` | `agent-plan.module.css` | Card, glyph and foot rules, new rules for the facts; tokens and `var()` durations. |
 | `agent-plan-data.ts`, `agent-plan-marks.tsx` | none | Not taken. |

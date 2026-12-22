@@ -23,7 +23,7 @@ struct ProposalCard: View {
       } else {
         JobFacts(input: job.input, when: job.when)
       }
-      NextTimes(input: input, store: actions.store, isOnline: isOnline)
+      NextTimes(input: input, isProposal: true, store: actions.store, isOnline: isOnline)
       if !isOnline {
         Text("\(actions.session.host.name) is not connected.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }
@@ -37,14 +37,17 @@ struct ProposalCard: View {
 
   private var heading: String {
     let name = PersonalWords.name(job.kind)
-    return isChange ? "Change of a \(name.lowercased()) that is on" : "New \(name.lowercased())"
+    return "\(isChange ? "Change of this" : "New") \(name.lowercased())"
   }
 
   private var buttons: some View {
     FlowLayout(spacing: 8) {
-      AsyncButton(isChange ? "Use this" : "Turn on") { await actions.accept(job, true) }
-        .buttonStyle(.portato(.primary, wide: false))
-      change.buttonStyle(.portato(.secondary, wide: false))
+      // Nobody turns on what the card cannot show.
+      if !input.isUnknown {
+        AsyncButton(isChange ? "Use this" : "Turn on") { await actions.accept(job, true) }
+          .buttonStyle(.portato(.primary, wide: false))
+        change.buttonStyle(.portato(.secondary, wide: false))
+      }
       AsyncButton("Not now") { await actions.accept(job, false) }.buttonStyle(.portato(.plain, wide: false))
     }
     .disabled(!isOnline)

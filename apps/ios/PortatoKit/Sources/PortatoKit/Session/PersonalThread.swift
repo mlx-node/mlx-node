@@ -27,6 +27,8 @@ public final class PersonalThread {
   /// The parts whose rows are from after their end.
   @ObservationIgnored private var closed: Set<String> = []
   @ObservationIgnored private var channel: (any HostChannel)?
+  /// Goes up with each new start. An answer to a question from before it does not count.
+  @ObservationIgnored private var round = 0
 
   func connect(_ channel: any HostChannel) {
     self.channel = channel
@@ -36,6 +38,7 @@ public final class PersonalThread {
 
   /// Personal was deleted, or another pairing took its place.
   func clear() {
+    round += 1
     (parts, hasMoreParts, shown, about, isLoaded) = ([], false, 0, [:], false)
     (live, news, hasNews) = (nil, nil, false)
     stores = [:]
@@ -66,44 +69,51 @@ public final class PersonalThread {
   /// Reads the list of parts and the rows of those that are on the page and not read yet. `keep` takes the cards.
   func load(_ keep: ([PersonalMessage]) -> Void) async throws(RemoteError) {
     guard let channel else { throw .disconnected }
+    let start = round
     let answer = try await channel.call("GET", "/api/personal/thread", nil)
-    guard self.channel === channel else { return }
-    merge(answer.parts.array.compactMap(ThreadPart.init), hasMore: answer.hasMore.bool ?? false)
-    if !isLoaded {
-      try await fill(keep)
-      isLoaded = true
+    guard start == round else { return }
+    let page = answer.parts.array.compactMap(ThreadPart.init), hasMore = answer.hasMore.bool ?? false
+    var fresh: Set<String> = []
+    if isLoaded, let known = merge(page, hasMore: hasMore) {
+      (parts, hasMoreParts, shown) = known
+    } else {
+      // What is on the page stays there until the new rows are here.
+      var count = 0, rows = 0
+      while rows < Self.firstRows, count < Self.firstParts, count < page.count {
+        rows += try await read(page[count], keep)
+        guard start == round else { return }
+        fresh.insert(page[count].id)
+        count += 1
+      }
+      (parts, hasMoreParts, shown, isLoaded) = (page, hasMore, count, true)
     }
-    for part in parts.prefix(shown) where needsRows(part) { try await read(part, keep) }
+    // A message of the person can come from another device, so the live part is read again for what it was about.
+    for part in parts.prefix(shown) where !fresh.contains(part.id) && (needsRows(part) || part.id == live?.id) {
+      try await read(part, keep)
+      guard start == round else { return }
+    }
   }
 
   private func needsRows(_ part: ThreadPart) -> Bool {
     stores[part.id] == nil || about[part.id] == nil || (part.endedAt != nil && !closed.contains(part.id))
   }
 
-  /// The first rows of the page.
-  private func fill(_ keep: ([PersonalMessage]) -> Void) async throws(RemoteError) {
-    var rows = 0
-    shown = 0
-    while rows < Self.firstRows, shown < Self.firstParts, shown < parts.count {
-      rows += try await read(parts[shown], keep)
-      shown += 1
-    }
-  }
-
   @discardableResult
   private func read(_ part: ThreadPart, _ keep: ([PersonalMessage]) -> Void) async throws(RemoteError) -> Int {
     guard let channel else { throw .disconnected }
+    let start = round
     let answer: JSON
     do throws(RemoteError) {
       answer = try await channel.call("GET", "/api/personal/thread/\(part.id)", nil)
     } catch {
       // Deleted meanwhile: the next list does not have it.
       guard case .refused(_, _, _, 404) = error else { throw error }
+      guard start == round else { return 0 }
       about[part.id] = [:]
       closed.insert(part.id)
       return 0
     }
-    guard self.channel === channel, let body = await Self.body(answer) else { return 0 }
+    guard start == round, let body = await Self.body(answer), start == round else { return 0 }
     keep(body.messages)
     about[part.id] = body.about
     if part.endedAt != nil { closed.insert(part.id) }
@@ -115,28 +125,17 @@ public final class PersonalThread {
   @concurrent
   private static func body(_ json: JSON) async -> ThreadPartBody? { ThreadPartBody(json) }
 
-  /// Puts the newest page of the list before the parts that are known from an earlier page.
-  private func merge(_ page: [ThreadPart], hasMore: Bool) {
-    let oldest = shown > 0 ? parts[shown - 1].startedAt : nil
-    let known = Set(parts.map(\.id))
-    guard let end = page.last, hasMore else {
-      (parts, hasMoreParts) = (page, false)
-      return keepShown(from: oldest)
-    }
-    if parts.isEmpty || page.contains(where: { known.contains($0.id) }) {
-      let older = parts.filter { $0.startedAt < end.startedAt }
-      if older.isEmpty { hasMoreParts = true }
-      parts = page + older
-      keepShown(from: oldest)
-    } else {
-      // Between this page and the known parts are others: the page starts again.
-      (parts, hasMoreParts, isLoaded) = (page, true, false)
-    }
-  }
+  private typealias Parts = (parts: [ThreadPart], hasMore: Bool, shown: Int)
 
-  private func keepShown(from oldest: Date?) {
-    guard let oldest else { return }
-    shown = parts.count { $0.startedAt >= oldest }
+  /// The newest page of the list before the parts that are known from an earlier page. Nil when others are between
+  /// them, or when there were none: the page then starts again.
+  private func merge(_ page: [ThreadPart], hasMore: Bool) -> Parts? {
+    guard let oldest = parts.prefix(shown).last?.startedAt else { return nil }
+    let known = Set(parts.map(\.id))
+    guard page.contains(where: { known.contains($0.id) }), let end = page.last else { return nil }
+    let older = hasMore ? parts.filter { $0.startedAt < end.startedAt } : []
+    let next = page + older, count = next.count { $0.startedAt >= oldest }
+    return count == 0 ? nil : (next, hasMore && (older.isEmpty || hasMoreParts), count)
   }
 
   /// One more part above the others.
@@ -144,12 +143,13 @@ public final class PersonalThread {
     guard hasEarlier, !isLoadingEarlier, let channel else { return }
     isLoadingEarlier = true
     defer { isLoadingEarlier = false }
+    let start = round
     if shown == parts.count, let last = parts.last {
       var path = URLComponents()
       path.path = "/api/personal/thread"
       path.queryItems = [URLQueryItem(name: "before", value: last.id)]
       let answer = try await channel.call("GET", path.portatoPath, nil)
-      guard self.channel === channel, parts.last == last else { return }
+      guard start == round, parts.last == last else { return }
       let known = Set(parts.map(\.id))
       let more = answer.parts.array.compactMap(ThreadPart.init).filter { !known.contains($0.id) }
       parts += more
@@ -158,7 +158,7 @@ public final class PersonalThread {
     guard shown < parts.count else { return }
     let part = parts[shown]
     if needsRows(part) { try await read(part, keep) }
-    if shown < parts.count, parts[shown].id == part.id { shown += 1 }
+    if start == round, shown < parts.count, parts[shown].id == part.id { shown += 1 }
   }
 
   // MARK: Rows
@@ -184,12 +184,6 @@ public final class PersonalThread {
     return entries[entry].isFromPerson ? known[place] : nil
   }
 
-  /// Reads the live part again: a message of the person got a subject.
-  func readSubjects() async {
-    guard let live, let part = parts.first(where: { $0.id == live.id }) else { return }
-    _ = try? await read(part) { _ in }
-  }
-
   /// The page opened: the first card that nobody saw gets the line above it.
   public func open(unread: [String]) {
     guard !hasNews else { return }
@@ -199,18 +193,6 @@ public final class PersonalThread {
 
   /// The page is gone. The next visit has its own line.
   public func leave() { (news, hasNews) = (nil, false) }
-
-  /// The tool call whose card is the newest one of its job, by job.
-  public var newestProposals: [String: String] {
-    var found: [String: String] = [:]
-    let stores = parts.prefix(shown).reversed().compactMap { self.stores[$0.id] } + [live].compactMap { $0 }
-    for store in stores {
-      for entry in store.state.entries {
-        if let call = entry.personalCall, let job = call.head?.draft { found[job] = call.call }
-      }
-    }
-    return found
-  }
 }
 
 extension TranscriptEntry {

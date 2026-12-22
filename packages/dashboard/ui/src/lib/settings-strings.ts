@@ -4,6 +4,7 @@ export const SETTINGS = {
   tabs: {
     label: 'Settings sections',
     appearance: 'Appearance',
+    personal: 'Personal',
     notifications: 'Notifications',
     coding: 'Coding',
     integrations: 'Integrations',
@@ -53,6 +54,13 @@ export const SETTINGS = {
     finishedNote: 'An answer, a picture or a download is ready and you are not looking at it.',
     sound: 'Sound',
     sounds: { needs: 'Only when needed', all: 'Always', off: 'Never' },
+    tells: 'Messages of Personal',
+    tellsNote: {
+      words: 'A notification shows the words of the message.',
+      fixed: 'A notification says only “A reminder is due”, “A question for you” or “Something for you”.',
+      off: 'No notifications. The messages still come to Personal.',
+    },
+    tellWords: { words: 'Words', fixed: 'Fixed words', off: 'Off' },
     phone: 'On your iPhone',
     phoneNote:
       'Turn notifications on in Portato on your iPhone, under Settings. Portato on this computer then tells your phone when you are away or do not answer here.',

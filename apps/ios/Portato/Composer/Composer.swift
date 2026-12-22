@@ -80,6 +80,11 @@ struct Composer<Pills: View>: View {
       FolderBrowser(session: session, start: nil, isAttaching: true, choose: addFolder)
     }
     .sheet(isPresented: $isWebOpen) { WebSheet(session: session) }
+    .covers(isPicking || isImporting || isBrowsing || isWebOpen)
+    // A tap on a notification goes to its card.
+    .onChange(of: navigator.opened) { _, opened in
+      if opened != nil { (isPicking, isImporting, isBrowsing, isWebOpen) = (false, false, false, false) }
+    }
   }
 
   /// Personal has no commands.

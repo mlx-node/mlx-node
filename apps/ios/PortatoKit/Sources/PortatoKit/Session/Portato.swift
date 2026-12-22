@@ -88,6 +88,7 @@ public final class Portato {
     // Stops a copy that is on its way to the disk.
     personal.removeValue(forKey: host.id)?.forget()
     PersonalCopy(host: host.id, folder: copies)?.remove()
+    PersonalExport.remove()
     TellOutbox(defaults: defaults).forget(host: host.id)
     Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }

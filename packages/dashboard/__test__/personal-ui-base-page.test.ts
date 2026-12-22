@@ -146,6 +146,20 @@ describe('the tabs', () => {
     expect(document.title).toContain('Routines');
   });
 
+  it('do not open an old tab when it only gets the focus back', async () => {
+    const container = await open('/personal', { '/personal/state': { state: personalState() } });
+    await waitFor(() => allByRole(container, 'tab').length === 4);
+    const thread = control(container, 'tab', PERSONAL.tabs.thread);
+    act(() => thread.focus());
+    // The command menu or the browser's Back moves on while the focus is in the row, then gives the focus back.
+    act(() => thread.blur());
+    await act(() => router.navigate('/personal/memory'));
+    await shows('80 m²');
+    act(() => control(container, 'tab', PERSONAL.tabs.thread).focus());
+    await flush();
+    expect(router.state.location.pathname).toBe('/personal/memory');
+  });
+
   it('show one sidebar item with what needs the user, else a word for new messages', async () => {
     const container = await open('/personal/activity', { '/personal/state': { state: personalState({ needs: 2 }) } });
     const link = (): Element | null => container.querySelector('nav[aria-label="Sections"] a[href="/personal"]');

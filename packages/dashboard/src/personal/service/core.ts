@@ -37,10 +37,9 @@ export interface PersonalDeps {
   main: PersonalMainPort | null;
   /** Called once: one checker for the app. */
   checker(budget: SearchBudget): MonitorChecker;
-  engine: Omit<
-    EngineGateDeps,
-    'threadBusy' | 'runWorks' | 'asks' | 'typedAt' | 'presence' | 'modelId' | 'own' | 'now'
-  >;
+  engine: Omit<EngineGateDeps, 'threadBusy' | 'runWorks' | 'asks' | 'typedAt' | 'presence' | 'modelId' | 'own' | 'now'>;
+  /** What the work reads of the app is there, such as the web settings. Asked once, before the first work begins. */
+  ready?: () => Promise<unknown>;
   /** Chat's web rules; null when no search provider is set. */
   webRules(): string | null;
   /** The model Chat would start on. */
@@ -87,7 +86,7 @@ export class PersonalCore {
   room: Room | null = null;
   /** The clock, the runs and the agent work. False from the first step of a stop. */
   isAtWork = false;
-  /** Everything is being deleted, or the app quits: no store opens. */
+  /** The app quits: no store opens. */
   isShut = false;
   /** Opens the store and builds what works on it, or sets {@link problem}. */
   openStore: () => void = () => undefined;
@@ -116,7 +115,7 @@ export class PersonalCore {
   private computerZone(): string {
     const now = this.now();
     if (this.computer === null || Math.abs(now - this.computer.readAt) >= ZONE_MS) {
-      this.computer = { zone: (this.deps.computerZone ?? computerZone)(), readAt: now };
+      this.computer = { zone: this.deps.computerZone?.() ?? computerZone(), readAt: now };
     }
     return this.computer.zone;
   }
@@ -207,20 +206,24 @@ export class PersonalCore {
     return () => clearInterval(timer);
   }
 
-  /** The step's error is told of, and the next step goes on. */
-  attempt(where: string, step: () => void): void {
+  /** The step's error is told of, and the next step goes on. False: it failed. */
+  attempt(where: string, step: () => void): boolean {
     try {
       step();
+      return true;
     } catch {
       this.deps.onFault?.(where);
+      return false;
     }
   }
 
-  async attemptWait(where: string, step: () => Promise<unknown>): Promise<void> {
+  async attemptWait(where: string, step: () => Promise<unknown>): Promise<boolean> {
     try {
       await step();
+      return true;
     } catch {
       this.deps.onFault?.(where);
+      return false;
     }
   }
 }

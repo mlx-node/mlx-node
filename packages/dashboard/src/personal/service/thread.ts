@@ -15,6 +15,8 @@ import type { EngineDesk } from './engine.js';
 import { type Subject, subjectOf, subjectWords, typedWords } from './subject.js';
 
 const MINUTE_MS = 60_000;
+/** The next message of the queue goes to the agent within this time after an answer. */
+const QUEUE_GAP_MS = 20_000;
 const DAY_BEGINS = '04:00';
 const DAY_PAUSE_MS = 60 * MINUTE_MS;
 const FULL_PAUSE_MS = 10 * MINUTE_MS;
@@ -24,6 +26,7 @@ const TYPED_ROWS = 400;
 const EARLIER_ROWS = 12;
 const CHANGES_MAX = 1_000;
 const FILES_KEY = 'thread.files';
+const GOT_KEY = 'thread.got';
 const FILES_MAX = 10;
 const NOT_SET_CHARS = 2_000;
 
@@ -57,6 +60,8 @@ export class ThreadDesk {
   onReply: (subject: Extract<Subject, { type: 'message' }>, typed: string, prompt: ThreadPrompt, at: number) => void =
     () => undefined;
   private talk: Talk | null = null;
+  /** When the last answer ended. */
+  private endedAt = 0;
   /** One send at a time picks the session. */
   private tail: Promise<unknown> = Promise.resolve();
   private waiting = 0;
@@ -72,10 +77,14 @@ export class ThreadDesk {
     return this.core.room?.store.currentSession()?.sessionId ?? null;
   }
 
+  /** The engine works for the user, or is about to. A queue that waits for a press is no work: it can wait for days. */
   isBusy(): boolean {
     if (this.waiting > 0) return true;
     const id = this.liveId();
-    return id !== null && this.core.deps.thread.busy(id);
+    if (id === null) return false;
+    const { thread } = this.core.deps;
+    if (thread.turn(id) !== null) return true;
+    return Math.abs(this.core.now() - this.endedAt) < QUEUE_GAP_MS && thread.busy(id);
   }
 
   turn(): PersonalState['now']['turn'] {
@@ -94,8 +103,10 @@ export class ThreadDesk {
     const id = this.liveId();
     const talk = id === null ? null : this.talkOf(id);
     if (talk === null || ids.length === 0) return;
-    const newest = this.core.store().noteChanges({ limit: 1 })[0]?.id ?? 0;
+    const store = this.core.store();
+    const newest = store.noteChanges({ limit: 1 })[0]?.id ?? 0;
     for (const note of ids) talk.got.set(note, newest);
+    store.setMeta(GOT_KEY, JSON.stringify([talk.sessionId, [...talk.got]]));
   }
 
   /** A tool of the thread made or changed a record. */
@@ -104,16 +115,23 @@ export class ThreadDesk {
     this.clearNotSet();
   }
 
+  /** A note counts as the record too, also when the memory writer made it later. */
+  noteMade(): void {
+    const { notSet } = this;
+    if (notSet !== null && this.core.store().noteChanges({ limit: 1, since: notSet.at }).length > 0) this.clearNotSet();
+  }
+
   clearNotSet(): void {
     if (this.notSet === null) return;
     this.notSet = null;
     this.core.moved();
   }
 
-  /** The notes and what was said are deleted. */
+  /** What was said is deleted. */
   forget(): void {
     this.talk = null;
     this.notSet = null;
+    for (const key of [FILES_KEY, GOT_KEY]) this.core.room?.store.setMeta(key, null);
   }
 
   /** From memory, and after a restart from the rows. */
@@ -123,8 +141,20 @@ export class ThreadDesk {
     if (store?.currentSession()?.sessionId !== sessionId) return null;
     const rows = store.said({ sessionId, limit: TYPED_ROWS, last: true, hidden: true });
     const typed = rows.filter((row) => row.who === 'user').map((row) => row.text);
-    this.talk = { sessionId, typed, got: new Map(), asked: null, made: false };
+    this.talk = {
+      sessionId,
+      typed,
+      got: new Map(this.keptFor<[string, number]>(GOT_KEY, sessionId)),
+      asked: null,
+      made: false,
+    };
     return this.talk;
+  }
+
+  /** What the store keeps of one session beside its rows, as `[session, items]`. Empty for another session. */
+  private keptFor<T>(key: string, sessionId: string): T[] {
+    const [id, items] = JSON.parse(this.core.store().meta(key) ?? '[]') as [string?, T[]?];
+    return id === sessionId ? (items ?? []) : [];
   }
 
   // ---- Sending ---------------------------------------------------------------------------------------------------
@@ -197,7 +227,7 @@ export class ThreadDesk {
     if (live === null) return this.core.store().sessions(1).length === 0 ? 'first' : 'forgot';
     if (this.core.deps.thread.busy(live.sessionId)) return null;
     if (this.isOtherDay(live.lastAt)) return 'day';
-    if (this.hasForgotten(live)) return 'forgot';
+    if (this.hasForgotten(live) || (this.core.notesStay() && this.hasNotes(live))) return 'forgot';
     if ((this.core.deps.webRules() !== null) !== live.web) return 'web';
     return this.isFull(live) ? 'full' : null;
   }
@@ -216,6 +246,11 @@ export class ThreadDesk {
     const { used, window } = held;
     if (used >= window * 0.75) return true;
     return (used > window / 2 || used > FULL_TOKENS) && this.core.now() - lastAt > FULL_PAUSE_MS;
+  }
+
+  /** With the engine on another computer the whole session would go there, and its notes with it. */
+  private hasNotes({ sessionId, noteIds }: SessionRow): boolean {
+    return noteIds.length > 0 || (this.talkOf(sessionId)?.got.size ?? 0) > 0;
   }
 
   /** The person forgot or changed a note after the agent read it here. */
@@ -239,7 +274,7 @@ export class ThreadDesk {
     const { deps } = this.core;
     const before = store.sessions(1)[0] ?? null;
     const web = deps.webRules() !== null;
-    const files = before === null ? [] : this.filesOf(before.sessionId);
+    const files = before === null ? [] : this.keptFor<string>(FILES_KEY, before.sessionId);
     const earlier = before === null ? null : earlierPart(this.earlier(before, files), this.core.zone());
     const { conversationId } = await deps.thread.create({
       modelId: this.core.modelId(),
@@ -284,15 +319,10 @@ export class ThreadDesk {
     };
   }
 
-  private filesOf(sessionId: string): string[] {
-    const kept = JSON.parse(this.core.store().meta(FILES_KEY) ?? '[]') as [string?, string[]?];
-    return kept[0] === sessionId ? (kept[1] ?? []) : [];
-  }
-
   private keepFiles(sessionId: string, { attachments = [] }: ThreadPrompt): void {
     if (attachments.length === 0) return;
     const names = attachments.map((file) => ('name' in file ? file.name : 'A picture'));
-    const files = [...new Set([...this.filesOf(sessionId), ...names])].slice(-FILES_MAX);
+    const files = [...new Set([...this.keptFor<string>(FILES_KEY, sessionId), ...names])].slice(-FILES_MAX);
     this.core.store().setMeta(FILES_KEY, JSON.stringify([sessionId, files]));
   }
 
@@ -305,6 +335,8 @@ export class ThreadDesk {
   private sent({ conversationId, prompt, at }: Parameters<ThreadEvents['sent']>[0]): void {
     const talk = this.liveTalk(conversationId);
     if (talk === null) return;
+    // It may come from the queue, long after it was typed.
+    this.engine.makeRoom();
     const store = this.core.store();
     const typed = typedWords(prompt);
     talk.typed.push(typed);
@@ -328,6 +360,7 @@ export class ThreadDesk {
   private answered({ conversationId, text, outcome, at }: Parameters<ThreadEvents['answered']>[0]): void {
     const talk = this.liveTalk(conversationId);
     if (talk === null) return;
+    this.endedAt = this.core.now();
     const store = this.core.store();
     store.touchSession(conversationId, at);
     if (text.trim() !== '') store.addSaid({ sessionId: conversationId, who: 'agent', at, text, about: null });
@@ -348,7 +381,12 @@ export class ThreadDesk {
       if (session === null) throw ApiError.notFound('This part of the conversation is gone.');
       const { thread } = this.core.deps;
       if (session.endedAt === null) {
-        await thread.close(id);
+        if (thread.turn(id) !== null) {
+          throw ApiError.conflict(
+            'Personal answers in this part now. Stop it first, then delete it.',
+            'conversation-busy',
+          );
+        }
         this.forget();
       }
       store.dropSession(id);

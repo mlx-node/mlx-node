@@ -256,10 +256,7 @@ export function sendFailure(
     case 'load-slow':
       return strip([CHAT.history.loadSlow, CHAT.history.tryAgain], 'retry');
     case 'profile-mismatch':
-      return strip(
-        mode === 'work' ? e['profile-mismatch-work'] : e['profile-mismatch-chat'],
-        canInstall ? 'install' : null,
-      );
+      return strip(e[`profile-mismatch-${mode}`], canInstall ? 'install' : null);
     case 'model-unavailable':
       return strip(e['model-unavailable'], 'pick-model');
     case 'model-load-failed':

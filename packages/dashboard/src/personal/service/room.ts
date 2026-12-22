@@ -54,7 +54,7 @@ function furnish(core: PersonalCore, parts: RoomParts, store: Room['store']): Ro
     mayRun: (options) => engine.gate.forRun(options),
     webRules: () => deps.webRules(),
     secrets: () => [...deps.secrets(), ...parts.secrets()],
-    locale: deps.locale,
+    ...(deps.locale === undefined ? {} : { locale: () => deps.locale!() }),
     onMove: () => core.moved(),
   });
   const quiet = {

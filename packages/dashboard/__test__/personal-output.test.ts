@@ -231,9 +231,11 @@ describe('the data of a run', () => {
       data: 'New: 1',
       sources: [{ title: 'Shop', url: 'https://a.example' }],
     };
-    expect(monitorData({ type: 'search', query: 'gpu' }, news, false)).toBe(
-      'Watched: the web search "gpu"\nChanged: A price changed.\nNew: 1\n\nPages:\n- Shop: https://a.example',
+    expect(monitorData({ type: 'search', query: 'gpu' }, news)).toBe(
+      'Watched: the web search "gpu"\nNew: 1\n\nPages:\n- Shop: https://a.example',
     );
-    expect(monitorData({ type: 'folder', path: '/x' }, news, true)).toContain('First look: nothing to compare with.');
+    // The address of a watched page is in the first line already.
+    const page = { type: 'page', url: 'https://a.example', lookFor: null } as const;
+    expect(monitorData(page, news)).toBe('Watched: the page https://a.example\nNew: 1');
   });
 });

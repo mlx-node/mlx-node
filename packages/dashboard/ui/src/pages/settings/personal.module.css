@@ -1,0 +1,93 @@
+.body {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-6);
+  color: var(--foreground);
+}
+
+.field {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+  gap: var(--space-2);
+}
+
+.text {
+  width: 100%;
+}
+
+.text textarea {
+  resize: vertical;
+}
+
+.short {
+  max-width: 20rem;
+}
+
+.time {
+  max-width: 7.5rem;
+}
+
+/* The word beside the field says the same as its own label. */
+.time.time > span:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.time.time > div {
+  margin-top: 0;
+}
+
+/* Words and facts under a control. */
+.under {
+  margin: var(--space-1-5) 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.fact {
+  display: flex;
+  min-height: var(--control-height-md);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-0-5) var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.factNote {
+  color: var(--text-secondary);
+}
+
+.loading {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+@container page (max-width: 559px) {
+  .short {
+    max-width: none;
+  }
+
+  .stacked {
+    flex-direction: column;
+  }
+
+  .stacked .actions {
+    justify-content: flex-start;
+  }
+}

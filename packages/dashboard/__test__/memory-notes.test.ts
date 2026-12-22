@@ -5,6 +5,7 @@
  * @vitest-environment happy-dom
  */
 import { act, createElement, useState, type ReactElement } from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { NoteChange } from '../src/personal/types.js';
@@ -146,14 +147,14 @@ describe('MemoryGroups', () => {
     expect(page.textContent).toContain('No people yet.');
   });
 
-  it('says who wrote a note, when, until when, its quote, and that the current chat has it', () => {
+  it('says who wrote a note, when, until when, its quote, and that the current conversation has it', () => {
     const page = mount(createElement(Page));
     const row = (id: string): string => page.querySelector(`li[data-note="${id}"]`)?.textContent ?? '';
     expect(row('rule')).toContain('Added by you Nov 3');
     expect(row('pref')).toContain('keep it short please');
-    expect(row('flat')).toContain('In the current chat');
+    expect(row('flat')).toContain('In the current conversation');
     expect(row('trip')).toContain('Until Jan 5, 2027');
-    expect(row('rule')).not.toContain('In the current chat');
+    expect(row('rule')).not.toContain('In the current conversation');
   });
 
   it('searches every kind, whatever the filter, and says how many match', () => {
@@ -168,7 +169,7 @@ describe('MemoryGroups', () => {
     expect(onClearSearch).toHaveBeenCalledOnce();
   });
 
-  it('pins, with no pin on a rule: rules are always in the chat', () => {
+  it('pins, with no pin on a rule: rules are always in the conversation', () => {
     const page = mount(createElement(Page));
     expect(byRole(page, 'button', 'Pin note: Never send mail before 9')).toBeNull();
     const pin = byRole(page, 'button', 'Pin note: Likes short answers');
@@ -260,12 +261,51 @@ describe('MemoryGroups', () => {
     setProps({ arrival });
     expect(rows(page)).toHaveLength(31);
     expect(scroll).toHaveBeenCalledOnce();
+    expect(document.activeElement?.closest<HTMLElement>('[data-note]')?.dataset.note).toBe('30');
     // The same arrival is not shown again when the list changes.
     setProps({ notes: many.slice(1) });
     expect(scroll).toHaveBeenCalledOnce();
     await settle();
     click(byRole(page, 'button', 'Show 29 more'));
     expect(rows(page)).toHaveLength(59);
+  });
+
+  it('asks for the notes it does not have yet, and the keyboard goes on with the first new row', async () => {
+    const onMore = vi.fn();
+    const many = Array.from({ length: 12 }, (_, index) => note(String(index)));
+    const page = mount(
+      createElement(Page, { view: 'fact', notes: many.slice(0, 5), limit: 5, totals: { fact: 1234 }, onMore }),
+    );
+    click(byRole(page, 'button', 'Show 100 more'));
+    expect(onMore).toHaveBeenCalledExactlyOnceWith('fact');
+    setProps({ notes: many, totals: { fact: 12 } });
+    expect(rows(page)).toHaveLength(12);
+    expect(document.activeElement?.closest<HTMLElement>('[data-note]')?.dataset.note).toBe('5');
+    setProps({ view: 'all' });
+    expect(groupsShown(page)).toEqual(['Facts12']);
+  });
+
+  it('shows what the caller found, whatever the words are, and marks them', () => {
+    const page = mount(createElement(Page, { query: 'vien', isSearched: true, notes: [NOTES[1]!, NOTES[2]!] }));
+    expect(rows(page)).toEqual(['pref', 'flat']);
+    expect([...page.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual(['Vien']);
+  });
+
+  it('puts a line in the place of a note, which does not count and takes the focus', () => {
+    const line = (of: MemoryNote<Kind>): ReactElement | null =>
+      of.id === '2' ? createElement('button', { type: 'button' }, 'Delete that part') : null;
+    const page = mount(createElement(Page, { notes: [note('1'), note('2'), note('3')] }));
+    act(() => byRole(page, 'button', 'Delete note: Fact 2')!.focus());
+    setProps({ instead: line });
+    expect(rows(page)).toEqual(['1', '2', '3']);
+    expect(groupsShown(page)).toEqual(['Facts2']);
+    expect(document.activeElement).toBe(byRole(page, 'button', 'Delete that part'));
+  });
+
+  it('links the words of a note to their part of the conversation', () => {
+    const quoted = note('q', { quote: 'our flat', quoteTo: '/personal?part=s_1' });
+    const page = mount(createElement(MemoryRouter, null, createElement(Page, { notes: [quoted] })));
+    expect(byRole(page, 'link')?.getAttribute('href')).toBe('/personal?part=s_1');
   });
 
   it('is busy while the notes load', () => {
@@ -422,7 +462,7 @@ describe('MemoryLearned', () => {
     const lines = allByRole(page, 'listitem').map((line) => line.textContent ?? '');
     expect(lines.map((line) => line.slice(0, line.indexOf(':')))).toEqual(['Changed', 'Ended', 'Added']);
     expect(lines[0]).toContain('By you');
-    expect(lines[1]).toContain('In the chat');
+    expect(lines[1]).toContain('In the conversation');
     expect(lines[2]).toContain('From your messages');
     expect(byRole(page, 'button', 'Dentist on Monday')).toBeNull();
     expect(byRole(page, 'button', 'Undo: Dentist on Monday')).not.toBeNull();

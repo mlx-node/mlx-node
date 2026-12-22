@@ -1,0 +1,78 @@
+.draft {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.buttons {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.proposal {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-4);
+  background: var(--surface);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.quiet {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.time {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.lines {
+  display: grid;
+  margin: 0;
+}
+
+.line {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  gap: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-2) 0;
+}
+
+.line dt {
+  color: var(--text-muted);
+}
+
+.line dd {
+  display: grid;
+  min-width: 0;
+  max-width: 72ch;
+  margin: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.line p {
+  margin: 0;
+}
+
+.now {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--border-strong);
+}
+
+.problem {
+  margin: 0;
+  color: var(--danger);
+}

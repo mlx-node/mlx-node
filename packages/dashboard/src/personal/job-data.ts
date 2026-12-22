@@ -5,7 +5,6 @@
 
 import { capBytes } from '../chat/web/normalize.js';
 import type { DayClock } from './day-words.js';
-import { sentence } from './gate.js';
 import type { MessageRow, MonitorNews } from './ports.js';
 import type { MonitorTarget } from './types.js';
 import { momentLabel } from './zone-time.js';
@@ -16,14 +15,11 @@ const REPORT_CHARS = 3_000;
 
 export const NO_DATA = 'The app has nothing for this job. Go on with what the message says.';
 
-/** What a monitor saw. `first`: its first look, or one the user asked for, with nothing to compare. */
-export function monitorData(target: MonitorTarget, news: MonitorNews, first: boolean): string {
-  const pages = news.sources.filter((source) => source.url !== null);
-  const lines = [
-    `Watched: ${watched(target)}`,
-    first ? 'First look: nothing to compare with. What is there now:' : `Changed: ${sentence(news.summary)}`,
-    news.data.trim(),
-  ];
+/** What a monitor saw. The data says itself what changed, or that it is a first look. */
+export function monitorData(target: MonitorTarget, news: MonitorNews): string {
+  const own = target.type === 'page' || target.type === 'feed' ? target.url : null;
+  const pages = news.sources.filter((source) => source.url !== null && source.url !== own);
+  const lines = [`Watched: ${watched(target)}`, news.data.trim()];
   if (pages.length > 0) lines.push('', 'Pages:', ...pages.map((page) => `- ${page.title}: ${page.url}`));
   return lines.join('\n');
 }

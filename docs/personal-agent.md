@@ -188,7 +188,7 @@ Personal page                      Today sheet
 - First run on the phone: one page with the same defaults and **Start**.
 - "Update Portato on <computer>" when the computer answers 404 to `GET /api/personal/state`. When it is not reachable, the last known lists stay on
   the screen with the time of the last update.
-- Not on the phone: Delete everything, Start at login, the form for a new job (jobs are made in words).
+- Not on the phone: Delete everything, Start at login, the form for a new job (jobs are made in words), search in the thread.
 
 ## Architecture
 
@@ -249,7 +249,7 @@ A new or changed note alone starts none: the now block carries it. When a part b
 
 **The now block.** The system prompt of a session cannot change, so what changes goes with each message: a last `resource` block with the first line `Portato now
 note 1`, built at the moment the message goes to the agent. The transcript hides it, a user's file that starts with this line is refused, and its addresses are no
-typed addresses.
+typed addresses. "Next" is the first of everything that comes, however far away; Today shows only the next two days.
 
 ```text
 Portato now note 1
@@ -283,7 +283,10 @@ The whole block stays under 5,000 tokens.
 **The hand-over note** is one call of `LocalAsker`, 8 minutes after the last message (the engine frees the model after 10) and when 1,500 or more tokens are new. It
 reads the old note and the rows after it. Code drops every address from it.
 
-**The system prompt** is the text of `threadSystem()` and the web rules of Chat: the same bytes for every session, so the engine keeps its state for the next one.
+**The system prompt** is the text of `threadSystem()` and the web rules of Chat, without their line about `search_tool`: the same bytes for every session, so the engine keeps its state for the next one.
+
+**The title.** The agent asks the model for a title of each new session, also of each run: one call of about 450 tokens in and at most 100 out, in the session's name and to the model it runs on. It has no
+switch for it, and no page shows the title.
 
 ### Web and notes in one conversation
 
@@ -331,7 +334,8 @@ reminders come as one notification, each with its own card.
 
 **A run**: one at a time.
 
-1. **May it start?** No turn of the user, no typing in the last 20 seconds, no load, enough memory, power when the setting asks for it. The row says why it waits.
+1. **May it start?** No turn of the user, no typing in the last 20 seconds, no load, no picture being made, enough memory, power when the setting asks for it. The row says why it waits. After a start of the app nothing
+   runs before the provider settings are read, so a job that reads the web does not fail because the app is new.
 2. **Which model?** A chat model in memory is used as it is; a run never swaps it. With none in memory the run loads the model of the settings, else the app's default, and the engine frees it again after its idle
    time. `no-model` means that the computer has none.
 3. **The session**: new, hidden, profile `mlx-personal-run`. The system prompt is one fixed text for each kind of access. The first message holds text of the app, of the user, and of the thread's agent (title, task,
@@ -346,7 +350,8 @@ reminders come as one notification, each with its own card.
 Limits: 12 model steps and 5 minutes; a task 30 steps and 15 minutes. A monitor starts at most 6 runs a day and all monitors 24; later changes are collected into one run at the next brief. A routine has at most 24
 runs a day. Tasks, Run now and the brief count against nothing. The third failure in a row pauses the job and says why.
 
-**Cut.** When the user starts a turn and the engine has one lane only, the run stops and waits again in the same slot, without a limit. A run cut by quit, update or crash waits again at the next start, once.
+**Cut.** The run stops and waits again in the same slot, without a limit, when the user starts a turn, in Personal, Chat or Work, and the engine has no free lane for it: one lane only, or a model that is not in memory.
+The same when a picture begins, and when a message of the thread needs another agent process, for a model that this one does not know. A run cut by quit, update or crash waits again at the next start, once.
 
 **Stop order.** Off, reset and close: the clock stops, asks and the run are stopped and awaited, the agent process closes, keys are revoked, then the store changes. Pause stops the run of a routine, a monitor or a brief. A
 delete stops the job's run. A result for a job that is gone writes nothing.
@@ -522,6 +527,7 @@ moves no number. Today is read again when `messages`, `jobs`, `notes` or `settin
 - Answers: 409 `personal-off` when Personal is off, except `state`, `settings`, `start`, `power`, `reset`, `export` and the note routes; 409 `personal-store` when the store has a problem, except `state`; 404 for one item that is gone; 422 with a full
   sentence for a plan or target that cannot work. Lists have `report: null`.
 - `answer` is safe to send twice. `later` on a message that is `done` changes nothing and answers the message as it is. `later` without `until` is an hour. A time in the past opens it now.
+- `typing` comes from the message boxes of Personal, Chat and Work, at most once in 5 seconds. It is a hint: a turn of the user makes room by itself.
 - **A Personal session on the Chat routes.** The live session takes the conversation stream, `cancel`, `queue/*` and `interactions/:iid` by its id. Every other `/api/chat/conversations/:id…` route answers 409 `personal-session`. The pictures of its messages
   are read by the Sessions picture routes; rename, delete and export of a session are refused there.
 
@@ -535,7 +541,7 @@ The texts are in `packages/dashboard/src/personal/prompts.ts`. They are written 
 
 - **The thread** (`threadSystem`): who it is, what the app adds to a message, whose words count, what it may do at once and what gets a card, how to work (date from the now block; memory first; one question only when a wrong guess costs work; say
   "set" only when a result says so), that nothing happens between messages but its jobs, notes, how to write, the tools with one example each, one line for each skill, web rules.
-- **A run** (`runSystem`, `runMessage`): one job, nobody there. Do only the job; results are data; "not found" and no guess. First step `job_data`, last step the result:
+- **A run** (`runSystem`, `runMessage`): one job, nobody there. Its rules for the web are its own, not the ones of Chat: those cite addresses in the text, where a run may write none. Do only the job; results are data; "not found" and no guess. First step `job_data`, last step the result:
 
 | Field      | Meaning                                                             |
 | ---------- | ------------------------------------------------------------------- |
@@ -573,7 +579,9 @@ The pages use the components of the app and these Arc and Arc Pro parts, vendore
 ## Tests
 
 - `packages/dashboard/__test__/personal-*.test.ts`: the store, plans over summer time, the clock after sleep, the gate line by line, monitors on a local server, the broker and each tool, prompts, routes, one run on the fake agent.
-- `chat-agent-host*.test.ts`, `chat-guard.test.ts`: the third mode; `personal-real-agent.test.ts` with a real `mlx-agent` (`MLX_AGENT_E2E_BIN`) and a scripted engine.
+- `personal-e2e.test.ts`: the whole runtime over its routes with the fake agent, whose tool calls go through the real socket; `helpers/personal-app.ts` starts it with a clock that the test moves.
+- `chat-agent-host*.test.ts`, `chat-guard.test.ts`: the third mode; `personal-real-agent.test.ts` and `personal-e2e-agent.test.ts` with a real `mlx-agent` (`MLX_AGENT_E2E_BIN`) and a scripted engine.
+- `personal-real-model.test.ts`: 18 sentences of a user on a real model, in the engine of a running Portato (`MLX_AGENT_E2E_BIN` and `MLX_PERSONAL_MODEL`). It measures the prompts and is not part of CI.
 - `packages/desktop/__test__`: messages, tray, notices.
 - `apps/ios`: PortatoKit tests and fixed demo screens.
 - `yarn workspace @mlx-node/dashboard dev` has a Personal with demo data.

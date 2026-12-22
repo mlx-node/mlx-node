@@ -194,7 +194,7 @@ export class Looks {
     const { store, ends } = this.deps;
     const { now, zone } = ends.clock();
     const next: JobPatch = { checkedAt: now, nextAt: this.nextLook(job, now, zone) };
-    const input = monitorData(target, news, first);
+    const input = monitorData(target, news);
     const open = this.openRun(job.id);
     if (open !== null) {
       // A run at work compares with what it was given; the next look sees the rest.
@@ -255,7 +255,7 @@ export class Looks {
     }
     const news = result.type === 'first' ? result.now : result.news;
     const first = result.type === 'first';
-    store.replaceInput(run.id, monitorData(job.target!, news, first), news.sources, { checkedAt: now });
+    store.replaceInput(run.id, monitorData(job.target!, news), news.sources, { checkedAt: now });
     ends.keepSeen(job.id, { runId: run.id, seen: result.seen, first });
     this.finishOwn(run, job, news);
   }

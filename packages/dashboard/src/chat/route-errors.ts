@@ -53,6 +53,11 @@ export function chatRouteError(code: ChatFailureCode): ApiError {
   return new ApiError(CODE_OF_FAILURE[code], FAILURE_MESSAGES[code], code);
 }
 
+/** A session of Personal where only one of Chat, Work or the terminal has a place. */
+export function personalSessionError(): ApiError {
+  return ApiError.conflict('This is a session of Personal.', 'personal-session');
+}
+
 const WORK_GIT_ERRORS: Readonly<Record<WorkGitErrorCode, { code: ApiErrorCode; message: string }>> = {
   'branch-unknown': { code: 'E_NOT_FOUND', message: 'That branch is not a local branch of this folder.' },
   'folder-busy': { code: 'E_CONFLICT', message: 'A Work conversation is running in this folder.' },

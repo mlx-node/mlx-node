@@ -12,6 +12,8 @@ struct PersonalView: View {
   @State private var sheet: Sheet?
   @State private var room = CardRoom()
   @State private var isTurningOff = false
+  /// The end of the thread is on the screen.
+  @State private var isAtEnd = true
 
   private enum Sheet: Identifiable {
     case tool(session: String, Int), text(String), today([TodaySheet.Place]), edit(PlanEditor.Subject), file(URL)
@@ -50,10 +52,14 @@ struct PersonalView: View {
     return state.isOn ? .thread : .off
   }
 
-  /// Something else covers the thread.
+  /// Nothing covers the thread.
   private var isOnTop: Bool {
-    sheet == nil && !navigator.isSidebarOpen && !navigator.isPairing && !navigator.isSettingsOpen
+    sheet == nil && navigator.covers == 0 && !navigator.isSidebarOpen && !navigator.isPairing && !navigator.isSettingsOpen
   }
+  /// The live part. A computer that sends its stream counts the messages as shown here, and under Today they are not.
+  private var followed: String? { if case .today = sheet { nil } else { thread.live?.id } }
+  /// See ``Navigator/seesPersonal``.
+  private var seesEnd: Bool { look == .thread && isOnTop && isAtEnd }
 
   var body: some View {
     let look = look
@@ -87,14 +93,28 @@ struct PersonalView: View {
       .task { await store.use(.messages) }
       .task { await store.use(.jobs) }
       .task { await store.use(.changes) }
-      .task(id: thread.live?.id) { await thread.live?.follow() }
+      .task(id: followed) { if followed != nil { await thread.live?.follow() } }
+      // The computer sends no notification while this phone reads the stream, so the hand feels a new message.
+      .sensoryFeedback(.warning, trigger: store.state?.unread) { old, new in
+        guard let old, let new else { return false }
+        return !Set(new).isSubset(of: old)
+      }
       .onChange(of: News(isLoaded: thread.isLoaded, at: store.stateAt), initial: true) {
         if thread.isLoaded, let state = store.state { thread.open(unread: state.unread) }
       }
-      .onChange(of: navigator.openedMessage) { _, opened in if opened != nil { sheet = nil } }
+      .onChange(of: navigator.opened) { _, opened in if opened != nil { sheet = nil } }
+      .onChange(of: look, initial: true) {
+        // Without a thread there is no card to go to.
+        switch look {
+        case .tooOld, .broken, .start, .off: navigator.opened = nil
+        case .loading, .failed, .thread: break
+        }
+      }
+      .onChange(of: seesEnd) { navigator.seesPersonal = seesEnd }
       .onChange(of: phase) { if phase == .background { thread.leave() } }
       .onAppear(perform: connect)
       .onDisappear {
+        (navigator.seesPersonal, navigator.opened) = (false, nil)
         thread.leave()
         page.disconnect()
       }
@@ -107,6 +127,7 @@ struct PersonalView: View {
   }
 
   private func connect() {
+    navigator.seesPersonal = seesEnd
     page.openTool = { sheet = .tool(session: $0, $1) }
     page.selectText = { sheet = .text($0) }
     page.endTurn = { endTurn($0) }
@@ -152,8 +173,8 @@ struct PersonalView: View {
   }
 
   @ViewBuilder private var conversation: some View {
-    if thread.isLoaded || !thread.isEmpty || (!session.link.isOnline && store.messages != nil) {
-      PersonalThreadView(page: page, draft: draft, isOnTop: isOnTop) { notSet in
+    if thread.isLoaded || !thread.isEmpty || !store.rows().isEmpty || (!session.link.isOnline && store.messages != nil) {
+      PersonalThreadView(page: page, draft: draft, isOnTop: isOnTop, isAtEnd: $isAtEnd) { notSet in
         sheet = .edit(.reminder(notSet.text, at: notSet.at))
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -359,10 +380,8 @@ struct PersonalMessagePage<Buttons: View>: View {
 enum ExportFile {
   static func make(_ store: PersonalStore) async throws(RemoteError) -> URL {
     let answer = try await store.export()
-    let folder = FileManager.default.temporaryDirectory.appending(path: "personal-export")
-    // Only the last one stays: an app that got it can still read it after the sheet is closed.
-    try? FileManager.default.removeItem(at: folder)
-    let name = PlainText.oneLine(answer.name).replacing("/", with: "-")
+    PersonalExport.remove()
+    let folder = PersonalExport.folder, name = PlainText.oneLine(answer.name).replacing("/", with: "-")
     let file = folder.appending(path: name.isEmpty || name.hasPrefix(".") ? "Personal.md" : name)
     do {
       try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

@@ -46,6 +46,8 @@ export interface AgentPlanWords {
   replaced: string;
   showPlan: string;
   hidePlan: string;
+  /** Before each old value of a change. */
+  was: string;
 }
 
 export const AGENT_PLAN_WORDS: AgentPlanWords = {
@@ -71,7 +73,19 @@ export const AGENT_PLAN_WORDS: AgentPlanWords = {
   replaced: 'Replaced by a newer plan',
   showPlan: 'Show plan',
   hidePlan: 'Hide plan',
+  was: 'Now:',
 };
+
+/** What a plan that is on says now, for a change of it. Only a value that differs is drawn, under the new one. */
+export interface AgentPlanWas {
+  title: string;
+  task: string;
+  when: string;
+  target?: string | null;
+  reads: AgentPlanReads;
+  tellWhen: string;
+  stopWhen: string;
+}
 
 export interface AgentPlanProps {
   kind: AgentPlanKind;
@@ -91,13 +105,18 @@ export interface AgentPlanProps {
   stopWhen: string;
   /** A full sentence when the plan cannot work. Turn on is off while it stands. */
   problem?: string | null;
+  /** For a change of a plan that is on. */
+  was?: AgentPlanWas;
+  /** Writes a time. Default: the day and the clock of this computer. */
+  timeText?: (at: number) => string;
   state: AgentPlanState;
   /** The answer that is on its way. */
   busy?: 'turn-on' | 'not-now' | null;
   /** A full sentence when the last answer did not arrive. */
   error?: string | null;
   onTurnOn: () => void;
-  onChange: () => void;
+  /** Without it the plan can only be taken as it is. */
+  onChange?: () => void;
   onNotNow: () => void;
   /** Where the plan lives once it is on. */
   onOpen?: () => void;
@@ -175,7 +194,26 @@ function Phase({
   );
 }
 
-function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string; children: ReactNode }): ReactElement {
+function Was({ label, text }: { label: string; text: string }): ReactElement {
+  return (
+    <p className={styles.was}>
+      <span className={styles.wasLabel}>{label}</span> {text}
+    </p>
+  );
+}
+
+function Fact({
+  icon: Icon,
+  label,
+  was,
+  children,
+}: {
+  icon: LucideIcon;
+  label: string;
+  /** The old value, when it differs. */
+  was: ReactNode;
+  children: ReactNode;
+}): ReactElement {
   return (
     <div className={styles.row}>
       <dt className={styles.label}>
@@ -184,12 +222,15 @@ function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string
         </span>
         {label}
       </dt>
-      <dd className={styles.value}>{children}</dd>
+      <dd className={styles.value}>
+        {children}
+        {was}
+      </dd>
     </div>
   );
 }
 
-function timeText(at: number): string {
+function clockText(at: number): string {
   return `${formatDayLong(at)}, ${formatClock(at)}`;
 }
 
@@ -208,6 +249,8 @@ export function AgentPlan({
   tellWhen,
   stopWhen,
   problem = null,
+  was,
+  timeText = clockText,
   state,
   busy = null,
   error = null,
@@ -231,6 +274,15 @@ export function AgentPlan({
   const [said, setSaid] = useState('');
 
   const hasTarget = target !== undefined && target !== null && target !== '';
+  const readsText = (from: AgentPlanReads, withTarget: boolean): string =>
+    from === 'nothing' && withTarget ? words.readsTarget : words.reads[from];
+  const tellsText = (from: string): string => (from === '' ? words.tellsAlways : capital(from));
+  const stopsText = (from: string): string => (from === '' ? words.stopsNever : capital(from));
+  /** Not under a plan that was answered: it is what counts now. */
+  const old = state === 'waiting' ? was : undefined;
+  const wasLine = (before: string | undefined, now: string): ReactNode =>
+    before === undefined || before === now || before === '' ? null : <Was label={words.was} text={before} />;
+  const oldTarget = old?.target ?? '';
   const first = next.length > 0 ? next[0]! : null;
   const statusText =
     state === 'on'
@@ -287,9 +339,12 @@ export function AgentPlan({
               </motion.span>
             </AnimatePresence>
           </span>
-          <h3 id={titleId} className={styles.heading}>
-            {title}
-          </h3>
+          <div className={styles.headText}>
+            <h3 id={titleId} className={styles.heading}>
+              {title}
+            </h3>
+            {wasLine(old?.title, title)}
+          </div>
           <span className={styles.kind}>{words.kinds[kind]}</span>
         </div>
       </header>
@@ -305,9 +360,14 @@ export function AgentPlan({
             exit={folded}
             transition={unfold}
           >
-            {task === '' ? null : <p className={styles.task}>{task}</p>}
+            {task === '' && wasLine(old?.task, task) === null ? null : (
+              <div className={styles.task}>
+                {task === '' ? null : <p>{task}</p>}
+                {wasLine(old?.task, task)}
+              </div>
+            )}
             <dl className={styles.facts}>
-              <Fact icon={CalendarClock} label={words.when}>
+              <Fact icon={CalendarClock} label={words.when} was={wasLine(old?.when, when)}>
                 {when}
                 {next.length === 0 || putAway ? null : (
                   <ul className={styles.times} aria-label={words.next}>
@@ -320,18 +380,30 @@ export function AgentPlan({
                 )}
               </Fact>
               {!hasTarget ? null : (
-                <Fact icon={Eye} label={words.target}>
+                <Fact icon={Eye} label={words.target} was={wasLine(oldTarget, target)}>
                   {target}
                 </Fact>
               )}
-              <Fact icon={BookOpen} label={words.readsLabel}>
-                {reads === 'nothing' && hasTarget ? words.readsTarget : words.reads[reads]}
+              <Fact
+                icon={BookOpen}
+                label={words.readsLabel}
+                was={wasLine(old && readsText(old.reads, oldTarget !== ''), readsText(reads, hasTarget))}
+              >
+                {readsText(reads, hasTarget)}
               </Fact>
-              <Fact icon={BellRing} label={words.tells}>
-                {tellWhen === '' ? words.tellsAlways : capital(tellWhen)}
+              <Fact
+                icon={BellRing}
+                label={words.tells}
+                was={wasLine(old && tellsText(old.tellWhen), tellsText(tellWhen))}
+              >
+                {tellsText(tellWhen)}
               </Fact>
-              <Fact icon={CircleStop} label={words.stops}>
-                {stopWhen === '' ? words.stopsNever : capital(stopWhen)}
+              <Fact
+                icon={CircleStop}
+                label={words.stops}
+                was={wasLine(old && stopsText(old.stopWhen), stopsText(stopWhen))}
+              >
+                {stopsText(stopWhen)}
               </Fact>
             </dl>
           </motion.div>
@@ -359,9 +431,11 @@ export function AgentPlan({
                   >
                     {words.notNow}
                   </Button>
-                  <Button type="button" variant="secondary" disabled={busy !== null} onClick={onChange}>
-                    {words.change}
-                  </Button>
+                  {onChange === undefined ? null : (
+                    <Button type="button" variant="secondary" disabled={busy !== null} onClick={onChange}>
+                      {words.change}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     data-focus-here=""

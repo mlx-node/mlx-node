@@ -8,7 +8,8 @@ import { ScrollArea } from '../../arc/scroll-area/scroll-area';
 import { IconButton } from '../icon-button/icon-button';
 import styles from './chat-frame.module.css';
 
-export interface ChatFrameProps {
+/** The frame's own bar and its conversation list. */
+export interface ChatFrameList {
   /** Bar, left zone: the mode switch, then the New button. */
   barStart: ReactNode;
   /** Bar, right zone: the h1, then the conversation actions. */
@@ -22,6 +23,14 @@ export interface ChatFrameProps {
   onListOpenChange: (open: boolean) => void;
   /** Where focus goes when the drawer closes, given what had focus when it opened. Default: that element. */
   listCloseFocus?: (opener: Element | null) => HTMLElement | null;
+}
+
+/** One conversation with no list: the page draws a sticky bar of the same height above the frame. */
+type NoList = { [Key in keyof ChatFrameList]?: undefined };
+
+export type ChatFrameProps = ChatFrameBody & (ChatFrameList | NoList);
+
+interface ChatFrameBody {
   /** The messages. */
   children: ReactNode;
   /** Sits 12 px above the dock, centered in the column. */
@@ -72,11 +81,17 @@ export const CHAT_DOCK_WIDTH = 840;
 /** The width from which the activity rail is docked too: the list, the message column and the rail. */
 export const CHAT_RAIL_DOCK_WIDTH = AGENT_VIEW_DRAWER_WIDTH;
 
+/** The same width in a frame with no list. */
+export const CHAT_BARE_RAIL_DOCK_WIDTH = 1000;
+
 /**
  * Whether the list (840 px) and the activity rail (1296 px) fit beside the thread, and where an agent's view stands;
  * a measured width of 0 (no layout) counts as docked.
  */
-export function useChatLayout(ref: RefObject<Element | null>): {
+export function useChatLayout(
+  ref: RefObject<Element | null>,
+  railWidth: number = CHAT_RAIL_DOCK_WIDTH,
+): {
   docked: boolean;
   railDocked: boolean;
   viewPlace: AgentViewPlace;
@@ -84,7 +99,7 @@ export function useChatLayout(ref: RefObject<Element | null>): {
   const width = useElementWidth(ref);
   return {
     docked: width === 0 || width >= CHAT_DOCK_WIDTH,
-    railDocked: width === 0 || width >= CHAT_RAIL_DOCK_WIDTH,
+    railDocked: width === 0 || width >= railWidth,
     viewPlace: agentViewPlace(width),
   };
 }
@@ -130,14 +145,56 @@ function useElementWidth(ref: RefObject<Element | null>): number {
   return width;
 }
 
+function ListAndBar(
+  props: ChatFrameList & { docked: boolean; open: boolean; onCloseAutoFocus: (event: Event) => void },
+): ReactElement {
+  const { docked, open } = props;
+  return (
+    <>
+      <header className={styles.bar}>
+        <div className={styles.barStart}>
+          {docked ? null : (
+            <IconButton
+              label={props.listLabel}
+              icon={<PanelLeft size={16} strokeWidth={1.75} />}
+              aria-expanded={open}
+              onClick={() => props.onListOpenChange(true)}
+            />
+          )}
+          {props.barStart}
+        </div>
+        <div className={styles.barEnd}>{props.barEnd}</div>
+      </header>
+      {docked ? (
+        <div className={styles.list}>
+          <ScrollArea className={styles.listScroll} viewportClassName={styles.paneViewport} viewportRef={untabbable}>
+            {props.list}
+          </ScrollArea>
+        </div>
+      ) : (
+        <Drawer open={open} onOpenChange={props.onListOpenChange}>
+          <DrawerContent
+            side="left"
+            title={props.listLabel}
+            className={styles.drawer}
+            onCloseAutoFocus={props.onCloseAutoFocus}
+          >
+            {props.list}
+          </DrawerContent>
+        </Drawer>
+      )}
+    </>
+  );
+}
+
 /**
  * The Chat page frame inside the shell's one scroller: a sticky bar, a sticky conversation list (a drawer below
- * 840 px), the message column and a sticky composer dock.
+ * 840 px), the message column and a sticky composer dock. Without a list it is the column, the dock and the rail alone.
  */
 export function ChatFrame(props: ChatFrameProps): ReactElement {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const docked = useChatDocked(rootRef);
-  const open = !docked && props.listOpen;
+  const open = !docked && props.listOpen === true;
   const opener = useRef<Element | null>(null);
   useLayoutEffect(() => {
     if (open) opener.current = document.activeElement;
@@ -165,40 +222,12 @@ export function ChatFrame(props: ChatFrameProps): ReactElement {
         className={styles.grid}
         data-docked={docked ? '' : undefined}
         data-list-open={open ? '' : undefined}
+        data-bare={props.list === undefined ? '' : undefined}
         data-rail={railColumn ? (railOpen ? 'open' : 'closed') : undefined}
         data-rail-view={viewColumn ? '' : undefined}
       >
-        <header className={styles.bar}>
-          <div className={styles.barStart}>
-            {docked ? null : (
-              <IconButton
-                label={props.listLabel}
-                icon={<PanelLeft size={16} strokeWidth={1.75} />}
-                aria-expanded={open}
-                onClick={() => props.onListOpenChange(true)}
-              />
-            )}
-            {props.barStart}
-          </div>
-          <div className={styles.barEnd}>{props.barEnd}</div>
-        </header>
-        {docked ? (
-          <div className={styles.list}>
-            <ScrollArea className={styles.listScroll} viewportClassName={styles.paneViewport} viewportRef={untabbable}>
-              {props.list}
-            </ScrollArea>
-          </div>
-        ) : (
-          <Drawer open={open} onOpenChange={props.onListOpenChange}>
-            <DrawerContent
-              side="left"
-              title={props.listLabel}
-              className={styles.drawer}
-              onCloseAutoFocus={onCloseAutoFocus}
-            >
-              {props.list}
-            </DrawerContent>
-          </Drawer>
+        {props.list === undefined ? null : (
+          <ListAndBar {...props} docked={docked} open={open} onCloseAutoFocus={onCloseAutoFocus} />
         )}
         <div className={styles.thread}>
           <section className={styles.column} aria-label="Messages">

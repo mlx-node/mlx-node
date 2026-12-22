@@ -142,4 +142,25 @@ describe('the typing beat', () => {
     expect(send).toHaveBeenCalledTimes(2);
     vi.doUnmock('../ui/src/lib/connection.js');
   });
+
+  it('comes from Chat and Work only while Personal is on', async () => {
+    vi.resetModules();
+    let state: { on: boolean } | null = null;
+    const postTyping = vi.fn(() => Promise.resolve());
+    vi.doMock('../ui/src/lib/connection.js', async (original) => ({
+      ...(await original<object>()),
+      getTransportUp: () => true,
+    }));
+    vi.doMock('../ui/src/lib/personal/api.js', async (original) => ({ ...(await original<object>()), postTyping }));
+    vi.doMock('../ui/src/lib/chat-host.js', () => ({ chatHost: { personal: { getSnapshot: () => state } } }));
+    const { typingElsewhere } = await import('../ui/src/lib/personal/typing.js');
+    typingElsewhere();
+    state = { on: false };
+    typingElsewhere();
+    expect(postTyping).not.toHaveBeenCalled();
+    state = { on: true };
+    typingElsewhere();
+    expect(postTyping).toHaveBeenCalledTimes(1);
+    for (const path of ['connection', 'personal/api', 'chat-host']) vi.doUnmock(`../ui/src/lib/${path}.js`);
+  });
 });

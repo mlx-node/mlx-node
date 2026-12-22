@@ -111,6 +111,27 @@
   color: var(--text-secondary);
 }
 
+.headText {
+  min-width: 0;
+}
+
+/* What counts now, under what the change would make of it. */
+.was {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.wasLabel {
+  font-weight: 500;
+}
+
+.task .was {
+  margin-top: 4px;
+}
+
 .kind {
   color: var(--text-secondary);
   font-size: var(--text-xs);

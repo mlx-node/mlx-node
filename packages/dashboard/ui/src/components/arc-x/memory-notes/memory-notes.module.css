@@ -229,6 +229,25 @@
   text-wrap: pretty;
 }
 
+.quoteLink {
+  border-radius: 4px;
+  color: inherit;
+  text-decoration: underline var(--border-strong);
+  text-underline-offset: 3px;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .quoteLink:hover {
+    color: var(--foreground);
+  }
+}
+
+/* What takes the place of a row draws its own border. */
+.instead {
+  padding: 4px var(--row-x);
+}
+
 .rowMeta {
   margin: 0;
   color: var(--text-muted);
@@ -261,11 +280,13 @@
   text-align: center;
 }
 
+/* A mark only: most notes have it. */
 .inPrompt {
   display: inline-flex;
   align-items: center;
-  color: var(--accent);
-  gap: 4px;
+  height: 18px;
+  margin-left: 6px;
+  color: var(--text-secondary);
 }
 
 .rowActions {
@@ -779,6 +800,7 @@ button.pillBody {
   .toolbar[data-search] .filters,
   .toolbar[data-search] .searchToggle,
   .row,
+  .quoteLink,
   .iconButton,
   .editorField,
   .add,

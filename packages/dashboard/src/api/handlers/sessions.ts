@@ -18,6 +18,7 @@ import {
 } from '../../agent-sessions/writes.js';
 import { LIVE_PICTURES_PREFIX, pictureKey, PROMPT_PICTURES_MAX } from '../../chat/attachment-rule.js';
 import { workIds } from '../../chat/index-file.js';
+import { personalSessionError } from '../../chat/route-errors.js';
 import type { ApiRequest, WorkerApiContext } from '../context.js';
 import { queryInt, requireBody } from '../context.js';
 import { ApiError, failure, type ApiResponse } from '../errors.js';
@@ -98,6 +99,20 @@ export function handleSessionDetail(ctx: WorkerApiContext, req: ApiRequest): Ses
   return withTracePrefill(ctx.dash.sqlite, chat);
 }
 
+/** The pattern of the read of one session of Personal. Only the Chat service asks it; a page never does. */
+export const PERSONAL_SESSION_ROUTE = 'GET /api/sessions/:id/personal';
+
+export function handlePersonalSessionDetail(ctx: WorkerApiContext, req: ApiRequest): SessionDetailResponse {
+  const detail = ctx.personalSessions.detail(req.params.id);
+  if (detail === null) throw ApiError.notFound(`Session ${req.params.id} not found`);
+  return detail;
+}
+
+/** 409 for a session of Personal: only Personal's own routes change it. */
+export function refusePersonalSession(ctx: WorkerApiContext, id: string): void {
+  if (ctx.personalSessions.scan().sessions.has(id)) throw personalSessionError();
+}
+
 /** A route index: decimal digits only, at most 6, else null. */
 function indexParam(text: string): number | null {
   if (text === '' || text.length > 6) return null;
@@ -110,13 +125,15 @@ function indexParam(text: string): number | null {
   return n;
 }
 
-/** `:call/:n`: the n-th picture (from 0) a tool call read, from either agent home: `{mediaType, data}` (base64). */
+/** `:call/:n`: the n-th picture (from 0) a tool call read, from any agent home: `{mediaType, data}` (base64). */
 export function handleSessionPicture(ctx: WorkerApiContext, req: ApiRequest): SessionPictureResponse {
   const n = indexParam(req.params.n);
   if (n === null) throw ApiError.badRequest('n must be a picture index');
   const { id, call } = req.params;
   let read = ctx.agentSessions.picture(id, call, n);
-  if (!read.ok && read.error === 'no-session') read = ctx.chatSessions.picture(id, call, n);
+  for (const reader of [ctx.chatSessions, ctx.personalSessions]) {
+    if (!read.ok && read.error === 'no-session') read = reader.picture(id, call, n);
+  }
   if (read.ok) return { mediaType: read.mediaType, data: read.data };
   switch (read.error) {
     case 'no-session':
@@ -189,7 +206,7 @@ function readKeys(query: URLSearchParams): PictureKey[] {
 }
 
 /**
- * `?keys=p3.0,p3.2,…`: pictures of the session's typed prompts, from either agent home, in one read. A live key is
+ * `?keys=p3.0,p3.2,…`: pictures of the session's typed prompts, from any agent home, in one read. A live key is
  * `no-key` here: only the host holds those (see {@link answerPromptPictures}).
  */
 export function handleSessionPromptPictures(ctx: WorkerApiContext, req: ApiRequest): SessionPromptPicturesResponse {
@@ -197,7 +214,7 @@ export function handleSessionPromptPictures(ctx: WorkerApiContext, req: ApiReque
   const id = req.params.id;
   const wanted = keys.flatMap((k) => (k.kind === 'disk' ? [{ prompt: k.prompt, block: k.block }] : []));
   let read = ctx.agentSessions.promptPictures(id, wanted);
-  if (!read.ok) read = ctx.chatSessions.promptPictures(id, wanted);
+  for (const reader of [ctx.chatSessions, ctx.personalSessions]) if (!read.ok) read = reader.promptPictures(id, wanted);
   if (!read.ok) throw ApiError.notFound(`Session ${id} not found`);
   const found = read.pictures;
   let next = 0;
@@ -272,6 +289,7 @@ export function handleSessionRename(ctx: WorkerApiContext, req: ApiRequest): unk
   const id = req.params.id;
   return writing(() => {
     assertSessionIdShape(id);
+    refusePersonalSession(ctx, id);
     // An unknown id is a 404 even when the body is also bad.
     if (!ctx.agentSessions.scan().sessions.has(id)) throw new SessionWriteError('not-found', `Session ${id} not found`);
     const body = requireBody(req);
@@ -281,5 +299,8 @@ export function handleSessionRename(ctx: WorkerApiContext, req: ApiRequest): unk
 }
 
 export function handleSessionDelete(ctx: WorkerApiContext, req: ApiRequest): unknown {
-  return writing(() => deleteSession(ctx.agentSessions, req.params.id));
+  return writing(() => {
+    refusePersonalSession(ctx, req.params.id);
+    return deleteSession(ctx.agentSessions, req.params.id);
+  });
 }

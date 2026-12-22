@@ -490,7 +490,7 @@ export const FAILURE_MESSAGES: Readonly<Record<ChatFailureCode, string>> = {
   'agent-busy':
     'This model is new to the running agent. Finish or cancel the other answers, workflows and commands, then try again.',
   'load-slow': 'The agent is slow to open this conversation. Try again.',
-  'profile-mismatch': 'Chat could not be started safely.',
+  'profile-mismatch': 'The agent could not be started safely.',
   'model-unavailable': 'That model is not available.',
   'model-load-failed': 'The model did not load.',
   'cwd-invalid': 'That folder cannot be used.',
@@ -995,6 +995,8 @@ type Loaded = { running: Running } | { refused: ChatFailureCode };
 /** A `createSession` from its start of the process to its guard's end: it holds the process, as a turn does. */
 interface CreateRecord {
   readonly create: true;
+  /** Personal: the session is for a background run. */
+  readonly run: boolean;
 }
 
 /**
@@ -2422,7 +2424,7 @@ export class AgentHost {
     const { clears } = this;
     await this.prepared(input);
     if (this.clears !== clears) throw new AgentHostError('agent-crashed');
-    const create: CreateRecord = { create: true };
+    const create: CreateRecord = { create: true, run: input.run !== undefined };
     this.creates.add(create);
     this.syncMemoryGuardActive();
     try {
@@ -4008,7 +4010,7 @@ export class AgentHost {
    * user's message asks; with the engine lost, its commands and monitors do not hold the old process. `modelId`: the
    * model asked for. One the engine began to serve after the running process started needs a new process: the old one
    * is stopped when nothing but `caller` works in it and no run waits on the person, which only it can resume; else the
-   * call is refused with `agent-busy`.
+   * call is refused with `agent-busy`. A background run of Personal ends for it first.
    */
   private async ensureRunning(caller?: Caller, sends = false, modelId?: string): Promise<Running> {
     for (;;) {
@@ -4027,6 +4029,7 @@ export class AgentHost {
         const softStale = !this.stale && this.isSoftStale();
         if (!this.stale && !softStale && !newModel) return running;
         const held = this.hasWork(caller, !(sends && this.engineLost));
+        if (newModel && held && (await this.runMadeWay(caller))) continue;
         if (newModel && (held || this.wakeComes() || this.runWaits())) throw new AgentHostError('agent-busy');
         if (held) return running;
         if (softStale && !newModel && (this.wakeComes() || this.softRestartWaits())) return running;
@@ -4044,6 +4047,23 @@ export class AgentHost {
       }
       return this.starting;
     }
+  }
+
+  /** Personal: the user's message ends the background run that is on the agent. False: no run was, or it did not end. */
+  private async runMadeWay(caller?: Caller): Promise<boolean> {
+    if (this.mode !== 'personal' || !this.isRunLive() || this.isOfRun(caller)) return false;
+    await this.personal?.makeWay();
+    return !this.isRunLive();
+  }
+
+  private isRunLive(): boolean {
+    return [...this.creates].some((create) => create.run) || [...this.sessions.values()].some((s) => s.run !== null);
+  }
+
+  private isOfRun(caller?: Caller): boolean {
+    if (caller === undefined) return false;
+    if ('create' in caller) return caller.run;
+    return [...this.sessions.values()].some((s) => s.run !== null && s.turn === caller);
   }
 
   private async launch(): Promise<Running> {

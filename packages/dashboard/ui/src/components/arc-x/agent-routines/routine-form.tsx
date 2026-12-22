@@ -28,6 +28,7 @@ import {
   dateValue,
   dayOfValue,
   DAYS,
+  type DraftField,
   DRAFT_LIMITS,
   fitsOften,
   intervals,
@@ -64,7 +65,7 @@ import {
 } from './routine-words';
 
 export { AT_ONCE, type RoutineDraft } from './routine-types';
-export { changeKind, emptyRoutineDraft, missingField } from './routine-plan';
+export { changeKind, type DraftField, emptyRoutineDraft, missingField, tidyDraft } from './routine-plan';
 export { ROUTINE_FORM } from './routine-words';
 
 const TARGETS = ['page', 'search', 'feed', 'folder'] as const;
@@ -307,8 +308,12 @@ export interface RoutineFormProps {
   submitLabel?: string;
   /** It is being saved. */
   busy?: boolean;
-  /** Focus the first text on mount. Default true. */
-  autoFocus?: boolean;
+  /** The task of a template, with a gap at its end: while it is still that text, `asks` stands under the field. */
+  gap?: { task: string; asks: string };
+  /** The draft holds texts from an earlier look at this form: Escape does not close it. */
+  isTyped?: boolean;
+  /** Focus the first text on mount, or the one it names, with the cursor at its end. Default true. */
+  autoFocus?: boolean | DraftField;
 }
 
 /**
@@ -328,13 +333,19 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
   latest.current = { value, onChange };
 
   const set = (part: Partial<RoutineDraft>): void => onChange({ ...value, ...part });
-  const missing = missingField(value);
+  const { gap } = props;
+  const isGap = gap !== undefined && (kind === 'routine' || kind === 'task') && value.task.trim() === gap.task.trim();
+  const missing = missingField(value) ?? (isGap ? 'task' : null);
   const isMonitor = kind === 'monitor';
   const isReminder = kind === 'reminder';
 
   const [focusOnMount] = useState(autoFocus);
   useEffect(() => {
-    if (focusOnMount) titleField.current?.focus({ preventScroll: true });
+    if (focusOnMount === false) return;
+    const fields = { title: titleField, task: taskField, target: targetField };
+    const field = fields[focusOnMount === true ? 'title' : focusOnMount].current;
+    field?.focus({ preventScroll: true });
+    field?.setSelectionRange(field.value.length, field.value.length);
   }, [focusOnMount]);
 
   const submit = (event?: FormEvent): void => {
@@ -352,7 +363,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       submit();
-    } else if (event.key === 'Escape' && value === first) {
+    } else if (event.key === 'Escape' && value === first && props.isTyped !== true) {
       event.preventDefault();
       props.onCancel();
     }
@@ -361,6 +372,7 @@ export function RoutineForm(props: RoutineFormProps): ReactElement {
   const errorOf = (field: 'title' | 'task' | 'target'): string | undefined => {
     if (!isAsked || missing !== field) return undefined;
     if (field === 'target') return FORM.missing[target?.type ?? 'page'];
+    if (field === 'task' && isGap) return gap.asks;
     return field === 'title' && isReminder ? FORM.missing.reminder : FORM.missing[field];
   };
 

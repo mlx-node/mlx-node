@@ -11,7 +11,7 @@ struct RecordRow: View {
   var body: some View {
     if let id = call.head?.draft {
       let job = store.job(id)
-      if let job, job.isProposed, store.thread.newestProposals[id] == call.call {
+      if let job, job.isProposed, call.isNewest {
         ProposalCard(job: job, actions: actions)
       } else {
         line(proposal(job))
@@ -43,8 +43,9 @@ struct RecordRow: View {
       row(line) {
         if let change = line.change {
           AsyncButton { await actions.undo(change) } label: {
-            Text("Undo").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 28).contentShape(.rect)
+            Text("Undo").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 44).contentShape(.rect)
           }
+          .padding(.vertical, -8)
           .buttonStyle(.row)
           .accessibilityLabel("Undo: \(line.text)")
         }
@@ -73,7 +74,7 @@ struct RecordRow: View {
 
   /// A card without buttons: an older one of the same job, or one that got its answer.
   private func proposal(_ job: PersonalJob?) -> Line {
-    let title = PlainText.oneLine(job?.title ?? call.title)
+    let title = PlainText.wordsLine(job?.title ?? call.title)
     let icon = call.tool == .draftMonitor ? "eye" : call.tool == .startTask ? "bolt" : "repeat"
     let text: String
     switch job?.state {
@@ -86,16 +87,16 @@ struct RecordRow: View {
   }
 
   private func words(_ head: PersonalHead) -> Line? {
-    let title = PlainText.oneLine(call.title)
+    let title = PlainText.wordsLine(call.title)
     switch head {
     case .saved(_, let change): return note("Saved a note", change)
     case .known: return Line(icon: "note.text", text: "The note was there already", detail: title)
     case .forgotten(_, let change): return note("Forgot a note", change)
     case .reminder(let job, let at):
-      return Line(icon: "bell", text: "Reminder set for \(time(at))", detail: title, job: job)
+      return Line(icon: "bell", text: "Reminder set for \(time(at, of: job))", detail: title, job: job)
     case .task(let job, let at):
       return Line(
-        icon: "bolt", text: at.map { "Task set for \(time($0))" } ?? "Started a task", detail: title, job: job)
+        icon: "bolt", text: at.map { "Task set for \(time($0, of: job))" } ?? "Started a task", detail: title, job: job)
     case .changed(let job):
       let isMonitor = call.tool == .draftMonitor
       return Line(
@@ -109,7 +110,7 @@ struct RecordRow: View {
 
   private func note(_ text: String, _ change: Int) -> Line {
     let known = store.changes[change]
-    let words = PlainText.visible(known?.text ?? call.title)
+    let words = PlainText.words(known?.text ?? call.title)
     return Line(
       icon: "note.text", text: known?.isUndone == true ? "\(text), and took it back" : text, detail: words,
       // Changes older than 30 days have no Undo any more.
@@ -120,7 +121,7 @@ struct RecordRow: View {
     switch job {
     case "brief": "The brief"
     case "all": "All routines and monitors"
-    default: PlainText.oneLine(store.job(job)?.title ?? call.title)
+    default: PlainText.wordsLine(store.job(job)?.title ?? call.title)
     }
   }
 
@@ -133,4 +134,13 @@ struct RecordRow: View {
   }
 
   private func time(_ time: LocalTime) -> String { time.date().map { PersonalWords.time($0) } ?? "" }
+
+  /// The computer writes its own clock. The cards have the moment as this phone counts it, so in another zone the row
+  /// says both. A job that changed since then says nothing about the zone.
+  private func time(_ time: LocalTime, of id: String) -> String {
+    guard let there = time.date(), let job = store.job(id), case .once(let here) = job.input.plan,
+      job.updatedAt.timeIntervalSince(job.createdAt) < 5, abs(here.timeIntervalSince(there)) >= 60
+    else { return self.time(time) }
+    return "\(PersonalWords.time(here)). On \(actions.session.host.name) that is \(PersonalWords.time(there))"
+  }
 }

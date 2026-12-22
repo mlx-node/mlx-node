@@ -1,81 +1,460 @@
-import type { ReactElement } from 'react';
+import { PanelRight } from 'lucide-react';
+import { type ReactElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
-import { Panel } from '../../components/arc-x/panel/panel';
-import { useThreadPart, useThreadParts } from '../../lib/personal/lists';
+import {
+  CHAT_BARE_RAIL_DOCK_WIDTH,
+  ChatFrame,
+  JumpButton,
+  useChatLayout,
+} from '../../components/arc-x/chat-frame/chat-frame';
+import { IconButton } from '../../components/arc-x/icon-button/icon-button';
+import { useStaticMotion } from '../../components/arc-x/motion/use-static-motion';
+import { NoticeLine } from '../../components/arc-x/notice-line/notice-line';
+import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
+import { UndoToast } from '../../components/arc-x/undo-toast/undo-toast';
+import { Button } from '../../components/arc/button/button';
+import type { ChatThreadProps } from '../../components/chat-thread';
+import { newestProposals, type NewestProposals, NewestProposalsContext } from '../../components/personal/proposals';
+import { THREAD } from '../../components/personal/thread-strings';
+import { type MessageHandlers, MessageHandlersContext } from '../../components/personal/use-message-answer';
+import type { ConversationState } from '../../lib/chat-store';
+import { cn } from '../../lib/cn';
 import { PERSONAL } from '../../lib/personal/personal-strings';
-import { placeCards } from '../../lib/personal/place-cards';
+import { withDetail } from '../../lib/personal/problem-words';
 import { usePersonalValue } from '../../lib/personal/state';
-import { type TimeWords, useTimes } from '../../lib/personal/times';
-import { personalCallOf, personalCallWords } from '../../lib/personal/tools';
-import type { PersonalMessage, ThreadPart } from '../../lib/personal/types';
-import type { TranscriptEntry } from '../../lib/types';
-import { Page } from '../../shell/page';
-import { LiveList, ShowMore } from './live-list';
+import { useTimes } from '../../lib/personal/times';
+import type { PersonalMessage, PersonalState } from '../../lib/personal/types';
+import { changeJobInput } from '../../lib/personal/writes';
+import { useStickToBottom } from '../../lib/stick-to-bottom';
+import { toast } from '../../lib/toast';
+import { useScrollRoot } from '../../shell/scroll-root';
+import { useChatHost } from '../chat/use-chat-host';
+import { PersonalBarActions } from './layout';
+import { LoadProblem } from './live-list';
+import { useAim } from './thread/aim';
+import { ThreadBox } from './thread/box';
+import { putDraft, setSubject } from './thread/draft';
+import { EmptyThread } from './thread/empty';
+import { NotSet } from './thread/not-set';
+import { type LiveFacts, PartView, withSent } from './thread/part-view';
+import { type ShownPart, useThreadOpen } from './thread/parts';
+import { sentAt, useKeptRows } from './thread/rows';
+import { ThreadSearch } from './thread/search';
+import { useNewSince, useReadWhenSeen } from './thread/seen';
+import { useLiveId, useSending } from './thread/sending';
+import { StatusLine } from './thread/status';
+import styles from './thread/thread.module.css';
+import { useTodayRail } from './thread/today-rail';
+import { Today } from './today';
 
-function Line({ who, text }: { who: string; text: string }): ReactElement {
+const LOADING = (
+  <div className="grid gap-3" aria-busy="true">
+    <span className="sr-only">{PERSONAL.loading}</span>
+    <span className="flex justify-end">
+      <Placeholder width="40%" height={36} radius="panel" />
+    </span>
+    <Placeholder width="90%" />
+    <Placeholder width="70%" />
+    <Placeholder height="7rem" radius="panel" />
+  </div>
+);
+
+/** What the pending row of the thread says of the engine. */
+function useThreadHost(): Pick<LiveFacts, 'host' | 'modelSize'> {
+  const { state } = useChatHost();
+  const inference = state?.inference;
+  const loading = state?.loading;
+  const resident = state?.resident;
+  const answers = state?.answers;
+  const requests = state?.requests;
+  const appEnds = state?.appEnds;
+  const models = state?.models;
+  const host = useMemo<ChatThreadProps['host']>(
+    () =>
+      inference === undefined || loading === undefined || resident === undefined || answers === undefined
+        ? null
+        : { inference, loading, resident, answers, requests, appEnds },
+    [inference, loading, resident, answers, requests, appEnds],
+  );
+  const modelSize = useCallback(
+    (id: string) =>
+      models?.find((model) => model.id === id)?.sizeBytes ??
+      resident?.find((entry) => entry.modelId === id)?.sizeBytes ??
+      null,
+    [models, resident],
+  );
+  return { host, modelSize };
+}
+
+/** Jobs whose messages come with the brief now, until Undo runs out of time. */
+interface Quieted {
+  key: string;
+  kind: string;
+  jobId: string;
+}
+
+function useQuieted(): {
+  entries: readonly Quieted[];
+  quieted: ReadonlySet<string>;
+  add: (message: PersonalMessage) => void;
+  undo: (entries: readonly Quieted[]) => Promise<void>;
+  close: (entries: readonly Quieted[]) => void;
+} {
+  const [entries, setEntries] = useState<readonly Quieted[]>([]);
+  const [quieted, setQuieted] = useState<ReadonlySet<string>>(() => new Set());
+  return {
+    entries,
+    quieted,
+    add: useCallback(({ id, kind, jobId }: PersonalMessage) => {
+      if (jobId === null) return;
+      setQuieted((now) => new Set(now).add(id));
+      setEntries((now) => [...now.filter(({ key }) => key !== id), { key: id, kind, jobId }]);
+    }, []),
+    undo: useCallback(async (back: readonly Quieted[]) => {
+      await Promise.all(
+        [...new Set(back.map(({ jobId }) => jobId))].map((id) => changeJobInput(id, { delivery: 'message' })),
+      );
+      setQuieted((now) => new Set([...now].filter((id) => !back.some(({ key }) => key === id))));
+    }, []),
+    close: useCallback((gone: readonly Quieted[]) => {
+      setEntries((now) => now.filter((entry) => !gone.some(({ key }) => key === entry.key)));
+    }, []),
+  };
+}
+
+/**
+ * Keeps the first part where it stands when an older one opens above it. The parts are found by `data-part`; what is
+ * above them is measured after each render, so only what came with this one moves the page.
+ */
+function useKeptPlace(root: HTMLElement | null, column: { current: HTMLElement | null }, firstId: string | null): void {
+  const was = useRef<{ id: string; offset: number } | null>(null);
+  useLayoutEffect(() => {
+    const box = column.current;
+    if (root === null || box === null || firstId === null) return;
+    const offsetOf = (id: string): number | null => {
+      const part = box.querySelector(`[data-part="${CSS.escape(id)}"]`);
+      return part === null ? null : part.getBoundingClientRect().top + root.scrollTop;
+    };
+    const before = was.current;
+    if (before !== null && before.id !== firstId) {
+      const now = offsetOf(before.id);
+      if (now !== null) root.scrollTop += now - before.offset;
+    }
+    const offset = offsetOf(firstId);
+    was.current = offset === null ? null : { id: firstId, offset };
+  });
+}
+
+function ShowEarlier({ earlier }: { earlier: ReturnType<typeof useThreadOpen>['earlier'] }): ReactElement | null {
+  const { hasMore, isLoading, error, open } = earlier;
+  if (error !== null) {
+    return (
+      <NoticeLine
+        tone="warning"
+        text={withDetail(THREAD.partFailed, error)}
+        action={
+          <Button type="button" size="sm" variant="ghost" loading={isLoading} onClick={open}>
+            {PERSONAL.load.again}
+          </Button>
+        }
+        wrap
+      />
+    );
+  }
+  if (!hasMore) return null;
   return (
-    <li className="grid gap-0.5">
-      <span className="text-caption text-secondary">{who}</span>
-      <span className="text-body whitespace-pre-wrap">{text}</span>
-    </li>
+    <span className="flex justify-center">
+      <Button type="button" size="sm" variant="ghost" loading={isLoading} onClick={open}>
+        {isLoading ? THREAD.loadingEarlier : PERSONAL.thread.earlier}
+      </Button>
+    </span>
   );
 }
 
-function EntryRow({ entry, name, times }: { entry: TranscriptEntry; name: string; times: TimeWords }) {
-  if (entry.kind === 'user') return <Line who={PERSONAL.thread.you} text={entry.text} />;
-  if (entry.kind === 'assistant') return <Line who={name} text={entry.text} />;
-  if (entry.kind !== 'tool') return null;
-  const call = personalCallOf(entry);
-  return (
-    <li className="text-caption text-secondary">
-      {call === null ? entry.title : personalCallWords(call, times.local)}
-    </li>
-  );
+/** The status line names the engine or the model that is missing, so the message box does not say it again. */
+function saysEngine(state: PersonalState | null): boolean {
+  if (state === null || state.isPaused || state.now.running !== null) return false;
+  const why = state.now.waiting?.why;
+  return why === 'engine-off' || why === 'no-model';
 }
 
-function CardRow({ message, times }: { message: PersonalMessage; times: TimeWords }): ReactElement {
-  const from = `${PERSONAL.kinds[message.kind]} · ${message.title} · ${times.clock(message.at)}`;
-  return <Line who={from} text={message.question === null ? message.text : `${message.text} ${message.question}`} />;
-}
+const isEmptyPart = ({ entries, messages }: ShownPart): boolean => entries.length + messages.length === 0;
 
-function Part({ part, name, times }: { part: ThreadPart; name: string; times: TimeWords }): ReactElement {
-  const body = useThreadPart(part.sessionId);
-  return (
-    <Panel title={times.dayLine(part.startedAt)}>
-      <LiveList
-        live={body}
-        isEmpty={({ entries, messages }) => entries.length + messages.length === 0}
-        empty={PERSONAL.thread.empty}
-      >
-        {({ entries, messages }) => (
-          <ol className="grid gap-4">
-            {placeCards(entries, messages).map((row) =>
-              row.type === 'card' ? (
-                <CardRow key={row.message.id} message={row.message} times={times} />
-              ) : (
-                <EntryRow key={row.index} entry={entries[row.index]!} name={name} times={times} />
-              ),
-            )}
-          </ol>
-        )}
-      </LiveList>
-    </Panel>
-  );
-}
-
-/** The one conversation with Personal, its messages in their places. */
+/** The one conversation with Personal, its messages in their places, and Today beside it. */
 export default function Thread(): ReactElement {
-  const parts = useThreadParts();
+  const root = useScrollRoot();
+  const still = useStaticMotion();
   const times = useTimes();
   const name = usePersonalValue((state) => state?.agentName ?? PERSONAL.title);
+  const notSet = usePersonalValue((state) => state?.notSet ?? null);
+  const isEngineSaid = usePersonalValue(saysEngine);
+  const liveId = useLiveId();
+  const sending = useSending();
+  const { parts: open, isLoading, error, reload, earlier, conversation } = useThreadOpen(liveId);
+  const conv: ConversationState | null = conversation.state?.conversation.id === liveId ? conversation.state : null;
+  const threadHost = useThreadHost();
+
+  const [status, setStatus] = useState({ n: 0, text: '' });
+  const announce = useCallback((text: string) => setStatus(({ n }) => ({ n: n + 1, text })), []);
+
+  // The message on its way stands where the stream will have it.
+  const parts = useMemo(() => {
+    if (sending === null) return open;
+    const last = open.at(-1);
+    if (last?.id === liveId) return [...open.slice(0, -1), withSent(last, sending)];
+    const first: ShownPart = {
+      id: liveId ?? 'new',
+      part: null,
+      entries: [],
+      turns: [],
+      messages: [],
+      about: new Map(),
+      transcriptError: null,
+      isLive: true,
+    };
+    return [...open, withSent(first, sending)];
+  }, [open, sending, liveId]);
+
+  const isFirst =
+    !isLoading && error === null && !earlier.hasMore && parts.every(({ entries }) => entries.length === 0);
+  const [alone, setAlone] = useState<readonly PersonalMessage[]>([]);
+  const messages = useMemo(
+    () => (isFirst ? [...alone] : parts.flatMap((part) => part.messages)).sort((a, b) => a.at - b.at),
+    [isFirst, alone, parts],
+  );
+  const unread = messages.filter(({ read }) => !read);
+  const newSince = useNewSince(unread);
+  const rows = useKeptRows(parts, { date: times.date, newFrom: newSince.from });
+
+  // Where things are.
+  const frame = useRef<HTMLDivElement>(null);
+  const column = useRef<HTMLDivElement | null>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
+  const stick = useStickToBottom(root, 'personal');
+  const { contentRef, pin } = stick;
+  const [columnNode, setColumnNode] = useState<HTMLElement | null>(null);
+  // The first page is read from its start; one with news of days without a message, from its end.
+  const isFollowed = !isFirst || alone.length > 1;
+  useLayoutEffect(() => {
+    if (root !== null && !isFollowed) root.scrollTop = 0;
+  }, [root, isFollowed]);
+  const bindColumn = useCallback(
+    (node: HTMLDivElement | null) => {
+      column.current = node;
+      setColumnNode(node);
+      contentRef(isFollowed ? node : null);
+    },
+    [contentRef, isFollowed],
+  );
+  // Once the message is drawn: its lines that went with it would count as a scroll of the user.
+  const [sends, setSends] = useState(0);
+  useLayoutEffect(() => {
+    if (sends > 0) pin();
+  }, [sends, pin]);
+  const isReady = !isLoading;
+  useKeptPlace(root, column, parts[0]?.id ?? null);
+  const say = useCallback((sentence: string) => void toast.info(sentence), []);
+  const { goTo, shown } = useAim({ root, column, parts, earlier, isReady, still, say });
+  useReadWhenSeen(root, columnNode, {
+    keep: isReady ? unread.map(({ id }) => id).join(' ') : '',
+    covered: dock.current?.offsetHeight ?? 0,
+  });
+
+  // An address of a message or of a part is used once.
+  const [params, setParams] = useSearchParams();
+  const wantedMessage = params.get('m');
+  const wantedPart = params.get('part');
+  useEffect(() => {
+    if (wantedMessage === null && wantedPart === null) return;
+    if (wantedMessage !== null) goTo({ type: 'message', id: wantedMessage });
+    else if (wantedPart !== null) goTo({ type: 'part', sessionId: wantedPart });
+    setParams(
+      (now) => {
+        const next = new URLSearchParams(now);
+        next.delete('m');
+        next.delete('part');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [wantedMessage, wantedPart, goTo, setParams]);
+
+  const { railDocked } = useChatLayout(frame, CHAT_BARE_RAIL_DOCK_WIDTH);
+  const rail = useTodayRail(railDocked);
+  const todayButton = useRef<HTMLButtonElement>(null);
+
+  const focusBox = useCallback(() => {
+    requestAnimationFrame(() => {
+      const node = box.current;
+      node?.focus({ preventScroll: true });
+      node?.setSelectionRange(node.value.length, node.value.length);
+    });
+  }, []);
+  const quiet = useQuieted();
+  const { quieted, add: onQuieted } = quiet;
+  const handlers = useMemo<MessageHandlers>(
+    () => ({
+      onAnswer: (message) => {
+        setSubject(message);
+        focusBox();
+      },
+      onQuieted,
+      quieted,
+      announce,
+    }),
+    [focusBox, onQuieted, quieted, announce],
+  );
+  const places = newestProposals(parts.map(({ id, entries }) => ({ sessionId: id, entries })));
+  const placesKey = JSON.stringify([...places]);
+  const proposals = useMemo<NewestProposals>(
+    () => ({ places, onShow: (place) => goTo({ type: 'proposal', place }) }),
+    // The same places by their words.
+    [placesKey, goTo],
+  );
+
+  const isSending = sending !== null && (conv === null || sentAt(conv.conversation.id, conv.entries, sending) === -1);
+  const live = useMemo<LiveFacts>(
+    () => ({ conv, asOfMs: conversation.asOfMs, isSending, ...threadHost, onStatus: announce }),
+    [conv, conversation.asOfMs, isSending, threadHost.host, threadHost.modelSize, announce],
+  );
+
+  let body: ReactElement;
+  if (isLoading) body = LOADING;
+  else if (error !== null && parts.length === 0) {
+    body = (
+      <LoadProblem
+        live={{
+          data: null,
+          error,
+          isLoading: false,
+          isRefreshing: false,
+          isLoadingMore: false,
+          reload,
+          loadMore: reload,
+        }}
+      />
+    );
+  } else if (isFirst) {
+    body = (
+      <EmptyThread
+        name={name}
+        onMessages={setAlone}
+        onStart={(text) => {
+          putDraft(text, []);
+          focusBox();
+        }}
+      />
+    );
+  } else {
+    body = (
+      <>
+        <ShowEarlier earlier={earlier} />
+        {parts.map((part, index) =>
+          isEmptyPart(part) && part.id !== liveId ? null : (
+            <PartView
+              key={part.id}
+              part={part}
+              rows={rows[index]!}
+              name={name}
+              live={part.isLive ? live : null}
+              end={
+                notSet !== null && notSet.sessionId === part.id && !isSending && conv?.turn == null ? (
+                  <NotSet key={notSet.at} text={notSet.text} onClose={focusBox} />
+                ) : undefined
+              }
+            />
+          ),
+        )}
+      </>
+    );
+  }
+
   return (
-    <Page width="reading">
-      <ShowMore live={parts} label={PERSONAL.thread.earlier} />
-      <LiveList live={parts} isEmpty={({ rows }) => rows.length === 0} empty={PERSONAL.thread.empty}>
-        {({ rows }) =>
-          [...rows].reverse().map((part) => <Part key={part.sessionId} part={part} name={name} times={times} />)
-        }
-      </LiveList>
-    </Page>
+    <MessageHandlersContext.Provider value={handlers}>
+      <NewestProposalsContext.Provider value={proposals}>
+        <PersonalBarActions>
+          <ThreadSearch name={name} onOpen={(hit) => goTo({ type: 'hit', hit })} />
+          <IconButton
+            ref={todayButton}
+            label={rail.isOpen ? THREAD.today.close : THREAD.today.open}
+            icon={<PanelRight size={16} strokeWidth={1.75} />}
+            aria-expanded={rail.isOpen}
+            onClick={() => {
+              // The sheet gives the focus back to this button, unless a row of it leads elsewhere.
+              shown.current = null;
+              rail.toggle();
+            }}
+          />
+        </PersonalBarActions>
+        <div ref={frame}>
+          <ChatFrame
+            rail={{
+              label: THREAD.today.title,
+              docked: railDocked,
+              open: rail.isOpen,
+              onOpenChange: rail.setSheet,
+              closeFocus: () => shown.current ?? todayButton.current,
+              content: (
+                <Today
+                  isDocked={railDocked}
+                  onOpenMessage={(id) => {
+                    if (!railDocked) rail.setSheet(false);
+                    goTo({ type: 'message', id });
+                  }}
+                />
+              ),
+            }}
+            jump={
+              stick.showJump && !isFirst ? (
+                <JumpButton
+                  fresh={stick.fresh}
+                  onJump={(button) => {
+                    const hadFocus = document.activeElement === button;
+                    stick.jump();
+                    if (hadFocus) box.current?.focus({ preventScroll: true });
+                  }}
+                />
+              ) : undefined
+            }
+            dock={
+              <div ref={dock}>
+                <div className={styles.undo}>
+                  <UndoToast
+                    entries={quiet.entries}
+                    kinds={THREAD.undoKinds}
+                    onUndo={quiet.undo}
+                    onClose={quiet.close}
+                    placement="container"
+                  />
+                </div>
+                <ThreadBox
+                  name={name}
+                  liveId={liveId}
+                  conv={conv}
+                  sending={sending}
+                  boxRef={box}
+                  announce={announce}
+                  isBlockerSaid={isFirst || isEngineSaid}
+                  onSent={() => {
+                    newSince.clear();
+                    setSends((count) => count + 1);
+                  }}
+                />
+              </div>
+            }
+          >
+            <StatusLine />
+            <div ref={bindColumn} className={cn(styles.column, 'grid min-w-0 gap-6')}>
+              {body}
+            </div>
+          </ChatFrame>
+        </div>
+        <div role="status" aria-live="polite" className="sr-only">
+          <span key={status.n}>{status.text}</span>
+        </div>
+      </NewestProposalsContext.Provider>
+    </MessageHandlersContext.Provider>
   );
 }

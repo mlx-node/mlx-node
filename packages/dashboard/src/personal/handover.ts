@@ -151,9 +151,9 @@ export class Handover {
       system: HANDOVER_SYSTEM,
       user: [
         `Today is ${dayLabel(dateIn(this.deps.now(), zone))}.`,
-        '<notes>',
+        '<old_note>',
         session.handover === null ? 'none' : defused(session.handover),
-        '</notes>',
+        '</old_note>',
         '<messages>',
         ...rows.map((row) => messageLine(row, zone)),
         '</messages>',

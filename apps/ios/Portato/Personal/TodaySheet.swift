@@ -9,10 +9,12 @@ struct TodaySheet: View {
   /// Goes to the message box of the page below.
   let ask: (PersonalSubject) -> Void
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var type
   @State private var path: [Place]
   @State private var actions: PersonalActions
   @State private var editing: PersonalJob?
   @State private var detent: PresentationDetent
+  @State private var isFinishing = false
 
   init(session: HostSession, path: [Place], ask: @escaping (PersonalSubject) -> Void) {
     self.session = session
@@ -39,13 +41,17 @@ struct TodaySheet: View {
         .padding(20)
         .readableWidth()
       }
+      .safeAreaInset(edge: .top, spacing: 0) { AwayLine(session: session) }
       .background(Theme.background)
       .motion(Motion.smooth, value: store.today)
       .navigationTitle("Today")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar { close }
       .navigationDestination(for: Place.self) { place in
-        destination(place).background(Theme.background).toolbar { close }
+        destination(place)
+          .safeAreaInset(edge: .top, spacing: 0) { AwayLine(session: session) }
+          .background(Theme.background)
+          .toolbar { close }
       }
     }
     .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -90,13 +96,15 @@ struct TodaySheet: View {
     if let brief = today.brief {
       section("Brief") {
         row { path.append(.message(brief.id)) } label: {
-          VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(briefLines(brief).enumerated()), id: \.offset) { _, line in
-              Text(line).lineLimit(3)
+          SideBySide {
+            VStack(alignment: .leading, spacing: 6) {
+              ForEach(Array(briefLines(brief).enumerated()), id: \.offset) { _, line in
+                Text(line).lines(3)
+              }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            time(PersonalWords.clock(brief.at))
           }
-          Spacer(minLength: 8)
-          time(PersonalWords.clock(brief.at))
         }
       }
     }
@@ -112,9 +120,10 @@ struct TodaySheet: View {
     if today.watching > 0 {
       section("Watching") {
         row { path.append(.jobs) } label: {
-          Text(Formats.counted(today.watching, "monitor", "monitors"))
-          Spacer(minLength: 8)
-          if let at = today.checkedAt { time("looked \(PersonalWords.time(at))") }
+          SideBySide {
+            Text(Formats.counted(today.watching, "monitor", "monitors")).frame(maxWidth: .infinity, alignment: .leading)
+            if let at = today.checkedAt { time("looked \(PersonalWords.time(at))") }
+          }
         }
       }
     }
@@ -125,8 +134,8 @@ struct TodaySheet: View {
   }
 
   private func briefLines(_ brief: PersonalMessage) -> [String] {
-    let points = brief.points.map { PlainText.visible($0.text) }
-    return points.isEmpty ? [PlainText.visible(brief.text)] : points
+    let points = brief.points.map { PlainText.words($0.text) }
+    return points.isEmpty ? [PlainText.words(brief.text)] : points
   }
 
   private func needs(_ items: [NeedItem]) -> some View {
@@ -136,11 +145,21 @@ struct TodaySheet: View {
         GroupLabel(title: "Needs you · \(items.count)")
         Spacer(minLength: 8)
         if messages.count > 1 {
-          AsyncButton { await actions.finish(messages) } label: {
-            Text("Done for all").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 32).contentShape(.rect)
+          Button { isFinishing = true } label: {
+            Text("Done for all").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 44).contentShape(.rect)
           }
           .buttonStyle(.row)
+          .padding(.vertical, -6)
           .disabled(!session.link.isOnline)
+          // Nothing takes this back.
+          .confirmationDialog(
+            "Is all of this done?", isPresented: $isFinishing, titleVisibility: .visible
+          ) {
+            Button("Done for \(messages.count) messages") { Task { await actions.finish(messages) } }
+            Button("Cancel", role: .cancel) {}
+          } message: {
+            Text("Their questions get no answer. You find them under Messages.")
+          }
         }
       }
       VStack(spacing: 0) {
@@ -150,9 +169,9 @@ struct TodaySheet: View {
             Image(systemName: icon(item)).iconColumn(22)
               .foregroundStyle(item.kind == .problem ? Theme.warning : Theme.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-              Text(title(item)).lineLimit(3)
+              Text(title(item)).lines(3)
               if !item.detail.isEmpty {
-                Text(PlainText.visible(item.detail)).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lineLimit(3)
+                Text(PlainText.words(item.detail)).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(3)
               }
             }
             Spacer(minLength: 8)
@@ -165,7 +184,7 @@ struct TodaySheet: View {
   }
 
   private func title(_ item: NeedItem) -> String {
-    let title = PlainText.oneLine(item.title)
+    let title = PlainText.wordsLine(item.title)
     return switch item.kind {
     case .draft: "Turn on “\(title)”"
     case .change: "Change “\(title)”"
@@ -191,9 +210,10 @@ struct TodaySheet: View {
     let label = HStack(alignment: .firstTextBaseline, spacing: 10) {
       Image(systemName: item.kind.map(PersonalWords.icon) ?? PersonalWords.icon(MessageKind.brief)).iconColumn(22)
         .foregroundStyle(Theme.secondary).accessibilityHidden(true)
-      Text(PlainText.oneLine(item.title)).lineLimit(2)
-      Spacer(minLength: 8)
-      time(PersonalWords.time(item.at))
+      SideBySide {
+        Text(PlainText.wordsLine(item.title)).lines(2).frame(maxWidth: .infinity, alignment: .leading)
+        time(PersonalWords.time(item.at))
+      }
     }
     return Group {
       if let job = item.jobId {
@@ -218,11 +238,13 @@ struct TodaySheet: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
           Image(systemName: isPaused ? "play" : "pause").iconColumn(22).foregroundStyle(Theme.secondary)
             .accessibilityHidden(true)
-          Text(isPaused ? "Resume" : "Pause")
-          Spacer(minLength: 8)
-          time(pausedWords)
+          SideBySide {
+            Text(isPaused ? "Resume" : "Pause").frame(maxWidth: .infinity, alignment: .leading)
+            if isPaused { time(pausedWords) }
+          }
         }
-        .font(.ui(.subheadline)).padding(.horizontal, 12).frame(minHeight: 48).contentShape(.rect)
+        .multilineTextAlignment(.leading)
+        .font(.ui(.subheadline)).padding(.horizontal, 12).padding(.vertical, 11).frame(minHeight: 48).contentShape(.rect)
       }
       .buttonStyle(.row)
     }
@@ -250,7 +272,8 @@ struct TodaySheet: View {
     Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary).accessibilityHidden(true)
   }
   private func time(_ text: String) -> some View {
-    Text(text).font(.ui(.footnote)).foregroundStyle(Theme.tertiary).monospacedDigit().multilineTextAlignment(.trailing)
+    Text(text).font(.ui(.footnote)).foregroundStyle(Theme.tertiary).monospacedDigit()
+      .multilineTextAlignment(type.isAccessibilitySize ? .leading : .trailing)
   }
 
   private func section(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {

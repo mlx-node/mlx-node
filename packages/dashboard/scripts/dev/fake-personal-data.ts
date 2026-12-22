@@ -77,8 +77,8 @@ export function webEntry(ts: number, tool: 'web_search' | 'web_fetch', input: ob
     kind: 'tool',
     ts,
     id: `call-${calls}`,
-    name: tool,
-    title: tool,
+    name: `mlx_web__${tool}`,
+    title: `mlx_web__${tool}`,
     status: 'completed',
     input: JSON.stringify(input),
     output,
@@ -88,6 +88,7 @@ export function webEntry(ts: number, tool: 'web_search' | 'web_fetch', input: ob
 
 const user = (ts: number, text: string): TranscriptEntry => ({ kind: 'user', ts, text, promptIndex: null });
 const said = (ts: number, text: string): TranscriptEntry => ({ kind: 'assistant', ts, text, endTs: ts + 1_500 });
+const ended = (ts: number): TranscriptEntry => ({ kind: 'turn-end', ts, elapsedMs: 6_200, stopReason: 'end_turn' });
 
 export function turnMetric(ts: number, inputTokens: number, outputTokens: number): TurnMetric {
   return {
@@ -134,7 +135,7 @@ export function runSession(at: number, title: string, answer: string, pages: rea
     const ts = at + 4_000 + i * 3_000;
     if (page.url !== null) entries.push(webEntry(ts, 'web_fetch', { url: page.url }, `# ${page.title}`));
   });
-  entries.push(said(at + 15_000, answer));
+  entries.push(said(at + 15_000, answer), ended(at + 16_500));
   return { entries, turns: [turnMetric(at + 16_000, 6_400, 310)], about: {} };
 }
 
@@ -218,7 +219,7 @@ export function seedPersonal(context: SeedContext): void {
   ) => {
     step(at, () => {
       const session = sessions.get(sessionId)!;
-      session.entries.push(user(at, question), ...middle(at + 2_000), said(at + 6_000, answer));
+      session.entries.push(user(at, question), ...middle(at + 2_000), said(at + 6_000, answer), ended(at + 7_500));
       session.turns.push(turnMetric(at + 8_000, 3_200 + session.entries.length * 90, 60 + answer.length));
       store.addSaid({ sessionId, who: 'user', at, text: question, about: null });
       store.addSaid({ sessionId, who: 'agent', at: at + 6_000, text: answer, about: null });
@@ -543,6 +544,27 @@ export function seedPersonal(context: SeedContext): void {
   // Yesterday.
   session('dev-personal-3', on(1, '10:40'), 'day', 'dev-personal-2');
   addJob(
+    'train',
+    on(24, '09:00'),
+    job({ kind: 'reminder', title: 'Book the train to Porto', plan: { type: 'once', at: on(23, '18:00') } }),
+  );
+  addJob(
+    'strike',
+    on(24, '09:05'),
+    job({
+      kind: 'monitor',
+      title: 'Strike at the railway',
+      task: 'Say on which days the strike is.',
+      plan: { type: 'every', minutes: 180 },
+      target: { type: 'search', query: 'railway strike Portugal' },
+      stopWhen: 'the strike is over',
+    }),
+  );
+  step(on(17, '12:00'), () => {
+    store.patchJob(jobs.train!, { state: 'ended', nextAt: null });
+    store.patchJob(jobs.strike!, { state: 'ended', nextAt: null });
+  });
+  addJob(
     'school',
     on(1, '10:41'),
     job({ kind: 'reminder', title: 'Call the school', plan: { type: 'once', at: on(1, '17:00') } }),
@@ -755,6 +777,9 @@ export function seedPersonal(context: SeedContext): void {
   step(now - 40 * MINUTE, () => {
     const input = store.job(jobs.reading!)!;
     store.patchJob(jobs.reading!, {
+      answers: [
+        { question: 'Shall I leave out papers without code?', reply: 'Yes, leave them out.', at: on(7, '08:12') },
+      ],
       proposal: {
         at: clock.now,
         input: {

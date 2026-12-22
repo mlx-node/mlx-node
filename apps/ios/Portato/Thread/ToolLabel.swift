@@ -130,7 +130,7 @@ struct ToolLabel: Equatable {
 
   /// A call of Personal that runs, failed or only read something. One that made a record is a ``RecordRow``.
   private static func personal(_ call: PersonalCall) -> ToolLabel {
-    let title = PlainText.firstLine(call.title)
+    let title = PlainText.wordsLine(String(call.title.prefix { !$0.isNewline }))
     switch call.tool {
     case .searchMemory:
       let words = Words("Looking in memory", "Looked in memory", "Could not look in memory")

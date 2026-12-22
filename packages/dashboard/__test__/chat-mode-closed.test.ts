@@ -534,7 +534,8 @@ describe('the source', () => {
     };
     expect(uses('.setDraftPermissionMode(')).toEqual(['api/handlers/chat.ts handleChatDraftPermissionMode']);
     // `createIn` is the body of `create` (which counts the creates in flight around it).
-    expect(uses('.claim(')).toEqual(['chat/service.ts createIn']);
+    // Personal's clock claims the time of a job, which is another thing.
+    expect(uses('.claim(').filter((use) => !use.startsWith('personal/'))).toEqual(['chat/service.ts createIn']);
     expect(uses('this.raise(').filter((use) => use.startsWith('chat/service.ts'))).toEqual([
       'chat/service.ts applyDraft',
       'chat/service.ts setPermissionMode',

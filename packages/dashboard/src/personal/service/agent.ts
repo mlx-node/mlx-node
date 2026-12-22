@@ -1,6 +1,6 @@
 /** What the agent host of Personal gets: the tools with their keys, the prompts, and the check of each web call. */
 
-import { readHead } from '../../chat/personal/result-text.js';
+import { readHead, refusalText } from '../../chat/personal/result-text.js';
 import { PersonalBroker } from '../broker.js';
 import { privateForWeb, privateRefusal } from '../evidence.js';
 import { nowBlock } from '../now-block.js';
@@ -17,6 +17,8 @@ import type { ThreadDesk } from './thread.js';
 
 const TOLD_ROWS = 50;
 const CHANGES_MAX = 200;
+const NOTES_STAY =
+  'The model runs on another computer, and the user has not allowed notes to go there. Tell them that they can allow it in the settings of Personal.';
 const NOT_NOW = 'The web is not there for this chat now. Answer without it.';
 
 /** A call with one of these made or changed something, so the answer did not only promise. */
@@ -71,6 +73,7 @@ export class AgentSide implements PersonalAgentSource {
     return {
       call: async (call, signal) => {
         if (call.kind !== 'thread') return run.call(call, signal);
+        if (call.tool === 'memory_search' && core.notesStay()) return refusalText('notes-stay', NOTES_STAY);
         const answer = await thread.call(call, signal);
         if (RECORDS.has(readHead(answer)?.kind ?? '')) parts.thread.madeRecord();
         return answer;
@@ -151,6 +154,10 @@ export class AgentSide implements PersonalAgentSource {
 
   secretNeedles(): string[] {
     return this.broker.liveKeys();
+  }
+
+  async makeWay(): Promise<void> {
+    await this.core.room?.runner.makeWay();
   }
 
   close(): Promise<void> {

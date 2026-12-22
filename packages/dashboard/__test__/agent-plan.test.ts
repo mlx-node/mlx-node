@@ -143,6 +143,28 @@ describe('AgentPlan', () => {
     expect(onUndo).toHaveBeenCalledTimes(1);
   });
 
+  it('shows the old value under each one that a change moves, and only there, until it is answered', () => {
+    const was = { ...base, when: 'Every day at 08:00', tellWhen: '', target: null, reads: 'nothing' as const };
+    const view = mount(plan({ was }));
+    const said = facts(view);
+    expect(said['When']).toMatch(/Now: Every day at 08:00$/);
+    expect(said['Tells you']).toBe('The price is under 900Now: Each time');
+    // Without a target it read its text alone.
+    expect(said['Reads']).toBe('The web, not your notesNow: Only this text');
+    expect(said['Stops']).toBe('When you turn it off');
+    expect(view.querySelector('header')!.textContent).not.toContain('Now:');
+    rerender(plan({ was, state: 'on' }));
+    expect(view.textContent).not.toContain('Now:');
+  });
+
+  it('writes its times in the words of the caller, and has no Change button without a way to change it', () => {
+    const view = mount(plan({ timeText: (at) => `T+${(at - T0) / HOUR}`, onChange: undefined }));
+    expect([...view.querySelectorAll('time')].map((node) => node.textContent)).toEqual(['T+0', 'T+1', 'T+2']);
+    expect(button(view, 'Change')).toBeNull();
+    rerender(plan({ timeText: (at) => `T+${(at - T0) / HOUR}`, state: 'on' }));
+    expect(spoken(view)).toContain('T+0');
+  });
+
   it('offers no answer on a plan that a newer one replaced', () => {
     const view = mount(plan({ state: 'replaced', onUndo: () => {}, onOpen: () => {} }));
     const names = [...view.querySelectorAll('button')].map((node) => node.textContent);

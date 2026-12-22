@@ -53,6 +53,10 @@ private final class PersonalHost: HostChannel {
 
 private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUND", reason: nil, status: 404)
 
+private func note(_ id: String, _ text: String = "") -> JSON {
+  ["id": .string(id), "kind": "fact", "text": .string(text), "updatedAt": 1]
+}
+
 @MainActor @Suite struct PersonalStoreTests {
   private final class Clock { var now = Date(timeIntervalSince1970: 1_798_000_000) }
   private let clock = Clock()
@@ -71,11 +75,28 @@ private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUN
     return .object(base.merging(more) { $1 })
   }
 
-  /// Lets the tasks of the store end.
-  private func rest() async { for _ in 0..<400 { await Task.yield() } }
+  /// Lets the tasks of the store end, also those that run beside this one on a busy computer.
+  private func rest() async {
+    for _ in 0..<10 {
+      for _ in 0..<40 { await Task.yield() }
+      try? await Task.sleep(for: .milliseconds(2))
+    }
+  }
 
   private func message(_ id: String, _ at: Double, state: String = "open") -> JSON {
     ["id": .string(id), "kind": "monitor", "title": "T", "text": "Hi", "at": .number(at), "state": .string(state)]
+  }
+
+  /// The words in the copy on the disk, once it has or no longer has `text`.
+  private func copy(in folder: URL, with text: String, _ isThere: Bool) async throws -> String {
+    let file = folder.appending(path: "\(Self.host).json")
+    var words = ""
+    for _ in 0..<400 {
+      words = (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+      if !words.isEmpty, words.contains(text) == isThere { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    return words
   }
 
   // MARK: Lists
@@ -230,7 +251,104 @@ private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUN
     page.cancel()
   }
 
+  /// The answers were on their way when the person deleted everything on the computer.
+  @Test(arguments: [
+    (PersonalStore.List.jobs, "GET jobs"), (.notes, "GET notes"), (.today, "GET today"), (.messages, "GET messages"),
+    (.thread, "GET thread"), (.thread, "GET thread/s"),
+  ])
+  func aLateAnswerBringsNothingBack(_ list: PersonalStore.List, _ route: String) async {
+    let host = PersonalHost { [message = message("m", 5)] route, _ in
+      switch route {
+      case "GET jobs": .success(["jobs": [["id": "j", "kind": "task", "state": "on", "plan": ["type": "once", "at": 0]]]])
+      case "GET notes": .success(["notes": [note("n")]])
+      case "GET today": .success(["brief": message])
+      case "GET thread": .success(["parts": [["sessionId": "s", "startedAt": 1]], "hasMore": false])
+      case "GET thread/s": .success(["part": ["sessionId": "s", "startedAt": 1], "messages": [message]])
+      default: .success(["messages": [message]])
+      }
+    }
+    let store = store(host)
+    host.held.withLock { $0 = route }
+    store.take(state([:], ["conversationId": "s"]))
+    let page = Task { await store.use(list) }
+    await rest()
+    #expect(host.routes.last == route)
+    store.take(state([:], ["isSetUp": false, "on": false]))
+    host.held.withLock { $0 = nil }
+    await rest()
+    #expect(store.jobs == nil && store.notes == nil && store.today == nil && store.messages == nil)
+    #expect(store.message("m") == nil && !store.thread.isLoaded && !store.hasEarlier && store.rows().isEmpty)
+    // Personal starts again, and the page has the new lists.
+    store.take(state([:], ["conversationId": "s"]))
+    await rest()
+    #expect(host.routes.count { $0 == route } == 2 && !store.rows().isEmpty == [.thread, .messages].contains(list))
+    page.cancel()
+  }
+
+  /// Notes that are gone from the computer must not stay on the disk of the phone.
+  @Test func aDeletedNoteLeavesTheCopy() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "personal-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let host = PersonalHost { route, _ in
+      let notes: JSON = [note("n1", "Tea"), note("n2", "Bins"), note("n3", "Keys")]
+      return .success(route == "GET notes" ? ["notes": notes, "total": 3] : ["change": ["id": 1, "noteId": "n1"]])
+    }
+    let store = store(host, copies: folder)
+    store.take(state(["notes": 1]))
+    let page = Task { await store.use(.notes) }
+    #expect(try await copy(in: folder, with: "Tea", true).contains("Bins"))
+    _ = try await store.delete(note: "n1")
+    let left = try await copy(in: folder, with: "Tea", false)
+    #expect(left.contains("Bins") && !left.contains("Tea"))
+    page.cancel()
+    await rest()
+    // Another device deletes one while the page is closed.
+    host.answers { _, _ in .success(["notes": [note("n3", "Keys")], "total": 1]) }
+    host.forgetCalls()
+    store.take(state(["notes": 2]))
+    #expect(try await !copy(in: folder, with: "Bins", false).contains("Tea") && host.routes == ["GET notes"])
+    #expect(store.notes?.map(\.id) == ["n3"])
+    // The link is gone in that moment.
+    host.failure.withLock { $0 = .disconnected }
+    store.take(state(["notes": 3]))
+    #expect(try await !copy(in: folder, with: "Keys", false).contains("Keys") && store.notes == nil)
+  }
+
   // MARK: Messages
+
+  /// They were deleted while this phone was away.
+  @Test(arguments: [false, true]) func deletedMessagesGo(_ hasMore: Bool) async {
+    let first = (1...4).reversed().map { message("m\($0)", Double($0)) }
+    let host = PersonalHost { _, _ in .success(["messages": .array(first), "hasMore": .bool(hasMore)]) }
+    let store = store(host)
+    store.take(state(["messages": 1]))
+    let page = Task { await store.use(.messages) }
+    await rest()
+    #expect(store.messages?.count == 4)
+    host.answers { _, _ in .success(["messages": [first[0], first[2]], "hasMore": .bool(hasMore)]) }
+    store.take(state(["messages": 2]))
+    await rest()
+    #expect(store.message("m3") == nil && store.message("m2") != nil && (store.message("m1") != nil) == hasMore)
+    #expect(store.rows().count { if case .card = $0.body { true } else { false } } == (hasMore ? 3 : 2))
+    page.cancel()
+  }
+
+  /// The computer orders messages of one moment by their numbers.
+  @Test func messagesOfOneMomentKeepTheirOrder() async {
+    let ids = (1...30).map { "m_\($0)" }
+    let host = PersonalHost { [all = ids.reversed().map { message($0, 5000) }] route, _ in
+      switch route {
+      case "GET thread": .success(["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false])
+      default: .success(["part": ["sessionId": "s", "startedAt": 1000], "messages": .array(all)])
+      }
+    }
+    let store = store(host)
+    store.take(state(["thread": 1], ["conversationId": "s"]))
+    let page = Task { await store.use(.thread) }
+    await rest()
+    #expect(store.rows().compactMap { if case .card(let message) = $0.body { message.id } else { nil } } == ids)
+    page.cancel()
+  }
 
   @Test func anAnswerWithoutALinkWaitsAndGoesWithTheNextOne() async throws {
     let host = PersonalHost(), store = store(host)
@@ -245,6 +363,32 @@ private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUN
     await rest()
     #expect(host.routes == ["POST messages/m/answer"] && host.body(of: "POST messages/m/answer") == ["answer": "done"])
     #expect(outbox.waiting(for: Self.host).isEmpty)
+  }
+
+  /// The link stays up, so no new one sends the answer.
+  @Test func anAnswerThatTookTooLongGoesWithTheNextState() async throws {
+    let host = PersonalHost { _, _ in .failure(.unknownOutcome) }, store = store(host)
+    store.take(state())
+    #expect(try await store.answer("m", .done) == .waits)
+    host.answers { _, _ in .success([:]) }
+    store.take(state(["messages": 2]))
+    store.take(state(["messages": 3]))
+    await rest()
+    #expect(host.routes == ["POST messages/m/answer", "POST messages/m/answer"] && outbox.waiting(for: Self.host).isEmpty)
+  }
+
+  /// The app starts again, and the lists are from before the answer.
+  @Test func anAnswerThatWaitsStaysOnItsCard() async {
+    outbox.add(.done, to: "m", host: Self.host)
+    let host = PersonalHost { [message = message("m", 5)] route, _ in
+      route == "GET messages" ? .success(["messages": [message]]) : .failure(.timeout)
+    }
+    let store = store(host)
+    store.take(state(["messages": 1], ["unread": ["m", "o"]]))
+    let page = Task { await store.use(.messages) }
+    await rest()
+    #expect(store.message("m")?.state == .done && store.message("m")?.isRead == true && store.state?.unread == ["o"])
+    page.cancel()
   }
 
   @Test func aRefusedAnswerComesBack() async throws {
@@ -290,6 +434,24 @@ private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUN
     await rest()
     #expect(host.routes == ["POST messages/read"] && host.body(of: "POST messages/read") == ["ids": ["a"]])
     #expect(store.hasNews && store.state?.unread == ["b"])
+  }
+
+  @Test func aCardThatWasReadWithoutALinkStaysRead() async {
+    let host = PersonalHost(), store = store(host)
+    store.take(state([:], ["unread": ["b", "a"]]))
+    host.failure.withLock { $0 = .disconnected }
+    store.markRead(["a"])
+    await rest()
+    host.failure.withLock { $0 = nil }
+    store.linked()
+    // This state is from before the call.
+    store.take(state([:], ["unread": ["b", "a"]]))
+    #expect(store.state?.unread == ["b"])
+    await rest()
+    #expect(host.routes == ["POST messages/read"] && host.body(of: "POST messages/read") == ["ids": ["a"]])
+    // The computer knows it now, so its word counts again: the card came back after Later.
+    store.take(state([:], ["unread": ["a"]]))
+    #expect(store.state?.unread == ["a"])
   }
 
   // MARK: Thread
@@ -385,6 +547,76 @@ private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUN
     page.cancel()
   }
 
+  private func oneTurn(_ about: JSON = [:]) -> JSON {
+    [
+      "part": ["sessionId": "s", "startedAt": 1000], "about": about,
+      "entries": [["kind": "user", "ts": 1000, "text": "Hi"], ["kind": "assistant", "ts": 1001, "text": "Yes"]],
+    ]
+  }
+
+  /// "Show earlier" and a deleted Personal, while the first rows are on their way.
+  @Test func theFirstLoadIsNotDisturbed() async throws {
+    let host = PersonalHost { [body = oneTurn()] route, _ in
+      .success(route == "GET thread" ? ["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false] : body)
+    }
+    let store = store(host)
+    host.held.withLock { $0 = "GET thread/s" }
+    store.take(state(["thread": 1], ["conversationId": "s"]))
+    let page = Task { await store.use(.thread) }
+    await rest()
+    #expect(!store.hasEarlier && !store.thread.isLoaded)
+    try await store.showEarlier()
+    store.take(state([:], ["isSetUp": false, "on": false]))
+    store.take(state(["thread": 2], ["conversationId": "s"]))
+    await rest()
+    host.held.withLock { $0 = nil }
+    await rest()
+    store.take(state(["thread": 3], ["conversationId": "s"]))
+    await rest()
+    #expect(turns(store) == ["s"] && !store.hasEarlier && store.thread.isLoaded)
+    page.cancel()
+  }
+
+  /// The saved cards stand there until the parts are here.
+  @Test func thePageIsNeverEmptyMeanwhile() async {
+    let host = PersonalHost { [body = oneTurn(), message = message("m", 5000)] route, _ in
+      switch route {
+      case "GET messages": .success(["messages": [message]])
+      case "GET thread": .success(["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false])
+      default: .success(body)
+      }
+    }
+    let store = store(host)
+    host.held.withLock { $0 = "GET thread/s" }
+    store.take(state([:], ["conversationId": "s"]))
+    let pages = [PersonalStore.List.messages, .thread].map { list in Task { await store.use(list) } }
+    await rest()
+    #expect(store.rows().contains { $0.id == "card:m" } && turns(store).isEmpty)
+    host.held.withLock { $0 = nil }
+    await rest()
+    #expect(store.rows().contains { $0.id == "card:m" } && turns(store) == ["s"])
+    pages.forEach { $0.cancel() }
+  }
+
+  /// The person answered a card on the computer: the line above that message comes with the next number.
+  @Test func aMessageOfAnotherDeviceGetsItsSubject() async {
+    let host = PersonalHost { [body = oneTurn()] route, _ in
+      .success(route == "GET thread" ? ["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false] : body)
+    }
+    let store = store(host)
+    store.take(state(["thread": 1], ["conversationId": "s"]))
+    let page = Task { await store.use(.thread) }
+    await rest()
+    #expect(host.routes == ["GET thread", "GET thread/s"] && store.thread.subject(of: 0, in: "s") == nil)
+    host.answers { [body = oneTurn(["0": "message:m"])] route, _ in
+      .success(route == "GET thread" ? ["parts": [["sessionId": "s", "startedAt": 1000]], "hasMore": false] : body)
+    }
+    store.take(state(["thread": 2], ["conversationId": "s"]))
+    await rest()
+    #expect(store.thread.subject(of: 0, in: "s") == "message:m")
+    page.cancel()
+  }
+
   private func turns(_ store: PersonalStore) -> [String] {
     store.rows(now: clock.now).compactMap { if case .turn(let session, _) = $0.body { session } else { nil } }
   }
@@ -420,21 +652,138 @@ private let gone = RemoteError.refused(message: "It is gone.", code: "E_NOT_FOUN
     #expect(host.body(of: "PATCH jobs/j") == ["plan": ["type": "every", "minutes": 90]])
   }
 
+  /// The export has every note.
+  @Test func theExportGoesWithThePairing() throws {
+    let vault = HostVault(defaults: MemoryDefaults(), secrets: MemorySecretStore())
+    let portato = Portato(vault: vault, defaults: MemoryDefaults(), copies: nil)
+    let file = PersonalExport.folder.appending(path: "Personal.md")
+    try FileManager.default.createDirectory(at: PersonalExport.folder, withIntermediateDirectories: true)
+    try Data("a note".utf8).write(to: file)
+    portato.forget(
+      SavedHost(
+        id: "h", name: "Mac", addresses: [], port: 1, fingerprint: "AB", identityPublicKeyPem: "pem", deviceKind: nil,
+        hasRelay: false, pairedAt: .distantPast))
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+  }
+
+  @Test func aNewTimeTurnsAJobOnThatEnded() async throws {
+    let json: JSON = ["id": "j", "kind": "reminder", "state": "ended", "title": "T", "plan": ["type": "once", "at": 1000]]
+    let job = try #require(PersonalJob(json))
+    let host = PersonalHost { _, _ in .success(["job": json]) }, store = store(host)
+    try await store.change(job, title: "U", plan: job.input.plan)
+    #expect(host.routes == ["PATCH jobs/j"])
+    try await store.change(job, title: "T", plan: .once(at: .now.addingTimeInterval(3600)))
+    #expect(host.routes == ["PATCH jobs/j", "PATCH jobs/j", "POST jobs/j/state"])
+    #expect(host.body(of: "POST jobs/j/state") == ["state": "on"])
+  }
+
   @Test func theAnswerOfAnEarlierSearchIsNotShown() async throws {
     let host = PersonalHost { route, _ in
-      .success(["notes": [["id": .string(route.contains("cat") ? "cat" : "all"), "kind": "fact"]], "total": 1])
+      .success(["notes": [note(route.contains("cat") ? "cat" : "all")], "total": 1])
     }
-    let store = store(host)
+    let store = store(host), first = "GET notes?query=c%26a", second = "GET notes?kind=fact&query=cat"
     store.take(state(["notes": 1]))
-    host.held.withLock { $0 = "GET notes?query=c%26a" }
+    host.held.withLock { $0 = first }
     store.find(PersonalStore.NoteFilter(query: "c&a"))
     await rest()
     store.find(PersonalStore.NoteFilter(query: "cat ", kind: .fact))
     await rest()
-    #expect(store.notes == nil)
+    #expect(store.notes == nil && host.routes == [first])
+    // The first answer comes, and the second one is still on its way.
+    host.held.withLock { $0 = second }
+    await rest()
+    #expect(store.notes == nil && host.routes == [first, second])
     host.held.withLock { $0 = nil }
     await rest()
-    #expect(host.routes == ["GET notes?query=c%26a", "GET notes?kind=fact&query=cat"] && store.notes?.map(\.id) == ["cat"])
+    #expect(store.notes?.map(\.id) == ["cat"])
+  }
+
+  @Test func aSearchWithoutALinkLooksInTheSavedNotes() async {
+    let host = PersonalHost { route, _ in
+      .success(
+        route.contains("query")
+          ? ["notes": [note("n1", "Tea at five"), note("n9", "Teapot")], "total": 2]
+          : ["notes": [note("n1", "Tea at five"), note("n2", "Bins")], "total": 2])
+    }
+    let store = store(host)
+    store.take(state(["notes": 1]))
+    let page = Task { await store.use(.notes) }
+    await rest()
+    host.failure.withLock { $0 = .disconnected }
+    store.find(PersonalStore.NoteFilter(query: "five TEA"))
+    await rest()
+    #expect(store.notes?.map(\.id) == ["n1"] && store.noteCount == 1 && store.failures.isEmpty)
+    store.find(PersonalStore.NoteFilter())
+    await rest()
+    #expect(store.notes?.count == 2)
+    store.find(PersonalStore.NoteFilter(query: "tea"))
+    await rest()
+    // The next link asks the computer, although no number moved.
+    host.failure.withLock { $0 = nil }
+    store.linked()
+    store.take(state(["notes": 1]))
+    await rest()
+    #expect(host.routes.last == "GET notes?query=tea" && store.notes?.map(\.id) == ["n1", "n9"])
+    page.cancel()
+  }
+
+  /// A list that did not load is asked for again with the next link, and when its page opens again.
+  @Test func aFailedListComesWithTheNextLink() async {
+    let host = PersonalHost { _, _ in .failure(.timeout) }, store = store(host)
+    store.take(state(["jobs": 1]))
+    let page = Task { await store.use(.jobs) }
+    await rest()
+    store.take(state(["jobs": 1]))
+    await rest()
+    #expect(host.routes == ["GET jobs"] && store.failures[.jobs] != nil)
+    store.linked()
+    store.take(state(["jobs": 1]))
+    await rest()
+    #expect(host.routes.count == 2)
+    page.cancel()
+    host.answers { _, _ in .success(["jobs": []]) }
+    let next = Task { await store.use(.jobs) }
+    await rest()
+    #expect(host.routes.count == 3 && store.jobs == [] && store.failures.isEmpty)
+    next.cancel()
+  }
+
+  /// A change of one note does not take away what the person loaded.
+  @Test func aLongListOfNotesStaysLong() async throws {
+    let host = PersonalHost { route, _ in
+      let query = URLComponents(string: String(route.dropFirst(4)))?.queryItems ?? []
+      func number(_ name: String) -> Int? { query.first { $0.name == name }?.value.flatMap { Int($0.trimmingPrefix("n")) } }
+      let from = (number("before") ?? 0) + 1, end = min(250, from + (number("limit") ?? 100) - 1)
+      return .success([
+        "notes": .array((from...end).map { note("n\($0)") }), "hasMore": .bool(end < 250), "total": 250,
+      ])
+    }
+    let store = store(host)
+    store.take(state(["notes": 1]))
+    let page = Task { await store.use(.notes) }
+    await rest()
+    #expect(store.notes?.count == 100)
+    try await store.loadMoreNotes()
+    store.take(state(["notes": 2]))
+    await rest()
+    #expect(host.routes.last == "GET notes?limit=200" && store.notes?.count == 200 && store.hasMoreNotes)
+    page.cancel()
+  }
+
+  /// The computer would look at the target, and the person did not turn this one on.
+  @Test func theTimesOfAProposalNameNoTarget() async throws {
+    let input = try #require(
+      JobInput([
+        "kind": "monitor", "title": "T", "reads": "nothing", "delivery": "message",
+        "plan": ["type": "month", "day": 1, "time": "09:00"], "target": ["type": "page", "url": "https://a.example/?q=me"],
+      ]))
+    let host = PersonalHost { _, _ in .success(["when": "W", "next": [1], "problem": "Choose what the monitor watches."]) }
+    let store = store(host)
+    let times = try await store.times(of: input)
+    #expect(host.body(of: "POST jobs/preview")?.target.isNull == true && times.next.count == 1 && times.problem == nil)
+    // The person chose this one.
+    #expect(try await store.preview(input).problem != nil)
+    #expect(host.body(of: "POST jobs/preview")?.target.url == "https://a.example/?q=me")
   }
 
   // MARK: Answers that wait

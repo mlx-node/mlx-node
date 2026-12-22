@@ -1,5 +1,12 @@
 import Foundation
 
+/// The file of the last export, for the share sheet. An app that got it can still read it after the sheet is closed, so
+/// it stays until the next export, the next start of this app, or the end of a pairing.
+public enum PersonalExport {
+  public static let folder = FileManager.default.temporaryDirectory.appending(path: "personal-export")
+  public static func remove() { try? FileManager.default.removeItem(at: folder) }
+}
+
 /// The last known lists of one computer, on this phone, for the time without a link. It has the person's notes: the
 /// file is closed while the phone is locked, it is in no backup, and it goes with the pairing.
 struct PersonalCopy: Sendable {

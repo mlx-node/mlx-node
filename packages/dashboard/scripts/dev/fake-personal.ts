@@ -14,9 +14,10 @@
  * All tabs of one name share one Personal; `full:two` is another one with the same start.
  *
  * What a message does: "remind me" sets a reminder ("in a minute": in one minute), "watch" and "tell me when" make a
- * monitor to confirm, "every" a routine to confirm, "compare" and "background" a run of 12 s that ends with a message,
- * "remember", "always", "never" and "I am" a note, "forget" forgets the newest note, "slow" answers after 20 s, "fail"
- * fails, "notset" promises a reminder and sets none.
+ * monitor to confirm, "every" a routine to confirm, "rather" changes the newest one that waits, "compare" and
+ * "background" a run of 12 s that ends with a message, "remember", "always", "never" and "I am" a note, "forget" forgets
+ * the newest note, "slow" answers after 20 s, "fail" fails, "notset" promises a reminder and sets none, "fresh" begins
+ * the next session with this message.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -513,7 +514,8 @@ export class FakePersonal implements PersonalApi {
   }
 
   jobs(): PersonalJob[] {
-    return this.store.jobs({ states: ['draft', 'on', 'paused'] }).map((job) => this.wireJob(job));
+    const ended = this.store.endedJobs(PAGE).filter((job) => job.updatedAt >= Date.now() - 7 * DAY);
+    return [...this.store.jobs({ states: ['draft', 'on', 'paused'] }), ...ended].map((job) => this.wireJob(job));
   }
 
   endedJobs(before?: string): { jobs: PersonalJob[]; hasMore: boolean } {
@@ -543,10 +545,11 @@ export class FakePersonal implements PersonalApi {
     const problem = planProblem(input, now, zone);
     if (problem !== null) return { when: '', next: [], problem };
     const isAtOnce = input.plan.type === 'once' && input.plan.at <= now;
+    const url = input.target !== null && 'url' in input.target ? input.target.url : null;
     return {
       when: isAtOnce ? 'At once' : planWords(input.plan, now, zone),
       next: isAtOnce ? [now] : nextTimes(input.plan, now, zone),
-      problem: null,
+      problem: url === null || url.includes('.') ? null : 'This is not a web address.',
     };
   }
 
@@ -576,6 +579,7 @@ export class FakePersonal implements PersonalApi {
   answerProposal(id: string, accept: boolean, seen: number): PersonalJob {
     const job = this.row(id);
     if (job.updatedAt !== seen) throw ApiError.conflict('This changed since you opened it. Look again.', 'moved');
+    if (job.state === 'draft') return this.setJobState(id, accept ? 'on' : 'ended');
     if (job.proposal === null) throw ApiError.conflict('This change was answered already.', 'moved');
     const change = accept
       ? { ...job.proposal.input, nextAt: firstTime(job.proposal.input, Date.now(), this.zone()) }
@@ -832,6 +836,8 @@ function withPersonal(runtime: RpcRuntime, names: ReadonlySet<string>): RpcRunti
       }
       let stopPersonal: (() => void) | null = null;
       const stopHost = runtime.watchChat?.(scope, (event) => {
+        // The Personal of the real host is another one.
+        if (event.type === 'personal') return;
         if (event.type !== 'state' || !('state' in event)) return send(event);
         send({ type: 'state', state: hostState(event.state, names) });
         stopPersonal ??= personal?.watch((state) => send({ type: 'personal', state } satisfies ChatHostEvent)) ?? null;

@@ -1214,6 +1214,7 @@ describe('dashboard runtime — worker death', () => {
       prefixCacheRoot: undefined,
       agentHome: join(base, 'agent'),
       chatAgentHome: join(base, 'chat', 'chat-agent'),
+      personalAgentHome: join(base, 'chat', 'personal-agent'),
       chatIndexPath: join(base, 'chat', 'conversations.json'),
       scratchFolders: join(base, 'chat', 'scratch-folders.json'),
     });
@@ -1274,6 +1275,7 @@ describe('dashboard database worker — withdrawing an abandoned request', () =>
       prefixCacheRoot: undefined,
       agentHome: join(base, 'agent'),
       chatAgentHome: join(base, 'chat', 'chat-agent'),
+      personalAgentHome: join(base, 'chat', 'personal-agent'),
       chatIndexPath: join(base, 'chat', 'conversations.json'),
       scratchFolders: join(base, 'chat', 'scratch-folders.json'),
     });
@@ -1367,6 +1369,7 @@ describe('dashboard database worker — withdrawing an abandoned request', () =>
       prefixCacheRoot: undefined,
       agentHome: join(base, 'agent'),
       chatAgentHome: join(base, 'chat', 'chat-agent'),
+      personalAgentHome: join(base, 'chat', 'personal-agent'),
       chatIndexPath: join(base, 'chat', 'conversations.json'),
       scratchFolders: join(base, 'chat', 'scratch-folders.json'),
     });
@@ -1452,6 +1455,7 @@ describe('dashboard database worker — withdrawing an abandoned request', () =>
       prefixCacheRoot: undefined,
       agentHome: join(base, 'agent'),
       chatAgentHome: join(base, 'chat', 'chat-agent'),
+      personalAgentHome: join(base, 'chat', 'personal-agent'),
       chatIndexPath: join(base, 'chat', 'conversations.json'),
       scratchFolders: join(base, 'chat', 'scratch-folders.json'),
     });

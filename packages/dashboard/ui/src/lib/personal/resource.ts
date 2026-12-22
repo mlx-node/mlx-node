@@ -247,7 +247,7 @@ const families: Array<Family<never, never>> = [];
 /** The resources of one route, by what they were asked with. The newest that nobody shows stay for a quick way back. */
 export class Family<Key, T> {
   private readonly make: (key: Key) => LiveResource<T>;
-  private readonly held = new Map<string, LiveResource<T>>();
+  private readonly held = new Map<string, { key: Key; item: LiveResource<T> }>();
 
   constructor(make: (key: Key) => LiveResource<T>) {
     this.make = make;
@@ -257,32 +257,45 @@ export class Family<Key, T> {
   of(key: Key): LiveResource<T> {
     const name = JSON.stringify(key);
     const known = this.held.get(name);
-    if (known !== undefined) return known;
+    if (known !== undefined) return known.item;
     const made = this.make(key);
-    this.held.set(name, made);
+    this.held.set(name, { key, item: made });
     if (this.held.size > KEPT) {
-      const old = [...this.held].find(([, item]) => !item.isShown && item !== made);
+      const old = [...this.held].find(([, { item }]) => !item.isShown && item !== made);
       if (old !== undefined) this.held.delete(old[0]);
     }
     return made;
   }
 
-  /** Every resource of the family, for a write that more than one of them shows. */
-  patch(change: Change<T>): (isDone: boolean) => void {
-    const settles = [...this.held.values()].map((item) => item.patch(change));
+  /** The data of each resource that has some. */
+  known(): T[] {
+    return [...this.held.values()].map(({ item }) => item.getSnapshot().data).filter((data) => data !== null);
+  }
+
+  /** Every resource of the family, for a write that more than one of them shows. `key`: what it was asked with. */
+  patch(change: (data: T, key: Key) => T): (isDone: boolean) => void {
+    const settles = [...this.held.values()].map(({ key, item }) => item.patch((data) => change(data, key)));
     return (isDone) => {
       for (const settle of settles) settle(isDone);
     };
   }
 
   forget(): void {
-    for (const item of this.held.values()) item.forget();
+    for (const { item } of this.held.values()) item.forget();
   }
+}
+
+const others: Array<() => void> = [];
+
+/** `forget` runs after a reset too: for what a page keeps beside these lists. */
+export function onForget(forget: () => void): void {
+  others.push(forget);
 }
 
 /** After a reset nothing that was deleted may show again. */
 export function forgetShown(): void {
   for (const family of families) family.forget();
+  for (const forget of others) forget();
 }
 
 // ---- Pages -------------------------------------------------------------------------------------------------------

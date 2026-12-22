@@ -18,6 +18,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { crc32, deflateSync } from 'node:zlib';
@@ -817,6 +818,21 @@ function setConfigOption(id, params) {
 
 const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_logins', 'mlx_personal'];
 
+/** `webCall.ask`: what the server `mlx_personal` does with a call, one line each way over the socket of the app. */
+function askApp(session, call) {
+  const { MLX_PERSONAL_ENDPOINT: endpoint, MLX_PERSONAL_KEY: key } = session.appEnv;
+  const tool = call.tool_name.slice('mlx_personal__'.length);
+  return new Promise((resolve, reject) => {
+    let got = '';
+    const socket = connect(endpoint);
+    socket.setEncoding('utf8');
+    socket.on('connect', () => socket.write(`${JSON.stringify({ v: 1, key, tool, args: call.tool_input })}\n`));
+    socket.on('data', (part) => (got += part));
+    socket.on('close', () => resolve(got === '' ? 'no reply' : JSON.parse(got).text));
+    socket.on('error', reject);
+  });
+}
+
 function scheduleReady(session, mcpServers) {
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
   if (!Array.isArray(mcpServers) || after === null) return;
@@ -1008,6 +1024,8 @@ function newSession(id, params, loaded) {
     session.profileName = profileName;
     session.headless = params._meta.sessionKind === 'headless';
     session.servers = Array.isArray(params.mcpServers) ? params.mcpServers.length : 0;
+    const own = params.mcpServers?.find((server) => server.name === 'mlx_personal');
+    session.appEnv = Object.fromEntries((own?.env ?? []).map(({ name, value }) => [name, value]));
   }
   if (profile(session).currentModelId) session.model = profile(session).currentModelId;
   session.mcpReady = false;
@@ -3392,7 +3410,7 @@ async function runPrompt(id, params) {
             type: 'MCP',
             tool_name: call.tool_name.slice(`${server}__`.length),
             server_name: server,
-            output: { OkayOutput: step.onAllow?.okayOutput ?? '' },
+            output: { OkayOutput: call.ask ? await askApp(session, call) : (step.onAllow?.okayOutput ?? '') },
           },
         });
       }

@@ -7,8 +7,10 @@ import {
   Globe,
   MessageCircle,
   NotebookText,
+  Pause,
   Pencil,
   Play,
+  RotateCcw,
   Rss,
   ScrollText,
   Search,
@@ -33,21 +35,24 @@ import { cn } from '../../../lib/cn';
 import { formatClock } from '../../../lib/format';
 import { pathParts, tildePath } from '../../../lib/paths';
 import { hostLabel } from '../../../lib/web-address';
+import { Badge } from '../../arc/badge/badge';
 import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
 import { Switch } from '../../arc/switch/switch';
 import { Tooltip } from '../../arc/tooltip/tooltip';
 import { IconButton } from '../icon-button/icon-button';
 import { LiveLabel } from '../live-label/live-label';
-import { Menu, MenuItem, MenuSeparator } from '../menu/menu';
+import { Menu, MenuItem, MenuList, MenuSeparator, MenuSub } from '../menu/menu';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './agent-routines.module.css';
 import { Collapse, cutTitle, Fade } from './routine-parts';
 import { RESULT_ICONS, RunTicks } from './routine-ticks';
-import type { RoutineDelivery, RoutineItem, RoutineTarget } from './routine-types';
+import type { RoutineDelivery, RoutineItem, RoutinePauseUntil, RoutineTarget } from './routine-types';
 import { capital, clockText, dayStart, nextText, pastText, ROUTINES, targetText } from './routine-words';
 
 const HOUR = 3_600_000;
+/** From this hour on "this evening" is over: the host would make it two hours. */
+const EVENING_ENDS = 18;
 
 export type RowMove = -1 | 1 | 'first' | 'last';
 
@@ -152,11 +157,15 @@ function Marks({ item, home }: { item: RoutineItem; home: string | null }): Reac
       <Tooltip content={ROUTINES.goesLine[item.delivery]}>
         <span className={styles.goes} aria-hidden="true">
           <GoesIcon size={14} strokeWidth={1.75} />
-          {ROUTINES.goesShort[item.delivery]}
+          <span className={styles.goesText}>{ROUTINES.goesShort[item.delivery]}</span>
         </span>
       </Tooltip>
     </div>
   );
+}
+
+function PauseItem(props: { until: RoutinePauseUntil; onPause: (until: RoutinePauseUntil) => void }): ReactElement {
+  return <MenuItem label={ROUTINES.pauseChoice[props.until ?? 'open']} onSelect={() => props.onPause(props.until)} />;
 }
 
 export interface RoutineRowProps {
@@ -170,13 +179,22 @@ export interface RoutineRowProps {
   /** The open row's content: the details or the form. */
   body: ReactNode;
   whyOf: (id: string) => string;
+  /** Says of what kind it is, in a card that mixes them. */
+  isMixed?: boolean;
   onOpenChange: (open: boolean) => void;
   onMove: (move: RowMove) => void;
   onToggle: (on: boolean) => void;
   onRun?: () => void;
   onStop?: () => void;
+  onPause?: (until: RoutinePauseUntil) => void;
   onEdit?: () => void;
   onDelete?: () => void;
+}
+
+/** What brings back one that ended. `set`: its one time has passed, so it needs a new one. A task has Run now. */
+export function wayBack(item: Pick<RoutineItem, 'state' | 'kind' | 'plan'>): 'on' | 'set' | null {
+  if (item.state !== 'ended' || item.kind === 'task') return null;
+  return item.plan.type === 'once' ? 'set' : 'on';
 }
 
 /**
@@ -197,6 +215,10 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
   const LastIcon = lastResult === null ? null : RESULT_ICONS[lastResult];
   const isReminder = item.kind === 'reminder';
   const looked = item.kind === 'monitor' ? item.checkedAt : undefined;
+  const looks = item.looksToday ?? 0;
+  const back = wayBack(item);
+  const { onPause } = props;
+  const canPause = item.state === 'on' && onPause !== undefined;
   const ticks = (
     <RunTicks
       title={item.title}
@@ -256,6 +278,15 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
               <ChevronDown size={14} strokeWidth={1.75} className={styles.chevron} aria-hidden="true" />
             </button>
           </h3>
+          {item.proposal != null ? (
+            <Badge size="sm" tone="info" className={styles.suggested}>
+              {/* A narrow row has room for one word. */}
+              <span className={styles.suggestedLong}>{ROUTINES.proposal}</span>
+              <span className={styles.suggestedShort} aria-hidden="true">
+                {ROUTINES.proposalShort}
+              </span>
+            </Badge>
+          ) : null}
           <div className={styles.controls} data-row-control="">
             {canRun || canStop ? (
               <span className={styles.runSlot} data-stop={canStop ? '' : undefined}>
@@ -301,10 +332,37 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
                   onSelect={props.onRun!}
                 />
               ) : null}
+              {canPause ? (
+                <MenuSub
+                  icon={<Pause size={14} strokeWidth={1.75} />}
+                  label={ROUTINES.pause}
+                  panelLabel={ROUTINES.pauseName(item.title)}
+                >
+                  <MenuList>
+                    <PauseItem until="hour" onPause={onPause} />
+                    {new Date(now).getHours() < EVENING_ENDS ? <PauseItem until="evening" onPause={onPause} /> : null}
+                    <PauseItem until="tomorrow" onPause={onPause} />
+                    <PauseItem until={null} onPause={onPause} />
+                  </MenuList>
+                </MenuSub>
+              ) : null}
+              {back === 'on' ? (
+                <MenuItem
+                  icon={<RotateCcw size={14} strokeWidth={1.75} />}
+                  label={ROUTINES.again}
+                  onSelect={() => props.onToggle(true)}
+                />
+              ) : null}
               {props.onEdit !== undefined ? (
                 <MenuItem
-                  icon={<Pencil size={14} strokeWidth={1.75} />}
-                  label={ROUTINES.change}
+                  icon={
+                    back === 'set' ? (
+                      <RotateCcw size={14} strokeWidth={1.75} />
+                    ) : (
+                      <Pencil size={14} strokeWidth={1.75} />
+                    )
+                  }
+                  label={back === 'set' ? ROUTINES.setAgain : ROUTINES.change}
                   onSelect={props.onEdit}
                 />
               ) : null}
@@ -333,7 +391,7 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
         <div className={styles.line} data-ticks={isReminder && item.ticks.length > 0 ? '' : undefined}>
           <p className={styles.when} data-tone={status?.tone}>
             <span className={cn(styles.plan, styles.planPart)} onPointerEnter={cutTitle}>
-              {item.when}
+              {props.isMixed === true ? `${ROUTINES.one[item.kind]} · ${item.when}` : item.when}
             </span>
             {status !== null ? (
               <>
@@ -389,7 +447,14 @@ export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(functio
                 className={styles.lastPhase}
               >
                 {looked !== undefined ? (
-                  <span>{looked === null ? ROUTINES.noLooks : ROUTINES.lastLook(pastText(looked, now))}</span>
+                  <span>
+                    {looked === null
+                      ? ROUTINES.noLooks
+                      : [
+                          ROUTINES.lastLook(pastText(looked, now)),
+                          ...(looks > 0 ? [ROUTINES.looksToday(looks)] : []),
+                        ].join(' · ')}
+                  </span>
                 ) : last !== null && LastIcon !== null && lastResult !== null ? (
                   <>
                     <LastIcon

@@ -45,7 +45,8 @@ final class PersonalActions {
   }
 
   func finish(_ ids: [String]) async {
-    await notice.run { [store] () throws(RemoteError) in try await store.finish(ids) }
+    let isDone = await notice.run { [store] () throws(RemoteError) in try await store.finish(ids) }
+    if isDone { notice.say("\(Formats.counted(ids.count, "message is", "messages are")) done.", .success) }
   }
 
   // MARK: Jobs
@@ -55,7 +56,7 @@ final class PersonalActions {
   }
 
   func delete(_ job: PersonalJob) async -> Bool {
-    let title = PlainText.oneLine(job.title)
+    let title = PlainText.wordsLine(job.title)
     let isGone = await notice.run { [store] () throws(RemoteError) in try await store.delete(job: job.id) }
     if isGone {
       notice.say("Deleted “\(PlainText.cutMiddle(title, to: 40))”.", button: "Undo") { [self] in

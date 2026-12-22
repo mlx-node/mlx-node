@@ -236,7 +236,7 @@ export function liveOutcome(
       return {
         tone: 'danger',
         glyph: 'alert',
-        text: mode === 'work' ? o['refused-work'] : o['refused-chat'],
+        text: o[`refused-${mode}`],
         action: 'update-agent',
       };
   }

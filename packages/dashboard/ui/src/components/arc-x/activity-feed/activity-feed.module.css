@@ -431,6 +431,10 @@ button.head {
   text-align: center;
 }
 
+.problem {
+  padding: var(--space-3) var(--space-4) 0;
+}
+
 .empty > p {
   margin: 0;
 }

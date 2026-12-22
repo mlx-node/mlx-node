@@ -31,9 +31,11 @@ struct PersonalStatusLine: View {
       if let status {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           mark(status)
-          Text(text(status)).fixedSize(horizontal: false, vertical: true).lineLimit(3)
-          Spacer(minLength: 0)
-          button(status)
+          SideBySide(spacing: 8) {
+            Text(text(status)).fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+            button(status)
+          }
         }
         .font(.ui(.footnote))
         .foregroundStyle(Theme.secondary)
@@ -60,9 +62,10 @@ struct PersonalStatusLine: View {
 
   private func text(_ status: Status) -> String {
     switch status {
-    case .offline(let since): return "From \(PersonalWords.time(since)). \(session.host.name) is not connected."
+    case .offline(let since): return PersonalWords.away(session.host.name, since: since)
     case .works(_, let title, let step):
-      let name = PlainText.cutMiddle(PlainText.oneLine(title), to: 48), step = PlainText.oneLine(step)
+      let name = PlainText.cutMiddle(PlainText.wordsLine(title), to: 48)
+      let step = PlainText.cutMiddle(PlainText.wordsLine(step), to: 80)
       return step.isEmpty ? "Works on “\(name)”" : "Works on “\(name)” · \(step)"
     case .waits(let count, let why):
       return "\(count == 1 ? "1 job waits" : "\(count) jobs wait"). \(PersonalWords.why(why, host: session.host.name))"
@@ -90,8 +93,29 @@ struct PersonalStatusLine: View {
   ) -> some View {
     AsyncButton { await actions.notice.run(failure, action) } label: {
       Text(title).font(.ui(.footnote, .medium)).foregroundStyle(Theme.foreground)
-        .frame(minWidth: 44, minHeight: 36).contentShape(.rect)
+        .frame(minWidth: 44, minHeight: 44).contentShape(.rect)
     }
     .buttonStyle(.row)
+    .padding(.vertical, -4)
+  }
+}
+
+/// At the top of the lists: they are those of the last link.
+struct AwayLine: View {
+  let session: HostSession
+
+  var body: some View {
+    let isAway = session.tellsLinkIsDown
+    Group {
+      if isAway {
+        ProblemLine(text: PersonalWords.away(session.host.name, since: session.personal.heardAt), tone: .warning)
+          .padding(.horizontal, 20)
+          .padding(.vertical, 8)
+          .background(Theme.background)
+          .readableWidth()
+          .transition(.opacity)
+      }
+    }
+    .motion(Motion.smooth, value: isAway)
   }
 }

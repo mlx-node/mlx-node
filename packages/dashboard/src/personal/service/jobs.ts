@@ -87,7 +87,12 @@ export class JobDesk {
     const isNow = input.plan.type === 'once' && input.plan.at === 0;
     return {
       when: isNow ? 'At once' : wrong === null ? planWords(plan, now, zone) : '',
-      next: wrong !== null ? [] : input.kind === 'task' ? [firstTime({ ...input, plan }, now, zone)!] : nextTimes(plan, now, zone),
+      next:
+        wrong !== null
+          ? []
+          : input.kind === 'task'
+            ? [firstTime({ ...input, plan }, now, zone)!]
+            : nextTimes(plan, now, zone),
       problem: wrong ?? this.webProblem(input) ?? (await this.targetProblem(input, by)),
     };
   }
@@ -180,7 +185,8 @@ export class JobDesk {
     const next = { ...job, ...change };
     const patch: JobPatch = { ...change, ...more };
     if (typed.length > 0) patch.addresses = [...new Set([...job.addresses, ...typed])].slice(-ADDRESSES_MAX);
-    if (job.proposal !== null && more.proposal === undefined) patch.proposal = mergedProposal(job.proposal, change, next);
+    if (job.proposal !== null && more.proposal === undefined)
+      patch.proposal = mergedProposal(job.proposal, change, next);
     if (job.state === 'on' && change.plan !== undefined) patch.nextAt = this.nextOf(next);
     if (change.target !== undefined) {
       Object.assign(patch, { fails: 0, problem: job.state === 'paused' ? job.problem : null });
@@ -207,7 +213,9 @@ export class JobDesk {
   setState(id: string, state: 'on' | 'paused' | 'ended', until?: When): PersonalJob {
     this.need(id);
     const { quiet } = this.core.saved.settings;
-    return this.wireOne(this.changeState(id, state, until === undefined ? null : whenAt(until, this.core.clock(), quiet)));
+    return this.wireOne(
+      this.changeState(id, state, until === undefined ? null : whenAt(until, this.core.clock(), quiet)),
+    );
   }
 
   /** The one way to turn a job on, to pause it or to end it. `until`: only for `paused`. */
@@ -319,7 +327,11 @@ function changedFields(job: JobInput, wanted: Partial<JobInput>): Partial<JobInp
 }
 
 /** The user changed the job by hand while a proposed change waits: accepting that one must not bring the old text back. */
-function mergedProposal(proposal: NonNullable<JobRow['proposal']>, change: Partial<JobInput>, job: JobInput): JobRow['proposal'] {
+function mergedProposal(
+  proposal: NonNullable<JobRow['proposal']>,
+  change: Partial<JobInput>,
+  job: JobInput,
+): JobRow['proposal'] {
   const input = { ...proposal.input, ...change };
   return isDeepStrictEqual(input, inputOf(job)) ? null : { ...proposal, input };
 }

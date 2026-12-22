@@ -161,9 +161,14 @@ function changeNews(input: {
     changed.unshift(`- The page does not have ${namesOf(view.wanted, 5, 40)} any more.`);
   }
   if (before.length === 0) before.push('- The page did not have the new text.');
+  const slot = shortHash(changed.join('\n'));
+  // The model must know it: the price of the user may be the very part that is left out.
+  if (input.ignored.length > 0) {
+    changed.push(`- Not compared, because it changes at each look: ${namesOf(input.ignored, 2, 60)}.`);
+  }
   return {
-    slot: shortHash(changed.join('\n')),
-    summary: summaryOf(input.changes, input.ignored),
+    slot,
+    summary: summaryOf(input.changes),
     data: changeData({ head: headOf(view), changed, before }),
     sources: [view.source],
   };
@@ -171,7 +176,7 @@ function changeNews(input: {
 
 const counted = (count: number, one: string, many: string): string => (count === 1 ? one : `${count} ${many}`);
 
-function summaryOf(changes: readonly PageChange[], ignored: readonly string[]): string {
+function summaryOf(changes: readonly PageChange[]): string {
   const numbers = changes.flatMap((change) => (change.type === 'number' ? change.numbers : []));
   const count = (type: PageChange['type']): number => changes.filter((change) => change.type === type).length;
   const parts: string[] = [];
@@ -188,10 +193,7 @@ function summaryOf(changes: readonly PageChange[], ignored: readonly string[]): 
   if (fresh > 0) parts.push(`${counted(fresh, 'one paragraph', 'paragraphs')} ${isAre(fresh)} new`);
   if (gone > 0) parts.push(`${counted(gone, 'one paragraph', 'paragraphs')} ${isAre(gone)} gone`);
   const text = `${parts.join('; ')}.`;
-  const start = text[0].toUpperCase() + text.slice(1);
-  return ignored.length === 0
-    ? start
-    : `${start} Not compared, because it changes at each look: ${namesOf(ignored, 2, 60)}.`;
+  return text[0].toUpperCase() + text.slice(1);
 }
 
 function ignoredName(item: { change: PageChange; value: string | null }, old: PageSide, now: PageSide): string {

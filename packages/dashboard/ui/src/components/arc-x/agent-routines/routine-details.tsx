@@ -9,8 +9,9 @@ import { ExpandableText } from '../../arc/expandable-text/expandable-text';
 import { LiveLabel } from '../live-label/live-label';
 import { Placeholder } from '../placeholder/placeholder';
 import styles from './agent-routines.module.css';
+import { wayBack } from './routine-row';
 import { RESULT_ICONS } from './routine-ticks';
-import type { RoutineItem, RoutineRun } from './routine-types';
+import type { RoutineAnswer, RoutineItem, RoutineRun } from './routine-types';
 import { capital, pastText, ROUTINES, targetText } from './routine-words';
 
 /** Runs shown before "Show more runs". */
@@ -37,6 +38,11 @@ function factsOf(
     add('tells', item.tellWhen === '' ? usual : capital(item.tellWhen));
     add('goes', ROUTINES.goes[item.delivery]);
     if (item.atNight && item.delivery === 'message') add('night', ROUTINES.nightAlso);
+  }
+  if (item.checkedAt != null && item.kind === 'monitor') {
+    const looks = item.looksToday ?? 0;
+    const words = [capital(pastText(item.checkedAt, now)), ...(looks > 0 ? [ROUTINES.looksToday(looks)] : [])];
+    add('looked', words.join(', '));
   }
   if (item.changedAt !== undefined && item.kind === 'monitor') {
     add('changed', item.changedAt === null ? ROUTINES.noChangeYet : capital(pastText(item.changedAt, now)));
@@ -95,15 +101,34 @@ function RunRow(props: {
   );
 }
 
+function Answers({ answers, now }: { answers: readonly RoutineAnswer[]; now: number }): ReactElement {
+  return (
+    <dl className={styles.answers}>
+      {answers.map((answer) => (
+        <div key={answer.at} className={styles.answer}>
+          <dt>{answer.question}</dt>
+          <dd>
+            {answer.reply} <span className={styles.runMeta}>{pastText(answer.at, now)}</span>
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export interface RoutineDetailsProps {
   item: RoutineItem;
   now: number;
   home: string | null;
   /** Newest first; undefined while they load. */
   runs: readonly RoutineRun[] | undefined;
+  /** In the place of the runs that did not load. */
+  runsProblem?: ReactNode;
   report?: ReactNode;
   notice?: ReactNode;
   onEdit?: () => void;
+  /** Turns on again one that ended. */
+  onAgain?: () => void;
   onOpenRun?: (run: RoutineRun) => void;
 }
 
@@ -117,6 +142,8 @@ export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
   const listed = live === null ? all : [live, ...all];
   const shown = isAll ? listed : listed.slice(0, RUNS_SHOWN);
   const more = listed.length - RUNS_SHOWN;
+  const answers = item.answers ?? [];
+  const back = wayBack(item);
 
   return (
     <div className={styles.details}>
@@ -148,18 +175,25 @@ export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
           <h4 id={`${id}-task`} className={styles.sectionTitle}>
             {ROUTINES.task}
           </h4>
-          {props.onEdit !== undefined ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className={styles.quietButton}
-              aria-label={ROUTINES.changeName(item.title)}
-              onClick={props.onEdit}
-            >
-              {ROUTINES.change}
-            </Button>
-          ) : null}
+          <div className={styles.sectionActions}>
+            {back === 'on' && props.onAgain !== undefined ? (
+              <Button type="button" size="sm" variant="ghost" className={styles.quietButton} onClick={props.onAgain}>
+                {ROUTINES.again}
+              </Button>
+            ) : null}
+            {props.onEdit !== undefined ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className={styles.quietButton}
+                aria-label={back === 'set' ? undefined : ROUTINES.changeName(item.title)}
+                onClick={props.onEdit}
+              >
+                {back === 'set' ? ROUTINES.setAgain : ROUTINES.change}
+              </Button>
+            ) : null}
+          </div>
         </div>
         {item.task === '' ? (
           <p className={styles.text}>{item.kind === 'reminder' ? ROUTINES.reminds(item.title) : capital(item.when)}</p>
@@ -180,6 +214,15 @@ export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
         </dl>
       </section>
 
+      {answers.length > 0 ? (
+        <section className={styles.section} aria-labelledby={`${id}-answers`}>
+          <h4 id={`${id}-answers`} className={styles.sectionTitle}>
+            {ROUTINES.answers}
+          </h4>
+          <Answers answers={answers} now={now} />
+        </section>
+      ) : null}
+
       <section className={styles.section} aria-labelledby={`${id}-runs`}>
         <h4 id={`${id}-runs`} className={styles.sectionTitle}>
           {ROUTINES.runs}
@@ -191,7 +234,9 @@ export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
             ))}
           </ol>
         ) : null}
-        {runs === undefined ? (
+        {props.runsProblem !== undefined && props.runsProblem !== null ? (
+          props.runsProblem
+        ) : runs === undefined ? (
           <div className={styles.runsLoading} role="status" aria-label={ROUTINES.runsLoading}>
             <Placeholder width="62%" />
             <Placeholder width="48%" />

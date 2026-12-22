@@ -235,6 +235,7 @@ export const CHAT = {
       textTooLongWork: '{name} is too long to attach. Put its path in your message and the agent reads it.',
       /** A file that is no text, PDF or picture goes by its path, so it is refused only when there is none to send. */
       fileChat: 'Chat cannot read {name}.',
+      filePersonal: 'Personal cannot read {name}. It takes pictures, PDF and text files.',
       fileNoPath: '{name} is not saved on this disk. Save it and add it again.',
       fileRemote:
         '{name} is on this device, and the agent runs on another one. Copy it there and put its path in your message.',
@@ -1383,6 +1384,7 @@ export const CHAT = {
     'never-loop': 'A never-allowed command was tried again and again. The answer stopped.',
     'refused-chat': 'Chat could not be started safely.',
     'refused-work': 'Work could not be started safely.',
+    'refused-personal': 'Personal could not be started safely.',
     /** The guard refused the conversation's model: no agent update helps. */
     'model-unavailable': 'That model is not available.',
     ended: 'Ended: {stopReason}',
@@ -1444,6 +1446,7 @@ export const CHAT = {
     'agent-slow': ['The agent did not answer in time.', 'Try again'],
     'profile-mismatch-chat': ['Chat could not be started safely.', 'Update the agent'],
     'profile-mismatch-work': ['Work could not be started safely.', 'Update the agent'],
+    'profile-mismatch-personal': ['Personal could not be started safely.', 'Update the agent'],
     'model-unavailable': ['That model is not available.', 'Pick another'],
     'model-load-failed': ['{model} did not load.', 'Try again'],
     'cwd-invalid': [

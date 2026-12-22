@@ -48,10 +48,13 @@ export const ROUTINES = {
     limit: 'Waits for tomorrow, today is full',
   } satisfies Record<RoutineWait, string>,
   waitsTurn: 'Waits for its turn',
+  proposal: 'Change suggested',
+  proposalShort: 'Change',
   noRuns: 'No runs yet',
   lastRun: (time: string) => `Last run ${time}`,
   noLooks: 'Not looked yet',
   lastLook: (time: string) => `Looked ${time}`,
+  looksToday: (count: number) => (count === 1 ? '1 look today' : `${count} looks today`),
 
   switchName: (title: string) => `${title} is on`,
   run: 'Run now',
@@ -62,6 +65,16 @@ export const ROUTINES = {
   change: 'Change',
   changeName: (title: string) => `Change ${title}`,
   remove: 'Delete',
+  pause: 'Pause',
+  pauseName: (title: string) => `Pause ${title}`,
+  pauseChoice: {
+    hour: 'For an hour',
+    evening: 'Until this evening',
+    tomorrow: 'Until tomorrow',
+    open: 'Until I turn it on',
+  },
+  again: 'Turn on again',
+  setAgain: 'Set again',
 
   results: {
     told: 'Told you',
@@ -102,6 +115,7 @@ export const ROUTINES = {
     tells: 'Tells you',
     goes: 'Goes to',
     night: 'At night',
+    looked: 'Last look',
     changed: 'Last change',
     stops: 'Stops',
   },
@@ -130,6 +144,7 @@ export const ROUTINES = {
   runsLoading: 'Loading the last runs',
   runsMore: (count: number) => (count === 1 ? 'Show 1 more run' : `Show ${count} more runs`),
   runsLess: 'Show fewer runs',
+  answers: 'Your answers',
   causes: { late: 'late', change: 'after a change', person: 'started by you' },
   runOpen: 'What it did',
   runOpenName: (time: string) => `What it did, ${time}`,
@@ -183,6 +198,34 @@ export function pastText(at: number, now: number): string {
 
 export function capital(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** Words that have a capital letter only at the start of a sentence. A name keeps its own. */
+const STARTS = new Set([
+  'a',
+  'all',
+  'an',
+  'any',
+  'at',
+  'each',
+  'it',
+  'more',
+  'new',
+  'no',
+  'one',
+  'only',
+  'something',
+  'the',
+  'there',
+  'they',
+]);
+
+/** A whole sentence as the rest of another one: "There is a new article." reads "there is a new article". */
+export function clause(text: string): string {
+  const end = text.endsWith('.') && !text.endsWith('..') ? text.length - 1 : text.length;
+  const space = text.indexOf(' ');
+  const first = text.slice(0, space === -1 ? end : space).toLowerCase();
+  return STARTS.has(first) ? text.charAt(0).toLowerCase() + text.slice(1, end) : text.slice(0, end);
 }
 
 /** The address, words or folder a monitor looks at. */
@@ -314,7 +357,7 @@ export const ROUTINE_FORM = {
   andTells: 'and tells me',
   tellAlways: 'each time',
   tellChange: 'at each change',
-  tellIf: (words: string) => `when ${words}`,
+  tellIf: (words: string) => `when ${clause(words)}`,
   tellChoice: 'Only when',
   tellField: 'Tell me when',
   tellPlaceholder: 'the price is under 300 euros',
@@ -333,7 +376,7 @@ export const ROUTINE_FORM = {
   stops: 'When it stops',
   itStops: 'It stops',
   stopNever: 'when I turn it off',
-  stopIf: (words: string) => `when ${words}`,
+  stopIf: (words: string) => `when ${clause(words)}`,
   stopChoice: 'By itself, when',
   stopField: 'Stop when',
   stopPlaceholder: 'the tickets are sold out',

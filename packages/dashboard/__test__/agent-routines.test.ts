@@ -41,7 +41,8 @@ import {
   planFor,
   retarget,
 } from '../ui/src/components/arc-x/agent-routines/routine-plan.js';
-import { nextText, pastText } from '../ui/src/components/arc-x/agent-routines/routine-words.js';
+import { wayBack } from '../ui/src/components/arc-x/agent-routines/routine-row.js';
+import { clause, nextText, pastText } from '../ui/src/components/arc-x/agent-routines/routine-words.js';
 import { mount, rerender, unmountAll } from './helpers/mount.js';
 import { accessibleName, allByRole, byLabel, byRole, waitFor } from './render.js';
 
@@ -256,6 +257,50 @@ describe('AgentRoutines', () => {
     expect(document.activeElement).toBe(nameOf(view, 'c'));
     await waitFor(() => rowOf(view, 'b') === null);
     expect(document.activeElement).toBe(nameOf(view, 'c'));
+  });
+
+  it('pauses for a time from its menu, and offers that only while it is on', async () => {
+    const onPause = vi.fn();
+    const item = job();
+    const view = mount(list({ items: [item], onPause }));
+    click(byRole(view, 'button', ROUTINES.more(item.title)));
+    await waitFor(() => byRole(document.body, 'menuitem', ROUTINES.pause) !== null);
+    click(byRole(document.body, 'menuitem', ROUTINES.pause));
+    await waitFor(() => byRole(document.body, 'menuitem', ROUTINES.pauseChoice.tomorrow) !== null);
+    click(byRole(document.body, 'menuitem', ROUTINES.pauseChoice.tomorrow));
+    expect(onPause).toHaveBeenCalledExactlyOnceWith(item, 'tomorrow');
+    unmountAll();
+    const other = mount(list({ items: [job({ state: 'paused' })], onPause, onEdit: () => {} }));
+    click(byRole(other, 'button', ROUTINES.more(item.title)));
+    await waitFor(() => allByRole(document.body, 'menuitem').length > 0);
+    expect(byRole(document.body, 'menuitem', ROUTINES.pause)).toBeNull();
+  });
+
+  it('turns one that ended on again, or asks for a new time when its one time has passed', () => {
+    const once = { type: 'once', at: NOW - 24 * HOUR } as const;
+    expect(wayBack(job({ state: 'ended' }))).toBe('on');
+    expect(wayBack(job({ state: 'ended', kind: 'reminder', plan: once }))).toBe('set');
+    expect(wayBack(job({ state: 'ended', kind: 'task', plan: once }))).toBeNull();
+    expect(wayBack(job({ state: 'paused' }))).toBeNull();
+    const onEdit = vi.fn();
+    const onToggle = vi.fn();
+    const items = [
+      job({ id: 'a', state: 'ended' }),
+      job({ id: 'b', kind: 'reminder', state: 'ended', plan: once, title: 'Train' }),
+    ];
+    const view = mount(list({ items, openId: 'a', onEdit, onToggle }));
+    click(byRole(view, 'button', ROUTINES.again));
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith(items[0], true);
+    rerender(list({ items, openId: 'b', onEdit, onToggle }));
+    click(byRole(view, 'button', ROUTINES.setAgain));
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith(items[1]);
+  });
+
+  it('is one card with a title of its own, where each row says its kind', () => {
+    const items = [job({ state: 'ended' }), job({ id: 'bins', kind: 'reminder', state: 'ended', title: 'Bins' })];
+    const view = mount(list({ items, title: 'Ended earlier' }));
+    expect(allByRole(view, 'region').map(accessibleName)).toEqual(['Ended earlier']);
+    expect(rowOf(view, 'bins').textContent).toContain(ROUTINES.one.reminder);
   });
 
   it('opens with its rules and its last runs, each with its reason', () => {
@@ -522,6 +567,34 @@ describe('RoutineForm', () => {
     type(field, 'call the school');
     press(field, 'Escape');
     expect(onCancel).toHaveBeenCalledOnce();
+  });
+
+  it('does not close on Escape over what was typed before', () => {
+    const onCancel = vi.fn();
+    const view = open({ ...emptyRoutineDraft('reminder', NOW), title: 'Call' }, { onCancel, isTyped: true });
+    press(byLabel(view, FORM.reminder)!, 'Escape');
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('asks for the gap of its template until something is written there', () => {
+    const onSubmit = vi.fn();
+    const task = 'Find three articles. The topic: ';
+    const first = { ...emptyRoutineDraft('routine', NOW), title: 'Reading', task };
+    const view = open(first, { onSubmit, gap: { task, asks: 'Write the topic first.' }, autoFocus: 'task' });
+    const field = byLabel(view, FORM.task) as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(field);
+    expect(field.selectionStart).toBe(task.length);
+    click(byRole(view, 'button', FORM.submit.routine));
+    expect(byRole(view, 'alert')!.textContent).toContain('Write the topic first.');
+    expect(onSubmit).not.toHaveBeenCalled();
+    type(field, `${task}bees`);
+    click(byRole(view, 'button', FORM.submit.routine));
+    expect(onSubmit.mock.calls[0]![0]).toMatchObject({ task: `${task}bees` });
+  });
+
+  it('reads a condition as a part of its sentence', () => {
+    expect(clause('There is a new paper.')).toBe('there is a new paper');
+    expect(clause('GPU prices fall')).toBe('GPU prices fall');
   });
 
   it('shows the next times, and a problem in their place', () => {

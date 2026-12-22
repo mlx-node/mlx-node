@@ -65,6 +65,15 @@ export interface RoutineRun {
   sessionId: string | null;
 }
 
+export interface RoutineAnswer {
+  question: string;
+  reply: string;
+  at: number;
+}
+
+/** How long a pause of one of them is. The host works out the time. Null: until the user turns it on. */
+export type RoutinePauseUntil = 'hour' | 'evening' | 'tomorrow' | null;
+
 export interface RoutineItem {
   id: string;
   kind: RoutineKind;
@@ -95,9 +104,14 @@ export interface RoutineItem {
   waiting: RoutineWait | null;
   /** A full sentence when it was paused for a fault or its last run failed. */
   problem: string | null;
-  /** Monitors: the last look and the last change. */
+  /** A change waits for the user's answer: the row says so. The page shows it in `notice`. */
+  proposal?: object | null;
+  /** Monitors: the last look, the last change, and how often it looked today. */
   checkedAt?: number | null;
   changedAt?: number | null;
+  looksToday?: number;
+  /** What the user answered to its questions, oldest first. The next run reads it. */
+  answers?: readonly RoutineAnswer[];
   /** The newest finished run. */
   last: RoutineRun | null;
   /** Oldest first. The row draws the last 14. */

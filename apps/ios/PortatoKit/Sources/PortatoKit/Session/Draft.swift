@@ -70,8 +70,12 @@ public final class Draft {
     if plan == nil { plan = sent.plan }
   }
 
-  /// The text of a message that came back, for example from a rewind.
-  public func giveBack(_ text: String) { giveBack(Sent(text: text, attachments: [], plan: nil)) }
+  /// The text of a message that came back, for example from a rewind. Nobody knows what of it was typed, so a long one
+  /// counts as pasted.
+  public func giveBack(_ text: String) {
+    let isLong = text.utf16.count > PastedParts.least
+    giveBack(Sent(text: text, attachments: [], plan: nil, pasted: isLong ? [text] : []))
+  }
 
   /// Takes the text and the files of another draft after its own. Files that do not fit stay there.
   public func takeOver(_ other: Draft) {

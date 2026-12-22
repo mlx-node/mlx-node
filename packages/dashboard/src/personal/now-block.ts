@@ -204,7 +204,9 @@ function toldLines(input: NowInput, addresses: string[]): string[] {
   const left = all.length - TOLD_MAX;
   const more = left > 0 ? [`${left} more: activity_read shows them.`] : [];
   const lines = all.slice(-TOLD_MAX).map((message) => messageLine(message, input, addresses));
-  return [`You told the user since their last message. ${OWN_WORDS}`, ...lines, ...more];
+  // Said once is enough, and the message above has it.
+  const head = `You told the user since their last message${answered === null ? `. ${OWN_WORDS}` : ':'}`;
+  return [head, ...lines, ...more];
 }
 
 /** `[m_81, monitor "GPU prices", 14:20] The card is back at list price. source: https://shop.example/5090` */
@@ -242,6 +244,7 @@ function aboutLines(about: About, clock: Clock, addresses: string[]): string[] {
 
 function jobOfMessage(job: AboutJob): string {
   const name = `${job.kind} ${job.id}, "${oneLine(job.title, 80)}"`;
+  if (job.kind === 'reminder') return `It came from the ${name}. For another time set a new reminder.`;
   if (job.state !== 'ended') return `It came from the ${name}. The app keeps the user's answer for its next run.`;
   return `It came from the ${name}, which has ended. If the answer needs more work, start a new task.`;
 }

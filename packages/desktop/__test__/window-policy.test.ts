@@ -1310,7 +1310,7 @@ describe('the preload contract', () => {
       `type === PICK_FOLDER_MESSAGE && isRequestId(message.requestId) && isFolderPurpose(message.purpose)`,
     );
     expect(source).toContain(
-      `return value === 'work' || value === 'model' || value === 'attach' || value === 'skill';`,
+      `return value === 'work' || value === 'model' || value === 'attach' || value === 'skill' || value === 'watch';`,
     );
     expect(source).toContain(`window.postMessage({ type: FOLDER_PICKED_MESSAGE, requestId, path: folder }, '*')`);
   });
@@ -1773,6 +1773,16 @@ describe('the folder dialog', () => {
     expect(t.sent.at(-1)).toEqual({
       channel: CONTROL_PANEL_FOLDER_CHANNEL,
       args: ['req-4', '/Users/me/skills/my-skill'],
+    });
+
+    t.pick({ sender: t.contents }, 'req-5', 'watch');
+    expect(t.calls.at(-1)).toEqual({ win: t.win, options: FOLDER_DIALOG_OPTIONS.watch });
+    expect(FOLDER_DIALOG_OPTIONS.watch.properties).toEqual(['openDirectory']);
+    t.answer({ canceled: false, filePaths: ['/Users/me/Documents/Invoices'] });
+    await settle();
+    expect(t.sent.at(-1)).toEqual({
+      channel: CONTROL_PANEL_FOLDER_CHANNEL,
+      args: ['req-5', '/Users/me/Documents/Invoices'],
     });
   });
 

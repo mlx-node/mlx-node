@@ -299,7 +299,7 @@ import Testing
     }
     // Each record of the thread is in the lists, so that its row has words and buttons.
     #expect(calls.count == 3 && calls.allSatisfy(\.hasRecord))
-    #expect(ready.thread.newestProposals == ["j_papers": "p3"] && ready.job("j_papers")?.isProposed == true)
+    #expect(PersonalCall.newest(calls) == ["j_papers": "p3"] && ready.job("j_papers")?.isProposed == true)
     try await eventually("the change") { @MainActor in ready.changes[5]?.isUndone == false }
     #expect(ready.needs == 2 && ready.hasNews)
   }

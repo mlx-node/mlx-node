@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     notifications.begin()
     notifications.portato = { [weak self] in self?.made }
     UploadFile.removeOldCopies()
+    PersonalExport.remove()
     return true
   }
 

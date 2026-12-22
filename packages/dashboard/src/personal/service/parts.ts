@@ -1,7 +1,7 @@
 /** The parts of the thread as the page and the phone draw them, and the search in them. */
 
-import { ApiError } from '../../api/errors.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
+import { ApiError } from '../../api/errors.js';
 import type { PersonalApi, PersonalStore, SaidRow, SessionRow } from '../ports.js';
 import type { ThreadPart, ThreadPartBody } from '../types.js';
 import type { PersonalCore } from './core.js';
@@ -95,16 +95,21 @@ function placeOf(
 export function aboutOf(said: readonly SaidRow[], entries: readonly TranscriptEntry[]): Record<string, string> {
   const sent = entries.filter(isOfPerson);
   const about: Record<string, string> = {};
-  const used = new Set<SaidRow>();
-  for (const [place, { ts }] of sent.entries()) {
-    const row = ts === 0 ? said[place] : said.findLast(({ at }) => at <= ts + SKEW_MS);
-    if (row === undefined || used.has(row)) continue;
-    used.add(row);
+  const used = new Set<number>();
+  // From the newest on, so two messages close together keep their order.
+  let end = said.length;
+  for (let place = sent.length - 1; place >= 0; place--) {
+    const { ts } = sent[place]!;
+    const index = ts === 0 ? place : said.findLastIndex(({ at }, i) => i < end && at <= ts + SKEW_MS);
+    const row = said[index];
+    if (row === undefined) continue;
+    end = index;
+    used.add(index);
     if (row.about !== null) about[place] = row.about;
   }
   // The newest message may not be in the files yet.
   for (const [place, row] of said.entries()) {
-    if (place >= sent.length && row.about !== null && !used.has(row)) about[place] = row.about;
+    if (place >= sent.length && row.about !== null && !used.has(place)) about[place] = row.about;
   }
   return about;
 }

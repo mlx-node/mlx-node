@@ -145,6 +145,7 @@ describe('outcomes', () => {
       text: CHAT.outcomes['refused-work'],
       action: 'update-agent',
     });
+    expect(liveOutcome('refused', 'personal')?.text).toBe('Personal could not be started safely.');
   });
 
   it('stored ends: end_turn is quiet, an error becomes a danger detail', () => {

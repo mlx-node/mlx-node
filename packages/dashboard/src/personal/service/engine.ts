@@ -81,21 +81,37 @@ export class EngineDesk {
     this.asker.yieldToUser();
   }
 
-  /** The user sends a message: a run makes room when the engine has no place for both. */
+  /** The user sends a message: a run gives way when the engine has no place for both. */
   sends(): void {
     this.typing();
-    void this.makeRoom();
+    this.makeRoom();
   }
 
-  private async makeRoom(): Promise<void> {
-    const { room, deps } = this.core;
+  /**
+   * An answer for the user starts, in the thread or on one of `models`. A model that is not in memory has no place yet,
+   * so it counts as one answer at a time.
+   */
+  makeRoom(models: ReadonlyArray<string | null> = [this.core.modelId()]): void {
+    const { room } = this.core;
     if (room === null || room.runner.running() === null) return;
-    const wanted = this.core.modelId();
-    const lanes = await deps.engine.state().then(
-      ({ answers }) => answers.find((row) => row.modelId === wanted)?.maxConcurrent ?? 1,
+    void this.lanes(models).then((lanes) => {
+      if (lanes <= 1 && this.core.room === room) room.runner.giveWay();
+    });
+  }
+
+  /** The user works in another part of the app. No `models`: their work needs all of the engine. */
+  userWorks(models: readonly string[]): void {
+    this.typing();
+    this.makeRoom(models);
+  }
+
+  /** How many answers of these models run at once: the lowest number counts. */
+  private lanes(models: ReadonlyArray<string | null>): Promise<number> {
+    if (models.length === 0) return Promise.resolve(1);
+    return this.core.deps.engine.state().then(
+      ({ answers }) => Math.min(...models.map((id) => answers.find((row) => row.modelId === id)?.maxConcurrent ?? 1)),
       () => 1,
     );
-    if (lanes <= 1 && this.core.room === room) room.runner.giveWay();
   }
 
   /** What MAIN said last. The answer: the computer woke up, or got power again. */

@@ -109,6 +109,8 @@ export interface ActivityFeedProps {
   counts?: Partial<Record<FeedFilter, number>>;
   /** The first page of this filter is on its way. */
   loading?: boolean;
+  /** The list did not load: over the entries from before, or in the place of an empty list. */
+  problem?: ReactNode;
   /** There are older entries: shows "Show earlier". */
   hasMore?: boolean;
   onMore?: () => void;
@@ -119,6 +121,8 @@ export interface ActivityFeedProps {
   onUndoBatch?: (batch: string) => Promise<unknown>;
   /** What a run did, step by step. Called when "What it did" opens the first time. */
   renderSteps?: (run: FeedRun) => ReactNode;
+  /** The page shows what a run did in a place of its own: "What it did" is a button then. */
+  onOpenSteps?: (run: FeedRun) => void;
   onOpenMessage?: (messageId: string) => void;
   onOpenJob?: (jobId: string) => void;
   /** The day "Today" stands for, epoch ms. Default: the clock. */
@@ -190,6 +194,7 @@ const OPS: Record<FeedChange['op'], Sign> = {
 const INSTANT = { duration: 0 } as const;
 const NONE: ReadonlySet<string> = new Set();
 const SKELETON_ROWS = 5;
+const STEPS = 'What it did';
 
 function signOfRun(run: FeedRun): Sign {
   if (run.state === 'running') return RUNNING;
@@ -291,7 +296,7 @@ function NoteDiff({ before, after }: { before: string; after: string }): ReactEl
 }
 
 function RunDetail({ run, feed }: { run: FeedRun; feed: ActivityFeedProps }): ReactElement {
-  const { renderSteps, onOpenMessage, onOpenJob } = feed;
+  const { renderSteps, onOpenSteps, onOpenMessage, onOpenJob } = feed;
   const { messageId, jobId } = run;
   const took = run.startedAt !== null && run.endedAt !== null ? run.endedAt - run.startedAt : null;
   const facts: { name: string; value: string; title?: string }[] = [{ name: 'Why it ran', value: CAUSES[run.cause] }];
@@ -300,6 +305,7 @@ function RunDetail({ run, feed }: { run: FeedRun; feed: ActivityFeedProps }): Re
   if (run.tokens !== null) facts.push({ name: 'Tokens', value: formatCount(run.tokens) });
   const canOpenMessage = messageId !== null && onOpenMessage !== undefined;
   const canOpenJob = jobId !== null && onOpenJob !== undefined;
+  const canOpenSteps = run.sessionId !== null && onOpenSteps !== undefined;
   return (
     <>
       <dl className={styles.facts}>
@@ -312,8 +318,13 @@ function RunDetail({ run, feed }: { run: FeedRun; feed: ActivityFeedProps }): Re
       </dl>
       {run.sources.length > 0 ? <SourceCards sources={run.sources} /> : null}
       {renderSteps !== undefined && run.sessionId !== null ? <Steps run={run} render={renderSteps} /> : null}
-      {canOpenMessage || canOpenJob ? (
+      {canOpenMessage || canOpenJob || canOpenSteps ? (
         <div className={styles.links}>
+          {canOpenSteps ? (
+            <Button type="button" size="sm" variant="secondary" onClick={() => onOpenSteps(run)}>
+              {STEPS}
+            </Button>
+          ) : null}
           {canOpenMessage ? (
             <Button type="button" size="sm" variant="secondary" onClick={() => onOpenMessage(messageId)}>
               Show the message
@@ -338,7 +349,7 @@ function Steps({ run, render }: { run: FeedRun; render: (run: FeedRun) => ReactN
     if (next) setWasOpen(true);
   };
   return (
-    <Disclosure className={styles.steps} title="What it did" open={open} onOpenChange={change}>
+    <Disclosure className={styles.steps} title={STEPS} open={open} onOpenChange={change}>
       {wasOpen ? render(run) : null}
     </Disclosure>
   );
@@ -592,6 +603,8 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
 
   const ids = seen.filter === filter ? seen.ids : NONE;
   const { held, shown } = splitNew(items, ids);
+  // What the user did here, such as an Undo, waits with the rest but is no news.
+  const news = held.filter((item) => item.change?.by !== 'person').length;
   if (loading) {
     if (ids.size > 0 || seen.filter !== filter) setSeen({ filter, ids: NONE });
   } else if (seen.filter !== filter || shown.some((item) => !ids.has(item.id)))
@@ -608,7 +621,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
   const reveal = (): void => {
     setArrived(new Set(held.map((item) => item.id)));
     setSeen({ filter, ids: new Set(items.map((item) => item.id)) });
-    setSpoken(`${formatCountNoun(held.length, 'new entry', 'new entries')} shown`);
+    setSpoken(`${formatCountNoun(news, 'new entry', 'new entries')} shown`);
     focusId.current = held[0]?.id ?? null;
   };
 
@@ -636,6 +649,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
     onFilterChange('all');
   };
 
+  const hasProblem = props.problem !== undefined && props.problem !== null;
   const now = props.now ?? Date.now();
   const options = FILTERS.map(({ value, label }) => {
     const count = counts?.[value];
@@ -648,6 +662,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
 
   let list: ReactElement;
   if (loading) list = <Skeleton />;
+  else if (items.length === 0 && hasProblem) list = <div className={styles.empty}>{props.problem}</div>;
   else if (items.length === 0)
     list = (
       <div className={styles.empty}>
@@ -729,7 +744,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
           />
         </div>
         <AnimatePresence initial={false}>
-          {held.length > 0 && !loading ? (
+          {news > 0 && !loading ? (
             <motion.div
               key="new"
               className={styles.incoming}
@@ -743,7 +758,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
               <div className={styles.incomingInner}>
                 <button type="button" className={styles.pill} onClick={reveal}>
                   <ArrowUp size={14} strokeWidth={2} aria-hidden="true" />
-                  <SwapText text={`${formatCount(held.length)} new`} />
+                  <SwapText text={`${formatCount(news)} new`} />
                 </button>
               </div>
             </motion.div>
@@ -756,11 +771,12 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: motionX.reveal.duration, ease: motionX.reveal.ease }}
         >
+          {hasProblem && !loading && items.length > 0 ? <div className={styles.problem}>{props.problem}</div> : null}
           {list}
         </motion.div>
       </div>
       <p className={styles.srOnly} role="status">
-        {loading ? 'Loading' : held.length > 0 ? formatCountNoun(held.length, 'new entry', 'new entries') : spoken}
+        {loading ? 'Loading' : news > 0 ? formatCountNoun(news, 'new entry', 'new entries') : spoken}
       </p>
     </div>
   );

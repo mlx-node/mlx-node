@@ -121,6 +121,7 @@ struct LoadedPicture: View {
     .sheet(isPresented: $isOpen) {
       if let image { PictureView(image: image) }
     }
+    .covers(isOpen)
   }
 
   private var isTile: Bool { if case .tile = box { true } else { false } }

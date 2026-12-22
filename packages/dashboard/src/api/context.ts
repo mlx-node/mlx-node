@@ -84,6 +84,8 @@ export interface WorkerApiContext extends ApiPaths {
   agentSessions: AgentSessionsReader;
   /** The Chat agent home's sessions (`~/.mlx-node/chat/chat-agent`); every row is a Chat conversation. */
   chatSessions: AgentSessionsReader;
+  /** The sessions of Personal, its background runs too: in no list, and nothing of them is changed or exported here. */
+  personalSessions: AgentSessionsReader;
   /** A read-only view of `conversations.json`: the Work sessions the app created. The main thread writes it. */
   chatIndex: () => WorkIndex;
   /** `scratch-folders.json`: the folders Work without a folder made. Only their rows are marked. Read only here. */

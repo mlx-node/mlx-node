@@ -5,6 +5,7 @@
 
 import type { TranscriptEntry, TurnMetric } from '../../src/agent-sessions/types.js';
 import { ApiError } from '../../src/api/errors.js';
+import { attachmentView } from '../../src/chat/attachment-rule.js';
 import { Conversation, type HostView } from '../../src/chat/conversation.js';
 import { headLine } from '../../src/chat/personal/result-text.js';
 import type { PromptReply } from '../../src/chat/service.js';
@@ -80,12 +81,15 @@ export class FakeThread {
     this.conversation.seed(session.entries, session.turns, null, 4_200, true);
   }
 
-  private begin(why: 'first' | 'forgot'): string {
+  private begin(why: 'first' | 'full'): string {
     this.count += 1;
     const sessionId = `dev-personal-new-${this.count}`;
     const { store, sessions } = this.deps;
     const now = Date.now();
-    if (this.liveId !== null) store.endSession(this.liveId, now);
+    if (this.liveId !== null) {
+      sessions.set(this.liveId, this.body(this.liveId));
+      store.endSession(this.liveId, now);
+    }
     store.openSession({ sessionId, startedAt: now, why, closedFiles: [], noteIds: [], web: true });
     sessions.set(sessionId, { entries: [], turns: [], about: {} });
     this.show(sessionId);
@@ -132,13 +136,20 @@ export class FakeThread {
   }
 
   prompt(input: ThreadPrompt): { conversationId: string; reply: PromptReply } {
-    const conversationId = this.liveId ?? this.begin('first');
+    const isFresh = this.turn === null && input.text.toLowerCase().includes('fresh');
+    const conversationId = isFresh ? this.begin('full') : (this.liveId ?? this.begin('first'));
     if (this.turn !== null || this.queue.length > 0) {
       if (this.queue.length >= QUEUE_MAX) {
         throw ApiError.conflict('Five messages wait already. Wait until one was answered.', 'queue-full');
       }
       this.count += 1;
-      const row = { id: `q${this.count}`, text: input.text, files: [], queuedAt: Date.now(), editing: false };
+      const row = {
+        id: `q${this.count}`,
+        text: input.text,
+        files: input.attachments?.map(attachmentView) ?? [],
+        queuedAt: Date.now(),
+        editing: false,
+      };
       this.queue.push(row);
       this.queueMoved();
       return { conversationId, reply: { queued: row.id } };
@@ -162,7 +173,7 @@ export class FakeThread {
     const [kind, id] = input.about?.split(':') ?? [];
     if (kind === 'message' && id !== undefined) store.answerMessage(id, 'answered', now, { reply: input.text });
     this.deps.notSet(null);
-    conversation.userPrompt(input.text);
+    conversation.userPrompt(input.text, input.attachments?.map(attachmentView));
     this.turnTo({ turnId, phase: 'running', startedAt: now, wait: null });
     this.play(turnId, sessionId, scriptOf(input.text, about, this.deps, sessionId));
     return turnId;
@@ -171,7 +182,9 @@ export class FakeThread {
   private aboutWords(about: string | null): string | null {
     const [kind, id] = about?.split(':') ?? [];
     if (id === undefined) return null;
-    return (kind === 'job' ? this.deps.store.job(id) : this.deps.store.message(id))?.title ?? null;
+    if (kind === 'job') return this.deps.store.job(id)?.title ?? null;
+    const message = this.deps.store.message(id);
+    return message?.question ?? message?.title ?? null;
   }
 
   private turnTo(turn: TurnState): void {
@@ -323,6 +336,23 @@ function scriptOf(text: string, about: string | null, deps: ThreadDeps, sessionI
     };
   }
   if (has('fail')) return { steps: [], answer: '', fails: true };
+  const draft = has('rather') ? store.jobs().findLast((row) => row.state === 'draft') : undefined;
+  if (draft !== undefined && draft.kind !== 'reminder') {
+    const { id, kind } = draft;
+    return {
+      steps: [
+        {
+          tool: kind === 'monitor' ? 'monitor_draft' : 'routine_draft',
+          input: { id, task: text },
+          run: () => {
+            store.patchJob(id, { task: `${draft.task}\n${text}` });
+            return headLine({ kind: 'draft', job: kind, id });
+          },
+        },
+      ],
+      answer: 'I changed it. Turn it on when it looks right.',
+    };
+  }
   if (has('remind')) {
     const at = has('minute') ? now + MINUTE : momentAt(addDays(today, 1), '09:00', zone);
     const { time } = { time: localText(at, zone).slice(11) };

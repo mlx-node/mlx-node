@@ -64,11 +64,11 @@ export function isFolderRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 64;
 }
 
-/** What the folder is for: a Work folder, the model files Locate uses, a folder a Work message attaches, or a skill folder. */
-export type FolderPurpose = 'work' | 'model' | 'attach' | 'skill';
+/** What the folder is for: Work, the model files Locate uses, a folder a Work message attaches, a skill, or one Personal watches. */
+export type FolderPurpose = 'work' | 'model' | 'attach' | 'skill' | 'watch';
 
 export function isFolderPurpose(value: unknown): value is FolderPurpose {
-  return value === 'work' || value === 'model' || value === 'attach' || value === 'skill';
+  return value === 'work' || value === 'model' || value === 'attach' || value === 'skill' || value === 'watch';
 }
 
 /**
@@ -99,6 +99,12 @@ export const FOLDER_DIALOG_OPTIONS = {
     message: 'Choose a folder with a SKILL.md file, or a folder containing skills.',
     buttonLabel: 'Choose',
     properties: ['openDirectory', 'showHiddenFiles'],
+  },
+  watch: {
+    title: 'Choose a folder to watch',
+    message: 'Personal looks at the names, sizes and times of its files.',
+    buttonLabel: 'Choose',
+    properties: ['openDirectory'],
   },
 } as const;
 

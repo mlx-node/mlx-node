@@ -90,6 +90,7 @@ import {
   type ChatPromptSkills,
   GMAIL_SERVER_NAME,
   REJECT_ONCE_OPTION_ID,
+  skillBody,
 } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
@@ -176,7 +177,7 @@ import type { ProviderSource } from './providers/source.js';
 import { ConversationQueue, QUEUE_FULL_MESSAGE, type QueueRow, type ThreadExtras } from './queue.js';
 import { needleList, redactDeep, redactEntry, redactText } from './redact.js';
 import { answerEnd, planFiles, rewindCounts, targetOf } from './rewind-target.js';
-import { chatRouteError, folderNotMadeError, routeError, workGitError } from './route-errors.js';
+import { chatRouteError, folderNotMadeError, personalSessionError, routeError, workGitError } from './route-errors.js';
 import {
   type AgentActionInput,
   checkAttachments,
@@ -329,7 +330,6 @@ export function conversationContext(
 }
 
 const NO_CONVERSATION = 'No such conversation.';
-const PERSONAL_SESSION = 'This is a session of Personal.';
 /** The thread is one conversation to the user, so no session of it has a title of its own. */
 const PERSONAL_TITLE = 'Personal';
 const QUEUE_ROW_GONE = 'No such queued message.';
@@ -545,7 +545,7 @@ export interface ChatServiceOptions {
   loginsServer?: { command: string; script: string };
   /** How the agent starts `mlx_personal`. Default: the web server's command and the Personal server entry next to this file. */
   personalServer?: { command: string; script: string };
-  /** A session's detail from the agent home of Personal (`personalPaths`). Default: read in this process. */
+  /** A session's detail from the agent home of Personal (the database worker's reader). Default: read in this process. */
   readPersonalSession?: (id: string) => Promise<SessionDetailResponse | null>;
   skillsDir?: string;
   /** Runs `mlx agent update`; without it the install action reports `failed`. */
@@ -581,7 +581,7 @@ export interface ChatServiceOptions {
   now?: () => number;
   /** How earlier Control Panel lives ended (MAIN's ledger), carried in the host state. */
   appEnds?: Promise<readonly AppEnd[]>;
-  /** Called when a turn starts or ends. */
+  /** Called when a turn starts or ends, and when one goes on after its open request closed. */
   onBusyChange?: () => void;
   /** Hears what the person should know of each conversation, and which ones are on a screen. */
   notices?: NoticeTracker;
@@ -672,6 +672,8 @@ export class ChatService {
   private readonly personalReader: AgentSessionsReader;
   /** The rest of Personal; null until it is attached, and no session of Personal starts before that. */
   private personal: PersonalSide | null = null;
+  /** The live session, as Personal said it last. */
+  private threadId: string | null = null;
   /** The live conversation of Personal. */
   readonly threadHost: ThreadHost;
   /** The hidden background runs of Personal. */
@@ -690,7 +692,8 @@ export class ChatService {
   private startModel: string | null = null;
   /** {@link workSessionDir}'s finds, by session id. */
   private readonly workDirs = new Map<string, string>();
-  private readonly folderRules: WorkFolderRules;
+  /** The folder rule of Work; what else looks into a folder for the user keeps to it too. */
+  readonly folderRules: WorkFolderRules;
   /** The temp roots Auto covers beside the Work folder. */
   private readonly tempRoots: readonly AllowedRoot[];
   private indexChain: Promise<void> = Promise.resolve();
@@ -717,6 +720,7 @@ export class ChatService {
   private readonly planAsked = new Map<string, { turnId: string; moves: number }>();
   private readonly hostSinks = new Set<(event: ChatHostEvent) => void>();
   private readonly chatSkillOk: boolean;
+  private readonly webSkill: string | null;
   private install: ChatHostState['agent']['install'] = 'idle';
   private inferenceToken: string | null = null;
   private stateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -905,6 +909,7 @@ export class ChatService {
       chatSkills = undefined;
     }
     this.chatSkillOk = chatSkills !== undefined;
+    this.webSkill = chatSkills === undefined ? null : skillBody(chatSkills.web).trimEnd();
     this.chatReader = new AgentSessionsReader({
       agentHome: options.paths.chatAgent,
       origin: 'chat',
@@ -1134,6 +1139,13 @@ export class ChatService {
       for (const a of this.hosts[mode].active()) if (a.busy || a.background || a.tasks > 0) out.add(a.sessionId);
     }
     return [...out];
+  }
+
+  /** The models that answer the user in Chat and Work now. One that waits for the user's answer needs no engine. */
+  workingModels(): string[] {
+    const rows = LISTED_MODES.flatMap((mode) => this.hosts[mode].active());
+    const work = rows.filter((row) => (row.busy && !row.waiting) || row.background || row.op !== null);
+    return work.map((row) => this.conversations.get(row.sessionId)?.info.modelId ?? '');
   }
 
   /** {@link busyConversations} less the turns already stopping for another cause (a Stop, a cap): a close keeps it. */
@@ -4058,16 +4070,37 @@ export class ChatService {
 
   // ── Personal ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Once, when the rest of Personal is there. The live session is read, so its queue and its size are known. */
+  /** Once, when the rest of Personal is there. */
   attachPersonal(side: PersonalSide): void {
     this.personal = side;
-    const state = side.state();
-    this.personalChanged(state);
-    if (state.conversationId !== null) void this.resolve(state.conversationId).catch(() => {});
+    this.personalChanged(side.state());
   }
 
+  /** Another live session is read, so its queue and its size are known. */
   personalChanged(state: PersonalState): void {
+    const { conversationId } = state;
+    if (conversationId !== null && conversationId !== this.threadId) void this.resolve(conversationId).catch(() => {});
+    this.threadId = conversationId;
     this.emitHost({ type: 'personal', state });
+  }
+
+  /** The model a new chat starts on, as the last host state said; null before the first one. */
+  newChatModel(): string | null {
+    return this.startModel;
+  }
+
+  /**
+   * The web rules of Chat, as a session of Personal gets them; null while no provider is set up. The key of one can
+   * still wait in 1Password.
+   */
+  webRules(): string | null {
+    const { search, fetch } = this.providers.summary();
+    return search === null && fetch === null ? null : this.webSkill;
+  }
+
+  /** The keys and tokens that this process knows now: no text of the app shows one. */
+  knownSecrets(): string[] {
+    return needleList(this.needles());
   }
 
   private tellThread(tell: (events: ThreadEvents) => void): void {
@@ -4504,7 +4537,7 @@ export class ChatService {
   private async known(id: string): Promise<Conversation> {
     const conversation = await this.resolve(id);
     if (conversation?.info.mode === 'personal' || (conversation === null && this.personalSessionDir(id) !== null)) {
-      throw ApiError.conflict(PERSONAL_SESSION, 'personal-session');
+      throw personalSessionError();
     }
     if (conversation === null) throw ApiError.notFound(NO_CONVERSATION);
     return conversation;
@@ -5162,6 +5195,7 @@ export class ChatService {
         notices?.requestClosed(id, interactionId);
         this.watchPage();
         this.scheduleState();
+        this.busyChanged();
       },
       onMcpClosed: (id, closed) => this.mcpClosed(id, closed),
       onMcpDone: (id, server) => this.mcpClosed(id, { server, mode: 'url', outcome: 'completed' }),

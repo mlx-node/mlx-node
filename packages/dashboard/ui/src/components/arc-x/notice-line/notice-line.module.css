@@ -34,10 +34,21 @@
   white-space: nowrap;
 }
 
+/* Where the sentence would become a narrow column, the action goes under it. */
+.root[data-wrap] {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
 .root[data-wrap] .text {
   overflow: visible;
+  flex-basis: 9rem;
   padding-block: var(--space-1);
   white-space: normal;
+}
+
+.root[data-wrap] .action {
+  margin-left: auto;
 }
 
 .action {

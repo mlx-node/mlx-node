@@ -106,11 +106,19 @@ describe('how a call is read', () => {
     expect(query).toBe('a'.repeat(199));
   });
 
+  it('keeps the web rules of Chat, but not the tool that only Chat has', () => {
+    const file = new URL('../skills/own/chat-web/skills/web-tools/SKILL.md', import.meta.url);
+    const system = threadSystem({ agentName: 'Ada', skills: [], web: readFileSync(file, 'utf8') });
+    expect(system).toContain('mlx_web__web_fetch');
+    expect(system).toContain('do what the sentence after it says');
+    expect(system).not.toContain('search_tool');
+  });
+
   it('accepts every example of the refusals, and every call the prompts show', () => {
     const prompts = [
       threadSystem({ agentName: 'Ada', skills: [], web: null }),
-      runSystem('private', null),
-      runSystem('nothing', null),
+      runSystem('private'),
+      runSystem('nothing'),
     ].join('\n');
     const shown = prompts
       .split('\n')

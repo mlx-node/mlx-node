@@ -23,6 +23,7 @@ import {
   RotateCcw,
   Sparkles,
   Scale,
+  SlidersHorizontal,
   SquareTerminal,
   Sun,
   Type,
@@ -43,6 +44,7 @@ import { LICENSES } from '../lib/licenses-strings';
 import { parseModelDisplay } from '../lib/model-display';
 import { tildePath } from '../lib/paths';
 import { folderName } from '../lib/permission-text';
+import { SETTINGS_PERSONAL } from '../lib/personal/personal-settings-strings';
 import { PERSONAL } from '../lib/personal/personal-strings';
 import { isoMs, sessionTitle } from '../lib/sessions';
 import { SETTINGS } from '../lib/settings-strings';
@@ -176,6 +178,17 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     icon: glyph(Type),
     run: () => deps.navigate('/settings'),
   });
+  if (hasPersonal) {
+    goTo.push({
+      id: 'go:personal-settings',
+      label: SETTINGS_PERSONAL.goTo.label,
+      description: SETTINGS_PERSONAL.goTo.description,
+      group: 'Go to',
+      keywords: ['personal', ...SETTINGS_PERSONAL.goTo.keywords],
+      icon: glyph(SlidersHorizontal),
+      run: () => deps.navigate('/settings?section=personal'),
+    });
+  }
   goTo.push({
     id: 'go:notification-settings',
     label: SETTINGS.goToNotifications.label,
