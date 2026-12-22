@@ -210,9 +210,6 @@ public struct UiFlowLayout: Sendable, Equatable {
   public func trace(_ pick: Pick?) -> (links: [Double], names: [Double]) {
     var lit = (links: links.map { _ in 0.0 }, names: names.map { _ in 0.0 })
     guard let pick else { return lit }
-    func total(_ end: KeyPath<Link, Int>, _ i: Int) -> Double {
-      links.reduce(0) { $0 + ($1[keyPath: end] == i ? $1.value : 0) }
-    }
     func light(_ i: Int, _ value: Double) {
       lit.names[i] = max(lit.names[i], values[i] > 0 ? min(1, value / values[i]) : 0)
     }
@@ -242,8 +239,8 @@ public struct UiFlowLayout: Sendable, Equatable {
         sum += link.value * part
       }
       guard sum > 0 else { return }
-      let into = total(\.to, i)
-      share[i] = min(1, sum / (into > 0 ? into : total(\.from, i)))
+      // Of all of the name, not only of what comes in: more can go out than came in.
+      share[i] = min(1, sum / values[i])
       light(i, sum)
     }
     let order = columns.flatMap { $0 }

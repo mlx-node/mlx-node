@@ -230,8 +230,6 @@ export function traceFlow(
   const values = nodeValues(nodes.length, links);
   const lit = { links: links.map(() => 0), nodes: nodes.map(() => 0) };
   if (pick === null) return lit;
-  const total = (end: 'from' | 'to', i: number): number =>
-    links.reduce((sum, link) => sum + (link[end] === i ? link.value : 0), 0);
   const order = columnsOf(nodes).flat();
   const light = (i: number, value: number): void => {
     lit.nodes[i] = Math.max(lit.nodes[i], values[i] > 0 ? Math.min(1, value / values[i]) : 0);
@@ -259,7 +257,8 @@ export function traceFlow(
       sum += link.value * part;
     });
     if (sum === 0) return;
-    share[i] = Math.min(1, sum / (total('to', i) || total('from', i)));
+    // Of all of the name, not only of what comes in: more can go out than came in.
+    share[i] = Math.min(1, sum / values[i]);
     light(i, sum);
   };
   for (const i of order) walk(i, down, 'to', 'from');

@@ -222,18 +222,21 @@ export function RadarChart(props: RadarChartProps): ReactElement {
 
   const placeTip = (i: number, tipWidth: number, tipHeight: number): { left: number; top: number } => {
     const way = axisWay(i, count);
-    if (width < WIDE) {
-      return {
-        left: inside(center.x - way.x * radius * 0.55 - tipWidth / 2, tipWidth, width),
-        top: inside(center.y - way.y * radius * 0.55 - tipHeight / 2, tipHeight, box.height),
-      };
-    }
+    const acrossCenter = {
+      left: inside(center.x - way.x * radius * 0.55 - tipWidth / 2, tipWidth, width),
+      top: inside(center.y - way.y * radius * 0.55 - tipHeight / 2, tipHeight, box.height),
+    };
+    if (width < WIDE) return acrossCenter;
     const size = sizeOf(i);
     const near = labelPoint(i, count, radius);
     const top = center.y + labelTop(i, count, radius, size.height);
     const beside = top + size.height / 2 - tipHeight / 2;
     const right = center.x + near.x + (sides[i] === 'middle' ? size.width / 2 : size.width) + TIP_GAP * 2;
-    if (sides[i] === 'middle') return { left: right, top: inside(beside, tipHeight, box.height) };
+    if (sides[i] === 'middle') {
+      // The label stands in the middle: a tip that does not fit after it does not fit before it.
+      if (right + tipWidth > width) return acrossCenter;
+      return { left: right, top: inside(beside, tipHeight, box.height) };
+    }
     const fits = (y: number): boolean => y >= 0 && y + tipHeight <= box.height;
     const over = top - TIP_GAP - tipHeight;
     const under = top + size.height + TIP_GAP;

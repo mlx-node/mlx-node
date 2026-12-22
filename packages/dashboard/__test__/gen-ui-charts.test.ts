@@ -311,6 +311,16 @@ describe('flow', () => {
     expect(salary.nodes.map(round)).toEqual([1, 0, 0.8, 0.8, 0.8, 0.8, 0.8]);
   });
 
+  it('gives a picked name no more than it brought when more goes out than came in', () => {
+    const chain = nodes.slice(0, 3).map((node, column) => ({ ...node, column }));
+    const uneven = [
+      { ...links[0]!, from: 0, to: 1, value: 60 },
+      { ...links[1]!, from: 1, to: 2, value: 100 },
+    ];
+    expect(traceFlow(chain, uneven, { kind: 'node', index: 0 })).toEqual({ links: [1, 0.6], nodes: [1, 0.6, 0.6] });
+    expect(traceFlow(chain, uneven, { kind: 'node', index: 2 })).toEqual({ links: [1, 1], nodes: [1, 1, 1] });
+  });
+
   it('traces a picked ribbon both ways', () => {
     const freelance = traceFlow(nodes, links, { kind: 'link', index: 1 });
     expect(freelance.links.map(round)).toEqual([0, 1, 0.2, 0.2, 0.2, 0.2]);

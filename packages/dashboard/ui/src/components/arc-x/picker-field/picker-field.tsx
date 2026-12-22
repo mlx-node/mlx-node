@@ -107,6 +107,7 @@ export function PickerField(props: PickerFieldProps): ReactElement {
         <PopoverContent
           ref={panel}
           className={cn(styles.panel, props.panelClassName)}
+          inert={!open}
           aria-labelledby={labelId}
           onKeyDownCapture={onPanelKeyDown}
           onOpenAutoFocus={(event) => {

@@ -183,6 +183,8 @@ import Testing
     let flow = UiFlowLayout(names: [("a", 0), ("b", 1), ("c", 2), ("d", 3)], links: [(0, 1, 2), (1, 2, 5), (2, 3, 5)])
     let lit = flow.trace(.name(3))
     #expect(lit.links == [1, 1, 1] && lit.names == [1, 1, 1, 1])
+    let first = flow.trace(.name(0))
+    #expect(first.links.map(round) == [1, 0.4, 0.4] && first.names.map(round) == [1, 0.4, 0.4, 0.4])
   }
 
   @Test func theWaysOfANameStartWithTheLargest() {
