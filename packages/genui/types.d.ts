@@ -39,6 +39,8 @@ export interface UiFenceMeta {
   roots: string[];
   /** At most 20, then one `limit` error "N more errors". */
   errors: UiError[];
+  /** Once settled: the state names that an expression reads. A control of any other name changes nothing else. */
+  reads?: string[];
   /** Present once settled. */
   key?: string;
   /** Pass fences with an error: the pass text, for "Show source". */

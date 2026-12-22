@@ -125,6 +125,7 @@ impl FenceDoc {
                     head,
                     roots,
                     errors: self.tree.errors(body),
+                    reads: self.tree.reads(),
                     key: self.key.clone(),
                     source: None,
                 }
@@ -143,6 +144,7 @@ impl FenceDoc {
                     head,
                     roots,
                     errors,
+                    reads: self.tree.reads(),
                     key: self.key.clone(),
                     source,
                 }
@@ -575,6 +577,7 @@ impl EntryDoc {
                 status: "broken".into(),
                 roots: Vec::new(),
                 errors: Vec::new(),
+                reads: Vec::new(),
                 source: None,
                 ..m
             })

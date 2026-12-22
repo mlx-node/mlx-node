@@ -1968,6 +1968,12 @@
                 "1"
               ],
               "errors": [],
+              "reads": [
+                "income",
+                "rent",
+                "food",
+                "save"
+              ],
               "key": "1:0:ed5f441c28e58ea1"
             }
           }
@@ -2256,6 +2262,12 @@
               "1"
             ],
             "errors": [],
+            "reads": [
+              "income",
+              "rent",
+              "food",
+              "save"
+            ],
             "key": "1:0:ed5f441c28e58ea1"
           },
           "nodes": [

@@ -10,8 +10,10 @@ use crate::catalog::{
     self, AttrValue, Content, Context, MAX_TABLE_CELLS, PropError, Resolved, Tag,
 };
 use crate::expr;
+use crate::format::show_num;
 use crate::parse::{Attr, AttrVal, MAX_ERRORS, MAX_TEXT, Parser, SNode, Seg, blocks_pass};
 use crate::reconcile::{self, FenceOps};
+use crate::route::{MAX_STOPS, Visit, before_areas, position};
 use crate::state::{FenceState, ValScope};
 use crate::value::{cut_to, display_text, truthy};
 use crate::wire::{UiError, UiLive, UiNode, UiOp};
@@ -204,6 +206,11 @@ impl TreeDoc {
         }
         out.truncate(core);
         cut_to(&mut out, MAX_TEXT);
+        if self.parser.stop_of(n).is_some()
+            && let Some(rest) = before_areas(&out)
+        {
+            out.truncate(rest.trim_end().len());
+        }
         out
     }
 
@@ -252,6 +259,50 @@ impl TreeDoc {
         (0..columns).map(|c| numbers[c] && !others[c]).collect()
     }
 
+    /// The areas that a model wrote into the stops of a `Route`.
+    fn areas_in_stops(&self, route: &SNode, scope: &ValScope<'_>) -> Vec<Value> {
+        let kids = route.holder.kids.iter().take(MAX_STOPS);
+        let stops = kids.map(|&k| &self.parser.nodes[k as usize]);
+        let drawn = stops.filter(|stop| {
+            let when = self.quiet_attr(stop, "when", scope);
+            when.is_none_or(|when| truthy(&when))
+        });
+        drawn
+            .flat_map(|stop| &stop.attrs)
+            .filter(|a| &*a.name == "areas")
+            .map(|a| match &a.val {
+                AttrVal::Const(v) => v.clone(),
+                AttrVal::Expr(e) => expr::eval(e, scope).0,
+            })
+            .collect()
+    }
+
+    /// The stops of a `Route` that draw.
+    fn visits(&self, route: &SNode, scope: &ValScope<'_>) -> Vec<Visit> {
+        let kids = route.holder.kids.iter().take(MAX_STOPS);
+        kids.filter_map(|&k| {
+            let stop = &self.parser.nodes[k as usize];
+            let read = |name: &str| self.quiet_attr(stop, name, scope);
+            if read("when").is_some_and(|when| !truthy(&when)) {
+                return None;
+            }
+            let name = ["name", "title", "label"].iter().find_map(|name| {
+                let words = match read(name)?.as_ref() {
+                    Value::String(s) => catalog::plain(s.clone()),
+                    Value::Number(n) => show_num(n.as_f64().unwrap_or(0.0)),
+                    _ => return None,
+                };
+                (!words.trim().is_empty()).then_some(words)
+            })?;
+            Some(Visit {
+                id: stop.id.clone(),
+                name,
+                at: read("at").and_then(|at| position(&at)),
+            })
+        })
+        .collect()
+    }
+
     /// The node as clients draw it, the errors found on the way, and for a Row what its cells give the Table.
     fn resolve(&self, i: usize) -> (UiNode, Vec<PropError>, Option<RowKinds>) {
         let p = &self.parser;
@@ -287,7 +338,11 @@ impl TreeDoc {
         } else {
             n.tag
         };
-        let text = (tag.content() == Content::Inline).then(|| self.text_of(n, &scope, &mut errors));
+        let text = match tag.content() {
+            Content::Inline | Content::Story => Some(self.text_of(n, &scope, &mut errors)),
+            Content::Raw => Some(n.raw.clone()),
+            _ => None,
+        };
         let mut ctx = Context::default();
         let mut kinds = None;
         match tag {
@@ -335,8 +390,23 @@ impl TreeDoc {
                     kinds = Some((columns, Box::default()));
                 }
             }
-            Tag::KeyValue | Tag::Steps | Tag::Tabs | Tag::Choice | Tag::Rings | Tag::Timeline => {
-                ctx.items = n.holder.kids.len()
+            Tag::KeyValue
+            | Tag::Steps
+            | Tag::Tabs
+            | Tag::Choice
+            | Tag::Rings
+            | Tag::Timeline
+            | Tag::Forecast
+            | Tag::CodeSteps => ctx.items = n.holder.kids.len(),
+            Tag::Route => {
+                ctx.items = n.holder.kids.len();
+                ctx.visits = self.visits(n, &scope);
+                ctx.areas = self.areas_in_stops(n, &scope);
+            }
+            Tag::CodeStep => {
+                ctx.first = n.parent.is_some_and(|parent| {
+                    p.nodes[parent as usize].holder.kids.first() == Some(&(i as u32))
+                });
             }
             _ => {}
         }
@@ -359,13 +429,14 @@ impl TreeDoc {
                     tag: tag.name().to_string(),
                     props: Map::new(),
                     kids: None,
-                    text: text.map(|_| String::new()),
+                    text: text.filter(|_| tag.has_text()).map(|_| String::new()),
                     hidden: true,
                 };
                 return (node, errors, None);
             }
         }
-        ctx.live_text = n.segs.iter().any(|seg| matches!(seg, Seg::Expr(..)))
+        ctx.live_text = n.implicit
+            || n.segs.iter().any(|seg| matches!(seg, Seg::Expr(..)))
             || ["text", "label"]
                 .iter()
                 .any(|name| matches!(n.attr(name).map(|a| &a.val), Some(AttrVal::Expr(_))));
@@ -383,7 +454,10 @@ impl TreeDoc {
                 id: n.id.clone(),
                 tag: tag.name().to_string(),
                 props,
-                kids: tag.has_kids().then(|| self.kid_ids(n)),
+                kids: tag
+                    .has_kids()
+                    .then(|| self.kid_ids(n))
+                    .filter(|kids| tag.content() != Content::Story || !kids.is_empty()),
                 text,
                 hidden,
             },
@@ -433,7 +507,7 @@ impl TreeDoc {
         for i in first..count {
             let n = &self.parser.nodes[i];
             if mark[i]
-                && n.tag == Tag::Row
+                && matches!(n.tag, Tag::Row | Tag::Stop)
                 && !n.orphan
                 && let Some(parent) = n.parent
             {
@@ -495,6 +569,16 @@ impl TreeDoc {
         if !gone.is_empty() {
             ops.dels.push(UiOp::Del { e, f, ids: gone });
         }
+    }
+
+    /// The state names that an expression reads, once the text ended.
+    pub fn reads(&self) -> Vec<String> {
+        let p = &self.parser;
+        let names = p.names.list.iter().enumerate();
+        names
+            .filter(|(i, _)| p.settled && p.reads & (1 << i) != 0)
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
     pub fn roots(&self) -> Vec<String> {

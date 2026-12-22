@@ -2,9 +2,11 @@
 
 use serde_json::{Map, Value};
 
+use crate::code;
 use crate::date::{parse_date, parse_time, print_time};
 use crate::diff::segments;
 use crate::format::{number_of, show_num, show_nums};
+use crate::route::{self, Visit};
 use crate::value::{MAX_STR, as_f64, cut_to, display_text, num, strict_eq, utf16_len};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +51,15 @@ pub enum Tag {
     Check,
     DateField,
     TimeField,
+    CodeSteps,
+    CodeStep,
+    Route,
+    Stop,
+    Cover,
+    MapLink,
+    Ticket,
+    Forecast,
+    Day,
 }
 
 /// What a tag holds between its start and end tags.
@@ -60,6 +71,10 @@ pub enum Content {
     List(Tag),
     /// The main text; elements inside are flattened into it.
     Inline,
+    /// The main text, and parts after it. Text tags are flattened into the text.
+    Story,
+    /// The text up to the end tag as it stands, markup or not.
+    Raw,
     /// Nothing; content is dropped.
     Leaf,
 }
@@ -133,6 +148,112 @@ const KIND_WORDS: &Aliases = &[
     ("pipeline", "funnel"),
 ];
 
+const WAYS: [&str; 11] = [
+    "walk", "bike", "car", "taxi", "bus", "train", "metro", "tram", "cablecar", "ship", "flight",
+];
+const WAY_WORDS: &Aliases = &[
+    ("foot", "walk"),
+    ("on-foot", "walk"),
+    ("walking", "walk"),
+    ("hike", "walk"),
+    ("hiking", "walk"),
+    ("cycle", "bike"),
+    ("bicycle", "bike"),
+    ("drive", "car"),
+    ("driving", "car"),
+    ("cab", "taxi"),
+    ("coach", "bus"),
+    ("rail", "train"),
+    ("subway", "metro"),
+    ("underground", "metro"),
+    ("cable-car", "cablecar"),
+    ("ropeway", "cablecar"),
+    ("gondola", "cablecar"),
+    ("boat", "ship"),
+    ("ferry", "ship"),
+    ("cruise", "ship"),
+    ("plane", "flight"),
+    ("air", "flight"),
+    ("fly", "flight"),
+    // An answer in Chinese has these now and then.
+    ("步行", "walk"),
+    ("徒步", "walk"),
+    ("走路", "walk"),
+    ("自行车", "bike"),
+    ("骑行", "bike"),
+    ("自驾", "car"),
+    ("汽车", "car"),
+    ("出租车", "taxi"),
+    ("打车", "taxi"),
+    ("公交", "bus"),
+    ("巴士", "bus"),
+    ("大巴", "bus"),
+    ("火车", "train"),
+    ("电车", "train"),
+    ("新干线", "train"),
+    ("高铁", "train"),
+    ("地铁", "metro"),
+    ("有轨电车", "tram"),
+    ("缆车", "cablecar"),
+    ("船", "ship"),
+    ("渡轮", "ship"),
+    ("游船", "ship"),
+    ("海贼船", "ship"),
+    ("飞机", "flight"),
+];
+const TICKETS: [&str; 9] = [
+    "pass", "flight", "train", "bus", "ship", "car", "hotel", "event", "food",
+];
+const TICKET_WORDS: &Aliases = &[
+    ("plane", "flight"),
+    ("rail", "train"),
+    ("ferry", "ship"),
+    ("boat", "ship"),
+    ("rental", "car"),
+    ("taxi", "car"),
+    ("stay", "hotel"),
+    ("museum", "event"),
+    ("concert", "event"),
+    ("show", "event"),
+    ("restaurant", "food"),
+    ("dinner", "food"),
+    ("ticket", "pass"),
+    ("other", "pass"),
+];
+const SKIES: [&str; 8] = [
+    "sun", "partly", "cloud", "fog", "rain", "storm", "snow", "wind",
+];
+const SKY_WORDS: &Aliases = &[
+    ("sunny", "sun"),
+    ("clear", "sun"),
+    ("partly-cloudy", "partly"),
+    ("partly-sunny", "partly"),
+    ("cloudy", "cloud"),
+    ("clouds", "cloud"),
+    ("overcast", "cloud"),
+    ("foggy", "fog"),
+    ("mist", "fog"),
+    ("haze", "fog"),
+    ("rainy", "rain"),
+    ("showers", "rain"),
+    ("drizzle", "rain"),
+    ("thunder", "storm"),
+    ("thunderstorm", "storm"),
+    ("snowy", "snow"),
+    ("sleet", "snow"),
+    ("windy", "wind"),
+];
+
+/// What a map app looks for.
+fn shorter(mut words: String) -> String {
+    let end = words
+        .char_indices()
+        .nth(120)
+        .map_or(words.len(), |(i, _)| i);
+    words.truncate(end);
+    words.trim().to_string()
+}
+
 fn plain_word(s: &str) -> String {
     s.trim().to_ascii_lowercase().replace(['_', ' '], "-")
 }
@@ -205,6 +326,15 @@ impl Tag {
             "Check" | "Checkbox" => Tag::Check,
             "DateField" | "DatePicker" => Tag::DateField,
             "TimeField" | "TimePicker" => Tag::TimeField,
+            "CodeSteps" | "CodeMagicMove" | "MagicMove" => Tag::CodeSteps,
+            "CodeStep" => Tag::CodeStep,
+            "Route" | "RouteMap" | "Map" => Tag::Route,
+            "Stop" => Tag::Stop,
+            "Cover" | "Hero" | "Banner" => Tag::Cover,
+            "MapLink" | "OpenInMaps" => Tag::MapLink,
+            "Ticket" | "Voucher" | "BoardingPass" => Tag::Ticket,
+            "Forecast" | "Weather" => Tag::Forecast,
+            "Day" => Tag::Day,
             _ => return None,
         })
     }
@@ -251,14 +381,32 @@ impl Tag {
             Tag::Check => "Check",
             Tag::DateField => "DateField",
             Tag::TimeField => "TimeField",
+            Tag::CodeSteps => "CodeSteps",
+            Tag::CodeStep => "CodeStep",
+            Tag::Route => "Route",
+            Tag::Stop => "Stop",
+            Tag::Cover => "Cover",
+            Tag::MapLink => "MapLink",
+            Tag::Ticket => "Ticket",
+            Tag::Forecast => "Forecast",
+            Tag::Day => "Day",
         }
     }
 
     pub fn content(self) -> Content {
         match self {
-            Tag::Group | Tag::Card | Tag::Stack | Tag::Columns | Tag::Tab | Tag::Details => {
-                Content::Parts
-            }
+            Tag::Group
+            | Tag::Card
+            | Tag::Stack
+            | Tag::Columns
+            | Tag::Tab
+            | Tag::Details
+            | Tag::Stop
+            | Tag::Cover => Content::Parts,
+            Tag::Route => Content::List(Tag::Stop),
+            Tag::Ticket => Content::List(Tag::Item),
+            Tag::Forecast => Content::List(Tag::Day),
+            Tag::Event => Content::Story,
             Tag::KeyValue => Content::List(Tag::Item),
             Tag::Table => Content::List(Tag::Row),
             Tag::Steps => Content::List(Tag::Step),
@@ -266,13 +414,15 @@ impl Tag {
             Tag::Choice => Content::List(Tag::Option),
             Tag::Rings => Content::List(Tag::Ring),
             Tag::Timeline => Content::List(Tag::Event),
+            Tag::CodeSteps => Content::List(Tag::CodeStep),
+            Tag::CodeStep => Content::Raw,
             Tag::Heading
             | Tag::Text
             | Tag::Item
             | Tag::Step
-            | Tag::Event
             | Tag::Callout
             | Tag::Badge
+            | Tag::MapLink
             | Tag::Option
             | Tag::Button => Content::Inline,
             Tag::Stat
@@ -292,7 +442,8 @@ impl Tag {
             | Tag::Rating
             | Tag::Check
             | Tag::DateField
-            | Tag::TimeField => Content::Leaf,
+            | Tag::TimeField
+            | Tag::Day => Content::Leaf,
         }
     }
 
@@ -306,6 +457,9 @@ impl Tag {
             Tag::Option => Some(Tag::Choice),
             Tag::Ring => Some(Tag::Rings),
             Tag::Event => Some(Tag::Timeline),
+            Tag::CodeStep => Some(Tag::CodeSteps),
+            Tag::Stop => Some(Tag::Route),
+            Tag::Day => Some(Tag::Forecast),
             _ => None,
         }
     }
@@ -315,6 +469,9 @@ impl Tag {
         match self {
             Tag::Ring => Some(4),
             Tag::Event => Some(50),
+            Tag::CodeStep => Some(12),
+            Tag::Stop => Some(route::MAX_STOPS),
+            Tag::Day => Some(14),
             _ => None,
         }
     }
@@ -343,14 +500,28 @@ impl Tag {
 
     /// Nodes with `kids` in what they send.
     pub fn has_kids(self) -> bool {
-        matches!(self.content(), Content::Parts | Content::List(_))
+        matches!(
+            self.content(),
+            Content::Parts | Content::List(_) | Content::Story
+        )
+    }
+
+    /// The text of the node is its main text.
+    pub fn has_text(self) -> bool {
+        matches!(self.content(), Content::Inline | Content::Story)
+    }
+
+    /// A tag that draws as a part inside a `Content::Story`.
+    pub fn stands_in_story(self) -> bool {
+        self.parent().is_none()
+            && !matches!(self, Tag::Group | Tag::Text | Tag::Heading | Tag::State)
     }
 
     fn fallback(self) -> Option<&'static str> {
         match self {
             Tag::Heading | Tag::Text | Tag::Callout | Tag::Badge => Some("text"),
             Tag::Item => Some("value"),
-            Tag::Option | Tag::Button => Some("label"),
+            Tag::Option | Tag::Button | Tag::MapLink => Some("label"),
             _ => None,
         }
     }
@@ -378,9 +549,15 @@ pub struct Context {
     pub columns: Option<usize>,
     /// A `Table`: per column, whether every non-null cell of its rows is a number (and one is).
     pub numeric: Vec<bool>,
+    /// A `Route`: its stops that draw.
+    pub visits: Vec<Visit>,
+    /// A `Route`: the areas that stand in its stops.
+    pub areas: Vec<Value>,
+    /// The first child of its parent.
+    pub first: bool,
     /// The count of child nodes of the list tag (`Item` in `KeyValue`, …).
     pub items: usize,
-    /// An inline tag whose text has an expression in it: with no text now, the part is blank, not broken.
+    /// Stray text, and an inline tag whose text has an expression in it: with no text now, the part is blank, not broken.
     pub live_text: bool,
 }
 
@@ -445,6 +622,13 @@ impl<'a> Reader<'a, '_> {
     /// A text prop that shows as plain words.
     fn words(&mut self, name: &str) -> Option<String> {
         self.string(name).map(plain)
+    }
+
+    /// The first of these text props that says something.
+    fn first(&mut self, names: &[&str]) -> Option<String> {
+        names
+            .iter()
+            .find_map(|name| self.words(name).filter(|w| !w.trim().is_empty()))
     }
 
     /// A number prop: a number, or a numeric string.
@@ -535,6 +719,44 @@ impl<'a> Reader<'a, '_> {
         self.choice("tone", &TONES, TONE_WORDS, default)
     }
 
+    /// As `choice`, but a word that is not known is left out with no error.
+    fn quiet_choice(
+        &mut self,
+        name: &str,
+        allowed: &[&'static str],
+        aliases: &Aliases,
+    ) -> Option<String> {
+        let word = plain_word(self.find(name)?.value.as_str()?);
+        let hit = allowed.iter().find(|x| **x == word).copied();
+        hit.or_else(|| aliases.iter().find(|(a, _)| *a == word).map(|(_, x)| *x))
+            .map(str::to_string)
+    }
+
+    /// How one gets there.
+    fn by(&mut self) -> Option<String> {
+        self.quiet_choice("by", &WAYS, WAY_WORDS)
+    }
+
+    /// `time`, and `end` after it: "09:00–11:00".
+    fn time_span(&mut self) -> Option<String> {
+        match (self.first(&["time"]), self.first(&["end"])) {
+            (Some(time), Some(end)) => Some(format!("{time}\u{2013}{end}")),
+            (time, end) => time.or(end),
+        }
+    }
+
+    /// A day of the calendar as "2027-03-05". Anything else is an error.
+    fn day(&mut self, name: &str) -> Option<String> {
+        let day = self.first(&[name])?;
+        if parse_date(day.trim()).is_some() {
+            return Some(day.trim().to_string());
+        }
+        let at = self.find(name)?.at;
+        let tag = self.tag.name();
+        self.bad(at, format!("{tag} {name} must be a date like 2027-03-05"));
+        None
+    }
+
     /// Given, but `null`: an expression that has no value now, such as a division by 0.
     fn is_null(&self, name: &str) -> bool {
         self.find(name).is_some_and(|a| a.value.is_null())
@@ -614,13 +836,15 @@ pub fn resolve(
     };
     let mut props = Map::new();
     let mut text = text.map(|t| {
-        if tag.marks() {
+        if tag.content() == Content::Raw {
+            t
+        } else if tag.marks() {
             images_to_alt(&t)
         } else {
             strip_marks(&t)
         }
     });
-    if tag.content() == Content::Inline && text.as_deref().is_none_or(str::is_empty) {
+    if tag.has_text() && text.as_deref().is_none_or(str::is_empty) {
         let given = tag.fallback().and_then(|prop| match r.find(prop)?.value {
             Value::Bool(b) if tag == Tag::Item => Some(if *b { "Yes" } else { "No" }.into()),
             _ => r.string(prop),
@@ -820,6 +1044,41 @@ pub fn resolve(
                 .collect();
             props.insert("segments".into(), Value::Array(segs));
         }
+        Tag::CodeSteps => {
+            let file = r.first(&["file", "filename"]);
+            let language = r
+                .first(&["language", "lang"])
+                .map(|l| plain_word(&l).trim_start_matches('.').to_string())
+                .filter(|l| !l.is_empty())
+                .or_else(|| code::language_of(file.as_deref()?));
+            put(&mut props, "language", language);
+            put(&mut props, "file", file);
+        }
+        Tag::CodeStep => {
+            let given = r.string("code").filter(|_| empty);
+            let raw = given.or_else(|| text.take()).unwrap_or_default();
+            let (code, cut) = code::within_limits(code::clean(&raw, closed));
+            if closed && code.is_empty() {
+                return r.required("code");
+            }
+            if cut && closed {
+                r.errors.push(PropError {
+                    at: r.at,
+                    code: "limit",
+                    message: "a CodeStep has more than 200 lines or 8 KiB; the rest is not drawn"
+                        .into(),
+                });
+            }
+            put(&mut props, "title", r.first(&["title"]));
+            put(&mut props, "note", r.first(&["note", "description"]));
+            put(&mut props, "file", r.first(&["file", "filename"]));
+            if !closed {
+                props.insert("partial".into(), Value::Bool(true));
+            }
+            // Only the first step is drawn before it ends.
+            let shown = closed || ctx.first;
+            put_str(&mut props, "code", if shown { &code } else { "" });
+        }
         Tag::Callout => {
             put_str(&mut props, "tone", r.tone("info"));
             let title = r.words("title");
@@ -868,7 +1127,8 @@ pub fn resolve(
                 return r.required("a title");
             };
             props.insert("title".into(), Value::String(title));
-            put(&mut props, "time", r.words("time"));
+            put(&mut props, "time", r.time_span());
+            put(&mut props, "by", r.by());
             put_str(&mut props, "tone", r.tone("neutral"));
         }
         Tag::Details => {
@@ -894,6 +1154,88 @@ pub fn resolve(
                 return r.required("a label");
             };
             props.insert("label".into(), Value::String(label));
+            put(&mut props, "date", r.day("date"));
+            if r.boolean("open", false) {
+                props.insert("open".into(), Value::Bool(true));
+            }
+        }
+        Tag::Route => {
+            put(&mut props, "title", r.words("title"));
+            let own = r.find("areas").or_else(|| r.find("area")).map(|a| a.value);
+            let areas: Vec<&Value> = own.into_iter().chain(&ctx.areas).collect();
+            route::draw(&ctx.visits, &areas, &mut props);
+        }
+        Tag::Stop => {
+            let Some(name) = r.first(&["name", "title", "label"]) else {
+                return r.required("a name");
+            };
+            if let Some(a) = r.find("at")
+                && !a.value.is_null()
+                && route::position(a.value).is_none()
+            {
+                r.bad(a.at, "Stop at must be [latitude, longitude]".into());
+            }
+            let find = r.first(&["place"]).unwrap_or_else(|| name.clone());
+            props.insert("name".into(), Value::String(name));
+            put(&mut props, "time", r.time_span());
+            put(&mut props, "by", r.by());
+            put(&mut props, "leg", r.first(&["leg"]));
+            put_str(&mut props, "tone", r.tone("neutral"));
+            put_str(&mut props, "find", &shorter(find));
+        }
+        Tag::Cover => {
+            let Some(title) = r.first(&["title"]) else {
+                return r.required("a title");
+            };
+            props.insert("title".into(), Value::String(title));
+            put(&mut props, "subtitle", r.first(&["subtitle"]));
+            put_str(&mut props, "tone", r.tone("neutral"));
+        }
+        Tag::MapLink => {
+            let Some(find) = r
+                .first(&["place", "query", "name"])
+                .or_else(|| text.take().filter(|t| !t.trim().is_empty()))
+            else {
+                return if closed {
+                    r.required("a place")
+                } else {
+                    Resolved::Blank
+                };
+            };
+            put_str(&mut props, "find", &shorter(find));
+        }
+        Tag::Ticket => {
+            let Some(title) = r.first(&["title", "name"]) else {
+                return r.required("a title");
+            };
+            let kind = r.choice("kind", &TICKETS, TICKET_WORDS, "pass");
+            put_str(&mut props, "kind", kind);
+            props.insert("title".into(), Value::String(title));
+            let code = r.first(&["code"]);
+            // A number is written as an amount, with a comma after each thousand. A booking code is no amount.
+            let is_number = matches!(r.find("code").map(|a| a.value), Some(Value::Number(_)));
+            let code = code.map(|c| if is_number { c.replace(',', "") } else { c });
+            put(&mut props, "code", code);
+            put(&mut props, "time", r.time_span());
+        }
+        Tag::Forecast => {
+            put(&mut props, "title", r.words("title"));
+            put(&mut props, "unit", r.unit());
+        }
+        Tag::Day => {
+            let Some(label) = r.first(&["label", "date"]) else {
+                return r.required("a label");
+            };
+            props.insert("label".into(), Value::String(label));
+            put(&mut props, "sky", r.quiet_choice("sky", &SKIES, SKY_WORDS));
+            for name in ["low", "high"] {
+                if let Some(x) = r.number(name) {
+                    props.insert(name.into(), num(x));
+                }
+            }
+            if let Some(x) = r.number("rain") {
+                props.insert("rain".into(), num(x.clamp(0.0, 100.0)));
+            }
         }
         Tag::Choice => {
             put(&mut props, "prompt", r.words("prompt"));
@@ -949,6 +1291,9 @@ pub fn resolve(
         Tag::Choice => Some("an Option"),
         Tag::Rings => Some("a Ring"),
         Tag::Timeline => Some("an Event"),
+        Tag::CodeSteps => Some("a CodeStep"),
+        Tag::Route => Some("a Stop"),
+        Tag::Forecast => Some("a Day"),
         _ => None,
     };
     if let Some(what) = needs
@@ -957,11 +1302,7 @@ pub fn resolve(
     {
         return r.required(what);
     }
-    let text = if tag.content() == Content::Inline {
-        text
-    } else {
-        None
-    };
+    let text = if tag.has_text() { text } else { None };
     Resolved::Node { props, text }
 }
 

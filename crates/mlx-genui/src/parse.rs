@@ -4,8 +4,10 @@
 use serde_json::Value;
 
 use crate::catalog::{Content, Tag};
+use crate::code;
 use crate::expr::{self, ErrCode, Expr, NoScope};
 use crate::lex::{self, Lexed, RawVal, StartTag, Tok};
+use crate::route::before_areas;
 use crate::value::{display_text, fmt_num, json_size};
 
 pub const MAX_BODY: usize = 64 * 1024;
@@ -75,6 +77,8 @@ pub struct SNode {
     pub ws: Ws,
     pub text_len: usize,
     pub text_cut: bool,
+    /// The raw text of a `Content::Raw` tag, up to `MAX_TEXT` bytes.
+    pub raw: String,
     pub holder: Holder,
     /// Bit set of the state names the node reads.
     pub names: u64,
@@ -138,12 +142,42 @@ enum Frame {
     Drop {
         name: Box<str>,
     },
+    /// Raw text of a tag that stands where it draws nothing.
+    Skip {
+        name: Box<str>,
+    },
 }
 
 impl Frame {
     fn name(&self) -> &str {
         match self {
-            Frame::Node { name, .. } | Frame::Flat { name } | Frame::Drop { name } => name,
+            Frame::Node { name, .. }
+            | Frame::Flat { name }
+            | Frame::Drop { name }
+            | Frame::Skip { name } => name,
+        }
+    }
+
+    /// The name of a tag whose text is raw.
+    fn raw_name(&self) -> Option<&str> {
+        match self {
+            Frame::Node {
+                name,
+                content: Content::Raw,
+                ..
+            }
+            | Frame::Skip { name } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The frame of a tag that makes no node.
+    fn without_node(self, tag: Option<&str>) -> Frame {
+        match tag.and_then(Tag::lookup).map(Tag::content) {
+            Some(Content::Raw) => Frame::Skip {
+                name: self.name().into(),
+            },
+            _ => self,
         }
     }
 }
@@ -157,6 +191,8 @@ enum Sink {
 enum Place {
     Flatten,
     Drop,
+    /// In a `Content::Story`: a part, or a text tag that is flattened.
+    Story(u32),
     List(u32, Tag),
     Parts(Option<u32>),
 }
@@ -173,6 +209,8 @@ pub struct Parser {
     /// An error past the kept ones would block a pass round (`blocks_pass`).
     pub blocking_over: bool,
     pub names: Names,
+    /// Bit set of the names that an expression reads.
+    pub reads: u64,
     /// Name bits declared or bound since the last `take_changes`.
     pub changed: u64,
     /// Nodes made or changed since the last `take_changes`.
@@ -260,6 +298,20 @@ impl Parser {
                 }
                 continue;
             }
+            if let Some(name) = self.stack.last().and_then(Frame::raw_name) {
+                let (end, next, closed) = match code::end_of(src, self.pos, eof, name) {
+                    code::End::Tag(at, next) => (at, next, true),
+                    code::End::Next(at) => (at, at, true),
+                    code::End::Open(at) => (at, at, false),
+                };
+                self.put_raw(&src[self.pos..end]);
+                self.pos = next;
+                if !closed {
+                    break;
+                }
+                self.pop();
+                continue;
+            }
             match lex::next(src, self.pos, eof, &mut self.closes) {
                 Lexed::Incomplete => break,
                 Lexed::Tok(tok, next) => {
@@ -320,6 +372,7 @@ impl Parser {
             }
             Tok::Ws(breaks) => self.put_ws(breaks),
             Tok::Expr { src, at } => match expr::parse(src) {
+                Ok(e) if self.is_areas(&e, at) => {}
                 Ok(e) if e.is_const() => {
                     let open = self.open_text();
                     if open.is_some_and(|i| self.nodes[i as usize].text_cut) {
@@ -381,12 +434,12 @@ impl Parser {
         for f in self.stack.iter().rev() {
             match f {
                 Frame::Flat { .. } => continue,
-                Frame::Drop { .. } => return Sink::Drop,
+                Frame::Drop { .. } | Frame::Skip { .. } => return Sink::Drop,
                 Frame::Node { idx, content, .. } => {
                     return match content {
-                        Content::Inline => Sink::Node(*idx),
+                        Content::Inline | Content::Story => Sink::Node(*idx),
                         Content::Parts => Sink::Run(Some(*idx)),
-                        Content::List(_) | Content::Leaf => Sink::Drop,
+                        Content::List(_) | Content::Raw | Content::Leaf => Sink::Drop,
                     };
                 }
             }
@@ -398,10 +451,11 @@ impl Parser {
         match self.stack.last() {
             None => Place::Parts(None),
             Some(Frame::Flat { .. }) => Place::Flatten,
-            Some(Frame::Drop { .. }) => Place::Drop,
+            Some(Frame::Drop { .. } | Frame::Skip { .. }) => Place::Drop,
             Some(Frame::Node { idx, content, .. }) => match content {
                 Content::Inline => Place::Flatten,
-                Content::Leaf => Place::Drop,
+                Content::Story => Place::Story(*idx),
+                Content::Raw | Content::Leaf => Place::Drop,
                 Content::List(child) => Place::List(*idx, *child),
                 Content::Parts => Place::Parts(Some(*idx)),
             },
@@ -485,6 +539,7 @@ impl Parser {
             ws: Ws::default(),
             text_len: 0,
             text_cut: false,
+            raw: String::new(),
             holder: Holder::default(),
             names: 0,
             closed: false,
@@ -563,8 +618,63 @@ impl Parser {
         }
     }
 
+    fn put_raw(&mut self, s: &str) {
+        let Some(&Frame::Node { idx, .. }) = self.stack.last() else {
+            return;
+        };
+        let n = &mut self.nodes[idx as usize];
+        if s.is_empty() || n.text_cut {
+            return;
+        }
+        let end = floor_boundary(s, MAX_TEXT - n.raw.len());
+        n.text_cut = end < s.len();
+        n.raw.push_str(&s[..end]);
+        self.mark(idx);
+    }
+
     fn put_lit(&mut self, s: &str, at: usize) {
         self.put_text(s, None, at);
+    }
+
+    /// The `Stop` that this text stands in.
+    pub fn stop_of(&self, text: &SNode) -> Option<u32> {
+        let parent = text.parent.filter(|_| text.implicit)?;
+        let stop = &self.nodes[parent as usize];
+        (stop.tag == Tag::Stop && !stop.orphan).then_some(parent)
+    }
+
+    /// `areas={…}` in the text of a `Stop` is an attribute of it, and with that of its `Route`.
+    fn is_areas(&mut self, e: &Expr, at: usize) -> bool {
+        let Sink::Run(parent) = self.sink() else {
+            return false;
+        };
+        let Some(run) = self.holder(parent).run else {
+            return false;
+        };
+        let text = &self.nodes[run as usize];
+        let Some(stop) = self.stop_of(text) else {
+            return false;
+        };
+        let Some(Seg::Lit(s)) = text.segs.last() else {
+            return false;
+        };
+        let Some(rest) = before_areas(s).map(str::len) else {
+            return false;
+        };
+        if let Some(Seg::Lit(s)) = self.nodes[run as usize].segs.last_mut() {
+            s.truncate(rest);
+        }
+        let bits = self.name_bits(e, at);
+        let n = &mut self.nodes[stop as usize];
+        n.names |= bits;
+        n.attrs.push(Attr {
+            name: "areas".into(),
+            val: AttrVal::Expr(e.clone()),
+            at: at as u32,
+        });
+        self.mark(run);
+        self.mark(stop);
+        true
     }
 
     fn put_expr(&mut self, e: Expr, at: usize) {
@@ -585,6 +695,7 @@ impl Parser {
                 None => {}
             }
         }
+        self.reads |= bits;
         bits
     }
 
@@ -603,7 +714,7 @@ impl Parser {
         for (at, message) in &t.errors {
             self.error(*at, "syntax", (*message).into());
         }
-        if t.name == Some("br") && matches!(self.place(), Place::Flatten) {
+        if t.name == Some("br") && matches!(self.place(), Place::Flatten | Place::Story(_)) {
             self.put_ws(2);
             return;
         }
@@ -619,18 +730,27 @@ impl Parser {
             return;
         }
         let name: Box<str> = t.name.unwrap_or("").into();
+        let part = t
+            .name
+            .and_then(Tag::lookup)
+            .filter(|tag| tag.stands_in_story());
         let parent = match self.place() {
-            Place::Flatten => {
+            Place::Story(idx) if part.is_some() => {
+                // Text after the part is a paragraph of its own.
+                self.put_ws(2);
+                part.map(|tag| (Some(idx), tag, false))
+            }
+            Place::Flatten | Place::Story(_) => {
                 self.declare_only(&t);
                 if !t.self_closing {
-                    self.stack.push(Frame::Flat { name });
+                    self.stack.push(Frame::Flat { name }.without_node(t.name));
                 }
                 return;
             }
             Place::Drop => {
                 self.declare_only(&t);
                 if !t.self_closing {
-                    self.stack.push(Frame::Drop { name });
+                    self.stack.push(Frame::Drop { name }.without_node(t.name));
                 }
                 return;
             }
@@ -638,7 +758,7 @@ impl Parser {
                 if t.name.and_then(Tag::lookup) != Some(child) {
                     self.declare_only(&t);
                     if !t.self_closing {
-                        self.stack.push(Frame::Drop { name });
+                        self.stack.push(Frame::Drop { name }.without_node(t.name));
                     }
                     return;
                 }
@@ -680,9 +800,9 @@ impl Parser {
             if !t.self_closing {
                 let in_parts = matches!(self.place(), Place::Parts(_));
                 self.stack.push(if in_parts {
-                    Frame::Flat { name }
+                    Frame::Flat { name }.without_node(t.name)
                 } else {
-                    Frame::Drop { name }
+                    Frame::Drop { name }.without_node(t.name)
                 });
             }
             return;
@@ -691,7 +811,7 @@ impl Parser {
             self.node_limit(t.at);
             self.declare_only(&t);
             if !t.self_closing {
-                self.stack.push(Frame::Drop { name });
+                self.stack.push(Frame::Drop { name }.without_node(t.name));
             }
             return;
         }
@@ -701,7 +821,7 @@ impl Parser {
             self.nodes[idx as usize].closed = true;
         } else {
             // Outside its parent the tag draws nothing, but what is in it does: `<Row>` around two `Stat`s.
-            let content = if orphan {
+            let content = if orphan && tag.content() != Content::Raw {
                 Content::Parts
             } else {
                 tag.content()
@@ -729,6 +849,11 @@ impl Parser {
                         Some(Ok(e)) if !e.is_const() => AttrVal::Expr(e),
                         _ => AttrVal::Const(Value::String(value.clone())),
                     }
+                }
+                RawVal::Expr { src, .. }
+                    if raw.name == "code" && code::of_template(src).is_some() =>
+                {
+                    AttrVal::Const(Value::String(code::of_template(src).unwrap_or_default()))
                 }
                 RawVal::Expr { src, at } => match expr::parse(src) {
                     // `bind={amount}` for `bind="amount"`.
@@ -868,6 +993,7 @@ impl Parser {
             ws: Ws::default(),
             text_len: 0,
             text_cut: false,
+            raw: String::new(),
             holder: Holder::default(),
             names: bits,
             closed: false,

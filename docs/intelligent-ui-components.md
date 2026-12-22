@@ -85,8 +85,14 @@ The motion values are the Arc presets. The phone uses springs with the same dura
 | `Flow`                                | Where an amount goes: names in columns, ribbons between them. [Flow](#flow)                                                                                                                                                                                                                      | `arc-x/chart-card` with a new part after the Arc Pro `sankey-flow`, without its moving grains             | The same layout in a `Canvas`, sideways scroll when it is wider than the card                                                                                                                        |
 | `Rings` + `Ring`                      | 1 to 4 goals as rings of small ticks. More than 100% draws a second lap. [Rings](#rings)                                                                                                                                                                                                         | A new part after the Arc Pro `activity-rings`: the dial and its list, no days                             | A `Canvas` dial with the list under it                                                                                                                                                               |
 | `Steps`                               | Ordered steps, with an optional current step                                                                                                                                                                                                                                                     | `arc-x/steps` `Steps` (`current`, `done`)                                                                 | A numbered list with the same step dots and rule; the current step in `foreground`, done steps with `DrawnCheck`                                                                                     |
-| `Timeline` + `Event`                  | Events in the order the model gives, each with a time and a detail. [Timeline](#timeline)                                                                                                                                                                                                        | A new part after the free Arc `timeline`, on the grid of `arc-x/check-steps`                              | The grid of `UiSteps` with `StatusDot`                                                                                                                                                               |
+| `Timeline` + `Event`                  | Events in the order the model gives, each with a time and a detail. With `by` the dot is an icon and the line under it is the ride; parts stand under the detail. [Timeline](#timeline)                                                                                                          | A new part after the free Arc `timeline`, on the grid of `arc-x/check-steps`                              | The grid of `UiSteps` with `StatusDot`; the disc of a way is a `Circle` with the SF Symbol of the way                                                                                                |
 | `Diff`                                | Before and after text                                                                                                                                                                                                                                                                            | `arc-x/diff-view` `DiffView`, word level                                                                  | Word segments: removed in `Tone.danger` fill with strike, added in `Tone.success` fill. The host sends the segments, so both sides match                                                             |
+| `CodeSteps` + `CodeStep`              | Code in versions: words that stay go to their new place, new ones are typed. [Code steps](#code-steps)                                                                                                                                                                                           | A new part after the Arc Pro `code-magic-move`, with the app's own highlighter                            | `UiCodeSteps`: one `Text` for each version, colored by `CodePainter`. A `TextRenderer` draws its words where they are now                                                                            |
+| `Cover`                               | The head of a page: title, subtitle and a row of parts on a soft tone. [Cover](#cover)                                                                                                                                                                                                           | `arc-x/cover-panel` `CoverPanel`                                                                          | A `RoundedRectangle` in the tone's fill with a `Canvas` of dots                                                                                                                                      |
+| `Route` + `Stop` + `Area`             | A way with its stops: a sketch map, a chip for each stop, a card for the picked one. [Route](#route)                                                                                                                                                                                             | `arc-x/route-map` `RouteMap`, after the Arc Pro `offices-map`                                             | A `Canvas` for the ground, areas and legs, views for the places and words, a chip row, a card                                                                                                        |
+| `MapLink`                             | A button that shows a place in a map app. [Map button](#map-button)                                                                                                                                                                                                                              | `arc/button` `Button`, secondary, with `MapPin`                                                           | `PortatoButtonStyle` `.secondary` with `mappin.and.ellipse`                                                                                                                                          |
+| `Ticket` + `Item`                     | A booking: what, when, its code and its facts. [Ticket](#ticket)                                                                                                                                                                                                                                 | `arc-x/ticket-card` `TicketCard`, after the shape of the Arc Pro `ticket-tear`                            | A `Shape` with two notches                                                                                                                                                                           |
+| `Forecast` + `Day`                    | Days with the sky, the rain, and a bar from the low to the high. [Forecast](#forecast)                                                                                                                                                                                                           | `arc-x/day-forecast` `DayForecast` in `arc-x/chart-card`; the bar is the track of `arc-x/range-bar`       | A `Grid` in the frame of `UiChart`                                                                                                                                                                   |
 | `Callout`                             | A note with a tone and a title. Inside a card: only the rule, the icon and the words                                                                                                                                                                                                             | A `Panel` with a 2 px leading rule in the tone ink and the tone icon                                      | The same card with a leading `Rectangle` in `Tone.ink` and the matching SF Symbol                                                                                                                    |
 | `Badge`                               | A short tag                                                                                                                                                                                                                                                                                      | `arc/badge` `Badge` with the tone                                                                         | `Badge` from `Parts.swift` with `Tone.fill` and `Tone.ink`                                                                                                                                           |
 | `Progress`                            | A value out of a max, with a label                                                                                                                                                                                                                                                               | `arc/progress` `Progress` (no hue until it is full)                                                       | The same 7 pt bar. Full, it turns `Theme.success` with a check, as Arc's does                                                                                                                        |
@@ -165,9 +171,12 @@ for each part: **wide** is a card about 700 px across (660 px inside its padding
 - **Percent.** `Flow`, `Rings` and `funnel` write a percent this way: 0 is `0%`; under 0.05 is `<0.1%`; under 10 has one
   decimal, without `.0`; from 10 it is whole; from 99.5 to just under 100 is `>99%`; over 100 is whole (`112%`). So
   nothing reads as full before it is. `share` has its own rule, below.
+- **Signs.** iOS draws a sign that its font does not have ("↔") as an emoji. `UiSigns` puts U+FE0E behind each one that can be
+  both, in every text of a view and in the title of its page. What is copied, sent or searched has the text of the answer.
+- **Tickets.** `Ticket` after `Ticket` in a column stands 8 px from it, whatever the gap of the column is.
 - **Neighbors.** `Check` after `Check`, and `Details` after `Details`, in a column (a `Card`, a `Tab`, a `Details` or a
   `Stack`) have no gap between them, whatever the gap of the column is: they read as one list.
-- **Row parts.** `Flow`, `Rings`, `Timeline`, `Details`, `DateField` and `TimeField` fill the width of a `Stack` (the
+- **Row parts.** `Cover`, `Route`, `Ticket`, `Forecast`, `Flow`, `Rings`, `Timeline`, `Details`, `DateField` and `TimeField` fill the width of a `Stack` (the
   `FILLS` set). `Rating` and `Check` keep their own width there, as `Toggle` does.
 - **Reduced motion.** Shapes, edges, arcs, disks and chevrons go to their end in one frame. What appears or goes fades
   with `reduced`. Digits change without a roll.
@@ -417,27 +426,274 @@ and "full" from 100%. The group has the `title`, else "Rings".
 ### Timeline
 
 After the free Arc `timeline`. Keep: a dot column with a line, the time at the end of the title's line, dots that pop in.
-Drop: days and their counts, times like "9 minutes ago", faces and icons, rows that open, newest first (the order is the one
-the model gives), a scroll area of its own.
+Drop: days and their counts, times like "9 minutes ago", faces, rows that open, newest first (the order is the one the model
+gives), a scroll area of its own.
 
-| Piece  | Size and look                                                                                                                                                                                                                                    |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Grid   | That of `Steps`, so both lists line up: a column of 20 px (22 pt), 12 px, the words. 12 px between rows (14 pt)                                                                                                                                  |
-| Dot    | 8 px, on the middle of the capitals of the title's first line. `neutral`: `--surface` with an edge of 1.5 px `--border-strong`. Any other tone: filled with the tone (`--ui-hue`, `Tone.color`)                                                  |
-| Line   | 1 px `--border`, in the middle of the column, from 4 px under a dot to 4 px over the next one. The last row has none                                                                                                                             |
-| Title  | `--text-sm`, line 20 px, `--foreground`, wraps                                                                                                                                                                                                   |
-| Time   | At the end of the title's first line, 12 px from it (8 pt when narrow), 44 px wide at least, 40% of the row at most, then it wraps. `--text-xs`, line 20 px, `--text-muted`, aligned to the end. A row with no time gives the width to the title |
-| Detail | 2 px under the title, over the whole width of the words: `--text-sm`, `--text-secondary`                                                                                                                                                         |
+| Piece         | Size and look                                                                                                                                                                                                                                                                                                                        |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Grid          | That of `Steps`, so both lists line up: a column of 20 px (22 pt), 12 px, the words. 12 px between rows (14 pt)                                                                                                                                                                                                                      |
+| Dot           | 8 px, on the middle of the capitals of the title's first line. `neutral`: `--surface` with an edge of 1.5 px `--border-strong`. Any other tone: filled with the tone (`--ui-hue`, `Tone.color`)                                                                                                                                      |
+| Line          | 1 px `--border`, in the middle of the column, from 4 px under a dot to 4 px over the next one. The last row has none                                                                                                                                                                                                                 |
+| Title         | `--text-sm`, line 20 px, `--foreground`, wraps                                                                                                                                                                                                                                                                                       |
+| Time          | At the end of the title's first line, 12 px from it (8 pt when narrow), 44 px wide at least, 40% of the row at most, then it wraps. `--text-xs`, line 20 px, `--text-muted`, aligned to the end. A row with no time gives the width to the title                                                                                     |
+| Detail        | 2 px under the title, over the whole width of the words: `--text-sm`, `--text-secondary`                                                                                                                                                                                                                                             |
+| Way (`by`)    | The dot is a disc of 20 px (22 pt), the whole column, over the first line of the title. `neutral`: `--surface` with an edge of 1.5 px `--border-strong`, the icon in `--text-muted`. Any other tone: filled with the tone, the icon in `--surface`. Icon 14 px, line 1.75                                                            |
+| Line of a way | The line down from such a disc: 2 px in the tone (`neutral`: `--border-strong`), round ends, from 4 px under the disc to 4 px over the next dot or disc. `walk`: dots of 2 px, one every 4 px. An event with a way has 8 px more under it when another one follows, so the line of a row with only a title is still about 12 px long |
+| Parts         | 8 px under the detail (or the title), over the whole width of the words, 8 px between them. `Check` after `Check` has no gap                                                                                                                                                                                                         |
 
-It has no hover, no press and no tab stop. A link in a detail is a link.
+It has no hover, no press and no tab stop of its own. A link in a detail is a link, and the parts of an event keep their controls.
 
 **Motion.** While the answer streams, an event enters like a part. Its dot goes from 0.7 to 1 with `press`; when the next
-event comes, the line grows down to it with `smooth`. The rows above do not move.
+event comes, the line opens from its top down to it with `smooth` (it is uncovered, not stretched, so the dots of a walk stay
+round). The rows above do not move. The parts of an event come after its text, one by one, as parts do.
 
 **Cases.** One event: a dot and no line. 50 events: all drawn; the chat scrolls. A long time ("Late March 2027") wraps at the
-end. Tones color the dot only, so the title must say what happened; the tone is not read aloud.
+end. Tones color the dot, the disc and the line of a way, so the title must say what happened; the tone is not read aloud. An
+event with no `by` after one with `by` keeps the small dot.
 
-**Accessible.** An ordered list. Phone: one element for each event: "09:00, Check in, Bring the passports".
+**Accessible.** An ordered list. The disc is a picture with the words of the way: "By train", "On foot". Phone: one element for
+each event: "09:00, Check in, Bring the passports", with the way after the title: "09:10–11:25, Tokyo to Kyoto, By train". An
+event with parts: that element for its words, then the parts as they are.
+
+### Code steps
+
+After the Arc Pro `code-magic-move`. Keep: the words that glide, lift away and are typed behind a caret, the bands on changed
+lines, the counts, the dots with their pill, the drag, Play. Drop: its colors and its split into tokens (the app's highlighter
+colors the code), places worked out in `ch` (a Chinese comment is not a whole number of `ch` wide), Play that starts by itself
+and goes round for ever.
+
+| Piece    | Desktop                                                                                                                                                                                                                                                                | Phone                                                                                                                                                                                          |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Panel    | `--surface`, 1 px `--border`, `--radius-panel`; in a `Card` `--radius-inset`                                                                                                                                                                                           | `.card`, radius 20 pt; in a `Card` 10 pt                                                                                                                                                       |
+| Header   | 44 px at least, `--surface-raised`. `FileCode` 16 px and the name of the file (else of the language, else "Code"), `--text-sm` medium. A long path wraps after a slash. At the end the counts "+2 −1" (`--text-xs`, code font, `--success` and `--danger`), Play, Copy | 48 pt at least, no fill of its own. `doc.text` and the name (`.subheadline`, medium), the counts (`.caption`, code font), Play and Copy with 44 pt each. The icons grow up to `accessibility1` |
+| Code     | The code font at 12 px, a line is 20 px at any size of the type. 14 px over and under it, 16 px at its sides (12 px up to 400 px of width). Numbers in `--text-muted`, room for two digits from the start                                                              | The code font at 13 pt and with the text size of the person, a line is 1.7 of it. 16 pt around it (12 pt in a `Card`). Numbers in `Theme.tertiary`, room for two digits from the start         |
+| Too wide | One size for all steps: the type shrinks to 11 px so the widest line fits. Wider than that, the code scrolls sideways. No line wraps                                                                                                                                   | The same, down to 11 pt; with a larger text size the least size grows too                                                                                                                      |
+| Bands    | On the lines the step changed, over the whole width: `--accent` at 7%, dark 11%                                                                                                                                                                                        | The same with `Theme.accent`                                                                                                                                                                   |
+| Footer   | Title medium (without one "Step 2"), note `--text-secondary`, both wrap. Beside it back, dots, next; up to 520 px of width under it, over the whole width                                                                                                              | `.subheadline` medium and `.footnote`, both wrap. The same 520 pt                                                                                                                              |
+| Dots     | 6 px every 16 px, the shown one is a pill of 24 px. Only steps that are ready have one                                                                                                                                                                                 | 6 pt and 24 pt, with room for a finger: 44 pt high, and up to 44 pt wide when there is space                                                                                                   |
+
+One step has no counts, no Play, no dots and no arrows. The first step has no counts.
+
+**The step on view.** The step the reader picked; it stays when a tab hides the block and shows it again. Else, in an answer that
+was seen while it came, the last ready step: the code goes on with each one. Else the first. A step that still grows shows only
+when none is ready, with no move.
+
+**Interaction.** Desktop: a click on a dot or an arrow. With the focus on the code, the arrow keys go one step, Home and End to the
+ends. A mouse that starts on words selects them (`text`); from the free place it drags the code through the change (`grab`), a
+finger does it from anywhere. The drag keeps the step past 36% or after a flick, else it goes back; past an end it pulls like
+rubber. Code that scrolls sideways has no drag, and Left and Right scroll it. Play rests 3.2 s on each step, goes once to the last one and stops; from the last
+one it starts at the first. It waits while the block is off the screen or the window is hidden, and ends with any act of the reader.
+Copy takes the code of the step on view. Phone: a tap on a dot or an arrow, or a sideways drag from anywhere on the code. A drag
+up or down scrolls the chat. Code that scrolls sideways goes back to the start of its lines with the move.
+
+**Motion.** `motionX.codeSteps`, the same numbers on both sides.
+
+| What                                          | When, in seconds                                                                                                     |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Words that stay, line numbers, height         | 0 to 0.6, `ease.inOut`                                                                                               |
+| Words that go: up by 0.28 of a line, and fade | 0 to 0.18                                                                                                            |
+| New words, in reading order                   | From 0.24 (from 0 when nothing else moves): 0.012 for each character, 0.16 to 0.9 in all. Only whole characters show |
+| A band                                        | 0.16, from its first new word                                                                                        |
+| The caret after the last character            | Fades in 0.2                                                                                                         |
+| Pill of the dots; title and note              | `morph`; the crossfade of a page                                                                                     |
+
+A step picked during a move starts from where each word is. Going straight back runs the same move backwards. Off the screen a step
+changes at once. Reduced: every step shows at once, and Play still walks.
+
+At rest the code is real text. For a move the desktop reads the place of every word of both versions once, hides the text and moves
+a layer of words between those places; in its last frame the words stand in the page like the text, so the text comes back with no
+jump. Colors that come late from the highlighter go to the moving words too. The phone has no second layer: the text itself draws
+its words out of place, and a word that only goes up or down stays on whole pixels, like the text at rest.
+
+**Cases.** A step that cannot be read is no step; its notice stands under the panel. A language the highlighter does not know has
+plain code and its own word as the name.
+
+**Accessible.** The code is a group with the name "Step 2 of 4: Track the pending state. 2 lines added, 0 removed.", which is also
+said after a change. Numbers, bands and the moving layer are hidden from it. Phone: the code is one element that is read as it is,
+with that sentence as its value; a swipe up or down goes one step. The dots are hidden, the arrows are buttons.
+
+### Cover
+
+Our own part, in the look of the app: no picture, no gradient of colors.
+
+| Piece    | Size and look                                                                                                                                                                                                                                 |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Panel    | `--radius-surface`, padding 20 px. In a card `--radius-panel` and 16 px. Ground: the tone at 10% over `--surface`, dark 12%, as a `Badge`. Edge 1 px: the tone at 14% over `--border`, dark 22%. `neutral`: `--surface-muted` with `--border` |
+| Dots     | 1.5 px every 12 px, from the top end corner, in the tone at 36% (`neutral`: `--border-strong`), under the words. Full at the end edge, gone after 45% of the width                                                                            |
+| Title    | The biggest heading of the answer: 16 px medium at the answer's 13 px (`.display(.title3)`), `--foreground`, wraps                                                                                                                            |
+| Subtitle | The answer's size (`.ui(.subheadline)`), `--text-secondary`, 2 px under the title, wraps                                                                                                                                                      |
+| Parts    | 12 px under the words, a row that wraps, 8 px apart, on the middle of the row. Wide parts take a line of their own up to 480 px. A `Badge` in it has the ground `--surface`, because one in the tone of the cover would not stand out         |
+
+It has no hover and no press. It enters like a part; its parts come after it with the stagger.
+
+**Cases.** No subtitle: the title alone, 64 px high. No parts, or all of them hidden: no row and no gap. A long title wraps over
+the dots. A `Card` in it has no surface of its own, as in a card.
+
+**Accessible.** A region named by its title, which is a heading of level 2. The dots are hidden. Phone: the title has the header
+trait; the panel is a container.
+
+### Route
+
+After the narrow layout of the Arc Pro `offices-map`: a map, a row of chips, a card. Keep: the curve something goes along once,
+the ring that pings where it lands, the chips whose fill glides, the card whose words change in their place. Drop: the land of the
+world, clocks and faces, the card that floats beside a place, everything that starts by itself.
+
+The engine does the geography: positions come in units of the width of the map. The client places the words.
+
+| Piece      | Desktop                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Phone                                                                                                                   |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Panel      | A `Panel` with the title. In a card it is flat and has its title at `--text-base` medium, but not when the card has the same one                                                                                                                                                                                                                                                                                                                                        | `.card` with 16 pt; in a `Card` flat                                                                                    |
+| Map        | The width of the part, 560 px at most, then in the middle. `--radius-panel`, 1 px `--border` over everything in it, cut at its edge. Ground `--surface-muted` with dots of 1.5 px every 12 px, `--foreground` at 13%                                                                                                                                                                                                                                                    | The same in points, `Theme.muted`, continuous corners                                                                   |
+| Water      | `--info` at 16% over `--surface`, dark 20% over the ground. It covers the dots                                                                                                                                                                                                                                                                                                                                                                                          | `Tone.info.color` with the same shares                                                                                  |
+| Park       | `--success` at 14%, see-through: the dots stay                                                                                                                                                                                                                                                                                                                                                                                                                          | `Tone.success.color`                                                                                                    |
+| Area name  | `--text-xs`, one line, 132 px at most, the hue at 70% with `--text-muted`                                                                                                                                                                                                                                                                                                                                                                                               | `.ui(.caption)`                                                                                                         |
+| Leg        | 2 px, round ends, `--text-muted`. The one to the picked stop and the one from it: `--accent`                                                                                                                                                                                                                                                                                                                                                                            | 2 pt, `Theme.tertiary`, `Theme.accent`                                                                                  |
+| Mark       | In the middle of a leg. A pill, 20 px high, `--surface`, 1 px `--border`: the icon at 14 px, 4 px, the words (`--text-xs`, `--text-secondary`, 132 px at most), 6 px before and 8 px after. Without room for the words a disc of 20 px with the icon at 12 px, then nothing. On a leg with `--accent`: `--foreground` and an edge of `--border-strong`                                                                                                                  | The same. It grows with the text size of the person, and the disc with it                                               |
+| Place      | A circle of 22 px, `--surface`, 1.5 px `--text-muted`, or the tone of its stop, with the number at 11 px medium. Picked: filled with `--accent`, the number in `--accent-foreground`. 32 px to press; under the pointer the edge is `--accent`                                                                                                                                                                                                                          | 22 pt. 44 pt to press: the nearest place within 22 pt of the finger takes it, because places can stand closer than that |
+| Name       | `--text-xs`, one line, 132 px at most, `--text-secondary`, picked `--foreground`. A halo of 2 px and 4 px in the color of what is under it, so a line behind it does not touch the letters                                                                                                                                                                                                                                                                              | `.ui(.caption)`, the halo as two shadows                                                                                |
+| "Sketch"   | `--text-xs`, `--text-muted`, 8 px from the edge of the map, bottom end, else the first free corner: bottom start, top end, top start. The positions come from the model                                                                                                                                                                                                                                                                                                 | The same                                                                                                                |
+| Chips      | 12 px under the map, 32 px high, 12 px at the sides, 4 px apart, `--radius-pill`, `--text-sm`: the number in `--text-muted`, 6 px, the name, 240 px at most. Picked: `--row-active`, `--foreground`. They scroll sideways and fade over 24 px at an end that has more                                                                                                                                                                                                   | 36 pt high, 44 pt to press, `.ui(.subheadline)`, over the whole width of the card                                       |
+| Card       | 8 px under the chips. `--surface`, 1 px `--border`, `--radius-panel`, 16 px at the top and the sides, 8 px at the bottom. The name (`--text-base` medium, wraps), the time at the end of its line as a `Badge` in the tone of the stop (one wider than 20 letters is a line in `--text-secondary` under the name), under them the icon and the words of the leg ("20 min") in `--text-secondary`, or "By cable car" when it has none. Then the parts, 12 px between all | The same with `.ui(.subheadline, .medium)`, `.ui(.footnote)` for the way. A `Text` in it has the size of the name       |
+| Map button | "Open in Maps" with the pin at 14 px, a quiet small button whose pin stands on the line of the words. [Map button](#map-button)                                                                                                                                                                                                                                                                                                                                         | A quiet button, 44 pt to press                                                                                          |
+
+A leg by its way: dashes of a 2 px line with round ends, so a dash is 2 px longer than its number and a gap 2 px shorter.
+
+| `by`                     | Dashes      | Icon                                          | SF Symbol                                                             |
+| ------------------------ | ----------- | --------------------------------------------- | --------------------------------------------------------------------- |
+| `walk`                   | `0 5`       | `Footprints`                                  | `figure.walk`                                                         |
+| `bike`                   | `2.5 5`     | `Bike`                                        | `bicycle`                                                             |
+| `car`, `taxi`, `bus`     | a full line | `Car`, `CarTaxiFront`, `Bus`                  | `car`, `car.side`, `bus`                                              |
+| `train`, `metro`, `tram` | `12 5`      | `TrainFront`, `TrainFrontTunnel`, `TramFront` | `tram`, `tram.fill.tunnel`, `lightrail`                               |
+| `cablecar`               | `9 5 0 5`   | `CableCar`                                    | none: the system's runs on rails, so the icon of the desktop is drawn |
+| `ship`                   | `5 6`       | `Ship`                                        | `ferry`                                                               |
+| `flight`                 | `1.5 7`     | `Plane`                                       | `airplane`                                                            |
+| none                     | a full line | none                                          | none                                                                  |
+
+**Where things stand.** `route-map/labels.ts` and `UiRouteLabels` have the same steps, and one file of cases tests both
+(`__test__/fixtures/route-labels.json`; `route-areas.json` for the names of areas and the corner). The sizes of the words are
+measured on the page, in the font and size the person set, and everything is placed again when one of them or the width changes.
+
+- Positions are whole px: `round(x × width)`. The height of the map is `round(height × width)`.
+- Two legs between the same places bow 14 px to both sides.
+- A name has eight places around its circle: right, left, under, over, then the corners. The one that covers least of the legs wins.
+  With no free place the name is left out; the chip has it.
+- A mark stands on its own leg only: it covers no other one, and 16 px of its leg stay in sight. It tries 0.5, 0.42, 0.58, 0.34 and
+  0.66 of the leg, first with the middle of its words there, then with their icon, then with their end (so the words stand beside
+  a steep leg), last as the icon alone.
+- An area is a closed curve through its points. At a point it goes in the direction of the line between its two neighbors; the
+  handles of a side are 0.3 of its length. It is cut at the edge of the map.
+- The name of an area goes on a grid of 8 px, only where the whole box is over the area, free of circles (15 px from their
+  middle), names and marks (3 px), and 6 px from the edge. The least of this wins: the way to the middle of the part of the area
+  that is on the map, plus 15 px for each of the 95 points of a leg that the box covers and 5 px for each that it covers when it
+  is 4 px wider on all sides. No such place: no name.
+
+Phone: the words on the map grow with the text size of the person up to `xxxLarge`; the chips and the card have no limit.
+
+**Interaction.** The first look has the first stop. A press on a chip or a place picks it, and the chip scrolls to the middle of
+the row. A place that is visited more than once has one circle and a chip for each visit: a press goes to its first visit, and each
+press after it to the next one, round. The pick stays when a tab hides the block and shows it again. When a stop goes away, the
+first one is picked. Desktop: arrow keys go through the stops and stop at both ends, Home and End go to them; after a press on the
+map the focus is on the chip. Phone: `.selection` haptic for a new pick.
+
+**Motion.** `motionX.route`, the same numbers on both sides.
+
+| What                                     | When                                                                                                                                                                                                                                         |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The map comes over stops that were there | Its height and its opacity from 0, `smooth`; the chips and the card go down with it                                                                                                                                                          |
+| A stop comes                             | Its leg draws from its start in 0.48 s, `ease.inOut`; the dashes stay where they are. After 0.24 s its mark fades in. At the end its circle goes from 0.7 to 1 with `press`, and its name fades in with it                                   |
+| A new stop changes the scale             | Circles, legs, areas and the height of the map glide with `smooth`. Words go with their circle, leg or area; words that must stand more than 12 px from there fade in at their new place, 0.24 s                                             |
+| A pick                                   | A dot of 8 px, `--accent` with an edge of 2 px in the ground, goes once along the leg to the stop in 0.6 s, `ease.inOut`. Then a ring goes from the circle to 1.9 of its size in 0.9 s, `ease.enter`, from 0.9 to 0. Colors change in 0.24 s |
+| The fill of the chips                    | `morph`                                                                                                                                                                                                                                      |
+| The words of the card                    | In: opacity and 2 px of blur in 0.24 s. Out: the same in 0.16 s, at the same time. The height with `smooth`; what is under the card goes with it in each frame                                                                               |
+| A press on a circle                      | Scale 0.9, back with a spring                                                                                                                                                                                                                |
+
+A map that was there at the first look, or that comes back with its tab, stands still. Off the pick and the stream no frame runs.
+Another width or size of the words puts everything in its place at once. Reduced: legs, circles and words fade in, the rest is there
+at once; no dot, no ring, no blur.
+
+**Cases.** No positions: the chips and the card, with no map and no gap. The first stop of an answer has no map yet: the chips and the
+card stand there, and the map opens over them with the second position. 24 stops: the names that have room. A way with no words:
+the icon alone. Words with no way: the words alone, on a full line. A stop with no parts: the name and the button. Long and Chinese
+names: "..." on the map and in a chip, whole on the card.
+
+**Accessible.** The map is a picture: "Sketch map with 6 places, Blue Lake". The chips are tabs ("Stop 2: Hill Top") and the card
+is their panel, so all that the map shows is said there. Phone: the map is one element with that label; the chips are buttons with
+the selected trait, and the card is a container named by its stop.
+
+### Map button
+
+`MapLink`. A secondary button (32 px high; phone 44 pt to press) with the pin at 16 px and "Open in Maps", or the words of the tag.
+A long label wraps, the pin stays on its middle. The map in a `Route` card has the same words on a quiet button.
+
+**Interaction.** Desktop: `https://www.google.com/maps/search/?api=1&query=…` with the words of `find`, on the way a click on a
+link takes: Peek or the browser, by the choice in Settings. Phone: Google Maps when it is installed (`comgooglemaps://?q=`), else
+Apple Maps (`https://maps.apple.com/?q=`). It sends no message and needs no host: it works while the answer streams, in an old
+answer and with no connection to the computer.
+
+**Motion.** The press of a button: 0.97 with `press`.
+
+**Accessible.** The name says the place too: "Open in Maps: Kyoto Station".
+
+### Ticket
+
+After the Arc Pro `ticket-tear`: only its shape, a paper with a notch at both ends of a dotted line. Drop: the stub at the side
+(here the line lies across, so a phone has the whole width for the words), the tear and its fall, the shadow.
+
+| Piece       | Size and look                                                                                                                                                                                                                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Paper       | `--surface`, 1 px `--border`, `--radius-panel`; in a card `--radius-inset`. Padding 12 px over and under, 16 px at the sides                                                                                                                                                                              |
+| Head        | A tile of 32 px (`--surface-muted`, `--radius-inset`) with the icon of the kind at 16 px in `--text-secondary`; 12 px; the title (`--text-base` medium) over the time (`--text-sm`, `--text-secondary`), both wrap. The tile stays at the top; with only one line of words, the words stand on its middle |
+| Notches     | Half circles of 8 px radius at both edges, on the dotted line, cut out: what is behind the ticket shows. The edge goes around them                                                                                                                                                                        |
+| Dotted line | Dots of 2.5 px every 8 px in `--border-strong`, from 16 px to 16 px, 14 px from the words on both sides                                                                                                                                                                                                   |
+| Code        | First under the line, `--text-base` medium in the code font, with the plain copy button 4 px after it (28 px, phone 44 pt to press). It breaks anywhere                                                                                                                                                   |
+| Items       | Under the code, the rows of `KeyValue`: one column of labels, a hairline between rows                                                                                                                                                                                                                     |
+
+Icons by `kind`: the ways of a `Route` for `flight`, `train`, `bus`, `ship`, `car`; `BedDouble` (`bed.double`) for `hotel`,
+`CalendarDays` (`calendar`) for `event`, `Utensils` (`fork.knife`) for `food`, `Ticket` (`ticket`) for `pass`.
+
+**Interaction.** Only the copy button: the icon changes to a drawn check for its usual time. Phone: the same, with the haptic of
+the other copy buttons.
+
+**Motion.** It enters like a part. The code comes with it, so the items that arrive later stand under it and nothing moves.
+
+**Cases.** No code and no items: only the head, with no dotted line and no notches. No code: the items stand under the line. No
+time: the title alone. An item with no value: "—". Items that cannot be read: their notice stands 8 px under the ticket. Phone:
+at the accessibility text sizes the tile stands over the words, 8 pt from them.
+
+**Accessible.** A region named by its title (a heading of level 4). The icon is a picture with the kind: "Flight", "Hotel",
+"Restaurant". The button is "Copy the code". Phone: the head is one element "Flight, Zurich → Oslo, Fri 5 Mar 2027"; the code is
+the next one, with the action "Copy the code".
+
+### Forecast
+
+Arc has no weather part. The bar is the track of the app's `range-bar`, the frame that of the other charts.
+
+| Piece     | Size and look                                                                                                                                                                                                                                                                               |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frame     | That of `Flow`: a panel with 16 px on the page, flat in a card. The title when it is not the title of the card. A unit that starts with `°` stands at each value; any other one stands once, under the title                                                                                |
+| Row       | 36 px at least, 8 px over and under, a hairline `--border-subtle` between rows; the first and the last one end with their words. `--text-sm`, line 20 px, tabular digits. 12 px between columns, all rows share the columns                                                                 |
+| Day       | `--foreground`, 40% of the width at most, then it wraps                                                                                                                                                                                                                                     |
+| Sky       | 16 px in `--text-secondary`: `Sun`, `CloudSun`, `Cloud`, `CloudFog`, `CloudRain`, `CloudLightning`, `CloudSnow`, `Wind`. Phone: `sun.max`, `cloud.sun`, `cloud`, `cloud.fog`, `cloud.rain`, `cloud.bolt.rain`, `cloud.snow`, `wind`, all in one color                                       |
+| Rain      | `Droplet` 12 px (`drop`) in `--text-muted`, then "60%" in `--text-xs`, `--text-secondary`                                                                                                                                                                                                   |
+| Low, high | At the end of their columns: `--text-secondary` before the bar, `--foreground` after it                                                                                                                                                                                                     |
+| Track     | 8 px high, `--surface-muted` with an edge of 1 px `--border-subtle`, all the width that is left, 40 px at least                                                                                                                                                                             |
+| Bar       | From the low to the high: `--model-1` at 28% with an edge of 1 px at 65%, round ends. The scale goes from the lowest to the highest value of all days: `x = share × (width − 8 px)`, and the bar is 8 px longer than its share, so a single value is a disc of 8 px that stays in the track |
+
+No sky, no rain or no low in any day: no such column.
+
+It has no hover and no press.
+
+**Motion.** While the answer streams a day enters like a part and its bar opens from its middle with `smooth`. When a new day
+changes the scale, the bars glide to their new places with `smooth`. Reduced: they stand there at once.
+
+**Cases.** Only highs: discs on the track. One day with a low and a high: a full bar. One value in all, or all the same: no
+track, the numbers stay at the end. A low over its high: the bar goes between the two. A day with nothing but its name: the name.
+14 days: 14 rows, about 520 px.
+
+Phone: when a day, its numbers and a bar of 40 pt do not fit in one row, the numbers and the bar stand under the day.
+
+**Accessible.** A list. Each day is one text: "Wed, Snow, -3°C to 4°C, 60% rain"; the icons, numbers and bars are hidden. The
+region has the title, else "Forecast".
 
 ### Details
 
@@ -625,6 +881,84 @@ when the popover is open.
 
 **Accessible.** Desktop: two spin buttons "Hour" and "Minute" in a dialog with the name of the field. Phone: a button as in
 `DateField`, value "09:30" or "Not set", hint "Opens a time picker"; the wheels are the system's.
+
+## A view as a page
+
+A settled view that draws something opens as a page with its own title bar. It is the same view, not a copy: the page draws the
+same fence with the same values, and the two share what the person picked (the tab, the stop, the step, the open `Details`).
+What changes in one changes in the other at once.
+
+**The title.** The `title` of the first `Cover` that shows, else the first title in reading order: of a `Card`, of a `Route`, or
+the words of a `Heading`. Else "View". Empty titles and hidden parts are passed over.
+
+| Piece     | Desktop                                                                                                                                                                                                | Phone                                                                                                               |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| Button    | `Maximize2` 14 px, `--text-secondary`, in a square of 24 px (`--surface-raised`, 1 px `--border`, `--radius-inset`), half over the top edge of the view, 20 px from its end: over no words and no icon | `arrow.up.left.and.arrow.down.right`, `.footnote`, `Theme.secondary`, in a row of its own over the view, at the end |
+| In sight  | At all times for a view with a `Cover`, `Tabs` or `Route`. Any other view: with the pointer on it, with the keyboard focus, and at all times where there is no pointer                                 | At all times for the same three. Any view: "Open as a page" in the menu of a long press                             |
+| Page      | All of the chat with its list and its bar, `--background`, `--shadow-floating`. The sidebar, the title bar of the window and Peek stay free. It is as wide as the chat and follows it                  | A full-screen cover, `Theme.background`                                                                             |
+| Title bar | 44 px at least, stays at the top, 1 px `--border` under it. Title `--font-display`, `--text-sm`, medium, wraps. Close (`X`, 16 px) at the end                                                          | The navigation bar with the title inline. Close (`xmark`) at the start, More (`ellipsis`) at the end                |
+| Column    | 860 px at most, in the middle, 24 px at its sides and over it, 48 px under it, 16 px between the parts. The type of the answer. A row becomes a column up to 480 px, as in the chat                    | The readable width, 16 pt at its sides, 8 pt over it, 28 pt under it, 12 pt between the parts                       |
+
+**Interaction.** Desktop: the button, or Enter or Space on it, opens the page. Close or Escape closes it. A part that uses Escape
+itself has it first: an open picker or menu, a number that is being typed, a picked mark of a chart. The arrow keys, Space, Page
+Up and Page Down scroll the page. The chat under it takes no input and does not move. A `Button` or an `Option` that sends its
+words closes the page first, so the person sees the answer; sliders, checks and the other controls leave it open. Phone: Close, or
+the drag of the system, down or from the edge; a drag to the side on a slider, a chart or the tabs stays with them. A message
+closes the page and goes to the end of the chat.
+
+**The tabs stay.** `Tabs` that are in no `Card` and in no other `Tab` stay under the title bar while their content scrolls, on
+`--background` with 8 px over and under them, and 1 px `--border` when they are off their place. Another tab that is picked then
+shows from its start. In the chat they scroll away: there a press on a tab, or on a `Details`, keeps the row in its place, also
+at the end of the chat, which the page follows otherwise.
+
+**A row with one pick** (`Tabs`, `Segmented`, the stops of a `Route`) shows the picked item in its middle when it does not fit, and
+fades over 24 px at an end that has more; the tabs of the desktop have arrows there. A press on the tab that shows holds it: no
+tab that comes later takes its place.
+
+Phone, the long press: it lifts the view on a sheet of `Theme.background`, 10 pt around it, with "Open as a page" over the menu
+of the answer. A slider, a chart and a code step keep a drag that begins without a wait.
+
+**Motion.** Desktop: it comes from the bottom edge with `smooth`, over its whole height, and goes back in `duration.standard` with
+`ease.standard`. The parts in it are there from the start: they do not enter one by one. The button of a view that was seen while
+it streamed fades in with `duration.standard`, the others are there; it comes and goes with the pointer in `duration.fast`. Phone:
+the zoom of the system, out of the view and back into it. Reduced, desktop: the page only fades, in
+`duration.instant`, and the button is there at once. Reduced, phone: the page only fades.
+
+**It closes by itself** when its answer is written again, taken back or deleted, when nothing in it shows any more, when another
+conversation opens, and when the person goes to another part of the app. It stays open when the view leaves the thread for a
+reason of the list (only the newest turns are drawn); a view that comes back has the picks of its open page.
+
+**Cases.** No button while the view streams (the phone keeps its row free from the start, so nothing moves down at the end), for a
+view that is broken or is being built, and for one that draws nothing. Play of
+`CodeSteps` ends in the chat when the page covers it. A card that asks for a permission waits under the page.
+
+**Accessible.** Desktop: the button is named "Open as a page: Kyoto in winter" and comes before the parts of its view. The page is
+a dialog named by its title, not a modal one: Tab goes on into the sidebar, never into the covered chat. The focus goes to the
+page and back to the button, or to the message box when the button is gone; it stays where it is when the person has moved on.
+Phone: the button is "Open as a page", the focus comes back to it, and the two-finger scrub closes the page.
+
+### Keep on this iPhone
+
+Only on the phone; an iPad says "Keep on this iPad". More on the page has "Keep on this iPhone", or "Remove from this iPhone" when
+there is a copy. The copy does not follow the chat any more, and it opens with no connection. Each one is a file on the phone
+(`KeptPages`). "Forget" of a computer removes its pages and says so. A copy from the demo goes with the demo.
+
+| Piece     | Look                                                                                                                                                                                                     |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Kept      | The three dots become a check for 1.6 s, with the haptic of success                                                                                                                                      |
+| Copy      | The page of a view, with "Kept on 22 Dec · Studio Mac" under the title                                                                                                                                   |
+| Last line | "Sliders, totals and buttons work in the chat.", `.footnote`, `Theme.tertiary`, 20 pt under the parts. Only when there is such a control                                                                 |
+| List      | "Pages" in the sidebar, over the conversations, in both modes: the rows of a conversation, the newest first. 3 rows, then "Show all 12" and "Show less". No page: no section. A long title ends with "…" |
+
+**What works in a copy.** Links, "Open in Maps", tabs, `Details`, the stops of a map, code steps and the copy buttons. A control
+works when no expression reads its name (`meta.reads`), and its value goes into the file. The other controls, `Button` and `Choice`
+are disabled. The tab of today opens first, each time the page opens. A part that did not draw has no "Show source".
+
+**Interaction.** A tap on a row opens the copy out of the row. A long press on it has "Remove from this iPhone". There is no
+swipe: a drag to the left closes the sidebar. The search finds pages by their title, over the conversations.
+
+**Accessible.** "Pages" is a heading. A row says "Kyoto in winter, kept 2 days ago". "Kept on this iPhone" is announced. The focus
+comes back to the row.
 
 ## Gallery and debug screens
 

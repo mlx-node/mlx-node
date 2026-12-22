@@ -34,7 +34,7 @@ fn values(d: &Docs) -> Value {
     Value::Object(live(d, 0, 0).unwrap().values)
 }
 
-fn put_in(d: &mut Docs, name: &str, value: Value, n: f64) -> UiResult {
+pub fn put_in(d: &mut Docs, name: &str, value: Value, n: f64) -> UiResult {
     d.input(&UiInput {
         entry: 0,
         ordinal: 0,

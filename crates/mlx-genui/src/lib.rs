@@ -1,6 +1,7 @@
 #![deny(clippy::all)]
 
 mod catalog;
+mod code;
 mod date;
 mod diff;
 pub mod docs;
@@ -10,6 +11,7 @@ mod lex;
 mod parse;
 mod pass;
 mod reconcile;
+mod route;
 mod scan;
 mod state;
 mod tree;

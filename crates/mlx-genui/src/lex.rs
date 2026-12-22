@@ -216,14 +216,42 @@ pub fn next<'a>(src: &'a str, pos: usize, eof: bool, closes: &mut Closes) -> Lex
             }
             Lexed::Tok(Tok::Ws(breaks), i)
         }
-        _ => {
-            let mut i = pos + 1;
-            while i < b.len() && !is_special(b[i]) {
-                i += 1;
-            }
-            Lexed::Tok(Tok::Text(&src[pos..i]), i)
-        }
+        b'`' | b'~' if starts_line(b, pos) => match fence_line(b, pos, eof) {
+            Some(Some(end)) => Lexed::Tok(Tok::Comment, end),
+            Some(None) => Lexed::Incomplete,
+            None => words(src, pos),
+        },
+        _ => words(src, pos),
     }
+}
+
+fn words(src: &str, pos: usize) -> Lexed<'_> {
+    let b = src.as_bytes();
+    let mut i = pos + 1;
+    while i < b.len() && !is_special(b[i]) {
+        i += 1;
+    }
+    Lexed::Tok(Tok::Text(&src[pos..i]), i)
+}
+
+fn starts_line(b: &[u8], pos: usize) -> bool {
+    let before = b[..pos].iter().rev().find(|c| !matches!(c, b' ' | b'\t'));
+    before.is_none_or(|&c| c == b'\n')
+}
+
+/// The end of a line that is only a fence mark, with or without `ui`: the model opened a view inside a view that it did
+/// not end. `Some(None)`: it may still become one.
+fn fence_line(b: &[u8], pos: usize, eof: bool) -> Option<Option<usize>> {
+    let rest = &b[pos..];
+    let marks = rest.iter().take_while(|&&c| c == b[pos]).count();
+    let end = rest.iter().position(|&c| c == b'\n');
+    let line = rest[marks..end.unwrap_or(rest.len())].trim_ascii();
+    if end.is_some() || eof {
+        let whole = marks >= 3 && (line.is_empty() || line == b"ui");
+        return whole.then(|| Some(pos + end.unwrap_or(rest.len())));
+    }
+    let may_grow = line.is_empty() || (marks >= 3 && b"ui".starts_with(line));
+    may_grow.then_some(None)
 }
 
 fn brace<'a>(src: &'a str, pos: usize, eof: bool, closes: &mut Closes) -> Lexed<'a> {

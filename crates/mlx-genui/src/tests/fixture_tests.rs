@@ -269,6 +269,27 @@ fn parts() -> String {
     )
 }
 
+fn travel() -> String {
+    let mut t = Trace::new();
+    t.stream(1, &answer("code-steps"), 9);
+    t.stream(3, &answer("travel"), 9);
+    let key = t.key(3, 0);
+    t.input(UiInput {
+        entry: 3,
+        ordinal: 0,
+        key,
+        name: "umbrella".into(),
+        value: json!(true),
+        client: "page-a".into(),
+        n: 1.0,
+    });
+    t.finish(
+        "travel",
+        1,
+        "CodeSteps, then Cover, Route, Event with parts, Ticket, Forecast, MapLink and Tab days, then a Check that hides a stop",
+    )
+}
+
 fn edits() -> String {
     let card = |cost: bool| {
         format!(
@@ -316,6 +337,7 @@ const FIXTURES: &[(&str, Make)] = &[
     ("budget", budget),
     ("widgets", widgets),
     ("parts", parts),
+    ("travel", travel),
     ("edits", edits),
 ];
 

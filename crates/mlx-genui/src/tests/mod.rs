@@ -4,6 +4,7 @@ pub mod alloc;
 pub mod hooks;
 
 mod catalog_tests;
+mod code_tests;
 mod date_tests;
 mod diff_tests;
 mod expr_tests;
@@ -23,6 +24,7 @@ mod state_tests;
 mod store_tests;
 mod stream_tests;
 mod tolerance_tests;
+mod travel_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

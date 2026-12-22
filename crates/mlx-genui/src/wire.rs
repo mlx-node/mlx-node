@@ -35,6 +35,9 @@ pub struct UiFenceMeta {
     pub head: String,
     pub roots: Vec<String>,
     pub errors: Vec<UiError>,
+    /// The state names that an expression reads, once settled: a control of any other name changes nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
