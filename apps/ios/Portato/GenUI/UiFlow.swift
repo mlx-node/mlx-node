@@ -153,8 +153,8 @@ private struct FlowPlot: View {
     .scrollIndicators(.hidden)
     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     .scrollClipDisabled()
-    // The tip stands in the part that is on the screen, so it follows a scroll only when one is picked.
-    .onScrollGeometryChange(for: CGFloat.self) { picked == nil ? $0.contentOffset.x : scrolled } action: { scrolled = $1 }
+    // The tip stays by its mark, in the part that is on the screen.
+    .onScrollGeometryChange(for: CGFloat.self, of: \.contentOffset.x) { scrolled = $1 }
     .firstDraw($isDrawn, Motion.smooth)
   }
 

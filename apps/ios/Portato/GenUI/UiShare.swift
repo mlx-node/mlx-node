@@ -134,7 +134,7 @@ private struct ShareBar: View {
     GeometryReader { proxy in
       let width = max(1, proxy.size.width)
       let fit = picked.map { (sizes[$0].name + sizes[$0].share + 30) / width } ?? 0
-      let edges = UiShares.edges(UiShares.widths(shares, picked: picked, fit: fit))
+      let widths = UiShares.widths(shares, picked: picked, fit: fit), edges = UiShares.edges(widths)
       ZStack(alignment: .leading) {
         Theme.muted
         ForEach(parts) { part in
@@ -153,13 +153,14 @@ private struct ShareBar: View {
         }
       }
       .contentShape(.rect)
+      // A drag reads the shares as they are: the part under it grows, and the border would run ahead of the finger.
       .gesture(
         SidewaysPan(
           isOn: true, moved: { if let next = UiShares.at($0.x / width, in: shares) { pick(next) } },
           ended: { pick(nil) })
       )
       .onTapGesture { point in
-        let next = UiShares.at(point.x / width, in: shares)
+        let next = UiShares.at(point.x / width, in: widths)
         pick(next == picked ? nil : next)
       }
     }

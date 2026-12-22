@@ -279,7 +279,7 @@ its height.
 point goes along its axis with `morph`. Markers go from axis to axis with `press`. Stepping back and coming forward: opacity
 `duration.fast`.
 
-**Cases.** A label has 3 lines at most and then "…", so two of eight never touch; the tip has the whole name. One profile: no legend, its name is the title when there is none. A profile of zeros: a point at the center, no
+**Cases.** A label has 3 lines at most and then "…", fewer with large text on the phone, so two of eight never touch; the tip has the whole name. One profile: no legend, its name is the title when there is none. A profile of zeros: a point at the center, no
 outline; its row says `0`. Values are held in 0 to `max`; the tip says the real value. 3 axes: a triangle, the box ends
 under its base. 8 axes: every label keeps its place, because the side labels are at three heights. Equal profiles lie on
 each other: the key brings one forward.

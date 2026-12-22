@@ -86,7 +86,7 @@ struct UiRadar: View {
           .font(.ui(.caption))
           .foregroundStyle(picked == index ? Theme.foreground : Theme.secondary)
           .multilineTextAlignment(plan.alignment(index).text)
-          .lineLimit(RadarPlan.lines)
+          .lineLimit(plan.lines)
           .fixedSize(horizontal: false, vertical: true)
           .frame(width: frame.width, height: frame.height, alignment: plan.alignment(index).box)
           .opacity(picked == nil || picked == index ? 1 : 0.55)
@@ -189,8 +189,8 @@ nonisolated private struct RadarPlan {
   let height: CGFloat
   let width: CGFloat
   let labels: [CGRect]
-  /// The most lines of a label.
-  static let lines = 3
+  /// The most lines of a label: as many as fit between two neighbors on one side, 3 at most. The tip has the whole name.
+  let lines: Int
   /// How wide the words of each label are.
   private let wordWidths: [CGFloat]
 
@@ -208,8 +208,11 @@ nonisolated private struct RadarPlan {
       case .end: min(160, max(1, x[index]))
       }
     }
-    // Three lines fit between two of eight axes. The tip has the whole name.
-    let most = ruler.size(Array(repeating: "A", count: Self.lines).joined(separator: "\n"), .caption).height
+    let gaps = zip(axes.indices, axes.indices.dropFirst()).filter { sides[$0] == sides[$1] && sides[$0] != .middle }
+      .map { abs(web.labelPoint($1).y - web.labelPoint($0).y) }
+    let line = ruler.size("A", .caption).height
+    let lines = min(3, max(1, Int((gaps.min() ?? line * 3) / max(1, line))))
+    let most = ruler.size(Array(repeating: "A", count: lines).joined(separator: "\n"), .caption).height
     let sizes = axes.indices.map { index in
       let size = ruler.size(axes[index], .caption, width: rooms[index])
       return CGSize(width: size.width, height: min(size.height, most))
@@ -227,6 +230,7 @@ nonisolated private struct RadarPlan {
         height: sizes[index].height)
     }
     wordWidths = sizes.map(\.width)
+    self.lines = lines
     self.web = web
     self.width = width
     center = CGPoint(x: width / 2, y: box.center)
