@@ -9,6 +9,10 @@
   clip-path: inset(calc(var(--space-6) * -1) calc(var(--space-6) * -1) calc(var(--space-1) * -1));
 }
 
+.swap[data-direct] {
+  clip-path: none;
+}
+
 .stage {
   display: grid;
   min-width: 0;
@@ -23,6 +27,27 @@
 
 .part {
   min-width: 0;
+}
+
+/* A row of checks, or of details, reads as one list: no gap between neighbors, whatever the gap of the column is. */
+.column > .part[data-tag='Check'] + .part[data-tag='Check'],
+.column > .part[data-tag='Details'] + .part[data-tag='Details'] {
+  margin-top: calc(var(--space-4) * -1);
+}
+
+.stack:not([data-direction='row']) > .part[data-tag='Check'] + .part[data-tag='Check'],
+.stack:not([data-direction='row']) > .part[data-tag='Details'] + .part[data-tag='Details'] {
+  margin-top: calc(var(--space-3) * -1);
+}
+
+.stack[data-gap='s']:not([data-direction='row']) > .part[data-tag='Check'] + .part[data-tag='Check'],
+.stack[data-gap='s']:not([data-direction='row']) > .part[data-tag='Details'] + .part[data-tag='Details'] {
+  margin-top: calc(var(--space-2) * -1);
+}
+
+.stack[data-gap='l']:not([data-direction='row']) > .part[data-tag='Check'] + .part[data-tag='Check'],
+.stack[data-gap='l']:not([data-direction='row']) > .part[data-tag='Details'] + .part[data-tag='Details'] {
+  margin-top: calc(var(--space-5) * -1);
 }
 
 /* Tones: the hue of a state, and its ink for words. */
@@ -177,6 +202,36 @@
   min-width: 0;
   align-content: start;
   gap: var(--space-1);
+}
+
+/* The width of the stat decides the place of its trend, never the length of the value. */
+.stat:has(> .statTrend) {
+  min-width: min(140px, 100%);
+}
+
+.stat:has(> .statTrend[data-beside]) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--space-3);
+}
+
+.stat > * {
+  grid-column: 1 / -1;
+}
+
+.stat:has(> .statTrend[data-beside]) > .statValue {
+  grid-column: 1;
+}
+
+.statTrend {
+  display: flex;
+  min-width: 0;
+  margin-top: var(--space-1);
+}
+
+.stat > .statTrend[data-beside] {
+  align-self: center;
+  margin-top: 0;
+  grid-area: 2 / 2;
 }
 
 .statLabel {

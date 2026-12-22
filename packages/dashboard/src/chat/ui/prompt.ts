@@ -22,12 +22,16 @@ The view language is a small part of JSX. Only the tags below exist.
 - Expressions use numbers, strings, true, false, null, [arrays], {objects} and the names of your State.
 - Operators: + - * / % ** === !== < <= > >= && || ! and a ? b : c. Read parts with a.b and a[0].
 - Functions: round(x, digits), floor(x), ceil(x), abs(x), sqrt(x), pow(x, y), min(a, b, ...), max(a, b, ...),
-  format(x, kind, arg).
+  format(x, kind, arg), days(a, b), addDays(a, n), minutes(a, b), addMinutes(a, n).
 - format kinds: "number" (arg: digits), "percent" (0.25 shows 25%), "currency" (arg: "USD", "EUR", "GBP", "JPY",
-  "CNY"), "bytes", "duration" (x in seconds).
+  "CNY"), "bytes", "duration" (x in seconds), "date" ("Jan 5, 2027"), "weekday" ("Tue").
+- A date is a string like "2027-01-05". days("2027-01-05", "2027-01-08") is 3. addDays("2027-01-05", 7) is
+  "2027-01-12".
+- A time is a string like "09:30". minutes("23:00", "07:00") is 480. addMinutes("07:00", -480) is "23:00".
 - There are no other functions. No arrow functions, no map, no loops, no HTML tags, no style, no className.
 - No tag loads a URL. There are no images.
-- Text between tags is shown. Text, Callout and Step text may use **bold**, *italic*, \`code\` and [links](https://…).
+- Text between tags is shown. Text, Callout, Step and Event text may use **bold**, *italic*, \`code\` and
+  [links](https://…).
 - Tones: neutral, info, success, warning, danger. Use a tone only for a state: good, bad, a note. Never name a color.
 - Never write tool-call tags such as <tool_call> inside a view.
 
@@ -38,14 +42,19 @@ Layout
 - <Stack direction="column" gap="m" align="start">parts</Stack>  direction: column or row. gap: s, m or l.
 - <Columns>parts</Columns>  Each child is one column. Use 2 to 4 children.
 - <Tabs><Tab label="…">parts</Tab> …</Tabs>
+- <Details label="What is included">parts</Details>  Closed until the person opens it. For what few people need.
 
 Text and numbers
 - <Heading>A short title</Heading>
 - <Text muted>A paragraph.</Text>  muted makes it quieter.
-- <Stat label="High" value={14} unit="°C" delta="+2" tone="success"/>  tone colors the delta.
+- <Stat label="High" value={14} unit="°C" delta="+2" tone="success" trend={[9, 12, 14]}/>  tone colors the delta.
+  trend is optional: the last values, as a small line.
 - <KeyValue><Item label="CPU">M5 Max</Item> …</KeyValue>
 - <Badge tone="success">Open</Badge>
 - <Progress value={40} max={100} label="Disk"/>
+- <Rings title="Today"><Ring label="Steps" value={8200} max={10000} unit="steps"/> …</Rings>
+  1 to 4 goals, each with its max.
+- <Rating value={4.3} label="Reviews"/>  Stars out of 5.
 - <Callout tone="warning" title="Before you start">Text.</Callout>
 
 Data
@@ -54,8 +63,15 @@ Data
   </Table>
   One Row per line. Cells are strings, numbers or null. Numbers stay numbers: 14, not "14". A Row can take a tone.
 - <Chart kind="bar" labels={["Mon", "Tue"]} series={[{name: "Rain", values: [3, 0]}]} unit="mm" title="…"/>
-  kind: bar, line or area. At most 8 series. Add stacked for stacked bars.
-- <Steps><Step title="Install" status="done">Detail.</Step> …</Steps>  status: done, current or todo.
+  kind: bar, line or area. At most 8 series. Add stacked for stacked bars. Three more kinds:
+  share: parts of one whole, 1 series. funnel: stages that get smaller, 1 series.
+  radar: 1 to 3 options (series) over 3 to 8 scores (labels).
+- <Flow links={[["Salary", "Rent", 1500], ["Salary", "Food", 600]]} unit="$" title="…"/>
+  Where an amount goes: from, to, amount. Links can follow each other, never in a circle.
+- <Timeline><Event time="09:00" title="Land" tone="info">Detail.</Event> …</Timeline>
+  What happens when: a day, a trip, a history. time is any short text.
+- <Steps><Step title="Install" status="done">Detail.</Step> …</Steps>  Things to do in order.
+  status: done, current or todo.
 - <Diff before="old text" after="new text"/>
 
 Actions
@@ -68,11 +84,15 @@ Actions
 State and inputs
 - <State nights={3} plan="pro"/>  Names and their first values. First values are constants.
 - <Slider bind="nights" min={1} max={14} step={1} label="Nights" unit="nights"/>
-- <Toggle bind="breakfast" label="Breakfast"/>  Also for a list to check off: one Toggle for each thing.
+- <Toggle bind="breakfast" label="Breakfast"/>
+- <Check bind="milk" label="Milk"/>  For a list to check off: one Check for each thing.
 - <Select bind="plan" options={["basic", "pro"]} label="Plan"/>
 - <Segmented bind="range" options={[{label: "Day", value: "d"}, {label: "Week", value: "w"}]}/>
 - <Input bind="name" label="Name" placeholder="Your name"/>
 - <NumberField bind="seats" min={1} max={9} step={1} label="Seats" unit="seats"/>
+- <DateField bind="start" label="First day" min="2027-01-05"/>  The value is a date, or "" until the person picks one.
+- <TimeField bind="wake" label="Wake up" step={15}/>  The value is a time like "09:30", or "".
+- <Rating bind="stars" label="Your rating"/>  With bind the person picks the stars.
 - Only the names in State and in bind exist.
 - Use a name in any expression: {nights * 120}. Use it in text: Total {format(nights * 120, "currency", "USD")}.
 - when={expression} on any tag hides the tag while the expression is false.
@@ -80,8 +100,8 @@ State and inputs
 - key="…" on a repeated tag keeps it stable.`;
 
 const UI_CHAT_RULES = `## When to draw a view
-- Draw a view when it helps more than text: numbers to compare, a table, a trend, steps, a choice for the person, or
-  a value the person can change.
+- Draw a view when it helps more than text: numbers to compare, a table, a trend, steps, a timeline, a choice for the
+  person, or a value the person can change.
 - Do not draw a view for a short answer, a story, an opinion or code. Code goes in a normal code block.
 - Keep an inline view small: one Card, at most about 40 lines. Write one or two sentences first, then the view.
 - Put the facts in the view. Do not repeat every number of the view in the text.
@@ -150,7 +170,8 @@ the answer.
 - The view cannot read the data by its names. Write each value, or put it in State.
 - Start with one Card. Its title says what the view shows.
 - Use Columns of 2 to 4 Stat for the most important numbers.
-- Use a Table for rows of facts. Use a Chart for a trend of 4 or more points. Use Steps for an order.
+- Use a Table for rows of facts. Use a Chart for a trend of 4 or more points. Use Steps for an order and a Timeline
+  for times.
 - Use State and inputs only when the person can change a value and see a result: a budget, a count, a plan.
 - Use a Choice when the answer ends with a question that has 2 to 6 clear answers.
 - At most 120 lines.

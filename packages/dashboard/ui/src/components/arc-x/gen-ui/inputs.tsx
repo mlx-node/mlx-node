@@ -20,7 +20,7 @@ const INPUT_MAX = 500;
 const NUMBER_DIGITS = { maximumFractionDigits: 9 };
 const YEAR_DIGITS = { maximumFractionDigits: 0, useGrouping: false };
 
-interface Binding {
+export interface Binding {
   name: string | undefined;
   value: UiValue | undefined;
   /** The view settled and the control names a state: it moves. */
@@ -29,7 +29,7 @@ interface Binding {
   label: string;
 }
 
-function useBinding(node: UiNode): Binding {
+export function useBinding(node: UiNode): Binding {
   const scope = useUiScope();
   const name = stringProp(node, 'bind');
   const { ref, act } = scope;

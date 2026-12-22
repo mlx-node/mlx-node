@@ -1,6 +1,7 @@
 #![deny(clippy::all)]
 
 mod catalog;
+mod date;
 mod diff;
 pub mod docs;
 mod expr;

@@ -239,6 +239,36 @@ fn widgets() -> String {
     )
 }
 
+fn parts() -> String {
+    let mut t = Trace::new();
+    t.stream(1, &answer("parts"), 9);
+    let key = t.key(1, 2);
+    for (n, (name, v)) in [
+        ("end", json!("2027-05-08")),
+        ("arrive", json!("16:30")),
+        ("adapter", json!(true)),
+        ("stars", json!(4)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        t.input(UiInput {
+            entry: 1,
+            ordinal: 2,
+            key: key.clone(),
+            name: name.into(),
+            value: v,
+            client: "page-a".into(),
+            n: n as f64 + 1.0,
+        });
+    }
+    t.finish(
+        "parts",
+        1,
+        "Timeline, Flow, Rings, Rating, Details, Check, DateField, TimeField, a Stat trend and the share, radar and funnel charts, then four inputs",
+    )
+}
+
 fn edits() -> String {
     let card = |cost: bool| {
         format!(
@@ -285,6 +315,7 @@ const FIXTURES: &[(&str, Make)] = &[
     ("broken", broken),
     ("budget", budget),
     ("widgets", widgets),
+    ("parts", parts),
     ("edits", edits),
 ];
 

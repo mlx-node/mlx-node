@@ -89,6 +89,7 @@ const PROMPTS: Record<string, Record<number, string>> = {
     2: 'How far is my setup?',
     4: 'Compare three small cameras for a hiking trip.',
   },
+  parts: { 0: 'Plan five nights in Kyoto and help me pick a hotel.' },
   edits: { 0: 'Plan a short trip.', 2: 'What should I pack?' },
 };
 

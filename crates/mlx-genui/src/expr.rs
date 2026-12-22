@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::date::{later, parse_time, print_date, print_time, read_date};
 use crate::format::{format, locale_text, parse_number, round_to, to_fixed};
 use crate::lex::{self, Closes, Lexed};
 use crate::value::{
@@ -56,6 +57,10 @@ pub enum Builtin {
     Number,
     ToFixed,
     ToLocale,
+    Days,
+    AddDays,
+    Minutes,
+    AddMinutes,
 }
 
 impl Builtin {
@@ -72,6 +77,10 @@ impl Builtin {
             "abs" => Builtin::Abs,
             "sqrt" => Builtin::Sqrt,
             "Number" | "parseFloat" => Builtin::Number,
+            "days" => Builtin::Days,
+            "addDays" => Builtin::AddDays,
+            "minutes" => Builtin::Minutes,
+            "addMinutes" => Builtin::AddMinutes,
             _ => return None,
         })
     }
@@ -86,7 +95,11 @@ impl Builtin {
     }
 }
 
-const CALLS: &str = "only round, min, max, abs, floor, ceil, pow, sqrt and format can be called";
+const CALLS: &str = "only round, min, max, abs, floor, ceil, pow, sqrt, format, days, addDays, minutes and \
+                     addMinutes can be called";
+/// Past the days of the years 1 to 9999, so a day plus this many is in no year of a date.
+const MAX_DAYS: f64 = 4e6;
+const MAX_MINUTES: f64 = 1e9;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -976,6 +989,8 @@ struct Ev<'s> {
     scope: &'s dyn Scope,
     steps: u32,
     errors: Vec<EvalError>,
+    /// A date or a time that nobody picked yet was read: what has no value because of it is no error.
+    unset: bool,
 }
 
 /// Evaluate with the budgets of 4.3. A failed part gives `null` and one error; an expression over budget gives
@@ -990,6 +1005,7 @@ pub fn eval_in(e: &Expr, scope: &dyn Scope, steps: &mut u32) -> (Value, Vec<Eval
         scope,
         steps: *steps,
         errors: Vec::new(),
+        unset: false,
     };
     let r = ev.eval(e);
     *steps = ev.steps;
@@ -1011,10 +1027,17 @@ impl Ev<'_> {
     }
 
     fn fail_as(&mut self, code: &'static str, message: String) -> Value {
-        if self.errors.len() < 4 {
+        if self.errors.len() < 4 && !self.unset {
             self.errors.push(EvalError { code, message });
         }
         Value::Null
+    }
+
+    /// The day or the time in an argument; `""` is one that nobody picked yet.
+    fn moment(&mut self, v: Option<&Value>, read: fn(&str) -> Option<i64>) -> Option<i64> {
+        let text = v?.as_str()?;
+        self.unset |= text.is_empty();
+        read(text)
     }
 
     fn step(&mut self) -> Result<(), Abort> {
@@ -1229,6 +1252,14 @@ impl Ev<'_> {
                 let Some(x) = args.first() else {
                     return Ok(self.fail("format needs a value"));
                 };
+                let kind = args.get(1).and_then(Value::as_str);
+                self.unset |= matches!(kind, Some("date" | "weekday")) && x.as_str() == Some("");
+                if self.unset
+                    && matches!(x, Value::Null | Value::String(_))
+                    && x.as_str().is_none_or(str::is_empty)
+                {
+                    return Ok(Value::Null);
+                }
                 let out = format(x, args.get(1), args.get(2));
                 if out.as_str().is_some_and(|s| s.len() > MAX_STR) {
                     return Err(Abort);
@@ -1239,6 +1270,48 @@ impl Ev<'_> {
                 (Some(x), Some(y)) => num(x.powf(y)),
                 _ => self.fail("pow needs two numbers"),
             },
+            Builtin::Days => {
+                let (a, b) = (
+                    self.moment(args.first(), read_date),
+                    self.moment(args.get(1), read_date),
+                );
+                match a.zip(b) {
+                    Some((a, b)) => num((b - a) as f64),
+                    None => self.fail("days needs two dates such as \"2027-01-05\""),
+                }
+            }
+            Builtin::AddDays => {
+                let n = args.get(1).and_then(to_num);
+                let n = n.filter(|n| n.fract() == 0.0 && n.abs() <= MAX_DAYS);
+                match self.moment(args.first(), read_date).zip(n) {
+                    Some((day, n)) => match print_date(day + n as i64) {
+                        Some(date) => Value::String(date),
+                        None => self.fail("addDays leaves the years 1 to 9999"),
+                    },
+                    None => self.fail(
+                        "addDays needs a date such as \"2027-01-05\" and a whole number of days",
+                    ),
+                }
+            }
+            Builtin::Minutes => {
+                let (a, b) = (
+                    self.moment(args.first(), parse_time),
+                    self.moment(args.get(1), parse_time),
+                );
+                match a.zip(b) {
+                    Some((a, b)) => num(later(b, -a) as f64),
+                    None => self.fail("minutes needs two times such as \"09:30\""),
+                }
+            }
+            Builtin::AddMinutes => {
+                let n = args.get(1).and_then(to_num).map(f64::round);
+                let n = n.filter(|n| n.abs() <= MAX_MINUTES);
+                match self.moment(args.first(), parse_time).zip(n) {
+                    Some((time, n)) => Value::String(print_time(later(time, n as i64))),
+                    None => self
+                        .fail("addMinutes needs a time such as \"09:30\" and a number of minutes"),
+                }
+            }
             Builtin::Floor
             | Builtin::Ceil
             | Builtin::Abs

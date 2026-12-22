@@ -42,6 +42,9 @@ export function useUiScope(): UiScope {
   return scope;
 }
 
+/** The title of the card a part is in: a chart with the same title does not say it again. */
+export const CardTitle = createContext<string | undefined>(undefined);
+
 /** How the numbers of one place (a stat, a column, a chart) read. The phone reads them the same (`UiFormat`). */
 export interface NumberStyle {
   /** All of them can be years, and they have no unit: 2026, not 2,026. */

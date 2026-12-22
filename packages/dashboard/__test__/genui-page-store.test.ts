@@ -18,7 +18,7 @@ import { stripUiSource } from '../ui/src/lib/ui-source.js';
 import { applyUiOps, type UiEntries, type UiFenceState, uiFromSnapshot } from '../ui/src/lib/ui-store.js';
 
 const FIXTURES = join(import.meta.dirname, '../../../crates/mlx-genui/fixtures');
-const NAMES = ['tokyo', 'genui', 'broken', 'budget', 'widgets', 'edits'] as const;
+const NAMES = ['tokyo', 'genui', 'broken', 'budget', 'widgets', 'parts', 'edits'] as const;
 
 interface Fixture {
   steps: { call: string; result: { ops?: UiOp[]; result?: { ops: UiOp[] } } }[];

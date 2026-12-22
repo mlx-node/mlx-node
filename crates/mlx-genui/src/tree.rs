@@ -335,8 +335,35 @@ impl TreeDoc {
                     kinds = Some((columns, Box::default()));
                 }
             }
-            Tag::KeyValue | Tag::Steps | Tag::Tabs | Tag::Choice => ctx.items = n.holder.kids.len(),
+            Tag::KeyValue | Tag::Steps | Tag::Tabs | Tag::Choice | Tag::Rings | Tag::Timeline => {
+                ctx.items = n.holder.kids.len()
+            }
             _ => {}
+        }
+        if let (Some(most), Some(parent)) = (tag.most(), n.parent) {
+            let list = &p.nodes[parent as usize];
+            let place = list.holder.kids.partition_point(|&k| (k as usize) < i);
+            if place >= most {
+                if place == most {
+                    errors.push(PropError {
+                        at: n.at,
+                        code: "limit",
+                        message: format!(
+                            "a {} has more than {most} parts; the rest are not drawn",
+                            list.tag.name()
+                        ),
+                    });
+                }
+                let node = UiNode {
+                    id: n.id.clone(),
+                    tag: tag.name().to_string(),
+                    props: Map::new(),
+                    kids: None,
+                    text: text.map(|_| String::new()),
+                    hidden: true,
+                };
+                return (node, errors, None);
+            }
         }
         ctx.live_text = n.segs.iter().any(|seg| matches!(seg, Seg::Expr(..)))
             || ["text", "label"]

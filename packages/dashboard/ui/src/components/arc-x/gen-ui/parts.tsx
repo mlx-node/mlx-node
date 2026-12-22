@@ -1,16 +1,7 @@
 import type { UiNode, UiValue } from '@mlx-node/genui/types';
 import { Check, CircleAlert, CircleCheck, Info, TriangleAlert } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useId,
-  useMemo,
-  useState,
-  type ReactElement,
-  type ReactNode,
-} from 'react';
+import { useContext, useEffect, useId, useMemo, useState, type ReactElement, type ReactNode } from 'react';
 
 import { CHAT } from '../../../lib/chat-strings';
 import { cn } from '../../../lib/cn';
@@ -33,11 +24,16 @@ import { parseNumeric } from '../number-value/parse-numeric';
 import { OptionList } from '../option-list/option-list';
 import { InPanel, Panel } from '../panel/panel';
 import { StackedBarChart } from '../stacked-bar-chart/stacked-bar-chart';
+import { useOwnHeight } from '../stage-swap/use-own-height';
 import { StatReading } from '../stat-tile/stat-tile';
 import { TrendChart } from '../trend-chart/trend-chart';
+import { StatTrend, UiFlow, UiFunnel, UiRadar, UiRings, UiShare } from './charts';
+import { UiDetails, UiRating, UiTimeline } from './content';
 import styles from './gen-ui.module.css';
 import { UiInput, UiNumberField, UiSegmented, UiSelect, UiSlider, UiToggle } from './inputs';
+import { UiCheck, UiDateField, UiTimeField } from './pickers';
 import {
+  CardTitle,
   flag,
   kidsOf,
   numberProp,
@@ -71,10 +67,13 @@ const FILLS: ReadonlySet<string> = new Set([
   'Slider',
   'Input',
   'Select',
+  'Flow',
+  'Rings',
+  'Timeline',
+  'Details',
+  'DateField',
+  'TimeField',
 ]);
-
-/** The title of the card a part is in: a chart with the same title does not say it again. */
-const CardTitle = createContext<string | undefined>(undefined);
 
 /** The parts of these ids, in order. */
 export function UiKids({ ids, depth }: { ids: readonly string[] | undefined; depth: number }): ReactNode {
@@ -117,7 +116,30 @@ function partOf(node: UiNode, depth: number): ReactNode | undefined {
     case 'Table':
       return <UiTable node={node} />;
     case 'Chart':
-      return <UiChart node={node} />;
+      switch (node.props.kind) {
+        case 'share':
+          return <UiShare node={node} />;
+        case 'radar':
+          return <UiRadar node={node} />;
+        case 'funnel':
+          return <UiFunnel node={node} />;
+        default:
+          return <UiChart node={node} />;
+      }
+    case 'Flow':
+      return <UiFlow node={node} />;
+    case 'Rings':
+      return <UiRings node={node} />;
+    case 'Timeline':
+      return <UiTimeline node={node} />;
+    case 'Details':
+      return (
+        <UiDetails node={node}>
+          <UiKids ids={node.kids} depth={depth} />
+        </UiDetails>
+      );
+    case 'Rating':
+      return <UiRating node={node} />;
     case 'Steps':
       return <UiSteps node={node} />;
     case 'Diff':
@@ -155,6 +177,12 @@ function partOf(node: UiNode, depth: number): ReactNode | undefined {
       return <UiInput node={node} />;
     case 'NumberField':
       return <UiNumberField node={node} />;
+    case 'Check':
+      return <UiCheck node={node} />;
+    case 'DateField':
+      return <UiDateField node={node} />;
+    case 'TimeField':
+      return <UiTimeField node={node} />;
     case 'Broken':
       return <UiBroken />;
     default:
@@ -286,7 +314,7 @@ function UiStat({ node }: { node: UiNode }): ReactElement {
   return (
     <div className={cn(styles.stat, styles.tone)} data-tone={tone}>
       <span className={styles.statLabel}>{stringProp(node, 'label') ?? ''}</span>
-      <span className={delta === '' && tone !== 'neutral' ? styles.statTone : undefined}>
+      <span className={cn(styles.statValue, delta === '' && tone !== 'neutral' && styles.statTone)}>
         {value !== '' && parseNumeric(value) !== null ? (
           <StatReading value={value} unit={unit} />
         ) : (
@@ -302,6 +330,7 @@ function UiStat({ node }: { node: UiNode }): ReactElement {
           {delta}
         </span>
       ) : null}
+      <StatTrend node={node} />
     </div>
   );
 }
@@ -721,6 +750,7 @@ function UiBroken(): ReactElement {
 export function SourceNotice(props: { text: string; source: string; action?: ReactNode }): ReactElement {
   const [open, setOpen] = useState(false);
   const still = useStaticMotion();
+  const ownHeight = useOwnHeight();
   return (
     <div className={styles.notice}>
       <NoticeLine
@@ -740,6 +770,7 @@ export function SourceNotice(props: { text: string; source: string; action?: Rea
         {open ? (
           <motion.div
             key="source"
+            {...ownHeight}
             className={styles.source}
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: 'auto', opacity: 1 }}

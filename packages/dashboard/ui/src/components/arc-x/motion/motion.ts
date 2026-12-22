@@ -67,6 +67,8 @@ export const motionX = {
   },
   /** x positions both paths are resampled to before a line reshape. */
   morphSamples: 48,
+  /** The pull of a reel's spring, which has no overshoot: after a flick or a drag, and for a key. */
+  reel: { land: 260, key: 300 },
   /** The canvas springs of the activity terrain. A 3D chart and its camera keep the longer chart timings. */
   terrain: {
     rise: { type: 'spring', visualDuration: 0.7, bounce: 0 },
@@ -83,8 +85,13 @@ export const motionX = {
   },
 } as const;
 
+export interface SpringPreset {
+  readonly visualDuration: number;
+  readonly bounce: number;
+}
+
 /** Motion's mapping of a spring's duration and bounce to its constants, so a canvas spring matches the DOM ones. */
-export function springCoefficients(spring: { readonly visualDuration: number; readonly bounce: number }): {
+export function springCoefficients(spring: SpringPreset): {
   k: number;
   c: number;
 } {

@@ -1,0 +1,250 @@
+.panel.panel {
+  width: min(320px, calc(100vw - 20px));
+  padding: var(--space-4);
+}
+
+.head {
+  display: flex;
+  min-height: var(--control-height-sm);
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+/* The words line up with the days: the padding of the button is outside. */
+.title {
+  display: inline-flex;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-start: calc(var(--space-1-5) * -1);
+  border: 0;
+  border-radius: var(--radius-inset);
+  padding: 0 var(--space-1-5);
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-base);
+  font-weight: 500;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.title:active {
+  background: var(--surface-muted);
+}
+
+.titleWords {
+  position: relative;
+  display: grid;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.titleWords > span {
+  grid-area: 1 / 1;
+}
+
+.titleMark {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-muted);
+}
+
+/* The marks of the last two buttons end on the edge of the days. */
+.nav {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-0-5);
+  margin-inline-end: calc(var(--space-1-5) * -1);
+}
+
+.nav > .today {
+  padding-inline: var(--space-2);
+}
+
+.nav > .step {
+  width: var(--control-height-sm);
+  padding-inline: 0;
+}
+
+.nav > .step[aria-disabled='true'] {
+  color: var(--text-muted);
+  cursor: default;
+  opacity: 0.42;
+}
+
+/* The days keep the place under the reels, so the panel keeps its height. */
+.body,
+.months {
+  display: grid;
+}
+
+.body > *,
+.months > * {
+  min-width: 0;
+  grid-area: 1 / 1;
+}
+
+.reels {
+  align-self: center;
+}
+
+.weekdays,
+.week {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  column-gap: var(--space-1);
+}
+
+.weekdays {
+  margin-bottom: var(--space-1-5);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 24px;
+  text-align: center;
+}
+
+.pane {
+  position: relative;
+}
+
+.grid {
+  display: grid;
+  row-gap: var(--space-1);
+}
+
+.day {
+  position: relative;
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  aspect-ratio: 1;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  padding: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color var(--duration-fast) var(--ease-standard) var(--number-delay, 0ms);
+}
+
+/* The inner circle answers the pointer; the cell never moves, so its place to press stays. */
+.day::before {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  content: '';
+  transition: scale var(--duration-spring) var(--ease-spring);
+}
+
+.number {
+  position: relative;
+  transition: scale var(--duration-spring) var(--ease-spring);
+}
+
+.disk {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: calc((100% - 6 * var(--space-1)) / 7);
+  aspect-ratio: 1;
+  pointer-events: none;
+}
+
+.diskFill {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  transition: scale var(--duration-spring) var(--ease-spring);
+}
+
+.day[data-outside] {
+  color: var(--text-muted);
+}
+
+.day[aria-current='date'],
+.day[data-picked] {
+  font-weight: 500;
+}
+
+/* It takes the color of the number, so it turns with it when the disk comes. */
+.day[aria-current='date'] > .number::after {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: calc(50% - 2px);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentcolor;
+  content: '';
+}
+
+.day[data-picked] {
+  color: var(--accent-foreground);
+}
+
+.day:active:not(:disabled)::before,
+.day:active:not(:disabled) > .number,
+.pane:has(.day[data-picked]:active) .diskFill {
+  scale: 0.95;
+  transition: scale var(--duration-instant) var(--ease-standard);
+}
+
+.day:disabled {
+  cursor: default;
+}
+
+.day:disabled:not([data-picked]) > .number {
+  opacity: 0.42;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .title:hover {
+    background: var(--surface-muted);
+  }
+  .day:hover:not(:disabled, [data-picked])::before {
+    background: var(--surface-muted);
+  }
+  .nav > .step[aria-disabled='true']:hover {
+    background: transparent;
+    color: var(--text-muted);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .title,
+  .day {
+    transition: none;
+  }
+  .day::before,
+  .day > .number,
+  .diskFill,
+  .day:active:not(:disabled)::before,
+  .day:active:not(:disabled) > .number,
+  .pane:has(.day[data-picked]:active) .diskFill {
+    scale: none;
+    transition: none;
+  }
+}

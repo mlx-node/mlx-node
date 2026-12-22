@@ -1,10 +1,10 @@
 /**
- * A short eval of the generated UI prompts on a running engine: 30 asks (10 that should draw a view, 10 that should
- * not, 10 that should use a ```ui-request marker), each with thinking off and on, through the system prompt a Chat
+ * A short eval of the generated UI prompts on a running engine: 42 asks (10 that should draw a view, 10 that should
+ * not, 10 that should use a ```ui-request marker, 12 that one part fits best), each with thinking off and on, through the system prompt a Chat
  * session gets. No ask is one of the prompt's own examples. Each answer goes through the engine (`UiDocs`) as the Chat feeds it, and each marker through the UI
  * pass the app runs after a turn. No gate: it prints the counts.
  *
- *   oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--limit N] [--out FILE]
+ *   oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--kind draw|none|marker|part] [--limit N] [--out FILE]
  *
  * `--out` adds one JSON line per ask: the answer, its fences with their errors, and the text of each pass.
  *
@@ -26,9 +26,11 @@ import { PASS_MAX_TOKENS, streamMessage, UiPassRunner, type PassHold } from '../
 import { noUiRecords } from '../../src/chat/ui/store.js';
 import type { GenuiModule, UiEntry, UiPassAsk } from '../../src/chat/ui/types.js';
 
-type Kind = 'draw' | 'none' | 'marker';
+const KINDS = ['draw', 'none', 'marker', 'part'] as const;
+type Kind = (typeof KINDS)[number];
 
-const ASKS: ReadonlyArray<{ kind: Kind; text: string }> = [
+/** `fits`: the tags, chart kinds or props that answer the ask well. */
+const ASKS: ReadonlyArray<{ kind: Kind; text: string; fits?: readonly string[] }> = [
   { kind: 'draw', text: 'Compare two flats: Nord $1,450 rent, 25 min to work; Harbor $1,720 rent, 10 min to work.' },
   { kind: 'draw', text: 'I want to start a sport this winter. Help me choose.' },
   { kind: 'draw', text: 'How much does parking cost me at $4 an hour?' },
@@ -74,6 +76,54 @@ const ASKS: ReadonlyArray<{ kind: Kind; text: string }> = [
     text: 'Compare five cities to live in by rent, salary and sunshine: Lisbon, Berlin, Austin, Taipei, Melbourne.',
   },
   { kind: 'marker', text: 'Build a recipe scaler: servings and the amounts of flour, sugar, eggs and butter.' },
+  {
+    kind: 'part',
+    fits: ['share'],
+    text: 'Where does my day go: 8 h sleep, 8 h work, 2 h travel, 3 h family, 3 h free?',
+  },
+  {
+    kind: 'part',
+    fits: ['radar'],
+    text: 'Compare two laptops by their scores out of 10. Air: speed 7, screen 8, battery 9, keyboard 8, price 6. Pro: speed 9, screen 9, battery 7, keyboard 8, price 4.',
+  },
+  {
+    kind: 'part',
+    fits: ['funnel'],
+    text: 'Of 900 people who got my newsletter, 320 opened it, 75 clicked and 12 bought. Show me where I lose them.',
+  },
+  {
+    kind: 'part',
+    fits: ['Flow'],
+    text: 'Show where our power comes from and where it goes: solar 40 and grid 60 kWh into the house, then heating 55, cooking 15 and the car 30.',
+  },
+  {
+    kind: 'part',
+    fits: ['Rings', 'Progress'],
+    text: 'My goals today: 1.4 of 2 litres of water, 6,100 of 8,000 steps, 25 of 30 minutes of reading.',
+  },
+  { kind: 'part', fits: ['Timeline'], text: 'Plan my Saturday in Lisbon hour by hour.' },
+  {
+    kind: 'part',
+    fits: ['Details'],
+    text: 'Show the four phases of the French Revolution. I want to open a phase to read more about it.',
+  },
+  {
+    kind: 'part',
+    fits: ['Rating'],
+    text: 'Show the review stars of three cafes: Luna 4.6, Moka 4.1, Brisa 3.7, with one good dish of each.',
+  },
+  { kind: 'part', fits: ['Check'], text: 'Give me a cleaning list for my flat that I can tick off.' },
+  { kind: 'part', fits: ['DateField'], text: 'Let me pick a start date and show me when a 30-day challenge ends.' },
+  {
+    kind: 'part',
+    fits: ['TimeField'],
+    text: 'Let me set my wake-up time and tell me when to go to bed for 8 hours of sleep.',
+  },
+  {
+    kind: 'part',
+    fits: ['trend', 'line', 'area'],
+    text: 'My weight in the last 6 weeks: 82, 81.4, 81, 80.1, 79.8, 79.2 kg. Show where I am now.',
+  },
 ];
 
 interface Counts {
@@ -86,6 +136,8 @@ interface Counts {
   markers: number;
   passesSettled: number;
   passesFailed: number;
+  /** Asks answered with a part that fits. */
+  fitting: number;
 }
 
 function zero(): Counts {
@@ -99,6 +151,7 @@ function zero(): Counts {
     markers: 0,
     passesSettled: 0,
     passesFailed: 0,
+    fitting: 0,
   };
 }
 
@@ -111,7 +164,7 @@ function noTrailingSlash(url: string): string {
 function usage(message: string): never {
   console.error(message);
   console.error(
-    'usage: oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--limit N] [--out FILE]',
+    'usage: oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--kind draw|none|marker|part] [--limit N] [--out FILE]',
   );
   process.exit(2);
 }
@@ -120,6 +173,7 @@ interface Args {
   url: string;
   model: string;
   modes: boolean[];
+  kinds: readonly Kind[];
   limit: number;
   out: string | null;
 }
@@ -128,6 +182,7 @@ function readArgs(argv: readonly string[]): Args {
   const plain: string[] = [];
   let out: string | null = null;
   let modes = [false, true];
+  let kinds: readonly Kind[] = KINDS;
   let limit = ASKS.length;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -135,6 +190,10 @@ function readArgs(argv: readonly string[]): Args {
       const value = argv[++i];
       if (value !== 'off' && value !== 'on') usage('--only takes off or on');
       modes = [value === 'on'];
+    } else if (arg === '--kind') {
+      const value = argv[++i];
+      kinds = KINDS.filter((kind) => kind === value);
+      if (kinds.length === 0) usage('--kind takes draw, none, marker or part');
     } else if (arg === '--limit') {
       const value = Number(argv[++i]);
       if (!Number.isInteger(value) || value < 1) usage('--limit takes a whole number of asks per kind');
@@ -146,7 +205,7 @@ function readArgs(argv: readonly string[]): Args {
     }
   }
   if (plain.length !== 2) usage('give the engine url and the model id');
-  return { url: noTrailingSlash(plain[0]!), model: plain[1]!, modes, limit, out };
+  return { url: noTrailingSlash(plain[0]!), model: plain[1]!, modes, kinds, limit, out };
 }
 
 async function tokenFor(url: string): Promise<string> {
@@ -215,16 +274,25 @@ function count(into: Counts, entries: readonly UiEntry[]): void {
   if (view) into.answersWithView += 1;
 }
 
+/** The tags, chart kinds and props of a view that an ask can fit. */
+function usedParts(entries: readonly UiEntry[]): string[] {
+  const used = new Set<string>();
+  for (const node of entries.flatMap((entry) => entry.fences.flatMap((fence) => fence.nodes))) {
+    used.add(node.tag);
+    if (typeof node.props.kind === 'string') used.add(node.props.kind);
+    if (Array.isArray(node.props.trend)) used.add('trend');
+  }
+  return [...used];
+}
+
 async function main(): Promise<void> {
-  const { url, model, modes, limit, out } = readArgs(process.argv.slice(2));
+  const { url, model, modes, kinds, limit, out } = readArgs(process.argv.slice(2));
   if (out !== null) writeFileSync(out, '');
   const token = await tokenFor(url);
   const target = { url, token };
   const genui = (await import('@mlx-node/genui')) as GenuiModule;
   const system = chatSystem(model);
-  const asks = (['draw', 'none', 'marker'] as const).flatMap((kind) =>
-    ASKS.filter((a) => a.kind === kind).slice(0, limit),
-  );
+  const asks = kinds.flatMap((kind) => ASKS.filter((a) => a.kind === kind).slice(0, limit));
 
   const feeds = new Map<string, ConversationUiFeed>();
   const passDone = new Map<string, () => void>();
@@ -241,7 +309,7 @@ async function main(): Promise<void> {
   });
 
   for (const thinking of modes) {
-    const byKind: Record<Kind, Counts> = { draw: zero(), none: zero(), marker: zero() };
+    const byKind: Record<Kind, Counts> = { draw: zero(), none: zero(), marker: zero(), part: zero() };
     console.log(`\nthinking ${thinking ? 'on' : 'off'}`);
     for (const [n, ask] of asks.entries()) {
       const counts = byKind[ask.kind];
@@ -287,6 +355,9 @@ async function main(): Promise<void> {
       }
       const entries = feed.snapshot();
       count(counts, entries);
+      const used = usedParts(entries);
+      const fits = ask.fits?.some((part) => used.includes(part)) ?? null;
+      if (fits === true) counts.fitting += 1;
       if (out !== null) {
         const fences = entries.flatMap((entry) =>
           entry.fences.map(({ meta }) => ({
@@ -296,27 +367,29 @@ async function main(): Promise<void> {
             pass: meta.key === undefined ? null : (records[meta.key]?.pass ?? null),
           })),
         );
-        appendFileSync(out, `${JSON.stringify({ kind: ask.kind, thinking, ask: ask.text, text, fences })}\n`);
+        appendFileSync(
+          out,
+          `${JSON.stringify({ kind: ask.kind, thinking, ask: ask.text, fits, used, text, fences })}\n`,
+        );
       }
       await feed.close();
       feeds.delete(id);
       passDone.delete(id);
     }
-    const draw = byKind.draw;
-    const none = byKind.none;
-    const marker = byKind.marker;
-    const shouldNot = none.inlineClean + none.inlineWithErrors + none.inlineBroken + none.markers;
-    console.log(
-      `  should draw   ${draw.asks}: ${draw.answersWithView} drew; inline fences settled clean ${draw.inlineClean}, ` +
-        `with errors ${draw.inlineWithErrors}, broken ${draw.inlineBroken}; markers ${draw.markers}; failed calls ${draw.failedCalls}`,
-    );
-    console.log(
-      `  should not    ${none.asks}: fences that should not exist ${shouldNot}; failed calls ${none.failedCalls}`,
-    );
-    console.log(
-      `  marker        ${marker.asks}: markers ${marker.markers}, passes settled ${marker.passesSettled}, failed ` +
-        `${marker.passesFailed}; inline fences settled clean ${marker.inlineClean}; failed calls ${marker.failedCalls}`,
-    );
+    const { draw, none, marker, part } = byKind;
+    const drawn = (c: Counts): string =>
+      `${c.answersWithView} drew; inline fences settled clean ${c.inlineClean}, with errors ${c.inlineWithErrors}, ` +
+      `broken ${c.inlineBroken}; markers ${c.markers}, passes settled ${c.passesSettled}, failed ${c.passesFailed}; ` +
+      `failed calls ${c.failedCalls}`;
+    if (draw.asks > 0) console.log(`  should draw   ${draw.asks}: ${drawn(draw)}`);
+    if (none.asks > 0) {
+      const shouldNot = none.inlineClean + none.inlineWithErrors + none.inlineBroken + none.markers;
+      console.log(
+        `  should not    ${none.asks}: fences that should not exist ${shouldNot}; failed calls ${none.failedCalls}`,
+      );
+    }
+    if (marker.asks > 0) console.log(`  large view    ${marker.asks}: ${drawn(marker)}`);
+    if (part.asks > 0) console.log(`  one part fits ${part.asks}: ${part.fitting} used it, ${drawn(part)}`);
   }
   runner.close();
 }

@@ -56,6 +56,8 @@ import {
   TimelineSection,
   TrendSection,
 } from './data-sections';
+import { GenUiChartsSection } from './genui-charts-sections';
+import { GenUiPartsSection } from './genui-parts-sections';
 import { GenUiSettledSection, GenUiStatesSection, GenUiStreamingSection } from './genui-sections';
 import {
   AgentMarkSection,
@@ -596,6 +598,18 @@ function Gallery(): ReactElement {
         note="What no recording holds: broken and failed inline views (code + Fix), a waiting inline view (nothing), a pass building, failed (Try again, Show source), refused (the problem line), and line and area charts."
       >
         <GenUiStatesSection />
+      </Section>
+      <Section
+        title="Generated views · more charts"
+        note="Share, radar, funnel, flow, rings and the trend of a stat, in a wide card and at the width of a phone, with the edge cases of docs/intelligent-ui-components.md. Sliders change the values."
+      >
+        <GenUiChartsSection />
+      </Section>
+      <Section
+        title="Generated views · more parts"
+        note="Timeline, details, rating, checks, date and time fields, in a wide card and at the width of a phone. Controls work: a stand-in host echoes values."
+      >
+        <GenUiPartsSection />
       </Section>
       <Section
         title="PlanList, EventRow, RuleLabel, ThreadMark"

@@ -13,7 +13,7 @@ import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import type { TranscriptOp } from '../src/chat/types.js';
 import { ConversationUiFeed, type UiFenceRef } from '../src/chat/ui/feed.js';
 import { PASS_BUSY_RETRY_MS, PASS_FEED_MS, UiPassRunner, type PassHold } from '../src/chat/ui/pass.js';
-import { UI_PASS_PROMPT } from '../src/chat/ui/prompt.js';
+import { UI_CATALOG, UI_CHAT_PROMPT, UI_PASS_PROMPT } from '../src/chat/ui/prompt.js';
 import { noUiRecords } from '../src/chat/ui/store.js';
 import type { GenuiModule, UiOp, UiPassAsk, UiStoredPass } from '../src/chat/ui/types.js';
 
@@ -368,5 +368,56 @@ describe('the UI pass', () => {
     again.pass(ref, pass!.text, true);
     expect(passStatus(again, ref)).toBe('settled');
     expect(bodies).toHaveLength(1);
+  });
+});
+
+/** The tag lines of the catalog, each with the lines that continue it. */
+function catalogTags(): string[] {
+  const items: string[] = [];
+  let open = false;
+  for (const line of UI_CATALOG.slice(UI_CATALOG.indexOf('## Tags')).split('\n')) {
+    if (line.startsWith('- ')) {
+      open = line.startsWith('- <');
+      if (open) items.push(line.slice(2));
+    } else if (line.startsWith('  ') && open) {
+      items[items.length - 1] += `\n${line}`;
+    } else {
+      open = false;
+    }
+  }
+  return items;
+}
+
+function inlineFences(text: string) {
+  const docs = new genui.UiDocs(null);
+  docs.update([{ entry: 0, text, done: true }]);
+  return (docs.snapshot()[0]?.fences ?? []).filter((fence) => fence.meta.kind === 'inline');
+}
+
+describe('the view prompts on the engine', () => {
+  // Mutation: teach a tag, a prop or a kind that the engine does not have → red.
+  it('every tag line of the catalog draws its tag with no error', () => {
+    const items = catalogTags();
+    expect(items.length).toBeGreaterThan(30);
+    for (const item of items) {
+      const tag = item.slice(1).split('>')[0]!.split(' ')[0]!;
+      const [fence] = inlineFences(`\`\`\`ui\n${item.replace('tone="…"', 'tone="info"')}\n\`\`\`\n`);
+      expect({ item, errors: fence?.meta.errors }).toEqual({ item, errors: [] });
+      const drawn = fence!.nodes.map((node) => node.tag);
+      expect(drawn).not.toContain('Broken');
+      if (tag !== 'State') expect(drawn[0]).toBe(tag);
+    }
+  });
+
+  it('every example draws with no error', () => {
+    for (const [prompt, count] of [
+      [UI_CHAT_PROMPT, 4],
+      [UI_PASS_PROMPT, 4],
+    ] as const) {
+      const fences = inlineFences(prompt);
+      expect(fences.map((fence) => [fence.meta.status, fence.meta.errors])).toEqual(
+        Array.from({ length: count }, () => ['settled', []]),
+      );
+    }
   });
 });

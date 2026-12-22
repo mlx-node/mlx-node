@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use crate::date::{read_date, show_date, show_weekday};
 use crate::value::{as_f64, display_text, fmt_num};
 
 /// Round half away from zero to `digits` (0-6) decimals, on the shortest decimal text of `x`, so `1.005` rounds
@@ -246,6 +247,13 @@ pub fn format(x: &Value, kind: Option<&Value>, arg: Option<&Value>) -> Value {
         Some(Value::String(k)) => k.as_str(),
         _ => "",
     };
+    if let Some(day) = x.as_str().and_then(read_date) {
+        match kind {
+            "date" => return Value::String(show_date(day)),
+            "weekday" => return Value::String(show_weekday(day).into()),
+            _ => {}
+        }
+    }
     let Some(n) = number_of(x) else {
         let mut out = String::new();
         display_text(x, &mut out);

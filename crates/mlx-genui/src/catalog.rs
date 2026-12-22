@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::date::{parse_date, parse_time, print_time};
 use crate::diff::segments;
 use crate::format::{number_of, show_num, show_nums};
 use crate::value::{MAX_STR, as_f64, cut_to, display_text, num, strict_eq, utf16_len};
@@ -38,6 +39,16 @@ pub enum Tag {
     Segmented,
     Input,
     NumberField,
+    Flow,
+    Rings,
+    Ring,
+    Timeline,
+    Event,
+    Details,
+    Rating,
+    Check,
+    DateField,
+    TimeField,
 }
 
 /// What a tag holds between its start and end tags.
@@ -107,6 +118,20 @@ const ALIGN_WORDS: &Aliases = &[
     ("bottom", "end"),
     ("flex-end", "end"),
 ];
+const KINDS: [&str; 6] = ["bar", "line", "area", "share", "radar", "funnel"];
+const KIND_WORDS: &Aliases = &[
+    ("column", "bar"),
+    ("bars", "bar"),
+    ("split", "share"),
+    ("pie", "share"),
+    ("donut", "share"),
+    ("doughnut", "share"),
+    ("ring", "share"),
+    ("spider", "radar"),
+    ("web", "radar"),
+    ("polar", "radar"),
+    ("pipeline", "funnel"),
+];
 
 fn plain_word(s: &str) -> String {
     s.trim().to_ascii_lowercase().replace(['_', ' '], "-")
@@ -170,6 +195,16 @@ impl Tag {
             "Segmented" => Tag::Segmented,
             "Input" => Tag::Input,
             "NumberField" => Tag::NumberField,
+            "Flow" | "Sankey" => Tag::Flow,
+            "Rings" => Tag::Rings,
+            "Ring" => Tag::Ring,
+            "Timeline" => Tag::Timeline,
+            "Event" => Tag::Event,
+            "Details" | "Accordion" | "Collapsible" => Tag::Details,
+            "Rating" | "Stars" => Tag::Rating,
+            "Check" | "Checkbox" => Tag::Check,
+            "DateField" | "DatePicker" => Tag::DateField,
+            "TimeField" | "TimePicker" => Tag::TimeField,
             _ => return None,
         })
     }
@@ -206,21 +241,36 @@ impl Tag {
             Tag::Segmented => "Segmented",
             Tag::Input => "Input",
             Tag::NumberField => "NumberField",
+            Tag::Flow => "Flow",
+            Tag::Rings => "Rings",
+            Tag::Ring => "Ring",
+            Tag::Timeline => "Timeline",
+            Tag::Event => "Event",
+            Tag::Details => "Details",
+            Tag::Rating => "Rating",
+            Tag::Check => "Check",
+            Tag::DateField => "DateField",
+            Tag::TimeField => "TimeField",
         }
     }
 
     pub fn content(self) -> Content {
         match self {
-            Tag::Group | Tag::Card | Tag::Stack | Tag::Columns | Tag::Tab => Content::Parts,
+            Tag::Group | Tag::Card | Tag::Stack | Tag::Columns | Tag::Tab | Tag::Details => {
+                Content::Parts
+            }
             Tag::KeyValue => Content::List(Tag::Item),
             Tag::Table => Content::List(Tag::Row),
             Tag::Steps => Content::List(Tag::Step),
             Tag::Tabs => Content::List(Tag::Tab),
             Tag::Choice => Content::List(Tag::Option),
+            Tag::Rings => Content::List(Tag::Ring),
+            Tag::Timeline => Content::List(Tag::Event),
             Tag::Heading
             | Tag::Text
             | Tag::Item
             | Tag::Step
+            | Tag::Event
             | Tag::Callout
             | Tag::Badge
             | Tag::Option
@@ -236,7 +286,13 @@ impl Tag {
             | Tag::Select
             | Tag::Segmented
             | Tag::Input
-            | Tag::NumberField => Content::Leaf,
+            | Tag::NumberField
+            | Tag::Flow
+            | Tag::Ring
+            | Tag::Rating
+            | Tag::Check
+            | Tag::DateField
+            | Tag::TimeField => Content::Leaf,
         }
     }
 
@@ -248,15 +304,27 @@ impl Tag {
             Tag::Step => Some(Tag::Steps),
             Tag::Tab => Some(Tag::Tabs),
             Tag::Option => Some(Tag::Choice),
+            Tag::Ring => Some(Tag::Rings),
+            Tag::Event => Some(Tag::Timeline),
+            _ => None,
+        }
+    }
+
+    /// How many of a child-only tag its parent draws.
+    pub fn most(self) -> Option<usize> {
+        match self {
+            Tag::Ring => Some(4),
+            Tag::Event => Some(50),
             _ => None,
         }
     }
 
     /// Inline tags whose text keeps its inline Markdown.
     pub fn marks(self) -> bool {
-        matches!(self, Tag::Text | Tag::Callout | Tag::Step)
+        matches!(self, Tag::Text | Tag::Callout | Tag::Step | Tag::Event)
     }
 
+    /// The tags that a `bind` belongs to. A `Rating` with none only shows its value.
     pub fn is_control(self) -> bool {
         matches!(
             self,
@@ -266,6 +334,10 @@ impl Tag {
                 | Tag::Segmented
                 | Tag::Input
                 | Tag::NumberField
+                | Tag::Rating
+                | Tag::Check
+                | Tag::DateField
+                | Tag::TimeField
         )
     }
 
@@ -468,6 +540,31 @@ impl<'a> Reader<'a, '_> {
         self.find(name).is_some_and(|a| a.value.is_null())
     }
 
+    /// `value` against a `max`: one that has no value now is 0.
+    fn amount(&mut self) -> Option<f64> {
+        if self.is_null("value") {
+            return Some(0.0);
+        }
+        self.number("value")
+    }
+
+    /// The `max` of a `value`: above 0, else 100.
+    fn whole(&mut self) -> f64 {
+        let max = self.number("max").unwrap_or(100.0);
+        if max > 0.0 {
+            return max;
+        }
+        self.above_0("max");
+        100.0
+    }
+
+    fn above_0(&mut self, name: &str) {
+        if let Some(a) = self.find(name) {
+            let (at, tag) = (a.at, self.tag.name());
+            self.bad(at, format!("{tag} {name} must be above 0"));
+        }
+    }
+
     fn required(&mut self, what: &str) -> Resolved {
         let tag = self.tag.name();
         let reason = format!("{tag} needs {what}");
@@ -543,7 +640,13 @@ pub fn resolve(
         return Resolved::Blank;
     }
     match tag {
-        Tag::Group | Tag::Columns | Tag::KeyValue | Tag::Steps | Tag::Tabs | Tag::State => {}
+        Tag::Group
+        | Tag::Columns
+        | Tag::KeyValue
+        | Tag::Steps
+        | Tag::Timeline
+        | Tag::Tabs
+        | Tag::State => {}
         Tag::Card => {
             put(&mut props, "title", r.words("title"));
             put(&mut props, "subtitle", r.words("subtitle"));
@@ -587,6 +690,7 @@ pub fn resolve(
             let unit = r.unit();
             let delta = r.number_or_string("delta");
             let tone = r.tone("neutral");
+            let trend = stat_trend(&mut r);
             let Some(label) = label else {
                 return r.required("a label");
             };
@@ -600,6 +704,9 @@ pub fn resolve(
                 props.insert("delta".into(), delta);
             }
             put_str(&mut props, "tone", tone);
+            if let Some(trend) = trend {
+                props.insert("trend".into(), Value::Array(trend));
+            }
         }
         Tag::Item => {
             let Some(label) = r.words("label") else {
@@ -648,32 +755,19 @@ pub fn resolve(
             }
         }
         Tag::Chart => {
-            let kind = r.find("kind").map(|a| (a.value.clone(), a.at));
-            let kind = match kind {
-                Some((Value::String(s), at)) => match s.as_str() {
-                    "bar" | "column" | "bars" => Some("bar"),
-                    "line" => Some("line"),
-                    "area" => Some("area"),
-                    _ => {
-                        r.bad(at, "Chart kind must be bar, line or area".into());
-                        Some("bar")
-                    }
-                },
-                Some((Value::Null, _)) | None => None,
-                Some((_, at)) => {
-                    r.bad(at, "Chart kind must be bar, line or area".into());
-                    Some("bar")
-                }
-            };
-            let Some(kind) = kind else {
+            if !r.present("kind") {
                 return r.required("a kind");
-            };
+            }
+            let asked = r.choice("kind", &KINDS, KIND_WORDS, "bar");
             let Some(labels) = chart_labels(&mut r) else {
                 return r.required("labels");
             };
             let Some(series) = chart_series(&mut r, labels.len()) else {
                 return r.required("series");
             };
+            let kind = chart_kind(&mut r, asked, series.len(), labels.len());
+            let split = asked == "share" && series.len() > 1;
+            let max = (kind == "radar").then(|| radar_max(&mut r, &series));
             put_str(&mut props, "kind", kind);
             props.insert(
                 "labels".into(),
@@ -681,8 +775,13 @@ pub fn resolve(
             );
             props.insert("series".into(), Value::Array(series));
             put(&mut props, "unit", r.unit());
-            let stacked = r.boolean("stacked", false);
-            props.insert("stacked".into(), Value::Bool(stacked));
+            if let Some(max) = max {
+                props.insert("max".into(), num(max));
+            }
+            if matches!(kind, "bar" | "line" | "area") {
+                let stacked = split || r.boolean("stacked", false);
+                props.insert("stacked".into(), Value::Bool(stacked));
+            }
             put(&mut props, "title", r.words("title"));
         }
         Tag::Step => {
@@ -723,22 +822,61 @@ pub fn resolve(
             }
         }
         Tag::Progress => {
-            let value = if r.is_null("value") {
-                Some(0.0)
-            } else {
-                r.number("value")
-            };
-            let Some(value) = value else {
+            let Some(value) = r.amount() else {
                 return r.required("a value");
             };
-            let mut max = r.number("max").unwrap_or(100.0);
-            if max <= 0.0 {
-                if let Some(a) = r.find("max") {
-                    let at = a.at;
-                    r.bad(at, "Progress max must be above 0".into());
-                }
-                max = 100.0;
-            }
+            let max = r.whole();
+            props.insert("value".into(), num(value.clamp(0.0, max)));
+            props.insert("max".into(), num(max));
+            put(&mut props, "label", r.words("label"));
+        }
+        Tag::Flow => {
+            let Some((nodes, links)) = flow(&mut r) else {
+                return r.required("links");
+            };
+            put(&mut props, "title", r.words("title"));
+            put(&mut props, "unit", r.unit());
+            props.insert("nodes".into(), Value::Array(nodes));
+            props.insert("links".into(), Value::Array(links));
+        }
+        Tag::Rings => {
+            put(&mut props, "title", r.words("title"));
+        }
+        Tag::Ring => {
+            let Some(label) = r.words("label") else {
+                return r.required("a label");
+            };
+            let Some(value) = r.amount() else {
+                return r.required("a value");
+            };
+            let max = r.whole();
+            props.insert("label".into(), Value::String(label));
+            props.insert("value".into(), num(value.max(0.0)));
+            props.insert("max".into(), num(max));
+            put(&mut props, "unit", r.unit());
+        }
+        Tag::Event => {
+            let Some(title) = r.words("title") else {
+                return r.required("a title");
+            };
+            props.insert("title".into(), Value::String(title));
+            put(&mut props, "time", r.words("time"));
+            put_str(&mut props, "tone", r.tone("neutral"));
+        }
+        Tag::Details => {
+            let Some(label) = r.words("label").or_else(|| r.words("title")) else {
+                return r.required("a label");
+            };
+            let open = r.boolean("open", false);
+            props.insert("label".into(), Value::String(label));
+            props.insert("open".into(), Value::Bool(open));
+        }
+        Tag::Rating if bind_name(attrs).is_none() => {
+            bind_error(&mut r);
+            let Some(value) = r.amount() else {
+                return r.required("a value or a bind");
+            };
+            let max = rating_max(&mut r);
             props.insert("value".into(), num(value.clamp(0.0, max)));
             props.insert("max".into(), num(max));
             put(&mut props, "label", r.words("label"));
@@ -788,7 +926,11 @@ pub fn resolve(
         | Tag::Select
         | Tag::Segmented
         | Tag::Input
-        | Tag::NumberField => {
+        | Tag::NumberField
+        | Tag::Rating
+        | Tag::Check
+        | Tag::DateField
+        | Tag::TimeField => {
             control_props(&mut r, tag, &mut props);
         }
     }
@@ -797,6 +939,8 @@ pub fn resolve(
         Tag::Steps => Some("a Step"),
         Tag::Tabs => Some("a Tab"),
         Tag::Choice => Some("an Option"),
+        Tag::Rings => Some("a Ring"),
+        Tag::Timeline => Some("an Event"),
         _ => None,
     };
     if let Some(what) = needs
@@ -956,6 +1100,210 @@ fn chart_series(r: &mut Reader<'_, '_>, labels: usize) -> Option<Vec<Value>> {
     Some(out)
 }
 
+/// The kind to draw. Only the counts decide, never the values, so an input of the view does not flip the kind.
+fn chart_kind(
+    r: &mut Reader<'_, '_>,
+    asked: &'static str,
+    series: usize,
+    labels: usize,
+) -> &'static str {
+    let (fits, takes) = match asked {
+        "share" => (
+            series == 1 && (2..=12).contains(&labels),
+            "1 series and 2 to 12 labels",
+        ),
+        "radar" => (
+            (1..=3).contains(&series) && (3..=8).contains(&labels),
+            "1 to 3 series and 3 to 8 labels",
+        ),
+        "funnel" => (
+            series == 1 && (2..=8).contains(&labels),
+            "1 series and 2 to 8 labels",
+        ),
+        _ => return asked,
+    };
+    if fits {
+        return asked;
+    }
+    let at = r.find("kind").map_or(r.at, |a| a.at);
+    r.bad(
+        at,
+        format!("a Chart of kind {asked} takes {takes}; this one draws as bars"),
+    );
+    "bar"
+}
+
+/// The top of every axis of a radar: the model's `max`, else the first round number that no value is over.
+fn radar_max(r: &mut Reader<'_, '_>, series: &[Value]) -> f64 {
+    match r.number("max") {
+        Some(max) if max > 0.0 => return max,
+        Some(_) => r.above_0("max"),
+        None => {}
+    }
+    let top = series
+        .iter()
+        .filter_map(|s| s["values"].as_array())
+        .flatten()
+        .filter_map(as_f64)
+        .fold(0.0, f64::max);
+    for max in [5.0, 10.0, 100.0] {
+        if top <= max {
+            return max;
+        }
+    }
+    let mut power = top.log10().floor() as i32 - 1;
+    loop {
+        for step in ["1", "2", "2.5", "5"] {
+            // Read from text: `10.0.powi(23)` is not the number that `1e23` is.
+            let max: f64 = format!("{step}e{power}").parse().unwrap_or(top);
+            if max >= top {
+                return if max.is_finite() { max } else { top };
+            }
+        }
+        power += 1;
+    }
+}
+
+const TREND: std::ops::RangeInclusive<usize> = 2..=60;
+
+fn stat_trend(r: &mut Reader<'_, '_>) -> Option<Vec<Value>> {
+    let a = r.find("trend").filter(|a| !a.value.is_null())?;
+    let (value, at) = (a.value, a.at);
+    let numbers: Option<Vec<Value>> = value.as_array().and_then(|items| {
+        items
+            .iter()
+            .filter(|v| !v.is_null())
+            .map(|v| number_of(v).map(num))
+            .collect()
+    });
+    let trend = numbers.filter(|n| TREND.contains(&n.len()));
+    if trend.is_none() {
+        r.bad(at, "Stat trend is an array of 2 to 60 numbers".into());
+    }
+    trend
+}
+
+const MAX_FLOW_LINKS: usize = 40;
+const MAX_FLOW_NAMES: usize = 24;
+
+fn flow_name(v: Option<&Value>) -> Option<String> {
+    let name = match v? {
+        Value::String(s) => plain(s.clone()).trim().to_string(),
+        Value::Number(n) => show_num(n.as_f64().unwrap_or(0.0)),
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether the links lead from `from` to `to`.
+fn leads(links: &[(usize, usize, f64)], from: usize, to: usize) -> bool {
+    let mut seen = [false; MAX_FLOW_NAMES];
+    let mut todo = vec![from];
+    while let Some(at) = todo.pop() {
+        if at == to {
+            return true;
+        }
+        if !std::mem::replace(&mut seen[at], true) {
+            todo.extend(links.iter().filter(|l| l.0 == at).map(|l| l.1));
+        }
+    }
+    false
+}
+
+/// The nodes and links of a `Flow`, with no circle, so every node has a column and the clients do no graph work.
+/// `None`: no link is good.
+fn flow(r: &mut Reader<'_, '_>) -> Option<(Vec<Value>, Vec<Value>)> {
+    let a = r.find("links")?;
+    let (value, at) = (a.value, a.at);
+    let Value::Array(items) = value else {
+        r.bad(at, "Flow links must be an array".into());
+        return None;
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut links: Vec<(usize, usize, f64)> = Vec::new();
+    let mut over = false;
+    for (i, item) in items.iter().enumerate() {
+        let n = i + 1;
+        let (from, to, value) = match item {
+            Value::Array(parts) => (parts.first(), parts.get(1), parts.get(2)),
+            Value::Object(m) => (
+                m.get("from").or_else(|| m.get("source")),
+                m.get("to").or_else(|| m.get("target")),
+                m.get("value"),
+            ),
+            _ => (None, None, None),
+        };
+        let (Some(from), Some(to)) = (flow_name(from), flow_name(to)) else {
+            r.bad(at, format!("Flow link {n} is not [from, to, value]"));
+            continue;
+        };
+        let Some(value) = value.and_then(number_of).filter(|x| *x > 0.0) else {
+            r.bad(at, format!("Flow link {n} needs a value above 0"));
+            continue;
+        };
+        if from == to {
+            r.bad(at, format!("Flow link {n} goes to itself"));
+            continue;
+        }
+        let known = |name: &str| names.iter().position(|n| n == name);
+        let (a, b) = (known(&from), known(&to));
+        if let (Some(a), Some(b)) = (a, b) {
+            if let Some(link) = links.iter_mut().find(|l| (l.0, l.1) == (a, b)) {
+                link.2 = (link.2 + value).min(f64::MAX);
+                continue;
+            }
+            if leads(&links, b, a) {
+                r.bad(at, format!("Flow link {n} closes a circle"));
+                continue;
+            }
+        }
+        let new = usize::from(a.is_none()) + usize::from(b.is_none());
+        if links.len() == MAX_FLOW_LINKS || names.len() + new > MAX_FLOW_NAMES {
+            over = true;
+            continue;
+        }
+        let mut place = |found: Option<usize>, name: String| {
+            found.unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            })
+        };
+        let link = (place(a, from), place(b, to), value);
+        links.push(link);
+    }
+    if over {
+        r.errors.push(PropError {
+            at,
+            code: "limit",
+            message: "a Flow has more than 40 links or 24 names; the rest are dropped".into(),
+        });
+    }
+    if links.is_empty() {
+        return None;
+    }
+    let mut columns = vec![0usize; names.len()];
+    // The longest way has at most one link less than there are names, and a pass settles one more link of it.
+    for _ in 1..names.len() {
+        for (from, to, _) in &links {
+            columns[*to] = columns[*to].max(columns[*from] + 1);
+        }
+    }
+    let nodes = names.into_iter().zip(columns).map(|(name, column)| {
+        let mut m = Map::new();
+        m.insert("name".into(), Value::String(name));
+        m.insert("column".into(), num(column as f64));
+        Value::Object(m)
+    });
+    let links = links.into_iter().map(|(from, to, value)| {
+        let mut m = Map::new();
+        m.insert("from".into(), num(from as f64));
+        m.insert("to".into(), num(to as f64));
+        m.insert("value".into(), num(value));
+        Value::Object(m)
+    });
+    Some((nodes.collect(), links.collect()))
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Controls
 
@@ -973,6 +1321,15 @@ pub enum ControlSpec {
         values: Vec<Value>,
     },
     Text,
+    /// `min` and `max` are good dates, which compare as text.
+    Date {
+        min: Option<String>,
+        max: Option<String>,
+    },
+    /// The step in minutes.
+    Time {
+        step: i64,
+    },
 }
 
 pub const MAX_OPTIONS: usize = 50;
@@ -1059,12 +1416,65 @@ fn range(r: &mut Reader<'_, '_>, slider: bool) -> (Option<f64>, Option<f64>, f64
     (min, max, step)
 }
 
-fn control_props(r: &mut Reader<'_, '_>, tag: Tag, props: &mut Map<String, Value>) {
-    let bind_at = r.find("bind").map(|a| (a.value.is_string(), a.at));
-    let bind = bind_name(r.attrs);
-    if let Some((false, at)) = bind_at {
-        r.bad(at, format!("{} bind must be a \"name\"", tag.name()));
+fn rating_max(r: &mut Reader<'_, '_>) -> f64 {
+    let Some(given) = r.number("max") else {
+        return 5.0;
+    };
+    let max = given.round().clamp(3.0, 10.0);
+    if max != given {
+        let at = r.find("max").map_or(r.at, |a| a.at);
+        r.bad(at, "Rating max is a whole number from 3 to 10".into());
     }
+    max
+}
+
+/// A date limit. `""` is a date that is not picked yet, as `min={start}` reads it, so it limits nothing.
+fn date_limit(r: &mut Reader<'_, '_>, name: &str) -> Option<String> {
+    let a = r.find(name)?;
+    let (value, at) = (a.value, a.at);
+    match value {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) if parse_date(s).is_some() => Some(s.clone()),
+        _ => {
+            r.bad(
+                at,
+                format!("DateField {name} must be a date such as \"2027-01-05\""),
+            );
+            None
+        }
+    }
+}
+
+fn date_limits(r: &mut Reader<'_, '_>) -> (Option<String>, Option<String>) {
+    let min = date_limit(r, "min");
+    let max = date_limit(r, "max");
+    match (&min, &max) {
+        (Some(lo), Some(hi)) if hi < lo => (min.clone(), min),
+        _ => (min, max),
+    }
+}
+
+fn time_step(r: &mut Reader<'_, '_>) -> i64 {
+    let given = r.number("step").unwrap_or(5.0);
+    let far = |step: &i64| (*step as f64 - given).abs();
+    // The first of two that are as near, so the finer one.
+    [1, 5, 10, 15, 30]
+        .into_iter()
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .unwrap_or(5)
+}
+
+fn bind_error(r: &mut Reader<'_, '_>) {
+    if let Some(a) = r.find("bind").filter(|a| !a.value.is_string()) {
+        let (at, tag) = (a.at, r.tag.name());
+        r.bad(at, format!("{tag} bind must be a \"name\""));
+    }
+}
+
+fn control_props(r: &mut Reader<'_, '_>, tag: Tag, props: &mut Map<String, Value>) {
+    let bind = bind_name(r.attrs);
+    bind_error(r);
     match &bind {
         Some(name) => {
             props.insert("bind".into(), Value::String(name.clone()));
@@ -1093,7 +1503,18 @@ fn control_props(r: &mut Reader<'_, '_>, tag: Tag, props: &mut Map<String, Value
             props.insert("step".into(), num(step));
             put(props, "unit", r.unit());
         }
-        Tag::Toggle => {}
+        Tag::Rating => {
+            props.insert("max".into(), num(rating_max(r)));
+        }
+        Tag::DateField => {
+            let (min, max) = date_limits(r);
+            put(props, "min", min);
+            put(props, "max", max);
+        }
+        Tag::TimeField => {
+            props.insert("step".into(), num(time_step(r) as f64));
+        }
+        Tag::Toggle | Tag::Check => {}
         Tag::Select | Tag::Segmented => {
             let opts = options(r);
             if opts.is_empty() {
@@ -1135,7 +1556,24 @@ pub fn control_spec(tag: Tag, attrs: &[AttrValue<'_>]) -> Option<(ControlSpec, V
             let default = num(min.unwrap_or(0.0));
             (spec, default)
         }
-        Tag::Toggle => (ControlSpec::Toggle, Value::Bool(false)),
+        Tag::Toggle | Tag::Check => (ControlSpec::Toggle, Value::Bool(false)),
+        Tag::Rating => {
+            let spec = ControlSpec::Range {
+                min: Some(0.0),
+                max: Some(rating_max(&mut r)),
+                step: 1.0,
+                slider: false,
+            };
+            (spec, num(0.0))
+        }
+        Tag::DateField => {
+            let (min, max) = date_limits(&mut r);
+            (ControlSpec::Date { min, max }, Value::String(String::new()))
+        }
+        Tag::TimeField => {
+            let step = time_step(&mut r);
+            (ControlSpec::Time { step }, Value::String(String::new()))
+        }
         Tag::Select | Tag::Segmented => {
             let values: Vec<Value> = options(&mut r).into_iter().map(|(_, v)| v).collect();
             let default = values.first().cloned().unwrap_or(Value::Null);
@@ -1208,6 +1646,24 @@ pub fn fix_value(spec: &ControlSpec, v: &Value) -> Option<Value> {
             .find(|o| strict_eq(o, v))
             .or_else(|| values.iter().find(|o| same_text(o, v)))
             .cloned(),
+        // `""` is no date or no time yet.
+        ControlSpec::Date { .. } | ControlSpec::Time { .. } if v.as_str() == Some("") => {
+            Some(v.clone())
+        }
+        ControlSpec::Date { min, max } => {
+            let mut date = v.as_str().filter(|s| parse_date(s).is_some())?;
+            if let Some(hi) = max {
+                date = date.min(hi);
+            }
+            if let Some(lo) = min {
+                date = date.max(lo);
+            }
+            Some(Value::String(date.to_string()))
+        }
+        ControlSpec::Time { step } => {
+            let minutes = parse_time(v.as_str()?)?;
+            Some(Value::String(print_time(minutes - minutes % step)))
+        }
         ControlSpec::Text => match v {
             Value::String(s) => {
                 if utf16_len(s) <= MAX_INPUT {

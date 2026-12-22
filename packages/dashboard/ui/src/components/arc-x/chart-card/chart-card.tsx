@@ -22,8 +22,8 @@ export interface ChartCardProps {
   /** Segmented metric switch, menu. */
   actions?: ReactNode;
   state: ChartState;
-  /** Plot box height in px, same in every state. Default 200. */
-  height?: number;
+  /** Plot box height in px, same in every state. Default 200. 'own': the chart keeps its own height from the first draw. */
+  height?: number | 'own';
   empty?: { title: string; hint?: string; action?: ReactNode };
   error?: { message: string; retry?: () => void };
   /** Scope and sample note under the plot: "412 turns · this cache only". */
@@ -43,8 +43,8 @@ export const CHART_CHROME_PX = 44;
 /** The card around one chart: a fixed-height body, so switching state never moves the page. */
 export function ChartCard(props: ChartCardProps): ReactElement {
   const titleId = useId();
-  const height = props.height ?? 200;
-  const box = height + CHART_CHROME_PX;
+  const own = props.height === 'own';
+  const box = props.height === 'own' ? 0 : (props.height ?? 200) + CHART_CHROME_PX;
   const held = props.state === 'held';
   const busy = props.state === 'loading' || held;
 
@@ -87,6 +87,7 @@ export function ChartCard(props: ChartCardProps): ReactElement {
       data-state={props.state}
       data-held={held ? '' : undefined}
       data-flat={props.flat === true ? '' : undefined}
+      data-own={own ? '' : undefined}
       data-wrap={props.wrap === true ? '' : undefined}
     >
       {props.title !== '' ? (
@@ -100,7 +101,7 @@ export function ChartCard(props: ChartCardProps): ReactElement {
           {props.actions !== undefined ? <div className={styles.actions}>{props.actions}</div> : null}
         </header>
       ) : null}
-      <div className={styles.body} style={{ minHeight: box }}>
+      <div className={styles.body} style={own ? undefined : { minHeight: box }}>
         {body}
       </div>
       {props.footnote !== undefined && props.footnote !== null ? (

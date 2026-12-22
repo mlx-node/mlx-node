@@ -4,7 +4,7 @@
  * waiting, a refused Try again). A stand-in host answers inputs and presses: values echo back, sent marks draw.
  */
 
-import type { UiEntry, UiFenceMeta, UiLive, UiOp } from '@mlx-node/genui/types';
+import type { UiEntry, UiFenceMeta, UiLive, UiNode, UiOp } from '@mlx-node/genui/types';
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
 
 import { ChatMarkdown } from '../../../ui/src/components/arc-x/chat-markdown/chat-markdown';
@@ -46,7 +46,7 @@ function fixture(name: string): Fixture {
   throw new Error(`crates/mlx-genui/fixtures/ui-${name}.json is missing`);
 }
 
-const NAMES = ['genui', 'tokyo', 'budget', 'widgets', 'broken'] as const;
+const NAMES = ['genui', 'tokyo', 'budget', 'widgets', 'parts', 'broken'] as const;
 const LINKS: LinkRule = { mode: 'chat', hosts: new Set() };
 const NOW = Date.now();
 /** One engine call per tick while a recording streams. */
@@ -263,11 +263,13 @@ function headOf(body: string): string {
   return body.slice(0, 32);
 }
 
-interface Built {
+export interface Built {
   label: string;
   text: string;
   snapshot: UiEntry[];
   refusePass?: boolean;
+  /** A phone's width, for example 340; none is the width of the gallery. */
+  width?: number;
 }
 
 const BROKEN_BODY = '<Card title="Week"\n  <Stat label="Steps" value={8200}\n</Card>';
@@ -283,6 +285,29 @@ const LINE_SERIES = [
   { name: 'Prefill', values: [820, 910, 1040, 990, 1120] },
   { name: 'Decode', values: [62, 64, 61, 66, 68] },
 ];
+
+/** One settled view of these nodes, the first of them its root. */
+export function builtOf(label: string, nodes: UiNode[], values: UiLive['values'] = {}, width?: number): Built {
+  const key = `1:0:${label}`;
+  return {
+    label,
+    text: `${FENCE}ui\n<Card/>\n${FENCE}`,
+    snapshot: [
+      {
+        e: 1,
+        fences: [
+          {
+            f: 0,
+            meta: { ...meta('inline', 'settled', '<Card/>', key), roots: [nodes[0]!.id] },
+            nodes,
+            live: { values, sent: [] },
+          },
+        ],
+      },
+    ],
+    width,
+  };
+}
 
 const BUILT: readonly Built[] = [
   {
@@ -379,7 +404,7 @@ const BUILT: readonly Built[] = [
   },
 ];
 
-function BuiltAnswer({ built }: { built: Built }): ReactElement {
+export function BuiltAnswer({ built }: { built: Built }): ReactElement {
   const [replay, setReplay] = useState<Replay>(() => ({
     at: 0,
     texts: new Map([[1, built.text]]),
@@ -391,7 +416,7 @@ function BuiltAnswer({ built }: { built: Built }): ReactElement {
   useEchoConfirm(echo, replay.ui);
   return (
     <UiEchoContext.Provider value={echo}>
-      <div className="gallery-cell">
+      <div className="gallery-cell" style={built.width === undefined ? undefined : { width: built.width }}>
         <span>{built.label}</span>
         <Answers replay={replay} act={act} />
       </div>

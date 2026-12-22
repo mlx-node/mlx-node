@@ -69,7 +69,7 @@ fn enums_and_aliases() {
         assert_eq!(n.props["kind"], want);
     }
     let (n, m) =
-        one("<Chart kind=\"pie\" labels={[\"a\"]} series={[{name: \"s\", values: [1]}]}/>");
+        one("<Chart kind=\"scatter\" labels={[\"a\"]} series={[{name: \"s\", values: [1]}]}/>");
     assert_eq!(n.props["kind"], "bar");
     assert_eq!(codes(&m), vec!["prop"]);
 }

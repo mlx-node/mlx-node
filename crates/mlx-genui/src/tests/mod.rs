@@ -4,11 +4,13 @@ pub mod alloc;
 pub mod hooks;
 
 mod catalog_tests;
+mod date_tests;
 mod diff_tests;
 mod expr_tests;
 mod failure_tests;
 mod fixture_tests;
 mod id_tests;
+mod parts_tests;
 mod pass_tests;
 mod polish_tests;
 mod review2_tests;

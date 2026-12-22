@@ -22,6 +22,7 @@ describe('genui fixtures of the iPhone demo', () => {
       'ui-budget.json',
       'ui-edits.json',
       'ui-genui.json',
+      'ui-parts.json',
       'ui-tokyo.json',
       'ui-widgets.json',
     ]);
