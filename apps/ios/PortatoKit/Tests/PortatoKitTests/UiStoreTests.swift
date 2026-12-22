@@ -176,6 +176,18 @@ import Testing
     #expect(store.fences(1).first?.live?.values["nights"] == 3)
   }
 
+  @Test func whatIsKeptHasTheValuesOfItsWords() throws {
+    let store = UiStore(clock: ManualClock())
+    store.reset(UiFixture(.tokyo).end.ui)
+    let fence = UiFenceRef(entry: 1, ordinal: 0, key: try #require(store.fences(1).first?.meta.key))
+    #expect(store.fences(1).first?.meta.reads.contains("nights") == true)
+    store.input(fence, name: "nights", value: 1)
+    store.input(fence, name: "note", value: "a")
+    #expect(store.fences(1).first?.live?.values["nights"] == 1)
+    #expect(store.agreed(fence)?.live?.values["nights"] == 5 && store.agreed(fence)?.live?.values["note"] == "a")
+    #expect(store.agreed(UiFenceRef(entry: 1, ordinal: 0, key: "gone")) == nil)
+  }
+
   @Test func anEchoTheHostNeverConfirmsGoes() async throws {
     let clock = ManualClock()
     let store = UiStore(clock: clock)

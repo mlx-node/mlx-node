@@ -34,6 +34,7 @@ final class ThreadContext {
     rewind = { _ in }
     fork = { _ in }
     endTurn = { _ in }
+    ui?.goToEnd = {}
   }
 
   var entries: [TranscriptEntry] { agent.map { store.feeds[$0]?.entries ?? [] } ?? store.state.entries }

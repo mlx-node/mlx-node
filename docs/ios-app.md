@@ -130,6 +130,8 @@ Sidebar (drag right, or the menu button)     Page
 | "+" and `/` in the message box            | Photo, video (Work), file, folder (Work), web search, Gmail, plan, the host's commands       |
 | Below the box of a new Work conversation  | The folder, or no folder, and the git branch of the folder                                   |
 | Long press on a row in the sidebar        | Rename, Delete                                                                               |
+| Long press on a page in the sidebar       | Remove from this iPhone                                                                      |
+| Long press on a view in an answer         | Open as a page, and the menu of the answer                                                   |
 | The permission sheet                      | The "never allow" rules                                                                      |
 | An email draft                            | Edit, Send, Discard                                                                          |
 | Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
@@ -503,7 +505,8 @@ The pictures of this host are fake, and `MLX_DEV_IMAGES` picks what the Images p
 Debug builds also have fixed screens without any host: start the app with `-demo`, and with `-demoScreen <name>` for one
 screen, such as `work-queue`, `chat-code`, `images-setup` or `pair-codes` (`Portato/Debug/Demo.swift`). `work-upload` has one
 finished upload and one that runs, and `chat-upload` has a video that only Work can open. `chat-ui` shows answers with
-views, settled; `chat-ui-live` plays one while it streams; `chat-ui-broken` has views that did not draw. They look like
+views, settled; `chat-ui-live` plays one while it streams; `chat-ui-broken` has views that did not draw. `sidebar-offline` opens the
+sidebar with kept pages while the computer does not answer. They look like
 a real paired computer. They are not the demo that people open with "Try the demo".
 
 The views come from the engine's recordings in `crates/mlx-genui/fixtures`. After they change, run

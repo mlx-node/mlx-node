@@ -690,6 +690,7 @@
           "errors": [
             { "line": 22, "col": 3, "code": "prop", "message": "two parts share one key; the second uses its place" }
           ],
+          "reads": ["dark", "size", "plan", "name"],
           "key": "1:0:f7141490c60bf64f"
         }
       }
@@ -1373,6 +1374,7 @@
                   "message": "two parts share one key; the second uses its place"
                 }
               ],
+              "reads": ["dark", "size", "plan", "name"],
               "key": "1:0:f7141490c60bf64f"
             },
             "nodes": [

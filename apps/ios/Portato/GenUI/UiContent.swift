@@ -12,30 +12,37 @@ struct UiTimeline: View {
 
   var body: some View {
     let events = part.kids.filter { $0.node.tag == "Event" }
-    TimelineLayout(column: column, dot: dot, rise: rise) {
+    TimelineLayout(column: column, rise: rise) {
       ForEach(events) { event in
-        EventDot(id: event.id, tone: Tone(ui: event.node.props["tone"]), arrivals: scope.arrivals)
-          .frame(width: dot, height: dot)
+        let way = event.node.way, side = way == nil ? dot : column
+        EventDot(id: event.id, tone: Tone(ui: event.node.props["tone"]), way: way, side: side, arrivals: scope.arrivals)
           .arrives(event.id, scope)
-        EventWords(node: event.node).arrives(event.id, scope)
+        EventWords(event: event, way: way, scope: scope).arrives(event.id, scope)
       }
-      ForEach(events.dropFirst()) { EventLine(id: $0.id, arrivals: scope.arrivals) }
+      ForEach(Array(zip(events, events.dropFirst())), id: \.1.id) { event, next in
+        EventLine(id: next.id, way: event.node.way, tone: Tone(ui: event.node.props["tone"]), arrivals: scope.arrivals)
+      }
     }
   }
+}
+
+extension UiNode {
+  /// How somebody gets on from an event.
+  fileprivate var way: UiWay? { string("by").flatMap(UiWay.init) }
 }
 
 /// For each event its dot and its words, then for each event but the first the line that comes down to it.
 private struct TimelineLayout: Layout {
   let column: CGFloat
-  let dot: CGFloat
   let rise: CGFloat
 
   private struct Row {
-    /// The top of the words, and how high they are.
+    /// The top of the words, and the end of all of the row.
     var top: CGFloat
-    var height: CGFloat
-    /// The middle of the dot.
+    var end: CGFloat
+    /// The middle of the dot, and half of its height.
     var middle: CGFloat
+    var half: CGFloat
   }
 
   nonisolated private var indent: CGFloat { column + 12 }
@@ -45,12 +52,19 @@ private struct TimelineLayout: Layout {
   }
 
   nonisolated private func rows(_ subviews: Subviews, _ width: CGFloat?) -> [Row] {
+    let count = (subviews.count + 1) / 3
     var rows: [Row] = []
     var y: CGFloat = 0
-    for index in 0..<(subviews.count + 1) / 3 {
+    for index in 0..<count {
       let size = subviews[index * 2 + 1].dimensions(in: words(width))
-      rows.append(Row(top: y, height: size.height, middle: y + size[.firstTextBaseline] - rise))
-      y += size.height + 14
+      let half = subviews[index * 2].sizeThatFits(.unspecified).height / 2
+      let middle = size[.firstTextBaseline] - rise
+      // A disc is higher than the first line of the title.
+      let top = y + max(0, half - middle)
+      let end = max(top + size.height, top + middle + half)
+      rows.append(Row(top: top, end: end, middle: top + middle, half: half))
+      // Room for the line of a ride with only a title.
+      y = end + 14 + (half * 2 > column - 1 ? 8 : 0)
     }
     return rows
   }
@@ -59,8 +73,7 @@ private struct TimelineLayout: Layout {
     let count = (subviews.count + 1) / 3
     let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
     let widest = (0..<count).map { subviews[$0 * 2 + 1].sizeThatFits(.unspecified).width }.max() ?? 0
-    let last = rows(subviews, width).last
-    return CGSize(width: width ?? indent + widest, height: last.map { $0.top + $0.height } ?? 0)
+    return CGSize(width: width ?? indent + widest, height: rows(subviews, width).last?.end ?? 0)
   }
 
   nonisolated func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -71,17 +84,20 @@ private struct TimelineLayout: Layout {
       subviews[index * 2 + 1].place(
         at: CGPoint(x: bounds.minX + indent, y: bounds.minY + row.top), proposal: words(bounds.width))
       guard index > 0 else { continue }
-      let top = rows[index - 1].middle + dot / 2 + 4
+      let top = rows[index - 1].middle + rows[index - 1].half + 4
       subviews[rows.count * 2 + index - 1].place(
         at: CGPoint(x: x, y: bounds.minY + top), anchor: .top,
-        proposal: ProposedViewSize(width: 1, height: max(0, row.middle - dot / 2 - 4 - top)))
+        proposal: ProposedViewSize(width: nil, height: max(0, row.middle - row.half - 4 - top)))
     }
   }
 }
 
+/// A dot, or for an event with a way a disc with its icon.
 private struct EventDot: View {
   let id: String
   let tone: Tone
+  let way: UiWay?
+  let side: CGFloat
   let arrivals: UiArrivals
   @Environment(\.accessibilityReduceMotion) private var reduce
   @State private var isIn = true
@@ -89,6 +105,12 @@ private struct EventDot: View {
   var body: some View {
     Circle().fill(tone == .neutral ? Theme.surface : tone.color)
       .strokeBorder(tone == .neutral ? Theme.borderStrong : .clear, lineWidth: 1.5)
+      .overlay {
+        if let way {
+          WayIcon(way: way, side: side * 14 / 22).foregroundStyle(tone == .neutral ? Theme.tertiary : Theme.surface)
+        }
+      }
+      .frame(width: side, height: side)
       .scaleEffect(isIn || reduce ? 1 : 0.7)
       .onAppear {
         guard !reduce, let delay = arrivals.delay(id) else { return }
@@ -99,49 +121,95 @@ private struct EventDot: View {
   }
 }
 
-/// The line down to an event. It grows when that event comes.
+/// The line down to an event, in the look of the way from the one before it. It opens from its top when that event
+/// comes.
 private struct EventLine: View {
   let id: String
+  let way: UiWay?
+  let tone: Tone
   let arrivals: UiArrivals
   @Environment(\.accessibilityReduceMotion) private var reduce
-  @State private var isIn = true
+  @State private var share: CGFloat = 1
 
   var body: some View {
-    Theme.border
-      .scaleEffect(y: isIn || reduce ? 1 : 0, anchor: .top)
-      .opacity(isIn || !reduce ? 1 : 0)
+    line
+      .clipShape(LineCut(share: reduce ? 1 : share))
+      .opacity(reduce ? share : 1)
       .onAppear {
         guard let delay = arrivals.delay(id) else { return }
-        isIn = false
-        withAnimation(reduce ? Motion.reduced : Motion.smooth.delay(delay)) { isIn = true }
+        share = 0
+        withAnimation(reduce ? Motion.reduced : Motion.smooth.delay(delay)) { share = 1 }
       }
       .accessibilityHidden(true)
+  }
+
+  @ViewBuilder private var line: some View {
+    let hue = tone == .neutral ? Theme.borderStrong : tone.color
+    switch way {
+    case nil: Theme.border.frame(width: 1)
+    case .walk: StepDots().fill(hue).frame(width: 2)
+    default: Capsule().fill(hue).frame(width: 2)
+    }
+  }
+}
+
+/// Dots of 2 points, one every 4 points.
+nonisolated private struct StepDots: Shape {
+  func path(in rect: CGRect) -> Path {
+    let side = rect.width, count = max(1, Int((rect.height - side) / (side * 2)) + 1)
+    let step = count > 1 ? (rect.height - side) / CGFloat(count - 1) : 0
+    return Path { path in
+      guard rect.height >= side else { return }
+      for index in 0..<count {
+        path.addEllipse(in: CGRect(x: rect.minX, y: rect.minY + CGFloat(index) * step, width: side, height: side))
+      }
+    }
+  }
+}
+
+/// The start of a line, up to a share of its height.
+@Animatable
+private struct LineCut: Shape {
+  var share: CGFloat
+
+  nonisolated func path(in rect: CGRect) -> Path {
+    Path(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height * min(1, max(0, share))))
   }
 }
 
 private struct EventWords: View {
-  let node: UiNode
+  let event: UiPart
+  let way: UiWay?
+  let scope: UiScope
 
   var body: some View {
-    let time = node.string("time") ?? "", detail = node.words()
-    VStack(alignment: .leading, spacing: 2) {
-      TitleLine {
-        // First, as it is read aloud.
-        if !time.isEmpty {
-          Text(time)
-            .font(.ui(.caption))
-            .monospacedDigit()
-            .foregroundStyle(Theme.tertiary)
-            .multilineTextAlignment(.trailing)
+    let node = event.node, time = node.string("time") ?? "", title = node.string("title") ?? "", detail = node.words()
+    VStack(alignment: .leading, spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        TitleLine {
+          // First, as it is read aloud.
+          if !time.isEmpty {
+            Text(time)
+              .font(.ui(.caption))
+              .monospacedDigit()
+              .foregroundStyle(Theme.tertiary)
+              .multilineTextAlignment(.trailing)
+          }
+          Text(title).font(.ui(.subheadline))
+            .accessibilityLabel([title, way?.words].compactMap(\.self).joined(separator: ", "))
         }
-        Text(node.string("title") ?? "").font(.ui(.subheadline))
+        if !detail.isEmpty {
+          Text(MarkdownInline.parse(detail)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
-      if !detail.isEmpty {
-        Text(MarkdownInline.parse(detail)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-          .fixedSize(horizontal: false, vertical: true)
+      .accessibilityElement(children: .combine)
+      if !event.kids.isEmpty {
+        VStack(alignment: .leading, spacing: 8) { UiRows(parts: event.kids, scope: scope, gap: 8) }
+          .environment(\.uiHugs, false)
+          .environment(\.uiBeside, true)
       }
     }
-    .accessibilityElement(children: .combine)
   }
 }
 
@@ -211,6 +279,8 @@ struct UiDetails: View {
   @Environment(\.accessibilityReduceMotion) private var reduce
   /// The `open` of the first look: a value that changes later does not move the row.
   @State private var startsOpen: Bool
+  @State private var wasOpen = false
+  @Environment(\.placeHold) private var thread
 
   init(part: UiPart, scope: UiScope) {
     (self.part, self.scope) = (part, scope)
@@ -219,12 +289,13 @@ struct UiDetails: View {
 
   private var isOpen: Bool { scope.opened.rows[part.id] ?? startsOpen }
   /// The parts are drawn from the first opening on, so that they keep their own state.
-  private var isDrawn: Bool { scope.opened.rows[part.id] != nil || startsOpen }
+  private var isDrawn: Bool { isOpen || wasOpen }
 
   var body: some View {
     let label = part.node.string("label") ?? ""
     VStack(alignment: .leading, spacing: 0) {
       Button {
+        thread?.hold()
         scope.opened.rows[part.id] = !isOpen
       } label: {
         HStack(spacing: 20) {
@@ -252,6 +323,11 @@ struct UiDetails: View {
     }
     .overlay(alignment: .top) { Theme.border.frame(height: 1) }
     .overlay(alignment: .bottom) { Theme.border.frame(height: 1) }
+    .onChange(of: isOpen, initial: true) {
+      if isOpen { wasOpen = true }
+      // The chat and its page have the same first look.
+      if scope.opened.rows[part.id] == nil { scope.opened.rows[part.id] = isOpen }
+    }
   }
 
   private var inside: some View {

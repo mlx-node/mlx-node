@@ -17,7 +17,7 @@ struct UiButton: View {
   var body: some View {
     let send = part.node.string("send")
     Button {
-      guard let fence = scope.fence, let send else { return }
+      guard let fence = scope.sender, let send else { return }
       scope.act.send(send, UiEvent(fence, node: part.id, kind: .send))
     } label: {
       HStack(spacing: 8) {
@@ -26,7 +26,7 @@ struct UiButton: View {
       }
     }
     .buttonStyle(.portato(kind, wide: false, scales: true))
-    .disabled(scope.fence == nil || send == nil || part.node.flag("disabled"))
+    .disabled(scope.sender == nil || send == nil || part.node.flag("disabled"))
     .motion(Motion.smooth, value: part.isFresh)
     .sensoryFeedback(.success, trigger: part.isFresh) { _, isFresh in isFresh }
   }
@@ -48,12 +48,12 @@ struct UiChoice: View {
         ForEach(options) { option in
           if option.id != options.first?.id { Divider().overlay(Theme.border) }
           let send = option.node.string("send")
-          let isEnabled = scope.fence != nil && send != nil && !option.node.flag("disabled")
+          let isEnabled = scope.sender != nil && send != nil && !option.node.flag("disabled")
           ChoiceRow(
             title: option.node.words("label"), detail: option.node.string("detail"), isPicked: option.isSent,
             presses: true
           ) {
-            guard let fence = scope.fence, let send else { return }
+            guard let fence = scope.sender, let send else { return }
             scope.act.send(send, UiEvent(fence, node: option.id, kind: .send))
           }
           .motion(Motion.press, value: option.isSent)

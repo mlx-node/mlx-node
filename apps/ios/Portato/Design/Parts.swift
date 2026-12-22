@@ -71,6 +71,8 @@ struct TaggedTitle: View {
 struct Badge<Content: View>: View {
   var tone: Tone = .neutral
   var isOutlined = false
+  /// What it stands on, when that is not its tint.
+  var ground: Color?
   @ViewBuilder let content: Content
 
   var body: some View {
@@ -81,7 +83,7 @@ struct Badge<Content: View>: View {
       .foregroundStyle(tone.ink)
       .padding(.horizontal, 8)
       .padding(.vertical, 4)
-      .background(isOutlined ? .clear : tone.fill, in: .rect(cornerRadius: 6, style: .continuous))
+      .background(isOutlined ? .clear : ground ?? tone.fill, in: .rect(cornerRadius: 6, style: .continuous))
       .overlay {
         if isOutlined { RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.border, lineWidth: 1) }
       }

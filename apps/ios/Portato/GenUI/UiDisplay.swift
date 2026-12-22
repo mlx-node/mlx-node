@@ -13,13 +13,19 @@ struct UiHeading: View {
   }
 }
 
+extension EnvironmentValues {
+  /// The size of a paragraph. In a small card it is that of the words around it.
+  @Entry var uiTextStyle = Font.TextStyle.body
+}
+
 /// A paragraph with bold, italic, code and links.
 struct UiText: View {
   let node: UiNode
+  @Environment(\.uiTextStyle) private var style
 
   var body: some View {
     Text(MarkdownInline.parse(node.words()))
-      .font(.ui(.body))
+      .font(.ui(style))
       .lineSpacing(3)
       .foregroundStyle(node.flag("muted") ? Theme.secondary : Theme.foreground)
       .fixedSize(horizontal: false, vertical: true)
@@ -109,6 +115,8 @@ struct UiStat: View {
 struct UiKeyValue: View {
   let part: UiPart
   let scope: UiScope
+  /// Stands for a value that is empty.
+  var empty = ""
 
   var body: some View {
     let items = part.kids.filter { $0.node.tag == "Item" }
@@ -117,9 +125,10 @@ struct UiKeyValue: View {
         if item.id != items.first?.id {
           Theme.borderSubtle.frame(height: 1).gridCellUnsizedAxes(.horizontal).gridCellColumns(2)
         }
+        let value = item.node.words("value")
         GridRow {
           cell(item.node.string("label") ?? "", Theme.secondary).arrives(item.id, scope)
-          cell(item.node.words("value"), Theme.foreground).frame(maxWidth: .infinity, alignment: .leading)
+          cell(value.isEmpty ? empty : value, Theme.foreground).frame(maxWidth: .infinity, alignment: .leading)
             .arrives(item.id, scope)
         }
       }
@@ -136,9 +145,10 @@ extension UiKeyValue {
 
 struct UiBadge: View {
   let node: UiNode
+  @Environment(\.uiIsOnTone) private var isOnTone
 
   var body: some View {
-    Badge(tone: Tone(ui: node.props["tone"])) { Text(node.words()) }
+    Badge(tone: Tone(ui: node.props["tone"]), ground: isOnTone ? Theme.surface : nil) { Text(node.words()) }
   }
 }
 

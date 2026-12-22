@@ -13,6 +13,8 @@ struct ConversationView: View {
   @State private var edit = ConversationEdit()
   @State private var sheet: Sheet?
   @State private var isModelOpen = false
+  /// How often a message went out from the page of a view.
+  @State private var pageSends = 0
   @State private var heights = Heights(screen: 874, free: 700)
 
   private nonisolated struct Heights: Equatable {
@@ -94,6 +96,7 @@ struct ConversationView: View {
     context.rewind = { rewind(to: $0) }
     context.fork = { fork(at: $0) }
     context.endTurn = { endTurn($0) }
+    context.ui?.goToEnd = { pageSends += 1 }
   }
 
   @ViewBuilder private func page(_ sheet: Sheet) -> some View {
@@ -202,7 +205,9 @@ struct ConversationView: View {
         gone == .deleted ? "This conversation was deleted." : "This conversation does not exist.",
         systemImage: "bubble.left.and.exclamationmark.bubble.right")
     } else if store.state.isLoaded {
-      TranscriptView(session: session, context: context) { navigator.open(.conversation($0), in: mode) }
+      TranscriptView(session: session, context: context, toEnd: pageSends) {
+        navigator.open(.conversation($0), in: mode)
+      }
         // Outside the bar: the blur of a bar grows with the text that scrolls inside a card.
         .safeAreaInset(edge: .bottom, spacing: 0) {
           AskStack(session: session, store: store, room: room)

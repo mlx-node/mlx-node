@@ -38,20 +38,25 @@ nonisolated extension Font {
 nonisolated struct TextRuler: Equatable {
   let typeSize: DynamicTypeSize
 
-  /// `width`: where the text wraps. SwiftUI also wraps a text that gets exactly the width it needs, so the size of a
-  /// text that can wrap has 1 point more.
-  func size(_ text: String, _ style: Font.TextStyle, _ face: Font.Face = .regular, width: CGFloat? = nil) -> CGSize {
+  /// `isTabular`: all digits are equally wide, as `monospacedDigit` draws them. `width`: where the text wraps. SwiftUI
+  /// also wraps a text that gets exactly the width it needs, so the size of a text that can wrap has 1 point more.
+  func size(
+    _ text: String, _ style: Font.TextStyle, _ face: Font.Face = .regular, width: CGFloat? = nil,
+    isTabular: Bool = true
+  ) -> CGSize {
     let spare: CGFloat = width == nil ? 0 : 1
     let box = (text as NSString).boundingRect(
       with: CGSize(width: width.map { $0 - spare } ?? .greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
-      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font(style, face)], context: nil)
+      options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font(style, face, isTabular)],
+      context: nil)
     return CGSize(width: box.width.rounded(.up) + spare, height: box.height.rounded(.up))
   }
 
-  private func font(_ style: Font.TextStyle, _ face: Font.Face) -> UIFont {
+  private func font(_ style: Font.TextStyle, _ face: Font.Face, _ isTabular: Bool) -> UIFont {
     let size = Font.size(style)
+    let digits = isTabular ? kMonospacedNumbersSelector : kProportionalNumbersSelector
     let descriptor = UIFontDescriptor(name: "Inter-\(face.rawValue)", size: size).addingAttributes([
-      .featureSettings: [[UIFontDescriptor.FeatureKey.type: kNumberSpacingType, .selector: kMonospacedNumbersSelector]]
+      .featureSettings: [[UIFontDescriptor.FeatureKey.type: kNumberSpacingType, .selector: digits]]
     ])
     let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
     return UIFontMetrics(forTextStyle: Self.style(style)).scaledFont(

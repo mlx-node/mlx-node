@@ -73,6 +73,8 @@ public struct UiFenceMeta: Sendable, Equatable {
   public let key: String?
   /// A pass fence with an error: the text of the pass.
   public let source: String?
+  /// Once settled: the state names that an expression reads. A control of any other name changes nothing else.
+  public let reads: Set<String>
 
   init?(_ json: JSON) {
     guard let kind = json.kind.string.flatMap(Kind.init), let status = json.status.string.flatMap(Status.init)
@@ -83,6 +85,7 @@ public struct UiFenceMeta: Sendable, Equatable {
     errors = json.errors.array.compactMap(UiError.init)
     key = json.key.string
     source = json.source.string
+    reads = Set(json.reads.array.compactMap(\.string))
   }
 
   var json: JSON {
@@ -92,6 +95,7 @@ public struct UiFenceMeta: Sendable, Equatable {
     ]
     if let key { fields["key"] = .string(key) }
     if let source { fields["source"] = .string(source) }
+    if !reads.isEmpty { fields["reads"] = .array(reads.sorted().map(JSON.string)) }
     return .object(fields)
   }
 }
@@ -129,6 +133,16 @@ public struct UiFenceState: Sendable, Equatable {
 
   public init(f: Int, meta: UiFenceMeta, nodes: [String: UiNode] = [:], live: UiLive? = nil) {
     (self.f, self.meta, self.nodes, self.live) = (f, meta, nodes, live)
+  }
+
+  /// Nil when a part of the tree is missing.
+  init?(_ json: JSON) {
+    guard let f = json.f.int, let meta = UiFenceMeta(json.meta) else { return nil }
+    let nodes = json.nodes.array.compactMap(UiNode.init)
+    self.init(
+      f: f, meta: meta, nodes: Dictionary(nodes.map { ($0.id, $0) }) { $1 },
+      live: json.live.isNull ? nil : UiLive(json.live))
+    guard isWhole else { return nil }
   }
 
   /// Whether the parts drawn from the roots hold this node: none on its way is hidden, and it is at most 64 deep.
@@ -307,12 +321,7 @@ struct UiTrees: Sendable, Equatable {
       guard let e = entry.e.int else { continue }
       var fences: [Int: UiFenceState] = [:]
       for fence in entry.fences.array {
-        guard let f = fence.f.int, let meta = UiFenceMeta(fence.meta) else { continue }
-        let nodes = fence.nodes.array.compactMap(UiNode.init)
-        let state = UiFenceState(
-          f: f, meta: meta, nodes: Dictionary(nodes.map { ($0.id, $0) }) { $1 },
-          live: fence.live.isNull ? nil : UiLive(fence.live))
-        if state.isWhole { fences[f] = state }
+        if let state = UiFenceState(fence) { fences[state.f] = state }
       }
       if !fences.isEmpty { entries[e] = UiEntryState(fences: fences.keys.sorted().compactMap { fences[$0] }) }
     }

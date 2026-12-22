@@ -8,7 +8,7 @@ struct Bound {
 
   var name: String? { part.node.string("bind") }
   var label: String { part.node.string("label") ?? "" }
-  var isEnabled: Bool { scope.fence != nil && name != nil && !part.node.flag("disabled") }
+  var isEnabled: Bool { scope.fence != nil && name.map(scope.act.canSet) == true && !part.node.flag("disabled") }
 
   /// The value shows at once; the host gets it a moment later.
   func send(_ value: JSON) {
@@ -119,6 +119,8 @@ struct UiSlider: View {
       }
       .frame(height: thumb + 4)
     }
+    // As one layer, or the track shows through the thumb.
+    .compositingGroup()
     .opacity(bound.isEnabled ? 1 : 0.6)
     .sensoryFeedback(.selection, trigger: held) { old, new in old != nil && new != nil }
     .accessibilityElement(children: .ignore)
@@ -127,6 +129,7 @@ struct UiSlider: View {
     .accessibilityAdjustableAction { direction in
       bound.send(.number(range.next(value, up: direction == .increment)))
     }
+    .disabled(!bound.isEnabled)
   }
 }
 
@@ -312,7 +315,7 @@ struct UiSegmented: View {
         items: options.indices.map { ("\($0)", options[$0].label) }, picked: picked.map { "\($0)" },
         isEnabled: bound.isEnabled, name: bound.label.isEmpty ? "Options" : bound.label
       ) { id in
-        if let index = Int(id), options.indices.contains(index) { bound.send(options[index].value) }
+        if let index = Int(id), index != picked, options.indices.contains(index) { bound.send(options[index].value) }
       }
     }
   }
@@ -436,6 +439,7 @@ struct UiNumberField: View {
     } else {
       UiNumber(text: text, value: value)
         .font(.ui(.body, .medium))
+        .opacity(bound.isEnabled ? 1 : 0.6)
         .frame(maxWidth: .infinity, minHeight: 44)
         .contentShape(.rect)
         .onTapGesture { if bound.isEnabled { typed = UiNumbers.editable(value) } }
@@ -444,6 +448,7 @@ struct UiNumberField: View {
         .accessibilityValue(text)
         .accessibilityAdjustableAction { direction in step(up: direction == .increment) }
         .accessibilityAction(named: "Type a number") { if bound.isEnabled { typed = UiNumbers.editable(value) } }
+        .disabled(!bound.isEnabled)
     }
   }
 

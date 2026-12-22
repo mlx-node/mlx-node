@@ -365,6 +365,7 @@
           "head": "<State nights={3}/>\n<Card title=",
           "roots": ["1"],
           "errors": [],
+          "reads": ["nights"],
           "key": "1:0:0c1403922a5ce1f6"
         }
       }
@@ -452,6 +453,7 @@
               "head": "<State nights={3}/>\n<Card title=",
               "roots": ["1"],
               "errors": [],
+              "reads": ["nights"],
               "key": "1:0:0c1403922a5ce1f6"
             },
             "nodes": [

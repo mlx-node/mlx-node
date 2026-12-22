@@ -1,4 +1,5 @@
 import Foundation
+import PortatoKit
 
 /// Text of the agent, made safe to show.
 nonisolated enum PlainText {
@@ -21,6 +22,13 @@ nonisolated enum PlainText {
   /// One line, for a title or a label.
   static func oneLine(_ text: String) -> String {
     visible(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+  }
+
+  /// One line for the title of a view. Its signs look as in the view, so the mark that makes an emoji stays.
+  static func viewTitle(_ text: String) -> String {
+    let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " "), emoji: Unicode.Scalar = "\u{FE0F}"
+    let parts = line.unicodeScalars.split(separator: emoji, omittingEmptySubsequences: false)
+    return UiSigns.text(parts.map { visible(String($0)) }.joined(separator: String(emoji)))
   }
 
   static func firstLine(_ text: String) -> String {

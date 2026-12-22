@@ -390,6 +390,7 @@
           "head": "<State income={4200} rent={1500}",
           "roots": ["1"],
           "errors": [],
+          "reads": ["income", "rent", "food", "save"],
           "key": "1:0:ed5f441c28e58ea1"
         }
       }
@@ -544,6 +545,7 @@
               "head": "<State income={4200} rent={1500}",
               "roots": ["1"],
               "errors": [],
+              "reads": ["income", "rent", "food", "save"],
               "key": "1:0:ed5f441c28e58ea1"
             },
             "nodes": [

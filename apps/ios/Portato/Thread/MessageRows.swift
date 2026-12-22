@@ -167,23 +167,63 @@ struct AssistantRow: View {
 
   var body: some View {
     let text = isLive ? context.words(index) ?? stored : stored
+    let menu = AnswerMenu(stored: stored, isLive: isLive, index: index, context: context)
     MarkdownView(
       blocks: context.markdown.blocks(index, text, isStreaming: isLive),
       ui: context.ui == nil ? nil : context.store.ui.row(index), act: context.ui
     )
     .frame(maxWidth: .infinity, alignment: .leading)
-    .contentShape(.rect)
-    .contextMenu {
-      let plain = UiSource.strip(text)
-      Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = plain }
-      Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(plain) }
-      ShareLink(item: plain)
-      if context.agent == nil {
-        Divider()
-        Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
-      }
+    .liftsMenu { menu }
+    .environment(\.answerMenu, menu)
+  }
+}
+
+extension View {
+  /// The menu of a long press. It lifts the view on a sheet of the page, or what is behind would show through.
+  func liftsMenu(@ViewBuilder _ items: () -> some View) -> some View { modifier(LiftsMenu(items: items())) }
+}
+
+private struct LiftsMenu<Items: View>: ViewModifier {
+  let items: Items
+  @Environment(\.threadGround) private var ground
+
+  func body(content: Content) -> some View {
+    content
+      .padding(10)
+      .background(ground)
+      .contentShape(.contextMenuPreview, .rect(cornerRadius: Theme.cardRadius + 10, style: .continuous))
+      .contextMenu { items }
+      .padding(-10)
+  }
+}
+
+/// What a long press on an answer offers. A view in it has its own menu, which ends with this one.
+struct AnswerMenu: View, Equatable {
+  let stored: String
+  let isLive: Bool
+  let index: Int
+  let context: ThreadContext
+
+  static func == (a: AnswerMenu, b: AnswerMenu) -> Bool {
+    a.stored == b.stored && a.isLive == b.isLive && a.index == b.index && a.context === b.context
+  }
+
+  var body: some View {
+    let plain = UiSource.strip(isLive ? context.words(index) ?? stored : stored)
+    Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = plain }
+    Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(plain) }
+    ShareLink(item: plain)
+    if context.agent == nil {
+      Divider()
+      Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
     }
   }
+}
+
+extension EnvironmentValues {
+  /// What the messages stand on.
+  @Entry var threadGround = Theme.background
+  @Entry var answerMenu: AnswerMenu?
 }
 
 struct ThinkingRow: View {

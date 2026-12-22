@@ -63,6 +63,19 @@ public final class UiStore {
     return UiRow(entry: entry, fences: box.fences, problems: box.problems, fresh: box.fresh)
   }
 
+  /// The fence as the host drew it, with those new values that no expression reads: what it says and what its controls
+  /// show belong together.
+  public func agreed(_ ref: UiFenceRef) -> UiFenceState? {
+    guard var fence = entries[ref.entry]?.fences.first(where: { $0.meta.key == ref.key }) else { return nil }
+    if let live = fence.live, let now = boxes[ref.entry]?.fences.first(where: { $0.meta.key == ref.key })?.live {
+      let reads = Set(fence.meta.reads)
+      fence.live = UiLive(
+        values: live.values.merging(now.values.filter { !reads.contains($0.key) }) { $1 }, sent: live.sent,
+        echo: live.echo)
+    }
+    return fence
+  }
+
   /// Why the last action on a fence failed.
   public func problem(_ entry: Int, key: String) -> String? { boxes[entry]?.problems[key] }
 

@@ -876,6 +876,7 @@
             { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" },
             { "line": 17, "col": 3, "code": "syntax", "message": "</Nothing> closes nothing that is open" }
           ],
+          "reads": ["missing"],
           "key": "3:0:bffb39a43fd2d8db"
         }
       }
@@ -953,6 +954,7 @@
                 { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" },
                 { "line": 17, "col": 3, "code": "syntax", "message": "</Nothing> closes nothing that is open" }
               ],
+              "reads": ["missing"],
               "key": "3:0:bffb39a43fd2d8db"
             },
             "nodes": [

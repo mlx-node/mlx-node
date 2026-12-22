@@ -56,9 +56,9 @@ nonisolated enum UiFormat {
   /// One option of a `Select` or a `Segmented`: a string, or `{label, value}`.
   static func options(_ json: JSON?) -> [(label: String, value: JSON)] {
     (json?.array ?? []).compactMap { option in
-      if let text = option.string { return (text, option) }
+      if let text = option.string { return (UiSigns.text(text), option) }
       guard let fields = option.object, let value = fields["value"], !value.isNull else { return nil }
-      return (fields["label"].map(Self.value) ?? Self.value(value), value)
+      return (UiSigns.text(fields["label"].map(Self.value) ?? Self.value(value)), value)
     }
   }
 }

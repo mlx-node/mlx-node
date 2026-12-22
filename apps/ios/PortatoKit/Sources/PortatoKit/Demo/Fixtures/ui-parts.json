@@ -1295,6 +1295,7 @@
           "head": "<State start=\"2027-05-03\" end=\"\"",
           "roots": ["1"],
           "errors": [],
+          "reads": ["start", "end", "arrive"],
           "key": "1:2:e337558b67e94596"
         }
       }
@@ -1615,6 +1616,7 @@
               "head": "<State start=\"2027-05-03\" end=\"\"",
               "roots": ["1"],
               "errors": [],
+              "reads": ["start", "end", "arrive"],
               "key": "1:2:e337558b67e94596"
             },
             "nodes": [
