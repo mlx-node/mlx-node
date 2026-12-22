@@ -39,8 +39,9 @@ public struct PushSwitches: Sendable, Equatable, Codable {
 
   /// Nothing that a computer without tells can send.
   var isEmpty: Bool { !needsPerson && !finished && (tellWords ?? .off) == .off }
-  /// The field of the registration; nil when the computer does not know it, or when there is nothing to say.
-  var tellField: String? { tellWords.flatMap { $0 == .off ? nil : $0.rawValue } }
+  /// The field of the registration; nil when the computer does not know it. A computer that knows it reads a missing
+  /// field as an app from before Personal, so `off` goes there too.
+  var tellField: String? { tellWords?.rawValue }
 }
 
 public enum PushPermission: Sendable, Equatable { case unknown, notAsked, allowed, denied }

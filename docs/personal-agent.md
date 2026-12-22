@@ -74,17 +74,21 @@ One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page:
 ### The thread (`/personal`)
 
 - One endless conversation. There is no list and no New button. The page loads parts from the newest back until it has 20
-  entries or messages, or three parts. **Show earlier** loads the next one and keeps the first visible row in place. A line names
+  entries or messages, or three parts. **Show earlier** loads the next one, keeps the first visible row in place and says it to a screen reader. A line names
   the day where the day changes. Search reads what was said and what stands on the messages, and opens the part that has
-  the match (`messageId` names a message).
+  the match, or goes to the card (`messageId`).
 - **Messages of Personal are part of the thread**: a card with what it came from (Reminder, Routine, Monitor, Task, Brief), the
   text, a report that opens, source chips and the buttons **Done**, **Later** (in an hour, this evening, tomorrow) and, for a
-  routine or a monitor, **Less of this** with Undo. A question has **Answer**: it puts the cursor in the message box with "To: Which
+  routine or a monitor, **Less of this** with Undo ("Comes with the brief from now on", or "Comes without a notification from now on"
+  while the brief is off; Undo leaves the message done and says so). A message that ended its job has **Turn on again** there, and one whose
+  job was deleted has neither (`jobEnded`, `jobGone`). A card that comes while the page is open is said to a screen reader. A question has **Answer**: it puts the cursor in the message box with "To: Which
   size?" above it, and the sent message closes the question.
 - **The place of a card.** A card never stands inside a turn. It goes before the first `user` or `wake` entry that starts a turn (no
   interjection, no note) with `ts` greater than the card's `at`, else at the end. An entry with `ts` 0 is skipped. Before the first session
   the thread is the messages alone. The page and the phone test one shared fixture.
-- "New since Tuesday" stands above the first unread card. What was on the screen is read.
+- "New since Tuesday" stands above the first unread card. A card is read after a second on the screen in front of the user: the window has
+  the focus, there was a sign of the user in the last two minutes, and no sheet or dialog covers the page.
+- A point of the brief opens what its routine wrote (`runId`), else the routine.
 - Tool rows say what happened in words: "Saved a note", "Reminder set for Friday at 17:00", "Looked in memory". The row of a saved or
   forgotten note has **Undo**. A row finds its record by the first line of the tool's result (`id=`, `change=`).
 - A proposed routine or monitor is a **card with the whole text**: title, plan in words, the next three times, the whole address or
@@ -95,7 +99,9 @@ One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page:
 - The status line under the tabs shows what runs now with **Stop**, or why something waits, with the button that solves it ("The engine is
   off": Start engine; "No model on this computer": Models), or "Paused until 14:00" with **Resume**. It is empty when there is nothing to say.
 - The message box is the Composer of Chat with pictures, text files and PDF; it has no model pick (Settings has one). The draft belongs to the
-  place `personal`, never to a session.
+  place `personal`, never to a session. A message that did not go comes back into the box; when the box has newer words, it waits above
+  them with its first words, **Try again** (the oldest first) and **Discard**. A form that changes a plan keeps what was typed while the user
+  looks at another page.
 - An empty thread shows the hello card and starter prompts in four groups: Remind, Watch, Prepare, Remember. The first one is "Remind me in 2
   minutes to stretch": it shows on day one if notifications come through. With no chat model on the computer the models panel of Chat
   stands above them.
@@ -107,7 +113,7 @@ The right rail of the thread; a button opens it over the page in a narrow window
 that comes back opens its message.
 
 **Needs you** holds: drafts and proposed changes, jobs that the app paused with a problem, due reminders, and open messages that have a question
-or a date to act by that has not passed. Nothing else counts. **Mark all done** closes the open messages from two on. A question ends
+or a date to act by that has not passed. Nothing else counts. **Mark all messages done** closes the open messages from two on. A question ends
 with its answer, so it stays, and the button then reads **Mark all but the questions done**. A new message of the same job closes the older one, and so
 does a new brief.
 
@@ -425,7 +431,7 @@ A check is code, not a model: look, compare, and wake the model only for a chang
 - What was seen moves on only with a run that ended well. After a failed run the next look compares with the old state. A second change while a run waits replaces its data and makes no second run.
 - When the user stops the run of a change, that change starts no other run until the page or the job changes.
 - A paragraph or number of a page that changed in each of the last three looks is ignored, and the Activity page names it.
-- A folder's message without a condition is written by the app. While a file there is new or still being written, **Run now** says that and not that nothing is new.
+- A folder's message without a condition is written by the app. When a file there came, went or was written in the last 10 seconds, **Run now** says that something changed and not that nothing is new.
 - A target that the agent wrote sends nothing before the user turned the monitor on, also not for the preview of its card or form, and its address must be one that the user typed or that the session knows.
 - Addresses pass the rules of `web_fetch` (public hosts only, checked again after each redirect). A page is read directly from this computer, with `ETag` and `Last-Modified`. At most 40 searches a day in all, one look at a time per host, longer
   waits after an error, and a site that says 401, 403 or 429 is left alone for 24 hours or as long as it asks.
@@ -522,12 +528,20 @@ See [notifications.md](notifications.md).
 | A newer app wrote the store, or it is damaged | It is never overwritten, no agent starts, only `settings.json` is written (Off and the settings work); Personal says so and the rest of the app works. A damaged file can be set aside (`aside`: it gets another name) to start with a new one |
 | The Chat routes reach a Personal session      | They answer 409, see below                                                                                                                                                                                                                     |
 
+### Known limits
+
+- What is a denial, a doubt or a word about somebody else is found with word lists, in the languages of the memory rules. An unusual sentence can still become a note. Undo takes it back.
+- While notes stay on this computer and the engine is on another one, the model does not get the messages of a job that reads nothing either.
+- When the engine moves to another computer between the last check and the send, that one message can still go there.
+- A page can learn a few letters by the names of its own subdomains, because the agent may open links that the page shows (at most 5 in an answer).
+- A part of the thread with several hundred entries takes seconds to open.
+
 ## Contract
 
 Types: `packages/dashboard/src/personal/types.ts` (wire) and `ports.ts` (seams). The page imports the first one; the iPhone has the same names in `PortatoKit/Model/Personal.swift`.
 
 **Live state.** The chat host stream sends `{type: 'personal', state: PersonalState}` after its first `state` event and on each change. `rev` counts per list; a client loads a list again when its number moved and the list is on the screen. A look that found nothing
-moves no number. A new day moves `jobs`, because "Tomorrow at 17:00" is "Today" then. `zone` is the zone of every time of Personal: the one of the settings, else the computer's. Today is read again when `messages`, `jobs`, `notes` or `settings` moved, at most once in 5 seconds.
+moves no number. A new day and another zone move `jobs`: "Tomorrow at 17:00" is "Today" then, or has another hour. `zone` is the zone of every time of Personal: the one of the settings, else the computer's. Today is read again when `messages`, `jobs`, `notes` or `settings` moved, at most once in 5 seconds.
 
 **Routes**, all on the main thread of the runtime. `When` is `'hour'`, `'evening'`, `'tomorrow'` or a time; the host works it out in the user's zone, and the answer has the real time.
 

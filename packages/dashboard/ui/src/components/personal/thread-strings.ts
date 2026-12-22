@@ -33,6 +33,10 @@ export const THREAD = {
     placeholder: 'Message {name}',
     placeholderAnswer: 'Your answer',
     notSent: 'Your message was not sent.',
+    /** One that waits for Try again beside a newer one in the box. */
+    keptNotSent: '“{words}” was not sent.',
+    discard: 'Discard',
+    discarded: 'Message discarded',
     /** The message it answers was deleted meanwhile. */
     aboutGone: 'What you answer was deleted. You can still send your words alone.',
     /** Chat's words for these lead to a new conversation or to Work. */
@@ -113,7 +117,7 @@ export const THREAD = {
     lookFor: '{url}, near "{words}"',
     tells: {
       each: 'each time',
-      change: 'when it changes',
+      change: 'at each change',
       end: 'when it is done',
       brief: 'with the brief',
       /** For the brief while it is switched off. */
@@ -139,8 +143,8 @@ export const THREAD = {
     tidy: 'Tidies the notes',
     paused: 'Paused',
     pausedUntil: 'Paused until {when}',
-    /** Why it waits, when more than one job does. */
-    waiting: '{why} · {n} jobs wait',
+    /** Why it waits, when more than one does. */
+    waiting: '{why} · {n} things wait',
     start: 'Start engine',
     models: 'Models',
     settings: 'Settings',
@@ -148,8 +152,8 @@ export const THREAD = {
   },
 
   search: {
-    open: 'Search the thread',
-    label: 'Search the thread',
+    open: 'Search the conversation',
+    label: 'Search the conversation',
     placeholder: 'Search',
     none: 'No match for "{query}"',
     failed: 'The search did not work.',
@@ -159,7 +163,7 @@ export const THREAD = {
     foundOne: '1 found',
     more: 'Show more',
     you: 'You',
-    gone: 'This part of the thread is not there any more.',
+    gone: 'This part of the conversation is not there any more.',
     messageGone: 'This message is not there any more.',
   },
 
@@ -214,7 +218,7 @@ export const THREAD = {
         id: 'reading',
         group: 'prepare',
         title: 'Something to read each morning',
-        description: 'Three links with a sentence for each',
+        description: 'Three articles with a sentence for each',
         prompt:
           'Every weekday at 8:00, find three good articles about small language models and say why each is worth it.',
       },

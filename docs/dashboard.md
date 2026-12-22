@@ -2150,15 +2150,17 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     90,000 bytes; the
     estimate over 80 % of a known window. A window the host state does not know yet blocks nothing. `send()` runs the
     same checks, so Retry and Send again cannot pass them.
-  - Retry and Send again resend the files while this window holds them. A failed send keeps one `failed` record per
+  - Retry and Send again resend the files while this window holds them. Each failed send keeps a `failed` record of its
     place (conversation or the New screen; text, files and the failure's strip, in `pages/chat/drafts.ts`). The message
     is put back into the composer only when it has no text, no files and no file still being read; otherwise the newer
-    draft stays as it is and the strip keeps Retry. The record outlives a move to another place and closing Chat, so
-    the strip and Retry show again on return. A failure shown as a toast (a busy conversation) keeps one too when the
-    message could not be put back. Acting on the strip (Pick another, Choose folder…) takes it away: a message the
-    composer holds needs no record, one it does not keeps a Retry strip. The record goes on Retry, when a send from
+    draft stays as it is and the strip keeps Retry. A second failure does not take the place of the first: the strip
+    shows the message that the composer holds, else the oldest, and Retry takes them one by one. The records outlive a
+    move to another place and closing Chat, so the strip and Retry show again on return. A failure shown as a toast (a
+    busy conversation) keeps one too when the message could not be put back. Acting on the strip (Pick another, Choose folder…) takes it away: a message the
+    composer holds needs no record, one it does not keeps a Retry strip. The shown record goes on Retry, when a send from
     its place goes through, when the user types into a composer the message was put back into, and when the place is
-    forgotten (a deleted conversation).
+    forgotten (a deleted conversation). In Personal the strip names the message by its first words and has Discard, and
+    a send that goes through takes no record.
     `lastSent` is one record per window. After a reload, or once another message was sent, the thread's button reads
     "Send again without files" and sends the text only.
   - Folders (Work only; `ui/src/lib/attach-folder.ts`, `src/chat/attach-folder.ts`): the row Add folder opens the
@@ -2488,6 +2490,13 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   model is in memory and does not say it loads. When the turn has no output yet and the live file shows that the
   model runs as many answers as its limit while a request waits, and every running answer started before the turn (so
   none is its own request; `ChatHostState.answers`), the thread says "Waiting for a running answer".
+- The end of the thread (`ui/src/lib/stick-to-bottom.ts`, for Chat, Work and Personal): the thread opens at its end and
+  follows it while it grows, also when the message box gets taller. Only the user lets go of it, by wheel, key, touch or
+  scrollbar, however slowly; coming back down to the end follows again. A held scrollbar is never moved. A place that
+  moved because the page around it changed its size is no scroll of the user. "Jump to latest" says "new messages" for
+  a new last message, an answer that streams or a card that asks, not for an older part or a report that opened.
+- The actions of a user message (copy, and the menu in Chat and Work) stand left of its bubble at the last line, on hover
+  and focus, so the answer follows the bubble without an empty line.
 - Wait line: while a turn runs and nothing moves on screen, the end of the thread shows one status line beside a 20 px
   dotted orb (`arc-x/wait-line`, `arc-x/wait-orb`; the orb is `aria-hidden`), with a clock (`m:ss`) that counts from
   the start of this wait: the turn's start before its first entry, else the newest time of the turn's entries (the end

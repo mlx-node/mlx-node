@@ -12,6 +12,7 @@ import type { JobInput, JobPreview, PersonalJob } from '../../lib/personal/types
 import { answerProposal, setJobState } from '../../lib/personal/writes';
 import { jobAddress } from '../../pages/personal/addresses';
 import { JobForm } from '../../pages/personal/routines/job-form';
+import { keptForm } from '../../pages/personal/routines/kept-forms';
 import { AgentPlan, type AgentPlanState, type AgentPlanWords } from '../arc-x/agent-plan/agent-plan';
 import { EventRow } from '../arc-x/event-row/event-row';
 import { NoticeLine } from '../arc-x/notice-line/notice-line';
@@ -23,14 +24,18 @@ import { planFacts } from './plan-facts';
 import { NewestProposalsContext, placeName, type Proposal } from './proposals';
 import { THREAD } from './thread-strings';
 
+/** After the form closed no click counts on the card for this long. */
+const NOT_TWICE_MS = 500;
+
 /** The next times of a plan that waits, and what cannot work in it. Null until the host has said it. */
-function usePreview(input: JobInput | null, version: string): JobPreview | null {
+function usePreview(jobId: string, input: JobInput | null, version: string): JobPreview | null {
   const [seen, setSeen] = useState<{ version: string; preview: JobPreview } | null>(null);
   const isWanted = input !== null;
   useEffect(() => {
     if (!isWanted) return;
     const stop = new AbortController();
-    previewJob(input, stop.signal).then(
+    // With the id the host looks at no address that the user has not seen yet.
+    previewJob(input, stop.signal, jobId).then(
       (preview) => {
         if (!stop.signal.aborted) setSeen({ version, preview });
       },
@@ -39,7 +44,7 @@ function usePreview(input: JobInput | null, version: string): JobPreview | null 
     );
     return () => stop.abort();
     // `version` names the input: a list that loads again brings an equal one.
-  }, [isWanted, version]);
+  }, [jobId, isWanted, version]);
   return isWanted && seen?.version === version ? seen.preview : null;
 }
 
@@ -79,8 +84,7 @@ function wordsOf(job: PersonalJob): Partial<AgentPlanWords> {
   }
   return {
     on: job.state === 'paused' ? plan.paused : plan.on,
-    // A job that ran and ended was turned on once.
-    discarded: job.last === null ? plan.notOn : plan.ended,
+    discarded: job.neverOn === true ? plan.notOn : plan.ended,
     undo: plan.turnOn,
   };
 }
@@ -95,13 +99,16 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
   const [answered, setAnswered] = useState<PersonalJob | null>(null);
   const [busy, setBusy] = useState<'turn-on' | 'not-now' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [isEdited, setEdited] = useState(false);
+  /** Null until the job is there: a form that was left open is open again. */
+  const [isEdited, setEdited] = useState<boolean | null>(null);
+  const closedAt = useRef(-NOT_TWICE_MS);
   const rootRef = useRef<HTMLDivElement>(null);
   const { job, isGone, failed } = useLatestJob(jobId, answered);
+  if (isEdited === null && job !== null) setEdited(keptForm(job) !== undefined);
   const isBriefOff = useSettings().data?.brief.on === false;
   const state = job === null ? null : stateOf(job);
   const input = job === null ? null : (job.proposal?.input ?? job);
-  const preview = usePreview(state === 'waiting' ? input : null, `${jobId} ${String(job?.updatedAt)}`);
+  const preview = usePreview(jobId, state === 'waiting' ? input : null, `${jobId} ${String(job?.updatedAt)}`);
 
   if (isGone) {
     return (
@@ -146,13 +153,14 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
   const back = (saved?: PersonalJob): void => {
     if (saved !== undefined) setAnswered(saved);
     setEdited(false);
+    closedAt.current = performance.now();
     // The form takes the focus away with it.
     requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
   };
 
-  if (isEdited && job.state === 'draft') {
+  if (isEdited === true && job.state === 'draft') {
     return (
-      <Panel title={THREAD.plan.editing} headingLevel={3}>
+      <Panel title={THREAD.plan.editing} headingLevel={3} overflow="visible">
         <JobForm job={job} onDone={back} onCancel={() => back()} />
       </Panel>
     );
@@ -160,7 +168,15 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
 
   const next = state === 'waiting' ? (preview?.next ?? []) : job.nextAt === null ? [] : [job.nextAt];
   return (
-    <div ref={rootRef} tabIndex={-1} className="min-w-0">
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      className="min-w-0"
+      onClickCapture={(event) => {
+        // "Turn on" comes where "Save" was: the second click of a double click is no yes. A key has no such second one.
+        if (event.detail > 0 && performance.now() - closedAt.current < NOT_TWICE_MS) event.stopPropagation();
+      }}
+    >
       <AgentPlan
         kind={job.kind}
         {...planFacts(input, job.proposal?.when ?? job.when, isBriefOff)}
@@ -177,7 +193,7 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
         // A change is taken or left as a whole; its form is on the Routines page.
         onChange={job.state === 'draft' ? () => setEdited(true) : undefined}
         onOpen={() => void navigate(jobAddress(job.id))}
-        onUndo={job.last === null ? () => answer('turn-on', () => setJobState(job.id, 'on')) : undefined}
+        onUndo={job.neverOn === true ? () => answer('turn-on', () => setJobState(job.id, 'on')) : undefined}
       />
     </div>
   );

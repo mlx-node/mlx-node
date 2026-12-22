@@ -70,7 +70,7 @@ public enum NoteKind: String, Sendable, CaseIterable {
 
 public enum NoteAuthor: String, Sendable {
   case person, agent
-  /// The memory writer, after the chat went quiet.
+  /// The memory writer, after the conversation went quiet.
   case writer
   /// The nightly tidy.
   case tidy
@@ -89,6 +89,8 @@ public struct PersonalNote: Sendable, Equatable, Identifiable {
   public var isPinned: Bool
   /// The agent has it in the current session.
   public var inPrompt: Bool
+  /// The person wrote it another way after somebody saved it.
+  public var isChangedByPerson: Bool { by == .person && updatedAt > createdAt }
 
   init?(_ json: JSON) {
     guard let id = json.id.string, let kind = json.kind.string.flatMap(NoteKind.init) else { return nil }
@@ -115,6 +117,8 @@ public struct NoteChange: Sendable, Equatable, Identifiable {
   public var op: Operation?
   public var text: String
   public var isUndone: Bool
+  /// An undo would work now: nothing newer has changed the note.
+  public var canUndo: Bool
 
   init?(_ json: JSON) {
     guard let id = json.id.int else { return nil }
@@ -125,6 +129,7 @@ public struct NoteChange: Sendable, Equatable, Identifiable {
     op = json.op.string.flatMap(Operation.init)
     text = json.text.string ?? ""
     isUndone = json.undone.bool ?? false
+    canUndo = json.canUndo.bool == true && !isUndone
   }
 }
 
@@ -259,7 +264,7 @@ public struct PersonalSource: Sendable, Equatable {
   }
 }
 
-/// `brief`: kept for the brief. `quiet`: nothing to tell. `missed`: the computer was off or asleep.
+/// `brief`: kept for the brief. `quiet`: nothing to tell. `missed`: it did not run in its time.
 public enum RunResult: String, Sendable { case told, brief, quiet, failed, cancelled, missed }
 
 public struct RunTick: Sendable, Equatable, Identifiable {
@@ -278,9 +283,12 @@ public struct RunTick: Sendable, Equatable, Identifiable {
 
 public struct PersonalRun: Sendable, Equatable, Identifiable {
   public enum State: String, Sendable { case waiting, running, done, failed, cancelled }
+  /// `late`: later than planned. `change`: a monitor saw something new.
+  public enum Cause: String, Sendable { case time, late, change, person }
   public var id: String
   public var jobId: String?
   public var title: String
+  public var cause: Cause?
   public var state: State?
   public var createdAt: Date
   public var startedAt: Date?
@@ -289,6 +297,7 @@ public struct PersonalRun: Sendable, Equatable, Identifiable {
   /// One sentence: why it told, stayed quiet or failed.
   public var why: String
   public var messageId: String?
+  public var sources: [PersonalSource]
   public var isLive: Bool { state == .waiting || state == .running }
   /// The time that a list shows.
   public var at: Date { startedAt ?? createdAt }
@@ -298,6 +307,7 @@ public struct PersonalRun: Sendable, Equatable, Identifiable {
     self.id = id
     jobId = json.jobId.string
     title = json.title.string ?? ""
+    cause = json.cause.string.flatMap(Cause.init)
     state = json.state.string.flatMap(State.init)
     createdAt = json.createdAt.date ?? .distantPast
     startedAt = json.startedAt.date
@@ -305,6 +315,27 @@ public struct PersonalRun: Sendable, Equatable, Identifiable {
     result = json.result.string.flatMap(RunResult.init)
     why = json.why.string ?? ""
     messageId = json.messageId.string
+    sources = json.sources.array.map(PersonalSource.init)
+  }
+}
+
+/// One run with what it wrote.
+public struct RunDetail: Sendable, Equatable {
+  /// Markdown without links, of a run that told no message.
+  public struct Output: Sendable, Equatable {
+    public var message: String
+    public var report: String?
+    public var question: String?
+  }
+  public var run: PersonalRun
+  public var output: Output?
+
+  init?(_ json: JSON) {
+    guard let run = PersonalRun(json.run) else { return nil }
+    self.run = run
+    guard !json.output.isNull else { return }
+    let said = json.output
+    output = Output(message: said.message.string ?? "", report: said.report.string, question: said.question.string)
   }
 }
 
@@ -401,6 +432,8 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
   public var last: PersonalRun?
   /// Oldest first.
   public var ticks: [RunTick]
+  /// The agent proposed it, and it ended before the person ever turned it on.
+  public var wasNeverOn: Bool
 
   public var kind: JobKind { input.kind }
   public var title: String { input.title }
@@ -433,6 +466,7 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
     looksToday = json.looksToday.int ?? 0
     last = PersonalRun(json.last)
     ticks = json.ticks.array.compactMap(RunTick.init)
+    wasNeverOn = state == .ended && json.neverOn.bool == true
   }
 }
 
@@ -459,12 +493,15 @@ public struct MessagePoint: Sendable, Equatable {
   public var text: String
   public var actBy: Date?
   public var jobId: String?
+  /// The run that it came from.
+  public var runId: String?
   public var source: PersonalSource?
 
   init(_ json: JSON) {
     text = json.text.string ?? ""
     actBy = json.actBy.date
     jobId = json.jobId.string
+    runId = json.runId.string
     source = json.source.isNull ? nil : PersonalSource(json.source)
   }
 }
@@ -499,8 +536,14 @@ public struct PersonalMessage: Sendable, Equatable, Identifiable {
   public var isRead: Bool
   /// It came without a notification.
   public var isSilent: Bool
+  /// It ended its job, by the condition of the job, and the job is still over.
+  public var hasEndedJob: Bool
+  /// Its job was deleted.
+  public var isJobGone: Bool
   /// The number in ``id``, such as `m_12`: the computer counts its messages, so it orders those of one moment.
   var number: Int { id.split(separator: "_").last.flatMap { Int($0) } ?? 0 }
+  /// What an answer to it is about, as the computer writes it above the answer.
+  public var subject: String { PersonalPhrases.plain(question ?? title) }
 
   init?(_ json: JSON) {
     guard let id = json.id.string else { return nil }
@@ -521,6 +564,8 @@ public struct PersonalMessage: Sendable, Equatable, Identifiable {
     reply = json.reply.string
     isRead = json.read.bool ?? true
     isSilent = json.silent.bool ?? false
+    hasEndedJob = json.jobEnded.bool ?? false
+    isJobGone = json.jobGone.bool ?? false
   }
 }
 
@@ -570,6 +615,8 @@ public struct NeedItem: Sendable, Equatable, Identifiable {
   public var at: Date
   public var jobId: String?
   public var messageId: String?
+  /// A message with a question that has no answer yet.
+  public var asks: Bool
 
   init?(_ json: JSON) {
     guard let id = json.id.string, let kind = json.kind.string.flatMap(Kind.init) else { return nil }
@@ -580,11 +627,14 @@ public struct NeedItem: Sendable, Equatable, Identifiable {
     at = json.at.date ?? .distantPast
     jobId = json.jobId.string
     messageId = json.messageId.string
+    asks = json.asks.bool ?? false
   }
 }
 
 public struct ComingItem: Sendable, Equatable {
   public var jobId: String?
+  /// A message that the person put off, and that comes back then.
+  public var messageId: String?
   /// Nil for the next brief.
   public var kind: JobKind?
   public var title: String
@@ -593,6 +643,7 @@ public struct ComingItem: Sendable, Equatable {
   init?(_ json: JSON) {
     guard let at = json.at.date else { return nil }
     jobId = json.jobId.string
+    messageId = json.messageId.string
     kind = json.kind.string.flatMap(JobKind.init)
     title = json.title.string ?? ""
     self.at = at
@@ -607,6 +658,9 @@ public struct PersonalToday: Sendable, Equatable {
   /// The monitors that are on.
   public var watching: Int
   public var checkedAt: Date?
+  /// The messages that one button can close. A question stays: its answer is what somebody waits for.
+  public var closable: [String] { needs.filter { !$0.asks }.compactMap(\.messageId) }
+  public var hasQuestions: Bool { needs.contains(where: \.asks) }
 
   init(_ json: JSON) {
     brief = PersonalMessage(json.brief)
@@ -663,6 +717,8 @@ public struct PersonalState: Sendable, Equatable {
   public var isSetUp: Bool
   public var problem: Problem?
   public var agentName: String
+  /// Every time of Personal is in it; nil from an older computer.
+  public var zone: TimeZone?
   public var isPaused: Bool
   /// Nil with ``isPaused``: until the person resumes it.
   public var pausedUntil: Date?
@@ -685,6 +741,7 @@ public struct PersonalState: Sendable, Equatable {
     isSetUp = json.isSetUp.bool ?? false
     problem = json.problem.string.map { Problem(rawValue: $0) ?? .unreadable }
     agentName = json.agentName.string ?? ""
+    zone = json.zone.string.flatMap(TimeZone.init(identifier:))
     isPaused = json.isPaused.bool ?? false
     pausedUntil = json.pausedUntil.date
     conversationId = json.conversationId.string
@@ -828,7 +885,7 @@ public struct PersonalSubject: Sendable, Equatable {
   public init(_ message: PersonalMessage) {
     kind = .message
     id = message.id
-    title = message.question ?? message.title
+    title = message.subject
   }
   public init(_ job: PersonalJob) {
     kind = .job

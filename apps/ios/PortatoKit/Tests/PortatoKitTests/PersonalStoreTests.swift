@@ -770,20 +770,194 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     page.cancel()
   }
 
-  /// The computer would look at the target, and the person did not turn this one on.
-  @Test func theTimesOfAProposalNameNoTarget() async throws {
+  /// The computer looks at no target that the agent wrote before the person turned the job on, and the id tells it.
+  @Test func thePreviewOfAStoredJobNamesIt() async throws {
     let input = try #require(
       JobInput([
         "kind": "monitor", "title": "T", "reads": "nothing", "delivery": "message",
         "plan": ["type": "month", "day": 1, "time": "09:00"], "target": ["type": "page", "url": "https://a.example/?q=me"],
       ]))
-    let host = PersonalHost { _, _ in .success(["when": "W", "next": [1], "problem": "Choose what the monitor watches."]) }
+    let host = PersonalHost { _, _ in .success(["when": "W", "next": [1], "problem": "The page does not open."]) }
     let store = store(host)
-    let times = try await store.times(of: input)
-    #expect(host.body(of: "POST jobs/preview")?.target.isNull == true && times.next.count == 1 && times.problem == nil)
-    // The person chose this one.
-    #expect(try await store.preview(input).problem != nil)
+    let times = try await store.preview(input, of: "j_1")
+    #expect(times.next.count == 1 && times.problem == "The page does not open.")
+    #expect(host.body(of: "POST jobs/preview")?.jobId == "j_1")
     #expect(host.body(of: "POST jobs/preview")?.target.url == "https://a.example/?q=me")
+    _ = try await store.preview(input)
+    #expect(host.body(of: "POST jobs/preview")?.object?.keys.contains("jobId") == false)
+  }
+
+  // MARK: Jobs and their messages
+
+  private nonisolated static func job(_ state: String, _ more: [String: JSON] = [:]) -> JSON {
+    let fields: [String: JSON] = [
+      "id": "j_1", "kind": "monitor", "title": "T", "reads": "nothing", "delivery": "message",
+      "plan": ["type": "every", "minutes": 15], "target": ["type": "search", "query": "q"], "state": .string(state),
+    ]
+    return .object(fields.merging(more) { $1 })
+  }
+
+  @Test func theLastMessageOfAJobTurnsItOnAgain() async throws {
+    let message: JSON = [
+      "id": "m_1", "kind": "monitor", "jobId": "j_1", "jobEnded": true, "state": "open", "at": 1, "title": "T",
+    ]
+    let host = PersonalHost { route, _ in
+      switch route {
+      case "GET messages": .success(["messages": [message]])
+      case "GET jobs": .success(["jobs": [Self.job("ended")]])
+      default: .success(["job": Self.job("on")])
+      }
+    }
+    let store = store(host)
+    store.take(state())
+    let pages = [PersonalStore.List.messages, .jobs].map { list in Task { await store.use(list) } }
+    defer { pages.forEach { $0.cancel() } }
+    await rest()
+    #expect(store.message("m_1")?.hasEndedJob == true)
+    try await store.setJob("j_1", .on)
+    #expect(host.body(of: "POST jobs/j_1/state")?.state == "on" && store.message("m_1")?.hasEndedJob == false)
+    try await store.delete(job: "j_1")
+    #expect(store.message("m_1")?.isJobGone == true && store.job("j_1") == nil)
+    try await store.restore(job: "j_1")
+    #expect(store.message("m_1")?.isJobGone == false && store.job("j_1") != nil)
+  }
+
+  @Test func lessOfThisIsKnownUntilItsUndo() async throws {
+    let message: JSON = ["id": "m_1", "kind": "monitor", "jobId": "j_1", "state": "open", "at": 1]
+    let host = PersonalHost { route, _ in
+      switch route {
+      case "GET messages": .success(["messages": [message]])
+      case "PATCH jobs/j_1": .success(["job": Self.job("on")])
+      default: .success(["message": message])
+      }
+    }
+    let store = store(host)
+    store.take(state())
+    let page = Task { await store.use(.messages) }
+    defer { page.cancel() }
+    await rest()
+    try await store.answer("m_1", .quieter)
+    #expect(store.quieted == ["m_1"])
+    try await store.tellAgain("j_1")
+    #expect(store.quieted.isEmpty && host.body(of: "PATCH jobs/j_1") == ["delivery": "message"])
+  }
+
+  @Test func aBriefThatIsOffIsKnownAndStaysInTheCopy() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let host = PersonalHost { _, _ in .success(["settings": ["userName": "Nobody", "brief": ["on": false, "wishes": "Secret"]]]) }
+    let first = store(host, copies: folder)
+    first.take(state(["settings": 1]))
+    let page = Task { await first.use(.settings) }
+    await rest()
+    #expect(first.isBriefOff && host.routes == ["GET settings"])
+    // The other settings do not stay on the phone.
+    let words = try await copy(in: folder, with: "\"brief\"", true)
+    #expect(!words.contains("Secret") && !words.contains("Nobody"))
+    #expect(store(PersonalHost(), copies: folder).isBriefOff)
+    host.answers { _, _ in .success(["settings": ["brief": ["on": true]]]) }
+    first.take(state(["settings": 2]))
+    await rest()
+    #expect(!first.isBriefOff)
+    page.cancel()
+  }
+
+  /// A look that found nothing moves no number of the state.
+  @Test func aMonitorThatLookedIsReadAgain() async {
+    let next = Mutex(clock.now + 60)
+    let host = PersonalHost { route, _ in
+      route == "GET today"
+        ? .success(["watching": ["count": 1]])
+        : .success(["jobs": [Self.job("on", ["nextAt": next.withLock { $0 }.milliseconds])]])
+    }
+    let store = store(host)
+    store.take(state())
+    let page = Task { await store.use(.jobs) }
+    let looks = Task { await store.lookAgain(.jobs, each: .milliseconds(1)) }
+    await rest()
+    #expect(host.routes == ["GET jobs"])
+    clock.now += 61
+    next.withLock { $0 += 3600 }
+    await rest()
+    // Once: the next look is in an hour now.
+    #expect(host.routes == ["GET jobs", "GET jobs"])
+    looks.cancel()
+    page.cancel()
+    let today = Task { await store.use(.today) }
+    let more = Task { await store.lookAgain(.today, each: .milliseconds(1)) }
+    await rest()
+    #expect(host.routes.count { $0 == "GET today" } > 1)
+    more.cancel()
+    today.cancel()
+  }
+
+  @Test func whatARunWrote() async throws {
+    let run: JSON = ["id": "r_1", "title": "T", "state": "done", "result": "brief", "why": "It is new.", "cause": "late"]
+    let host = PersonalHost { _, _ in
+      .success(["run": run, "message": nil, "output": ["message": "**New**", "report": nil, "question": "Buy it?"]])
+    }
+    let detail = try await store(host).open(run: "r_1")
+    #expect(host.routes == ["GET runs/r_1"] && detail.run.cause == .late)
+    #expect(detail.output == RunDetail.Output(message: "**New**", report: nil, question: "Buy it?"))
+    host.answers { _, _ in .success(["run": run, "message": nil, "output": nil]) }
+    #expect(try await store(host).open(run: "r_1").output == nil)
+  }
+
+  @Test func whatWasTypedInTheEditorStays() async throws {
+    let store = store(PersonalHost()), version = clock.now
+    var edit = PlanEdit(reminder: "Bins")
+    edit.title = "Paper bins"
+    store.keep(edit, of: "j_1", version: version)
+    #expect(store.keptEdit(of: "j_1", version: version) == edit && store.keptEdit(of: "j_2", version: version) == nil)
+    // The job is another one now.
+    #expect(store.keptEdit(of: "j_1", version: version + 1) == nil)
+    store.keep(nil, of: "j_1", version: version)
+    #expect(store.keptEdit(of: "j_1", version: version) == nil)
+  }
+
+  @Test func onlyWhatComesToAnOpenPageHasArrived() async {
+    let list = Mutex<[JSON]>([message("m_1", 1)])
+    let host = PersonalHost { _, _ in .success(["messages": .array(list.withLock { $0 })]) }
+    let store = store(host)
+    store.take(state(["messages": 1]))
+    let page = Task { await store.use(.messages) }
+    await rest()
+    #expect(store.messages?.count == 1 && store.arrived.isEmpty)
+    list.withLock { $0 = [message("m_3", 3), message("m_2", 2), message("m_1", 1)] }
+    store.take(state(["messages": 2]))
+    await rest()
+    #expect(store.arrived.map(\.id) == ["m_2", "m_3"])
+    page.cancel()
+    await rest()
+    // What came while no page was open is the first list of the next one.
+    list.withLock { $0.insert(message("m_4", 4), at: 0) }
+    store.take(state(["messages": 3]))
+    let next = Task { await store.use(.messages) }
+    await rest()
+    #expect(store.messages?.count == 4 && store.arrived.map(\.id) == ["m_2", "m_3"])
+    next.cancel()
+  }
+
+  // MARK: Messages that did not go
+
+  @Test func eachMessageThatDidNotGoStays() async throws {
+    let host = PersonalHost { _, _ in .success(["conversationId": "s"]) }
+    let store = store(host)
+    store.take(state())
+    for text in ["One", "Two"] { store.keep(unsent: Draft.Sent(text: text, attachments: [], plan: nil), about: nil) }
+    #expect(store.unsent.map(\.draft.text) == ["One", "Two"])
+    // A later message that goes takes none of them away.
+    try await store.send("Three", pasted: [])
+    #expect(store.unsent.count == 2)
+    let oldest = try #require(store.unsent.first)
+    host.failure.withLock { $0 = .disconnected }
+    await #expect(throws: RemoteError.self) { try await store.send(unsent: oldest) }
+    #expect(store.unsent.count == 2)
+    host.failure.withLock { $0 = nil }
+    try await store.send(unsent: oldest)
+    #expect(host.body(of: "POST prompt")?.text == "One" && store.unsent.map(\.draft.text) == ["Two"])
+    store.discard(unsent: try #require(store.unsent.first).id)
+    #expect(store.unsent.isEmpty)
   }
 
   // MARK: Answers that wait

@@ -240,6 +240,8 @@ public struct PersonalCall: Sendable, Equatable {
   public var tool: Tool
   /// What the agent wrote: a title, the words of a note, or what it looked for.
   public var title: String
+  /// The title and the times that a changed job got: `New papers · Weekdays at 09:30`.
+  public var changed: String?
   public var isRunning: Bool
   public var isFailed: Bool
   /// Nil while it runs, and for a call that made no record.
@@ -259,6 +261,7 @@ public struct PersonalCall: Sendable, Equatable {
     let head = tool.output.flatMap(PersonalHead.init)
     isFailed = tool.isFailed || tool.blocked != nil || head == .refused
     self.head = isRunning || isFailed ? nil : head
+    if case .changed = self.head { changed = tool.output.flatMap(PersonalPhrases.changed) }
   }
 
   /// It made or changed a record, which gets a row of its own in the thread.

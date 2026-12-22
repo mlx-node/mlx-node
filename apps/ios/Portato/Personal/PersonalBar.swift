@@ -39,6 +39,7 @@ struct PersonalBar: View {
           notice: notice
         ) { queued = $0 }
       }
+      if let item = store.unsent.first { unsent(item).transition(.opacity) }
       NoticeRow(notice: notice)
       NotificationOffer(
         push: portato.push, host: session.id,
@@ -58,6 +59,7 @@ struct PersonalBar: View {
     .readableWidth()
     .motion(Motion.smooth, value: notice.line)
     .motion(Motion.smooth, value: store.subject)
+    .motion(Motion.smooth, value: store.unsent.map(\.id))
     .motion(Motion.smooth, value: state?.queue.items.map(\.id))
     .sensoryFeedback(.error, trigger: failures)
     .onChange(of: draft.text) { store.typing() }
@@ -84,6 +86,33 @@ struct PersonalBar: View {
     .card(radius: Theme.panelRadius)
   }
 
+  /// The oldest message that did not go. The next one shows when this one is away.
+  private func unsent(_ item: PersonalStore.Unsent) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      ProblemLine(text: notSent(item.draft))
+      FlowLayout(spacing: 8) {
+        AsyncButton("Try again") {
+          if !(await notice.run { [store] () throws(RemoteError) in try await store.send(unsent: item) }) { failures += 1 }
+        }
+        .buttonStyle(.portato(.secondary, wide: false))
+        .disabled(blocked != nil)
+        Button("Discard") {
+          store.discard(unsent: item.id)
+          AccessibilityNotification.Announcement("Message discarded").post()
+        }
+        .buttonStyle(.portato(.plain, wide: false))
+      }
+    }
+    .padding(.horizontal, 12)
+    .accessibilityElement(children: .contain)
+  }
+
+  private func notSent(_ sent: Draft.Sent) -> String {
+    let text = PlainText.wordsLine(sent.text)
+    if text.isEmpty { return "\(Formats.counted(sent.attachments.count, "file was", "files were")) not sent." }
+    return "“\(text.count > 40 ? "\(text.prefix(40).trimmingCharacters(in: .whitespaces))…" : text)” was not sent."
+  }
+
   private func stop() async {
     guard let live else { return }
     if !(await notice.run { () throws(RemoteError) in try await live.stop() }) { failures += 1 }
@@ -102,7 +131,9 @@ struct PersonalBar: View {
       return
     }
     failures += 1
+    // The next message is in the box already: this one stays beside it.
+    guard draft.isEmpty, store.subject == nil else { return store.keep(unsent: sent, about: subject) }
     draft.giveBack(sent)
-    if store.subject == nil { store.subject = subject }
+    store.subject = subject
   }
 }

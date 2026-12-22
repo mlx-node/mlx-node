@@ -57,12 +57,13 @@ struct Outcome: Equatable {
 }
 
 extension TranscriptRow {
-  /// `canAct` is false for a conversation that nobody can write to any more.
-  static func make(_ state: ThreadState, canAct: Bool = true) -> [TranscriptRow] {
+  /// `canAct` is false for a conversation that nobody can write to any more. `mode`: of a part of Personal, which has no
+  /// record in a list.
+  static func make(_ state: ThreadState, canAct: Bool = true, mode: ChatMode? = nil) -> [TranscriptRow] {
     var rows = make(
       state.entries, isBusy: state.isBusy, marks: state.permissionMarks, work: WorkBlocks(state),
       hasLiveEnd: state.lastEnd?.outcome != nil, canAct: canAct)
-    if canAct, !state.isBusy, let outcome = lastOutcome(state) {
+    if canAct, !state.isBusy, let outcome = lastOutcome(state, mode ?? state.conversation?.mode ?? .chat) {
       rows.append(TranscriptRow(id: Key(index: state.entries.count), kind: .outcome(outcome)))
     }
     return rows
@@ -147,9 +148,9 @@ extension TranscriptRow {
     return rows
   }
 
-  private static func lastOutcome(_ state: ThreadState) -> Outcome? {
+  private static func lastOutcome(_ state: ThreadState, _ mode: ChatMode) -> Outcome? {
     if let end = state.lastEnd, end.outcome != nil {
-      var outcome = Outcome(end, mode: state.conversation?.mode ?? .chat)
+      var outcome = Outcome(end, mode: mode)
       outcome?.action = resend(Outcome.action(end), state.entries)
       return outcome
     }

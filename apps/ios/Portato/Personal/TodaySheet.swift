@@ -3,7 +3,7 @@ import SwiftUI
 
 /// What matters now, and the ways to the lists of Personal.
 struct TodaySheet: View {
-  enum Place: Hashable { case messages, message(String), jobs, job(String), memory }
+  enum Place: Hashable { case messages, message(String), jobs, job(String), run(String), memory }
 
   let session: HostSession
   /// Goes to the message box of the page below.
@@ -31,10 +31,11 @@ struct TodaySheet: View {
     NavigationStack(path: $path) {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
-          if let today = store.today { content(today) } else if let failure = store.failures[.today] {
-            ProblemLine(text: failure)
-          } else if session.link.isOnline {
+          if let today = store.today { content(today) } else if store.failures[.today] == nil, session.link.isOnline {
             ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading today")
+          }
+          if let failure = store.failures[.today] {
+            LoadProblem(title: "Today did not load", text: failure) { store.reload(.today) }
           }
           lists
         }
@@ -66,12 +67,14 @@ struct TodaySheet: View {
     .presentationDragIndicator(.visible)
     .sheet(item: $editing) { job in PlanEditor(session: session, subject: .job(job)) {} }
     .task { await store.use(.today) }
+    .task { await store.lookAgain(.today) }
     .onChange(of: path) { if !path.isEmpty { detent = .large } }
     .onAppear {
       actions.ask = ask
       actions.edit = { editing = $0 }
       actions.openMessage = { path.append(.message($0)) }
       actions.openJob = { path.append(.job($0)) }
+      actions.openRun = { path.append(.run($0)) }
     }
     .onDisappear { actions.disconnect() }
   }
@@ -86,6 +89,7 @@ struct TodaySheet: View {
     case .message(let id): MessagePage(id: id, actions: actions)
     case .jobs: JobsPage(actions: actions)
     case .job(let id): JobPage(id: id, actions: actions)
+    case .run(let id): RunPage(id: id, actions: actions)
     case .memory: MemoryPage(actions: actions)
     }
   }
@@ -108,7 +112,7 @@ struct TodaySheet: View {
         }
       }
     }
-    if !today.needs.isEmpty { needs(today.needs) }
+    if !today.needs.isEmpty { needs(today) }
     if !today.comingUp.isEmpty {
       section("Coming up") {
         ForEach(Array(today.comingUp.enumerated()), id: \.offset) { index, item in
@@ -138,30 +142,10 @@ struct TodaySheet: View {
     return points.isEmpty ? [PlainText.words(brief.text)] : points
   }
 
-  private func needs(_ items: [NeedItem]) -> some View {
-    let messages = items.compactMap(\.messageId)
+  private func needs(_ today: PersonalToday) -> some View {
+    let items = today.needs
     return VStack(alignment: .leading, spacing: 8) {
-      HStack(alignment: .firstTextBaseline) {
-        GroupLabel(title: "Needs you · \(items.count)")
-        Spacer(minLength: 8)
-        if messages.count > 1 {
-          Button { isFinishing = true } label: {
-            Text("Done for all").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-          }
-          .buttonStyle(.row)
-          .padding(.vertical, -6)
-          .disabled(!session.link.isOnline)
-          // Nothing takes this back.
-          .confirmationDialog(
-            "Is all of this done?", isPresented: $isFinishing, titleVisibility: .visible
-          ) {
-            Button("Done for \(messages.count) messages") { Task { await actions.finish(messages) } }
-            Button("Cancel", role: .cancel) {}
-          } message: {
-            Text("Their questions get no answer. You find them under Messages.")
-          }
-        }
-      }
+      GroupLabel(title: "Needs you · \(items.count)")
       VStack(spacing: 0) {
         ForEach(items) { item in
           if item.id != items.first?.id { line }
@@ -180,6 +164,26 @@ struct TodaySheet: View {
         }
       }
       .card(radius: Theme.panelRadius)
+      if today.closable.count > 1 { finish(today) }
+    }
+  }
+
+  private func finish(_ today: PersonalToday) -> some View {
+    let messages = today.closable
+    return Button { isFinishing = true } label: {
+      Text(today.hasQuestions ? "Mark all but the questions done" : "Mark all messages done")
+        .font(.ui(.footnote, .medium)).frame(maxWidth: .infinity, minHeight: 44).contentShape(.rect)
+    }
+    .buttonStyle(.row)
+    .disabled(!session.link.isOnline)
+    // Nothing takes this back.
+    .confirmationDialog(
+      "Mark \(messages.count) messages done?", isPresented: $isFinishing, titleVisibility: .visible
+    ) {
+      Button("Mark done") { Task { await actions.finish(messages) } }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("You find them under Messages.")
     }
   }
 
@@ -212,11 +216,13 @@ struct TodaySheet: View {
         .foregroundStyle(Theme.secondary).accessibilityHidden(true)
       SideBySide {
         Text(PlainText.wordsLine(item.title)).lines(2).frame(maxWidth: .infinity, alignment: .leading)
-        time(PersonalWords.time(item.at))
+        time(item.messageId == nil ? store.times().planned(item.at) : PersonalWords.time(item.at))
       }
     }
     return Group {
-      if let job = item.jobId {
+      if let message = item.messageId {
+        row { path.append(.message(message)) } label: { label }
+      } else if let job = item.jobId {
         row { path.append(.job(job)) } label: { label }
       } else {
         label.font(.ui(.subheadline)).padding(.horizontal, 12).padding(.vertical, 11).frame(minHeight: 48)
@@ -253,7 +259,7 @@ struct TodaySheet: View {
 
   private var pausedWords: String {
     guard let state = store.state, state.isPaused else { return "" }
-    return state.pausedUntil.map { "until \(PersonalWords.time($0))" } ?? "paused"
+    return state.pausedUntil.map { "until \(store.times().planned($0))" } ?? "paused"
   }
 
   private func link(_ title: String, _ icon: String, _ place: Place) -> some View {

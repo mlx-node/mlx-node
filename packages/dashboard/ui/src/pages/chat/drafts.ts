@@ -59,7 +59,8 @@ interface HostDraftBucket {
   /** How often `forgetPlace` removed each place: a read that started before a delete must not bring its files back. */
   forgets: Map<string, number>;
   lastPlace: Record<ChatMode, string | null>;
-  failures: Map<string, FailedSend>;
+  /** Oldest first: a second failure does not take the place of the first. */
+  failures: Map<string, readonly FailedSend[]>;
   plans: Map<string, PlanArm>;
   /** Places whose "no plan mode" notice already turned the chip off; the notice goes at the next send. */
   planNoticed: Set<string>;
@@ -333,15 +334,25 @@ export function stopPending(place: string, id: string): boolean {
   return true;
 }
 
+/** Every failed message of the place, oldest first. */
+export function allFailedInScope(scope: string, place: string): readonly FailedSend[] {
+  return buckets.get(scope)?.failures.get(place) ?? [];
+}
+
+/** The failed message that the place shows: the one the composer holds, else the oldest that has a strip. */
 export function readFailedInScope(scope: string, place: string): FailedSend | null {
-  return buckets.get(scope)?.failures.get(place) ?? null;
+  const all = allFailedInScope(scope, place);
+  return all.find(({ restored }) => restored) ?? all.find(({ strip }) => strip !== null) ?? all[0] ?? null;
 }
 
 export function readFailed(place: string): FailedSend | null {
   return readFailedInScope(activeHostScope, place);
 }
 
-/** Writes a failed-send record into `scope`'s bucket; dropped if `forgetPlace` removed `place` in `scope` since `forgetEpoch`. */
+/**
+ * Keeps one more failed message in `scope`'s bucket; null forgets all of the place. Dropped if `forgetPlace` removed
+ * `place` in `scope` since `forgetEpoch`.
+ */
 export function writeFailedInScope(
   scope: string,
   place: string,
@@ -351,7 +362,7 @@ export function writeFailedInScope(
   if (forgetEpoch !== placeForgetEpochInScope(scope, place)) return;
   const b = bucketFor(scope);
   if (record === null) b.failures.delete(place);
-  else b.failures.set(place, record);
+  else b.failures.set(place, [...(b.failures.get(place) ?? []), record]);
   clearEmptyDraftWorkPlace(b, place);
   if (scope === activeHostScope) changed();
 }
@@ -359,11 +370,24 @@ export function writeFailedInScope(
 /** Dropped when `forgetPlace` removed the place or the active host switched after `epoch` was taken. */
 export function writeFailed(place: string, record: FailedSend | null, epoch: number = placeEpoch(place)): void {
   if (epoch !== placeEpoch(place)) return;
-  const b = bucket();
-  if (record === null) b.failures.delete(place);
-  else b.failures.set(place, record);
+  writeFailedInScope(activeHostScope, place, record);
+}
+
+/** One failed message goes, or `next` stands in its place; the others of the place stay. */
+export function settleFailedInScope(
+  scope: string,
+  place: string,
+  record: FailedSend,
+  next: FailedSend | null = null,
+): void {
+  const b = bucketFor(scope);
+  const all = b.failures.get(place);
+  if (all === undefined || !all.includes(record)) return;
+  const left = all.flatMap((item) => (item !== record ? [item] : next === null ? [] : [next]));
+  if (left.length === 0) b.failures.delete(place);
+  else b.failures.set(place, left);
   clearEmptyDraftWorkPlace(b, place);
-  changed();
+  if (scope === activeHostScope) changed();
 }
 
 export function readPlan(place: string): PlanArm | null {

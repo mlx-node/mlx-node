@@ -386,7 +386,7 @@ function isNo(words: readonly Word[], at: number, text: string): boolean {
 function negatedAhead(part: string): Set<string> {
   const words = bareWords(part).filter((word) => !word.cjk);
   const counts = new Map<string, number>();
-  words.forEach((word, at) => {
+  words.forEach((_word, at) => {
     if (!isNo(words, at, part)) return;
     const from = Math.max(0, at - REACH);
     const ne = words.slice(from, at).findIndex((before) => isNe(before, part));

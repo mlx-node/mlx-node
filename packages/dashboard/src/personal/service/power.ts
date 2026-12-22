@@ -37,8 +37,8 @@ export class Power {
   private stopRetry: (() => void) | null = null;
   private closing: Promise<void> | null = null;
   private hasAsked = false;
-  /** The local date at the last beat. "Tomorrow" in the plan of a job is "today" on the next one. */
-  private beatDay: string | null = null;
+  /** The date and the zone that the plans of the jobs were last told in. */
+  private place: string;
   private quits = (): void => undefined;
   private readonly quit = new Promise<void>((resolve) => (this.quits = resolve));
 
@@ -47,6 +47,7 @@ export class Power {
     private readonly parts: PowerParts,
   ) {
     this.wasOff = !core.saved.on;
+    this.place = this.placeNow();
   }
 
   // ---- The app starts and ends -----------------------------------------------------------------------------------
@@ -239,15 +240,25 @@ export class Power {
   /** With each beat of the clock: a pause that has ended is over in the file too, and a new day has other words. */
   beat(): void {
     const { core } = this;
-    const day = core.day();
-    if (this.beatDay !== null && this.beatDay !== day) core.moved(['jobs']);
-    this.beatDay = day;
+    this.followPlace();
     if (core.saved.isPaused && !core.isPaused()) {
       core.attempt('pause', () => core.save(NOT_PAUSED));
       core.moved(['settings']);
     }
     // Times pass without a change of any row.
     core.moved();
+  }
+
+  private placeNow(): string {
+    return `${this.core.day()} ${this.core.zone()}`;
+  }
+
+  /** "Tomorrow at 17:00" in the plan of a job is "Today at 17:00" the next day, and another hour in another zone. */
+  private followPlace(): void {
+    const place = this.placeNow();
+    if (place === this.place) return;
+    this.place = place;
+    this.core.moved(['jobs']);
   }
 
   /** Another copy of the app that has the store may have written the settings too. */
@@ -264,6 +275,7 @@ export class Power {
     // What was typed on the other side of the switch is not read for notes.
     if (settings.learn !== before.learn) core.room?.writer.skip();
     if (core.isAtWork) core.room?.clock.tick();
+    this.followPlace();
     core.moved(['settings']);
   }
 

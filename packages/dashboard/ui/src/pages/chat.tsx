@@ -182,6 +182,7 @@ import {
   type RenameTarget,
 } from './chat/conversation-actions';
 import {
+  allFailedInScope,
   attachDrafts,
   bindNewDraftFolderInScope,
   chooseFolder,
@@ -222,6 +223,7 @@ import {
   sameFolderPick,
   setOpenWorkPlaceInScope,
   type SettledPlace,
+  settleFailedInScope,
   settleNewPlace,
   storedMode,
   storedThinking,
@@ -328,17 +330,23 @@ function restorable(place: string, reading: ReadonlyMap<string, number>): boolea
 }
 
 /**
- * The user acted on what a failed send's strip asked (a folder, a model, an update): the strip goes. A message the
- * composer holds needs no record; one it does not keeps a Retry strip.
+ * The user acted on what a failed send's strip asked (a folder, a model, an update): the strip goes, also from the
+ * other messages that asked the same. A message the composer holds needs no record; one it does not keeps a Retry strip.
  */
 function settleFailed(place: string): void {
-  const record = readFailed(place);
-  if (record === null || record.strip === null || record.strip.action?.kind === 'retry') return;
+  const asked = readFailed(place)?.strip;
+  if (asked === undefined || asked === null || asked.action?.kind === 'retry') return;
   const [text, label] = CHAT.sendErrors.other;
-  writeFailed(
-    place,
-    record.restored ? null : { ...record, strip: { tone: 'danger', text, action: { label, kind: 'retry' } } },
-  );
+  const scope = getDraftHostScope();
+  for (const record of allFailedInScope(scope, place)) {
+    if (record.strip?.action?.kind !== asked.action?.kind) continue;
+    settleFailedInScope(
+      scope,
+      place,
+      record,
+      record.restored ? null : { ...record, strip: { tone: 'danger', text, action: { label, kind: 'retry' } } },
+    );
+  }
 }
 
 /** The host's stages of the PDF tool: the pages of a PDF, one call each, in order. */
@@ -1252,7 +1260,8 @@ export default function Chat(): ReactElement {
 
   const root = useScrollRoot();
   const stick = useStickToBottom(root, threadKey, {
-    newest: conversationId === null ? [] : conv === null ? null : [conv.entries.at(-1)],
+    // A card that asks stands at the end too, below the last entry.
+    newest: conversationId === null ? [] : conv === null ? null : [conv.entries.at(-1), conv.interactions.at(-1)?.id],
   });
   const threadJump = useRef<((at: number) => void) | null>(null);
 
@@ -1390,12 +1399,10 @@ export default function Chat(): ReactElement {
     // Retry takes the failed message; another send leaves it until this one goes through, unless the composer has it.
     const prior = readFailedInScope(startedScope, origin);
     if (prior !== null && (prior.restored || (prior.text === text && prior.files === files))) {
-      writeFailedInScope(startedScope, origin, null, forgetEpoch);
+      settleFailedInScope(startedScope, origin, prior);
     }
     const sent = (): void => {
-      if (prior !== null && readFailedInScope(startedScope, origin) === prior) {
-        writeFailedInScope(startedScope, origin, null, forgetEpoch);
-      }
+      if (prior !== null) settleFailedInScope(startedScope, origin, prior);
     };
     const sentPick =
       fromNew && mode === 'work' && (newPick.kind === 'folder' || newPick.kind === 'none') ? newPick : null;
@@ -1630,7 +1637,7 @@ export default function Chat(): ReactElement {
     const forgetEpoch = placeForgetEpochInScope(startedScope, origin);
     const prior = readFailedInScope(startedScope, origin);
     if (prior !== null && (prior.restored || (prior.text === text && prior.files === files))) {
-      writeFailedInScope(startedScope, origin, null, forgetEpoch);
+      settleFailedInScope(startedScope, origin, prior);
     }
     if (readDraft(origin) === text) setDraft('');
     const stored = readAttachments(origin);
@@ -2209,7 +2216,7 @@ export default function Chat(): ReactElement {
       bindNewDraftFolderInScope(hostScope, newPick);
     }
     if (stripError !== null) setStripError(null);
-    if (failed?.restored === true) writeFailed(place, null);
+    if (failed?.restored === true) settleFailedInScope(getDraftHostScope(), place, failed);
     if (attachNote !== null) setAttachNote(null);
     if (turnStrip !== null && conv !== null) setDismissedEnd(conv.lastEnd);
   };

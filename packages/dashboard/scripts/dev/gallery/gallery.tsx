@@ -67,7 +67,6 @@ import {
   MemoryNotesSection,
   NotificationPreferencesSection,
   OnboardingSurveySection,
-  ResponseFeedbackSection,
   RoutineFormSection,
   SourceCardsSection,
   StarterPromptsSection,
@@ -679,13 +678,7 @@ function Gallery(): ReactElement {
       <Section title="NotificationPreferences" note="A tick rises beside the row that was saved.">
         <NotificationPreferencesSection />
       </Section>
-      <Section
-        title="ResponseFeedback"
-        note="One answer sends at once, several open a panel; thanks fold into the row."
-      >
-        <ResponseFeedbackSection />
-      </Section>
-      <Section title="TimePicker, ToggleGroup, ChipGroup, Textarea, StatusDot" note="Free Arc items of the forms.">
+      <Section title="TimePicker, ToggleGroup, Textarea" note="Free Arc items of the forms.">
         <FormPartsSection />
       </Section>
     </main>

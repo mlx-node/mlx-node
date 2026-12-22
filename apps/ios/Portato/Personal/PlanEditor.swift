@@ -7,6 +7,15 @@ struct PlanEditor: View {
     case job(PersonalJob)
     /// A new reminder with the words of the person, from the message of `at`.
     case reminder(String, at: Date)
+
+    fileprivate var key: String {
+      switch self {
+      case .job(let job): job.id
+      case .reminder(_, let at): "new:\(at.timeIntervalSince1970)"
+      }
+    }
+    /// Another one is another plan, and what was typed for the last one does not fit it.
+    fileprivate var version: Date? { if case .job(let job) = self { job.updatedAt } else { nil } }
   }
 
   let session: HostSession
@@ -24,13 +33,14 @@ struct PlanEditor: View {
     self.session = session
     self.subject = subject
     self.saved = saved
-    let edit =
+    let first =
       switch subject {
       case .job(let job): PlanEdit(job.input)
       case .reminder(let words, _):
         PlanEdit(reminder: words.split(whereSeparator: \.isWhitespace).joined(separator: " "))
       }
-    (_edit, _first) = (State(initialValue: edit), State(initialValue: edit))
+    _first = State(initialValue: first)
+    _edit = State(initialValue: session.personal.keptEdit(of: subject.key, version: subject.version) ?? first)
   }
 
   private var store: PersonalStore { session.personal }
@@ -71,11 +81,10 @@ struct PlanEditor: View {
             }
           }
           if edit.gap == nil {
-            NextTimes(
-              input: input, isProposal: job?.state == .draft, store: store, isOnline: session.link.isOnline)
+            NextTimes(input: input, job: job?.id, store: store, isOnline: session.link.isOnline)
           }
           if let job, job.state == .ended {
-            Text("It ended. A new time turns it on again.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            Text(job.wasNeverOn ? "A new time turns it on." : "It ended. A new time turns it on again.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
           }
           if kind == .reminder {
             Text("It comes while Portato runs on \(session.host.name).").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
@@ -93,7 +102,7 @@ struct PlanEditor: View {
       .navigationTitle(title)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .topBarLeading) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .topBarLeading) { Button("Cancel", action: close) }
         ToolbarItem(placement: .topBarTrailing) {
           Button("Save", action: save).disabled(isSaving || edit.gap != nil || !session.link.isOnline)
         }
@@ -105,7 +114,18 @@ struct PlanEditor: View {
     // A pull does not lose what the person typed. Cancel does.
     .interactiveDismissDisabled(isSaving || edit != first)
     .sensoryFeedback(.error, trigger: failures)
-    .onChange(of: edit) { problem = nil }
+    .onChange(of: edit) {
+      problem = nil
+      // A notification that the person opens closes this sheet.
+      keep(edit == first ? nil : edit)
+    }
+  }
+
+  private func keep(_ edit: PlanEdit?) { store.keep(edit, of: subject.key, version: subject.version) }
+
+  private func close() {
+    keep(nil)
+    dismiss()
   }
 
   private var title: String {
@@ -121,7 +141,7 @@ struct PlanEditor: View {
         case .reminder: try await store.add(input)
         }
         saved()
-        dismiss()
+        close()
       } catch {
         problem = error.message
         failures += 1

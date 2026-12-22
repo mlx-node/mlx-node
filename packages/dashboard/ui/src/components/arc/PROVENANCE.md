@@ -23,11 +23,11 @@ and springs); those were not taken, the copies here stay as fetched on 2026-11-1
 without the comment line the registry file starts with, and again wrote the newer motion tokens, which were not taken:
 the item reads only keys the copies here already have.
 
-`chip-group`, `status-dot`, `textarea`, `time-picker` and `toggle-group` were added on 2026-12-22 from the registry's
-version 1, `https://uiarc.dev/r/v1/<item>.json`. The address without `v1` serves version 2 of Arc now, whose tokens and
+`textarea`, `time-picker` and `toggle-group` were added on 2026-12-22 from the registry's version 1,
+`https://uiarc.dev/r/v1/<item>.json`. The address without `v1` serves version 2 of Arc now, whose tokens and
 packages this app does not have.
 
-## Vendored items (34)
+## Vendored items (32)
 
 | Item | Files |
 |---|---|
@@ -60,8 +60,6 @@ packages this app does not have.
 | number-field | `number-field/number-field.tsx`, `number-field/number-field.module.css` |
 | hover-card | `hover-card/hover-card.tsx`, `hover-card/hover-card.module.css` (dependency `@radix-ui/react-popover` 1.3.1), fetched 2026-11-30 |
 | expanding-button-group | `expanding-button-group/expanding-button-group.tsx`, `expanding-button-group/expanding-button-group.module.css`, fetched 2026-12-06 |
-| chip-group | `chip-group/chip-group.tsx`, `chip-group/chip-group.module.css`, fetched 2026-12-22 |
-| status-dot | `status-dot/status-dot.tsx`, `status-dot/status-dot.module.css`, fetched 2026-12-22 |
 | textarea | `textarea/textarea.tsx`, `textarea/textarea.module.css`, fetched 2026-12-22 |
 | time-picker | `time-picker/time-picker.tsx`, `time-picker/time-picker.module.css`, fetched 2026-12-22 |
 | toggle-group | `toggle-group/toggle-group.tsx`, `toggle-group/toggle-group.module.css`, fetched 2026-12-22 |
@@ -126,8 +124,6 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `textarea/textarea.tsx` | 5 | — | `import { isNumericWord, stripCommas } from "../../../lib/text-scan";` |
 | `textarea/textarea.tsx` | 14 | `const isNumber = (word: string) => /^\d[\d.,/:]*%?$/.test(word);` | `const isNumber = (word: string) => isNumericWord(word);` |
 | `textarea/textarea.tsx` | 20 | `parseFloat(word.replace(/,/g, "")) < parseFloat(shown.word.replace(/,/g, ""))` | `parseFloat(stripCommas(word)) < parseFloat(stripCommas(shown.word))` |
-| `status-dot/status-dot.tsx` | 82–92 | — | `spaced`, a function that writes each run of dashes and underscores as one space |
-| `status-dot/status-dot.tsx` | 94 | `value.slice(1).replace(/[-_]+/g, " ")` | `spaced(value.slice(1))` |
 | `time-picker/time-picker.tsx` | 69–70 | `setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);` | a comment line, then the same with the step nearest to the value instead of `0` |
 | `time-picker/time-picker.tsx` | 86–90 | — | in `onKeyDown`: with the menu open, Page Down and Page Up move the highlight by one hour |
 | `time-picker/time-picker.tsx` | 93 | `<div ref={rootRef} className=…>` | the same with `onBlur` that closes the menu when focus moves outside the field |
@@ -565,19 +561,3 @@ follows the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.
 | `notification-preferences.tsx` | `notification-preferences.tsx` | Kept: rows with a note, the tick that rises beside a saved row, the failed save with "Try again", the sample notification. Changed: from a matrix of channels to three rows (quiet hours, notifications a day, the words of a notification), controlled, with one callback for each change. Gone: channels, projects and their overrides, the simulated save. |
 | `notification-preferences.module.css` | `notification-preferences.module.css` | Row, tick and sample rules only; tokens and `var()` durations. |
 | `notification-preferences-data.ts` | none | Not taken. |
-
-`components/arc-x/response-feedback/` is adapted from the Arc Pro component `response-feedback`, version 1. Like
-`update-card` it is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows
-the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
-
-| | |
-|---|---|
-| Source | Arc Pro component `response-feedback` (https://uiarc.dev/components/response-feedback?version=1): `response-feedback.tsx`, `response-feedback-marks.tsx`, `response-feedback.module.css` |
-| Taken | 2026-12-22 |
-| License | Arc Pro license (not MIT) |
-
-| Upstream file | Here | What changed |
-|---|---|---|
-| `response-feedback.tsx` | `response-feedback.tsx` | Kept: the row of actions, the panel that springs open under it with its answers as chips, the drawn check, the thanks that fold into the row, "Try again". Changed: the two thumbs became one "Less of this"; one possible answer is sent at once with no panel. Gone: the comment field, copy, regenerate, the sample answer and the simulated delay. Added: Undo. |
-| `response-feedback.module.css` | `response-feedback.module.css` | Row, panel and chip rules only; tokens and `var()` durations. |
-| `response-feedback-marks.tsx` | none | Not taken. |

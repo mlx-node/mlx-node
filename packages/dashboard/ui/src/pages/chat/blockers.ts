@@ -40,6 +40,7 @@ export type BlockActionKind =
   | 'open-providers'
   | 'copy-details'
   | 'retry'
+  | 'discard'
   | 'pick-model'
   | 'choose-folder'
   | 'go-to-ask'

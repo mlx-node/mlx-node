@@ -190,13 +190,17 @@ private final class FakeService: PushService {
     #expect(world["a"].puts.count == 1 && world["b"].registration?.tells == "fixed")
     world.push.tells = .off
     await world.rest()
-    #expect(world["b"].registration?.object?.keys.contains("tells") == false)
+    // Without the field the computer would take this app for one from before Personal.
+    #expect(world["b"].registration?.tells == "off" && world["a"].puts.count == 1)
+    #expect(world["a"].registration?.object?.keys.contains("tells") == false)
     // It was updated: the next ping brings the rest.
-    world.push.tells = .words
     world["a"].tells = true
     await world["a"].refresh()
     await world.rest()
-    #expect(world["a"].registration?.tells == "words" && world["a"].puts.count == 2)
+    #expect(world["a"].registration?.tells == "off" && world["a"].puts.count == 2)
+    world.push.tells = .words
+    await world.rest()
+    #expect(world["a"].registration?.tells == "words" && world["a"].puts.count == 3)
     #expect(world.service.made.count == 2)
   }
 

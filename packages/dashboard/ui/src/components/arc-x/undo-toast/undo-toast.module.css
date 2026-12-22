@@ -135,12 +135,14 @@
 }
 
 .messageFace {
+  display: -webkit-box;
   overflow: hidden;
   min-width: 0;
+  align-self: center;
+  -webkit-box-orient: vertical;
   font-weight: 500;
   grid-area: 1 / 1;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-line-clamp: 2;
 }
 
 .undo {

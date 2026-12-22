@@ -391,13 +391,12 @@ describe('undo', () => {
       store
         .noteChanges({ limit: 9 })
         .filter((change) => change.canUndo)
-        .map((change) => change.id)
-        .sort();
+        .map((change) => change.id);
     expect(offered()).toEqual([3]);
     expect([store.undoChange(1), store.undoChange(2)]).toEqual(['stale', 'stale']);
     store.undoChange(3);
     // The change before it can go back again, and the way back itself too.
-    expect(offered()).toEqual([2, 4]);
+    expect(offered()).toEqual([4, 2]);
     store.forgetNote(id, 'person');
     expect(offered()).toEqual([5]);
     store.undoChange(5);

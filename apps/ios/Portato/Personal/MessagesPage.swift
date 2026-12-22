@@ -23,7 +23,9 @@ struct MessagesPage: View {
         } else if store.failures[.messages] == nil, actions.session.link.isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the messages")
         }
-        if let failure = store.failures[.messages] { ProblemLine(text: failure).padding(16) }
+        if let failure = store.failures[.messages] {
+          LoadProblem(title: "The messages did not load", text: failure) { store.reload(.messages) }.padding(16)
+        }
       }
       .padding(.horizontal, 8)
       .readableWidth()
@@ -111,11 +113,11 @@ struct MessagePage: View {
         if let message {
           MessageCard(message: message, actions: actions, isWhole: true)
         } else if isGone {
-          Text("This message is no longer there.").foregroundStyle(Theme.secondary).frame(maxWidth: .infinity).padding(40)
+          Text("It is not there any more.").foregroundStyle(Theme.secondary).frame(maxWidth: .infinity).padding(40)
         } else if problem == nil, isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the message")
         }
-        if let problem { ProblemLine(text: problem) }
+        if let problem { LoadProblem(title: "The message did not load", text: problem) { Task { await load() } } }
         if message == nil, !isGone, !isOnline { MissingLine(host: actions.session.host.name) }
       }
       .padding(16)

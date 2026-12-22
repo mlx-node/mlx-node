@@ -654,6 +654,8 @@ describe('RoutineForm', () => {
     expect(whenText('It’s sold out')).toBe('when it’s sold out');
     expect(whenText('until the talk is over')).toBe('when the talk is over');
     expect(whenText('Only if it rains.')).toBe('when it rains');
+    expect(whenText('Whenever a new issue is out')).toBe('when a new issue is out');
+    expect(whenText('As soon as the shop has it again.')).toBe('when the shop has it again');
     expect(whenText('When Berlin has snow')).toBe('when Berlin has snow');
     expect(whenText('only two seats are left')).toBe('when only two seats are left');
     expect(whenText('I am late and so on ...')).toBe('when I am late and so on ...');

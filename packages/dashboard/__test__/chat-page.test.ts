@@ -29,7 +29,9 @@ import {
   webRow,
 } from '../ui/src/pages/chat/composer-tools.js';
 import {
+  allFailedInScope,
   forgetPlace,
+  getDraftHostScope,
   placeEpoch,
   NEW_PLACE,
   readAttachments,
@@ -707,11 +709,15 @@ describe('Chat page: sending', () => {
     await waitFor(() => composer().value === 'second');
     click(button(CHAT.sendErrors['model-unavailable'][1]));
     await waitFor(() => !shown().includes(CHAT.sendErrors['model-unavailable'][0]));
-    expect(shown()).not.toContain(CHAT.sendErrors.other[0]);
+    // The second failure did not take the place of the first message, which nothing else holds.
+    expect(shown()).toContain(CHAT.sendErrors.other[0]);
     await waitFor(() => byRole(document.body, 'menu', CHAT.model) !== null);
     key(document.activeElement ?? document.body, { key: 'Escape' });
     await waitFor(() => byRole(document.body, 'menu', CHAT.model) === null);
     expect(composer().value).toBe('second');
+    click(button(CHAT.sendErrors.other[1]));
+    await waitFor(() => writes().length === 4);
+    expect((writes()[3]!.body as { text: string }).text).toBe('first prompt');
   });
 
   it('an unknown command keeps Send off, also after spaces or a new line, and Enter sends nothing', async () => {
@@ -3950,6 +3956,35 @@ describe('Chat page: files and pictures', () => {
     await flushTimers();
     expect(shown()).not.toContain(CHAT.sendErrors.other[0]);
     expect(writes()).toHaveLength(2);
+  });
+
+  it('two messages that failed while newer text was typed both wait, and Try again takes the oldest first', async () => {
+    const [first, second] = [deferred(STUB_FAILURE), deferred(STUB_FAILURE)];
+    await open('/chat?c=p-fail-two', (text) => text.includes('Hi there'), {
+      routes: { '/chat/conversations/p-fail-two/prompt': sequence(first.body, second.body, {}) },
+      conversations: { 'p-fail-two': sync('p-fail-two') },
+    });
+    used.push('p-fail-two');
+    for (const [n, [text, next, reply]] of (
+      [
+        ['message one', 'message two', first],
+        ['message two', 'message three', second],
+      ] as const
+    ).entries()) {
+      type(text);
+      key(composer(), { key: 'Enter' });
+      await waitFor(() => writes().length === n + 1);
+      type(next);
+      await act(async () => reply.release());
+      await waitFor(() => allFailedInScope(getDraftHostScope(), 'p-fail-two').length === n + 1);
+    }
+    click(button(CHAT.tryAgain));
+    await waitFor(() => writes().length === 3);
+    expect(writes()[2]!.body).toEqual({ text: 'message one' });
+    await flushTimers();
+    expect(readFailed('p-fail-two')?.text).toBe('message two');
+    expect(shown()).toContain(CHAT.sendErrors.other[0]);
+    expect(composer().value).toBe('message three');
   });
 
   it('a create that fails after the user moved on keeps its files for Retry on the New screen', async () => {

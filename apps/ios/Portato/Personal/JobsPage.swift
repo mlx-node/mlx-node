@@ -47,7 +47,9 @@ struct JobsPage: View {
         } else if store.failures[.jobs] == nil, actions.session.link.isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the routines")
         }
-        if let failure = store.failures[.jobs] { ProblemLine(text: failure) }
+        if let failure = store.failures[.jobs] {
+          LoadProblem(title: "The routines did not load", text: failure) { store.reload(.jobs) }
+        }
       }
       .padding(20)
       .readableWidth()
@@ -55,6 +57,7 @@ struct JobsPage: View {
     .navigationTitle("Routines and monitors")
     .navigationBarTitleDisplayMode(.inline)
     .task { await store.use(.jobs) }
+    .task { await store.lookAgain(.jobs) }
   }
 }
 
@@ -69,7 +72,7 @@ private struct JobRow: View {
       } label: {
         VStack(alignment: .leading, spacing: 4) {
           Text(PlainText.wordsLine(job.title)).font(.ui(.subheadline, .medium)).lines(2)
-          Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(3)
+          JobLine(job: job, actions: actions).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lines(3)
           if job.isProposed { StateBadge(text: "Waits for you", tone: .warning) }
           if let problem = job.problem {
             Text(PlainText.wordsLine(problem)).font(.ui(.footnote)).foregroundStyle(Theme.warning).lines(2)
@@ -86,8 +89,6 @@ private struct JobRow: View {
     .padding(.vertical, 11)
     .frame(minHeight: 48)
   }
-
-  private var detail: String { JobWords.line(job) }
 }
 
 /// On and paused.
@@ -115,20 +116,28 @@ private struct JobSwitch: View {
   }
 }
 
-private enum JobWords {
-  /// The plan and the next time.
-  static func line(_ job: PersonalJob) -> String {
-    var parts = [PlainText.wordsLine(job.when)]
-    if let live = job.live {
-      parts.append(live.state == .running ? "running" : PersonalWords.waits(job.waiting))
-    } else if job.state == .paused {
-      parts.append(job.pausedUntil.map { "paused until \(PersonalWords.time($0))" } ?? "paused")
-    } else if job.state == .on, let next = job.nextAt {
-      parts.append("next \(PersonalWords.time(next))")
-    } else if job.state == .ended {
-      parts.append("ended")
+/// The plan of a job, and what it does now or next. The words change with the clock.
+private struct JobLine: View {
+  let job: PersonalJob
+  let actions: PersonalActions
+
+  var body: some View {
+    TimelineView(.everyMinute) { context in
+      Text([PlainText.wordsLine(job.when), now(context.date)].filter { !$0.isEmpty }.joined(separator: " · "))
     }
-    return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+  }
+
+  private func now(_ date: Date) -> String {
+    if let live = job.live {
+      return live.state == .running ? "Running" : PersonalWords.why(job.waiting, host: actions.session.host.name)
+    }
+    let times = actions.store.times(at: date)
+    return switch job.state {
+    case .draft: ""
+    case .on: times.next(job) ?? ""
+    case .paused: job.pausedUntil.map { "Paused until \(times.planned($0))" } ?? "Paused"
+    case .ended: job.wasNeverOn ? "Not turned on" : "Ended"
+    }
   }
 }
 
@@ -140,6 +149,7 @@ struct JobPage: View {
   @State private var found: (job: PersonalJob, runs: [PersonalRun])?
   @State private var problem: String?
   @State private var isGone = false
+  @State private var showsAllRuns = false
 
   private var store: PersonalStore { actions.store }
   private var isOnline: Bool { actions.session.link.isOnline }
@@ -159,11 +169,11 @@ struct JobPage: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 24) {
         if let job { content(job) } else if isGone {
-          Text("This one is no longer there.").foregroundStyle(Theme.secondary).frame(maxWidth: .infinity).padding(40)
+          Text("It is not there any more.").foregroundStyle(Theme.secondary).frame(maxWidth: .infinity).padding(40)
         } else if problem == nil, isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading")
         }
-        if let problem { ProblemLine(text: problem) }
+        if let problem { LoadProblem(title: "The routine did not load", text: problem) { Task { await load() } } }
         if job == nil, !isGone, !isOnline { MissingLine(host: actions.session.host.name) }
       }
       .padding(20)
@@ -172,6 +182,7 @@ struct JobPage: View {
     .navigationTitle(job.map { PersonalWords.name($0.kind) } ?? "")
     .navigationBarTitleDisplayMode(.inline)
     .task { await store.use(.jobs) }
+    .task { await store.lookAgain(.jobs) }
     .task(id: Version(isOnline: isOnline, isListed: store.job(id) != nil, live: job?.live, last: job?.last)) { await load() }
   }
 
@@ -193,7 +204,7 @@ struct JobPage: View {
   @ViewBuilder private func content(_ job: PersonalJob) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       Text(PlainText.words(job.title)).font(.display(.title3)).displayTracking(19).accessibilityAddTraits(.isHeader)
-      Text(JobWords.line(job)).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+      JobLine(job: job, actions: actions).font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
     }
     .fixedSize(horizontal: false, vertical: true)
     if job.isProposed { ProposalCard(job: job, actions: actions) }
@@ -202,7 +213,7 @@ struct JobPage: View {
     if job.state != .draft {
       buttons(job)
       VStack(alignment: .leading, spacing: 12) {
-        JobFacts(input: job.input, when: job.when)
+        JobFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
         if let quote = job.quote, !quote.isEmpty {
           Text("“\(PlainText.words(quote))”").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
             .fixedSize(horizontal: false, vertical: true).accessibilityLabel("Your words: \(PlainText.words(quote))")
@@ -216,13 +227,14 @@ struct JobPage: View {
       .padding(14)
       .card(radius: Theme.panelRadius)
     }
-    if let runs = found?.runs, !runs.isEmpty { history(runs, job.kind) }
+    if let runs = found?.runs, job.state != .draft, !job.wasNeverOn { history(runs, job.kind) }
   }
 
   private func working(_ run: PersonalRun, _ job: PersonalJob) -> some View {
     HStack(spacing: 8) {
       StatusDot(color: run.state == .running ? Theme.success : Theme.warning, isPulsing: run.state == .running)
-      Text(run.state == .running ? "Running" : PersonalWords.line(PersonalWords.waits(job.waiting)))
+      Text(run.state == .running ? "Running" : PersonalWords.why(job.waiting, host: actions.session.host.name))
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 8)
       AsyncButton {
         await actions.notice.run("It did not stop.") { [store] () throws(RemoteError) in try await store.stop(run: run.id) }
@@ -240,7 +252,7 @@ struct JobPage: View {
   private func buttons(_ job: PersonalJob) -> some View {
     FlowLayout(spacing: 8) {
       if job.state == .ended || job.state == .paused {
-        AsyncButton(job.state == .ended ? "Turn on again" : "Turn on") { await set(job, .on) }
+        AsyncButton(job.state == .ended && !job.wasNeverOn ? "Turn on again" : "Turn on") { await set(job, .on) }
       } else {
         AsyncButton("Pause") { await set(job, .paused) }
       }
@@ -268,21 +280,44 @@ struct JobPage: View {
     await actions.notice.run { [store] () throws(RemoteError) in try await store.setJob(job.id, state) }
   }
 
+  private static let shownRuns = 5
+
   private func history(_ runs: [PersonalRun], _ kind: JobKind) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      GroupLabel(title: "Last runs")
-      VStack(spacing: 0) {
-        ForEach(runs) { run in
-          if run.id != runs.first?.id { Theme.borderSubtle.frame(height: 1).padding(.leading, 12) }
-          if let message = run.messageId {
-            Button { actions.openMessage(message) } label: { row(run, kind, isOpenable: true) }.buttonStyle(.row)
-          } else {
-            row(run, kind, isOpenable: false)
+    let shown = showsAllRuns ? runs[...] : runs.prefix(Self.shownRuns)
+    return VStack(alignment: .leading, spacing: 8) {
+      GroupLabel(title: "History")
+      if runs.isEmpty {
+        Text("Nothing yet. What it does shows here, with the reason.").font(.ui(.subheadline))
+          .foregroundStyle(Theme.secondary)
+      } else {
+        VStack(spacing: 0) {
+          ForEach(shown) { run in
+            if run.id != runs.first?.id { Theme.borderSubtle.frame(height: 1).padding(.leading, 12) }
+            if let open = opens(run) {
+              Button(action: open) { row(run, kind, isOpenable: true) }.buttonStyle(.row)
+            } else {
+              row(run, kind, isOpenable: false)
+            }
           }
         }
+        .card(radius: Theme.panelRadius)
       }
-      .card(radius: Theme.panelRadius)
+      if runs.count > Self.shownRuns {
+        Button {
+          showsAllRuns.toggle()
+        } label: {
+          Text(showsAllRuns ? "Show fewer" : "Show \(runs.count - Self.shownRuns) more").font(.ui(.footnote, .medium))
+            .foregroundStyle(Theme.secondary).frame(maxWidth: .infinity, minHeight: 44).contentShape(.rect)
+        }
+        .buttonStyle(.row)
+      }
     }
+  }
+
+  /// The message that it told, or what it wrote and told in none.
+  private func opens(_ run: PersonalRun) -> (() -> Void)? {
+    if let message = run.messageId { return { actions.openMessage(message) } }
+    return run.result == .brief || run.result == .quiet ? { actions.openRun(run.id) } : nil
   }
 
   private func row(_ run: PersonalRun, _ kind: JobKind, isOpenable: Bool) -> some View {
@@ -290,9 +325,12 @@ struct JobPage: View {
       StatusDot(color: PersonalWords.tone(run.result).color, isPulsing: run.state == .running)
       SideBySide {
         VStack(alignment: .leading, spacing: 2) {
-          Text(PersonalWords.name(run, of: kind)).font(.ui(.subheadline, .medium))
+          Text(PersonalWords.name(run)).font(.ui(.subheadline, .medium))
           if !run.why.isEmpty {
             Text(PlainText.words(run.why)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          }
+          if let cause = PersonalWords.cause(run, of: kind) {
+            Text(PersonalWords.line(cause)).font(.ui(.caption)).foregroundStyle(Theme.tertiary)
           }
         }
         .multilineTextAlignment(.leading)

@@ -16,6 +16,11 @@ export type Aim =
   | { type: 'message'; id: string }
   | { type: 'proposal'; place: ProposalPlace };
 
+/** Where a match of the search is: the card itself, else the message nearest to its time. */
+export function aimOf(hit: ThreadHit): Aim {
+  return hit.messageId === undefined ? { type: 'hit', hit } : { type: 'message', id: hit.messageId };
+}
+
 /** The mark of the place, as in Chat. */
 const FLASH_MS = 1_200;
 /** A message that the host has and the page does not show is on its way at most this long. */

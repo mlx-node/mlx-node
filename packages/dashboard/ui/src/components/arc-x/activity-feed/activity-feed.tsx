@@ -30,13 +30,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactElement, typ
 
 import { cn } from '../../../lib/cn';
 import { errMessage } from '../../../lib/errors';
-import {
-  formatClock,
-  formatCount,
-  formatCountNoun,
-  formatDay,
-  formatDuration,
-} from '../../../lib/format';
+import { formatClock, formatCount, formatCountNoun, formatDay, formatDuration } from '../../../lib/format';
 import { parseModelDisplay } from '../../../lib/model-display';
 import { dayWords } from '../../../lib/personal/moment-words';
 import { Button } from '../../arc/button/button';

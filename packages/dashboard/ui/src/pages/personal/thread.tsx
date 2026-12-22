@@ -31,7 +31,7 @@ import { useScrollRoot } from '../../shell/scroll-root';
 import { useChatHost } from '../chat/use-chat-host';
 import { PersonalBarActions } from './layout';
 import { LoadProblem } from './live-list';
-import { useAim } from './thread/aim';
+import { aimOf, useAim } from './thread/aim';
 import { ThreadBox } from './thread/box';
 import { putDraft, setSubject } from './thread/draft';
 import { EmptyThread } from './thread/empty';
@@ -40,7 +40,7 @@ import { useSayNews } from './thread/news';
 import { NotSet } from './thread/not-set';
 import { type LiveFacts, PartView, withSent } from './thread/part-view';
 import { type ShownPart, useThreadOpen } from './thread/parts';
-import { sentAt, useKeptRows } from './thread/rows';
+import { lastSaid, sentAt, useKeptRows } from './thread/rows';
 import { useFocusRoom } from './thread/scroll-room';
 import { ThreadSearch } from './thread/search';
 import { useNewSince, useReadWhenSeen } from './thread/seen';
@@ -132,6 +132,17 @@ function useQuieted(): {
  */
 function useKeptPlace(root: HTMLElement | null, column: { current: HTMLElement | null }, firstId: string | null): void {
   const was = useRef<{ id: string; offset: number } | null>(null);
+  /** The place as the user left it: away from the top the browser moves it too, before this can measure. */
+  const top = useRef(0);
+  useEffect(() => {
+    if (root === null) return;
+    const onScroll = (): void => {
+      top.current = root.scrollTop;
+    };
+    onScroll();
+    root.addEventListener('scroll', onScroll, { passive: true });
+    return () => root.removeEventListener('scroll', onScroll);
+  }, [root]);
   useLayoutEffect(() => {
     const box = column.current;
     if (root === null || box === null || firstId === null) return;
@@ -142,7 +153,7 @@ function useKeptPlace(root: HTMLElement | null, column: { current: HTMLElement |
     const before = was.current;
     if (before !== null && before.id !== firstId) {
       const now = offsetOf(before.id);
-      if (now !== null) root.scrollTop += now - before.offset;
+      if (now !== null) root.scrollTop = top.current + now - before.offset;
     }
     const offset = offsetOf(firstId);
     was.current = offset === null ? null : { id: firstId, offset };
@@ -213,9 +224,13 @@ export default function Thread(): ReactElement {
   const dock = useRef<HTMLDivElement | null>(null);
   const isReady = !isLoading;
   const isShown = isFirst ? alone !== null : isReady;
-  const newest = parts.findLast(({ entries }) => entries.length > 0)?.entries.at(-1);
-  const stick = useStickToBottom(root, 'personal', { newest: isShown ? [newest, messages.at(-1)?.id] : null });
-  useSayNews(isShown ? messages : null, { newestAt: newest?.ts ?? 0, announce });
+  const stick = useStickToBottom(root, 'personal', {
+    newest: isShown ? [lastSaid(parts), messages.at(-1)?.id] : null,
+  });
+  useSayNews(isShown ? messages : null, {
+    newestAt: parts.findLast(({ entries }) => entries.length > 0)?.entries.at(-1)?.ts ?? 0,
+    announce,
+  });
   const { contentRef, dockRef, pin } = stick;
   const bindDock = useCallback(
     (node: HTMLDivElement | null) => {
@@ -369,7 +384,7 @@ export default function Thread(): ReactElement {
     <MessageHandlersContext.Provider value={handlers}>
       <NewestProposalsContext.Provider value={proposals}>
         <PersonalBarActions>
-          <ThreadSearch name={name} onOpen={(hit) => goTo({ type: 'hit', hit })} />
+          <ThreadSearch name={name} onOpen={(hit) => goTo(aimOf(hit))} />
           <IconButton
             ref={todayButton}
             label={rail.isOpen ? THREAD.today.close : THREAD.today.open}
@@ -427,6 +442,7 @@ export default function Thread(): ReactElement {
                   name={name}
                   liveId={liveId}
                   conv={conv}
+                  drawn={open.findLast(({ id }) => id === liveId)?.entries.length ?? 0}
                   sending={sending}
                   boxRef={box}
                   announce={announce}

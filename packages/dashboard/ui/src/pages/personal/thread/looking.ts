@@ -11,14 +11,35 @@ export interface Looking {
   onBack: (listener: () => void) => () => void;
 }
 
-/** A sheet and a dialog take the page behind them away from the keyboard and from a screen reader. */
-const isCovered = (box: Element): boolean => box.closest('[inert], [aria-hidden="true"]') !== null;
+const DIALOG = '[role="dialog"], [role="alertdialog"]';
+
+/** A popover of a button is a dialog too, but covers no page. */
+const holdsDialog = (node: Element): boolean =>
+  !node.hasAttribute('data-radix-popper-content-wrapper') &&
+  (node.matches(DIALOG) || node.querySelector(DIALOG) !== null);
+
+/**
+ * A sheet and a dialog stand beside the page in the body. Their marks on the page behind them do not reach everything:
+ * they leave out what has a live region in it, and what comes later.
+ */
+const isCovered = (box: Element): boolean =>
+  box.closest('[inert], [aria-hidden="true"]') !== null ||
+  [...document.body.children].some((node) => !node.contains(box) && holdsDialog(node));
 
 /** Calls back when a sheet or a dialog opens over `box` or closes again. */
 export function onCover(box: Element, listener: () => void): () => void {
-  const observer = new MutationObserver(listener);
+  let wasCovered = isCovered(box);
+  const observer = new MutationObserver(() => {
+    if (isCovered(box) === wasCovered) return;
+    wasCovered = !wasCovered;
+    listener();
+  });
   for (let node: Element | null = box; node !== null; node = node.parentElement) {
-    observer.observe(node, { attributes: true, attributeFilter: ['inert', 'aria-hidden'] });
+    observer.observe(node, {
+      attributes: true,
+      attributeFilter: ['inert', 'aria-hidden'],
+      childList: node === document.body,
+    });
   }
   return () => observer.disconnect();
 }

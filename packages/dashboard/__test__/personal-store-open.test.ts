@@ -106,7 +106,9 @@ describe('the file of the store', () => {
     db.exec(`${MIGRATIONS[0]}; PRAGMA user_version = 1;
       INSERT INTO jobs (kind, title, task, tell_when, stop_when, reads, delivery, plan, at_night, state, by, created_at,
         updated_at, addresses) VALUES ('routine', 'Papers', 'The papers.', '', '', 'private', 'brief',
-        '{"type":"every","minutes":60}', 0, 'on', 'person', 1, 1, '[]');
+        '{"type":"every","minutes":60}', 0, 'on', 'person', 1, 1, '[]'),
+        ('routine', 'Rain', 'The rain.', '', '', 'private', 'tell',
+        '{"type":"every","minutes":60}', 0, 'draft', 'agent', 1, 1, '[]');
       INSERT INTO brief_items (at, text, sources, job) VALUES (${START}, 'A line', '[]', 1)`);
     db.close();
     const { store } = testStore(dir);
@@ -117,6 +119,9 @@ describe('the file of the store', () => {
     const end = { at: START, state: 'done', result: 'brief', why: '' } as const;
     store.finishRun(run.id, end, { brief: [{ text: 'Another', actBy: null, sources: [], jobId: 'j_1' }] });
     expect(store.briefItems()[1]).toMatchObject({ text: 'Another', runId: run.id });
+    // A draft from then was never on.
+    store.patchJob('j_2', { state: 'ended' });
+    expect(store.job('j_2')!.neverOn).toBe(true);
   });
 
   it('is locked while another copy of the app has it, and opens when that one is gone', async () => {

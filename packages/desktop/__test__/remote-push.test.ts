@@ -400,6 +400,12 @@ describe('a phone that ended', () => {
     expect(h.sent).toHaveLength(1);
   });
 
+  it('keeps the phone of an app from before Personal apart from one with the messages off', () => {
+    const { tells: _tells, ...old } = newRegistration(PHONE);
+    const h = harness({ registrations: [old, { ...newRegistration(TABLET), tells: 'off' }] });
+    expect(h.sender.targets().map(({ tells }) => tells)).toEqual([undefined, 'off']);
+  });
+
   it('has no phone while sharing is off, and drops what waited', async () => {
     const h = harness({ registrations: [{ ...newRegistration(PHONE), finished: false, tells: 'off' }] });
     expect(h.sender.targets()).toEqual([{ deviceId: PHONE, needsPerson: true, finished: false, tells: 'off' }]);

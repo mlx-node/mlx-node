@@ -371,7 +371,7 @@ function nothingNew({ changedAt }: JobRow, now: number, zone: string): string {
 
 function unsettledWords({ state }: JobRow): string {
   const next = state === 'on' ? 'The next look tells you.' : 'Look again in a moment.';
-  return `A file there is new or still being written. ${next}`;
+  return `Something there changed a moment ago. ${next}`;
 }
 
 /** What two looks must not ask at the same time. */

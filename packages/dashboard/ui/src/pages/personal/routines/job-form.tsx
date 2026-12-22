@@ -1,4 +1,4 @@
-import { type ReactElement, useRef, useState } from 'react';
+import { type ReactElement, useEffect, useRef, useState } from 'react';
 
 import {
   AT_ONCE,
@@ -17,6 +17,7 @@ import { JOB_KINDS, type JobInput, type PersonalJob } from '../../../lib/persona
 import { movedPlan, shownJob, type Wall, wallOf } from '../../../lib/personal/wall-time';
 import { addJob, changeJobInput, setJobState } from '../../../lib/personal/writes';
 import { pickFolder } from '../../../lib/pick-folder';
+import { dropForm, keepForm, keptForm } from './kept-forms';
 import { ROUTINES_PAGE } from './routines-strings';
 import { usePreview } from './use-preview';
 
@@ -88,7 +89,12 @@ export function JobForm({
   const isBriefOff = useSettings().data?.brief.on === false;
   const wall = wallOf(times.zone);
   const now = wall.shown(times.now);
-  const [first] = useState<RoutineDraft>(() => (job === null ? start! : draftOf(job, wall, now)));
+  const [typed] = useState(() => (job === null ? null : (keptForm(job) ?? null)));
+  const [first] = useState<RoutineDraft>(() => typed ?? (job === null ? start! : draftOf(job, wall, now)));
+  useEffect(() => {
+    // Open from now on, also when nothing is typed yet.
+    if (job !== null && keptForm(job) === undefined) keepForm(job, null);
+  }, [job]);
   const [draft, setDraft] = useState(first);
   const [refused, setRefused] = useState<Shown | null>(null);
   const [isBusy, setBusy] = useState(false);
@@ -114,6 +120,7 @@ export function JobForm({
     setBusy(true);
     try {
       const saved = await save(inputOf(value));
+      if (job !== null) dropForm(job.id);
       if (!isLeft.current) done.current(saved);
     } catch (error) {
       setRefused({ draft, problem: problemWords(error) });
@@ -134,12 +141,13 @@ export function JobForm({
       value={draft}
       onChange={(next) => {
         setDraft(next);
+        if (job !== null) keepForm(job, next);
         onDraft?.(next);
       }}
       now={now}
       kinds={job === null ? JOB_KINDS : undefined}
       autoFocus={focus ?? true}
-      isTyped={isTyped}
+      isTyped={isTyped === true || typed !== null}
       gap={gap}
       // A refusal is about what was sent: the next change takes it away.
       problem={refused?.draft === draft ? refused.problem : preview.problem}
@@ -166,6 +174,7 @@ export function JobForm({
       onSubmit={(value) => void submit(value)}
       onCancel={() => {
         isLeft.current = true;
+        if (job !== null) dropForm(job.id);
         onCancel();
       }}
     />

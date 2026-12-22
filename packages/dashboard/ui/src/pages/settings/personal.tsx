@@ -29,7 +29,7 @@ import { fill } from '../../lib/chat-strings';
 import { getConnectionGeneration, subscribeConnection } from '../../lib/connection';
 import { askBackground, setOpenAtLogin, useBackground } from '../../lib/personal/background';
 import { languageName, LANGUAGES } from '../../lib/personal/languages';
-import { useSettings } from '../../lib/personal/lists';
+import { settingsList, useSettings } from '../../lib/personal/lists';
 import { SETTINGS_PERSONAL } from '../../lib/personal/personal-settings-strings';
 import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemDetail, withDetail } from '../../lib/personal/problem-words';
@@ -236,6 +236,11 @@ function AboutSection({ settings, host }: { settings: PersonalSettings; host: st
   );
 }
 
+/** Wishes that are saved while their field folds away must not turn the brief on again: that field knows only the old one. */
+function newestBrief(shown: PersonalSettings['brief']): PersonalSettings['brief'] {
+  return settingsList.of(null).getSnapshot().data?.brief ?? shown;
+}
+
 function BriefSection({ brief }: { brief: PersonalSettings['brief'] }): ReactElement {
   const text = words.brief;
   return (
@@ -278,7 +283,7 @@ function BriefSection({ brief }: { brief: PersonalSettings['brief'] }): ReactEle
               placeholder={text.wishesPlaceholder}
               limit={PERSONAL_LIMITS.wishes}
               isLong
-              onSave={(wishes) => saveSettings({ brief: { ...brief, wishes } })}
+              onSave={(wishes) => saveSettings({ brief: { ...newestBrief(brief), wishes } })}
             />
             <p className={styles.under}>{text.wishesNote}</p>
           </Row>
@@ -368,6 +373,7 @@ function ModelRow({ modelId }: { modelId: string | null }): ReactElement {
   const { state: host } = useChatHost();
   const text = words.work;
   const own = startModel(host);
+  const picker = useRef<HTMLSpanElement>(null);
   const shown = modelId ?? own;
   const isGone = modelId !== null && host !== null && !host.models.some(({ id }) => id === modelId);
   const bases = useMemo(
@@ -384,19 +390,29 @@ function ModelRow({ modelId }: { modelId: string | null }): ReactElement {
       ) : (
         <>
           {modelId === null ? null : (
-            <Button size="sm" variant="ghost" onClick={() => change({ modelId: null })}>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                // This button goes away: the keyboard goes on at the pick beside it.
+                picker.current?.querySelector('button')?.focus();
+                change({ modelId: null });
+              }}
+            >
               {text.useChat}
             </Button>
           )}
-          <ModelPicker
-            value={shown}
-            fallback={own}
-            bases={bases}
-            side="bottom"
-            align="end"
-            emptyTo="/models"
-            onValueChange={(id) => change({ modelId: id })}
-          />
+          <span ref={picker}>
+            <ModelPicker
+              value={shown}
+              fallback={own}
+              bases={bases}
+              side="bottom"
+              align="end"
+              emptyTo="/models"
+              onValueChange={(id) => change({ modelId: id })}
+            />
+          </span>
         </>
       )}
     </ActionRow>

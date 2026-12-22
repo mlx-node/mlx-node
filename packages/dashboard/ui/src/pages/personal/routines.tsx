@@ -26,6 +26,7 @@ import { PersonalBarActions } from './layout';
 import { LiveList, LoadProblem, ShowMore } from './live-list';
 import { JobForm } from './routines/job-form';
 import { JobNotice } from './routines/job-notice';
+import { useFormAgain } from './routines/kept-forms';
 import { LastResult } from './routines/last-result';
 import { FirstJobs, NewMenu } from './routines/new-job';
 import { offerUndo, RemovedJobs } from './routines/removed-jobs';
@@ -104,6 +105,7 @@ export default function Routines(): ReactElement {
       shownNow.current = null;
     };
   }, [openId, isEdited]);
+  useFormAgain({ openId, isEdited }, made.form === null ? jobs.data : null, (id) => showRow(id, true));
   const realOf = (id: string): PersonalJob => [...listed, ...older].find((job) => job.id === id)!;
 
   const turn = (id: string, on: boolean): void => {
@@ -248,7 +250,7 @@ export default function Routines(): ReactElement {
                   composer={
                     composer === null ? null : (
                       <JobForm
-                        key={template?.id ?? 'empty'}
+                        key={`${made.host} ${template?.id ?? 'empty'}`}
                         job={null}
                         start={composer.start}
                         isTyped={composer.isTyped}

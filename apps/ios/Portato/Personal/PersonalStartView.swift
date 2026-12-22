@@ -76,6 +76,9 @@ struct PersonalStartView: View {
           ForEach(PersonalStart.languages, id: \.self) { Text(Self.name(ofLanguage: $0)).tag(Optional($0)) }
         }
       }
+    } note: {
+      Text(
+        "For what I write by myself. An answer is in the language you write in. Short lines of the app are in English.")
     }
   }
 
@@ -136,6 +139,9 @@ struct PersonalStartView: View {
       }
     } note: {
       Text("Times are those of \(session.host.name).")
+      if answers.hasBrief {
+        Text("Portato does not wake a sleeping computer. The brief comes when it wakes, up to 4 hours late.")
+      }
     }
     .motion(Motion.smooth, value: answers.hasBrief)
     .motion(Motion.smooth, value: answers.isQuietAtNight)

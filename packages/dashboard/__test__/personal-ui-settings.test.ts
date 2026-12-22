@@ -116,10 +116,10 @@ function control(role: string, name: string): HTMLElement {
   if (found === undefined) throw new Error(`no ${role} "${name}"`);
   return found;
 }
-function type(target: HTMLInputElement, text: string): void {
+function type(target: HTMLInputElement | HTMLTextAreaElement, text: string): void {
   act(() => {
     target.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(target, text);
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value')!.set!.call(target, text);
     target.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
@@ -224,6 +224,16 @@ describe('a text', () => {
 });
 
 describe('a choice', () => {
+  it('to have no brief stays when wishes are saved after it', async () => {
+    await open();
+    await loaded();
+    type(field(WORDS.brief.wishes), 'Deadlines first');
+    act(() => control('switch', WORDS.brief.on).click());
+    await waitFor(() => saved().length === 2, 3_000);
+    expect(saved().at(-1)).toEqual({ brief: { ...settings().brief, on: false, wishes: 'Deadlines first' } });
+    expect(isOn(WORDS.brief.on)).toBe(false);
+  });
+
   it('that the host refuses goes back, with the other fields of its group as they were', async () => {
     const error = vi.spyOn(toast, 'error');
     await open();
@@ -264,9 +274,12 @@ describe('a choice', () => {
     await open();
     await loaded();
     expect(shows(WORDS.work.modelGone)).toBe(true);
-    await press(control('button', WORDS.work.useChat));
+    const useChat = control('button', WORDS.work.useChat);
+    act(() => useChat.focus());
+    await press(useChat);
     await waitFor(() => shows(WORDS.work.asChat));
     expect(saved()).toEqual([{ modelId: null }]);
+    expect(document.activeElement?.tagName).toBe('BUTTON');
   });
 
   it('about another computer shows only while the engine of one is used', async () => {

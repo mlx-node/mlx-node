@@ -87,6 +87,18 @@ export function entryNear(entries: readonly TranscriptEntry[], at: number): numb
   return near;
 }
 
+/**
+ * The last thing that was said, by its place and how much of it there is: when the stream takes over from the files it
+ * brings the same entries as other objects, and that is nothing new.
+ */
+export function lastSaid(parts: readonly Pick<OpenPart, 'id' | 'entries'>[]): string {
+  const part = parts.findLast(({ entries }) => entries.length > 0);
+  const entry = part?.entries.at(-1);
+  if (part === undefined || entry === undefined) return '';
+  const size = entry.kind === 'tool' ? entry.status : 'text' in entry ? entry.text.length : 0;
+  return `${part.id} ${part.entries.length} ${size}`;
+}
+
 /** A message that the user wrote. The host counts these. */
 export function isOfUser(entry: TranscriptEntry): boolean {
   return entry.kind === 'user' && entry.note !== true && entry.continued !== true;

@@ -66,7 +66,7 @@ private struct PersonalLine: Identifiable, Equatable {
         continue
       }
       guard let part = thread.store(of: session) else { continue }
-      let all = drawn[session] ?? TranscriptRow.make(part.state, canAct: part === thread.live)
+      let all = drawn[session] ?? TranscriptRow.make(part.state, canAct: part === thread.live, mode: .personal)
       drawn[session] = all
       // What stands after the last entry belongs to the last turn.
       let end = entries.upperBound == part.state.entries.count ? Int.max : entries.upperBound
@@ -102,7 +102,7 @@ extension PersonalStore {
     let parts = subject.split(separator: ":", maxSplits: 1).map(String.init)
     guard parts.count == 2 else { return nil }
     let isJob = parts[0] == "job"
-    let text = isJob ? job(parts[1])?.title : message(parts[1]).map { $0.question ?? $0.title }
+    let text = isJob ? job(parts[1])?.title : message(parts[1])?.subject
     let line = PlainText.wordsLine(text ?? "")
     return line.isEmpty ? nil : "\(isJob ? "Change" : "To"): \(line)"
   }
@@ -112,9 +112,11 @@ extension PersonalStore {
 struct PersonalThreadView: View {
   let page: PersonalPage
   let draft: Draft
-  /// Nothing covers the thread, so what is on the screen is read.
-  let isOnTop: Bool
+  /// Nothing covers the thread and somebody is there, so what is on the screen is read.
+  let isSeen: Bool
   @Binding var isAtEnd: Bool
+  /// The person moves the page with a finger.
+  let touched: () -> Void
   let setReminder: (PersonalState.NotSet) -> Void
   @Environment(Navigator.self) private var navigator
   @Environment(\.accessibilityReduceMotion) private var reduce
@@ -150,6 +152,8 @@ struct PersonalThreadView: View {
           }
         }
       }
+      .onScrollPhaseChange { _, phase in if phase == .tracking || phase == .interacting { touched() } }
+      .onChange(of: store.arrived) { _, new in say(new) }
       .task(id: navigator.opened) {
         guard let opened = navigator.opened else { return }
         await show(opened, scroll)
@@ -160,8 +164,10 @@ struct PersonalThreadView: View {
 
   @ViewBuilder private func content(_ lines: [PersonalLine]) -> some View {
     if store.hasEarlier { earlier }
-    if let text = store.failures[.thread] ?? store.failures[.messages] {
-      ProblemLine(text: text, tone: .warning).padding(.top, 12)
+    if let text = store.failures[.thread] {
+      LoadProblem(title: "The conversation did not load", text: text) { store.reload(.thread) }.padding(.top, 12)
+    } else if let text = store.failures[.messages] {
+      LoadProblem(title: "The messages did not load", text: text) { store.reload(.messages) }.padding(.top, 12)
     } else if !thread.isLoaded, session.tellsLinkIsDown {
       // This phone keeps the messages, but not what was said.
       NoteLine(text: "Your conversation shows when \(session.host.name) is connected again.").padding(.top, 12)
@@ -225,7 +231,7 @@ struct PersonalThreadView: View {
       .accessibilityAddTraits(.isHeader)
     case .card(let message):
       MessageCard(message: message, actions: actions).padding(.top, 14)
-        .modifier(ReadOnScreen(id: message.id, store: store, isOnTop: isOnTop))
+        .modifier(ReadOnScreen(id: message.id, store: store, isSeen: isSeen))
     case .turn: EmptyView()
     }
   }
@@ -238,9 +244,10 @@ struct PersonalThreadView: View {
   private var earlier: some View {
     AsyncButton {
       isGrowing = true
-      await actions.notice.run("Older messages did not load.") { [store] () throws(RemoteError) in
+      let isLoaded = await actions.notice.run("Earlier messages did not load.") { [store] () throws(RemoteError) in
         try await store.showEarlier()
       }
+      if isLoaded { AccessibilityNotification.Announcement("Earlier messages loaded").post() }
       // The rows get their heights in the next frames.
       try? await Task.sleep(for: .milliseconds(400))
       isGrowing = false
@@ -253,6 +260,16 @@ struct PersonalThreadView: View {
   }
 
   // MARK: Actions
+
+  /// The cards that came while the page is open. VoiceOver stops one sentence for the next, so many have only a number.
+  private func say(_ cards: [PersonalMessage]) {
+    guard isSeen, let card = cards.last else { return }
+    let words = [PlainText.wordsLine(card.title), PersonalPhrases.plain(PlainText.words(card.text))]
+      .filter { !$0.isEmpty }.joined(separator: ". ")
+    AccessibilityNotification.Announcement(
+      cards.count > 1 ? "\(cards.count) new messages" : "\(PersonalWords.name(card.kind)): \(words)"
+    ).post()
+  }
 
   /// The card of a notification that the person opened, or its own page when the thread does not show it. The messages of
   /// a night begin at the line "New".
@@ -289,12 +306,12 @@ struct PersonalThreadView: View {
 private struct ReadOnScreen: ViewModifier {
   let id: String
   let store: PersonalStore
-  let isOnTop: Bool
+  let isSeen: Bool
   @Environment(\.scenePhase) private var phase
   @State private var isVisible = false
 
   func body(content: Content) -> some View {
-    let isRead = isVisible && isOnTop && phase == .active && store.isUnread(id)
+    let isRead = isVisible && isSeen && phase == .active && store.isUnread(id)
     content
       // A large text can make a card much taller than the screen.
       .onScrollVisibilityChange(threshold: 0.2) { isVisible = $0 }

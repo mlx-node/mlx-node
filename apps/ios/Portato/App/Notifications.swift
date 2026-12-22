@@ -63,21 +63,24 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
     return PushNotice(content.userInfo, category: content.categoryIdentifier, keys: keys.all())
   }
 
-  /// Only while the app is in front.
+  /// Only while the app is in front. The computer sends every message of Personal, so this phone says what its screen
+  /// has already.
   func userNotificationCenter(
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification
   ) async -> UNNotificationPresentationOptions {
     let notice = notice(notification)
-    if notice?.role == .clear { return [] }
-    // In the app switcher and on the way out, nobody reads the page.
-    guard UIApplication.shared.applicationState == .active else { return [.banner, .list, .sound] }
     // Generic words still tell a request by its level.
     let isUrgent = notification.request.content.interruptionLevel == .timeSensitive
-    // The person reads the thread, but a reminder still makes itself heard.
-    if let notice, isShown(notice) { return notice.role == .tell && isUrgent ? .sound : [] }
-    // A reminder, a problem and a question of Personal are as urgent as a request.
-    let needsPerson = notice.map { $0.role == .request || $0.role == .tell && isUrgent } ?? isUrgent
-    return needsPerson ? [.banner, .list, .sound] : .list
+    // In the app switcher and on the way out, nobody reads the page.
+    let isActive = UIApplication.shared.applicationState == .active
+    let showing =
+      notice.map { $0.showing(isSeen: isActive && isShown($0), isUrgent: isUrgent) } ?? (isUrgent ? .banner : .list)
+    return switch showing {
+    case .nothing: []
+    case .sound: .sound
+    case .list: isActive ? .list : [.banner, .list, .sound]
+    case .banner: [.banner, .list, .sound]
+    }
   }
 
   func userNotificationCenter(

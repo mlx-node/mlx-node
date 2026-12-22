@@ -9,6 +9,7 @@ struct ProposalCard: View {
   private var input: JobInput { job.proposal?.input ?? job.input }
   private var isChange: Bool { job.state != .draft }
   private var isOnline: Bool { actions.session.link.isOnline }
+  private var store: PersonalStore { actions.store }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -19,11 +20,12 @@ struct ProposalCard: View {
         Spacer(minLength: 0)
       }
       if let proposal = job.proposal, isChange {
-        JobFacts(input: proposal.input, when: proposal.when, old: (job.input, job.when))
+        JobFacts(
+          input: proposal.input, when: proposal.when, isBriefOff: store.isBriefOff, old: (job.input, job.when))
       } else {
-        JobFacts(input: job.input, when: job.when)
+        JobFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
       }
-      NextTimes(input: input, isProposal: true, store: actions.store, isOnline: isOnline)
+      NextTimes(input: input, job: job.id, store: store, isOnline: isOnline)
       if !isOnline {
         Text("\(actions.session.host.name) is not connected.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }

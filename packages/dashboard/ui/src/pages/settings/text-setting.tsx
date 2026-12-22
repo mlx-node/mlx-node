@@ -29,8 +29,8 @@ export interface TextSettingProps {
 
 /**
  * A text that is saved when the typing rests, with Enter, and when the field or the page is left; Escape brings the
- * saved one back before that. A text that was not
- * saved stays in the field with the reason. Mount it with a key per connection.
+ * saved one back before that. A text that was not saved stays in the field with the reason. Mount it with a key per
+ * connection.
  */
 export function TextSetting(props: TextSettingProps): ReactElement {
   const { label, value, limit, placeholder, isLong = false } = props;

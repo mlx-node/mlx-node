@@ -63,6 +63,7 @@ struct DemoPersonal: Sendable {
     let open = messages.filter { $0["read"] == false }.reversed().compactMap { $0["id"] }
     return [
       "on": .bool(isOn), "isSetUp": .bool(isSetUp), "problem": nil, "agentName": "Ada",
+      "zone": .string(TimeZone.current.identifier),
       "isPaused": .bool(pausedUntil != nil), "pausedUntil": pausedUntil ?? nil,
       "conversationId": hasThread ? .string(Self.live) : nil,
       "now": [
@@ -91,7 +92,7 @@ struct DemoPersonal: Sendable {
       found.append([
         "id": .string("message:\(message["id"]?.string ?? "")"), "kind": "message", "title": message["title"] ?? "",
         "detail": message["question"] ?? "", "at": message["at"] ?? nil, "jobId": message["jobId"] ?? nil,
-        "messageId": message["id"] ?? nil,
+        "messageId": message["id"] ?? nil, "asks": true,
       ])
     }
     return found
@@ -104,10 +105,16 @@ struct DemoPersonal: Sendable {
     let rows = coming.map { job -> JSON in
       ["jobId": job["id"] ?? nil, "kind": job["kind"] ?? nil, "title": job["title"] ?? "", "at": job["nextAt"] ?? nil]
     }
+    let later = messages.filter { $0["state"] == "later" }.map { message -> JSON in
+      [
+        "jobId": message["jobId"] ?? nil, "kind": message["kind"] ?? nil, "title": message["title"] ?? "",
+        "at": message["laterUntil"] ?? nil, "messageId": message["id"] ?? nil,
+      ]
+    }
     let next: JSON = ["jobId": nil, "kind": "brief", "title": "Brief", "at": Self.time(at: 8, 0)]
     let watching = jobs.count { $0["kind"] == "monitor" && $0["state"] == "on" }
     return [
-      "brief": brief.map(JSON.object) ?? nil, "needs": .array(needs), "comingUp": .array(isOn ? rows + [next] : []),
+      "brief": brief.map(JSON.object) ?? nil, "needs": .array(needs), "comingUp": .array(isOn ? rows + later + [next] : []),
       "watching": [
         "count": .number(Double(watching)), "checkedAt": watching > 0 ? DemoData.time(240) : nil, "changedAt": nil,
       ],
@@ -135,10 +142,14 @@ struct DemoPersonal: Sendable {
     case ("POST", "resume", _): pausedUntil = nil
     case ("POST", "typing", _): return [:]
     case ("GET", "today", _): return today
+    case ("GET", "settings", _): return ["settings": ["brief": ["on": true]]]
     case ("GET", "export", _): return ["name": "Personal.md", "text": .string(export)]
     case (_, "messages", _): return try answerMessages(method, id, last, query, body)
     case ("POST", "jobs", _) where id == "preview": return Self.preview(body.plan)
     case (_, "jobs", _): return try answerJobs(method, id, last, body)
+    case ("GET", "runs", _):
+      guard let run = jobs.flatMap(Self.runs).first(where: { $0.id.string == id }) else { throw Self.gone }
+      return ["run": run, "message": nil, "output": id == "r_2" ? Self.output : nil, "entries": []]
     case ("POST", "runs", "stop"):
       running = nil
       return [:]
@@ -225,12 +236,12 @@ struct DemoPersonal: Sendable {
       }
     case ("POST", "proposal"):
       guard body.seen == job["updatedAt"] else {
-        throw DemoChannel.refuse("This job changed. Look at it again.", status: 409)
+        throw DemoChannel.refuse("It changed in the meantime. Look at it again.", status: 409)
       }
       let accepts = body.accept.bool == true
       change(id) { job in
         if accepts, let input = job["proposal"]?.input.object { job.merge(input) { $1 } }
-        if job["state"] == "draft" { job["state"] = accepts ? "on" : "ended" }
+        if job["state"] == "draft" { (job["state"], job["neverOn"]) = (accepts ? "on" : "ended", .bool(!accepts)) }
         job["proposal"] = nil
       }
     case ("POST", "run"):
@@ -287,7 +298,7 @@ struct DemoPersonal: Sendable {
     guard let id, let index = changes.firstIndex(where: { $0["id"]?.int == id }), changes[index]["undone"] == false,
       let note = changes[index]["noteId"]?.string
     else { throw DemoChannel.refuse("This note changed again.", status: 409) }
-    changes[index]["undone"] = true
+    (changes[index]["undone"], changes[index]["canUndo"]) = (true, false)
     if changes[index]["op"] == "add" {
       notes.removeAll { $0["id"]?.string == note }
     } else if let old = bin.removeValue(forKey: note) {
@@ -354,7 +365,7 @@ struct DemoPersonal: Sendable {
   private var export: String {
     let lines = notes.map { "- \($0["text"]?.string ?? "")" }
     let plans = jobs.map { "- \($0["title"]?.string ?? ""): \($0["when"]?.string ?? "")" }
-    return "# Personal\n\n## Notes\n\n\(lines.joined(separator: "\n"))\n\n## Jobs\n\n\(plans.joined(separator: "\n"))\n"
+    return "# Personal\n\n## Notes\n\n\(lines.joined(separator: "\n"))\n\n## Routines\n\n\(plans.joined(separator: "\n"))\n"
   }
 }
 
@@ -491,10 +502,15 @@ extension DemoPersonal {
     guard job["kind"] != "reminder", job["state"] != "draft", job["by"] == "agent" else { return [] }
     return [
       run("r_3", job, ago: 2_400, "told", "The price changed from 2,199 to 1,949."),
-      run("r_2", job, ago: 90_000, "quiet", "Only the number of reviews changed."),
+      run("r_2", job, ago: 90_000, "brief", "Only the number of reviews changed."),
       run("r_1", job, ago: 176_000, "failed", "The page did not answer."),
     ]
   }
+
+  /// What a run wrote that told no message.
+  private static let output: JSON = [
+    "message": "The page has 12 new reviews. The price is still **2,199**.", "report": nil, "question": nil,
+  ]
 
   private static func running(_ job: String, _ title: String) -> JSON {
     [
@@ -562,7 +578,7 @@ extension DemoPersonal {
       "m_1", "hello", "Hello",
       """
       I am Ada. I can remind you, watch a page for you, look things up at a time you choose, and keep notes of what you \
-      tell me. Everything stays on your computer.
+      tell me. Your notes stay on your computer.
       """, ago: 0)
   }
 
@@ -570,11 +586,11 @@ extension DemoPersonal {
     [
       message("m_2", "reminder", "Put the bins out", "", ago: 95_000, job: "j_bins", ["state": "done"]),
       message(
-        "m_3", "brief", "Your day", "Two things need you today.", ago: 10_800,
+        "m_3", "brief", "Your day", "One thing needs you today.", ago: 10_800,
         [
           "points": [
-            ["text": "The talk on Friday needs its slides.", "actBy": time(at: 18, 0), "jobId": nil, "source": nil],
-            ["text": "Call the school before 17:30.", "actBy": nil, "jobId": "j_school", "source": nil],
+            ["text": "Call the school.", "actBy": time(at: 17, 30), "jobId": "j_school", "source": nil],
+            ["text": "The graphics card has 12 new reviews.", "actBy": nil, "jobId": "j_gpu", "source": nil, "runId": "r_2"],
             [
               "text": "One new paper about solid state batteries has measured results.", "actBy": nil, "jobId": nil,
               "source": ["title": "arxiv.example", "url": "https://arxiv.example/abs/2612.01234"],
@@ -630,7 +646,7 @@ extension DemoPersonal {
   private static func change(_ id: Int, _ note: String, _ text: String, _ op: String, ago: Double) -> [String: JSON] {
     [
       "id": .number(Double(id)), "noteId": .string(note), "at": DemoData.time(ago), "by": "agent", "op": .string(op),
-      "text": .string(text), "before": nil, "batch": nil, "undone": false,
+      "text": .string(text), "before": nil, "batch": nil, "undone": false, "canUndo": true,
     ]
   }
 

@@ -11,6 +11,7 @@ final class PersonalActions {
   var edit: (PersonalJob) -> Void = { _ in }
   var openMessage: (String) -> Void = { _ in }
   var openJob: (String) -> Void = { _ in }
+  var openRun: (String) -> Void = { _ in }
 
   init(session: HostSession) { self.session = session }
 
@@ -22,6 +23,7 @@ final class PersonalActions {
     edit = { _ in }
     openMessage = { _ in }
     openJob = { _ in }
+    openRun = { _ in }
   }
 
   // MARK: Messages
@@ -32,27 +34,39 @@ final class PersonalActions {
       if delivery == .waits {
         notice.say("\(session.host.name) gets this with the next connection.")
       } else if answer == .quieter {
-        notice.say("Its news comes in the brief from now on.", .success, button: "Undo") { [self] in
-          tellAgain(message.jobId)
+        let name = PersonalWords.name(message.kind), less = PersonalWords.less(isBriefOff: store.isBriefOff)
+        notice.say("\(name) comes \(less)", .success, button: "Undo") { [self] in
+          Task { await tellAgain(message.jobId) }
         }
       }
     }
   }
 
-  private func tellAgain(_ job: String?) {
+  private func tellAgain(_ job: String?) async {
     guard let job else { return }
-    act("It still goes to the brief.") { [store] () throws(RemoteError) in try await store.tellAgain(job) }
+    let isUndone = await notice.run("Nothing was undone.") { [store] () throws(RemoteError) in
+      try await store.tellAgain(job)
+    }
+    if isUndone { notice.say("Undone. The message stays done.", .success) }
   }
 
   func finish(_ ids: [String]) async {
     let isDone = await notice.run { [store] () throws(RemoteError) in try await store.finish(ids) }
-    if isDone { notice.say("\(Formats.counted(ids.count, "message is", "messages are")) done.", .success) }
+    if isDone { notice.say("\(Formats.counted(ids.count, "message is", "messages are")) done", .success) }
   }
 
   // MARK: Jobs
 
   func accept(_ job: PersonalJob, _ isAccepted: Bool) async {
     await notice.run { [store] () throws(RemoteError) in try await store.answer(proposal: job, accept: isAccepted) }
+  }
+
+  /// `words` take the place of the button.
+  @discardableResult
+  func turnOn(_ job: String, _ words: String) async -> Bool {
+    let isOn = await notice.run { [store] () throws(RemoteError) in try await store.setJob(job, .on) }
+    if isOn { AccessibilityNotification.Announcement(words).post() }
+    return isOn
   }
 
   func delete(_ job: PersonalJob) async -> Bool {

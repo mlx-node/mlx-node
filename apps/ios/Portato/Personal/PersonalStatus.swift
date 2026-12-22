@@ -68,9 +68,10 @@ struct PersonalStatusLine: View {
       let step = PlainText.cutMiddle(PlainText.wordsLine(step), to: 80)
       return step.isEmpty ? "Works on “\(name)”" : "Works on “\(name)” · \(step)"
     case .waits(let count, let why):
-      return "\(count == 1 ? "1 job waits" : "\(count) jobs wait"). \(PersonalWords.why(why, host: session.host.name))"
+      let why = PersonalWords.why(why, host: session.host.name)
+      return count > 1 ? "\(why) · \(count) things wait" : why
     case .paused(let until):
-      return until.map { "Paused until \(PersonalWords.time($0)). Reminders still come." } ?? "Paused. Reminders still come."
+      return until.map { "Paused until \(store.times().planned($0)). Reminders still come." } ?? "Paused. Reminders still come."
     }
   }
 

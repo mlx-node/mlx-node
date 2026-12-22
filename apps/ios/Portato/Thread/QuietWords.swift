@@ -214,6 +214,7 @@ extension Outcome {
   /// How the last turn ended, as the stream said it.
   init?(_ end: TurnEnd, mode: ChatMode) {
     let detail = end.failure.flatMap { $0.message.isEmpty ? nil : PlainText.visible($0.message) }
+    let agent = mode == .personal ? "Personal" : "Chat"
     func line(_ text: String, _ tone: Tone) -> Outcome { Outcome(text: text, detail: detail, tone: tone) }
     switch end.outcome {
     case nil, "completed": return nil
@@ -221,9 +222,9 @@ extension Outcome {
       self = line(end.unsent ? "You stopped. The message was not sent." : "You stopped the answer.", .neutral)
     case "output-limit": self = line("The answer hit the length limit.", .warning)
     case "tool-loop": self = line("Stopped: too many tool calls.", .warning)
-    case "tool-refused": self = line("Stopped: the model asked for a tool that Chat does not have.", .warning)
+    case "tool-refused": self = line("Stopped: the model asked for a tool that \(agent) does not have.", .warning)
     case "arguments-unreadable":
-      self = line("Stopped: Chat could not read the tool input that the model wrote.", .warning)
+      self = line("Stopped: \(agent) could not read the tool input that the model wrote.", .warning)
     case "denied": self = line("You denied a request. The answer stopped.", .neutral)
     case "turn-timeout": self = line("Stopped after 10 minutes.", .warning)
     case "inference-lost": self = line("The engine stopped during the answer.", .danger)
@@ -237,7 +238,7 @@ extension Outcome {
     case "refused":
       let text =
         end.failure?.code == "model-unavailable"
-        ? "That model is not available." : "\(mode == .work ? "Work" : "Chat") could not be started safely."
+        ? "That model is not available." : "\(mode == .work ? "Work" : agent) could not be started safely."
       self = line(text, .danger)
     case .some(let other): self = line("Ended: \(PlainText.oneLine(other))", .neutral)
     }

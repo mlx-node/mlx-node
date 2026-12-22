@@ -14,10 +14,7 @@
           "at": 100
         }
       ],
-      "rows": [
-        "a",
-        "b"
-      ]
+      "rows": ["a", "b"]
     },
     {
       "name": "a card goes before the next turn, never inside one",
@@ -58,14 +55,7 @@
           "at": 115
         }
       ],
-      "rows": [
-        0,
-        1,
-        2,
-        "a",
-        3,
-        4
-      ]
+      "rows": [0, 1, 2, "a", 3, 4]
     },
     {
       "name": "a card after the last turn stands at the end",
@@ -92,12 +82,7 @@
           "at": 500
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a",
-        "b"
-      ]
+      "rows": [0, 1, "a", "b"]
     },
     {
       "name": "a card older than the first message stands on top",
@@ -120,11 +105,7 @@
           "at": 50
         }
       ],
-      "rows": [
-        "a",
-        0,
-        1
-      ]
+      "rows": ["a", 0, 1]
     },
     {
       "name": "a card of the same moment goes after that message's turn",
@@ -162,14 +143,7 @@
           "at": 200
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a",
-        2,
-        3,
-        "b"
-      ]
+      "rows": [0, 1, "a", 2, 3, "b"]
     },
     {
       "name": "a message into the running answer and a note on a refused call start no turn",
@@ -217,15 +191,7 @@
           "at": 105
         }
       ],
-      "rows": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        "a",
-        5
-      ]
+      "rows": [0, 1, 2, 3, 4, "a", 5]
     },
     {
       "name": "a wake starts a turn",
@@ -259,13 +225,7 @@
           "at": 150
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a",
-        2,
-        3
-      ]
+      "rows": [0, 1, "a", 2, 3]
     },
     {
       "name": "the hidden continue starts a turn",
@@ -300,13 +260,7 @@
           "at": 150
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a",
-        2,
-        3
-      ]
+      "rows": [0, 1, "a", 2, 3]
     },
     {
       "name": "an entry without a time holds no place",
@@ -344,14 +298,7 @@
           "at": 300
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a",
-        2,
-        3,
-        "b"
-      ]
+      "rows": [0, 1, "a", 2, 3, "b"]
     },
     {
       "name": "with no time at all the cards stand at the end",
@@ -374,11 +321,7 @@
           "at": 50
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a"
-      ]
+      "rows": [0, 1, "a"]
     },
     {
       "name": "cards of one place stand by their time, and equal times keep the order of the list",
@@ -415,14 +358,39 @@
           "at": 200
         }
       ],
-      "rows": [
-        0,
-        1,
-        "a",
-        "b",
-        "c",
-        2
-      ]
+      "rows": [0, 1, "a", "b", "c", 2]
+    },
+    {
+      "name": "cards of the same moment stand by the number of the message",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "user",
+          "ts": 300,
+          "text": "Two",
+          "promptIndex": null
+        }
+      ],
+      "messages": [
+        {
+          "id": "m_10",
+          "at": 200
+        },
+        {
+          "id": "m_9",
+          "at": 200
+        },
+        {
+          "id": "m_2",
+          "at": 250
+        }
+      ],
+      "rows": [0, "m_9", "m_10", "m_2", 1]
     },
     {
       "name": "a turn that comes later in the file with an earlier time does not take a card back",
@@ -456,13 +424,7 @@
           "at": 450
         }
       ],
-      "rows": [
-        "a",
-        0,
-        1,
-        2,
-        3
-      ]
+      "rows": ["a", 0, 1, 2, 3]
     }
   ]
 }

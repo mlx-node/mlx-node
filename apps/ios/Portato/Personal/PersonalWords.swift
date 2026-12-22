@@ -12,23 +12,10 @@ enum PersonalWords {
 
   // MARK: Time
 
-  static func clock(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
-
-  /// `today`, `tomorrow`, `Friday`, `3 January`.
-  static func day(_ date: Date, now: Date = .now, calendar: Calendar = .current) -> String {
-    let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day
-    switch days ?? 0 {
-    case 0: return "today"
-    case 1: return "tomorrow"
-    case -1: return "yesterday"
-    case -6...6: return date.formatted(.dateTime.weekday(.wide))
-    default:
-      let isThisYear = calendar.isDate(date, equalTo: now, toGranularity: .year)
-      return date.formatted(isThisYear ? .dateTime.day().month(.wide) : .dateTime.day().month(.wide).year())
-    }
-  }
-
-  static func time(_ date: Date, now: Date = .now) -> String { "\(day(date, now: now)) \(clock(date))" }
+  /// A moment on this phone's clock. The times of a routine are those of the computer: ``PersonalStore/times(at:)``.
+  static func clock(_ date: Date) -> String { PersonalTimes().clock(date) }
+  static func day(_ date: Date) -> String { PersonalTimes().day(date) }
+  static func time(_ date: Date) -> String { PersonalTimes().time(date) }
 
   /// What stands on this phone is from `since`.
   static func away(_ host: String, since: Date?) -> String {
@@ -97,16 +84,27 @@ enum PersonalWords {
 
   static func tells(_ input: JobInput) -> String {
     let when = PlainText.words(input.tellWhen)
-    if !when.isEmpty { return line(when) }
+    if !when.isEmpty { return PersonalPhrases.when(when) }
     return input.kind == .task ? "When it is done" : input.target == nil ? "Each time" : "At each change"
   }
 
-  static func goes(_ delivery: JobDelivery) -> String {
-    switch delivery {
-    case .message: "A message in the chat"
+  static func stops(_ input: JobInput) -> String {
+    let when = PlainText.words(input.stopWhen)
+    return when.isEmpty ? "When you turn it off" : PersonalPhrases.when(when)
+  }
+
+  static func goes(_ place: JobPlace) -> String {
+    switch place {
+    case .message: "A message in Personal"
     case .brief: "Your next brief"
-    case .log: "Only the Activity page of the computer"
+    case .log: "Activity only"
+    case .silent: "A message without a notification, the brief is off"
     }
+  }
+
+  /// What Less of this does to a job, and did.
+  static func less(isBriefOff: Bool) -> String {
+    isBriefOff ? "without a notification from now on" : "with the brief from now on"
   }
 
   /// What a monitor looks at, whole.
@@ -121,7 +119,7 @@ enum PersonalWords {
 
   // MARK: Runs
 
-  static func name(_ run: PersonalRun, of kind: JobKind) -> String {
+  static func name(_ run: PersonalRun) -> String {
     switch run.state {
     case .waiting: return "Waiting"
     case .running: return "Running"
@@ -130,7 +128,7 @@ enum PersonalWords {
     return switch run.result {
     case .told: "Told you"
     case .brief: "Kept for the brief"
-    case .quiet: kind == .monitor ? "No change" : "Nothing to tell"
+    case .quiet: "Nothing to tell"
     case .failed: "Failed"
     case .cancelled: "Stopped"
     case .missed: "Missed"
@@ -148,31 +146,28 @@ enum PersonalWords {
     }
   }
 
-  /// Why the run of one job has not started, inside a line.
-  static func waits(_ reason: WaitReason?) -> String {
-    switch reason {
-    case .engineOff: "waits for the engine"
-    case .noModel: "waits for a model"
-    case .busy: "waits for the model"
-    case .memory: "waits for free memory"
-    case .battery: "waits for power"
-    case .offline: "waits for a connection"
-    case .otherComputer: "waits for the other computer"
-    case .limit: "waits for tomorrow, today is full"
-    case nil: "waits for its turn"
+  /// Why it ran at another moment than its plan says. A monitor always runs after a change.
+  static func cause(_ run: PersonalRun, of kind: JobKind) -> String? {
+    switch run.cause {
+    case .late: "later than planned"
+    case .change: kind == .monitor ? nil : "after a change"
+    case .person: "started by you"
+    case .time, nil: nil
     }
   }
 
-  static func why(_ reason: WaitReason, host: String) -> String {
+  /// Why work has not started, as the pages of the desktop app say it. "This computer" there has a name here.
+  static func why(_ reason: WaitReason?, host: String) -> String {
     switch reason {
-    case .engineOff: "The engine is off."
-    case .noModel: "No model on \(host). Download one there."
-    case .busy: "Another answer runs first."
-    case .memory: "\(host) has not enough free memory now."
-    case .battery: "\(host) runs on battery."
-    case .offline: "\(host) has no Internet now."
-    case .otherComputer: "The engine is on another computer, and it may not get your notes. Change this in Portato on \(host)."
-    case .limit: "The runs of today are used up."
+    case .engineOff: "The engine is off"
+    case .noModel: "No model on \(host)"
+    case .busy: "Starts when you and the engine are free"
+    case .memory: "Waits for free memory"
+    case .battery: "Waits until the computer has power"
+    case .offline: "Waits for the internet"
+    case .otherComputer: "Waits until Portato uses the engine of \(host)"
+    case .limit: "Today's limit is reached"
+    case nil: "Waits for its turn"
     }
   }
 
@@ -198,13 +193,14 @@ enum PersonalWords {
     }
   }
 
-  static func by(_ author: NoteAuthor?) -> String {
-    switch author {
-    case .person: "You wrote it"
-    case .agent: "From the chat"
-    case .writer: "Kept from what you typed"
-    case .tidy: "From the nightly tidy"
-    case nil: "Kept"
+  /// Who saved a note.
+  static func by(_ note: PersonalNote) -> String {
+    switch note.by {
+    case .person: note.isChangedByPerson ? "Changed by you" : "Added by you"
+    case .agent: "Saved in the conversation"
+    case .writer: "Learned from your messages"
+    case .tidy: "Tidied up"
+    case nil: "Saved"
     }
   }
 }

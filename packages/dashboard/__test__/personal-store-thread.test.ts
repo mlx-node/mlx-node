@@ -164,7 +164,7 @@ describe('what stands on a card', () => {
       sessionId: 's1',
       at: START + 1,
       who: 'agent',
-      text: 'x The router costs 120 EUR.',
+      text: 'x · The router costs 120 EUR.',
       messageId: inText,
     });
     expect(pageOf(second.at(-1)!.at)).toMatchObject([{ who: 'user', text: 'Is there a new router?' }]);

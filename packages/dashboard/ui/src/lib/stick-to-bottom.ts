@@ -186,6 +186,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
   const [pinned, setPinned] = useState(true);
   const [fresh, setFresh] = useState(false);
   const [far, setFar] = useState(false);
+  /** Something stands below the window. */
+  const [below, setBelow] = useState(false);
   const pinnedRef = useRef(true);
   const chase = useRef<ChaseState | null>(null);
   const ownTop = useRef<number | null>(null);
@@ -203,6 +205,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
   const last = useRef<ScrollMetrics>({ scrollTop: 0, scrollHeight: 0, clientHeight: 0 });
   /** Until when growth is the first content, and the last moment it can be. */
   const settling = useRef({ until: 0, latest: 0 });
+  /** The place a left thread is put back to. */
+  const [restored, setRestored] = useState<{ top: number } | null>(null);
   const newestRef = useRef<readonly unknown[] | null>(null);
   const tracks = useRef(false);
   tracks.current = newest !== undefined;
@@ -228,14 +232,20 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     [root],
   );
 
+  const look = useCallback((m: ScrollMetrics): void => {
+    const distance = distanceToEnd(m);
+    setFar(distance > JUMP_FAR);
+    setBelow(distance > NUDGE_PX);
+  }, []);
+
   const apply = useCallback(
     (next: boolean): void => {
       pinnedRef.current = next;
       setPinned(next);
       if (next) setFresh(false);
-      setFar(distanceToEnd(metrics()) > JUMP_FAR);
+      look(metrics());
     },
-    [metrics],
+    [metrics, look],
   );
 
   const measure = useCallback((): void => {
@@ -259,15 +269,21 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     chase.current = null;
   }, [root]);
 
+  const putAt = useCallback(
+    (top: number): void => {
+      if (root === null) return;
+      ownTop.current = top;
+      root.scrollTop = top;
+      ownTop.current = root.scrollTop;
+      measure();
+    },
+    [root, measure],
+  );
+
   const toEnd = useCallback((): void => {
     stopChase();
-    if (root === null) return;
-    const top = Math.max(0, root.scrollHeight - root.clientHeight);
-    ownTop.current = top;
-    root.scrollTop = top;
-    ownTop.current = root.scrollTop;
-    measure();
-  }, [root, stopChase, measure]);
+    if (root !== null) putAt(Math.max(0, root.scrollHeight - root.clientHeight));
+  }, [root, stopChase, putAt]);
 
   const chaseToEnd = useCallback((): void => {
     if (root === null) return;
@@ -382,9 +398,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     measure();
     const place = places.get(key);
     if (place !== undefined && !place.pinned && root !== null) {
-      ownTop.current = place.top;
-      root.scrollTop = place.top;
-      ownTop.current = root.scrollTop;
+      putAt(place.top);
+      setRestored({ top: place.top });
       apply(false);
     } else {
       apply(true);
@@ -395,7 +410,12 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
       upHold.current = null;
       if (root !== null) places.set(key, { top: root.scrollTop, pinned: pinnedRef.current });
     };
-  }, [key, root, apply, toEnd, stopChase, measure]);
+  }, [key, root, apply, putAt, toEnd, stopChase, measure]);
+
+  // Again in the render that follows at once: a message can be shorter once it has measured itself, and it stands above.
+  useLayoutEffect(() => {
+    if (restored !== null && !pinnedRef.current) putAt(restored.top);
+  }, [restored, putAt]);
 
   useLayoutEffect(() => {
     if (newest === undefined || newest === null) return;
@@ -620,18 +640,18 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
         return;
       }
       if (performance.now() < awayUntil.current) {
-        setFar(distanceToEnd(m) > JUMP_FAR);
+        look(m);
         return;
       }
       if (pointer.current === 'bar') upHold.current = m.scrollTop < before.scrollTop ? 'step' : null;
       if (upHold.current === 'touch' || (upHold.current === 'step' && distanceToEnd(m) > NUDGE_PX)) {
         if (pinnedRef.current) apply(false);
-        else setFar(distanceToEnd(m) > JUMP_FAR);
+        else look(m);
         return;
       }
       const next = nextPinned(pinnedRef.current, m, 'scroll');
       if (next !== pinnedRef.current) apply(next);
-      else setFar(distanceToEnd(m) > JUMP_FAR);
+      else look(m);
     };
     root.addEventListener('wheel', onWheel, { passive: true });
     targetWindow.addEventListener('keydown', onKey);
@@ -653,7 +673,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
       root.removeEventListener('touchcancel', onTouchEnd);
       root.removeEventListener('scroll', onScroll);
     };
-  }, [root, metrics, isLayout, apply, follow, stopChase]);
+  }, [root, metrics, isLayout, look, apply, follow, stopChase]);
 
   useEffect(() => {
     // Follow the node from the render after the ref set it, not from the first one.
@@ -667,18 +687,24 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
       // A column that got narrower is taller without any new message.
       const widthChanged = box.width !== lastWidth;
       const grew = box.height > lastHeight && !widthChanged;
+      const shrank = box.height < lastHeight;
       lastHeight = box.height;
       lastWidth = box.width;
       if (pinnedRef.current) {
         if (widthChanged) toEnd();
         else follow();
-      } else if (tracks.current) setFar(distanceToEnd(metrics()) > JUMP_FAR);
-      else if (grew) setFresh(true);
+      } else if (shrank && upHold.current === null && distanceToEnd(metrics()) <= NUDGE_PX) {
+        // What was opened at the end is closed again, and no scroll tells that this is the end.
+        apply(true);
+      } else {
+        look(metrics());
+        if (grew && !tracks.current) setFresh(true);
+      }
       measure();
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [contentSet, metrics, measure, toEnd, follow]);
+  }, [contentSet, metrics, measure, look, apply, toEnd, follow]);
 
   useEffect(() => {
     const dock = dockSet === 0 ? null : dockNode.current;
@@ -686,12 +712,15 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     // At once: a chase after each line that is typed would move the thread all the time.
     const observer = new ResizeObserver(() => {
       if (pinnedRef.current && chase.current === null && pointer.current !== 'bar') toEnd();
-      else measure();
+      else {
+        look(metrics());
+        measure();
+      }
     });
     observer.observe(dock);
     observer.observe(root);
     return () => observer.disconnect();
-  }, [root, dockSet, measure, toEnd]);
+  }, [root, dockSet, metrics, measure, look, toEnd]);
 
   const jump = useCallback(
     (instant = false): void => {
@@ -732,7 +761,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string, { newest
     contentRef,
     pinned,
     fresh,
-    showJump: !pinned && (fresh || far),
+    showJump: !pinned && ((fresh && below) || far),
     jump,
     pin,
     dockRef,

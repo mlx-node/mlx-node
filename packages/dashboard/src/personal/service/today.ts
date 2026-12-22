@@ -83,7 +83,8 @@ export class TodayDesk {
   }
 }
 
-function jobNeeds(job: JobRow, when: string): NeedItem[] {
+/** `when`: the plan of the job in words. */
+export function jobNeeds(job: JobRow, when: string): NeedItem[] {
   const need = { title: job.title, jobId: job.id, messageId: null };
   if (job.state === 'draft') {
     return [{ ...need, id: `draft:${job.id}`, kind: 'draft', detail: when, at: job.updatedAt }];
@@ -99,11 +100,11 @@ function jobNeeds(job: JobRow, when: string): NeedItem[] {
 }
 
 /** Open, and a due reminder, a question, or something with a day to act by that has not passed. */
-function needsUser({ kind, question, actBy }: MessageRow, now: number): boolean {
+export function needsUser({ kind, question, actBy }: MessageRow, now: number): boolean {
   return kind === 'reminder' || question !== null || (actBy !== null && actBy > now);
 }
 
-function messageNeed(message: MessageRow): NeedItem {
+export function messageNeed(message: MessageRow): NeedItem {
   return {
     id: `message:${message.id}`,
     kind: 'message',

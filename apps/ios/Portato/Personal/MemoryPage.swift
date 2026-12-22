@@ -33,7 +33,9 @@ struct MemoryPage: View {
         } else if store.failures[.notes] == nil, isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the notes")
         }
-        if let failure = store.failures[.notes] { ProblemLine(text: failure) }
+        if let failure = store.failures[.notes] {
+          LoadProblem(title: "The notes did not load", text: failure) { store.reload(.notes) }
+        }
       }
       .padding(20)
       .readableWidth()
@@ -128,10 +130,15 @@ struct MemoryPage: View {
   }
 
   private func origin(_ note: PersonalNote) -> String {
-    var parts = ["\(PersonalWords.by(note.by)) \(PersonalWords.day(note.updatedAt))"]
-    if note.isPinned { parts.append("pinned") }
-    if note.inPrompt { parts.append("in this conversation") }
-    if let end = note.expiresAt { parts.append("until \(PersonalWords.day(end))") }
+    let agent = PersonalWords.name(store.state)
+    var parts = [PersonalWords.by(note), PersonalWords.day(note.updatedAt)]
+    // A rule has no pin: it is always in mind.
+    if note.isPinned, note.kind != .rule {
+      parts.append("Pinned: \(agent) always has this in mind")
+    } else if note.inPrompt {
+      parts.append("\(agent) has this in mind now")
+    }
+    if let end = note.expiresAt { parts.append("Until \(PersonalWords.day(end))") }
     return parts.joined(separator: " · ")
   }
 }

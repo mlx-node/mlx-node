@@ -449,6 +449,17 @@ describe('quit, crash and off', () => {
     expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
   });
 
+  test('a job that the user changed meanwhile goes on after the second cut, with a message', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(task()));
+    await parts.restart();
+    const later = { type: 'once', at: START + DAY } as const;
+    parts.store.patchJob('j_1', { plan: later, nextAt: later.at });
+    await parts.restart(true);
+    expect(parts.store.openRuns()).toEqual([]);
+    expect(lastMessage(parts)?.text).toBe('This did not work. Portato closed two times while it ran.');
+    expect(parts.store.job('j_1')).toMatchObject({ state: 'on', nextAt: later.at, fails: 0, problem: null });
+  });
+
   test('a run that only waited is not cut', async () => {
     const parts = await personalParts();
     parts.gate.now = { free: false, why: 'engine-off' };
@@ -758,7 +769,7 @@ describe('monitors', () => {
       parts.store.patchJob('j_1', { state });
       parts.runner.runNow('j_1');
       await parts.checker.looks.at(-1)!.answer({ type: 'same', seen: 'old', unsettled: true });
-      expect(lastMessage(parts)?.text).toBe(`A file there is new or still being written. ${next}`);
+      expect(lastMessage(parts)?.text).toBe(`Something there changed a moment ago. ${next}`);
     }
     parts.store.patchJob('j_1', { state: 'on' });
     parts.clock.now += 1;

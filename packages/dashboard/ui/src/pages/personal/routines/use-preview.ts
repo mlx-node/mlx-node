@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
+import { getConnectionGeneration, subscribeConnection } from '../../../lib/connection';
 import { personalProblem, previewJob } from '../../../lib/personal/api';
 import { problemWords } from '../../../lib/personal/problem-words';
 import type { JobInput, JobPreview } from '../../../lib/personal/types';
@@ -28,6 +29,8 @@ interface Answer {
   asked: string;
   /** Null: the host did not answer. */
   preview: Seen | null;
+  /** The connection it was asked on. */
+  connection: number;
 }
 
 function targetText(input: JobInput): string | null {
@@ -58,7 +61,10 @@ export function usePreview(input: JobInput, now: number, jobId?: string): Previe
   // A form that stays open over its first time asks for the next ones.
   const first = answer?.preview?.next[0];
   const isLate = first !== undefined && first <= now && !(plan.type === 'once' && plan.at <= now);
-  const isAnswered = answer?.asked === asked && !isLate;
+  const connection = useSyncExternalStore(subscribeConnection, getConnectionGeneration, getConnectionGeneration);
+  // A new connection can have the answer that the last one did not give.
+  const isDone = answer !== null && (answer.preview !== null || answer.connection === connection);
+  const isAnswered = answer?.asked === asked && !isLate && isDone;
 
   useEffect(() => {
     if (isAnswered) return;
@@ -71,7 +77,7 @@ export function usePreview(input: JobInput, now: number, jobId?: string): Previe
       clearTimeout(slow);
       if (asks.signal.aborted) return;
       setLooking(null);
-      setAnswer({ asked, preview });
+      setAnswer({ asked, preview, connection });
     };
     const wait = setTimeout(() => void ask(), isFirst.current ? 0 : PREVIEW_PAUSE_MS);
     return () => {
@@ -79,7 +85,7 @@ export function usePreview(input: JobInput, now: number, jobId?: string): Previe
       clearTimeout(slow);
       asks.abort();
     };
-  }, [asked, isAnswered, jobId]);
+  }, [asked, connection, isAnswered, jobId]);
 
   const isBlank = targetText(input)?.trim() === '';
   const preview = answer?.preview ?? null;

@@ -168,7 +168,7 @@ interface FolderChange {
   fresh: Entry[];
   changed: Array<{ old: Known; now: Entry }>;
   gone: Known[];
-  /** A file is new or still being written, and is not told yet. */
+  /** A file came, went or was written a moment ago, and that is not told yet. */
   isUnsettled: boolean;
   /** How many files there were. */
   count: number;
@@ -210,6 +210,7 @@ function compare(seen: FolderSeen, scan: Scan, now: number): FolderChange {
     const parent = parentOf(entry.path);
     // A program that saves a document takes the old file away first.
     const waits = busy.has(present.has(parent) ? parent : '');
+    if (waits) result.isUnsettled = true;
     if (waits || scan.unread.includes(parent)) result.entries.push(entry);
     else result.gone.push(entry);
   }

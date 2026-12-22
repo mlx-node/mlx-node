@@ -119,7 +119,8 @@ export const SETTINGS_PERSONAL = {
     asChat: 'The same model as Chat.',
     ownModel: 'Only for Personal.',
     useChat: 'Same model as Chat',
-    modelGone: 'The model of Personal is not there any more. Until you pick another one, it uses the same model as Chat.',
+    modelGone:
+      'The model of Personal is not there any more. Until you pick another one, it uses the same model as Chat.',
     battery: 'Work on battery',
     batteryOn: 'Routines and monitors may use the model on battery.',
     batteryOff: 'Routines and monitors that need the model wait for power. Reminders still come.',

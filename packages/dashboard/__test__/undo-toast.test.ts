@@ -84,6 +84,24 @@ describe('UndoToast', () => {
     expect(status()).toMatch(/^3 notes deleted, 1 routine deleted, 1 monitor removed\./);
   });
 
+  it('has its own words for several of a kind, and for what Undo gave back', async () => {
+    const quiet = {
+      one: 'routine',
+      many: 'routines',
+      done: 'comes with the brief',
+      doneMany: 'come with the brief',
+      undone: { one: 'Undone. The message stays done.', many: 'Undone. The messages stay done.' },
+    };
+    mount(createElement(Page, { kinds: { ...KINDS, routine: quiet } }));
+    add({ key: 'r', kind: 'routine' });
+    expect(status()).toMatch(/^Routine comes with the brief\. /);
+    add({ key: 's', kind: 'routine' });
+    expect(status()).toMatch(/^2 routines come with the brief\. /);
+    act(() => undoButton().click());
+    await pass(50);
+    expect(status()).toBe('Undone. The messages stay done.');
+  });
+
   it('closes when the time is out, and a new entry gives all of them the whole time again', async () => {
     mount(createElement(Page, { duration: 6_000 }));
     add(note('a'));

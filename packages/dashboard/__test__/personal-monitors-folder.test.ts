@@ -85,6 +85,18 @@ describe('a look at a folder', () => {
     expect(as('same', await look(seen)).unsettled).toBeUndefined();
   });
 
+  it('waits as long after a file was deleted, and says that it waits', async () => {
+    write('a.txt');
+    write('b.txt');
+    const seen = await firstSeen();
+    rmSync(join(folder, 'b.txt'));
+    busy();
+    const early = as('same', await look(seen));
+    expect(early.unsettled).toBe(true);
+    settle();
+    expect(as('news', await look(early.seen)).news.summary).toBe('Gone from “Downloads”: “b.txt”.');
+  });
+
   it('is quiet while a program saves a document by taking the old one away', async () => {
     write('letter.docx');
     const seen = await firstSeen();

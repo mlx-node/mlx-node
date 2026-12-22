@@ -64,13 +64,15 @@ function Meanwhile(): ReactElement | null {
 export function StoreProblem({ problem }: { problem: NonNullable<PersonalState['problem']> }): ReactElement {
   const remote = useRemoteSnapshot();
   const host = remote?.isRemoteSession === true ? activeHostName(remote) : null;
+  const isOff = usePersonalValue((state) => state?.isSetUp === true && !state.on);
   const words = PERSONAL.store[problem];
+  const description = host === null ? words.description : fill(words.there, { host });
   const { aside, confirm, confirmText, working, done } = PERSONAL.store.unreadable;
   return (
     <EmptyState
       icon={ICONS[problem]}
       title={words.title}
-      description={host === null ? words.description : fill(words.there, { host })}
+      description={isOff ? `${description} ${PERSONAL.store.isOff}` : description}
       action={
         <span className={styles.actions}>
           {problem === 'unreadable' && host === null ? (

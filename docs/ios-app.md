@@ -141,7 +141,7 @@ Sidebar (drag right, or the menu button)     Page
 | Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
 | Web search ("+" menu or Settings)         | The search provider, Firecrawl on or off, a new API key for Exa, DeepSeek, Brave, Firecrawl  |
 | A card in Personal                        | Answer, Done, Later, Less of this, read the report. Turn on, Change or Not now a proposal    |
-| Today in Personal                         | Done for all. Read messages, switch, run, change or delete a routine, notes with Undo, Pause |
+| Today in Personal                         | Mark all done. Read messages, switch, run, change, delete a routine, notes with Undo, Pause  |
 | The "…" menu in Personal                  | Pause, Export, Turn off                                                                      |
 
 - Max output tokens is the computer's own setting (`GET` and `PUT /api/chat/work/settings`, `maxAnswerTokens`), so the
@@ -202,11 +202,19 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
 - A message has `pasted`: the parts that the person did not type. iOS does not say how a text came into the field, so
   `PastedParts` compares each change with the text before it. More than 80 characters at once are pasted, but not a
   dictation that repeats most of the words it replaces. The computer takes notes only from typed words.
-- Clock times are those of the computer. A time in a result has no zone, and the phone shows it as it is. In another zone,
-  the row of a new reminder also has the moment on the phone's clock. The numbers of a date are of the Gregorian calendar,
-  whatever calendar the phone has.
-- The editor and a proposal ask the computer for the next three times. For a proposal the phone leaves out what it
-  watches: the computer would look at it, and the person did not turn it on yet.
+- What a routine does at a time is on the clock of the computer, whose zone is in `PersonalState.zone`. When the phone's
+  clock shows another time then, it stands behind it: "Friday 16:00 (10:00 here)" (`PersonalTimes.planned`). The time of a
+  message is the phone's own. The numbers of a date are of the Gregorian calendar, whatever calendar the phone has.
+- `PersonalPhrases` and `JobPlace` in PortatoKit have the rules for the sentences that the desktop makes too, for example
+  "When it rains" from the condition of a routine.
+- The editor and a proposal ask the computer for the next three times, and name the stored job (`jobId`). So the computer
+  does not look at what an agent wrote and nobody turned on yet.
+- A look of a monitor that found nothing moves no number of `rev`. While a page shows a monitor whose next look is over,
+  or Today counts one, the phone reads that list again once a minute (`PersonalStore.lookAgain`).
+- A message that did not go comes back to the box. When the next one is in the box already, it stays above it with Try
+  again and Discard, until it goes or the person throws it away.
+- What the person typed in the small editor stays when a notification closes it, until they save, cancel, or the job
+  changes.
 - A new time turns a job on that ended.
 - Done and Later work without a link. `TellOutbox` keeps 50 answers for a day, the newest one for each message, and "in an
   hour" counts from the press. They go with the next link or the next state of the computer, and the card shows them
@@ -217,9 +225,13 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   the file of the last export.
 - An answer that comes after a delete, a new start or a change of the search counts for nothing (`round` and `filter` in
   the stores), so it brings nothing back.
-- A card counts as read after one second on the screen, and not under a sheet or the sidebar.
-- The computer sends no notification of a message to a phone that reads the stream of the live part. So the page ends the
-  stream while Today covers the thread, and the hand feels each new message on the page.
+- A card counts as read after one second on the screen, not under a sheet or the sidebar, and not after two minutes in
+  which nobody touched the phone (`Presence`). VoiceOver and Switch Control count as somebody.
+- VoiceOver says a card that comes while the page is open. The hand feels it at the end of the thread, where no
+  notification shows.
+- The computer sends no end of an answer to a phone that reads the stream of the live part. So the page ends the stream
+  while Today covers the thread.
+- The computer can have trouble with the data of Personal. The page then says it, and Turn off still works.
 - `GET /api/personal/state` answers 404 on an older computer, and the page says to update Portato there.
 - What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines without
   words, and Delete everything, which the computer refuses to every paired device.
@@ -314,7 +326,8 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
 ```
 
 - Settings has three rows: Needs you, Finished, and Messages of Personal with their words, without them, or off. A
-  registration has `tells` only for a computer whose ping has it: an older one refuses the field.
+  registration has `tells`, also `off`, for each computer whose ping has it: without the field such a computer takes the
+  app for one from before Personal. An older computer refuses the field.
 - A message of Personal has the buttons Done and Later (in an hour), from the category `tell`. iOS starts the app for
   them without a window, and `TellOutbox.press` opens a connection of its own for at most 20 s. An answer that does not go
   waits for the next link. Several messages of a night have the category `tells` and no buttons.
@@ -329,9 +342,9 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
 - `PortatoNotify` keeps the generic words when anything fails. iOS gives it 24 MB of memory, so it links only
   `PortatoPush`.
 - While the app is on the screen, the open conversation shows nothing, a request of another one shows a banner with
-  sound, and an end goes only to the list. A reminder, a problem or a question of Personal is like a request, and its other
-  messages are like an end. Personal is open when the end of its thread is on the screen and nothing covers it; a reminder
-  then has its sound and no banner.
+  sound, and an end goes only to the list. The computer sends every message of Personal, also while the phone shows its
+  thread, and `PushNotice.showing` decides: nothing when the end of the thread of that computer is on the screen and
+  nothing covers it, else a banner with sound. A reminder, a problem or a question has its sound also there.
 - A tap opens the computer and the page, also over Settings or the pairing sheet. A finished download opens the Engine
   page. A computer that was forgotten meanwhile opens nothing.
 - The app removes a notification when its conversation is open, when the computer says that it no longer waits, when its

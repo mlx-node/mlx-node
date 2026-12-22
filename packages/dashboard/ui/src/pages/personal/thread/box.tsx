@@ -29,6 +29,7 @@ import { withDetail } from '../../../lib/personal/problem-words';
 import { useTimes } from '../../../lib/personal/times';
 import { typingBeat } from '../../../lib/personal/typing';
 import { toast } from '../../../lib/toast';
+import { oneLine } from '../../../lib/web-tools';
 import {
   type BlockAction,
   type Blocker,
@@ -48,6 +49,7 @@ import {
   readDraft,
   readFailed,
   subscribeDrafts,
+  settleFailedInScope,
   writeAttachmentsInScope,
   writeFailedInScope,
 } from '../../chat/drafts';
@@ -76,8 +78,8 @@ export function useBlocker(): Blocker | null {
   return modeBlocker(isConnected, host, 'personal', noModels);
 }
 
-/** Runs the button of a notice or of the models panel. */
-export function useBlockAction(retry?: () => void): (action: BlockAction) => void {
+/** Runs the button of a notice or of the models panel. `failed`: what the buttons of a message that did not go do. */
+export function useBlockAction(failed?: { retry: () => void; discard: () => void }): (action: BlockAction) => void {
   const navigate = useNavigate();
   const { state: host } = useChatHost();
   return ({ kind }) => {
@@ -108,12 +110,26 @@ export function useBlockAction(retry?: () => void): (action: BlockAction) => voi
         void navigate(PERSONAL_SETTINGS);
         break;
       case 'retry':
-        retry?.();
+        failed?.retry();
+        break;
+      case 'discard':
+        failed?.discard();
         break;
       default:
         break;
     }
   };
+}
+
+const NAME_CHARS = 28;
+
+/** The notice of a message that waits beside a newer one names it: the box shows other words. */
+function namedNotice(text: string, reason: string): string {
+  const words = Array.from(oneLine(text));
+  const name = words.length <= NAME_CHARS ? words.join('') : `${words.slice(0, NAME_CHARS).join('').trimEnd()}…`;
+  const { notSent, keptNotSent } = THREAD.message;
+  const rest = reason.startsWith(notSent) ? reason.slice(notSent.length).trim() : reason;
+  return [fill(keptNotSent, { words: name }), rest].filter((part) => part !== '').join(' ');
 }
 
 function phaseOf(conv: ConversationState | null, isSending: boolean): ComposerPhase {
@@ -162,6 +178,8 @@ export interface ThreadBoxProps {
   /** The session that took the last message; null before the first one. */
   liveId: string | null;
   conv: ConversationState | null;
+  /** How many entries of that session the page shows: what it has before its stream is there. */
+  drawn: number;
   /** The message that is on its way. */
   sending: Sending | null;
   boxRef: RefObject<HTMLTextAreaElement | null>;
@@ -177,6 +195,7 @@ export function ThreadBox({
   name,
   liveId,
   conv,
+  drawn,
   sending,
   boxRef,
   announce,
@@ -228,12 +247,17 @@ export function ThreadBox({
       }
     }
     if (notice === null && restored) return;
-    const again = { label: CHAT.tryAgain, kind: 'retry' } as const;
-    const base = notice ?? { tone: 'danger' as const, text: CHAT.sendErrors.other[0] };
+    const base = notice ?? { tone: 'danger' as const, text: THREAD.message.notSent };
+    const kept: StripNotice = {
+      ...base,
+      text: namedNotice(out.text, base.text),
+      action: { label: CHAT.tryAgain, kind: 'retry' },
+      secondary: { label: THREAD.message.discard, kind: 'discard' },
+    };
     const record: FailedSend = {
       text: out.text,
       files: out.files,
-      strip: restored ? base : { ...base, action: again },
+      strip: restored ? base : kept,
       restored,
     };
     failedParts.set(record, out);
@@ -245,7 +269,7 @@ export function ThreadBox({
     const next: Sending = {
       ...out,
       from: liveId,
-      base: conv?.entries.length ?? 0,
+      base: conv?.entries.length ?? drawn,
       taken: null,
       ts: Date.now(),
     };
@@ -304,7 +328,7 @@ export function ThreadBox({
       about: subject,
     };
     const scope = getDraftHostScope();
-    if (failed?.restored === true) writeFailedInScope(scope, PLACE, null);
+    if (failed?.restored === true) settleFailedInScope(scope, PLACE, failed);
     putDraft('', []);
     writeAttachmentsInScope(scope, PLACE, []);
     setSubject(null);
@@ -313,9 +337,15 @@ export function ThreadBox({
   const sendAgain = (): void => {
     const record = readFailed(PLACE);
     const out = record === null ? undefined : failedParts.get(record);
-    if (out === undefined || blocked !== undefined || phase === 'creating') return;
-    writeFailedInScope(getDraftHostScope(), PLACE, null);
+    if (record === null || out === undefined || blocked !== undefined || phase === 'creating') return;
+    settleFailedInScope(getDraftHostScope(), PLACE, record);
     void send(out);
+  };
+  const discard = (): void => {
+    if (failed === null) return;
+    settleFailedInScope(getDraftHostScope(), PLACE, failed);
+    announce(THREAD.message.discarded);
+    focusBox();
   };
 
   // The message is in the thread, or its turn ended before the agent took it: then it comes back.
@@ -351,11 +381,12 @@ export function ThreadBox({
       endStrip = { ...rest, action: action?.kind === 'retry' ? undefined : action };
     }
   }
-  const act = useBlockAction(sendAgain);
+  const act = useBlockAction({ retry: sendAgain, discard });
   const shown =
     (isBlockerSaid ? undefined : blocker?.notice) ??
-    failed?.strip ??
+    // Of the message that came back into the box first; then of one that waits beside it.
     strip ??
+    failed?.strip ??
     endStrip ??
     infoNotice(host, 'personal') ??
     undefined;
@@ -375,7 +406,7 @@ export function ThreadBox({
         if (value !== '') typingBeat();
         if (strip !== null) setStrip(null);
         files.clearNote();
-        if (failed?.restored === true) writeFailedInScope(getDraftHostScope(), PLACE, null);
+        if (failed?.restored === true) settleFailedInScope(getDraftHostScope(), PLACE, failed);
         setSeenEnd(shownEnd);
       }}
       placeholder={

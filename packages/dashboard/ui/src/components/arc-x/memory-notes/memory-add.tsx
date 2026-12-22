@@ -60,7 +60,8 @@ export function MemoryAddRow<K extends string>({
   const kind = picked ?? offered;
   const change = (next: NoteDraft<K>): void => {
     setNote(next);
-    onDraft?.(next);
+    // Words have a kind from the start: the filter can be another one when they come back.
+    onDraft?.(next.text === '' ? next : { text: next.text, kind: next.kind ?? offered ?? null });
   };
   const [saving, setSaving] = useState(false);
   const [added, setAdded] = useState('');

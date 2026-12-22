@@ -46,17 +46,11 @@ import {
   OnboardingSurvey,
 } from '../../../ui/src/components/arc-x/onboarding-survey/onboarding-survey';
 import { Panel } from '../../../ui/src/components/arc-x/panel/panel';
-import {
-  ResponseFeedback,
-  type ResponseFeedbackState,
-} from '../../../ui/src/components/arc-x/response-feedback/response-feedback';
 import { type CardSource, SourceCards } from '../../../ui/src/components/arc-x/source-cards/source-cards';
 import { type StarterPrompt, StarterPrompts } from '../../../ui/src/components/arc-x/starter-prompts/starter-prompts';
 import { UndoToast } from '../../../ui/src/components/arc-x/undo-toast/undo-toast';
 import { Button } from '../../../ui/src/components/arc/button/button';
-import { ChipGroup } from '../../../ui/src/components/arc/chip-group/chip-group';
 import { EmptyState } from '../../../ui/src/components/arc/empty-state/empty-state';
-import { StatusDot } from '../../../ui/src/components/arc/status-dot/status-dot';
 import { Textarea } from '../../../ui/src/components/arc/textarea/textarea';
 import { TimePicker } from '../../../ui/src/components/arc/time-picker/time-picker';
 import { ToggleGroup } from '../../../ui/src/components/arc/toggle-group/toggle-group';
@@ -850,74 +844,6 @@ export function AgentPlanSection(): ReactElement {
   );
 }
 
-const LESS_ONE = [{ value: 'quieter', label: 'Put these in the brief' }];
-const LESS_TWO = [...LESS_ONE, { value: 'off', label: 'Stop these' }];
-
-function FeedbackDemo({ choices, broken = false }: { choices: typeof LESS_ONE; broken?: boolean }): ReactElement {
-  const [state, setState] = useState<ResponseFeedbackState>(broken ? 'failed' : 'idle');
-  return (
-    <ResponseFeedback
-      leading={
-        <>
-          <Button size="sm" variant="ghost">
-            Done
-          </Button>
-          <Button size="sm" variant="ghost">
-            Later
-          </Button>
-        </>
-      }
-      choices={choices}
-      state={state}
-      onSend={() => {
-        setState('sending');
-        void soon().then(() => setState(broken ? 'failed' : 'done'));
-      }}
-      outcome="These come with the brief from now on."
-      doneLabel="Comes with the brief"
-      onUndo={() => setState('idle')}
-    />
-  );
-}
-
-export function ResponseFeedbackSection(): ReactElement {
-  return (
-    <div className="gallery-row" style={TOP}>
-      <Cell label="one answer" width={400}>
-        <FeedbackDemo choices={LESS_ONE} />
-      </Cell>
-      <Cell label="several answers" width={400}>
-        <FeedbackDemo choices={LESS_TWO} />
-      </Cell>
-      <Cell label="it did not arrive" width={400}>
-        <FeedbackDemo choices={LESS_ONE} broken />
-      </Cell>
-      <Cell label="answered before" width={400}>
-        <ResponseFeedback
-          choices={LESS_ONE}
-          state="done"
-          onSend={nothing}
-          outcome="These come with the brief from now on."
-          doneLabel="Comes with the brief"
-          onUndo={nothing}
-        />
-      </Cell>
-      <Cell label="narrow, long words" width={NARROW}>
-        <ResponseFeedback
-          choices={[
-            ...LESS_TWO,
-            { value: 'long', label: 'Only tell me when a price goes down by more than ten percent' },
-          ]}
-          state="idle"
-          onSend={nothing}
-          outcome="You hear of it only when a price goes down by more than ten percent."
-          doneLabel="Only when a price goes down by more than ten percent"
-        />
-      </Cell>
-    </div>
-  );
-}
-
 const icon = { size: 14, strokeWidth: 1.75, 'aria-hidden': true } as const;
 const GROUPS = [
   { id: 'remind', label: 'Remind', icon: <Bell {...icon} /> },
@@ -1207,10 +1133,7 @@ export function ActivityFeedSection(): ReactElement {
 
 // ---- Free Arc items of the forms ---------------------------------------------------------------------------------
 
-const TOPICS = ['Mail', 'Calendar', 'Files', 'Web', 'Messages'].map((label) => ({ value: label, label }));
-
 export function FormPartsSection(): ReactElement {
-  const [topics, setTopics] = useState(['Mail']);
   return (
     <div className="gallery-stage">
       <div className="gallery-row" style={TOP}>
@@ -1246,9 +1169,6 @@ export function FormPartsSection(): ReactElement {
           </ToggleGroup>
         </Cell>
       </div>
-      <Cell label="ChipGroup, the rest folds">
-        <ChipGroup label="Topics" options={TOPICS} value={topics} onValueChange={setTopics} maxVisible={3} />
-      </Cell>
       <div className="gallery-row" style={TOP}>
         <Cell label="Textarea" width={400}>
           <Textarea label="What to do" description="0 of 4,000 characters" rows={4} />
@@ -1260,16 +1180,6 @@ export function FormPartsSection(): ReactElement {
           <Textarea label="What to do" defaultValue={`${LONG_TITLE}. ${LONG_WORD}`} />
         </Cell>
       </div>
-      <Cell label="StatusDot">
-        <div className="gallery-row">
-          <StatusDot status="online" />
-          <StatusDot status="busy" />
-          <StatusDot status="away" />
-          <StatusDot status="degraded" />
-          <StatusDot status="offline" />
-          <StatusDot status="running" label="Works on GPU prices" tone="info" pulse />
-        </div>
-      </Cell>
     </div>
   );
 }

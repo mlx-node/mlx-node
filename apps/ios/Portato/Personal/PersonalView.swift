@@ -14,6 +14,9 @@ struct PersonalView: View {
   @State private var isTurningOff = false
   /// The end of the thread is on the screen.
   @State private var isAtEnd = true
+  @State private var presence = Presence()
+  @Environment(\.accessibilityVoiceOverEnabled) private var hasVoiceOver
+  @Environment(\.accessibilitySwitchControlEnabled) private var hasSwitches
 
   private enum Sheet: Identifiable {
     case tool(session: String, Int), text(String), today([TodaySheet.Place]), edit(PlanEditor.Subject), file(URL)
@@ -56,7 +59,10 @@ struct PersonalView: View {
   private var isOnTop: Bool {
     sheet == nil && navigator.covers == 0 && !navigator.isSidebarOpen && !navigator.isPairing && !navigator.isSettingsOpen
   }
-  /// The live part. A computer that sends its stream counts the messages as shown here, and under Today they are not.
+  /// A phone that listens with VoiceOver or a switch touches nothing for a long time.
+  private var isSeen: Bool { isOnTop && (presence.isHere || hasVoiceOver || hasSwitches) }
+  /// The live part. The computer sends no end of an answer to a phone that reads its stream, and under Today nobody
+  /// sees that end.
   private var followed: String? { if case .today = sheet { nil } else { thread.live?.id } }
   /// See ``Navigator/seesPersonal``.
   private var seesEnd: Bool { look == .thread && isOnTop && isAtEnd }
@@ -87,16 +93,20 @@ struct PersonalView: View {
         Button("Turn off", role: .destructive) { turnOff() }
         Button("Keep it on", role: .cancel) {}
       } message: {
-        Text(OffWords.text(store.jobs, host: session.host.name))
+        Text(
+          store.state?.problem == nil
+            ? OffWords.text(store.jobs, host: session.host.name)
+            : "Nothing of it runs now, and nothing starts when its data opens again.")
       }
       .task { await store.use(.thread) }
       .task { await store.use(.messages) }
       .task { await store.use(.jobs) }
       .task { await store.use(.changes) }
+      .task { await store.use(.settings) }
       .task(id: followed) { if followed != nil { await thread.live?.follow() } }
-      // The computer sends no notification while this phone reads the stream, so the hand feels a new message.
+      // No notification shows over the end of the thread, so the hand feels a new message there.
       .sensoryFeedback(.warning, trigger: store.state?.unread) { old, new in
-        guard let old, let new else { return false }
+        guard seesEnd, let old, let new else { return false }
         return !Set(new).isSubset(of: old)
       }
       .onChange(of: News(isLoaded: thread.isLoaded, at: store.stateAt), initial: true) {
@@ -111,7 +121,12 @@ struct PersonalView: View {
         }
       }
       .onChange(of: seesEnd) { navigator.seesPersonal = seesEnd }
-      .onChange(of: phase) { if phase == .background { thread.leave() } }
+      .onChange(of: phase) {
+        if phase == .background { thread.leave() }
+        if phase == .active { presence.sign() }
+      }
+      .onChange(of: isOnTop) { presence.sign() }
+      .onChange(of: draft.text) { presence.sign() }
       .onAppear(perform: connect)
       .onDisappear {
         (navigator.seesPersonal, navigator.opened) = (false, nil)
@@ -127,6 +142,7 @@ struct PersonalView: View {
   }
 
   private func connect() {
+    presence.sign()
     navigator.seesPersonal = seesEnd
     page.openTool = { sheet = .tool(session: $0, $1) }
     page.selectText = { sheet = .text($0) }
@@ -135,6 +151,7 @@ struct PersonalView: View {
     page.actions.edit = { sheet = .edit(.job($0)) }
     page.actions.openMessage = { sheet = .today([.message($0)]) }
     page.actions.openJob = { sheet = .today([.job($0)]) }
+    page.actions.openRun = { sheet = .today([.run($0)]) }
     #if DEBUG
       openDemo()
     #endif
@@ -161,20 +178,43 @@ struct PersonalView: View {
     }
   }
 
+  /// Nothing of it runs, but the person can still turn it off.
   private func broken(_ problem: PersonalState.Problem) -> some View {
-    let host = session.host.name
-    let text =
+    let host = session.host.name, isOn = store.state?.isOn == true, isSetUp = store.state?.isSetUp == true
+    let (title, text) =
       switch problem {
-      case .locked: "Another copy of Portato on \(host) uses it now. Quit that copy."
-      case .unreadable: "Its records on \(host) cannot be read. Open Personal there."
-      case .newer: "A newer Portato wrote its records. Update Portato on \(host)."
+      case .locked:
+        (
+          "Personal is open somewhere else",
+          "Another copy of Portato on \(host) uses it now. Close that copy, then try again."
+        )
+      case .unreadable:
+        (
+          "The data of Personal is damaged",
+          "Open Portato on \(host) itself. There you can set the damaged file aside and start with an empty Personal."
+        )
+      case .newer:
+        ("A newer Portato wrote this data", "Update Portato on \(host) to use Personal again. Nothing was changed.")
       }
-    return PersonalMessagePage(icon: "exclamationmark.triangle", title: "Personal cannot start", text: text) {}
+    return PersonalMessagePage(
+      icon: "exclamationmark.triangle", title: title, text: isSetUp && !isOn ? "\(text) Personal is off now." : text
+    ) {
+      VStack(spacing: 8) {
+        Button("Try again") { store.ask() }.buttonStyle(.portato(.secondary, wide: false))
+        if isSetUp, isOn {
+          Button("Turn off") { isTurningOff = true }.buttonStyle(.portato(.plain, wide: false))
+        }
+        NoticeRow(notice: notice)
+      }
+      .disabled(!session.link.isOnline)
+    }
   }
 
   @ViewBuilder private var conversation: some View {
     if thread.isLoaded || !thread.isEmpty || !store.rows().isEmpty || (!session.link.isOnline && store.messages != nil) {
-      PersonalThreadView(page: page, draft: draft, isOnTop: isOnTop, isAtEnd: $isAtEnd) { notSet in
+      PersonalThreadView(page: page, draft: draft, isSeen: isSeen, isAtEnd: $isAtEnd) {
+        presence.sign()
+      } setReminder: { notSet in
         sheet = .edit(.reminder(notSet.text, at: notSet.at))
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -331,7 +371,7 @@ struct PauseMenu<Name: View>: View {
         Menu {
           Button("For an hour") { pause(.hour) }
           Button("Until tomorrow") { pause(.tomorrow) }
-          Button("Until I resume it") { pause(nil) }
+          Button("Until I turn it on") { pause(nil) }
         } label: {
           label(false)
         }
@@ -376,7 +416,7 @@ struct PersonalMessagePage<Buttons: View>: View {
   }
 }
 
-/// The export of the notes and jobs as a file for the share sheet.
+/// The export of the notes and routines as a file for the share sheet.
 enum ExportFile {
   static func make(_ store: PersonalStore) async throws(RemoteError) -> URL {
     let answer = try await store.export()

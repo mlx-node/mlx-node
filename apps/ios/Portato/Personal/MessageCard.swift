@@ -9,8 +9,13 @@ struct MessageCard: View {
   var isWhole = false
 
   @Environment(\.dynamicTypeSize) private var type
+  /// The person turned its job on again from this card.
+  @State private var isOnAgain = false
   private var store: PersonalStore { actions.store }
   private var isOpen: Bool { message.state != .done }
+  /// The job that the card can still go to.
+  private var job: String? { message.isJobGone ? nil : message.jobId }
+  private var isRepeating: Bool { job != nil && (message.kind == .routine || message.kind == .monitor) }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -65,18 +70,47 @@ struct MessageCard: View {
   private var points: some View {
     VStack(alignment: .leading, spacing: 8) {
       ForEach(Array(message.points.enumerated()), id: \.offset) { index, point in
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          Text("\(index + 1)").foregroundStyle(Theme.tertiary).monospacedDigit().accessibilityHidden(true)
-          VStack(alignment: .leading, spacing: 4) {
-            Text(PlainText.words(point.text)).fixedSize(horizontal: false, vertical: true)
-            if let actBy = point.actBy {
-              Text("Until \(PersonalWords.time(actBy))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+          if let open = opens(point) {
+            Button(action: open) {
+              line(index, point) {
+                Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary)
+                  .accessibilityHidden(true)
+              }
+              .frame(minHeight: 44)
+              .contentShape(.rect)
             }
-            if let source = point.source { SourceChips(sources: [source]) }
+            .buttonStyle(.row)
+            .accessibilityHint("Shows where it comes from")
+          } else {
+            line(index, point) { EmptyView() }
           }
+          if let source = point.source { SourceChips(sources: [source]).padding(.leading, 16) }
         }
       }
     }
+  }
+
+  private func line(_ index: Int, _ point: MessagePoint, @ViewBuilder end: () -> some View) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Text("\(index + 1)").foregroundStyle(Theme.tertiary).monospacedDigit().accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 4) {
+        Text(PlainText.words(point.text)).fixedSize(horizontal: false, vertical: true)
+        if let actBy = point.actBy {
+          Text("Until \(PersonalWords.time(actBy))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+        }
+      }
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      end()
+    }
+  }
+
+  /// The run that found it says more than its routine.
+  private func opens(_ point: MessagePoint) -> (() -> Void)? {
+    if let run = point.runId { return { actions.openRun(run) } }
+    if let job = point.jobId { return { actions.openJob(job) } }
+    return nil
   }
 
   // MARK: Report
@@ -114,10 +148,17 @@ struct MessageCard: View {
         Label("Comes back \(PersonalWords.time(until))", systemImage: "clock")
           .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }
+      if isOnAgain { settled("It is on again") }
       buttons
     } else {
-      Label("Done", systemImage: "checkmark").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+      settled(store.quieted.contains(message.id) ? "Comes \(less)" : "Done")
     }
+  }
+
+  private var less: String { PersonalWords.less(isBriefOff: store.isBriefOff) }
+
+  private func settled(_ text: String) -> some View {
+    Label(text, systemImage: "checkmark").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
   }
 
   private var buttons: some View {
@@ -135,23 +176,28 @@ struct MessageCard: View {
       }
       .menuStyle(.button)
       .buttonStyle(.portato(.secondary, wide: false))
-      if message.jobId != nil { more }
+      if isRepeating, message.hasEndedJob, let job {
+        AsyncButton("Turn on again") { isOnAgain = await actions.turnOn(job, "It is on again") }
+          .buttonStyle(.portato(.secondary, wide: false))
+          .disabled(!actions.session.link.isOnline)
+      }
+      if job != nil { more }
     }
   }
 
   private var more: some View {
     Menu {
-      if let job = message.jobId {
+      if let job {
         Button("Open its \(PersonalWords.name(store.job(job)?.kind ?? .routine).lowercased())", systemImage: "arrow.forward") {
           actions.openJob(job)
         }
       }
-      if message.kind == .routine || message.kind == .monitor {
+      if isRepeating, !message.hasEndedJob {
         Button {
           answer(.quieter)
         } label: {
           Label("Less of this", systemImage: "speaker.slash")
-          Text("Its news comes in the brief from now on")
+          Text("Comes \(less)")
         }
       }
     } label: {

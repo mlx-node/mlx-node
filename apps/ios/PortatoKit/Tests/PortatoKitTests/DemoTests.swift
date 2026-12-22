@@ -330,6 +330,8 @@ import Testing
     #expect(store.message("m_4")?.state == .later && store.message("m_4")?.laterUntil != nil)
     // A state from before the answer can still be on its way.
     try await eventually("the state") { @MainActor in !store.isUnread("m_4") && store.needs == 0 }
+    let run = try #require(store.message("m_3")?.points.compactMap(\.runId).first)
+    #expect(try await store.open(run: run).output?.message.isEmpty == false)
     let change = try #require(try await store.delete(note: "n_1"))
     #expect(store.notes?.contains { $0.id == "n_1" } == false)
     try await store.undo(change: change)

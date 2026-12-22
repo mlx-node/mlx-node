@@ -8,7 +8,7 @@ import { thoughtDuration } from '../lib/chat-turns';
 import { formatClock, formatDuration } from '../lib/format';
 import { gmailCallOf } from '../lib/gmail-tools';
 import { rowWords } from '../lib/helper-words';
-import type { LinkRule } from '../lib/link-rule';
+import { type LinkRule, visibleText as withoutBidi } from '../lib/link-rule';
 import { type LoginLine, type LoginThread, loginThread } from '../lib/login-tools';
 import { parseModelDisplay } from '../lib/model-display';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
@@ -543,7 +543,7 @@ function GroupBody(props: BodyProps): ReactElement {
               </div>
             ) : props.promptLabel !== undefined ? (
               // A prompt that the app wrote is lines, not Markdown.
-              <p className="m-0 whitespace-pre-wrap">{visibleText(entry.text)}</p>
+              <p className="m-0 whitespace-pre-wrap">{withoutBidi(entry.text)}</p>
             ) : (
               <ChatMarkdown text={entry.text} links={links} />
             )}

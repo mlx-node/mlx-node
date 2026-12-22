@@ -33,6 +33,7 @@ import { storedOutput } from '../../src/personal/output.js';
 import { firstTime, nextTimes, planProblem, planWords, timeAfter } from '../../src/personal/plan.js';
 import type { JobRow, MessageRow, PersonalApi, PersonalStore, Rev, ThreadPrompt } from '../../src/personal/ports.js';
 import { NO_JOB, NO_RUN } from '../../src/personal/service/jobs.js';
+import { jobNeeds, messageNeed, needsUser } from '../../src/personal/service/today.js';
 import { defaultPersonalSettings } from '../../src/personal/settings.js';
 import { openPersonalStore } from '../../src/personal/store/open.js';
 import type {
@@ -328,32 +329,12 @@ export class FakePersonal implements PersonalApi {
   }
 
   private needs(): NeedItem[] {
-    const items: NeedItem[] = [];
-    for (const job of this.store.jobs()) {
-      const row = { title: job.title, at: job.updatedAt, jobId: job.id, messageId: null };
-      if (job.state === 'draft') {
-        items.push({ ...row, id: `draft:${job.id}`, kind: 'draft', detail: `Turn on this ${job.kind}?` });
-      } else if (job.proposal !== null) {
-        items.push({ ...row, id: `change:${job.id}`, kind: 'change', detail: 'Change this job?' });
-      } else if (job.state === 'paused' && job.problem !== null) {
-        items.push({ ...row, id: `problem:${job.id}`, kind: 'problem', detail: job.problem });
-      }
-    }
-    for (const item of this.store.messages({ limit: 200, open: true })) {
-      const isDue = item.actBy !== null && item.actBy > Date.now();
-      if (item.question === null && !isDue && item.kind !== 'reminder') continue;
-      items.push({
-        id: `message:${item.id}`,
-        kind: 'message',
-        title: item.title,
-        detail: item.question ?? item.text,
-        at: item.at,
-        jobId: item.jobId,
-        messageId: item.id,
-        asks: item.question !== null,
-      });
-    }
-    return items.sort((a, b) => b.at - a.at);
+    const now = Date.now();
+    const jobs = this.store
+      .jobs({ states: ['draft', 'on', 'paused'] })
+      .flatMap((job) => jobNeeds(job, planWords(job.plan, now, this.zone())));
+    const messages = this.store.messages({ limit: 200, open: true }).filter((message) => needsUser(message, now));
+    return [...jobs, ...messages.map(messageNeed)].sort((a, b) => b.at - a.at);
   }
 
   /** `all`: with the messages that the user put off. They are not the next thing that the agent does. */
@@ -369,7 +350,7 @@ export class FakePersonal implements PersonalApi {
     if (this.saved.brief.on) {
       const today = momentAt(dateIn(now, zone), this.saved.brief.time, zone);
       const at = today > now ? today : momentAt(addDays(dateIn(now, zone), 1), this.saved.brief.time, zone);
-      items.push({ jobId: null, kind: 'brief', title: 'Morning brief', at });
+      items.push({ jobId: null, kind: 'brief', title: 'Brief', at });
     }
     for (const { id, jobId, kind, title, laterUntil } of all ? this.store.messages({ limit: 200, later: true }) : []) {
       const shown = kind === 'problem' || kind === 'hello' ? 'reminder' : kind;

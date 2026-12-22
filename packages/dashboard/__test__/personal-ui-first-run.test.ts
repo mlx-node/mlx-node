@@ -187,6 +187,7 @@ describe('a store that does not open', () => {
       'POST /personal/power': { state: personalState({ problem, on: false }) },
     });
     await waitFor(() => button(PERSONAL.store.turnOff) !== undefined);
+    expect(shows(PERSONAL.store.isOff)).toBe(false);
     expect(byRole(document.body, 'link', PERSONAL.store.settings)!.getAttribute('href')).toBe(
       '/settings?section=personal',
     );
@@ -196,7 +197,11 @@ describe('a store that does not open', () => {
     await press(byRole(dialog, 'button', SETTINGS_PERSONAL.turnOff.confirm)!);
     await waitFor(() => posts('power').length === 1);
     expect(posts('power')).toEqual([{ on: false }]);
-    await waitFor(() => byRole(document.body, 'dialog') === null && button(PERSONAL.store.turnOff) === undefined, 3_000);
+    await waitFor(
+      () => byRole(document.body, 'dialog') === null && button(PERSONAL.store.turnOff) === undefined,
+      3_000,
+    );
+    expect(shows(PERSONAL.store.isOff)).toBe(true);
     expect(button(PERSONAL.store.unreadable.aside)).toBeDefined();
   });
 

@@ -330,7 +330,7 @@ export function jobStore(db: Database): JobStore {
     },
 
     looksOf(jobId, day) {
-      // Each run of a monitor began with a look of its own: one that saw a change, that failed, or that the user asked for.
+      // Each run of a monitor began with its own look: one that saw a change, that failed or that the user asked for.
       return db.one<{ count: number }>(
         `SELECT (SELECT coalesce(sum(count), 0) FROM looks WHERE job = ?1 AND day = ?2)
           + (SELECT count(*) FROM runs WHERE job = ?1 AND day = ?2) AS count`,

@@ -62,6 +62,8 @@ export const PERSONAL = {
     /** What works also then. */
     turnOff: 'Turn off',
     settings: 'Personal settings',
+    /** Behind the description. */
+    isOff: 'Personal is off now.',
     locked: {
       title: 'Personal is open somewhere else',
       description: 'Another copy of Portato on this computer uses it now. Close that copy, then try again.',

@@ -399,6 +399,16 @@ describe('MemoryAddRow', () => {
     expect(onAdd).toHaveBeenCalledExactlyOnceWith({ text: 'Knows Tom', kind: 'person' });
   });
 
+  it('hands over the kind of the filter with the words that were typed under it', () => {
+    const onDraft = vi.fn<(draft: NoteDraft<Kind>) => void>();
+    const onAdd = (): Promise<string> => Promise.resolve('new');
+    const page = mount(
+      createElement(MemoryAddRow<Kind>, { kinds: MEMORY_KINDS, defaultKind: 'person', onAdd, onDraft }),
+    );
+    type(byLabel(page, 'Add a note') as HTMLInputElement, 'Knows T');
+    expect(onDraft).toHaveBeenLastCalledWith({ text: 'Knows T', kind: 'person' });
+  });
+
   it('hands over what is typed, starts with it again, and is empty after Add', async () => {
     const onDraft = vi.fn<(draft: NoteDraft<Kind>) => void>();
     const props = { kinds: MEMORY_KINDS, onAdd: () => Promise.resolve('new'), onDraft };

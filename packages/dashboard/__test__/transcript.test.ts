@@ -685,6 +685,28 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(toggle.textContent).toContain('1.30 s');
   });
 
+  it('shows a prompt that the app wrote as the lines it is, not as Markdown', () => {
+    const text = '# Now\n<now>\n- 08:14\n</now>\n\n**Do** what it says.';
+    const draw = (promptLabel?: string): HTMLElement =>
+      mount(
+        createElement(
+          MemoryRouter,
+          null,
+          createElement(TranscriptStream, {
+            sessionId: 'run-1',
+            entries: [{ kind: 'user', ts: T0, text, promptIndex: null }],
+            live: false,
+            model: 'qwen3.8-27b',
+            folder: null,
+            promptLabel,
+          }),
+        ),
+      );
+    const prompt = draw('Prompt').querySelector('[data-role="user"]')!;
+    expect(prompt.querySelector('h1, ul, strong')).toBeNull();
+    expect([...prompt.querySelectorAll('p')].map((node) => node.textContent)).toContain(text);
+  });
+
   it('formats a monitor tool row with the radar icon, not the generic wrench', () => {
     const container = mount(
       createElement(

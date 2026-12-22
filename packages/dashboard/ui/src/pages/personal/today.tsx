@@ -239,7 +239,7 @@ export function Today({
                           <time className={styles.time} dateTime={new Date(item.at).toISOString()}>
                             {shortMoment(item.at, times)}
                           </time>
-                          <span className={styles.line}>{item.title}</span>
+                          <span className={styles.lines}>{item.title}</span>
                         </button>
                       </li>
                     ))}

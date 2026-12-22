@@ -6,7 +6,7 @@ import Observation
 @MainActor @Observable
 public final class PersonalStore {
   /// What a page can show. A list is loaded again only while a page uses it and its number in the state moved.
-  public enum List: Sendable, Hashable, CaseIterable { case thread, today, messages, jobs, notes, changes }
+  public enum List: Sendable, Hashable, CaseIterable { case thread, today, messages, jobs, notes, changes, settings }
 
   public enum Problem: Sendable, Equatable {
     /// The host has no Personal.
@@ -36,6 +36,14 @@ public final class PersonalStore {
   public private(set) var filter = NoteFilter()
   /// By their number.
   public private(set) var changes: [Int: NoteChange] = [:]
+  /// What is for the brief comes as a message without a notification then.
+  public private(set) var isBriefOff = false
+  /// What came with the last list of the messages while a page had them open, oldest first. VoiceOver says it.
+  public private(set) var arrived: [PersonalMessage] = []
+  /// The time of the newest message that such a page has. Nil: the next list is its first.
+  @ObservationIgnored private var newestAt: Date?
+  /// The messages that made their job quieter on this phone.
+  public private(set) var quieted: Set<String> = []
   /// Newest first: the ids of ``messages``.
   private var newest: [String]?
   public private(set) var hasMoreMessages = false
@@ -46,6 +54,21 @@ public final class PersonalStore {
   public let thread = PersonalThread()
   /// What the next message is about.
   public var subject: PersonalSubject?
+
+  /// A message that did not go while the person already wrote the next one.
+  public struct Unsent: Identifiable {
+    public let id = UUID()
+    public let draft: Draft.Sent
+    public let about: PersonalSubject?
+  }
+  /// Oldest first. Each one stays until it goes or the person throws it away.
+  public private(set) var unsent: [Unsent] = []
+  private struct KeptEdit {
+    var edit: PlanEdit
+    var version: Date?
+  }
+  /// What the person typed in the small editor of a job, by its id, while a notification took them to another page.
+  @ObservationIgnored private var edits: [String: KeptEdit] = [:]
 
   private struct Load {
     var users = 0
@@ -177,7 +200,8 @@ public final class PersonalStore {
     round += 1
     (today, jobs, notes, noteCount, hasMoreNotes, listed) = (nil, nil, nil, 0, false, nil)
     (newest, hasMoreMessages, known, changes, failures) = (nil, false, [:], [:], [:])
-    (subject, read, todayAt) = (nil, [], nil)
+    (subject, read, todayAt, isBriefOff, quieted, unsent, edits) = (nil, [], nil, false, [], [], [:])
+    (arrived, newestAt) = ([], nil)
     thread.clear()
     raw = raw.filter { $0.key == "state" }
     loads = loads.mapValues { Load(users: $0.users) }
@@ -216,6 +240,7 @@ public final class PersonalStore {
 
   /// Keeps a list current until the calling task ends.
   public func use(_ list: List) async {
+    if list == .messages, loads[list, default: Load()].users == 0, loads[list]?.seen != numbers(list) { newestAt = nil }
     loads[list, default: Load()].users += 1
     defer { loads[list, default: Load(users: 1)].users -= 1 }
     if failures[list] != nil { loads[list]?.seen = nil }
@@ -232,6 +257,7 @@ public final class PersonalStore {
     case .messages: [rev.messages]
     case .jobs: [rev.jobs]
     case .notes, .changes: [rev.notes]
+    case .settings: [rev.settings]
     case .today: [rev.messages, rev.jobs, rev.notes, rev.settings]
     }
   }
@@ -298,6 +324,35 @@ public final class PersonalStore {
     case .changes:
       let answer = try await call("GET", "/api/personal/changes")
       for change in answer.changes.array.compactMap(NoteChange.init) { changes[change.id] = change }
+    case .settings: showSettings(try await call("GET", "/api/personal/settings").settings.brief.on)
+    }
+  }
+
+  /// The phone keeps only this one of the settings.
+  private func showSettings(_ isBriefOn: JSON) {
+    raw["brief"] = isBriefOn
+    if isBriefOff != (isBriefOn.bool == false) { isBriefOff.toggle() }
+  }
+
+  /// The times of Personal in words.
+  public func times(at now: Date = .now) -> PersonalTimes { PersonalTimes(zone: state?.zone, now: now) }
+
+  /// A look that found nothing moves no number. So `list` is read again while the calling task runs, at most once in
+  /// each `pause`.
+  public func lookAgain(_ list: List, each pause: Duration = .seconds(60)) async {
+    while !Task.isCancelled {
+      try? await Task.sleep(for: pause)
+      if !Task.isCancelled, isOutOfDate(list), loads[list]?.isRunning != true { reload(list) }
+    }
+  }
+
+  /// A monitor looked since the list came, or it can have looked.
+  private func isOutOfDate(_ list: List) -> Bool {
+    switch list {
+    case .jobs:
+      jobs?.contains { $0.kind == .monitor && $0.state == .on && $0.nextAt.map { $0 <= now() } == true } == true
+    case .today: today.map { $0.watching > 0 } == true
+    default: false
     }
   }
 
@@ -344,6 +399,8 @@ public final class PersonalStore {
     }
     raw["messages"] = answer
     showMessages(list, hasMore: answer.hasMore.bool ?? false)
+    if let last = newestAt, case let new = list.filter({ $0.at > last }), !new.isEmpty { arrived = new.reversed() }
+    newestAt = max(newestAt ?? .distantPast, list.first?.at ?? .distantPast)
   }
 
   private func showMessages(_ list: [PersonalMessage], hasMore: Bool) {
@@ -418,6 +475,7 @@ public final class PersonalStore {
     do throws(RemoteError) {
       let result = try await call("POST", "/api/personal/messages/\(id)/answer", answer.json)
       if let message = PersonalMessage(result.message) { keep([message]) }
+      if answer == .quieter { quieted.insert(id) }
       return .sent
     } catch {
       switch error {
@@ -453,7 +511,6 @@ public final class PersonalStore {
     }
   }
 
-  /// Done for all.
   public func finish(_ ids: [String]) async throws(RemoteError) {
     _ = try await call("POST", "/api/personal/messages/done", ["ids": .array(ids.map(JSON.string))])
     for id in ids { show(.done, on: id) }
@@ -520,6 +577,19 @@ public final class PersonalStore {
     if let about, about.kind == .message { show(.done, on: about.id) }
   }
 
+  /// Keeps a message that did not go beside the one in the message box.
+  public func keep(unsent draft: Draft.Sent, about: PersonalSubject?) {
+    unsent.append(Unsent(draft: draft, about: about))
+  }
+
+  public func discard(unsent id: Unsent.ID) { unsent.removeAll { $0.id == id } }
+
+  /// Sends a kept message again.
+  public func send(unsent item: Unsent) async throws(RemoteError) {
+    try await send(item.draft.text, attachments: item.draft.attachments, pasted: item.draft.pasted, about: item.about)
+    discard(unsent: item.id)
+  }
+
   /// Sends a message of the thread once more, as this phone sent it when it was the last one from here.
   public func send(again text: String) async throws(RemoteError) {
     guard let sent = lastSent, sent.text == text else { return try await send(text, pasted: nil) }
@@ -560,6 +630,16 @@ public final class PersonalStore {
     var body: [String: JSON] = ["state": .string(state.rawValue)]
     if let until { body["until"] = until.json }
     try take(job: try await call("POST", "/api/personal/jobs/\(id)/state", .object(body)).job)
+    if state == .on { editMessages(of: id) { $0.hasEndedJob = false } }
+  }
+
+  /// What an action did to a job, on its messages, before the computer says so.
+  private func editMessages(of job: String, _ edit: (inout PersonalMessage) -> Void) {
+    for (id, message) in known where message.jobId == job {
+      var next = message
+      edit(&next)
+      if next != message { known[id] = next }
+    }
   }
 
   /// Changes the title and the plan. What stays the same is not sent. A new time turns a job on that ended: the computer
@@ -576,25 +656,29 @@ public final class PersonalStore {
   /// Undo of Less of this: the job tells with messages again.
   public func tellAgain(_ jobId: String) async throws(RemoteError) {
     try take(job: try await call("PATCH", "/api/personal/jobs/\(jobId)", ["delivery": "message"]).job)
+    quieted = quieted.filter { known[$0]?.jobId != jobId }
   }
 
   public func add(_ input: JobInput) async throws(RemoteError) {
     try take(job: try await call("POST", "/api/personal/jobs", input.json).job)
   }
 
-  public func preview(_ input: JobInput) async throws(RemoteError) -> JobPreview {
-    JobPreview(try await call("POST", "/api/personal/jobs/preview", input.json))
+  /// The next times of a plan. `job`: the stored job that asks. The computer looks at a target in a question, and one
+  /// that the agent wrote may get nothing before the person turned the job on. By its id the computer knows this.
+  public func preview(_ input: JobInput, of job: String? = nil) async throws(RemoteError) -> JobPreview {
+    var body = input.json.object ?? [:]
+    if let job { body["jobId"] = .string(job) }
+    return JobPreview(try await call("POST", "/api/personal/jobs/preview", .object(body)))
   }
 
-  /// The next times of a job that the agent wrote. The computer looks at the target in a question, and this one may get
-  /// nothing before the person turned the job on. So the target stays out, and what the computer says about it too.
-  public func times(of proposal: JobInput) async throws(RemoteError) -> JobPreview {
-    guard proposal.target != nil else { return try await preview(proposal) }
-    var input = proposal
-    input.target = nil
-    var answer = try await preview(input)
-    answer.problem = nil
-    return answer
+  /// What the person typed in the editor of `job` and did not save. Nil when the job changed since then.
+  public func keptEdit(of job: String, version: Date?) -> PlanEdit? {
+    edits[job].flatMap { $0.version == version ? $0.edit : nil }
+  }
+
+  /// Nil: the person saved it or cancelled.
+  public func keep(_ edit: PlanEdit?, of job: String, version: Date?) {
+    edits[job] = edit.map { KeptEdit(edit: $0, version: version) }
   }
 
   /// A job with its last runs, newest first. One that ended long ago is in no list.
@@ -609,6 +693,12 @@ public final class PersonalStore {
     _ = try await call("POST", "/api/personal/jobs/\(jobId)/run")
   }
 
+  /// What a run did and wrote.
+  public func open(run id: String) async throws(RemoteError) -> RunDetail {
+    guard let detail = RunDetail(try await call("GET", "/api/personal/runs/\(id)")) else { throw .unknownOutcome }
+    return detail
+  }
+
   public func stop(run id: String) async throws(RemoteError) {
     _ = try await call("POST", "/api/personal/runs/\(id)/stop")
   }
@@ -621,10 +711,12 @@ public final class PersonalStore {
       guard case .refused(_, _, _, 404) = error else { throw error }
     }
     jobs?.removeAll { $0.id == id }
+    editMessages(of: id) { $0.isJobGone = true }
   }
 
   public func restore(job id: String) async throws(RemoteError) {
     try take(job: try await call("POST", "/api/personal/jobs/\(id)/restore").job)
+    editMessages(of: id) { $0.isJobGone = false }
   }
 
   // MARK: Notes
@@ -772,6 +864,7 @@ public final class PersonalStore {
     heardAt = saved.at.date
     if let today = raw["today"] { showToday(today) }
     if let jobs = raw["jobs"] { showJobs(jobs) }
+    if let isBriefOn = raw["brief"] { showSettings(isBriefOn) }
     if let notes = raw["notes"] {
       showNotes(notes)
       savedNotes = self.state?.rev.notes

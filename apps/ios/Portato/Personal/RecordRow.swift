@@ -27,11 +27,15 @@ struct RecordRow: View {
     var detail = ""
     /// The change that Undo takes back.
     var change: Int?
+    /// The proposal that the person can still turn on.
+    var refused: PersonalJob?
     var job: String?
   }
 
   @ViewBuilder private func line(_ line: Line) -> some View {
-    if line.change == nil, let job = line.job, store.job(job) != nil {
+    if let job = line.refused {
+      row(line) { turnOn(job) }
+    } else if line.change == nil, let job = line.job, store.job(job) != nil {
       Button { actions.openJob(job) } label: {
         row(line) {
           Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary).accessibilityHidden(true)
@@ -51,6 +55,18 @@ struct RecordRow: View {
         }
       }
     }
+  }
+
+  private func turnOn(_ job: PersonalJob) -> some View {
+    AsyncButton {
+      await actions.turnOn(job.id, "It is on")
+    } label: {
+      Text("Turn on").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+    }
+    .padding(.vertical, -8)
+    .buttonStyle(.row)
+    .disabled(!actions.session.link.isOnline)
+    .accessibilityLabel("Turn on \(PlainText.wordsLine(job.title))")
   }
 
   private func row(_ line: Line, @ViewBuilder end: () -> some View) -> some View {
@@ -78,12 +94,14 @@ struct RecordRow: View {
     let icon = call.tool == .draftMonitor ? "eye" : call.tool == .startTask ? "bolt" : "repeat"
     let text: String
     switch job?.state {
-    case nil: text = store.jobs == nil ? "Proposed" : "Not turned on"
-    case .on, .paused: text = job?.proposal == nil ? "On" : "Proposed"
-    case .draft: text = "Proposed"
-    case .ended: text = "Ended"
+    case nil: text = store.jobs == nil ? "Proposed" : "It has ended"
+    // A newer card of it has the buttons.
+    case .draft: text = "Changed below"
+    case .on: text = job?.proposal == nil ? "It is on" : "Changed below"
+    case .paused: text = job?.proposal == nil ? "It is paused" : "Changed below"
+    case .ended: text = job?.wasNeverOn == true ? "Not turned on" : "It has ended"
     }
-    return Line(icon: icon, text: text, detail: title, job: job?.id)
+    return Line(icon: icon, text: text, detail: title, refused: job?.wasNeverOn == true ? job : nil, job: job?.id)
   }
 
   private func words(_ head: PersonalHead) -> Line? {
@@ -93,15 +111,15 @@ struct RecordRow: View {
     case .known: return Line(icon: "note.text", text: "The note was there already", detail: title)
     case .forgotten(_, let change): return note("Forgot a note", change)
     case .reminder(let job, let at):
-      return Line(icon: "bell", text: "Reminder set for \(time(at, of: job))", detail: title, job: job)
+      return Line(icon: "bell", text: "Reminder set for \(time(at))", detail: title, job: job)
     case .task(let job, let at):
       return Line(
-        icon: "bolt", text: at.map { "Task set for \(time($0, of: job))" } ?? "Started a task", detail: title, job: job)
+        icon: "bolt", text: at.map { "Task set for \(time($0))" } ?? "Started a task", detail: title, job: job)
     case .changed(let job):
       let isMonitor = call.tool == .draftMonitor
       return Line(
         icon: isMonitor ? "eye" : "repeat", text: isMonitor ? "Changed a monitor" : "Changed a routine",
-        detail: self.title(job), job: job)
+        detail: call.changed.map(PlainText.wordsLine) ?? self.title(job), job: job)
     case .jobSet(let job, let state, let until): return Line(
       icon: "switch.2", text: set(state, until), detail: self.title(job), job: job)
     case .draft, .refused: return nil
@@ -113,8 +131,7 @@ struct RecordRow: View {
     let words = PlainText.words(known?.text ?? call.title)
     return Line(
       icon: "note.text", text: known?.isUndone == true ? "\(text), and took it back" : text, detail: words,
-      // Changes older than 30 days have no Undo any more.
-      change: known.map(\.isUndone) == false ? change : nil)
+      change: known?.canUndo == true ? change : nil)
   }
 
   private func title(_ job: String) -> String {
@@ -133,14 +150,5 @@ struct RecordRow: View {
     }
   }
 
-  private func time(_ time: LocalTime) -> String { time.date().map { PersonalWords.time($0) } ?? "" }
-
-  /// The computer writes its own clock. The cards have the moment as this phone counts it, so in another zone the row
-  /// says both. A job that changed since then says nothing about the zone.
-  private func time(_ time: LocalTime, of id: String) -> String {
-    guard let there = time.date(), let job = store.job(id), case .once(let here) = job.input.plan,
-      job.updatedAt.timeIntervalSince(job.createdAt) < 5, abs(here.timeIntervalSince(there)) >= 60
-    else { return self.time(time) }
-    return "\(PersonalWords.time(here)). On \(actions.session.host.name) that is \(PersonalWords.time(there))"
-  }
+  private func time(_ time: LocalTime) -> String { store.times().planned(time) }
 }

@@ -40,6 +40,13 @@ async function dataOfRun(test: TestService): Promise<string> {
   return askPersonal(agent.endpoint, { key, tool: 'job_data', args: {} });
 }
 
+it('says in its first card what it does with notes', async () => {
+  const hello = async (learn: boolean): Promise<string> =>
+    (await testService({ start: { learn } })).service.messages({}).messages[0]!.text;
+  expect(await hello(true)).toContain('keep notes of what you tell me');
+  expect(await hello(false)).toContain('keep the notes you ask me for');
+});
+
 describe('a day with Personal', () => {
   it('remembers, reminds, watches, works through a restart, goes off and on, and forgets everything', async () => {
     const test = await testService({
@@ -443,6 +450,22 @@ describe('the state', () => {
     const { jobs } = service.state().rev;
     await test.at(at(0, 0, 1));
     expect(service.job(id).job.when).toBe('Today at 17:00');
+    expect(service.state().rev.jobs).toBe(jobs + 1);
+  });
+
+  it('moves the jobs when the zone changes: a single time has another hour there', async () => {
+    const test = await testService();
+    const { service } = test;
+    const { id } = await service.addJob(reminder('Tea', at(17)));
+    let { jobs } = service.state().rev;
+    service.setSettings({ timeZone: 'America/New_York' });
+    expect(service.job(id).job.when).toBe('Today at 11:00');
+    expect(service.state().rev.jobs).toBe(jobs + 1);
+    service.setSettings({ timeZone: null });
+    ({ jobs } = service.state().rev);
+    test.world.zone = 'Asia/Tokyo';
+    await test.after(MINUTE);
+    expect(service.job(id).job.when).toBe('Tomorrow at 01:00');
     expect(service.state().rev.jobs).toBe(jobs + 1);
   });
 });

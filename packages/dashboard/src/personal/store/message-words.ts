@@ -67,5 +67,7 @@ export class MessageWords {
 
 function allText(row: TextData): string {
   const points = parsed<MessagePoint[]>(row.points).map((point) => point.text);
-  return [row.title, row.text, ...points, row.question, row.report].filter((part) => part !== null).join('\n');
+  return [row.title, row.text, ...points, row.question, row.report]
+    .filter((part) => part !== null && part !== '')
+    .join(' · ');
 }

@@ -1,7 +1,9 @@
 import { type RefObject, useEffect } from 'react';
 
-/** The soft edges of the status line and of the message box, and the ring around what has the focus. */
-const GAP = 20;
+/** The soft edge of the status line, and the ring around what has the focus. */
+const TOP_GAP = 20;
+/** "Jump to latest" stands above the message box. */
+const BOTTOM_GAP = 48;
 
 /**
  * Tab goes to things that stand under the status line or under the message box, and the browser counts them as in view:
@@ -26,8 +28,8 @@ export function useFocusRoom(
         const lower = bottom.current;
         if (upper === null || lower === null || document.activeElement !== target) return;
         const box = target.getBoundingClientRect();
-        const above = box.top - GAP - upper.getBoundingClientRect().bottom;
-        const below = box.bottom + GAP - lower.getBoundingClientRect().top;
+        const above = box.top - TOP_GAP - upper.getBoundingClientRect().bottom;
+        const below = box.bottom + BOTTOM_GAP - lower.getBoundingClientRect().top;
         if (above < 0) root.scrollTop += above;
         else if (below > 0) root.scrollTop += Math.min(below, above);
       });

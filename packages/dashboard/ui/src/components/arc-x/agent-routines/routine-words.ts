@@ -198,7 +198,8 @@ const STARTS = new Set(
     'you your'
   ).split(' '),
 );
-const JOINS = new Set(['when', 'if', 'until']);
+const JOINS = new Set(['when', 'whenever', 'if', 'until']);
+const SOON = 'as soon as ';
 
 /** The first word in small letters, up to a space or an apostrophe: "It's sold out" begins with "it". */
 function firstWord(text: string): string {
@@ -209,6 +210,7 @@ function firstWord(text: string): string {
 
 /** A condition without the word that joins it: "Only if it rains" gives "it rains". */
 function withoutJoin(text: string): string {
+  if (text.toLowerCase().startsWith(SOON)) return text.slice(SOON.length).trim();
   const word = firstWord(text);
   const rest = text.slice(word.length).trim();
   if (rest === '') return text;

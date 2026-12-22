@@ -12,10 +12,12 @@ import type { ApiCall } from '../src/runtime.js';
 import { ROUTINES } from '../ui/src/components/arc-x/agent-routines/agent-routines.js';
 import { emptyRoutineDraft, ROUTINE_FORM as FORM } from '../ui/src/components/arc-x/agent-routines/routine-form.js';
 import { planFacts } from '../ui/src/components/personal/plan-facts.js';
+import { bumpConnectionGeneration } from '../ui/src/lib/connection.js';
 import { PERSONAL } from '../ui/src/lib/personal/personal-strings.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
 import { movedPlan, wallOf } from '../ui/src/lib/personal/wall-time.js';
 import { toast } from '../ui/src/lib/toast.js';
+import { setDraftHostScope } from '../ui/src/pages/chat/drafts.js';
 import { changeOf } from '../ui/src/pages/personal/routines/job-form.js';
 import { changesOf } from '../ui/src/pages/personal/routines/job-notice.js';
 import { ROUTINES_PAGE as WORDS } from '../ui/src/pages/personal/routines/routines-strings.js';
@@ -195,6 +197,19 @@ describe('the preview of a form', () => {
     await waitFor(() => seen.now?.isFailed === true, 2_000);
     expect(seen.now?.problem).toBeNull();
   });
+
+  it('asks again on a new connection when the last one gave no answer', async () => {
+    const next = [Date.now() + HOUR];
+    serve({ 'POST /personal/jobs/preview': sequence(STUB_FAILURE, { when: '', next, problem: null }) });
+    mount(createElement(Probe, { of: input({}) }));
+    await waitFor(() => seen.now?.isFailed === true);
+    act(() => bumpConnectionGeneration());
+    await waitFor(() => seen.now?.isFailed === false, 2_000);
+    expect(seen.now?.next).toEqual(next);
+    act(() => bumpConnectionGeneration());
+    await pause(600);
+    expect(asked()).toHaveLength(2);
+  });
 });
 
 describe('a template', () => {
@@ -265,6 +280,27 @@ describe('a new job', () => {
     await press(control('button', FORM.cancel));
     await waitFor(() => byLabel(document.body, FORM.title) === null);
     expect(document.activeElement).toBe(control('button', WORDS.new));
+  });
+
+  it('is not there any more after a reset, and waits while the window works with another computer', async () => {
+    const isOpen = (): boolean => byLabel(document.body, FORM.title) !== null;
+    await open('/personal/routines', { '/personal/jobs': { jobs: [personalJob()] } });
+    await choose(WORDS.new, WORDS.templates.page.label);
+    type(FORM.title, 'Tickets');
+    act(() => setDraftHostScope('remote:studio-1'));
+    await waitFor(() => !isOpen());
+    act(() => setDraftHostScope('local'));
+    await waitFor(isOpen);
+    expect((byLabel(document.body, FORM.title) as HTMLInputElement).value).toBe('Tickets');
+
+    await act(() => router.navigate('/personal/activity'));
+    await waitFor(() => !isOpen());
+    act(() => forgetShown());
+    await act(() => router.navigate('/personal/routines'));
+    await waitFor(() => rowOf('j_1') !== null);
+    expect(isOpen()).toBe(false);
+    await choose(WORDS.new, WORDS.templates.page.label);
+    expect((byLabel(document.body, FORM.title) as HTMLInputElement).value).toBe('');
   });
 
   it('asks for the topic that a template leaves open', async () => {

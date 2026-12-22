@@ -2,17 +2,21 @@
 
 /** The Memory page: delete with Undo and the words that are left, search, a link to one note, what was learned. */
 
-import { act, createElement } from 'react';
+import { act, createElement, type ReactElement } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
+import { headLine } from '../src/chat/personal/result-text.js';
 import type { NoteChange, PersonalNote, ThreadPartBody } from '../src/personal/types.js';
 import type { ApiCall } from '../src/runtime.js';
 import { MEMORY } from '../ui/src/components/arc-x/memory-notes/memory-words.js';
+import { PersonalRow } from '../ui/src/components/personal/personal-row.js';
+import { THREAD } from '../ui/src/components/personal/thread-strings.js';
 import { fill } from '../ui/src/lib/chat-strings.js';
 import { dayWords } from '../ui/src/lib/personal/moment-words.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
+import { personalCallOf } from '../ui/src/lib/personal/tools.js';
 import { toast } from '../ui/src/lib/toast.js';
 import type { RemoteState } from '../ui/src/lib/types.js';
 import { MEMORY_PAGE as WORDS } from '../ui/src/pages/personal/memory/memory-strings.js';
@@ -418,6 +422,48 @@ describe('Delete all of Memory', () => {
     await press(control('button', WORDS.menu));
     await waitFor(() => shows(WORDS.exportNote));
     expect(shows(WORDS.removeNote)).toBe(false);
+  });
+});
+
+describe('the row of a note in the conversation', () => {
+  /** Rows of saved notes, by the ids of their changes. */
+  async function saved(changes: NoteChange[], routes: ApiStub = {}): Promise<void> {
+    host = {
+      '/personal/state': { state: personalState() },
+      '/personal/changes': { changes, hasMore: false },
+      ...routes,
+    };
+    api = stubApi(host);
+    const rowOf = ({ id, text }: NoteChange): ReactElement => {
+      const entry: Extract<TranscriptEntry, { kind: 'tool' }> = {
+        kind: 'tool',
+        ts: NOW,
+        id: `c_${id}`,
+        name: 'use_tool',
+        title: '',
+        status: 'completed',
+        input: JSON.stringify({ tool_name: 'mlx_personal__memory_save', tool_input: { text } }),
+        output: headLine({ kind: 'saved', id: `n_${id}`, change: id }),
+      };
+      return createElement(PersonalRow, { key: id, entry, call: personalCallOf(entry)!, live: false });
+    };
+    mount(createElement('div', null, changes.map(rowOf)));
+    await flush();
+  }
+  const undos = (): HTMLElement[] => allByRole(document.body, 'button').filter((node) => node.textContent === 'Undo');
+
+  it('has Undo only while the note is as that change left it', async () => {
+    const plain = { op: 'add', by: 'agent' } as const;
+    await saved([
+      change({ ...plain, id: 1, text: 'Likes tea.' }),
+      change({ ...plain, id: 2, text: 'Has a cat.', canUndo: false }),
+      change({ ...plain, id: 3, text: 'Runs on Mondays.', canUndo: undefined }),
+      change({ ...plain, id: 4, text: 'Sings.', undone: true, canUndo: false }),
+    ]);
+    await waitFor(() => undos().length > 0);
+    expect(undos()).toHaveLength(1);
+    expect(shows(THREAD.rows.undone)).toBe(true);
+    expect(shows(THREAD.rows.changed)).toBe(false);
   });
 });
 

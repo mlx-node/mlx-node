@@ -299,7 +299,8 @@ export class RunEnds {
     const outcome = { ok: false, why: 'Portato closed two times while it ran.' } as const;
     const verdict = this.judged(job, run, outcome);
     if (verdict.to === 'message') store.addMessage(messageFor(job, run, verdict, outcome), now);
-    store.patchJob(job.id, this.patchAfter(job, run, verdict));
+    // As at any other end: a job that the user changed meanwhile goes on as it is now.
+    if (!store.hasJobChanged(run.id)) store.patchJob(job.id, this.patchAfter(job, run, verdict));
     this.forgetSeen(run);
   }
 

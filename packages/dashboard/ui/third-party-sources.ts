@@ -334,18 +334,6 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
-        name: 'Arc Pro response feedback',
-        license: 'Arc Pro license',
-        licenseReviewed: true,
-        homepage: 'https://uiarc.dev',
-        terms: 'https://uiarc.dev/license',
-        note:
-          'The answers under a message in Personal are adapted from the Arc Pro component response-feedback. It is Arc Pro source, ' +
-          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
-        files: [],
-      },
-      {
-        group: 'adapted',
         name: 'thinking-orbs',
         version: '0.3.2',
         license: 'MIT',

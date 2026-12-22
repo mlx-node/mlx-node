@@ -131,6 +131,18 @@ struct PushNoticeTests {
     #expect(!one.isOver(in: state((0..<50).map { "n\($0)" })))
   }
 
+  /// The computer sends every message of Personal, also while its thread is on this screen.
+  @Test func whatShowsWhileTheAppIsOpen() {
+    func showing(_ role: PushNotice.Role, _ isSeen: Bool, isUrgent: Bool = false) -> PushShowing {
+      PushNotice(host: "h", subject: "tell:m", id: "i", role: role).showing(isSeen: isSeen, isUrgent: isUrgent)
+    }
+    #expect(showing(.tell, false) == .banner && showing(.tells, false) == .banner)
+    #expect(showing(.tell, false, isUrgent: true) == .banner && showing(.tell, true, isUrgent: true) == .sound)
+    #expect(showing(.tell, true) == .nothing && showing(.tells, true) == .nothing)
+    #expect(showing(.request, false) == .banner && showing(.request, true) == .nothing)
+    #expect(showing(.end, false) == .list && showing(.end, true) == .nothing && showing(.clear, false) == .nothing)
+  }
+
   @Test func readsAPayloadAndAFilledNotificationAlike() throws {
     let raw = try #require(PushNotice(pushed(Vectors.pushSealed).userInfo, keys: [key]))
     #expect(

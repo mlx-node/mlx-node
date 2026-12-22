@@ -251,11 +251,7 @@ export function MemoryFace<K extends string>({
   const now = Date.now();
   const facts: ReactNode[] = [
     authorWords(note),
-    <time
-      key="day"
-      dateTime={new Date(note.updatedAt).toISOString()}
-      title={momentWords(note.updatedAt, now, zone)}
-    >
+    <time key="day" dateTime={new Date(note.updatedAt).toISOString()} title={momentWords(note.updatedAt, now, zone)}>
       {dayWords(note.updatedAt, now, zone)}
     </time>,
   ];

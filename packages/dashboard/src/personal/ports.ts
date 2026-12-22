@@ -551,7 +551,7 @@ export type MonitorLook =
   /** The first look: nothing to compare yet. `now`: what is there, for a job with a condition. */
   | { type: 'first'; seen: string; title: string | null; now: MonitorNews }
   /** `ignored`: parts of a page that change at each look and are left out from this look on. Names for the user. */
-  /** `unsettled`: a file is new or still being written, and counts from the next look on. */
+  /** `unsettled`: a file came, went or was written a moment ago, and counts from the next look on. */
   | { type: 'same'; seen: string; ignored?: string[]; unsettled?: true }
   | { type: 'news'; seen: string; news: MonitorNews; ignored?: string[] }
   /** `retryAt`: the site or the provider asked to wait. `code`: `offline`, `blocked`, `limit`, `http-404`, … */
