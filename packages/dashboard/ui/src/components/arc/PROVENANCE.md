@@ -23,7 +23,7 @@ and springs); those were not taken, the copies here stay as fetched on 2026-11-1
 without the comment line the registry file starts with, and again wrote the newer motion tokens, which were not taken:
 the item reads only keys the copies here already have.
 
-## Vendored items (29)
+## Vendored items (30)
 
 | Item | Files |
 |---|---|
@@ -56,6 +56,7 @@ the item reads only keys the copies here already have.
 | number-field | `number-field/number-field.tsx`, `number-field/number-field.module.css` |
 | hover-card | `hover-card/hover-card.tsx`, `hover-card/hover-card.module.css` (dependency `@radix-ui/react-popover` 1.3.1), fetched 2026-11-30 |
 | expanding-button-group | `expanding-button-group/expanding-button-group.tsx`, `expanding-button-group/expanding-button-group.module.css`, fetched 2026-12-06 |
+| slider | `slider/slider.tsx`, `slider/slider.module.css`, fetched 2026-12-21 from the registry file (no CLI); the generated views' `Slider` |
 
 ## Local changes
 
@@ -65,8 +66,9 @@ except `arc-foundation` and `arc-motion-tokens`. No other file changed except th
 (this app commits no regex; the replacements are hand-written scanners in `ui/src/lib/text-scan.ts`, or a plain
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
 `number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
-`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop and the
-`toast-stack` layout for a long action label in the last rows of the table.
+`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop, the
+`toast-stack` layout for a long action label, and the snap at the maximum of `slider` and `number-field` in the last
+rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -114,6 +116,9 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `hover-card/hover-card.tsx` | 164 | `<Surface instant={state.instant} reduced={reduced} className={className}>` | the same with `exitNow={exitNow}` |
 | `toast-stack/toast-stack.tsx` | 367 | `<motion.div ref={contentRef} className={styles.content} style=…>` | the same with `data-wide-action` after `className`, set when the action's label is longer than 14 characters |
 | `toast-stack/toast-stack.module.css` | 54–56 | — | a comment line and the two rules of the narrow-toast container query again, for `.content[data-wide-action]` |
+| `slider/slider.tsx` | 339 | `event.shiftKey && /^Arrow/.test(event.key)` | `event.shiftKey && event.key.startsWith("Arrow")` |
+| `slider/slider.tsx` | 166 | `const snap = (input: number) => Number((min + …).toFixed(decimals));` | the same with `input >= max ? max : ` before `Number(` |
+| `number-field/number-field.tsx` | 282 | `const snap = (next: number) => round(base + …);` | the same with `next >= max ? max : ` before `round(` |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
@@ -147,6 +152,11 @@ The select menu width: upstream makes the menu exactly as wide as its trigger, s
 trigger wraps to two lines inside the fixed 36 px item. `menuWidth="content"` (Settings, Licenses: SPDX ids such as
 `GPL-2.0-only WITH Font-exception-2.0`) lets the menu grow to its longest option, still at least the trigger's width
 and at most `max-width`. Without the prop the menu and its markup are as upstream.
+
+The snap at the maximum: upstream snaps a value to the step grid, then clamps it, so a maximum off the grid (0 to 10
+in steps of 3) could never be picked: the end of the slider, End, and a typed 10 all gave 9. A value at or past the
+maximum is now the maximum, as the generated views' engine keeps it (docs/intelligent-ui.md 5.4). Where the maximum
+is on the grid, as in every other field of the app, nothing changes.
 
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 
@@ -350,3 +360,12 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 | `agent-run.module.css` | the three row modules | Kept: 36px flush step rows on one mark column, muted marks, body indented to the label column. |
 | `run-steps.tsx` | `reasoning-block.tsx` | Kept: `Sparkle` as the thinking mark. |
 | all other files | none | Not taken. |
+
+## Generated views
+
+`components/arc-x/gen-ui/` (the parts of a generated view, docs/intelligent-ui-components.md) adds no Arc source of its
+own. It draws each catalog tag with the vendored items above (`badge`, `button`, `input`, `number-field`,
+`progress`, `segmented-control`, `select`, `slider`, `switch`, `tabs`) and the app's own `arc-x` parts
+(`panel`, `data-table`, `chart-card`, `trend-chart`, `stacked-bar-chart`, `key-value`, `check-steps`,
+`option-list`, `notice-line`, `stage-swap`, `live-label`, `code-panel`, `stat-tile`). A `Choice` of two to four options is
+drawn as buttons in the look of `arc-x/choice-card`, since picking one sends a message.

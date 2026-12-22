@@ -31,6 +31,8 @@ export interface OptionListProps {
   wrap?: boolean;
   /** Note under the title at any width; a title too long for the row ends in an ellipsis, whole on hover. */
   stacked?: boolean;
+  /** Titles wrap onto more lines too: options whose words come from elsewhere and must show whole. */
+  wrapTitles?: boolean;
 }
 
 /**
@@ -45,6 +47,7 @@ export function OptionList({
   disabled = false,
   wrap = false,
   stacked = false,
+  wrapTitles = false,
 }: OptionListProps): ReactElement {
   const rows = useRef<Array<HTMLDivElement | null>>([]);
   const staticMotion = useStaticMotion();
@@ -98,6 +101,7 @@ export function OptionList({
       aria-disabled={disabled ? true : undefined}
       className={styles.root}
       data-wrap={wrap ? '' : undefined}
+      data-wrap-titles={wrapTitles ? '' : undefined}
       data-stacked={stacked ? '' : undefined}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);

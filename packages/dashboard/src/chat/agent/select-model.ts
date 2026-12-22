@@ -6,7 +6,9 @@
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
  * - `POST /v1/models/unload`, and `POST /v1/models/refresh` after the models folder changed;
  * - `POST /v1/debug/perf-metrics`, toggling opt-in per-session profiling;
- * - `POST /v1/messages` of Export for debug's model check: one non-streamed answer, with no tools.
+ * - `POST /v1/messages` of Export for debug's model check: one non-streamed answer, with no tools;
+ * - `POST /v1/messages` of the UI pass (`chat/ui/pass.ts`): one streamed answer on the conversation's model, no
+ *   thinking, no tools, after the turn.
  */
 
 import { request } from 'node:http';

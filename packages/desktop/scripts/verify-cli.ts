@@ -99,9 +99,10 @@ export function bundledCliProbeEnv(
  * Build an inline ESM smoke script that verifies every packaged native addon
  * and PDF rendering runtime asset inside `appDir`:
  *   1. `@napi-rs/keyring` loads and instantiates `AsyncEntry`
- *   2. `@napi-rs/canvas` renders a 4x4 `#123456` canvas and reads back exact RGBA pixels
- *   3. `pdfjs-dist` legacy main + worker modules load and `wasm`/`cmaps`/`standard_fonts` are non-empty
- *   4. the bundle's `dist/clairic-pdf.js` rasterizes a minimal 1-page `%PDF-1.4` to RGB24
+ *   2. `@mlx-node/genui` turns a settled ```ui fence into a `Badge` node
+ *   3. `@napi-rs/canvas` renders a 4x4 `#123456` canvas and reads back exact RGBA pixels
+ *   4. `pdfjs-dist` legacy main + worker modules load and `wasm`/`cmaps`/`standard_fonts` are non-empty
+ *   5. the bundle's `dist/clairic-pdf.js` rasterizes a minimal 1-page `%PDF-1.4` to RGB24
  */
 export function buildPackagedRuntimeProbeScript(appDir: string): string {
   const escapedAppDir = JSON.stringify(appDir);
@@ -133,7 +134,19 @@ if (typeof entry.getPassword !== 'function') {
   throw new Error('Keyring AsyncEntry.getPassword is not a function');
 }
 
-// 2. @napi-rs/canvas
+// 2. @mlx-node/genui
+assertInsideApp('@mlx-node/genui', req.resolve('@mlx-node/genui'));
+const genui = req('@mlx-node/genui');
+const fence = '\\x60'.repeat(3);
+const uiResult = new genui.UiDocs(null).update([
+  { entry: 0, text: fence + 'ui\\n<Badge>ok</Badge>\\n' + fence, done: true },
+]);
+const uiOps = Array.isArray(uiResult?.ops) ? uiResult.ops : [];
+if (!uiOps.some((op) => op.op === 'node' && op.node?.tag === 'Badge' && op.node?.text === 'ok')) {
+  throw new Error(\`genui UiDocs.update returned no Badge node: \${JSON.stringify(uiResult)}\`);
+}
+
+// 3. @napi-rs/canvas
 assertInsideApp('@napi-rs/canvas', req.resolve('@napi-rs/canvas'));
 const canvasMod = req('@napi-rs/canvas');
 const canvas = canvasMod.createCanvas(4, 4);
@@ -153,7 +166,7 @@ if (
   );
 }
 
-// 3. pdfjs-dist legacy modules and runtime asset directories
+// 4. pdfjs-dist legacy modules and runtime asset directories
 const pdfjsPkg = req.resolve('pdfjs-dist/package.json');
 assertInsideApp('pdfjs-dist', pdfjsPkg);
 const pdfjsRoot = dirname(pdfjsPkg);
@@ -183,7 +196,7 @@ for (const subdir of ['wasm', 'cmaps', 'standard_fonts']) {
   }
 }
 
-// 4. clairic-pdf end-to-end PDF rasterization, from the bundle
+// 5. clairic-pdf end-to-end PDF rasterization, from the bundle
 const clairicPdfPath = join(appDir, 'dist', 'clairic-pdf.js');
 assertInsideApp('clairic-pdf', clairicPdfPath);
 const { renderClairicDocuments } = await import(pathToFileURL(clairicPdfPath).href);
@@ -434,7 +447,7 @@ export async function verifyBundledCli(layout: BundledCliLayout): Promise<void> 
       driverLibraryDir: layout.driverLibraryDir,
     });
     console.log(
-      `packaged CLI and native runtime verified without global Node/mlx (agent ${version}, Keyring, Canvas, pdfjs-dist, Clairic PDF)`,
+      `packaged CLI and native runtime verified without global Node/mlx (agent ${version}, Keyring, genui, Canvas, pdfjs-dist, Clairic PDF)`,
     );
   } finally {
     await rm(home, { recursive: true, force: true });

@@ -206,6 +206,9 @@ struct CopyButton: View {
 
 /// A check that draws itself.
 struct DrawnCheck: View {
+  var size: CGFloat = 72
+  /// False: it is drawn already.
+  var draws = true
   @Environment(\.accessibilityReduceMotion) private var reduce
   @State private var isDrawn = false
 
@@ -213,11 +216,11 @@ struct DrawnCheck: View {
     ZStack {
       Circle().fill(Tone.success.fill)
       CheckShape()
-        .trim(from: 0, to: isDrawn || reduce ? 1 : 0)
-        .stroke(Theme.success, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-        .padding(20)
+        .trim(from: 0, to: isDrawn || reduce || !draws ? 1 : 0)
+        .stroke(Theme.success, style: StrokeStyle(lineWidth: size / 18, lineCap: .round, lineJoin: .round))
+        .padding(size * 0.28)
     }
-    .frame(width: 72, height: 72)
+    .frame(width: size, height: size)
     .animation(reduce ? nil : .easeOut(duration: 0.5), value: isDrawn)
     .onAppear { isDrawn = true }
     .accessibilityHidden(true)

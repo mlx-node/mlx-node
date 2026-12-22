@@ -271,7 +271,7 @@ struct ConversationView: View {
     Menu("More", systemImage: "ellipsis") {
       if lastAnswer() != nil {
         Button("Copy last answer", systemImage: "square.on.square") {
-          UIPasteboard.general.string = lastAnswer(withNewest: true)
+          if let text = lastAnswer(withNewest: true, plain: true) { UIPasteboard.general.string = text }
         }
       }
       Section {
@@ -330,11 +330,14 @@ struct ConversationView: View {
     }
   #endif
 
-  private func lastAnswer(withNewest: Bool = false) -> String? {
+  private func lastAnswer(withNewest: Bool = false, plain: Bool = false) -> String? {
     let start = store.state.entries.lastIndex(where: \.startsTurn) ?? 0
     let texts = store.state.entries.enumerated().dropFirst(start).compactMap { index, entry -> String? in
       guard case .assistant(let text) = entry.body, !text.allSatisfy(\.isWhitespace) else { return nil }
-      return withNewest ? store.words(of: index) ?? text : text
+      let words = withNewest ? store.words(of: index) ?? text : text
+      guard plain else { return words }
+      let kept = UiSource.strip(words)
+      return kept.allSatisfy(\.isWhitespace) ? nil : kept
     }
     return texts.isEmpty ? nil : texts.joined(separator: "\n\n")
   }

@@ -19,6 +19,8 @@ export interface PanelProps {
   /** Accessible name when there is no title. */
   ariaLabel?: string;
   busy?: boolean;
+  /** The title wraps onto more lines instead of ending in an ellipsis. */
+  wrap?: boolean;
   children: ReactNode;
   className?: string;
 }
@@ -39,6 +41,7 @@ export function Panel(props: PanelProps): ReactElement {
       aria-labelledby={hasTitle ? titleId : undefined}
       aria-label={hasTitle ? undefined : props.ariaLabel}
       aria-busy={props.busy === true ? true : undefined}
+      data-wrap={props.wrap === true ? '' : undefined}
     >
       {hasHeader ? (
         <header className={styles.header}>

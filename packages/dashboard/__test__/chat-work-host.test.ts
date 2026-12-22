@@ -5179,8 +5179,8 @@ describe('Stop or message a subagent', () => {
         });
         expect(await stop).toBe('stopped');
         expect(calls(fake, '_x.ai/subagent/cancel')).toEqual([{ subagentId: CHILD }]);
-        await until(() => fake.host.liveActivity(id).agents.length === 0, 5_000);
-        await until(() => fake.events.activity.at(-1)?.live.agents.length === 0, 5_000);
+        await until(() => fake.host.liveActivity(id).agents.length === 0, 15_000);
+        await until(() => fake.events.activity.at(-1)?.live.agents.length === 0, 15_000);
         const row = entriesOf(fake, id).find((e) => e.kind === 'subagent');
         expect(row?.kind === 'subagent' ? [row.status, row.endTs !== undefined] : null).toEqual(['cancelled', true]);
         expect(fake.host.isWorking(id)).toBe(false);

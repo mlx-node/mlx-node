@@ -1,0 +1,600 @@
+[
+  {
+    "type": "sync",
+    "seq": 0,
+    "entries": [{ "kind": "user", "ts": 1766300000000, "text": "Help me with my monthly budget.", "promptIndex": 0 }],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": []
+  },
+  {
+    "type": "ops",
+    "seq": 1,
+    "ops": [{ "op": "push", "entry": { "kind": "assistant", "ts": 1766300001000, "text": "Here is y" } }]
+  },
+  { "type": "ops", "seq": 2, "ops": [{ "op": "text", "index": 1, "append": "our month" }] },
+  { "type": "ops", "seq": 3, "ops": [{ "op": "text", "index": 1, "append": ". Change " }] },
+  { "type": "ops", "seq": 4, "ops": [{ "op": "text", "index": 1, "append": "the numbe" }] },
+  { "type": "ops", "seq": 5, "ops": [{ "op": "text", "index": 1, "append": "rs to see" }] },
+  { "type": "ops", "seq": 6, "ops": [{ "op": "text", "index": 1, "append": " what is " }] },
+  { "type": "ops", "seq": 7, "ops": [{ "op": "text", "index": 1, "append": "left.\n\n``" }] },
+  {
+    "type": "ops",
+    "seq": 8,
+    "ops": [{ "op": "text", "index": 1, "append": "`ui\n<Stat" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Stat", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 9,
+    "ops": [{ "op": "text", "index": 1, "append": "e income=" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<State income=", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 10,
+    "ops": [{ "op": "text", "index": 1, "append": "{4200} re" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State income={4200} re",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 11,
+    "ops": [{ "op": "text", "index": 1, "append": "nt={1500}" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State income={4200} rent={1500}",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 12, "ops": [{ "op": "text", "index": 1, "append": " food={60" }] },
+  { "type": "ops", "seq": 13, "ops": [{ "op": "text", "index": 1, "append": "0} save={" }] },
+  {
+    "type": "ops",
+    "seq": 14,
+    "ops": [{ "op": "text", "index": 1, "append": "10}/>\n<Ca" }],
+    "ui": [
+      {
+        "op": "live",
+        "e": 1,
+        "f": 0,
+        "live": { "values": { "income": 4200, "rent": 1500, "food": 600, "save": 10 }, "sent": [] }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 15, "ops": [{ "op": "text", "index": 1, "append": "rd title=" }] },
+  { "type": "ops", "seq": 16, "ops": [{ "op": "text", "index": 1, "append": "\"Monthly " }] },
+  {
+    "type": "ops",
+    "seq": 17,
+    "ops": [{ "op": "text", "index": 1, "append": "budget\">\n" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1", "tag": "Card", "props": { "title": "Monthly budget", "tone": "neutral" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<State income={4200} rent={1500}",
+          "roots": ["1"],
+          "errors": []
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 18, "ops": [{ "op": "text", "index": 1, "append": "  <Column" }] },
+  {
+    "type": "ops",
+    "seq": 19,
+    "ops": [{ "op": "text", "index": 1, "append": "s>\n    <S" }],
+    "ui": [
+      { "op": "node", "e": 1, "f": 0, "node": { "id": "1/0", "tag": "Columns", "props": {}, "kids": [] } },
+      { "op": "kids", "e": 1, "f": 0, "id": "1", "append": ["1/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 20, "ops": [{ "op": "text", "index": 1, "append": "tat label" }] },
+  { "type": "ops", "seq": 21, "ops": [{ "op": "text", "index": 1, "append": "=\"Left\" v" }] },
+  { "type": "ops", "seq": 22, "ops": [{ "op": "text", "index": 1, "append": "alue={for" }] },
+  { "type": "ops", "seq": 23, "ops": [{ "op": "text", "index": 1, "append": "mat(incom" }] },
+  { "type": "ops", "seq": 24, "ops": [{ "op": "text", "index": 1, "append": "e - rent " }] },
+  { "type": "ops", "seq": 25, "ops": [{ "op": "text", "index": 1, "append": "- food - " }] },
+  { "type": "ops", "seq": 26, "ops": [{ "op": "text", "index": 1, "append": "income * " }] },
+  { "type": "ops", "seq": 27, "ops": [{ "op": "text", "index": 1, "append": "save / 10" }] },
+  { "type": "ops", "seq": 28, "ops": [{ "op": "text", "index": 1, "append": "0, \"curre" }] },
+  { "type": "ops", "seq": 29, "ops": [{ "op": "text", "index": 1, "append": "ncy\", \"US" }] },
+  { "type": "ops", "seq": 30, "ops": [{ "op": "text", "index": 1, "append": "D\")}\n    " }] },
+  { "type": "ops", "seq": 31, "ops": [{ "op": "text", "index": 1, "append": "      ton" }] },
+  { "type": "ops", "seq": 32, "ops": [{ "op": "text", "index": 1, "append": "e={income" }] },
+  { "type": "ops", "seq": 33, "ops": [{ "op": "text", "index": 1, "append": " - rent -" }] },
+  { "type": "ops", "seq": 34, "ops": [{ "op": "text", "index": 1, "append": " food - i" }] },
+  { "type": "ops", "seq": 35, "ops": [{ "op": "text", "index": 1, "append": "ncome * s" }] },
+  { "type": "ops", "seq": 36, "ops": [{ "op": "text", "index": 1, "append": "ave / 100" }] },
+  { "type": "ops", "seq": 37, "ops": [{ "op": "text", "index": 1, "append": " < 0 ? \"d" }] },
+  { "type": "ops", "seq": 38, "ops": [{ "op": "text", "index": 1, "append": "anger\" : " }] },
+  { "type": "ops", "seq": 39, "ops": [{ "op": "text", "index": 1, "append": "\"success\"" }] },
+  {
+    "type": "ops",
+    "seq": 40,
+    "ops": [{ "op": "text", "index": 1, "append": "}/>\n    <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1/0/0", "tag": "Stat", "props": { "label": "Left", "value": "$1,680.00", "tone": "success" } }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1/0", "append": ["1/0/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 41, "ops": [{ "op": "text", "index": 1, "append": "Stat labe" }] },
+  { "type": "ops", "seq": 42, "ops": [{ "op": "text", "index": 1, "append": "l=\"Saved\"" }] },
+  { "type": "ops", "seq": 43, "ops": [{ "op": "text", "index": 1, "append": " value={f" }] },
+  { "type": "ops", "seq": 44, "ops": [{ "op": "text", "index": 1, "append": "ormat(inc" }] },
+  { "type": "ops", "seq": 45, "ops": [{ "op": "text", "index": 1, "append": "ome * sav" }] },
+  { "type": "ops", "seq": 46, "ops": [{ "op": "text", "index": 1, "append": "e / 100, " }] },
+  { "type": "ops", "seq": 47, "ops": [{ "op": "text", "index": 1, "append": "\"currency" }] },
+  { "type": "ops", "seq": 48, "ops": [{ "op": "text", "index": 1, "append": "\", \"USD\")" }] },
+  {
+    "type": "ops",
+    "seq": 49,
+    "ops": [{ "op": "text", "index": 1, "append": "}/>\n  </C" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1/0/1", "tag": "Stat", "props": { "label": "Saved", "value": "$420.00", "tone": "neutral" } }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1/0", "append": ["1/0/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 50, "ops": [{ "op": "text", "index": 1, "append": "olumns>\n " }] },
+  { "type": "ops", "seq": 51, "ops": [{ "op": "text", "index": 1, "append": " <NumberF" }] },
+  { "type": "ops", "seq": 52, "ops": [{ "op": "text", "index": 1, "append": "ield bind" }] },
+  { "type": "ops", "seq": 53, "ops": [{ "op": "text", "index": 1, "append": "=\"rent\" m" }] },
+  { "type": "ops", "seq": 54, "ops": [{ "op": "text", "index": 1, "append": "in={0} ma" }] },
+  { "type": "ops", "seq": 55, "ops": [{ "op": "text", "index": 1, "append": "x={10000}" }] },
+  { "type": "ops", "seq": 56, "ops": [{ "op": "text", "index": 1, "append": " step={50" }] },
+  { "type": "ops", "seq": 57, "ops": [{ "op": "text", "index": 1, "append": "} label=\"" }] },
+  {
+    "type": "ops",
+    "seq": 58,
+    "ops": [{ "op": "text", "index": 1, "append": "Rent\"/>\n " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/1",
+          "tag": "NumberField",
+          "props": { "bind": "rent", "label": "Rent", "min": 0, "max": 10000, "step": 50 }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1", "append": ["1/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 59, "ops": [{ "op": "text", "index": 1, "append": " <NumberF" }] },
+  { "type": "ops", "seq": 60, "ops": [{ "op": "text", "index": 1, "append": "ield bind" }] },
+  { "type": "ops", "seq": 61, "ops": [{ "op": "text", "index": 1, "append": "=\"food\" m" }] },
+  { "type": "ops", "seq": 62, "ops": [{ "op": "text", "index": 1, "append": "in={0} ma" }] },
+  { "type": "ops", "seq": 63, "ops": [{ "op": "text", "index": 1, "append": "x={5000} " }] },
+  { "type": "ops", "seq": 64, "ops": [{ "op": "text", "index": 1, "append": "step={25}" }] },
+  { "type": "ops", "seq": 65, "ops": [{ "op": "text", "index": 1, "append": " label=\"F" }] },
+  {
+    "type": "ops",
+    "seq": 66,
+    "ops": [{ "op": "text", "index": 1, "append": "ood\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/2",
+          "tag": "NumberField",
+          "props": { "bind": "food", "label": "Food", "min": 0, "max": 5000, "step": 25 }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1", "append": ["1/2"] }
+    ]
+  },
+  { "type": "ops", "seq": 67, "ops": [{ "op": "text", "index": 1, "append": "<Slider b" }] },
+  { "type": "ops", "seq": 68, "ops": [{ "op": "text", "index": 1, "append": "ind=\"save" }] },
+  { "type": "ops", "seq": 69, "ops": [{ "op": "text", "index": 1, "append": "\" min={0}" }] },
+  { "type": "ops", "seq": 70, "ops": [{ "op": "text", "index": 1, "append": " max={50}" }] },
+  { "type": "ops", "seq": 71, "ops": [{ "op": "text", "index": 1, "append": " label=\"S" }] },
+  { "type": "ops", "seq": 72, "ops": [{ "op": "text", "index": 1, "append": "ave\" unit" }] },
+  {
+    "type": "ops",
+    "seq": 73,
+    "ops": [{ "op": "text", "index": 1, "append": "=\"%\"/>\n  " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/3",
+          "tag": "Slider",
+          "props": { "bind": "save", "label": "Save", "min": 0, "max": 50, "step": 1, "unit": "%" }
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1", "append": ["1/3"] }
+    ]
+  },
+  { "type": "ops", "seq": 74, "ops": [{ "op": "text", "index": 1, "append": "<Callout " }] },
+  { "type": "ops", "seq": 75, "ops": [{ "op": "text", "index": 1, "append": "tone=\"war" }] },
+  { "type": "ops", "seq": 76, "ops": [{ "op": "text", "index": 1, "append": "ning\" tit" }] },
+  { "type": "ops", "seq": 77, "ops": [{ "op": "text", "index": 1, "append": "le=\"Over " }] },
+  { "type": "ops", "seq": 78, "ops": [{ "op": "text", "index": 1, "append": "budget\" w" }] },
+  { "type": "ops", "seq": 79, "ops": [{ "op": "text", "index": 1, "append": "hen={inco" }] },
+  { "type": "ops", "seq": 80, "ops": [{ "op": "text", "index": 1, "append": "me - rent" }] },
+  { "type": "ops", "seq": 81, "ops": [{ "op": "text", "index": 1, "append": " - food -" }] },
+  { "type": "ops", "seq": 82, "ops": [{ "op": "text", "index": 1, "append": " income *" }] },
+  { "type": "ops", "seq": 83, "ops": [{ "op": "text", "index": 1, "append": " save / 1" }] },
+  {
+    "type": "ops",
+    "seq": 84,
+    "ops": [{ "op": "text", "index": 1, "append": "00 < 0}>\n" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/4",
+          "tag": "Callout",
+          "props": { "tone": "warning", "title": "Over budget" },
+          "text": "",
+          "hidden": true
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1", "append": ["1/4"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 85,
+    "ops": [{ "op": "text", "index": 1, "append": "    Lower" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/4", "append": "Lower" }]
+  },
+  {
+    "type": "ops",
+    "seq": 86,
+    "ops": [{ "op": "text", "index": 1, "append": " the rent" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/4", "append": " the rent" }]
+  },
+  {
+    "type": "ops",
+    "seq": 87,
+    "ops": [{ "op": "text", "index": 1, "append": ", the foo" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/4", "append": ", the foo" }]
+  },
+  {
+    "type": "ops",
+    "seq": 88,
+    "ops": [{ "op": "text", "index": 1, "append": "d or the " }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/4", "append": "d or the" }]
+  },
+  {
+    "type": "ops",
+    "seq": 89,
+    "ops": [{ "op": "text", "index": 1, "append": "savings.\n" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/4", "append": " savings." }]
+  },
+  { "type": "ops", "seq": 90, "ops": [{ "op": "text", "index": 1, "append": "  </Callo" }] },
+  { "type": "ops", "seq": 91, "ops": [{ "op": "text", "index": 1, "append": "ut>\n  <Bu" }] },
+  { "type": "ops", "seq": 92, "ops": [{ "op": "text", "index": 1, "append": "tton send" }] },
+  { "type": "ops", "seq": 93, "ops": [{ "op": "text", "index": 1, "append": "={\"Help m" }] },
+  { "type": "ops", "seq": 94, "ops": [{ "op": "text", "index": 1, "append": "e plan a " }] },
+  { "type": "ops", "seq": 95, "ops": [{ "op": "text", "index": 1, "append": "budget wi" }] },
+  { "type": "ops", "seq": 96, "ops": [{ "op": "text", "index": 1, "append": "th rent \"" }] },
+  { "type": "ops", "seq": 97, "ops": [{ "op": "text", "index": 1, "append": " + rent +" }] },
+  { "type": "ops", "seq": 98, "ops": [{ "op": "text", "index": 1, "append": " \", food " }] },
+  { "type": "ops", "seq": 99, "ops": [{ "op": "text", "index": 1, "append": "\" + food " }] },
+  { "type": "ops", "seq": 100, "ops": [{ "op": "text", "index": 1, "append": "+ \" and \"" }] },
+  { "type": "ops", "seq": 101, "ops": [{ "op": "text", "index": 1, "append": " + save +" }] },
+  { "type": "ops", "seq": 102, "ops": [{ "op": "text", "index": 1, "append": " \"% saved" }] },
+  {
+    "type": "ops",
+    "seq": 103,
+    "ops": [{ "op": "text", "index": 1, "append": ".\"}>Plan " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "neutral", "send": "Help me plan a budget with rent 1,500, food 600 and 10% saved." },
+          "text": "Plan"
+        }
+      },
+      { "op": "kids", "e": 1, "f": 0, "id": "1", "append": ["1/5"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 104,
+    "ops": [{ "op": "text", "index": 1, "append": "it with m" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/5", "append": " it with m" }]
+  },
+  {
+    "type": "ops",
+    "seq": 105,
+    "ops": [{ "op": "text", "index": 1, "append": "e</Button" }],
+    "ui": [{ "op": "text", "e": 1, "f": 0, "id": "1/5", "append": "e" }]
+  },
+  { "type": "ops", "seq": 106, "ops": [{ "op": "text", "index": 1, "append": ">\n</Card>" }] },
+  {
+    "type": "ops",
+    "seq": 107,
+    "ops": [{ "op": "text", "index": 1, "append": "\n```\n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<State income={4200} rent={1500}",
+          "roots": ["1"],
+          "errors": [],
+          "key": "1:0:ed5f441c28e58ea1"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 108,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1/0/0", "tag": "Stat", "props": { "label": "Left", "value": "$580.00", "tone": "success" } }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "neutral", "send": "Help me plan a budget with rent 2,600, food 600 and 10% saved." },
+          "text": "Plan it with me"
+        }
+      },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 0,
+        "live": {
+          "values": { "income": 4200, "rent": 2600, "food": 600, "save": 10 },
+          "sent": [],
+          "echo": { "phone-1": 1 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 109,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1/0/0", "tag": "Stat", "props": { "label": "Left", "value": "-$260.00", "tone": "danger" } }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1/0/1", "tag": "Stat", "props": { "label": "Saved", "value": "$1,260.00", "tone": "neutral" } }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/4",
+          "tag": "Callout",
+          "props": { "tone": "warning", "title": "Over budget" },
+          "text": "Lower the rent, the food or the savings."
+        }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "neutral", "send": "Help me plan a budget with rent 2,600, food 600 and 30% saved." },
+          "text": "Plan it with me"
+        }
+      },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 0,
+        "live": {
+          "values": { "income": 4200, "rent": 2600, "food": 600, "save": 30 },
+          "sent": [],
+          "echo": { "phone-1": 2 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 110,
+    "ops": [],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "1/0/0", "tag": "Stat", "props": { "label": "Left", "value": "-$560.00", "tone": "danger" } }
+      },
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": {
+          "id": "1/5",
+          "tag": "Button",
+          "props": { "tone": "neutral", "send": "Help me plan a budget with rent 2,600, food 900 and 30% saved." },
+          "text": "Plan it with me"
+        }
+      },
+      {
+        "op": "live",
+        "e": 1,
+        "f": 0,
+        "live": {
+          "values": { "income": 4200, "rent": 2600, "food": 900, "save": 30 },
+          "sent": [],
+          "echo": { "phone-1": 3 }
+        }
+      }
+    ]
+  },
+  {
+    "type": "sync",
+    "seq": 110,
+    "entries": [
+      { "kind": "user", "ts": 1766300000000, "text": "Help me with my monthly budget.", "promptIndex": 0 },
+      {
+        "kind": "assistant",
+        "ts": 1766300001000,
+        "text": "Here is your month. Change the numbers to see what is left.\n\n```ui\n<State income={4200} rent={1500} food={600} save={10}/>\n<Card title=\"Monthly budget\">\n  <Columns>\n    <Stat label=\"Left\" value={format(income - rent - food - income * save / 100, \"currency\", \"USD\")}\n          tone={income - rent - food - income * save / 100 < 0 ? \"danger\" : \"success\"}/>\n    <Stat label=\"Saved\" value={format(income * save / 100, \"currency\", \"USD\")}/>\n  </Columns>\n  <NumberField bind=\"rent\" min={0} max={10000} step={50} label=\"Rent\"/>\n  <NumberField bind=\"food\" min={0} max={5000} step={25} label=\"Food\"/>\n  <Slider bind=\"save\" min={0} max={50} label=\"Save\" unit=\"%\"/>\n  <Callout tone=\"warning\" title=\"Over budget\" when={income - rent - food - income * save / 100 < 0}>\n    Lower the rent, the food or the savings.\n  </Callout>\n  <Button send={\"Help me plan a budget with rent \" + rent + \", food \" + food + \" and \" + save + \"% saved.\"}>Plan it with me</Button>\n</Card>\n```\n"
+      }
+    ],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": [
+      {
+        "e": 1,
+        "fences": [
+          {
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<State income={4200} rent={1500}",
+              "roots": ["1"],
+              "errors": [],
+              "key": "1:0:ed5f441c28e58ea1"
+            },
+            "nodes": [
+              {
+                "id": "1",
+                "tag": "Card",
+                "props": { "title": "Monthly budget", "tone": "neutral" },
+                "kids": ["1/0", "1/1", "1/2", "1/3", "1/4", "1/5"]
+              },
+              { "id": "1/0", "tag": "Columns", "props": {}, "kids": ["1/0/0", "1/0/1"] },
+              { "id": "1/0/0", "tag": "Stat", "props": { "label": "Left", "value": "-$560.00", "tone": "danger" } },
+              { "id": "1/0/1", "tag": "Stat", "props": { "label": "Saved", "value": "$1,260.00", "tone": "neutral" } },
+              {
+                "id": "1/1",
+                "tag": "NumberField",
+                "props": { "bind": "rent", "label": "Rent", "min": 0, "max": 10000, "step": 50 }
+              },
+              {
+                "id": "1/2",
+                "tag": "NumberField",
+                "props": { "bind": "food", "label": "Food", "min": 0, "max": 5000, "step": 25 }
+              },
+              {
+                "id": "1/3",
+                "tag": "Slider",
+                "props": { "bind": "save", "label": "Save", "min": 0, "max": 50, "step": 1, "unit": "%" }
+              },
+              {
+                "id": "1/4",
+                "tag": "Callout",
+                "props": { "tone": "warning", "title": "Over budget" },
+                "text": "Lower the rent, the food or the savings."
+              },
+              {
+                "id": "1/5",
+                "tag": "Button",
+                "props": {
+                  "tone": "neutral",
+                  "send": "Help me plan a budget with rent 2,600, food 900 and 30% saved."
+                },
+                "text": "Plan it with me"
+              }
+            ],
+            "live": {
+              "values": { "income": 4200, "rent": 2600, "food": 900, "save": 30 },
+              "sent": [],
+              "echo": { "phone-1": 3 }
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

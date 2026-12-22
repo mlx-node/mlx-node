@@ -10,8 +10,14 @@ import styles from './chart-card.module.css';
 export type ChartState = 'ready' | 'held' | 'loading' | 'empty' | 'error';
 
 export interface ChartCardProps {
+  /** An empty string draws no header: `label` names the chart. */
   title: string;
-  /** States aggregation + unit: "Median per hour · tok/s". Required: a chart without a stated unit is not allowed. */
+  /** The accessible name of a chart that draws no title. */
+  label?: string;
+  /**
+   * States aggregation + unit: "Median per hour · tok/s". Required: a chart without a stated unit is not allowed. An
+   * empty string draws no line, for a chart whose data has no unit.
+   */
   subtitle: string;
   /** Segmented metric switch, menu. */
   actions?: ReactNode;
@@ -24,6 +30,10 @@ export interface ChartCardProps {
   footnote?: ReactNode;
   /** The chart; rendered only when state is 'ready' or 'held'. */
   children: ReactNode;
+  /** No surface of its own: the chart sits in a card that holds other parts. */
+  flat?: boolean;
+  /** The title wraps onto more lines instead of ending in an ellipsis. */
+  wrap?: boolean;
   className?: string;
 }
 
@@ -71,20 +81,25 @@ export function ChartCard(props: ChartCardProps): ReactElement {
   return (
     <section
       className={cn(styles.root, props.className)}
-      aria-labelledby={titleId}
+      aria-labelledby={props.title === '' ? undefined : titleId}
+      aria-label={props.title === '' ? props.label : undefined}
       aria-busy={busy ? true : undefined}
       data-state={props.state}
       data-held={held ? '' : undefined}
+      data-flat={props.flat === true ? '' : undefined}
+      data-wrap={props.wrap === true ? '' : undefined}
     >
-      <header className={styles.header}>
-        <div className={styles.heading}>
-          <h3 id={titleId} className={styles.title}>
-            {props.title}
-          </h3>
-          <p className={styles.subtitle}>{props.subtitle}</p>
-        </div>
-        {props.actions !== undefined ? <div className={styles.actions}>{props.actions}</div> : null}
-      </header>
+      {props.title !== '' ? (
+        <header className={styles.header}>
+          <div className={styles.heading}>
+            <h3 id={titleId} className={styles.title}>
+              {props.title}
+            </h3>
+            {props.subtitle !== '' ? <p className={styles.subtitle}>{props.subtitle}</p> : null}
+          </div>
+          {props.actions !== undefined ? <div className={styles.actions}>{props.actions}</div> : null}
+        </header>
+      ) : null}
       <div className={styles.body} style={{ minHeight: box }}>
         {body}
       </div>

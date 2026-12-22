@@ -167,18 +167,22 @@ struct AssistantRow: View {
 
   var body: some View {
     let text = isLive ? context.words(index) ?? stored : stored
-    MarkdownView(blocks: context.markdown.blocks(index, text, isStreaming: isLive))
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(.rect)
-      .contextMenu {
-        Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = text }
-        Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(text) }
-        ShareLink(item: text)
-        if context.agent == nil {
-          Divider()
-          Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
-        }
+    MarkdownView(
+      blocks: context.markdown.blocks(index, text, isStreaming: isLive),
+      ui: context.ui == nil ? nil : context.store.ui.row(index), act: context.ui
+    )
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .contentShape(.rect)
+    .contextMenu {
+      let plain = UiSource.strip(text)
+      Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = plain }
+      Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(plain) }
+      ShareLink(item: plain)
+      if context.agent == nil {
+        Divider()
+        Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
       }
+    }
   }
 }
 

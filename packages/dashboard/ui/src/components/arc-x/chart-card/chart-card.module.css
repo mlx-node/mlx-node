@@ -10,6 +10,19 @@
   color: var(--foreground);
 }
 
+.root[data-flat] {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.root[data-wrap] .title {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .header {
   display: flex;
   min-height: var(--control-height-sm);

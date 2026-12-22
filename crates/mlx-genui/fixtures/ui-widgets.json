@@ -1,0 +1,6155 @@
+{
+  "v": 1,
+  "name": "widgets",
+  "about": "Every display tag and control of the catalog across three answers",
+  "entry": 1,
+  "steps": [
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "A few mor",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e parts.\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n```ui\n<S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<S",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tack dire",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Stack dire",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ction=\"ve",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Stack direction=\"ve",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rtical\" g",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Stack direction=\"vertical\" g",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ap=\"s\" al",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Stack direction=\"vertical\" gap=",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ign=\"cent",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "er\">\n  <H",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Stack",
+              "props": {
+                "direction": "column",
+                "gap": "s",
+                "align": "center"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Stack direction=\"vertical\" gap=",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eading>Re",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Heading",
+              "props": {},
+              "text": "Re"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lease *no",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": "lease *no"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tes*</Hea",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Heading",
+              "props": {},
+              "text": "Release notes"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ding>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Diff befo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "re=\"The q",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "uick brow",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n fox jum",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ps\" after",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"The qui",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ck red fo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "x leaps h",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "igh\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Diff",
+              "props": {
+                "segments": [
+                  {
+                    "op": "same",
+                    "text": "The quick "
+                  },
+                  {
+                    "op": "del",
+                    "text": "brown"
+                  },
+                  {
+                    "op": "add",
+                    "text": "red"
+                  },
+                  {
+                    "op": "same",
+                    "text": " fox "
+                  },
+                  {
+                    "op": "del",
+                    "text": "jumps"
+                  },
+                  {
+                    "op": "add",
+                    "text": "leaps high"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Chart ki",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nd=\"bars\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " labels={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "[\"Q1\", \"Q",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "2\", \"Q3\",",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \"Q4\"]} s",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eries={[{",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "name: \"Sa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "les\", val",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ues: [3, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "5]}, {nam",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e: \"Cost\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", values:",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " [1, 2, 2",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", 3]}]} u",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nit=\"k\" s",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tacked/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/2",
+              "tag": "Chart",
+              "props": {
+                "kind": "bar",
+                "labels": [
+                  "Q1",
+                  "Q2",
+                  "Q3",
+                  "Q4"
+                ],
+                "series": [
+                  {
+                    "name": "Sales",
+                    "values": [
+                      3,
+                      5,
+                      null,
+                      null
+                    ]
+                  },
+                  {
+                    "name": "Cost",
+                    "values": [
+                      1,
+                      2,
+                      2,
+                      3
+                    ]
+                  }
+                ],
+                "unit": "k",
+                "stacked": true
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  <Progre",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ss value=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{140} lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Over\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n  <Tab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/3",
+              "tag": "Progress",
+              "props": {
+                "value": 100,
+                "max": 100,
+                "label": "Over"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s>\n    <T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/4",
+              "tag": "Tabs",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/4"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ab label=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"One\"><Te",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/4/0",
+              "tag": "Tab",
+              "props": {
+                "label": "One"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/4",
+            "append": [
+              "0/4/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "xt>First ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/4/0/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "First"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0",
+            "append": [
+              "0/4/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tab with ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0/0",
+            "append": " tab with"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "`code` an",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0/0",
+            "append": " `code` an"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "d [a link",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0/0",
+            "append": "d [a link"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "](https:/",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0/0",
+            "append": "](https:/"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/example.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0/0",
+            "append": "/example."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "com).</Te",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/0/0",
+            "append": "com)."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "xt></Tab>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n    <Tab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " label=\"T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "wo\">Plain",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/4/1",
+              "tag": "Tab",
+              "props": {
+                "label": "Two"
+              },
+              "kids": [
+                "0/4/1/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/4/1/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Plain"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/4",
+            "append": [
+              "0/4/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " text in ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/1/0",
+            "append": " text in"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "a tab.</T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/4/1/0",
+            "append": " a tab."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ab>\n  </T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "abs>\n  <C",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "allout ti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tle=\"Only",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " a title\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n  <Bad",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/5",
+              "tag": "Callout",
+              "props": {
+                "tone": "info",
+                "title": "Only a title"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/5"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ge tone=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "warning\">",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/6",
+              "tag": "Badge",
+              "props": {
+                "tone": "warning"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/6"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Beta</Bad",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/6",
+            "append": "Beta"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ge>\n  <Ke",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "yValue>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/7",
+              "tag": "KeyValue",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/7"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "   <Item ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "label=\"Ve",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rsion\">0.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/7/0",
+              "tag": "Item",
+              "props": {
+                "label": "Version"
+              },
+              "text": "0."
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/7",
+            "append": [
+              "0/7/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "0.38</Ite",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/7/0",
+            "append": "0.38"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "m>\n    <I",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tem label",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"Size\" v",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "alue=\"12 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "MB\"/>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/7/1",
+              "tag": "Item",
+              "props": {
+                "label": "Size"
+              },
+              "text": "12 MB"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/7",
+            "append": [
+              "0/7/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/KeyValue",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n  <Togg",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "le bind=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "dark\" lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Dark ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "mode\"/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/8",
+              "tag": "Toggle",
+              "props": {
+                "bind": "dark",
+                "label": "Dark mode"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/8"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "dark": false
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Select ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bind=\"siz",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e\" option",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s={[\"S\", ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"M\", \"L\"]",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "} label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Size\"/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/9",
+              "tag": "Select",
+              "props": {
+                "bind": "size",
+                "label": "Size",
+                "options": [
+                  {
+                    "label": "S",
+                    "value": "S"
+                  },
+                  {
+                    "label": "M",
+                    "value": "M"
+                  },
+                  {
+                    "label": "L",
+                    "value": "L"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/9"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "dark": false,
+                "size": "S"
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Segment",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ed bind=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "plan\" opt",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ions={[{l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "abel: \"Fr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ee\", valu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e: 0}, {l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "abel: \"Pr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "o\", value",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ": 1}]}/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/10",
+              "tag": "Segmented",
+              "props": {
+                "bind": "plan",
+                "options": [
+                  {
+                    "label": "Free",
+                    "value": 0
+                  },
+                  {
+                    "label": "Pro",
+                    "value": 1
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/10"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "dark": false,
+                "size": "S",
+                "plan": 0
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  <Input ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bind=\"nam",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e\" label=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"Name\" pl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "aceholder",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"Your na",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "me\"/>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/11",
+              "tag": "Input",
+              "props": {
+                "bind": "name",
+                "label": "Name",
+                "placeholder": "Your name"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/11"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "dark": false,
+                "size": "S",
+                "plan": 0,
+                "name": ""
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Text when",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "={dark}>D",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/12",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "D",
+              "hidden": true
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/12"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ark mode ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/12",
+            "append": "ark mode"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "is on for",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/12",
+            "append": " is on for"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " {name ||",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \"you\"}, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/12",
+            "append": " you,"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "size {siz",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/12",
+            "append": " size"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e}, plan ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/12",
+            "append": " S, plan"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{plan}.</",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/12",
+            "append": " 0."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Text>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Text key=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"a/b%\">Ke",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/=a%2Fb%25",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Ke"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/=a%2Fb%25"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "yed</Text",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/=a%2Fb%25",
+            "append": "yed"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n  <Text",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " key=\"a/b",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "%\">Same k",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/14",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Same k"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/14"
+            ]
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Stack direction=\"vertical\" gap=",
+              "roots": [
+                "0"
+              ],
+              "errors": [
+                {
+                  "line": 22,
+                  "col": 3,
+                  "code": "prop",
+                  "message": "two parts share one key; the second uses its place"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ey</Text>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/14",
+            "append": "ey"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n</Stack>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n```\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Stack direction=\"vertical\" gap=",
+              "roots": [
+                "0"
+              ],
+              "errors": [
+                {
+                  "line": 22,
+                  "col": 3,
+                  "code": "prop",
+                  "message": "two parts share one key; the second uses its place"
+                }
+              ],
+              "key": "1:0:f7141490c60bf64f"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "text": "You are h",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "alfway th",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ere.\n\n```",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ui\n<Card ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "title=\"Se",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Se",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tup\">\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Setup",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Setup\">\n  <",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Progress ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Setup\">\n  <Progress",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "value={2}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " max={4} ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "label=\"2 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "of 4 step",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "s\"/>\n  <S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Progress",
+              "props": {
+                "value": 2,
+                "max": 4,
+                "label": "2 of 4 steps"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "teps>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Steps",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " <Step ti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tle=\"Inst",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "all\" stat",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "us=\"done\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "/>\n    <S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/1/0",
+              "tag": "Step",
+              "props": {
+                "title": "Install",
+                "status": "done"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0/1",
+            "append": [
+              "0/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tep title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Sign in",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" status=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"done\"/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/1/1",
+              "tag": "Step",
+              "props": {
+                "title": "Sign in",
+                "status": "done"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0/1",
+            "append": [
+              "0/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "    <Step",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " title=\"P",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "air the p",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "hone\" sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tus=\"curr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ent\">Open",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/1/2",
+              "tag": "Step",
+              "props": {
+                "title": "Pair the phone",
+                "status": "current"
+              },
+              "text": "Open"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0/1",
+            "append": [
+              "0/1/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " Settings",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0/1/2",
+            "append": " Settings"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ", then Re",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0/1/2",
+            "append": ", then Re"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "mote acce",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0/1/2",
+            "append": "mote acce"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ss.</Step",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0/1/2",
+            "append": "ss."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n    <St",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ep title=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"Try a pr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ompt\" sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tus=\"todo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"/>\n  </S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/1/3",
+              "tag": "Step",
+              "props": {
+                "title": "Try a prompt",
+                "status": "todo"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0/1",
+            "append": [
+              "0/1/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "teps>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "KeyValue>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/2",
+              "tag": "KeyValue",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n    <Ite",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "m label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Disk used",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\">41 of 1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/2/0",
+              "tag": "Item",
+              "props": {
+                "label": "Disk used"
+              },
+              "text": "41 of 1"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0/2",
+            "append": [
+              "0/2/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "00 GB</It",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0/2/0",
+            "append": "00 GB"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "em>\n  </K",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "eyValue>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "</Card>\n`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "``\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Setup\">\n  <Progress",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "3:0:b40f38750094ea8b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "text": "All three",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " take goo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "d picture",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "s. The C3",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " lasts lo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ngest; th",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "e B2 is t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "he lighte",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "st.\n\n```u",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "i\n<Card t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 5,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card t",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "itle=\"Thr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 5,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Thr",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ee small ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 5,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Three small ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "cameras\">",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Three small cameras",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 5,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Three small cameras",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "\n  <Table",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " columns=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "{[\"Camera",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "\", {label",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ": \"Price\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ", unit: \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "$\"}, {lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "el: \"Weig",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ht\", unit",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ": \"g\"}, \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "Shots per",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " charge\"]",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "}>\n    <R",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Camera",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Price",
+                    "align": "start",
+                    "unit": "$"
+                  },
+                  {
+                    "label": "Weight",
+                    "align": "start",
+                    "unit": "g"
+                  },
+                  {
+                    "label": "Shots per charge",
+                    "align": "start",
+                    "unit": null
+                  }
+                ],
+                "sort": true
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ow cells=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "{[\"A1\", 4",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "99, 320, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "410]}/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Camera",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Price",
+                    "align": "end",
+                    "unit": "$"
+                  },
+                  {
+                    "label": "Weight",
+                    "align": "end",
+                    "unit": "g"
+                  },
+                  {
+                    "label": "Shots per charge",
+                    "align": "end",
+                    "unit": null
+                  }
+                ],
+                "sort": true
+              },
+              "kids": [
+                "0/0/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/0/0",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "A1",
+                  499,
+                  320,
+                  410
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "   <Row c",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ells={[\"B",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "2\", 649, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "290, 520]",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "}/>\n    <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/0/1",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "B2",
+                  649,
+                  290,
+                  520
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "Row cells",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "={[\"C3\", ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "799, 350,",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " 610]}/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/0/2",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "C3",
+                  799,
+                  350,
+                  610
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "  </Table",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ">\n  <Char",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "t kind=\"b",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ar\" title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "=\"Shots p",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "er charge",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "\" labels=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "{[\"A1\", \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "B2\", \"C3\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "]} series",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "={[{name:",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " \"Shots\",",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " values: ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "[410, 520",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ", 610]}]}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "/>\n  <Cho",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Chart",
+              "props": {
+                "kind": "bar",
+                "labels": [
+                  "A1",
+                  "B2",
+                  "C3"
+                ],
+                "series": [
+                  {
+                    "name": "Shots",
+                    "values": [
+                      410,
+                      520,
+                      610
+                    ]
+                  }
+                ],
+                "stacked": false,
+                "title": "Shots per charge"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ice promp",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "t=\"Which ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "one do yo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "u want to",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " know mor",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "e about?\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ">\n    <Op",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/2",
+              "tag": "Choice",
+              "props": {
+                "prompt": "Which one do you want to know more about?"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "tion send",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "=\"Tell me",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " more abo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ut the A1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": ".\">A1</Op",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/2/0",
+              "tag": "Option",
+              "props": {
+                "send": "Tell me more about the A1."
+              },
+              "text": "A1"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0/2",
+            "append": [
+              "0/2/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "tion>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " <Option ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "send=\"Tel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "l me more",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": " about th",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "e B2.\">B2",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/2/1",
+              "tag": "Option",
+              "props": {
+                "send": "Tell me more about the B2."
+              },
+              "text": "B2"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0/2",
+            "append": [
+              "0/2/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "</Option>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "\n    <Opt",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ion send=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "\"Tell me ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "more abou",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "t the C3.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "\">C3</Opt",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 5,
+            "f": 0,
+            "node": {
+              "id": "0/2/2",
+              "tag": "Option",
+              "props": {
+                "send": "Tell me more about the C3."
+              },
+              "text": "C3"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 5,
+            "f": 0,
+            "id": "0/2",
+            "append": [
+              "0/2/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "ion>\n  </",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "Choice>\n<",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "/Card>\n``",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "append": "`\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 5,
+            "f": 0,
+            "live": {
+              "values": {},
+              "sent": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 5,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Three small cameras",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "5:0:cfd5d27cff721bc2"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 5,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    }
+  ],
+  "snapshot": [
+    {
+      "e": 1,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Stack direction=\"vertical\" gap=",
+            "roots": [
+              "0"
+            ],
+            "errors": [
+              {
+                "line": 22,
+                "col": 3,
+                "code": "prop",
+                "message": "two parts share one key; the second uses its place"
+              }
+            ],
+            "key": "1:0:f7141490c60bf64f"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Stack",
+              "props": {
+                "direction": "column",
+                "gap": "s",
+                "align": "center"
+              },
+              "kids": [
+                "0/0",
+                "0/1",
+                "0/2",
+                "0/3",
+                "0/4",
+                "0/5",
+                "0/6",
+                "0/7",
+                "0/8",
+                "0/9",
+                "0/10",
+                "0/11",
+                "0/12",
+                "0/=a%2Fb%25",
+                "0/14"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Heading",
+              "props": {},
+              "text": "Release notes"
+            },
+            {
+              "id": "0/1",
+              "tag": "Diff",
+              "props": {
+                "segments": [
+                  {
+                    "op": "same",
+                    "text": "The quick "
+                  },
+                  {
+                    "op": "del",
+                    "text": "brown"
+                  },
+                  {
+                    "op": "add",
+                    "text": "red"
+                  },
+                  {
+                    "op": "same",
+                    "text": " fox "
+                  },
+                  {
+                    "op": "del",
+                    "text": "jumps"
+                  },
+                  {
+                    "op": "add",
+                    "text": "leaps high"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "0/2",
+              "tag": "Chart",
+              "props": {
+                "kind": "bar",
+                "labels": [
+                  "Q1",
+                  "Q2",
+                  "Q3",
+                  "Q4"
+                ],
+                "series": [
+                  {
+                    "name": "Sales",
+                    "values": [
+                      3,
+                      5,
+                      null,
+                      null
+                    ]
+                  },
+                  {
+                    "name": "Cost",
+                    "values": [
+                      1,
+                      2,
+                      2,
+                      3
+                    ]
+                  }
+                ],
+                "unit": "k",
+                "stacked": true
+              }
+            },
+            {
+              "id": "0/3",
+              "tag": "Progress",
+              "props": {
+                "value": 100,
+                "max": 100,
+                "label": "Over"
+              }
+            },
+            {
+              "id": "0/4",
+              "tag": "Tabs",
+              "props": {},
+              "kids": [
+                "0/4/0",
+                "0/4/1"
+              ]
+            },
+            {
+              "id": "0/4/0",
+              "tag": "Tab",
+              "props": {
+                "label": "One"
+              },
+              "kids": [
+                "0/4/0/0"
+              ]
+            },
+            {
+              "id": "0/4/0/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "First tab with `code` and [a link](https://example.com)."
+            },
+            {
+              "id": "0/4/1",
+              "tag": "Tab",
+              "props": {
+                "label": "Two"
+              },
+              "kids": [
+                "0/4/1/0"
+              ]
+            },
+            {
+              "id": "0/4/1/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Plain text in a tab."
+            },
+            {
+              "id": "0/5",
+              "tag": "Callout",
+              "props": {
+                "tone": "info",
+                "title": "Only a title"
+              },
+              "text": ""
+            },
+            {
+              "id": "0/6",
+              "tag": "Badge",
+              "props": {
+                "tone": "warning"
+              },
+              "text": "Beta"
+            },
+            {
+              "id": "0/7",
+              "tag": "KeyValue",
+              "props": {},
+              "kids": [
+                "0/7/0",
+                "0/7/1"
+              ]
+            },
+            {
+              "id": "0/7/0",
+              "tag": "Item",
+              "props": {
+                "label": "Version"
+              },
+              "text": "0.0.38"
+            },
+            {
+              "id": "0/7/1",
+              "tag": "Item",
+              "props": {
+                "label": "Size"
+              },
+              "text": "12 MB"
+            },
+            {
+              "id": "0/8",
+              "tag": "Toggle",
+              "props": {
+                "bind": "dark",
+                "label": "Dark mode"
+              }
+            },
+            {
+              "id": "0/9",
+              "tag": "Select",
+              "props": {
+                "bind": "size",
+                "label": "Size",
+                "options": [
+                  {
+                    "label": "S",
+                    "value": "S"
+                  },
+                  {
+                    "label": "M",
+                    "value": "M"
+                  },
+                  {
+                    "label": "L",
+                    "value": "L"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "0/10",
+              "tag": "Segmented",
+              "props": {
+                "bind": "plan",
+                "options": [
+                  {
+                    "label": "Free",
+                    "value": 0
+                  },
+                  {
+                    "label": "Pro",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            {
+              "id": "0/11",
+              "tag": "Input",
+              "props": {
+                "bind": "name",
+                "label": "Name",
+                "placeholder": "Your name"
+              }
+            },
+            {
+              "id": "0/12",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Dark mode is on for you, size S, plan 0.",
+              "hidden": true
+            },
+            {
+              "id": "0/=a%2Fb%25",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Keyed"
+            },
+            {
+              "id": "0/14",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Same key"
+            }
+          ],
+          "live": {
+            "values": {
+              "dark": false,
+              "size": "S",
+              "plan": 0,
+              "name": ""
+            },
+            "sent": []
+          }
+        }
+      ]
+    },
+    {
+      "e": 3,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Setup\">\n  <Progress",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "3:0:b40f38750094ea8b"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Setup",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1",
+                "0/2"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Progress",
+              "props": {
+                "value": 2,
+                "max": 4,
+                "label": "2 of 4 steps"
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "Steps",
+              "props": {},
+              "kids": [
+                "0/1/0",
+                "0/1/1",
+                "0/1/2",
+                "0/1/3"
+              ]
+            },
+            {
+              "id": "0/1/0",
+              "tag": "Step",
+              "props": {
+                "title": "Install",
+                "status": "done"
+              },
+              "text": ""
+            },
+            {
+              "id": "0/1/1",
+              "tag": "Step",
+              "props": {
+                "title": "Sign in",
+                "status": "done"
+              },
+              "text": ""
+            },
+            {
+              "id": "0/1/2",
+              "tag": "Step",
+              "props": {
+                "title": "Pair the phone",
+                "status": "current"
+              },
+              "text": "Open Settings, then Remote access."
+            },
+            {
+              "id": "0/1/3",
+              "tag": "Step",
+              "props": {
+                "title": "Try a prompt",
+                "status": "todo"
+              },
+              "text": ""
+            },
+            {
+              "id": "0/2",
+              "tag": "KeyValue",
+              "props": {},
+              "kids": [
+                "0/2/0"
+              ]
+            },
+            {
+              "id": "0/2/0",
+              "tag": "Item",
+              "props": {
+                "label": "Disk used"
+              },
+              "text": "41 of 100 GB"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "e": 5,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Three small cameras",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "5:0:cfd5d27cff721bc2"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Three small cameras",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1",
+                "0/2"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Camera",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Price",
+                    "align": "end",
+                    "unit": "$"
+                  },
+                  {
+                    "label": "Weight",
+                    "align": "end",
+                    "unit": "g"
+                  },
+                  {
+                    "label": "Shots per charge",
+                    "align": "end",
+                    "unit": null
+                  }
+                ],
+                "sort": true
+              },
+              "kids": [
+                "0/0/0",
+                "0/0/1",
+                "0/0/2"
+              ]
+            },
+            {
+              "id": "0/0/0",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "A1",
+                  499,
+                  320,
+                  410
+                ]
+              }
+            },
+            {
+              "id": "0/0/1",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "B2",
+                  649,
+                  290,
+                  520
+                ]
+              }
+            },
+            {
+              "id": "0/0/2",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "C3",
+                  799,
+                  350,
+                  610
+                ]
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "Chart",
+              "props": {
+                "kind": "bar",
+                "labels": [
+                  "A1",
+                  "B2",
+                  "C3"
+                ],
+                "series": [
+                  {
+                    "name": "Shots",
+                    "values": [
+                      410,
+                      520,
+                      610
+                    ]
+                  }
+                ],
+                "stacked": false,
+                "title": "Shots per charge"
+              }
+            },
+            {
+              "id": "0/2",
+              "tag": "Choice",
+              "props": {
+                "prompt": "Which one do you want to know more about?"
+              },
+              "kids": [
+                "0/2/0",
+                "0/2/1",
+                "0/2/2"
+              ]
+            },
+            {
+              "id": "0/2/0",
+              "tag": "Option",
+              "props": {
+                "send": "Tell me more about the A1."
+              },
+              "text": "A1"
+            },
+            {
+              "id": "0/2/1",
+              "tag": "Option",
+              "props": {
+                "send": "Tell me more about the B2."
+              },
+              "text": "B2"
+            },
+            {
+              "id": "0/2/2",
+              "tag": "Option",
+              "props": {
+                "send": "Tell me more about the C3."
+              },
+              "text": "C3"
+            }
+          ],
+          "live": {
+            "values": {},
+            "sent": []
+          }
+        }
+      ]
+    }
+  ]
+}

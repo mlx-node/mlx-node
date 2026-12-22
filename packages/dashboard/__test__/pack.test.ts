@@ -209,6 +209,7 @@ function workerFile(): { name: string; path: string; text: string } {
 const DEPENDENCIES = [
   '@huggingface/hub',
   '@mlx-node/agent',
+  '@mlx-node/genui',
   '@mlx-node/image',
   '@mlx-node/lm',
   '@mlx-node/server',

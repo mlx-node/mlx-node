@@ -1175,18 +1175,24 @@ describe('buildTimeline: work per lane', () => {
     }
   });
 
+  /** CPU time of this thread: a loaded machine stretches the wall clock, not the work these limits guard. */
+  function threadCpuMs(): number {
+    const { user, system } = process.threadCpuUsage();
+    return (user + system) / 1000;
+  }
+
   it('a child lane of 16,000 tool calls stays well under a second and keeps the longest spans', () => {
     const n = 16_000;
     const child: DigestEntry[] = [];
     for (let i = 0; i < n; i += 1) child.push(tool(20 + i * 600, 120 + i * 600));
     const runEnd = 10 + n * 600 + 1000;
-    const started = performance.now();
+    const started = threadCpuMs();
     const lastTool = 20 + (n - 1) * 600;
     const retries = Array.from({ length: 20_000 }, (_, i) => retry(lastTool + 1 + i * 0.004));
     const result = build([user(0), spawn(10, B, runEnd), turnEnd(runEnd + 10)], {
       files: { [B]: { ok: true, source: source(child, retries) } },
     });
-    const elapsed = performance.now() - started;
+    const elapsed = threadCpuMs() - started;
     expect(elapsed).toBeLessThan(1000);
     expect(spansOf(result, B)).toHaveLength(MAX_LANE_SPANS);
     expect(result.notes.droppedSpans).toBe(2 * n - MAX_LANE_SPANS);
@@ -1201,9 +1207,9 @@ describe('buildTimeline: work per lane', () => {
       entries.push(spawn(50 + i * 600, B, 60 + i * 600));
     }
     entries.push(turnEnd(10 + n * 600 + 1000));
-    const started = performance.now();
+    const started = threadCpuMs();
     const result = build(entries);
-    expect(performance.now() - started).toBeLessThan(1000);
+    expect(threadCpuMs() - started).toBeLessThan(1000);
     expect(result.notes.droppedSpans).toBe(2 * n - MAX_LANE_SPANS + (n - MAX_LANE_SPANS));
   }, 60_000);
 });

@@ -56,6 +56,7 @@ import {
   TimelineSection,
   TrendSection,
 } from './data-sections';
+import { GenUiSettledSection, GenUiStatesSection, GenUiStreamingSection } from './genui-sections';
 import {
   AgentMarkSection,
   ChoiceSection,
@@ -577,6 +578,24 @@ function Gallery(): ReactElement {
         note="Python, TypeScript, shell, JSON and diff fences in syntax colors; the untagged and the Ruby fence stay plain. The second answer streams 7 characters every 10 ms. The last panel is 2,000 lines."
       >
         <CodeHighlightSection />
+      </Section>
+      <Section
+        title="Generated views · settled"
+        note="The engine's recordings from their snapshots. Controls work: a stand-in host echoes values after 90 ms; Book, an option or a button shows its check for 1.2 s, then the picked look stays."
+      >
+        <GenUiSettledSection />
+      </Section>
+      <Section
+        title="Generated views · streaming"
+        note="The same recordings call by call, one every 45 ms: parts fade in and rise as they arrive; the hotel view is built after the answer (building, then the parts)."
+      >
+        <GenUiStreamingSection />
+      </Section>
+      <Section
+        title="Generated views · states"
+        note="What no recording holds: broken and failed inline views (code + Fix), a waiting inline view (nothing), a pass building, failed (Try again, Show source), refused (the problem line), and line and area charts."
+      >
+        <GenUiStatesSection />
       </Section>
       <Section
         title="PlanList, EventRow, RuleLabel, ThreadMark"

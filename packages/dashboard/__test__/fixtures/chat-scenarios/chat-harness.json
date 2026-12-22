@@ -676,6 +676,48 @@
       ]
     },
     {
+      "match": "genui-broken",
+      "steps": [
+        {
+          "text": "The view below went wrong.\n\n```ui\n<Card title=\"Plan\"\n  <Stat label=\"Cost\" value={12}\n```\n",
+          "chunk": 9,
+          "delayMs": 10
+        },
+        {
+          "turnCompleted": {
+            "inputTokens": 300,
+            "outputTokens": 120
+          }
+        },
+        {
+          "end": {
+            "stopReason": "end_turn"
+          }
+        }
+      ]
+    },
+    {
+      "match": "genui",
+      "steps": [
+        {
+          "text": "Here is the trip at a glance.\n\n```ui\n<Card title=\"Trip\">\n  <Columns>\n    <Stat label=\"Days\" value={5}/>\n    <Stat label=\"Budget\" value={format(1800, \"currency\", \"USD\")} delta=\"-5%\" tone=\"success\"/>\n  </Columns>\n  <Badge tone=\"success\">Booked</Badge>\n</Card>\n```\n\nThen choose how to travel between the cities.\n\n```ui\n<Choice prompt=\"How do you want to travel?\">\n  <Option send=\"Show me train times.\" detail=\"2 h 15 min\">Train</Option>\n  <Option send=\"Show me flights.\" detail=\"1 h 10 min\">Plane</Option>\n</Choice>\n```\n\nI can also compare the hotels.\n\n```ui-request\n{intent: \"compare the hotels by price and distance\", data: {hotels: [{name: \"Sora\", price: 120, km: 0.4}, {name: \"Mori\", price: 95, km: 1.8}]}}\n```\n",
+          "chunk": 9,
+          "delayMs": 10
+        },
+        {
+          "turnCompleted": {
+            "inputTokens": 300,
+            "outputTokens": 120
+          }
+        },
+        {
+          "end": {
+            "stopReason": "end_turn"
+          }
+        }
+      ]
+    },
+    {
       "match": "",
       "steps": [
         {

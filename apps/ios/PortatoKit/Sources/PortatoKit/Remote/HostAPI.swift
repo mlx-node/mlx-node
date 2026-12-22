@@ -60,6 +60,8 @@ struct HostPing: Sendable, Equatable {
   var deviceKind: String?
   /// Whether the host can send pushes to this device. Nil: its Portato is from before pushes.
   var push: Bool?
+  /// The host builds views from the `ui` fences of answers. Nil: its Portato is from before views.
+  var ui: Bool?
   /// When this device asked. The host can have changed since then.
   var askedAt = ContinuousClock.now
 
@@ -73,6 +75,7 @@ struct HostPing: Sendable, Equatable {
     relay = Self.relay(json)
     deviceKind = json.deviceKind.string
     push = json.push.bool
+    ui = json.ui.bool
   }
 
   /// No `relay` field, or a bad one, changes nothing. `null` says that the host has none.

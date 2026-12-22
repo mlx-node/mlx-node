@@ -11,8 +11,10 @@ the runtime over a MessagePort. That deletes a whole class of exposure rather th
 guarding it — there is no port to bind, nothing to firewall, and no `--host` that can
 put an unauthenticated control panel API on a LAN.
 
-The dashboard still never links the native addon (no Metal init, instant start), and
-all data still comes from disk under `~/.mlx-node`.
+The dashboard still never links the native addon `@mlx-node/core` (no Metal init, instant start). On first use it
+loads the small `@mlx-node/genui` addon (no Metal), which turns ` ```ui ` fences into views
+([intelligent-ui.md](intelligent-ui.md)), as it loads `@napi-rs/keyring` for secrets. All data still comes from disk
+under `~/.mlx-node`.
 
 [Portato](../packages/desktop/README.md) downloads app updates in the
 background. Use **Restart to Update…** from the tray when ready, or **Check for Updates…**
@@ -23,7 +25,7 @@ to check manually. On DGX Spark (Linux arm64) the app only tells you about a new
 ## Where it runs
 
 ```
-CONTROL PANEL  utilityProcess               no native addon
+CONTROL PANEL  utilityProcess               no @mlx-node/core
   createDashboardRuntime()
     main thread   DownloadManager + the RPC transport      async only
                   ChatService: one mlx-agent per mode (ACP over stdio)

@@ -157,3 +157,14 @@
   display: inline-flex;
   flex: none;
 }
+
+.root[data-wrap] .label,
+.root[data-wrap] .text {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.root[data-wrap][data-layout='rows'] > .row {
+  align-items: start;
+}

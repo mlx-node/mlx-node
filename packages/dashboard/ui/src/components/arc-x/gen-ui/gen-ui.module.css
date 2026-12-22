@@ -1,0 +1,521 @@
+/* The block fills the answer column, like a code panel. Its width decides when a row becomes a column. */
+.block {
+  container: gen-ui / inline-size;
+  min-width: 0;
+}
+
+/* The box follows a growing view with a spring: what has not fit yet stays inside it, never over the text under it. */
+.swap {
+  clip-path: inset(calc(var(--space-6) * -1) calc(var(--space-6) * -1) calc(var(--space-1) * -1));
+}
+
+.stage {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.column {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+}
+
+.part {
+  min-width: 0;
+}
+
+/* Tones: the hue of a state, and its ink for words. */
+.tone {
+  --ui-hue: var(--text-secondary);
+  --ui-ink: var(--text-secondary);
+}
+
+.tone[data-tone='info'] {
+  --ui-hue: var(--info);
+  --ui-ink: color-mix(in oklab, var(--info) 84%, var(--foreground));
+}
+
+.tone[data-tone='success'] {
+  --ui-hue: var(--success);
+  --ui-ink: color-mix(in oklab, var(--success) 84%, var(--foreground));
+}
+
+.tone[data-tone='warning'] {
+  --ui-hue: var(--warning);
+  --ui-ink: color-mix(in oklab, var(--warning) 76%, var(--foreground));
+}
+
+.tone[data-tone='danger'] {
+  --ui-hue: var(--danger);
+  --ui-ink: color-mix(in oklab, var(--danger) 84%, var(--foreground));
+}
+
+.stack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+}
+
+.stack[data-gap='s'] {
+  gap: var(--space-2);
+}
+
+.stack[data-gap='l'] {
+  gap: var(--space-5);
+}
+
+.stack[data-direction='column'][data-align='center'] > :not([data-fill]) {
+  align-self: center;
+}
+
+.stack[data-direction='column'][data-align='end'] > :not([data-fill]) {
+  align-self: flex-end;
+}
+
+.stack[data-direction='row'] {
+  flex-flow: row wrap;
+  align-items: flex-start;
+}
+
+.stack[data-direction='row'][data-align='center'] {
+  align-items: center;
+}
+
+.stack[data-direction='row'][data-align='end'] {
+  align-items: flex-end;
+}
+
+.stack[data-direction='row'] > .part {
+  flex: 0 1 auto;
+}
+
+.stack[data-direction='row'] > .part[data-fill] {
+  flex: 1 1 220px;
+}
+
+/* Cards side by side end on one line. */
+.stack[data-direction='row'][data-align='start'] > .part[data-tag='Card'],
+.columns > .part[data-tag='Card'] {
+  display: grid;
+  align-self: stretch;
+}
+
+/* On a narrow answer a wide part takes a line of its own; badges and buttons still flow. */
+@container gen-ui (max-width: 480px) {
+  .stack[data-direction='row'] > .part[data-fill] {
+    flex-basis: 100%;
+  }
+}
+
+.columns {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: var(--space-3);
+}
+
+.stats {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+  gap: var(--space-3) var(--space-5);
+}
+
+/* The answer's h3. */
+.heading {
+  margin: 0;
+  font-size: calc(1em * 14 / 13);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.text[data-muted] > div {
+  color: var(--text-secondary);
+}
+
+/* Inline words inside a part take the part's type. */
+.detail > div {
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+}
+
+.flatCard {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3);
+}
+
+.cardHead {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-0-5);
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.cardSub {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.stat {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: var(--space-1);
+}
+
+.statLabel {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.statReading {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1);
+}
+
+/* With no delta to color, the tone is the number's. */
+.statTone {
+  color: var(--ui-ink);
+}
+
+.statText {
+  min-width: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: 500;
+  letter-spacing: var(--tracking-display);
+  line-height: 1.1;
+  overflow-wrap: anywhere;
+}
+
+.statUnit {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.delta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  color: var(--ui-ink);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.badge {
+  vertical-align: middle;
+}
+
+/* A cell wraps at a readable width; the table scrolls sideways before it cuts one. */
+.cellText {
+  display: inline-block;
+  max-width: 32ch;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.cellText:not([data-tone='neutral']) {
+  color: var(--ui-ink);
+}
+
+/* The rule between the step dots. */
+.steps > li {
+  position: relative;
+}
+
+.steps > li:not(:last-child)::after {
+  position: absolute;
+  top: 24px;
+  bottom: calc(4px - var(--space-3));
+  left: 9.5px;
+  width: 1px;
+  background: var(--border);
+  content: '';
+}
+
+.diff {
+  margin: 0;
+  line-height: var(--leading-prose);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.added {
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--success) 18%, transparent);
+  color: var(--foreground);
+  text-decoration: none;
+}
+
+.removed {
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--danger) 14%, transparent);
+  color: var(--foreground);
+  text-decoration: line-through;
+  text-decoration-color: var(--danger);
+}
+
+/* A note with the tone's rule along its leading edge: the panel look, or flat inside a card. */
+.callout {
+  position: relative;
+  box-sizing: border-box;
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  column-gap: var(--space-2-5);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+
+/* The tone's rule along the leading edge, straight inside the rounded box. */
+.callout::before {
+  position: absolute;
+  top: var(--space-3);
+  bottom: var(--space-3);
+  left: -1px;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--ui-ink);
+  content: '';
+}
+
+.callout[data-flat] {
+  padding: var(--space-0-5) 0 var(--space-0-5) var(--space-3-5);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.callout[data-flat]::before {
+  top: 0;
+  bottom: 0;
+  left: 0;
+}
+
+.calloutIcon {
+  margin-top: 3px;
+  color: var(--ui-hue);
+}
+
+.calloutBody {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-0-5);
+}
+
+.calloutTitle {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.choice {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.prompt {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.tiles {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+  gap: var(--space-2);
+}
+
+.tiles > .part {
+  display: grid;
+}
+
+.tile {
+  box-sizing: border-box;
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-3-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-standard) var(--ease-standard),
+    box-shadow var(--duration-standard) var(--ease-standard);
+}
+
+.tile[data-picked] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.tile:disabled {
+  cursor: not-allowed;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tile:not(:disabled):hover {
+    border-color: var(--border-strong);
+  }
+  .tile[data-picked]:not(:disabled):hover {
+    border-color: var(--accent);
+  }
+}
+
+.tileTop {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.tileLabel {
+  min-width: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.tileDetail {
+  color: var(--text-secondary);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.tileMark {
+  position: relative;
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 3px;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  transition:
+    background-color var(--duration-standard) var(--ease-standard),
+    box-shadow var(--duration-standard) var(--ease-standard);
+}
+
+.tile[data-picked] .tileMark {
+  background: var(--accent);
+  box-shadow: none;
+  color: var(--accent-foreground);
+}
+
+.tileMark > .sentMark {
+  position: absolute;
+  inset: 0;
+}
+
+.list[data-answered] [role='radio'][aria-checked='false'] {
+  opacity: 0.6;
+  transition: opacity var(--duration-spring) var(--ease-spring);
+}
+
+.sentMark {
+  position: relative;
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: var(--radius-pill);
+  vertical-align: middle;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The label over a segmented control, as the Arc select draws its own. */
+.fieldLabel {
+  display: block;
+  margin-bottom: var(--space-1-5);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.field {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.notice {
+  display: grid;
+  min-width: 0;
+}
+
+.noticeActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.source {
+  overflow: clip;
+}
+
+.source > * {
+  margin-top: var(--space-2);
+}
+
+.broken {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+/* The place of a view that is being built: its height is kept, so the answer under it does not jump. */
+.building {
+  min-height: 120px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile,
+  .tileMark,
+  .list[data-answered] [role='radio'][aria-checked='false'] {
+    transition-duration: var(--duration-instant);
+  }
+}

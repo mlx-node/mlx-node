@@ -949,6 +949,7 @@ jobs:
               'Uninstall.exe',
               '.portato-manifest.txt',
               'resources\app\package.json',
+              'resources\app\node_modules\@mlx-node\genui\mlx-genui.win32-arm64-msvc.node',
               'resources\native\mlx-core.win32-arm64-msvc.node',
               'resources\native\openblas.dll',
               'resources\native\mlx-agent.exe',
@@ -1906,7 +1907,10 @@ jobs:
             || { echo "::error::/usr/bin/portato does not resolve to /opt/Portato/portato"; exit 1; }
           desktop-file-validate /usr/share/applications/portato.desktop
           ls -l /opt/Portato/chrome-sandbox
-          for binary in /opt/Portato/portato /opt/Portato/resources/native/mlx-core.linux-arm64-gnu.node; do
+          for binary in \
+            /opt/Portato/portato \
+            /opt/Portato/resources/native/mlx-core.linux-arm64-gnu.node \
+            /opt/Portato/resources/app/node_modules/@mlx-node/genui/mlx-genui.linux-arm64-gnu.node; do
             out="$(LD_LIBRARY_PATH=/usr/local/cuda-13.0/compat ldd "$binary")"
             printf '%s\n' "$out"
             if grep -Fq 'not found' <<< "$out"; then

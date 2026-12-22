@@ -1,0 +1,1419 @@
+//! The tag table (section 5): content model, props, defaults, enums, aliases, and the props each tag sends.
+
+use serde_json::{Map, Value};
+
+use crate::diff::segments;
+use crate::format::{number_of, show_num, show_nums};
+use crate::value::{MAX_STR, as_f64, cut_to, display_text, num, strict_eq, utf16_len};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tag {
+    Group,
+    Card,
+    Stack,
+    Columns,
+    Heading,
+    Text,
+    Stat,
+    KeyValue,
+    Item,
+    Table,
+    Row,
+    Chart,
+    Steps,
+    Step,
+    Diff,
+    Callout,
+    Badge,
+    Progress,
+    Tabs,
+    Tab,
+    Choice,
+    Option,
+    Button,
+    State,
+    Slider,
+    Toggle,
+    Select,
+    Segmented,
+    Input,
+    NumberField,
+}
+
+/// What a tag holds between its start and end tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// Parts: elements become nodes, stray text becomes `Text` nodes.
+    Parts,
+    /// Only the one child tag; anything else is dropped.
+    List(Tag),
+    /// The main text; elements inside are flattened into it.
+    Inline,
+    /// Nothing; content is dropped.
+    Leaf,
+}
+
+pub const TONES: [&str; 5] = ["neutral", "info", "success", "warning", "danger"];
+
+/// Words of other UI libraries for the words of the catalog, as `plain_word` writes them.
+type Aliases = [(&'static str, &'static str)];
+const TONE_WORDS: &Aliases = &[
+    ("default", "neutral"),
+    ("muted", "neutral"),
+    ("secondary", "neutral"),
+    ("primary", "info"),
+    ("accent", "info"),
+    ("information", "info"),
+    ("note", "info"),
+    ("tip", "info"),
+    ("positive", "success"),
+    ("good", "success"),
+    ("ok", "success"),
+    ("warn", "warning"),
+    ("caution", "warning"),
+    ("error", "danger"),
+    ("critical", "danger"),
+    ("negative", "danger"),
+    ("bad", "danger"),
+    ("destructive", "danger"),
+];
+const STATUS_WORDS: &Aliases = &[
+    ("pending", "todo"),
+    ("upcoming", "todo"),
+    ("planned", "todo"),
+    ("next", "todo"),
+    ("active", "current"),
+    ("in-progress", "current"),
+    ("doing", "current"),
+    ("now", "current"),
+    ("complete", "done"),
+    ("completed", "done"),
+    ("finished", "done"),
+];
+const GAP_WORDS: &Aliases = &[
+    ("small", "s"),
+    ("sm", "s"),
+    ("medium", "m"),
+    ("md", "m"),
+    ("large", "l"),
+    ("lg", "l"),
+];
+const ALIGN_WORDS: &Aliases = &[
+    ("left", "start"),
+    ("top", "start"),
+    ("flex-start", "start"),
+    ("middle", "center"),
+    ("right", "end"),
+    ("bottom", "end"),
+    ("flex-end", "end"),
+];
+
+fn plain_word(s: &str) -> String {
+    s.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// The words of a state name, for a control with no label: `monthlyRate` and `monthly_rate` are "Monthly rate".
+fn words_of_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut lower = false;
+    for c in name.chars() {
+        if matches!(c, '_' | '-' | '$') {
+            lower = false;
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c.is_uppercase() && lower {
+            out.push(' ');
+        }
+        lower = c.is_lowercase() || c.is_ascii_digit();
+        if out.is_empty() {
+            out.extend(c.to_uppercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+impl Tag {
+    pub fn lookup(name: &str) -> Option<Tag> {
+        Some(match name {
+            "Card" => Tag::Card,
+            "Stack" => Tag::Stack,
+            "Columns" => Tag::Columns,
+            "Heading" => Tag::Heading,
+            "Text" => Tag::Text,
+            "Stat" => Tag::Stat,
+            "KeyValue" => Tag::KeyValue,
+            "Item" => Tag::Item,
+            "Table" => Tag::Table,
+            "Row" => Tag::Row,
+            "Chart" => Tag::Chart,
+            "Steps" => Tag::Steps,
+            "Step" => Tag::Step,
+            "Diff" => Tag::Diff,
+            "Callout" => Tag::Callout,
+            "Badge" => Tag::Badge,
+            "Progress" => Tag::Progress,
+            "Tabs" => Tag::Tabs,
+            "Tab" => Tag::Tab,
+            "Choice" => Tag::Choice,
+            "Option" => Tag::Option,
+            "Button" => Tag::Button,
+            "State" => Tag::State,
+            "Slider" => Tag::Slider,
+            "Toggle" => Tag::Toggle,
+            "Select" => Tag::Select,
+            "Segmented" => Tag::Segmented,
+            "Input" => Tag::Input,
+            "NumberField" => Tag::NumberField,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tag::Group => "Group",
+            Tag::Card => "Card",
+            Tag::Stack => "Stack",
+            Tag::Columns => "Columns",
+            Tag::Heading => "Heading",
+            Tag::Text => "Text",
+            Tag::Stat => "Stat",
+            Tag::KeyValue => "KeyValue",
+            Tag::Item => "Item",
+            Tag::Table => "Table",
+            Tag::Row => "Row",
+            Tag::Chart => "Chart",
+            Tag::Steps => "Steps",
+            Tag::Step => "Step",
+            Tag::Diff => "Diff",
+            Tag::Callout => "Callout",
+            Tag::Badge => "Badge",
+            Tag::Progress => "Progress",
+            Tag::Tabs => "Tabs",
+            Tag::Tab => "Tab",
+            Tag::Choice => "Choice",
+            Tag::Option => "Option",
+            Tag::Button => "Button",
+            Tag::State => "State",
+            Tag::Slider => "Slider",
+            Tag::Toggle => "Toggle",
+            Tag::Select => "Select",
+            Tag::Segmented => "Segmented",
+            Tag::Input => "Input",
+            Tag::NumberField => "NumberField",
+        }
+    }
+
+    pub fn content(self) -> Content {
+        match self {
+            Tag::Group | Tag::Card | Tag::Stack | Tag::Columns | Tag::Tab => Content::Parts,
+            Tag::KeyValue => Content::List(Tag::Item),
+            Tag::Table => Content::List(Tag::Row),
+            Tag::Steps => Content::List(Tag::Step),
+            Tag::Tabs => Content::List(Tag::Tab),
+            Tag::Choice => Content::List(Tag::Option),
+            Tag::Heading
+            | Tag::Text
+            | Tag::Item
+            | Tag::Step
+            | Tag::Callout
+            | Tag::Badge
+            | Tag::Option
+            | Tag::Button => Content::Inline,
+            Tag::Stat
+            | Tag::Row
+            | Tag::Chart
+            | Tag::Diff
+            | Tag::Progress
+            | Tag::State
+            | Tag::Slider
+            | Tag::Toggle
+            | Tag::Select
+            | Tag::Segmented
+            | Tag::Input
+            | Tag::NumberField => Content::Leaf,
+        }
+    }
+
+    /// The parent a child-only tag needs. Outside it the tag is a `Group`.
+    pub fn parent(self) -> Option<Tag> {
+        match self {
+            Tag::Item => Some(Tag::KeyValue),
+            Tag::Row => Some(Tag::Table),
+            Tag::Step => Some(Tag::Steps),
+            Tag::Tab => Some(Tag::Tabs),
+            Tag::Option => Some(Tag::Choice),
+            _ => None,
+        }
+    }
+
+    /// Inline tags whose text keeps its inline Markdown.
+    pub fn marks(self) -> bool {
+        matches!(self, Tag::Text | Tag::Callout | Tag::Step)
+    }
+
+    pub fn is_control(self) -> bool {
+        matches!(
+            self,
+            Tag::Slider
+                | Tag::Toggle
+                | Tag::Select
+                | Tag::Segmented
+                | Tag::Input
+                | Tag::NumberField
+        )
+    }
+
+    /// Nodes with `kids` in what they send.
+    pub fn has_kids(self) -> bool {
+        matches!(self.content(), Content::Parts | Content::List(_))
+    }
+
+    fn fallback(self) -> Option<&'static str> {
+        match self {
+            Tag::Heading | Tag::Text | Tag::Callout | Tag::Badge => Some("text"),
+            Tag::Item => Some("value"),
+            Tag::Option | Tag::Button => Some("label"),
+            _ => None,
+        }
+    }
+}
+
+/// One error found while resolving props: byte offset in the fence body, code, message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropError {
+    pub at: u32,
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// An attribute value after evaluation, with its offset in the body.
+pub struct AttrValue<'a> {
+    pub name: &'a str,
+    pub value: &'a Value,
+    pub at: u32,
+}
+
+/// What the parent and the children say, for the tags that need it.
+#[derive(Default)]
+pub struct Context {
+    /// A `Row`: the column count of its `Table`.
+    pub columns: Option<usize>,
+    /// A `Table`: per column, whether every non-null cell of its rows is a number (and one is).
+    pub numeric: Vec<bool>,
+    /// The count of child nodes of the list tag (`Item` in `KeyValue`, …).
+    pub items: usize,
+    /// An inline tag whose text has an expression in it: with no text now, the part is blank, not broken.
+    pub live_text: bool,
+}
+
+pub enum Resolved {
+    Node {
+        props: Map<String, Value>,
+        text: Option<String>,
+    },
+    Broken(String),
+    /// Its text comes from an expression that gives none now: `{over && "Over budget"}`. It is hidden.
+    Blank,
+}
+
+struct Reader<'a, 'b> {
+    tag: Tag,
+    attrs: &'a [AttrValue<'a>],
+    errors: &'b mut Vec<PropError>,
+    at: u32,
+}
+
+impl<'a> Reader<'a, '_> {
+    fn find(&self, name: &str) -> Option<&'a AttrValue<'a>> {
+        self.attrs.iter().rev().find(|a| a.name == name)
+    }
+
+    fn bad(&mut self, at: u32, message: String) {
+        self.errors.push(PropError {
+            at,
+            code: "prop",
+            message,
+        });
+    }
+
+    fn present(&self, name: &str) -> bool {
+        self.find(name).is_some_and(|a| !a.value.is_null())
+    }
+
+    /// A text prop: a string, or a number printed.
+    fn string(&mut self, name: &str) -> Option<String> {
+        let a = self.find(name)?;
+        let (value, at) = (a.value, a.at);
+        match value {
+            Value::String(s) => {
+                let mut s = s.clone();
+                cut_to(&mut s, MAX_STR);
+                Some(s)
+            }
+            Value::Number(n) => Some(show_num(n.as_f64().unwrap_or(0.0))),
+            Value::Null => None,
+            _ => {
+                let tag = self.tag.name();
+                self.bad(at, format!("{tag} {name} must be text"));
+                None
+            }
+        }
+    }
+
+    fn unit(&mut self) -> Option<String> {
+        self.string("unit").map(|unit| unit.trim().to_string())
+    }
+
+    /// A text prop that shows as plain words.
+    fn words(&mut self, name: &str) -> Option<String> {
+        self.string(name).map(plain)
+    }
+
+    /// A number prop: a number, or a numeric string.
+    fn number(&mut self, name: &str) -> Option<f64> {
+        let a = self.find(name)?;
+        let (value, at) = (a.value, a.at);
+        match value {
+            Value::Null => None,
+            v => match number_of(v) {
+                Some(x) => Some(x),
+                None => {
+                    let tag = self.tag.name();
+                    self.bad(at, format!("{tag} {name} must be a number"));
+                    None
+                }
+            },
+        }
+    }
+
+    /// A number or a string, kept as given (a numeric string stays a string).
+    fn number_or_string(&mut self, name: &str) -> Option<Value> {
+        let a = self.find(name)?;
+        let (value, at) = (a.value, a.at);
+        match value {
+            Value::Number(_) => Some(value.clone()),
+            Value::String(s) => {
+                let mut s = s.clone();
+                cut_to(&mut s, MAX_STR);
+                Some(Value::String(plain(s)))
+            }
+            Value::Null => None,
+            _ => {
+                let tag = self.tag.name();
+                self.bad(at, format!("{tag} {name} must be a number or text"));
+                None
+            }
+        }
+    }
+
+    fn boolean(&mut self, name: &str, default: bool) -> bool {
+        let Some(a) = self.find(name) else {
+            return default;
+        };
+        let (value, at) = (a.value, a.at);
+        match value {
+            Value::Bool(b) => *b,
+            Value::Null => default,
+            _ => {
+                let tag = self.tag.name();
+                self.bad(at, format!("{tag} {name} must be true or false"));
+                default
+            }
+        }
+    }
+
+    /// An enum prop: one of `allowed` (with aliases as `(alias, value)`), else the default.
+    fn choice(
+        &mut self,
+        name: &str,
+        allowed: &[&'static str],
+        aliases: &Aliases,
+        default: &'static str,
+    ) -> &'static str {
+        let Some(a) = self.find(name) else {
+            return default;
+        };
+        let (value, at) = (a.value, a.at);
+        if let Value::String(s) = value {
+            let word = plain_word(s);
+            if let Some(hit) = allowed.iter().find(|x| **x == word) {
+                return hit;
+            }
+            if let Some((_, hit)) = aliases.iter().find(|(alias, _)| *alias == word) {
+                return hit;
+            }
+        }
+        if !value.is_null() {
+            let tag = self.tag.name();
+            self.bad(
+                at,
+                format!("{tag} {name} must be one of {}", allowed.join(", ")),
+            );
+        }
+        default
+    }
+
+    fn tone(&mut self, default: &'static str) -> &'static str {
+        self.choice("tone", &TONES, TONE_WORDS, default)
+    }
+
+    /// Given, but `null`: an expression that has no value now, such as a division by 0.
+    fn is_null(&self, name: &str) -> bool {
+        self.find(name).is_some_and(|a| a.value.is_null())
+    }
+
+    fn required(&mut self, what: &str) -> Resolved {
+        let tag = self.tag.name();
+        let reason = format!("{tag} needs {what}");
+        self.errors.push(PropError {
+            at: self.at,
+            code: "required",
+            message: reason.clone(),
+        });
+        Resolved::Broken(reason)
+    }
+}
+
+fn put(props: &mut Map<String, Value>, name: &str, value: Option<String>) {
+    if let Some(v) = value {
+        props.insert(name.to_string(), Value::String(v));
+    }
+}
+
+fn put_str(props: &mut Map<String, Value>, name: &str, value: &str) {
+    props.insert(name.to_string(), Value::String(value.to_string()));
+}
+
+/// Resolve a node's props and text. `text` is the children's text for inline tags (`None` for others); `closed`
+/// says whether the element has ended, so its children are known.
+pub fn resolve(
+    tag: Tag,
+    attrs: &[AttrValue<'_>],
+    text: Option<String>,
+    closed: bool,
+    ctx: &Context,
+    at: u32,
+    errors: &mut Vec<PropError>,
+) -> Resolved {
+    let mut r = Reader {
+        tag,
+        attrs,
+        errors,
+        at,
+    };
+    let mut props = Map::new();
+    let mut text = text.map(|t| {
+        if tag.marks() {
+            images_to_alt(&t)
+        } else {
+            strip_marks(&t)
+        }
+    });
+    if tag.content() == Content::Inline && text.as_deref().is_none_or(str::is_empty) {
+        let given = tag.fallback().and_then(|prop| match r.find(prop)?.value {
+            Value::Bool(b) if tag == Tag::Item => Some(if *b { "Yes" } else { "No" }.into()),
+            _ => r.string(prop),
+        });
+        if let Some(t) = given {
+            text = Some(if tag.marks() {
+                images_to_alt(&t)
+            } else {
+                strip_marks(&t)
+            });
+        }
+        if text.is_none() {
+            text = Some(String::new());
+        }
+    }
+    let empty = text.as_deref().is_none_or(|t| t.trim().is_empty());
+    let needs_text = match tag {
+        Tag::Heading | Tag::Text | Tag::Badge | Tag::Option | Tag::Button => true,
+        Tag::Callout => !r
+            .find("title")
+            .is_some_and(|a| a.value.as_str().is_none_or(|t| !t.trim().is_empty())),
+        _ => false,
+    };
+    if empty && needs_text && ctx.live_text {
+        return Resolved::Blank;
+    }
+    match tag {
+        Tag::Group | Tag::Columns | Tag::KeyValue | Tag::Steps | Tag::Tabs | Tag::State => {}
+        Tag::Card => {
+            put(&mut props, "title", r.words("title"));
+            put(&mut props, "subtitle", r.words("subtitle"));
+            put_str(&mut props, "tone", r.tone("neutral"));
+        }
+        Tag::Stack => {
+            let d = r.choice(
+                "direction",
+                &["column", "row"],
+                &[("horizontal", "row"), ("vertical", "column")],
+                "column",
+            );
+            let g = r.choice("gap", &["s", "m", "l"], GAP_WORDS, "m");
+            let a = r.choice("align", &["start", "center", "end"], ALIGN_WORDS, "start");
+            put_str(&mut props, "direction", d);
+            put_str(&mut props, "gap", g);
+            put_str(&mut props, "align", a);
+        }
+        Tag::Heading | Tag::Badge => {
+            if tag == Tag::Badge {
+                put_str(&mut props, "tone", r.tone("neutral"));
+            }
+            if closed && empty {
+                return r.required("text");
+            }
+        }
+        Tag::Text => {
+            let muted = r.boolean("muted", false);
+            props.insert("muted".into(), Value::Bool(muted));
+            if closed && empty {
+                return r.required("text");
+            }
+        }
+        Tag::Stat => {
+            let label = r.words("label");
+            let value = if r.is_null("value") {
+                Some(Value::String("—".into()))
+            } else {
+                r.number_or_string("value")
+            };
+            let unit = r.unit();
+            let delta = r.number_or_string("delta");
+            let tone = r.tone("neutral");
+            let Some(label) = label else {
+                return r.required("a label");
+            };
+            let Some(value) = value else {
+                return r.required("a value");
+            };
+            props.insert("label".into(), Value::String(label));
+            props.insert("value".into(), value);
+            put(&mut props, "unit", unit);
+            if let Some(delta) = delta {
+                props.insert("delta".into(), delta);
+            }
+            put_str(&mut props, "tone", tone);
+        }
+        Tag::Item => {
+            let Some(label) = r.words("label") else {
+                return r.required("a label");
+            };
+            props.insert("label".into(), Value::String(label));
+        }
+        Tag::Table => {
+            let sort = r.boolean("sort", true);
+            let Some(columns) = table_columns(&mut r, &ctx.numeric) else {
+                return r.required("columns");
+            };
+            props.insert("columns".into(), Value::Array(columns));
+            props.insert("sort".into(), Value::Bool(sort));
+        }
+        Tag::Row => {
+            let Some(a) = r.find("cells") else {
+                return r.required("cells");
+            };
+            let (value, at) = (a.value, a.at);
+            let Value::Array(items) = value else {
+                r.bad(at, "Row cells must be an array".into());
+                return r.required("cells");
+            };
+            let mut cells: Vec<Value> = Vec::with_capacity(items.len());
+            for item in items {
+                cells.push(match item {
+                    Value::String(s) => Value::String(plain(s.clone())),
+                    Value::Number(_) | Value::Null => item.clone(),
+                    Value::Bool(b) => Value::String(if *b { "Yes" } else { "No" }.into()),
+                    _ => {
+                        r.bad(
+                            at,
+                            "a Row cell is text, a number, true, false or null".into(),
+                        );
+                        Value::Null
+                    }
+                });
+            }
+            if let Some(n) = ctx.columns {
+                cells.resize(n, Value::Null);
+            }
+            props.insert("cells".into(), Value::Array(cells));
+            if r.present("tone") {
+                put_str(&mut props, "tone", r.tone("neutral"));
+            }
+        }
+        Tag::Chart => {
+            let kind = r.find("kind").map(|a| (a.value.clone(), a.at));
+            let kind = match kind {
+                Some((Value::String(s), at)) => match s.as_str() {
+                    "bar" | "column" | "bars" => Some("bar"),
+                    "line" => Some("line"),
+                    "area" => Some("area"),
+                    _ => {
+                        r.bad(at, "Chart kind must be bar, line or area".into());
+                        Some("bar")
+                    }
+                },
+                Some((Value::Null, _)) | None => None,
+                Some((_, at)) => {
+                    r.bad(at, "Chart kind must be bar, line or area".into());
+                    Some("bar")
+                }
+            };
+            let Some(kind) = kind else {
+                return r.required("a kind");
+            };
+            let Some(labels) = chart_labels(&mut r) else {
+                return r.required("labels");
+            };
+            let Some(series) = chart_series(&mut r, labels.len()) else {
+                return r.required("series");
+            };
+            put_str(&mut props, "kind", kind);
+            props.insert(
+                "labels".into(),
+                Value::Array(labels.into_iter().map(Value::String).collect()),
+            );
+            props.insert("series".into(), Value::Array(series));
+            put(&mut props, "unit", r.unit());
+            let stacked = r.boolean("stacked", false);
+            props.insert("stacked".into(), Value::Bool(stacked));
+            put(&mut props, "title", r.words("title"));
+        }
+        Tag::Step => {
+            let Some(title) = r.words("title") else {
+                return r.required("a title");
+            };
+            let status = r.choice("status", &["todo", "current", "done"], STATUS_WORDS, "todo");
+            props.insert("title".into(), Value::String(title));
+            put_str(&mut props, "status", status);
+        }
+        Tag::Diff => {
+            let before = r.string("before");
+            let after = r.string("after");
+            let Some(before) = before else {
+                return r.required("before");
+            };
+            let Some(after) = after else {
+                return r.required("after");
+            };
+            let segs = segments(&before, &after)
+                .into_iter()
+                .map(|(op, text)| {
+                    let mut m = Map::new();
+                    put_str(&mut m, "op", op.name());
+                    m.insert("text".into(), Value::String(text));
+                    Value::Object(m)
+                })
+                .collect();
+            props.insert("segments".into(), Value::Array(segs));
+        }
+        Tag::Callout => {
+            put_str(&mut props, "tone", r.tone("info"));
+            let title = r.words("title");
+            let has_title = title.as_deref().is_some_and(|t| !t.trim().is_empty());
+            put(&mut props, "title", title);
+            if closed && empty && !has_title {
+                return r.required("text or a title");
+            }
+        }
+        Tag::Progress => {
+            let value = if r.is_null("value") {
+                Some(0.0)
+            } else {
+                r.number("value")
+            };
+            let Some(value) = value else {
+                return r.required("a value");
+            };
+            let mut max = r.number("max").unwrap_or(100.0);
+            if max <= 0.0 {
+                if let Some(a) = r.find("max") {
+                    let at = a.at;
+                    r.bad(at, "Progress max must be above 0".into());
+                }
+                max = 100.0;
+            }
+            props.insert("value".into(), num(value.clamp(0.0, max)));
+            props.insert("max".into(), num(max));
+            put(&mut props, "label", r.words("label"));
+        }
+        Tag::Tab => {
+            let Some(label) = r.words("label") else {
+                return r.required("a label");
+            };
+            props.insert("label".into(), Value::String(label));
+        }
+        Tag::Choice => {
+            put(&mut props, "prompt", r.words("prompt"));
+        }
+        Tag::Option | Tag::Button => {
+            if tag == Tag::Button {
+                let tone = r.tone("neutral");
+                let tone = if matches!(tone, "info" | "danger") {
+                    tone
+                } else {
+                    "neutral"
+                };
+                put_str(&mut props, "tone", tone);
+            } else {
+                put(&mut props, "detail", r.words("detail"));
+            }
+            if closed && empty {
+                return r.required("a label");
+            }
+            let label = text.clone().unwrap_or_default();
+            let send = r
+                .string("send")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(label);
+            if send.trim_start().starts_with('/') {
+                let at = r.find("send").map_or(r.at, |a| a.at);
+                r.bad(
+                    at,
+                    format!("{} send text must not start with \"/\"", tag.name()),
+                );
+                props.insert("disabled".into(), Value::Bool(true));
+            } else {
+                props.insert("send".into(), Value::String(send));
+            }
+        }
+        Tag::Slider
+        | Tag::Toggle
+        | Tag::Select
+        | Tag::Segmented
+        | Tag::Input
+        | Tag::NumberField => {
+            control_props(&mut r, tag, &mut props);
+        }
+    }
+    let needs = match tag {
+        Tag::KeyValue => Some("an Item"),
+        Tag::Steps => Some("a Step"),
+        Tag::Tabs => Some("a Tab"),
+        Tag::Choice => Some("an Option"),
+        _ => None,
+    };
+    if let Some(what) = needs
+        && closed
+        && ctx.items == 0
+    {
+        return r.required(what);
+    }
+    let text = if tag.content() == Content::Inline {
+        text
+    } else {
+        None
+    };
+    Resolved::Node { props, text }
+}
+
+fn table_columns(r: &mut Reader<'_, '_>, numeric: &[bool]) -> Option<Vec<Value>> {
+    let a = r.find("columns")?;
+    let (value, at) = (a.value, a.at);
+    let Value::Array(items) = value else {
+        r.bad(at, "Table columns must be an array".into());
+        return None;
+    };
+    let show = show_nums(items.iter());
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let (label, align, unit) = match item {
+            Value::String(s) => (plain(s.clone()), None, None),
+            Value::Number(n) => (show(n.as_f64().unwrap_or(0.0)), None, None),
+            Value::Object(m) => {
+                let label = ["label", "header", "title", "name"]
+                    .iter()
+                    .find_map(|k| m.get(*k));
+                let label = match label {
+                    Some(Value::String(s)) => plain(s.clone()),
+                    Some(Value::Number(n)) => show_num(n.as_f64().unwrap_or(0.0)),
+                    _ => {
+                        r.bad(at, "a Table column needs a label".into());
+                        String::new()
+                    }
+                };
+                let word = m.get("align").and_then(Value::as_str).map(plain_word);
+                let word = word.as_deref().map(|w| {
+                    let known = ALIGN_WORDS.iter().find(|(alias, _)| *alias == w);
+                    known.map_or(w, |(_, align)| align)
+                });
+                let align = match (word, m.get("align")) {
+                    (Some(w @ ("start" | "center" | "end")), _) => Some(w.to_string()),
+                    (_, Some(Value::Null) | None) => None,
+                    _ => {
+                        r.bad(at, "a Table column align is start, center or end".into());
+                        None
+                    }
+                };
+                let unit = match m.get("unit") {
+                    Some(Value::String(s)) => Some(s.trim().to_string()),
+                    _ => None,
+                };
+                (label, align, unit)
+            }
+            _ => {
+                r.bad(at, "a Table column is text or {label, align, unit}".into());
+                (String::new(), None, None)
+            }
+        };
+        let align = align.unwrap_or_else(|| {
+            // The first of several columns names the row, also when its names are years.
+            let names = i == 0 && items.len() > 1;
+            if !names && numeric.get(i).copied().unwrap_or(false) {
+                "end".into()
+            } else {
+                "start".into()
+            }
+        });
+        let mut m = Map::new();
+        m.insert("label".into(), Value::String(label));
+        m.insert("align".into(), Value::String(align));
+        m.insert("unit".into(), unit.map_or(Value::Null, Value::String));
+        out.push(Value::Object(m));
+    }
+    Some(out)
+}
+
+const MAX_LABELS: usize = 500;
+const MAX_SERIES: usize = 8;
+
+fn chart_labels(r: &mut Reader<'_, '_>) -> Option<Vec<String>> {
+    let a = r.find("labels")?;
+    let (value, at) = (a.value, a.at);
+    let Value::Array(items) = value else {
+        r.bad(at, "Chart labels must be an array".into());
+        return None;
+    };
+    if items.len() > MAX_LABELS {
+        r.errors.push(PropError {
+            at,
+            code: "limit",
+            message: "a Chart has more than 500 labels".into(),
+        });
+    }
+    let show = show_nums(items.iter());
+    Some(
+        items
+            .iter()
+            .take(MAX_LABELS)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => show(n.as_f64().unwrap_or(0.0)),
+                _ => String::new(),
+            })
+            .collect(),
+    )
+}
+
+fn chart_series(r: &mut Reader<'_, '_>, labels: usize) -> Option<Vec<Value>> {
+    let a = r.find("series")?;
+    let (value, at) = (a.value, a.at);
+    let Value::Array(items) = value else {
+        r.bad(at, "Chart series must be an array".into());
+        return None;
+    };
+    if items.len() > MAX_SERIES {
+        r.errors.push(PropError {
+            at,
+            code: "limit",
+            message: "a Chart has more than 8 series".into(),
+        });
+    }
+    let mut out = Vec::new();
+    for item in items.iter().take(MAX_SERIES) {
+        let Value::Object(m) = item else {
+            r.bad(at, "a Chart series is {name, values}".into());
+            continue;
+        };
+        let name = match m.get("name").or_else(|| m.get("label")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => show_num(n.as_f64().unwrap_or(0.0)),
+            _ => String::new(),
+        };
+        let mut values: Vec<Value> = match m.get("values").or_else(|| m.get("data")) {
+            Some(Value::Array(vs)) => vs
+                .iter()
+                .take(labels)
+                .map(|v| number_of(v).map_or(Value::Null, num))
+                .collect(),
+            _ => {
+                r.bad(at, "a Chart series needs values".into());
+                Vec::new()
+            }
+        };
+        values.resize(labels, Value::Null);
+        let mut s = Map::new();
+        s.insert("name".into(), Value::String(name));
+        s.insert("values".into(), Value::Array(values));
+        out.push(Value::Object(s));
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Controls
+
+/// How a bound value is checked and fixed (5.4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlSpec {
+    Range {
+        min: Option<f64>,
+        max: Option<f64>,
+        step: f64,
+        slider: bool,
+    },
+    Toggle,
+    Pick {
+        values: Vec<Value>,
+    },
+    Text,
+}
+
+pub const MAX_OPTIONS: usize = 50;
+/// Cells of one Table after padding. Every Row is padded to the column count, so 600 empty rows of 1,000 columns
+/// would hold 600,000 cells from 15 KB of text. Rows past the budget are hidden, and the first gives a `limit` error.
+pub const MAX_TABLE_CELLS: usize = 10_000;
+pub const MAX_INPUT: usize = 500;
+
+pub fn bind_name(attrs: &[AttrValue<'_>]) -> Option<String> {
+    match attrs
+        .iter()
+        .rev()
+        .find(|a| a.name == "bind")
+        .map(|a| a.value)
+    {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn options(r: &mut Reader<'_, '_>) -> Vec<(String, Value)> {
+    let Some(a) = r.find("options") else {
+        return Vec::new();
+    };
+    let (value, at) = (a.value, a.at);
+    let Value::Array(items) = value else {
+        r.bad(at, format!("{} options must be an array", r.tag.name()));
+        return Vec::new();
+    };
+    if items.len() > MAX_OPTIONS {
+        r.errors.push(PropError {
+            at,
+            code: "limit",
+            message: "more than 50 options; the rest are dropped".into(),
+        });
+    }
+    let show = show_nums(items.iter());
+    let mut out = Vec::new();
+    for item in items.iter().take(MAX_OPTIONS) {
+        match item {
+            Value::String(s) => out.push((s.clone(), item.clone())),
+            Value::Number(n) => out.push((show(n.as_f64().unwrap_or(0.0)), item.clone())),
+            Value::Bool(b) => out.push((b.to_string(), item.clone())),
+            Value::Object(m) => {
+                let value = match m.get("value") {
+                    Some(v @ (Value::String(_) | Value::Number(_) | Value::Bool(_))) => v.clone(),
+                    _ => {
+                        r.bad(at, "an option value is text, a number or true/false".into());
+                        continue;
+                    }
+                };
+                let label = match m.get("label") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => {
+                        let mut t = String::new();
+                        display_text(&value, &mut t);
+                        t
+                    }
+                };
+                out.push((label, value));
+            }
+            _ => r.bad(at, "an option is text or {label, value}".into()),
+        }
+    }
+    out
+}
+
+fn range(r: &mut Reader<'_, '_>, slider: bool) -> (Option<f64>, Option<f64>, f64) {
+    let mut min = r.number("min");
+    let mut max = r.number("max");
+    if slider {
+        min = Some(min.unwrap_or(0.0));
+        max = Some(max.unwrap_or(100.0));
+    }
+    if let (Some(lo), Some(hi)) = (min, max)
+        && hi < lo
+    {
+        max = Some(lo);
+    }
+    let mut step = r.number("step").unwrap_or(1.0);
+    if step <= 0.0 {
+        step = 1.0;
+    }
+    (min, max, step)
+}
+
+fn control_props(r: &mut Reader<'_, '_>, tag: Tag, props: &mut Map<String, Value>) {
+    let bind_at = r.find("bind").map(|a| (a.value.is_string(), a.at));
+    let bind = bind_name(r.attrs);
+    if let Some((false, at)) = bind_at {
+        r.bad(at, format!("{} bind must be a \"name\"", tag.name()));
+    }
+    match &bind {
+        Some(name) => {
+            props.insert("bind".into(), Value::String(name.clone()));
+        }
+        None => {
+            props.insert("disabled".into(), Value::Bool(true));
+        }
+    }
+    let own = r.words("label").filter(|l| !l.trim().is_empty());
+    // The words of a Segmented say what it is; a label over them shows only when the model wrote one.
+    let label = own.or_else(|| {
+        (tag != Tag::Segmented)
+            .then(|| bind.as_deref().map(words_of_name))
+            .flatten()
+    });
+    put(props, "label", label);
+    match tag {
+        Tag::Slider | Tag::NumberField => {
+            let (min, max, step) = range(r, tag == Tag::Slider);
+            if let Some(min) = min {
+                props.insert("min".into(), num(min));
+            }
+            if let Some(max) = max {
+                props.insert("max".into(), num(max));
+            }
+            props.insert("step".into(), num(step));
+            put(props, "unit", r.unit());
+        }
+        Tag::Toggle => {}
+        Tag::Select | Tag::Segmented => {
+            let opts = options(r);
+            if opts.is_empty() {
+                props.insert("disabled".into(), Value::Bool(true));
+            }
+            let list = opts
+                .into_iter()
+                .map(|(label, value)| {
+                    let mut m = Map::new();
+                    m.insert("label".into(), Value::String(label));
+                    m.insert("value".into(), value);
+                    Value::Object(m)
+                })
+                .collect();
+            props.insert("options".into(), Value::Array(list));
+        }
+        _ => put(props, "placeholder", r.string("placeholder")),
+    }
+}
+
+/// The spec of a control node and its value when no `State` names it.
+pub fn control_spec(tag: Tag, attrs: &[AttrValue<'_>]) -> Option<(ControlSpec, Value)> {
+    let mut errors = Vec::new();
+    let mut r = Reader {
+        tag,
+        attrs,
+        errors: &mut errors,
+        at: 0,
+    };
+    Some(match tag {
+        Tag::Slider | Tag::NumberField => {
+            let (min, max, step) = range(&mut r, tag == Tag::Slider);
+            let spec = ControlSpec::Range {
+                min,
+                max,
+                step,
+                slider: tag == Tag::Slider,
+            };
+            let default = num(min.unwrap_or(0.0));
+            (spec, default)
+        }
+        Tag::Toggle => (ControlSpec::Toggle, Value::Bool(false)),
+        Tag::Select | Tag::Segmented => {
+            let values: Vec<Value> = options(&mut r).into_iter().map(|(_, v)| v).collect();
+            let default = values.first().cloned().unwrap_or(Value::Null);
+            (ControlSpec::Pick { values }, default)
+        }
+        Tag::Input => (ControlSpec::Text, Value::String(String::new())),
+        _ => return None,
+    })
+}
+
+fn same_text(a: &Value, b: &Value) -> bool {
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Number(n) => n.as_f64().map(crate::value::fmt_num),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    text(a).is_some_and(|t| text(b) == Some(t))
+}
+
+/// Where the steps count from: `min`, or 0 without one. `min={1000} max={1000000} step={5000}` means 5,000, 10,000 and
+/// so on: a `min` under one step that does not reach `max` in whole steps is only a limit.
+fn grid_start(min: Option<f64>, max: Option<f64>, step: f64) -> f64 {
+    let (Some(lo), Some(hi)) = (min, max) else {
+        return min.unwrap_or(0.0);
+    };
+    let steps = (hi - lo) / step;
+    let reaches = (steps - steps.round()).abs() < 1e-9;
+    if lo > 0.0 && lo < step && !reaches {
+        0.0
+    } else {
+        lo
+    }
+}
+
+/// The value a control keeps for `v`: clamped and snapped, or `None` when `v` has the wrong type. A kept value is
+/// kept again unchanged: a reload reads it back as input. So a bound is kept as it is even when it is off the step,
+/// and the float cleanup runs before the clamp, never on a bound.
+pub fn fix_value(spec: &ControlSpec, v: &Value) -> Option<Value> {
+    match spec {
+        ControlSpec::Range { min, max, step, .. } => {
+            let x = as_f64(v)?;
+            if let Some(hi) = max
+                && x >= *hi
+            {
+                return Some(num(*hi));
+            }
+            if let Some(lo) = min
+                && x <= *lo
+            {
+                return Some(num(*lo));
+            }
+            let base = grid_start(*min, *max, *step);
+            let mut y = base + ((x - base) / step).round() * step;
+            if y.abs() < 1e6 {
+                y = (y * 1e9).round() / 1e9;
+            }
+            if let Some(lo) = min {
+                y = y.max(*lo);
+            }
+            if let Some(hi) = max {
+                y = y.min(*hi);
+            }
+            Some(num(y))
+        }
+        ControlSpec::Toggle => matches!(v, Value::Bool(_)).then(|| v.clone()),
+        // `State years={30}` with the options "15" and "30" picks "30": the option's own value is kept.
+        ControlSpec::Pick { values } => values
+            .iter()
+            .find(|o| strict_eq(o, v))
+            .or_else(|| values.iter().find(|o| same_text(o, v)))
+            .cloned(),
+        ControlSpec::Text => match v {
+            Value::String(s) => {
+                if utf16_len(s) <= MAX_INPUT {
+                    return Some(v.clone());
+                }
+                Some(Value::String(
+                    crate::value::utf16_prefix(s, MAX_INPUT).to_string(),
+                ))
+            }
+            _ => None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Inline Markdown
+
+/// Reads the Markdown helpers may make per byte of a text, and the depth of marks inside marks. A text of unmatched
+/// brackets otherwise reads its rest once per bracket. Past either bound the rest is literal text.
+const MARK_READS: usize = 8;
+const MAX_MARK_DEPTH: u32 = 8;
+
+fn mark_budget(s: &str) -> usize {
+    MARK_READS * s.len() + 8 * 1024
+}
+
+/// `![alt](url)` becomes `alt`, so no client loads an image.
+pub fn images_to_alt(s: &str) -> String {
+    images_in(s, &mut mark_budget(s))
+}
+
+fn images_in(s: &str, work: &mut usize) -> String {
+    if !s.contains("![") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while *work > 0
+        && let Some(at) = rest.find("![")
+    {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        match link_parts(&tail[1..], work) {
+            Some((label, used)) => {
+                out.push_str(label);
+                rest = &tail[1 + used..];
+            }
+            None => {
+                out.push_str("![");
+                rest = &tail[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// At `[label](url)`: the label and the bytes used. It reads at most `work` bytes and takes what it read off.
+fn link_parts<'s>(s: &'s str, work: &mut usize) -> Option<(&'s str, usize)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'[') {
+        return None;
+    }
+    let limit = b.len().min(*work);
+    let mut depth = 0;
+    let mut close = None;
+    let mut i = 0;
+    while i < limit {
+        match b[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b'\n' => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(close) = close else {
+        *work -= (i + 1).min(*work);
+        return None;
+    };
+    let mut j = close + 1;
+    if b.get(j) == Some(&b'(') {
+        j += 1;
+        while j < limit && b[j] != b')' && b[j] != b'\n' {
+            j += 1;
+        }
+    }
+    *work -= (j + 1).min(*work);
+    if b.get(close + 1) != Some(&b'(') || j >= limit || b[j] != b')' {
+        return None;
+    }
+    Some((&s[1..close], j + 1))
+}
+
+/// The words of a title, a label or a cell: `**Total**` without its marks. A lone `*` or `_` there is a sign or a name,
+/// so only text with marks that mean nothing else is read as Markdown.
+pub fn plain(s: String) -> String {
+    let has_marks = s.contains("**") || s.contains('`') || s.contains("](");
+    if has_marks { strip_marks(&s) } else { s }
+}
+
+/// Plain text for the inline tags that keep no Markdown: emphasis, strike, code marks and link targets removed.
+pub fn strip_marks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    strip_in(s, 0, &mut mark_budget(s), &mut out);
+    out
+}
+
+fn strip_in(s: &str, depth: u32, work: &mut usize, out: &mut String) {
+    if depth > MAX_MARK_DEPTH
+        || !s
+            .bytes()
+            .any(|c| matches!(c, b'*' | b'_' | b'~' | b'`' | b'[' | b'\\'))
+    {
+        out.push_str(s);
+        return;
+    }
+    let s = images_in(s, work);
+    let chars: Vec<char> = s.chars().collect();
+    let bytes =
+        |from: usize, to: usize| chars[from..to].iter().map(|c| c.len_utf8()).sum::<usize>();
+    let mut i = 0;
+    let mut at = 0;
+    while i < chars.len() {
+        if *work == 0 {
+            out.push_str(&s[at..]);
+            return;
+        }
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && "*_~`[]\\".contains(chars[i + 1]) {
+            out.push(chars[i + 1]);
+            at += 1 + chars[i + 1].len_utf8();
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            let run = chars[i..].iter().take_while(|&&x| x == '`').count();
+            if let Some(close) = find_run(&chars, i + run, '`', run, work) {
+                out.extend(&chars[i + run..close]);
+                at += 2 * run + bytes(i + run, close);
+                i = close + run;
+                continue;
+            }
+        }
+        if c == '['
+            && let Some((label, used)) = link_parts(&s[at..], work)
+        {
+            strip_in(label, depth + 1, work, out);
+            i += s[at..at + used].chars().count();
+            at += used;
+            continue;
+        }
+        if matches!(c, '*' | '_' | '~') {
+            let run = chars[i..].iter().take_while(|&&x| x == c).count();
+            let opens = i + run < chars.len()
+                && !chars[i + run].is_whitespace()
+                && (c != '_' || i == 0 || !chars[i - 1].is_alphanumeric());
+            let wanted = if c == '~' { run >= 2 } else { run <= 3 };
+            if opens
+                && wanted
+                && let Some(close) = find_run(&chars, i + run, c, run, work)
+                && !chars[close - 1].is_whitespace()
+                && (c != '_' || close + run >= chars.len() || !chars[close + run].is_alphanumeric())
+            {
+                let from = at + run;
+                let to = from + bytes(i + run, close);
+                strip_in(&s[from..to], depth + 1, work, out);
+                at = to + run;
+                i = close + run;
+                continue;
+            }
+            out.extend(std::iter::repeat_n(c, run));
+            at += run;
+            i += run;
+            continue;
+        }
+        out.push(c);
+        at += c.len_utf8();
+        i += 1;
+    }
+}
+
+/// The start of the next run of exactly `len` copies of `c` at or after `from`. It reads at most `work` characters
+/// and takes what it read off.
+fn find_run(chars: &[char], from: usize, c: char, len: usize, work: &mut usize) -> Option<usize> {
+    let limit = chars.len().min(from.saturating_add(*work));
+    let mut i = from;
+    let mut found = None;
+    while i < limit {
+        if chars[i] == c {
+            let run = chars[i..].iter().take_while(|&&x| x == c).count();
+            if run == len && i > from {
+                found = Some(i);
+                break;
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    *work -= (i - from).min(*work);
+    found
+}

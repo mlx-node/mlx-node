@@ -51,6 +51,45 @@ describe('ConversationQueue', () => {
     expect(queue.edit('gone', 'x')).toBe(false);
   });
 
+  // Mutation: an edit keeps the row's ui note → the agent reads a view event the person replaced (red).
+  it('new words for a row from a view drop its hidden note; the same words keep it', () => {
+    const queue = new ConversationQueue();
+    const fix = queue.add(row('Fix this view.', { uiNote: 'Portato ui event 1', uiEntry: 1 }))!;
+    queue.edit(fix.id, 'Fix this view.');
+    expect(queue.next()?.uiNote).toBe('Portato ui event 1');
+    queue.edit(fix.id, 'What is the weather in Kyoto?');
+    expect(queue.next()?.uiNote).toBeUndefined();
+    expect(queue.stored()[0]).not.toHaveProperty('uiNote');
+    expect(queue.stored()[0]).not.toHaveProperty('uiEntry');
+  });
+
+  // Mutation: `cutUiNotes` keeps the notes of rows whose view the rewind cut → the agent reads a removed answer (red).
+  it('a rewind drops the notes of rows sent from the views it cuts; the words stay, older views keep theirs', () => {
+    const queue = new ConversationQueue();
+    queue.add(row('Fix this view.', { uiNote: 'note 1', uiEntry: 1 }));
+    queue.add(row('Train', { uiNote: 'note 3', uiEntry: 3 }));
+    queue.add(row('typed'));
+    expect(queue.cutUiNotes(3)).toBe(true);
+    expect(queue.stored().map((r) => [r.text, r.uiNote, r.uiEntry])).toEqual([
+      ['Fix this view.', 'note 1', 1],
+      ['Train', undefined, undefined],
+      ['typed', undefined, undefined],
+    ]);
+    expect(queue.cutUiNotes(3)).toBe(false);
+    const record = readComposerRecord(
+      JSON.stringify({
+        queue: [
+          { id: 'r1', text: 'a', attachments: [], queuedAt: 1, uiNote: 'n', uiEntry: 2 },
+          { id: 'r2', text: 'b', attachments: [], queuedAt: 2, uiNote: 'n' },
+        ],
+      }),
+    );
+    expect(record.queue.map((r) => [r.uiNote, r.uiEntry])).toEqual([
+      ['n', 2],
+      [undefined, undefined],
+    ]);
+  });
+
   // Mutation: `setEditing` drops `peer`, or an end of the edit leaves its mark → the stream's end reads it wrong.
   it('knows an open edit a paired peer opened until that edit ends, whichever way it ends', () => {
     const queue = new ConversationQueue();

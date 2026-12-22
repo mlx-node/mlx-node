@@ -279,7 +279,7 @@ export function NumberField({ label, value, defaultValue = 0, onValueChange, min
   const symbols = useMemo(() => { const parts = new Intl.NumberFormat(locale).formatToParts(-1234.5); return { group: parts.find(part => part.type === "group")?.value ?? ",", decimal: parts.find(part => part.type === "decimal")?.value ?? "." }; }, [locale]);
   const round = (next: number) => Number(next.toFixed(decimals)) || 0;
   const clamp = (next: number) => Math.min(max, Math.max(min, next));
-  const snap = (next: number) => round(base + Math.round((next - base) / step) * step);
+  const snap = (next: number) => next >= max ? max : round(base + Math.round((next - base) / step) * step);
   /** Off-grid values move to the next grid line in the direction of travel, then whole steps from there. */
   const stepFrom = (from: number, steps: number) => { const index = (from - base) / step; return round(base + ((steps > 0 ? Math.floor(index + 1e-7) : Math.ceil(index - 1e-7)) + steps) * step); };
   const spoken = (next: number) => `${affixText(prefix, next)}${format.format(next)}${affixText(suffix, next)}`.trim();

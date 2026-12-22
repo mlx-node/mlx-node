@@ -1379,6 +1379,27 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return outcome.kind === 'answered' && outcome.response.ok ? outcome.response.body : null;
   };
 
+  /** Whether this Mac's runtime draws views. Ping replies read it as it is and ask again while it is unknown. */
+  let hostUi: boolean | undefined;
+  let hostUiRead: Promise<void> | null = null;
+  const readHostUi = (): boolean | undefined => {
+    if (hostUi === undefined && hostUiRead === null) {
+      hostUiRead = readHostTelemetry('/api/chat/ui')
+        .then(
+          (body) => {
+            const available =
+              typeof body === 'object' && body !== null ? (body as { available?: unknown }).available : null;
+            if (typeof available === 'boolean') hostUi = available;
+          },
+          () => {},
+        )
+        .finally(() => {
+          hostUiRead = null;
+        });
+    }
+    return hostUi;
+  };
+
   const HOST_MODE_RANK: Readonly<Record<HostSharingMode, number>> = {
     off: 0,
     inference: 1,
@@ -1826,6 +1847,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
       getRelay: () => cloudflare?.getRelay() ?? null,
       getDeviceKind: () => deviceKind,
+      getUi: readHostUi,
     });
 
     try {
@@ -1861,6 +1883,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     gateway = bound.gateway;
     hostRunning = true;
     hostError = null;
+    readHostUi();
     notifyHostSharingChange(true);
     await reconcileMdnsAdvertiser();
     cloudflare?.sync();

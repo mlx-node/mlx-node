@@ -117,9 +117,10 @@ jobs:
           native_inputs() {
             git -c core.quotePath=false ls-tree -r "$1" | while IFS=$'\t' read -r entry path; do
               case "$path" in
-                # build.ts and metallib-select.ts (include_str!'d by a Rust test),
-                # the config build.ts imports, and the data the Rust tests read.
-                crates/* | packages/core/* | vite.config.ts | fixtures/* | __test__/fixtures/*) ;;
+                # Both addons' build.ts, core's metallib-select.ts (include_str!'d by
+                # a Rust test), the config build.ts imports, and the data the Rust
+                # tests read.
+                crates/* | packages/core/* | packages/genui/* | vite.config.ts | fixtures/* | __test__/fixtures/*) ;;
                 # The apps, the TypeScript packages, the website and the docs.
                 apps/* | packages/* | website/* | docs/* | images/* | __test__/*) continue ;;
                 .github/workflows/desktop-release.yml | .github/workflows/ios-testflight.yml | .github/workflows/website.yml) continue ;;
@@ -255,7 +256,8 @@ jobs:
         run: |
           set -euo pipefail
           if gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-node -D packages/core/ \
-            && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/; then
+            && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/ \
+            && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n mlx-genui -D packages/genui/; then
             echo "Reused native artifacts from run $RUN_ID (no rebuild)"
             echo "reused=true" >> "$GITHUB_OUTPUT"
           else
@@ -344,7 +346,8 @@ jobs:
           # in packages/core/ is harmless: `yarn build` regenerates it).
           if [ -n "${run_id:-}" ] && [ "$run_id" != "null" ] \
             && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-node -D packages/core/ \
-            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/; then
+            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-metallib -D packages/core/ \
+            && gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n mlx-genui -D packages/genui/; then
             echo "Reused native artifacts from CI run $run_id for $SHA (no rebuild)"
             echo "reused=true" >> "$GITHUB_OUTPUT"
           else
@@ -380,7 +383,13 @@ jobs:
           path: |
             packages/core/mlx.metallib
             packages/core/paged_attn.metallib
-      # Last, so a run that holds `native-<key>` also holds both artifacts above.
+      # The Control Panel's Intelligent UI addon; `ts-test` runs its tests.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mlx-genui
+          path: packages/genui/*.node
+          if-no-files-found: error
+      # Last, so a run that holds `native-<key>` also holds the three artifacts above.
       # `changes` finds the run by this name.
       - name: Name the native inputs of this addon
         env:
@@ -594,6 +603,21 @@ jobs:
             packages/core/npm/linux-arm64-gnu/include/cutlass/cutlass.h; do
             test -f "$header"
           done
+
+      # Only after a build: the model-e2e reuse above downloads the core addon alone.
+      - name: Verify Linux arm64 genui addon
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          set -euo pipefail
+          addon="packages/genui/mlx-genui.linux-arm64-gnu.node"
+          test -f "$addon"
+          readelf -h "$addon" > /tmp/genui-header.txt
+          if ! grep -Eq 'Machine:[[:space:]]+AArch64' /tmp/genui-header.txt; then
+            echo "::error::$addon is not an AArch64 ELF binary"
+            cat /tmp/genui-header.txt
+            exit 1
+          fi
+          rm -f /tmp/genui-header.txt
 
       - uses: actions/upload-artifact@v7
         with:
@@ -870,12 +894,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $addon = 'packages/core/mlx-core.win32-arm64-msvc.node'
-          if (-not (Test-Path -LiteralPath $addon -PathType Leaf)) { throw "$addon is missing" }
-          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $addon).Path)
-          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-          if ($machine -ne 0xAA64) { throw ("$addon is not an ARM64 PE binary (machine 0x{0:X4})" -f $machine) }
+          foreach ($addon in @(
+            'packages/core/mlx-core.win32-arm64-msvc.node',
+            'packages/genui/mlx-genui.win32-arm64-msvc.node'
+          )) {
+            if (-not (Test-Path -LiteralPath $addon -PathType Leaf)) { throw "$addon is missing" }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $addon).Path)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0xAA64) { throw ("$addon is not an ARM64 PE binary (machine 0x{0:X4})" -f $machine) }
+          }
           foreach ($required in @(
             'packages/core/npm/win32-arm64-msvc/openblas.dll',
             'packages/core/npm/win32-arm64-msvc/include/cccl/cuda/std/array',
@@ -1382,6 +1410,10 @@ jobs:
         with:
           name: mlx-metallib
           path: packages/core/
+      - uses: actions/download-artifact@v8
+        with:
+          name: mlx-genui
+          path: packages/genui/
 
       # Raw HuggingFace downloads only. The converted `-mlx-bf16` output is
       # NOT cached: conversion depends on the code under test. Bump the `-vN`

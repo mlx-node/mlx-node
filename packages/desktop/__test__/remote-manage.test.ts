@@ -147,8 +147,9 @@ describe('the list of calls', () => {
     }
   });
 
-  it('keeps the own runtime call to the same list and the two telemetry reads', () => {
+  it('keeps the own runtime call to the same list, the two telemetry reads and the views read', () => {
     expect(hostControlTimeoutMs({ method: 'GET', path: '/api/runtime/live' })).toBe(5_000);
+    expect(hostControlTimeoutMs({ method: 'GET', path: '/api/chat/ui' })).toBe(5_000);
     expect(hostControlTimeoutMs({ method: 'GET', path: '/api/runtime/series?from=1&to=2&bucketMs=1' })).toBe(5_000);
     expect(hostControlTimeoutMs({ method: 'GET', path: '/api/catalog/updates' })).toBeGreaterThan(15_000);
     for (const call of [

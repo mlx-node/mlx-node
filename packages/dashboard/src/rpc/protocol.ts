@@ -23,8 +23,11 @@ import type { SystemOneJobSnapshot } from '../systemone.js';
 
 export type { LiveEvent, LiveTopic } from '../live.js';
 
-/** What a `chat` stream watches: the host state, or one conversation. */
-export type ChatScope = { scope: 'host' } | { scope: 'conversation'; conversationId: string };
+/**
+ * What a `chat` stream watches: the host state, or one conversation. `ui: 1`: the page draws the generated UI (wire
+ * version 1), so its events carry the trees.
+ */
+export type ChatScope = { scope: 'host' } | { scope: 'conversation'; conversationId: string; ui?: 1 };
 
 /**
  * The `window.postMessage` tag the preload uses to hand the SPA its port.

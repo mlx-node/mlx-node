@@ -49,6 +49,8 @@ export const motionX = {
   flashHold: 0.43,
   /** Seconds a success face stays before its surface returns to rest. 0 under useStaticMotion(). */
   successHold: 0.9,
+  /** Seconds the check beside a control of a generated view stays after it sent a message. */
+  sentHold: 1.2,
   /** Ticker drift, px per second. */
   drift: 32,
   /** Seconds the pointer rests on an item before its hover panel opens. Equals --duration-hold. */

@@ -57,3 +57,9 @@
   align-items: center;
   gap: var(--space-2);
 }
+
+.root[data-wrap] > .header .title {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}

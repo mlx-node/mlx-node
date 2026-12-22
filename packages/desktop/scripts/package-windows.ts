@@ -307,7 +307,7 @@ async function main(): Promise<void> {
       home: tempHome,
       platform: 'win32',
     });
-    console.log('packaged Windows native runtime verified (Keyring, Canvas, pdfjs-dist, Clairic PDF)');
+    console.log('packaged Windows native runtime verified (Keyring, genui, Canvas, pdfjs-dist, Clairic PDF)');
     const agent = verifyPackagedAgent(join(appPath, 'resources', 'native', WINDOWS_AGENT), tempHome, 'win32');
     console.log(`packaged Windows agent verified (${agent})`);
   } finally {

@@ -4,6 +4,14 @@ import SwiftUI
 enum Motion {
   static let smooth = Animation.spring(duration: 0.4, bounce: 0)
   static let snappy = Animation.spring(duration: 0.26, bounce: 0.12)
+  /// The desktop's `spring.snappy`: a press, a switch thumb, a picked choice.
+  static let press = Animation.spring(duration: 0.26, bounce: 0)
+  /// The way of a switch thumb from end to end.
+  static let thumb = Animation.spring(duration: 0.3, bounce: 0)
+  /// The desktop's `spring.morph`: an indicator that slides, a chart that reshapes.
+  static let morph = Animation.spring(duration: 0.42, bounce: 0)
+  /// Between the parts that arrive together.
+  static let stagger = 0.035
   /// The sidebar. The desktop's spring (0.576 s here) is too slow under a finger.
   static let glide = Animation.spring(duration: glidePeriod, bounce: 0)
   private static let glidePeriod = 0.36

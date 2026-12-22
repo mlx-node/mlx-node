@@ -1160,6 +1160,7 @@ export const CHAT = {
     sendNowOffStarting: 'Wait until the answer has started.',
     sendNowOffFiles: 'A message with files or folders runs as its own turn.',
     sendNowOffSlash: 'A command runs as its own turn.',
+    sendNowOffView: 'A view action runs as its own turn.',
     /** The answer runs on, at a step that takes no message (its start, a length stop's gap, a history op). */
     notThisStep: 'The agent cannot take a message at this step. Try Send now again in a moment.',
     /** Send now had no reply from the agent in time. */
@@ -2084,6 +2085,37 @@ export const CHAT = {
     workflow: 'Workflow {name}',
     agentOf: 'Agent of {run}',
     stopWorkflow: 'Stop workflow {name}',
+  },
+  /** Views the answer draws (the generated UI). */
+  genui: {
+    label: 'View',
+    building: 'Building the view',
+    notBuilt: 'The view could not be built',
+    notDrawn: 'This view could not be drawn',
+    partFailed: 'This part could not be drawn',
+    tryAgain: 'Try again',
+    fix: 'Fix',
+    fixText: 'Fix the broken view in your last answer.',
+    showSource: 'Show source',
+    hideSource: 'Hide source',
+    source: 'View source',
+    sent: 'Sent',
+    choose: 'Choose an option',
+    noAnswer: 'The app did not answer. Try again.',
+    notNow: 'The answer is starting or stopping. Try again in a moment.',
+    chart: 'Chart',
+    steps: 'Steps',
+    stepDone: ', done',
+    views: 'Views',
+    value: 'Value',
+    close: 'Close',
+    /** The host's refusals, by reason. */
+    refused: {
+      'ui-stale': 'That view is not in the answer now.',
+      'ui-not-ready': 'That view is still being drawn.',
+      'bad-input': 'That value does not fit the view.',
+      'ui-busy': 'That view is being built now.',
+    },
   },
 } as const;
 

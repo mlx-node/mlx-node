@@ -28,6 +28,7 @@ import {
   readChatSkill,
   readHelpSkill,
 } from '../src/chat/skills/manifest.js';
+import { UI_CHAT_PROMPT } from '../src/chat/ui/prompt.js';
 import { endpointModel, fakeService, INFERENCE_TOKEN, type FakeService, type Json } from './helpers/chat-fake.js';
 
 function input(over: Partial<AboutInput> = {}): AboutInput {
@@ -221,7 +222,7 @@ describe('the About block in a session', () => {
       const helpBody = skillBody(readChatHelp()).trimEnd();
       const webBody = skillBody(readChatSkill());
       expect(body.startsWith(`${CHAT_PROMPT_HEAD}\n\n${ABOUT_HEADING}\n\n`)).toBe(true);
-      expect(body.endsWith(`\n\n${helpBody}\n\n${webBody}`)).toBe(true);
+      expect(body.endsWith(`\n\n${helpBody}\n\n${webBody}\n\n${UI_CHAT_PROMPT}`)).toBe(true);
       const aboutStart = CHAT_PROMPT_HEAD.length + 2;
       const aboutEnd = body.indexOf(`\n\n${helpBody}`);
       const about = body.slice(aboutStart, aboutEnd);
@@ -240,7 +241,7 @@ describe('the About block in a session', () => {
       const help = body.indexOf(helpBody);
       const web = body.indexOf(webBody);
       expect([head, head < aboutAt, aboutAt < help, help < web]).toEqual([0, true, true, true]);
-      expect(chatPrompt({ help: readChatHelp(), web: readChatSkill() }, about)).toBe(body);
+      expect(`${chatPrompt({ help: readChatHelp(), web: readChatSkill() }, about)}\n\n${UI_CHAT_PROMPT}`).toBe(body);
       for (const workOnly of [
         'gh issue create',
         'references/debug-report.md',

@@ -1,0 +1,1010 @@
+[
+  {
+    "type": "sync",
+    "seq": 0,
+    "entries": [{ "kind": "user", "ts": 1766300000000, "text": "Show the plan as a card.", "promptIndex": 0 }],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": []
+  },
+  {
+    "type": "ops",
+    "seq": 1,
+    "ops": [{ "op": "push", "entry": { "kind": "assistant", "ts": 1766300001000, "text": "The view " } }]
+  },
+  { "type": "ops", "seq": 2, "ops": [{ "op": "text", "index": 1, "append": "below wen" }] },
+  { "type": "ops", "seq": 3, "ops": [{ "op": "text", "index": 1, "append": "t wrong.\n" }] },
+  {
+    "type": "ops",
+    "seq": 4,
+    "ops": [{ "op": "text", "index": 1, "append": "\n```ui\n<C" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<C", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 5,
+    "ops": [{ "op": "text", "index": 1, "append": "ard title" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card title", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 6,
+    "ops": [{ "op": "text", "index": 1, "append": "=\"Plan\"\n " }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card title=\"Plan\"", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 7,
+    "ops": [{ "op": "text", "index": 1, "append": " <Stat la" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Plan\"\n  <Stat la",
+          "roots": [],
+          "errors": [{ "line": 2, "col": 3, "code": "syntax", "message": "unexpected character in a tag" }]
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 8,
+    "ops": [{ "op": "text", "index": 1, "append": "bel=\"Cost" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Plan\"\n  <Stat label",
+          "roots": [],
+          "errors": [{ "line": 2, "col": 3, "code": "syntax", "message": "unexpected character in a tag" }]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 9, "ops": [{ "op": "text", "index": 1, "append": "\" value={" }] },
+  {
+    "type": "ops",
+    "seq": 10,
+    "ops": [{ "op": "text", "index": 1, "append": "12}/>\n</C" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 1,
+        "f": 0,
+        "node": { "id": "0", "tag": "Stat", "props": { "label": "Cost", "value": 12, "tone": "neutral" } }
+      },
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Plan\"\n  <Stat label",
+          "roots": ["0"],
+          "errors": [{ "line": 2, "col": 3, "code": "syntax", "message": "unexpected character in a tag" }]
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 11,
+    "ops": [{ "op": "text", "index": 1, "append": "ard>\n```\n" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 1,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<Card title=\"Plan\"\n  <Stat label",
+          "roots": ["0"],
+          "errors": [
+            { "line": 2, "col": 3, "code": "syntax", "message": "unexpected character in a tag" },
+            { "line": 3, "col": 1, "code": "syntax", "message": "</Card> closes nothing that is open" }
+          ],
+          "key": "1:0:526ddb72ce85fc09"
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 12,
+    "ops": [
+      {
+        "op": "push",
+        "entry": {
+          "kind": "user",
+          "ts": 1766300002000,
+          "text": "Fix the broken view in your last answer.",
+          "promptIndex": 1
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 13,
+    "ops": [{ "op": "push", "entry": { "kind": "assistant", "ts": 1766300003000, "text": "This answ" } }]
+  },
+  { "type": "ops", "seq": 14, "ops": [{ "op": "text", "index": 3, "append": "er has a " }] },
+  { "type": "ops", "seq": 15, "ops": [{ "op": "text", "index": 3, "append": "view that" }] },
+  { "type": "ops", "seq": 16, "ops": [{ "op": "text", "index": 3, "append": " went wro" }] },
+  { "type": "ops", "seq": 17, "ops": [{ "op": "text", "index": 3, "append": "ng.\n\n```u" }] },
+  {
+    "type": "ops",
+    "seq": 18,
+    "ops": [{ "op": "text", "index": 3, "append": "i\n<Card t" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card t", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 19,
+    "ops": [{ "op": "text", "index": 3, "append": "itle=\"Bro" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": { "kind": "inline", "status": "streaming", "head": "<Card title=\"Bro", "roots": [], "errors": [] }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 20,
+    "ops": [{ "op": "text", "index": 3, "append": "ken parts" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 21,
+    "ops": [{ "op": "text", "index": 3, "append": "\" tone=\"p" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": [],
+          "errors": []
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 22,
+    "ops": [{ "op": "text", "index": 3, "append": "urple\">\n " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0", "tag": "Card", "props": { "title": "Broken parts", "tone": "neutral" }, "kids": [] }
+      },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 23, "ops": [{ "op": "text", "index": 3, "append": " <Stat la" }] },
+  { "type": "ops", "seq": 24, "ops": [{ "op": "text", "index": 3, "append": "bel=\"No v" }] },
+  {
+    "type": "ops",
+    "seq": 25,
+    "ops": [{ "op": "text", "index": 3, "append": "alue\"/>\n " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/0", "tag": "Broken", "props": { "reason": "Stat needs a value" } }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/0"] },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 26, "ops": [{ "op": "text", "index": 3, "append": " <Row cel" }] },
+  { "type": "ops", "seq": 27, "ops": [{ "op": "text", "index": 3, "append": "ls={[1, 2" }] },
+  {
+    "type": "ops",
+    "seq": 28,
+    "ops": [{ "op": "text", "index": 3, "append": "]}/>\n  <W" }],
+    "ui": [
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "0/1", "tag": "Group", "props": {}, "kids": [] } },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/1"] },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 29, "ops": [{ "op": "text", "index": 3, "append": "eird size" }] },
+  {
+    "type": "ops",
+    "seq": 30,
+    "ops": [{ "op": "text", "index": 3, "append": "={3}>Insi" }],
+    "ui": [
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "0/2", "tag": "Group", "props": {}, "kids": ["0/2/0"] } },
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/2/0", "tag": "Text", "props": { "muted": false }, "text": "Insi" }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/2"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 31,
+    "ops": [{ "op": "text", "index": 3, "append": "de an <b>" }],
+    "ui": [
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "0/2/1", "tag": "Group", "props": {}, "kids": [] } },
+      { "op": "text", "e": 3, "f": 0, "id": "0/2/0", "append": "de an" },
+      { "op": "kids", "e": 3, "f": 0, "id": "0/2", "append": ["0/2/1"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 32,
+    "ops": [{ "op": "text", "index": 3, "append": "unknown</" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/2/1/0", "tag": "Text", "props": { "muted": false }, "text": "unknown" }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0/2/1", "append": ["0/2/1/0"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 33,
+    "ops": [{ "op": "text", "index": 3, "append": "b> tag</W" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/2/2", "tag": "Text", "props": { "muted": false }, "text": "tag" }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0/2", "append": ["0/2/2"] }
+    ]
+  },
+  { "type": "ops", "seq": 34, "ops": [{ "op": "text", "index": 3, "append": "eird>\n  <" }] },
+  {
+    "type": "ops",
+    "seq": 35,
+    "ops": [{ "op": "text", "index": 3, "append": "Text>Call" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/3", "tag": "Text", "props": { "muted": false }, "text": "Call" }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/3"] }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 36,
+    "ops": [{ "op": "text", "index": 3, "append": "ing <tool" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": "ing" }]
+  },
+  {
+    "type": "ops",
+    "seq": 37,
+    "ops": [{ "op": "text", "index": 3, "append": "_call> is" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": " <tool_call> is" }]
+  },
+  {
+    "type": "ops",
+    "seq": 38,
+    "ops": [{ "op": "text", "index": 3, "append": " text, so" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": " text, so" }]
+  },
+  {
+    "type": "ops",
+    "seq": 39,
+    "ops": [{ "op": "text", "index": 3, "append": " is a < b" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": " is a < b" }]
+  },
+  {
+    "type": "ops",
+    "seq": 40,
+    "ops": [{ "op": "text", "index": 3, "append": " and &amp" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": " and" }]
+  },
+  {
+    "type": "ops",
+    "seq": 41,
+    "ops": [{ "op": "text", "index": 3, "append": "; &copy; " }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": " & &copy;" }]
+  },
+  {
+    "type": "ops",
+    "seq": 42,
+    "ops": [{ "op": "text", "index": 3, "append": "&#65;&#x4" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": " A" }]
+  },
+  {
+    "type": "ops",
+    "seq": 43,
+    "ops": [{ "op": "text", "index": 3, "append": "2;</Text>" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/3", "append": "B" }]
+  },
+  { "type": "ops", "seq": 44, "ops": [{ "op": "text", "index": 3, "append": "\n  <Table" }] },
+  { "type": "ops", "seq": 45, "ops": [{ "op": "text", "index": 3, "append": " columns=" }] },
+  { "type": "ops", "seq": 46, "ops": [{ "op": "text", "index": 3, "append": "{[\"A\", \"B" }] },
+  {
+    "type": "ops",
+    "seq": 47,
+    "ops": [{ "op": "text", "index": 3, "append": "\"]}>\n    " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": {
+          "id": "0/4",
+          "tag": "Table",
+          "props": {
+            "columns": [
+              { "label": "A", "align": "start", "unit": null },
+              { "label": "B", "align": "start", "unit": null }
+            ],
+            "sort": true
+          },
+          "kids": []
+        }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/4"] }
+    ]
+  },
+  { "type": "ops", "seq": 48, "ops": [{ "op": "text", "index": 3, "append": "<Row cell" }] },
+  { "type": "ops", "seq": 49, "ops": [{ "op": "text", "index": 3, "append": "s={[\"x\", " }] },
+  { "type": "ops", "seq": 50, "ops": [{ "op": "text", "index": 3, "append": "1, \"extra" }] },
+  {
+    "type": "ops",
+    "seq": 51,
+    "ops": [{ "op": "text", "index": 3, "append": "\"]}/>\n   " }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": {
+          "id": "0/4",
+          "tag": "Table",
+          "props": {
+            "columns": [
+              { "label": "A", "align": "start", "unit": null },
+              { "label": "B", "align": "end", "unit": null }
+            ],
+            "sort": true
+          },
+          "kids": ["0/4/0"]
+        }
+      },
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "0/4/0", "tag": "Row", "props": { "cells": ["x", 1] } } }
+    ]
+  },
+  { "type": "ops", "seq": 52, "ops": [{ "op": "text", "index": 3, "append": " <Row cel" }] },
+  { "type": "ops", "seq": 53, "ops": [{ "op": "text", "index": 3, "append": "ls={[\"y\"]" }] },
+  {
+    "type": "ops",
+    "seq": 54,
+    "ops": [{ "op": "text", "index": 3, "append": "}/>\n    <" }],
+    "ui": [
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "0/4/1", "tag": "Row", "props": { "cells": ["y", null] } } },
+      { "op": "kids", "e": 3, "f": 0, "id": "0/4", "append": ["0/4/1"] }
+    ]
+  },
+  { "type": "ops", "seq": 55, "ops": [{ "op": "text", "index": 3, "append": "Text>drop" }] },
+  { "type": "ops", "seq": 56, "ops": [{ "op": "text", "index": 3, "append": "ped</Text" }] },
+  { "type": "ops", "seq": 57, "ops": [{ "op": "text", "index": 3, "append": ">\n  </Tab" }] },
+  { "type": "ops", "seq": 58, "ops": [{ "op": "text", "index": 3, "append": "le>\n  <Bu" }] },
+  { "type": "ops", "seq": 59, "ops": [{ "op": "text", "index": 3, "append": "tton send" }] },
+  { "type": "ops", "seq": 60, "ops": [{ "op": "text", "index": 3, "append": "=\"/reset\"" }] },
+  {
+    "type": "ops",
+    "seq": 61,
+    "ops": [{ "op": "text", "index": 3, "append": ">Reset</B" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/5", "tag": "Button", "props": { "tone": "neutral", "disabled": true }, "text": "Reset" }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/5"] },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 62, "ops": [{ "op": "text", "index": 3, "append": "utton>\n  " }] },
+  { "type": "ops", "seq": 63, "ops": [{ "op": "text", "index": 3, "append": "<Stack di" }] },
+  { "type": "ops", "seq": 64, "ops": [{ "op": "text", "index": 3, "append": "rection=\"" }] },
+  { "type": "ops", "seq": 65, "ops": [{ "op": "text", "index": 3, "append": "horizonta" }] },
+  { "type": "ops", "seq": 66, "ops": [{ "op": "text", "index": 3, "append": "l\" gap=\"x" }] },
+  {
+    "type": "ops",
+    "seq": 67,
+    "ops": [{ "op": "text", "index": 3, "append": "l\">\n    <" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": {
+          "id": "0/6",
+          "tag": "Stack",
+          "props": { "direction": "row", "gap": "m", "align": "start" },
+          "kids": []
+        }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0", "append": ["0/6"] },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 68, "ops": [{ "op": "text", "index": 3, "append": "Text mute" }] },
+  {
+    "type": "ops",
+    "seq": 69,
+    "ops": [{ "op": "text", "index": 3, "append": "d>One {/*" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "0/6/0", "tag": "Text", "props": { "muted": true }, "text": "One" }
+      },
+      { "op": "kids", "e": 3, "f": 0, "id": "0/6", "append": ["0/6/0"] }
+    ]
+  },
+  { "type": "ops", "seq": 70, "ops": [{ "op": "text", "index": 3, "append": " a commen" }] },
+  {
+    "type": "ops",
+    "seq": 71,
+    "ops": [{ "op": "text", "index": 3, "append": "t */} two" }],
+    "ui": [{ "op": "text", "e": 3, "f": 0, "id": "0/6/0", "append": " two" }]
+  },
+  { "type": "ops", "seq": 72, "ops": [{ "op": "text", "index": 3, "append": "</Text>\n " }] },
+  { "type": "ops", "seq": 73, "ops": [{ "op": "text", "index": 3, "append": " </Card>\n" }] },
+  { "type": "ops", "seq": 74, "ops": [{ "op": "text", "index": 3, "append": "  <Badge " }] },
+  { "type": "ops", "seq": 75, "ops": [{ "op": "text", "index": 3, "append": "{...rest}" }] },
+  {
+    "type": "ops",
+    "seq": 76,
+    "ops": [{ "op": "text", "index": 3, "append": ">Spread</" }],
+    "ui": [
+      {
+        "op": "node",
+        "e": 3,
+        "f": 0,
+        "node": { "id": "1", "tag": "Badge", "props": { "tone": "neutral" }, "text": "Spread" }
+      },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 77, "ops": [{ "op": "text", "index": 3, "append": "Badge>\n  " }] },
+  {
+    "type": "ops",
+    "seq": 78,
+    "ops": [{ "op": "text", "index": 3, "append": "<Text>{mi" }],
+    "ui": [
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "2", "tag": "Text", "props": { "muted": false }, "text": "" } },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1", "2"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 79, "ops": [{ "op": "text", "index": 3, "append": "ssing + 1" }] },
+  {
+    "type": "ops",
+    "seq": 80,
+    "ops": [{ "op": "text", "index": 3, "append": "} and {1 " }],
+    "ui": [
+      { "op": "text", "e": 3, "f": 0, "id": "2", "append": "and" },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1", "2"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" },
+            { "line": 16, "col": 10, "code": "name", "message": "no State or bind has the name missing" },
+            { "line": 16, "col": 10, "code": "expr", "message": "+ needs two numbers or a string" }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 81,
+    "ops": [{ "op": "text", "index": 3, "append": "+}</Text>" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1", "2"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" },
+            { "line": 16, "col": 10, "code": "name", "message": "no State or bind has the name missing" },
+            { "line": 16, "col": 10, "code": "expr", "message": "+ needs two numbers or a string" },
+            { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" }
+          ]
+        }
+      }
+    ]
+  },
+  { "type": "ops", "seq": 82, "ops": [{ "op": "text", "index": 3, "append": "\n  </Noth" }] },
+  {
+    "type": "ops",
+    "seq": 83,
+    "ops": [{ "op": "text", "index": 3, "append": "ing>\n  <H" }],
+    "ui": [
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1", "2"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" },
+            { "line": 16, "col": 10, "code": "name", "message": "no State or bind has the name missing" },
+            { "line": 16, "col": 10, "code": "expr", "message": "+ needs two numbers or a string" },
+            { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" },
+            { "line": 17, "col": 3, "code": "syntax", "message": "</Nothing> closes nothing that is open" }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 84,
+    "ops": [{ "op": "text", "index": 3, "append": "eading>La" }],
+    "ui": [
+      { "op": "node", "e": 3, "f": 0, "node": { "id": "3", "tag": "Heading", "props": {}, "text": "La" } },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "streaming",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1", "2", "3"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" },
+            { "line": 16, "col": 10, "code": "name", "message": "no State or bind has the name missing" },
+            { "line": 16, "col": 10, "code": "expr", "message": "+ needs two numbers or a string" },
+            { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" },
+            { "line": 17, "col": 3, "code": "syntax", "message": "</Nothing> closes nothing that is open" }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "type": "ops",
+    "seq": 85,
+    "ops": [{ "op": "text", "index": 3, "append": "st\n```\n" }],
+    "ui": [
+      { "op": "text", "e": 3, "f": 0, "id": "3", "append": "st" },
+      { "op": "live", "e": 3, "f": 0, "live": { "values": {}, "sent": [] } },
+      {
+        "op": "fence",
+        "e": 3,
+        "f": 0,
+        "meta": {
+          "kind": "inline",
+          "status": "settled",
+          "head": "<Card title=\"Broken parts\" tone=",
+          "roots": ["0", "1", "2", "3"],
+          "errors": [
+            {
+              "line": 1,
+              "col": 28,
+              "code": "prop",
+              "message": "Card tone must be one of neutral, info, success, warning, danger"
+            },
+            { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+            { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+            { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+            { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+            { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" },
+            { "line": 16, "col": 10, "code": "name", "message": "no State or bind has the name missing" },
+            { "line": 16, "col": 10, "code": "expr", "message": "+ needs two numbers or a string" },
+            { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" },
+            { "line": 17, "col": 3, "code": "syntax", "message": "</Nothing> closes nothing that is open" }
+          ],
+          "key": "3:0:bffb39a43fd2d8db"
+        }
+      }
+    ]
+  },
+  {
+    "type": "sync",
+    "seq": 85,
+    "entries": [
+      { "kind": "user", "ts": 1766300000000, "text": "Show the plan as a card.", "promptIndex": 0 },
+      {
+        "kind": "assistant",
+        "ts": 1766300001000,
+        "text": "The view below went wrong.\n\n```ui\n<Card title=\"Plan\"\n  <Stat label=\"Cost\" value={12}/>\n</Card>\n```\n"
+      },
+      { "kind": "user", "ts": 1766300002000, "text": "Fix the broken view in your last answer.", "promptIndex": 1 },
+      {
+        "kind": "assistant",
+        "ts": 1766300003000,
+        "text": "This answer has a view that went wrong.\n\n```ui\n<Card title=\"Broken parts\" tone=\"purple\">\n  <Stat label=\"No value\"/>\n  <Row cells={[1, 2]}/>\n  <Weird size={3}>Inside an <b>unknown</b> tag</Weird>\n  <Text>Calling <tool_call> is text, so is a < b and &amp; &copy; &#65;&#x42;</Text>\n  <Table columns={[\"A\", \"B\"]}>\n    <Row cells={[\"x\", 1, \"extra\"]}/>\n    <Row cells={[\"y\"]}/>\n    <Text>dropped</Text>\n  </Table>\n  <Button send=\"/reset\">Reset</Button>\n  <Stack direction=\"horizontal\" gap=\"xl\">\n    <Text muted>One {/* a comment */} two</Text>\n  </Card>\n  <Badge {...rest}>Spread</Badge>\n  <Text>{missing + 1} and {1 +}</Text>\n  </Nothing>\n  <Heading>Last\n```\n"
+      }
+    ],
+    "turns": [],
+    "turn": null,
+    "interactions": [],
+    "notices": [],
+    "transcriptError": null,
+    "permissionMarks": [],
+    "runs": [],
+    "ui": [
+      {
+        "e": 1,
+        "fences": [
+          {
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Plan\"\n  <Stat label",
+              "roots": ["0"],
+              "errors": [
+                { "line": 2, "col": 3, "code": "syntax", "message": "unexpected character in a tag" },
+                { "line": 3, "col": 1, "code": "syntax", "message": "</Card> closes nothing that is open" }
+              ],
+              "key": "1:0:526ddb72ce85fc09"
+            },
+            "nodes": [{ "id": "0", "tag": "Stat", "props": { "label": "Cost", "value": 12, "tone": "neutral" } }]
+          }
+        ]
+      },
+      {
+        "e": 3,
+        "fences": [
+          {
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Broken parts\" tone=",
+              "roots": ["0", "1", "2", "3"],
+              "errors": [
+                {
+                  "line": 1,
+                  "col": 28,
+                  "code": "prop",
+                  "message": "Card tone must be one of neutral, info, success, warning, danger"
+                },
+                { "line": 2, "col": 3, "code": "required", "message": "Stat needs a value" },
+                { "line": 3, "col": 3, "code": "syntax", "message": "<Row> goes inside <Table>" },
+                { "line": 11, "col": 11, "code": "prop", "message": "Button send text must not start with \"/\"" },
+                { "line": 12, "col": 33, "code": "prop", "message": "Stack gap must be one of s, m, l" },
+                { "line": 15, "col": 10, "code": "syntax", "message": "a {...} without an attribute name is skipped" },
+                { "line": 16, "col": 10, "code": "name", "message": "no State or bind has the name missing" },
+                { "line": 16, "col": 10, "code": "expr", "message": "+ needs two numbers or a string" },
+                { "line": 16, "col": 31, "code": "syntax", "message": "the expression ends early" },
+                { "line": 17, "col": 3, "code": "syntax", "message": "</Nothing> closes nothing that is open" }
+              ],
+              "key": "3:0:bffb39a43fd2d8db"
+            },
+            "nodes": [
+              {
+                "id": "0",
+                "tag": "Card",
+                "props": { "title": "Broken parts", "tone": "neutral" },
+                "kids": ["0/0", "0/1", "0/2", "0/3", "0/4", "0/5", "0/6"]
+              },
+              { "id": "0/0", "tag": "Broken", "props": { "reason": "Stat needs a value" } },
+              { "id": "0/1", "tag": "Group", "props": {}, "kids": [] },
+              { "id": "0/2", "tag": "Group", "props": {}, "kids": ["0/2/0", "0/2/1", "0/2/2"] },
+              { "id": "0/2/0", "tag": "Text", "props": { "muted": false }, "text": "Inside an" },
+              { "id": "0/2/1", "tag": "Group", "props": {}, "kids": ["0/2/1/0"] },
+              { "id": "0/2/1/0", "tag": "Text", "props": { "muted": false }, "text": "unknown" },
+              { "id": "0/2/2", "tag": "Text", "props": { "muted": false }, "text": "tag" },
+              {
+                "id": "0/3",
+                "tag": "Text",
+                "props": { "muted": false },
+                "text": "Calling <tool_call> is text, so is a < b and & &copy; AB"
+              },
+              {
+                "id": "0/4",
+                "tag": "Table",
+                "props": {
+                  "columns": [
+                    { "label": "A", "align": "start", "unit": null },
+                    { "label": "B", "align": "end", "unit": null }
+                  ],
+                  "sort": true
+                },
+                "kids": ["0/4/0", "0/4/1"]
+              },
+              { "id": "0/4/0", "tag": "Row", "props": { "cells": ["x", 1] } },
+              { "id": "0/4/1", "tag": "Row", "props": { "cells": ["y", null] } },
+              { "id": "0/5", "tag": "Button", "props": { "tone": "neutral", "disabled": true }, "text": "Reset" },
+              {
+                "id": "0/6",
+                "tag": "Stack",
+                "props": { "direction": "row", "gap": "m", "align": "start" },
+                "kids": ["0/6/0"]
+              },
+              { "id": "0/6/0", "tag": "Text", "props": { "muted": true }, "text": "One two" },
+              { "id": "1", "tag": "Badge", "props": { "tone": "neutral" }, "text": "Spread" },
+              { "id": "2", "tag": "Text", "props": { "muted": false }, "text": "and" },
+              { "id": "3", "tag": "Heading", "props": {}, "text": "Last" }
+            ],
+            "live": { "values": {}, "sent": [] }
+          }
+        ]
+      }
+    ]
+  }
+]

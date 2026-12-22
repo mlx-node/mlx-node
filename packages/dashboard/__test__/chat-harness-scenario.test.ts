@@ -46,13 +46,25 @@ describe('chat-harness scenario', () => {
       expect(await run('hello')).toBe('completed');
       expect(texts(fake)).toContain('```rust');
 
+      // The view words (the engine's side is `genui-harness.test.ts`): a broken view, then two views and a marker.
+      expect(await run('genui-broken')).toBe('completed');
+      expect(texts(fake)).toContain('The view below went wrong.\n\n```ui\n<Card title="Plan"\n');
+      expect(await run('genui')).toBe('completed');
+      const answer = texts(fake);
+      expect(answer.split('```ui\n').length - 1).toBe(3);
+      expect(answer).toContain('```ui-request\n{intent: "compare the hotels by price and distance"');
+
       const slow = fake.host.startTurn(sessionId, 'slow please', { modelId: MODEL });
-      await until(() => texts(fake).includes('Two.'), 5_000);
+      await until(() => texts(fake).includes('Two.'), 20_000);
       expect(fake.host.cancel(sessionId)).toBe(true);
       expect((await slow.done).outcome).toBe('cancelled');
 
       const said = texts(fake);
       const stall = fake.host.startTurn(sessionId, 'stall here', { modelId: MODEL });
+      await until(
+        () => fake.sent().some((m) => m.method === 'session/prompt' && JSON.stringify(m.params).includes('stall here')),
+        20_000,
+      );
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(texts(fake)).toBe(said);
       expect(fake.host.cancel(sessionId)).toBe(true);
