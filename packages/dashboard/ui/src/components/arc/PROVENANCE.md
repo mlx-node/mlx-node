@@ -67,8 +67,8 @@ except `arc-foundation` and `arc-motion-tokens`. No other file changed except th
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
 `number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
 `drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop, the
-`toast-stack` layout for a long action label, and the snap at the maximum of `slider` and `number-field` in the last
-rows of the table.
+`toast-stack` layout for a long action label, the height of a new panel in `tabs/tabs.tsx`, and the snap at the maximum
+of `slider` and `number-field` in the last rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -121,6 +121,7 @@ rows of the table.
 | `slider/slider.tsx` | 337 | `wanted = now + (… : moves[event.key]!)` | an arrow key without Shift goes to the next grid line (`stepFrom`, the rule of `number-field`) |
 | `number-field/number-field.tsx` | 282 | `const snap = (next: number) => round(base + …);` | the same with `next >= max ? max : next <= min ? min : ` before `round(` |
 | `number-field/number-field.tsx` | 266 | `const base = Number.isFinite(min) ? min : 0;` | `const base = stepBase ?? (…);` with the new prop `stepBase` |
+| `tabs/tabs.tsx` | 15–16, 28, 117–151 | `animate(node, { height: [from, to] }, { …, onComplete: release })` | `animate(height, to, { …, onUpdate: value => { node.style.height = …; }, onComplete: release })` on a `motionValue`: the height is not a value of the `motion.div`, which wrote it back after `release`, so a panel that opened while its content still came stayed 0 px high. A second `ResizeObserver` gives the glide a new end when what is in the panel gets another height (a map that measures its words first). `holdHeight` keeps the height of the tabs while a new panel is measured: with less content the browser cut the scroll position |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
@@ -425,7 +426,7 @@ reduced motion goes through `arc-x/motion/use-static-motion.ts`, and the words a
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `timeline.tsx`, `.module.css` | `time-line/time-line.tsx`, `.module.css` | Kept: the ordered list with a mark for each event, a line that draws itself to the next one, the time at the end of the title's line. Gone: day groups with sticky labels, clock times and relative times, actors, avatars, icons, expanding rows, arrow keys, the scroll area. Changed: events stay in the given order, the time is any short text, the mark is a dot in one of five tones on the grid of `check-steps`, and an event comes in with the delays of the view. |
+| `timeline.tsx`, `.module.css` | `time-line/time-line.tsx`, `.module.css` | Kept: the ordered list with a mark for each event, a line that draws itself to the next one, the time at the end of the title's line. Gone: day groups with sticky labels, clock times and relative times, actors, avatars, icons, expanding rows, arrow keys, the scroll area. Changed: events stay in the given order, the time is any short text, the mark is a dot in one of five tones on the grid of `check-steps`, and an event comes in with the delays of the view. Added: a disc with the icon of a way to travel, a line of its own for that way, parts under the detail. |
 | `accordion.tsx`, `.module.css` | `details-row/details-row.tsx`, `.module.css` | Kept: the panel and content variants (height on the smooth spring, 6 px of travel, subtle blur), the chevron that turns 180°, the closed panel out of the accessibility tree. Gone: the Radix accordion, the item list, one row open at a time, the large size, the grey answer text. Added: the content is drawn at the first opening and stays; two rows after each other share one rule; reduced motion fades. |
 | `rating.tsx`, `.module.css` | `star-rating/star-rating.tsx`, `.module.css`, `score.ts` | Kept: the clipped star over an empty one, the kept score under a preview, the press scale, the second press that clears, Backspace and Delete, the preview that waits after a pick. Gone: half stars as input, word labels ("Great"), sizes, the description, the form field, the uncontrolled value. Changed: the score of a pointer comes from the width of the row (`score.ts`), left of the first star is none, digits pick a star. Added: `StarScore`, a picture of a score with halves; stars shrink in a narrow card. |
 | `checkbox.tsx`, `.module.css` | `check-row/check-row.tsx`, `.module.css` | Kept: the check path, the fill from .85 and the check that draws with it, both fading out. Gone: the Radix checkbox, the dash, the description, the uncontrolled value. Changed: the whole row is the control, the box goes to .95 under a press, and the words of a done row turn grey. |
@@ -449,3 +450,53 @@ first line of this file and `LICENSE` in this folder do not cover it, and its fi
 | `date-reel.tsx` (columns, pointer, keys) | `reels/reels.tsx` | Kept: the rows painted by script into a drum and a lens window, drag, click on a row, wheel, arrow, Page, Home and End keys, typing. Gone: the summary, quick picks, confirm, intro, `speed`, `paused`, `accent`, the AM and PM reel, all date logic. Changed: any columns with entry numbers in and out. Added: `land()` for a popover that closes while a reel turns; a value from outside turns the reels. |
 | `date-reel.module.css` | `reels/reels.module.css` | The drum, its mask, the lens and the window. A flat lens with no glass edge or shadow, the focus ring on the lens row, tokens only. |
 | none | `time-field/time-field.tsx`, `day-time.ts` | New: a 24 hour time on two reels in the shared field, with the steps 1, 5, 10, 15 and 30. |
+
+`components/arc-x/code-steps/` is adapted from the Arc Pro component `code-magic-move`. That component is Arc Pro source, licensed
+with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not cover it, and its
+files are not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `code-magic-move` (https://uiarc.dev/components/code-magic-move): `code-magic-move.tsx`, `code-magic-move.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `code-magic-move.tsx` (tokens, pairs) | `code-steps/words.ts` | Kept: words paired by the longest sequence both versions share, then the nearest equal word that is left; bands of changed lines; lines added and removed. Gone: the regex tokenizer, its kinds and colors. Changed: a small parser that knows words of any script. |
+| `code-magic-move.tsx` (engine) | `code-steps/stage.ts`, `move-times.ts` | Kept: glide, lift, typing behind a caret, the scrub of a drag, the rubber at the ends, a move back that runs backwards. Changed: places are measured in the real text, not worked out in `ch` and `em`; words that go the same way share one element; the layer is there only during a move, and real text with the app's highlighter at rest; new words are cut at whole characters; no frame runs at rest. Gone: `speed`, `paused`, the clock that always runs. |
+| `code-magic-move.tsx` (component) | `code-steps/code-steps.tsx` | Kept: header with counts, caption, dots with a pill that fills, arrow keys, drag. Changed: Play starts only by a press and walks once; a mouse on words selects them; steps can arrive and grow. Added: Copy, Home and End, words for screen readers. Gone: the default steps, `autoPlay`, `accent`, the uncontrolled index. |
+| `code-magic-move.module.css` | `code-steps/code-steps.module.css` | Panel, header, bands, caption and dots on the app's tokens; a line of 20 px at any size of the type. |
+| `icons.tsx` | none | Not taken; the icons are `lucide-react`. |
+
+`components/arc-x/ticket-card/` is adapted from the Arc Pro component `ticket-tear`. That component is Arc Pro source, licensed
+with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not cover it, and its
+files are not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `ticket-tear` (https://uiarc.dev/components/ticket-tear): `ticket-tear.tsx`, `ticket-tear.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `ticket-tear.module.css` | `ticket-card/ticket-card.module.css` | Kept: the notches as masks at the corners of two halves. Changed: the line lies across the ticket, its holes are drawn dots, an edge of 1 px goes around the notches in place of a shadow. |
+| `ticket-tear.tsx` | `ticket-card/ticket-card.tsx` | Only the split in a body and a stub. Gone: the tear, the fall, the keys, the paper fibers. New: icon, title, time, code with a copy button, facts. |
+
+`components/arc-x/route-map/` is adapted from the Arc Pro component `offices-map`. That component is Arc Pro source, licensed with
+the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not cover it, and its files are
+not vendored here.
+
+| | |
+|---|---|
+| Source | Arc Pro component `offices-map` (https://uiarc.dev/components/offices-map): `offices-map.tsx`, `offices-map.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `offices-map.tsx` (component) | `route-map/route-map.tsx`, `stop-strip.tsx`, `stop-card.tsx` | Kept, of its narrow layout: a map, a row of chips with a fill that glides, a card whose words change in their place while its height follows. Changed: stops of a trip in place of offices, a place can come twice, there can be no map; the card holds any parts. Gone: the card that floats beside a place, photos, faces, clocks, working hours, the sample data. |
+| `offices-map.tsx` (map) | `route-map/sketch.tsx`, `labels.ts`, `shapes.ts` | Kept: a curve from place to place, something that goes along it once, the ring that pings where it lands, 32 px to press, the halo behind a name. Changed: numbered places at the positions of the answer; the lines are the legs of the trip and stay; one dot goes to a new pick, not one to every place; springs outside React, no frame at rest. New: areas of water and park, names and marks that find a free place, lines that draw while the answer comes. Gone: the dots of the land and where the sun is up, the projection, pulses, arcs that start by themselves. |
+| `offices-map.module.css` | `route-map/*.module.css` | Chips, card, ring and halo on the app's tokens. A quiet grid of dots as the ground, in a panel. |
+| `offices-map-data.ts`, `offices-land.ts`, `icons.tsx`, `v2-avatars.ts` | none | Not taken; the icons are `lucide-react`. |

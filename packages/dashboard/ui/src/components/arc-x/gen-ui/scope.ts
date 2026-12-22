@@ -1,5 +1,5 @@
 import type { UiEvent, UiNode, UiTone, UiValue } from '@mlx-node/genui/types';
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useSyncExternalStore, type ReactNode } from 'react';
 
 import type { UiFenceRef, UiFenceState } from '../../../lib/ui-store';
 import { isMoney, withUnit } from '../chart/value-format';
@@ -14,8 +14,45 @@ export interface UiAct {
   pass(ref: UiFenceRef): void;
 }
 
+/** What a reader chose at each place of a view, by the ids of the nodes. All who draw the place hear of a new choice. */
+export class Choices<V> {
+  private readonly chosen = new Map<string, V>();
+  private readonly listeners = new Set<() => void>();
+
+  get(id: string): V | undefined {
+    return this.chosen.get(id);
+  }
+
+  set(id: string, value: V): void {
+    if (this.chosen.get(id) === value) return;
+    this.chosen.set(id, value);
+    for (const listener of Array.from(this.listeners)) listener();
+  }
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+}
+
+export function useChoice<V>(choices: Choices<V>, id: string): V | undefined {
+  return useSyncExternalStore(choices.subscribe, () => choices.get(id));
+}
+
+/** The choices in one view. The view in the chat and its page have the same ones. */
+export interface UiChoices {
+  /** The `Details` that a person opened or closed. */
+  opened: Choices<boolean>;
+  /** The step, the tab or the stop that a person picked in each `CodeSteps`, `Tabs` and `Route`. */
+  steps: Choices<string>;
+}
+
+export const newChoices = (): UiChoices => ({ opened: new Choices(), steps: new Choices() });
+
 /** Everything a part reads besides its own node. */
-export interface UiScope {
+export interface UiScope extends UiChoices {
   fence: UiFenceState;
   /** Null until the view settled: its inputs and buttons wait until then. */
   ref: UiFenceRef | null;
@@ -28,8 +65,10 @@ export interface UiScope {
   fresh: ReadonlySet<string>;
   /** Seconds each part of the newest batch waits before it enters; a part that is not in it does not move. */
   delays: ReadonlyMap<string, number>;
-  /** The `Details` that a person opened or closed, for one that comes back with its tab. */
-  opened: Map<string, boolean>;
+  /** The view was on the page while its answer streamed. */
+  watched: boolean;
+  /** Its page is open and covers it. */
+  covered: boolean;
   /** Inline Markdown, drawn as the answer draws its words. */
   markdown: (text: string) => ReactNode;
   /** The fence's text, for "Show source". */

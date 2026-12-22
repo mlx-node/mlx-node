@@ -56,13 +56,13 @@ function useEnters(node: UiNode): boolean {
 }
 
 /** How the values of one part read: in a label, in a tip with the unit, and the unit line over the part. */
-interface Reads {
+export interface Reads {
   label: (value: number) => string;
   full: (value: number) => string;
   unitLine: string;
 }
 
-function readsOf(values: readonly (number | null)[], unit: string | undefined): Reads {
+export function readsOf(values: readonly (number | null)[], unit: string | undefined): Reads {
   const style = { ...numberStyle(values, unit), years: false };
   const inLabel = unit !== undefined && (isMoney(unit) || unit.startsWith('%') || unit.startsWith('°'));
   const full = (value: number): string => withUnitOnce(numberText(value, style), unit);

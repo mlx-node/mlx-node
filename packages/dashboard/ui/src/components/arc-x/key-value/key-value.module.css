@@ -65,6 +65,7 @@
 .root[data-layout='rows'] .label {
   flex: none;
   font-size: var(--text-sm);
+  line-height: var(--leading-body);
 }
 
 .value {
@@ -166,5 +167,6 @@
 }
 
 .root[data-wrap][data-layout='rows'] > .row {
+  min-height: 0;
   align-items: start;
 }

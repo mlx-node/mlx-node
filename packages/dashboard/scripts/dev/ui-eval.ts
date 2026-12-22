@@ -1,10 +1,10 @@
 /**
- * A short eval of the generated UI prompts on a running engine: 42 asks (10 that should draw a view, 10 that should
- * not, 10 that should use a ```ui-request marker, 12 that one part fits best), each with thinking off and on, through the system prompt a Chat
+ * A short eval of the generated UI prompts on a running engine: 50 asks (10 that should draw a view, 12 that should
+ * not, 10 that should use a ```ui-request marker, 18 that one part fits best), each with thinking off and on, through the system prompt a Chat
  * session gets. No ask is one of the prompt's own examples. Each answer goes through the engine (`UiDocs`) as the Chat feeds it, and each marker through the UI
  * pass the app runs after a turn. No gate: it prints the counts.
  *
- *   oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--kind draw|none|marker|part] [--limit N] [--out FILE]
+ *   oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--kind draw|none|marker|part] [--limit N] [--ask TEXT] [--out FILE]
  *
  * `--out` adds one JSON line per ask: the answer, its fences with their errors, and the text of each pass.
  *
@@ -50,6 +50,8 @@ const ASKS: ReadonlyArray<{ kind: Kind; text: string; fits?: readonly string[] }
   { kind: 'none', text: 'Tell me a short joke about cats.' },
   { kind: 'none', text: 'Write a two-line email that says I will be late to the meeting.' },
   { kind: 'none', text: 'What does HTTP stand for?' },
+  { kind: 'none', text: 'Write a TypeScript function that debounces another function.' },
+  { kind: 'none', text: 'Give me a bash script that renames all .jpeg files to .jpg.' },
   { kind: 'none', text: 'Summarize the plot of Romeo and Juliet in three sentences.' },
   {
     kind: 'marker',
@@ -124,6 +126,36 @@ const ASKS: ReadonlyArray<{ kind: Kind; text: string; fits?: readonly string[] }
     fits: ['trend', 'line', 'area'],
     text: 'My weight in the last 6 weeks: 82, 81.4, 81, 80.1, 79.8, 79.2 kg. Show where I am now.',
   },
+  {
+    kind: 'part',
+    fits: ['CodeSteps'],
+    text: 'Show me step by step how to turn this callback code into async/await: function load(id, done) { fetchUser(id, (err, user) => { if (err) return done(err); done(null, user.name); }); }',
+  },
+  {
+    kind: 'part',
+    fits: ['CodeSteps'],
+    text: 'Teach me how a Python for loop that collects squares of even numbers becomes a list comprehension, one small change at a time.',
+  },
+  {
+    kind: 'part',
+    fits: ['Route'],
+    text: 'Plan a loop on foot through the old town of Vienna with six stops and the walking time between them. Show me the way.',
+  },
+  {
+    kind: 'part',
+    fits: ['Route', 'Timeline'],
+    text: '帮我做一页京都一日游的旅行笔记，要有地图、每一站的时间和提醒。',
+  },
+  {
+    kind: 'part',
+    fits: ['Ticket'],
+    text: 'Keep my bookings in one view: flight LX 1216 to Oslo on 5 March, booking ZRH884; Hotel Nord, 2 nights, code N-1209; opera on 6 March, seats 14 and 15, code OP-77.',
+  },
+  {
+    kind: 'part',
+    fits: ['Forecast'],
+    text: 'Show this forecast for Bergen: Mon rain 4 to 8 °C 90%, Tue rain 5 to 9 °C 80%, Wed cloudy 3 to 9 °C 30%, Thu sunny 1 to 11 °C.',
+  },
 ];
 
 interface Counts {
@@ -164,7 +196,7 @@ function noTrailingSlash(url: string): string {
 function usage(message: string): never {
   console.error(message);
   console.error(
-    'usage: oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--kind draw|none|marker|part] [--limit N] [--out FILE]',
+    'usage: oxnode packages/dashboard/scripts/dev/ui-eval.ts <engine-url> <model-id> [--only off|on] [--kind draw|none|marker|part] [--limit N] [--ask TEXT] [--out FILE]',
   );
   process.exit(2);
 }
@@ -175,6 +207,8 @@ interface Args {
   modes: boolean[];
   kinds: readonly Kind[];
   limit: number;
+  /** Only the asks with this text in them. */
+  ask: string;
   out: string | null;
 }
 
@@ -184,6 +218,7 @@ function readArgs(argv: readonly string[]): Args {
   let modes = [false, true];
   let kinds: readonly Kind[] = KINDS;
   let limit = ASKS.length;
+  let ask = '';
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--only') {
@@ -198,6 +233,8 @@ function readArgs(argv: readonly string[]): Args {
       const value = Number(argv[++i]);
       if (!Number.isInteger(value) || value < 1) usage('--limit takes a whole number of asks per kind');
       limit = value;
+    } else if (arg === '--ask') {
+      ask = argv[++i] ?? usage('--ask takes a text');
     } else if (arg === '--out') {
       out = argv[++i] ?? usage('--out takes a file');
     } else {
@@ -205,7 +242,7 @@ function readArgs(argv: readonly string[]): Args {
     }
   }
   if (plain.length !== 2) usage('give the engine url and the model id');
-  return { url: noTrailingSlash(plain[0]!), model: plain[1]!, modes, kinds, limit, out };
+  return { url: noTrailingSlash(plain[0]!), model: plain[1]!, modes, kinds, limit, ask, out };
 }
 
 async function tokenFor(url: string): Promise<string> {
@@ -286,13 +323,13 @@ function usedParts(entries: readonly UiEntry[]): string[] {
 }
 
 async function main(): Promise<void> {
-  const { url, model, modes, kinds, limit, out } = readArgs(process.argv.slice(2));
+  const { url, model, modes, kinds, limit, ask, out } = readArgs(process.argv.slice(2));
   if (out !== null) writeFileSync(out, '');
   const token = await tokenFor(url);
   const target = { url, token };
   const genui = (await import('@mlx-node/genui')) as GenuiModule;
   const system = chatSystem(model);
-  const asks = kinds.flatMap((kind) => ASKS.filter((a) => a.kind === kind).slice(0, limit));
+  const asks = kinds.flatMap((kind) => ASKS.filter((a) => a.kind === kind && a.text.includes(ask)).slice(0, limit));
 
   const feeds = new Map<string, ConversationUiFeed>();
   const passDone = new Map<string, () => void>();

@@ -24,6 +24,7 @@ describe('genui fixtures of the iPhone demo', () => {
       'ui-genui.json',
       'ui-parts.json',
       'ui-tokyo.json',
+      'ui-travel.json',
       'ui-widgets.json',
     ]);
     expect(readdirSync(IOS_DIR).sort()).toEqual(fixtureNames());

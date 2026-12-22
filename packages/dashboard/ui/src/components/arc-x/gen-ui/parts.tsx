@@ -1,10 +1,21 @@
 import type { UiNode, UiValue } from '@mlx-node/genui/types';
 import { Check, CircleAlert, CircleCheck, Info, TriangleAlert } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { useContext, useEffect, useId, useMemo, useState, type ReactElement, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 
 import { CHAT } from '../../../lib/chat-strings';
 import { cn } from '../../../lib/cn';
+import { holdPlace } from '../../../lib/stick-to-bottom';
 import { Badge } from '../../arc/badge/badge';
 import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
@@ -28,10 +39,12 @@ import { useOwnHeight } from '../stage-swap/use-own-height';
 import { StatReading } from '../stat-tile/stat-tile';
 import { TrendChart } from '../trend-chart/trend-chart';
 import { StatTrend, UiFlow, UiFunnel, UiRadar, UiRings, UiShare } from './charts';
-import { UiDetails, UiRating, UiTimeline } from './content';
+import { UiCodeSteps, UiDetails, UiRating, UiTimeline } from './content';
+import { dayOf, firstTab } from './first-tab';
 import styles from './gen-ui.module.css';
 import { UiInput, UiNumberField, UiSegmented, UiSelect, UiSlider, UiToggle } from './inputs';
 import { UiCheck, UiDateField, UiTimeField } from './pickers';
+import { UiRoute } from './route';
 import {
   CardTitle,
   flag,
@@ -44,9 +57,11 @@ import {
   statReading,
   stringProp,
   toneOf,
+  useChoice,
   useUiScope,
   words,
 } from './scope';
+import { UiCover, UiForecast, UiMapLink, UiTicket } from './travel';
 
 /** Deeper parts are not drawn: a tree that points back into itself ends here. */
 const MAX_DEPTH = 64;
@@ -73,6 +88,11 @@ const FILLS: ReadonlySet<string> = new Set([
   'Details',
   'DateField',
   'TimeField',
+  'CodeSteps',
+  'Route',
+  'Cover',
+  'Ticket',
+  'Forecast',
 ]);
 
 /** The parts of these ids, in order. */
@@ -131,7 +151,29 @@ function partOf(node: UiNode, depth: number): ReactNode | undefined {
     case 'Rings':
       return <UiRings node={node} />;
     case 'Timeline':
-      return <UiTimeline node={node} />;
+      return <UiTimeline node={node} parts={(ids) => <UiKids ids={ids} depth={depth} />} />;
+    case 'Route':
+      return <UiRoute node={node} parts={(ids) => <UiKids ids={ids} depth={depth} />} />;
+    case 'Cover':
+      return (
+        <UiCover node={node}>
+          <UiKids ids={node.kids} depth={depth} />
+        </UiCover>
+      );
+    case 'MapLink':
+      return <UiMapLink node={node} />;
+    case 'Ticket':
+      return (
+        <UiTicket node={node}>
+          <BrokenKids node={node} depth={depth} />
+        </UiTicket>
+      );
+    case 'Forecast':
+      return (
+        <UiForecast node={node}>
+          <BrokenKids node={node} depth={depth} />
+        </UiForecast>
+      );
     case 'Details':
       return (
         <UiDetails node={node}>
@@ -140,6 +182,12 @@ function partOf(node: UiNode, depth: number): ReactNode | undefined {
       );
     case 'Rating':
       return <UiRating node={node} />;
+    case 'CodeSteps':
+      return (
+        <UiCodeSteps node={node}>
+          <BrokenKids node={node} depth={depth} />
+        </UiCodeSteps>
+      );
     case 'Steps':
       return <UiSteps node={node} />;
     case 'Diff':
@@ -563,28 +611,50 @@ function UiCallout({ node }: { node: UiNode }): ReactElement {
   );
 }
 
+const InTab = createContext(false);
+
 function UiTabs({ node, depth }: { node: UiNode; depth: number }): ReactElement | null {
   const scope = useUiScope();
-  const [picked, setPicked] = useState<string | null>(null);
+  const inPanel = useContext(InPanel);
+  const inTab = useContext(InTab);
+  const head = useRef<HTMLDivElement>(null);
+  const picked = useChoice(scope.steps, node.id);
+  const [today] = useState(() => dayOf(new Date()));
   const tabs = kidsOf(scope.fence.nodes, node, 'Tab');
-  if (tabs.length === 0) return null;
-  const active = tabs.some((tab) => tab.id === picked) && picked !== null ? picked : tabs[0]!.id;
+  const active = tabs.some((tab) => tab.id === picked) ? picked : firstTab(tabs, today);
+  if (active === undefined) return null;
+  const change = (id: string): void => {
+    scope.steps.set(node.id, id);
+    // In a page that is scrolled down the next tab shows from its start.
+    const row = head.current;
+    holdPlace(row);
+    const page = row?.closest('[data-ui-page]');
+    const from = row?.parentElement?.getBoundingClientRect().top;
+    if (row === null || page === null || page === undefined || from === undefined) return;
+    page.scrollTop -= row.getBoundingClientRect().top - from;
+  };
   return (
-    <Tabs value={active} onValueChange={setPicked}>
-      <TabsList aria-label={CHAT.genui.views}>
+    <Tabs value={active} onValueChange={change}>
+      <div ref={head} className={styles.tabsHead} data-stays={inPanel || inTab ? undefined : ''}>
+        <TabsList aria-label={CHAT.genui.views}>
+          {tabs.map((tab) => (
+            // A press on the tab that shows holds it: no later tab takes its place.
+            <TabsTrigger key={tab.id} value={tab.id} onClick={() => scope.steps.set(node.id, tab.id)}>
+              {words(tab, 'label')}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </div>
+      <InTab.Provider value={true}>
         {tabs.map((tab) => (
-          <TabsTrigger key={tab.id} value={tab.id}>
-            {words(tab, 'label')}
-          </TabsTrigger>
+          // So does the focus in it.
+          <TabsContent key={tab.id} value={tab.id} onFocusCapture={() => scope.steps.set(node.id, tab.id)}>
+            <div className={cn(styles.column, styles.tab)}>
+              <UiKids ids={tab.kids} depth={depth} />
+            </div>
+          </TabsContent>
         ))}
-      </TabsList>
-      {tabs.map((tab) => (
-        <TabsContent key={tab.id} value={tab.id}>
-          <div className={styles.column}>
-            <UiKids ids={tab.kids} depth={depth} />
-          </div>
-        </TabsContent>
-      ))}
+      </InTab.Provider>
     </Tabs>
   );
 }
@@ -739,6 +809,12 @@ function UiButton({ node }: { node: UiNode }): ReactElement {
       {scope.fresh.has(node.id) ? <SentMark /> : null}
     </Button>
   );
+}
+
+/** The kids of a list that could not be read, under it. */
+function BrokenKids({ node, depth }: { node: UiNode; depth: number }): ReactNode {
+  const { fence } = useUiScope();
+  return <UiKids ids={kidsOf(fence.nodes, node, 'Broken').map((kid) => kid.id)} depth={depth} />;
 }
 
 function UiBroken(): ReactElement {

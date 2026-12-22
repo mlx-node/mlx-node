@@ -63,7 +63,8 @@ import { contextShare } from '../components/arc-x/composer/context-ring';
 import { ConfirmDialog } from '../components/arc-x/confirm-dialog/confirm-dialog';
 import { ContextWindow } from '../components/arc-x/context-panel/context-window';
 import type { ConversationItem } from '../components/arc-x/conversation-list/conversation-list';
-import { UiEchoContext, type UiAct } from '../components/arc-x/gen-ui/gen-ui-block';
+import { UiViews, useUiPages } from '../components/arc-x/gen-ui-page/gen-ui-page';
+import type { UiAct } from '../components/arc-x/gen-ui/gen-ui-block';
 import { GoalStrip } from '../components/arc-x/goal-strip/goal-strip';
 import { InteractionPresence } from '../components/arc-x/interaction-card/interaction-card';
 import { ModelPicker } from '../components/arc-x/model-picker/model-picker';
@@ -154,7 +155,7 @@ import { type AppCommand, useCommands } from '../shell/commands';
 import { useCrumbs } from '../shell/crumbs';
 import { type Hotkey, useHotkeys, usePageSearch } from '../shell/hotkeys';
 import { readLiveLocation } from '../shell/live-location';
-import { useScrollRoot } from '../shell/scroll-root';
+import { useCover, useScrollRoot } from '../shell/scroll-root';
 import { messageAgent, stopAgent } from './chat/agent-actions';
 import { AgentPane } from './chat/agent-pane';
 import {
@@ -1260,6 +1261,7 @@ export default function Chat(): ReactElement {
   }, [setDraft]);
 
   const root = useScrollRoot();
+  const cover = useCover();
   const stick = useStickToBottom(root, threadKey);
   const threadJump = useRef<((at: number) => void) | null>(null);
 
@@ -3615,6 +3617,14 @@ export default function Chat(): ReactElement {
       },
     };
   }, [uiEcho, conversationId, onTurnAction]);
+  const uiPages = useUiPages({
+    id: present && gone === null ? conversationId : null,
+    ui: convUi,
+    act: uiAct,
+    echo: uiEcho,
+    cover,
+    fallbackFocus: () => composerRef.current,
+  });
 
   const forkOf = conv?.conversation.forkOf;
   const forkMode = conv?.conversation.mode;
@@ -3685,7 +3695,7 @@ export default function Chat(): ReactElement {
     );
   } else {
     body = (
-      <UiEchoContext.Provider value={uiEcho}>
+      <UiViews echo={uiEcho} pages={uiPages.pages}>
         <ChatThread
           conversationId={conversationId}
           mode={mode}
@@ -3736,7 +3746,7 @@ export default function Chat(): ReactElement {
           onRemoveRule={mode === 'work' ? removeThreadRule : undefined}
           top={forkTop}
         />
-      </UiEchoContext.Provider>
+      </UiViews>
     );
   }
 
@@ -4043,6 +4053,7 @@ export default function Chat(): ReactElement {
   return (
     <div ref={pageRef} className="min-w-0">
       <ChatFrame
+        covered={uiPages.covered}
         barStart={
           <>
             <ModeSwitch mode={mode} active={host?.active ?? []} onChange={switchMode} />
@@ -4348,6 +4359,7 @@ export default function Chat(): ReactElement {
       >
         <SwapCell active={threadKey} items={{ [threadKey]: body }} className="h-full" />
       </ChatFrame>
+      {uiPages.page}
       <div role="status" aria-live="polite" className="sr-only">
         <span key={status.n}>{status.text}</span>
       </div>

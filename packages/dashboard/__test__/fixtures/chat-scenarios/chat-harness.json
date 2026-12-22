@@ -676,6 +676,27 @@
       ]
     },
     {
+      "match": "genui-trip",
+      "steps": [
+        {
+          "text": "Three days in Kyoto, with the walk of the second day.\n\n```ui\n<State umbrella={false}/>\n<Cover title=\"Kyoto in winter\" subtitle=\"Jan 5 to 7, 2 people\" tone=\"info\"><Badge>3 days</Badge><Badge tone=\"warning\">Cold</Badge></Cover>\n<Tabs>\n  <Tab label=\"Tue 5\" date=\"2027-01-05\">\n    <Timeline>\n      <Event time=\"09:10\" end=\"11:25\" title=\"Tokyo to Kyoto\" by=\"train\" tone=\"info\">Seats on the right see **Mount Fuji**.</Event>\n      <Event time=\"13:00\" title=\"Walk to the market\" by=\"foot\">Slow, with food.\n        <Callout tone=\"warning\" title=\"Closed on Wednesday\">Many stalls are shut the day after.</Callout>\n        <Steps><Step title=\"Leave the bags\" status=\"done\"/><Step title=\"Lunch\"/></Steps>\n      </Event>\n      <Event title=\"Hot bath\">In the hotel.</Event>\n    </Timeline>\n    <Ticket kind=\"train\" title=\"Nozomi 211\" code=\"KX-2041\" time=\"09:10\" end=\"11:25\"><Item label=\"Seats\">7D, 7E</Item><Item label=\"Car\">12</Item></Ticket>\n    <Ticket kind=\"hotel\" title=\"Hotel Gion\" code=\"G/77-3\" time=\"Jan 5 to 7\"/>\n  </Tab>\n  <Tab label=\"Wed 6\" date=\"2027-01-06\" open>\n    <Route title=\"Old town loop\" areas={[{kind: \"park\", name: \"Imperial garden\", shape: [[35.017, 135.759], [35.030, 135.759], [35.030, 135.767], [35.017, 135.767]]}, {kind: \"water\", shape: [[35.03, 135.7715], [35.00, 135.7702], [35.00, 135.7710], [35.03, 135.7725]]}]}>\n      <Stop name=\"Nijo Castle\" at={[35.0142, 135.7481]} time=\"09:00\" end=\"10:30\" tone=\"info\">\n        <Text>The floor sings when you walk.</Text>\n        <KeyValue><Item label=\"Ticket\">800 yen</Item></KeyValue>\n      </Stop>\n      <Stop name=\"Nishiki Market\" at={[35.0050, 135.7649]} by=\"walk\" leg=\"25 min\" time=\"11:00\">Try the *tamagoyaki*.</Stop>\n      <Stop name=\"Ginkaku-ji\" at={[35.0270, 135.7982]} by=\"bus\" leg=\"35 min\" time=\"13:30\" place=\"Ginkaku-ji temple Kyoto\"/>\n      <Stop name=\"The canal path\" by=\"walk\" leg=\"5 min\"/>\n      <Stop name=\"Nanzen-ji\" at={[35.0114, 135.7933]} by=\"walk\" leg=\"30 min\" when={!umbrella}>Leave out in the rain.</Stop>\n      <Stop name=\"Nijo Castle\" by=\"metro\" leg=\"15 min\"/>\n    </Route>\n    <MapLink place=\"Kyoto Station\"/>\n    <Check bind=\"umbrella\" label=\"It rains\"/>\n  </Tab>\n  <Tab label=\"Thu 7\" date=\"2027-01-07\">\n    <Forecast title=\"Kyoto\" unit=\"°C\">\n      <Day label=\"Tue\" sky=\"sun\" low={-1} high={8}/>\n      <Day label=\"Wed\" sky=\"Partly cloudy\" low={1} high={9} rain={20}/>\n      <Day label=\"Thu\" sky=\"sleet\" low={-3} high={2} rain={80}/>\n    </Forecast>\n    <MapLink place=\"Fushimi Inari Taisha\">Find the gates</MapLink>\n  </Tab>\n</Tabs>\n```\n\nAnd what you can change:\n\n```ui\n<State nights={2} gloves={false}/>\n<Card title=\"Change the trip\">\n  <DateField bind=\"start\" label=\"Start\" min=\"2027-01-04\" max=\"2027-02-28\"/>\n  <NumberField bind=\"people\" min={1} max={8} label=\"People\"/>\n  <Slider bind=\"nights\" min={1} max={9} label=\"Nights\"/>\n  <Text>{nights + 1} days</Text>\n  <Details label=\"What to pack\"><Check bind=\"gloves\" label=\"Gloves\"/></Details>\n  <Button send=\"Make the trip one day shorter.\">One day less</Button>\n</Card>\n```\n",
+          "chunk": 24,
+          "delayMs": 10
+        },
+        {
+          "turnCompleted": {
+            "inputTokens": 300,
+            "outputTokens": 900
+          }
+        },
+        {
+          "end": {
+            "stopReason": "end_turn"
+          }
+        }
+      ]
+    },
+    {
       "match": "genui-broken",
       "steps": [
         {

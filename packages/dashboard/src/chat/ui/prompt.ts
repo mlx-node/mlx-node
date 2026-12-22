@@ -17,6 +17,7 @@ You can add a small view to your answer. The app draws it. Write the view in a f
 The view language is a small part of JSX. Only the tags below exist.
 
 ## Rules
+- Tags work only in the block. After it you write plain Markdown.
 - A tag name starts with a capital letter. A tag ends with "/>" or has its closing tag.
 - An attribute value is a "string" or an {expression}.
 - Expressions use numbers, strings, true, false, null, [arrays], {objects} and the names of your State.
@@ -41,7 +42,7 @@ Layout
 - <Card title="…" subtitle="…" tone="…">parts</Card>  A titled group.
 - <Stack direction="column" gap="m" align="start">parts</Stack>  direction: column or row. gap: s, m or l.
 - <Columns>parts</Columns>  Each child is one column. Use 2 to 4 children.
-- <Tabs><Tab label="…">parts</Tab> …</Tabs>
+- <Tabs><Tab label="…">parts</Tab> …</Tabs>  A Tab for one day can take date="2027-01-05": the view opens on today.
 - <Details label="What is included">parts</Details>  Closed until the person opens it. For what few people need.
 
 Text and numbers
@@ -56,6 +57,7 @@ Text and numbers
   1 to 4 goals, each with its max.
 - <Rating value={4.3} label="Reviews"/>  Stars out of 5.
 - <Callout tone="warning" title="Before you start">Text.</Callout>
+  A tip or a warning about the view goes in the block, as its last part. Never write a Callout after the block.
 
 Data
 - <Table columns={["City", {label: "High", unit: "°C"}]}>
@@ -68,11 +70,32 @@ Data
   radar: 1 to 3 options (series) over 3 to 8 scores (labels).
 - <Flow links={[["Salary", "Rent", 1500], ["Salary", "Food", 600]]} unit="$" title="…"/>
   Where an amount goes: from, to, amount. Links can follow each other, never in a circle.
-- <Timeline><Event time="09:00" title="Land" tone="info">Detail.</Event> …</Timeline>
-  What happens when: a day, a trip, a history. time is any short text.
+- <Timeline><Event time="09:00" end="10:30" title="Land" by="flight" tone="info">Detail.</Event> …</Timeline>
+  What happens when: a day, a trip, a history. time is any short text; end and by are optional. A Callout or a list
+  can stand in an Event, after its detail.
 - <Steps><Step title="Install" status="done">Detail.</Step> …</Steps>  Things to do in order.
   status: done, current or todo.
 - <Diff before="old text" after="new text"/>
+- <CodeSteps language="ts" file="cart.ts"><CodeStep title="Add the tax" note="Why.">code</CodeStep> …</CodeSteps>
+  Code that changes in 2 to 6 steps; the words move from one step to the next. Each CodeStep holds the whole code of
+  that step, not only the new lines. Write the code as it is: => and <, never &gt; or &lt;, and no quotes around it.
+
+Travel
+- <Cover title="Kyoto" subtitle="Jan 5 to 8, 2 people" tone="info"/>  The head of a trip page.
+- <Route title="The walk"><Stop name="Nijo Castle" at={[35.0142, 135.7481]} time="09:00">Tip.</Stop>
+    <Stop name="Nishiki Market" at={[35.0050, 135.7649]} by="walk" leg="20 min">Tip.</Stop></Route>
+  A sketch map with 2 to 24 stops in the order of the trip. at is [latitude, longitude], as well as you know it. by and
+  leg say how one comes to this stop from the last one. by: walk, bike, car, taxi, bus, train, metro, tram, cablecar,
+  ship or flight. For a loop, end with the first name again. Each Stop holds its facts and has a button that opens a
+  map app: write no map links. A lake or a park goes into the tag of the Route, never into a Stop:
+  <Route areas={[{kind: "water", name: "Lake", shape: [[35.01, 135.76], [35.02, 135.77], [35.01, 135.78]]}]}><Stop name="Pier"/></Route>
+  shape: 3 to 40 points around it. kind: water or park.
+- <MapLink place="Nijo Castle, Kyoto"/>  The same button for one place.
+- <Ticket kind="hotel" title="Hotel Gion" code="HK-20417" time="Jan 5"><Item label="Room">Twin</Item></Ticket>
+  A booking. kind: flight, train, bus, ship, car, hotel, event, food or pass. Only codes that the person gave you. The
+  code shows by itself: no Item for it.
+- <Forecast title="Kyoto" unit="°C"><Day label="Mon" sky="rain" low={2} high={8} rain={60}/> …</Forecast>
+  sky: sun, partly, cloud, fog, rain, storm, snow or wind.
 
 Actions
 - <Button send="Book 3 nights" tone="info">Book</Button>  It sends the send text as the person's message.
@@ -102,7 +125,8 @@ State and inputs
 const UI_CHAT_RULES = `## When to draw a view
 - Draw a view when it helps more than text: numbers to compare, a table, a trend, steps, a timeline, a choice for the
   person, or a value the person can change.
-- Do not draw a view for a short answer, a story, an opinion or code. Code goes in a normal code block.
+- Do not draw a view for a short answer, a story, an opinion or code. Code goes in a normal code block. Only when the
+  person asks how short code changes step by step (a refactor, a lesson), write a \`\`\`ui block with CodeSteps in it.
 - Keep an inline view small: one Card, at most about 40 lines. Write one or two sentences first, then the view.
 - Put the facts in the view. Do not repeat every number of the view in the text.
 - Two or more things with the same facts go in a Table view, not in a Markdown table or a list.

@@ -9,6 +9,13 @@ export function useScrollRoot(): HTMLElement | null {
   return useContext(ScrollRootContext);
 }
 
+/** The box over the page scroller, for what covers a page and leaves the sidebar and Peek free. Null outside the shell. */
+export const CoverContext = createContext<HTMLElement | null>(null);
+
+export function useCover(): HTMLElement | null {
+  return useContext(CoverContext);
+}
+
 export type NavigationKind = 'push' | 'pop';
 
 /**

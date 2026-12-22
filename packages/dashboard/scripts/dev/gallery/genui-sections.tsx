@@ -41,12 +41,12 @@ const FILES = import.meta.glob<Fixture>('../../../../../crates/mlx-genui/fixture
   import: 'default',
 });
 
-function fixture(name: string): Fixture {
+export function fixture(name: string): Fixture {
   for (const [path, value] of Object.entries(FILES)) if (path.endsWith(`/ui-${name}.json`)) return value;
   throw new Error(`crates/mlx-genui/fixtures/ui-${name}.json is missing`);
 }
 
-const NAMES = ['genui', 'tokyo', 'budget', 'widgets', 'parts', 'broken'] as const;
+const NAMES = ['genui', 'tokyo', 'budget', 'widgets', 'parts', 'travel', 'broken'] as const;
 const LINKS: LinkRule = { mode: 'chat', hosts: new Set() };
 const NOW = Date.now();
 /** One engine call per tick while a recording streams. */
@@ -82,7 +82,7 @@ function advance(fx: Fixture, state: Replay): Replay {
   return { at: state.at + 1, texts, done, ui: applyUiOps(state.ui, ops) };
 }
 
-function settledOf(fx: Fixture): Replay {
+export function settledOf(fx: Fixture): Replay {
   let state = START;
   while (state.at < fx.steps.length) state = advance(fx, state);
   return { ...state, done: new Set(state.texts.keys()), ui: uiFromSnapshot(fx.snapshot) };
@@ -94,16 +94,16 @@ function withLive(ui: UiEntries, e: number, f: number, change: (live: UiLive) =>
   return applyUiOps(ui, [{ op: 'live', e, f, live: change(fence.live ?? { values: {}, sent: [] }) }]);
 }
 
-function withMeta(ui: UiEntries, e: number, f: number, change: (meta: UiFenceMeta) => UiFenceMeta): UiEntries {
+export function withMeta(ui: UiEntries, e: number, f: number, change: (meta: UiFenceMeta) => UiFenceMeta): UiEntries {
   const fence = ui.get(e)?.fences.find((x) => x.f === f);
   if (fence === undefined) return ui;
   return applyUiOps(ui, [{ op: 'fence', e, f, meta: change(fence.meta) }]);
 }
 
-type SetUi = (change: (ui: UiEntries) => UiEntries) => void;
+export type SetUi = (change: (ui: UiEntries) => UiEntries) => void;
 
 /** What the app's host does with a view's calls, without an engine: values and sent marks come back after a beat. */
-function useStandIn(setUi: SetUi, refusePass = false): { echo: UiEcho | null; act: UiAct | undefined } {
+export function useStandIn(setUi: SetUi, refusePass = false): { echo: UiEcho | null; act: UiAct | undefined } {
   const [echo, setEcho] = useState<UiEcho | null>(null);
   useEffect(() => {
     const made = createUiEcho({
@@ -159,13 +159,13 @@ function useStandIn(setUi: SetUi, refusePass = false): { echo: UiEcho | null; ac
   return { echo, act };
 }
 
-function useEchoConfirm(echo: UiEcho | null, ui: UiEntries): void {
+export function useEchoConfirm(echo: UiEcho | null, ui: UiEntries): void {
   useEffect(() => {
     echo?.confirm(ui);
   }, [echo, ui]);
 }
 
-function Answers({ replay, act }: { replay: Replay; act: UiAct | undefined }): ReactElement {
+export function Answers({ replay, act }: { replay: Replay; act: UiAct | undefined }): ReactElement {
   const entries = Array.from(replay.texts.keys()).sort((a, b) => a - b);
   return (
     <div className="gallery-stage" style={{ maxWidth: 720 }}>

@@ -6,6 +6,8 @@ import type { ReactElement, ReactNode } from 'react';
 import { motionTokens } from '../../arc/motion-tokens';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
+import { WayIcon } from '../way-icon/way-icon';
+import { byWay, type Way } from '../way-icon/ways';
 import styles from './time-line.module.css';
 
 export interface TimeLineEvent {
@@ -15,7 +17,11 @@ export interface TimeLineEvent {
   time?: string;
   /** The color of the dot. It is not read aloud, so the title says what happened. */
   tone: UiTone;
+  /** How somebody gets on from here: an icon in the dot, and a line of its own to the next event. */
+  by?: Way;
   detail?: ReactNode;
+  /** Under the detail. */
+  parts?: ReactNode;
   /** Seconds until it comes in; undefined: it stands there. */
   delay?: number;
 }
@@ -23,6 +29,10 @@ export interface TimeLineEvent {
 export interface TimeLineProps {
   events: readonly TimeLineEvent[];
 }
+
+/** A line opens from its top, so the dots of a walk keep their shape. */
+const UNDRAWN = 'inset(0% 0% 100% 0%)';
+const DRAWN = 'inset(0% 0% 0% 0%)';
 
 /** Events in the given order: a dot each, a line between two, the time at the end of the title's line. */
 export function TimeLine({ events }: TimeLineProps): ReactElement {
@@ -35,20 +45,23 @@ export function TimeLine({ events }: TimeLineProps): ReactElement {
         const next = events[index + 1];
         const comes = event.delay !== undefined;
         return (
-          <li key={event.id} className={styles.event} data-tone={event.tone}>
+          <li key={event.id} className={styles.event} data-tone={event.tone} data-by={event.by}>
             <motion.span
               className={styles.dot}
-              aria-hidden="true"
+              {...(event.by === undefined ? { 'aria-hidden': true } : { role: 'img', 'aria-label': byWay(event.by) })}
               initial={comes ? (still ? { opacity: 0 } : { opacity: 0, scale: 0.7 }) : false}
               animate={{ opacity: 1, scale: 1 }}
               transition={enter(motionTokens.spring.snappy, event.delay)}
-            />
+            >
+              {event.by === undefined ? null : <WayIcon way={event.by} />}
+            </motion.span>
             {next === undefined ? null : (
               <motion.span
                 className={styles.line}
+                data-to-way={next.by === undefined ? undefined : ''}
                 aria-hidden="true"
-                initial={next.delay !== undefined ? (still ? { opacity: 0 } : { scaleY: 0 }) : false}
-                animate={{ opacity: 1, scaleY: 1 }}
+                initial={next.delay !== undefined ? (still ? { opacity: 0 } : { clipPath: UNDRAWN }) : false}
+                animate={{ opacity: 1, clipPath: DRAWN }}
                 transition={enter(motionTokens.spring.smooth, next.delay)}
               />
             )}
@@ -67,6 +80,7 @@ export function TimeLine({ events }: TimeLineProps): ReactElement {
               <span className={styles.title}>{event.title}</span>
               {event.time === undefined ? null : <span className={styles.time}>{event.time}</span>}
               {event.detail === undefined ? null : <div className={styles.detail}>{event.detail}</div>}
+              {event.parts === undefined ? null : <div className={styles.parts}>{event.parts}</div>}
             </motion.div>
           </li>
         );

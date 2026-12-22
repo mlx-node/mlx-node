@@ -1,5 +1,6 @@
 /* The block fills the answer column, like a code panel. Its width decides when a row becomes a column. */
 .block {
+  position: relative;
   container: gen-ui / inline-size;
   min-width: 0;
 }
@@ -29,6 +30,45 @@
   min-width: 0;
 }
 
+/* The words in a tab are the words of the answer. */
+.tab {
+  color: var(--foreground);
+  font-size: var(--text-reading);
+  line-height: var(--leading-prose);
+}
+
+.tabsHead {
+  min-width: 0;
+}
+
+/* The days of a trip stay under the bar of the page while one of them scrolls. */
+:global([data-ui-page]) .tabsHead[data-stays] {
+  position: sticky;
+  z-index: 2;
+  top: var(--page-bar);
+  margin-block: calc(var(--space-2) * -1);
+  padding-block: var(--space-2);
+  background: var(--background);
+  container-type: scroll-state;
+}
+
+:global([data-ui-page]) .tabsHead[data-stays]::after {
+  position: absolute;
+  bottom: 0;
+  height: 1px;
+  background: var(--border);
+  content: '';
+  inset-inline: 0;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+@container scroll-state(stuck: top) {
+  :global([data-ui-page]) .tabsHead[data-stays]::after {
+    opacity: 1;
+  }
+}
+
 /* A row of checks, or of details, reads as one list: no gap between neighbors, whatever the gap of the column is. */
 .column > .part[data-tag='Check'] + .part[data-tag='Check'],
 .column > .part[data-tag='Details'] + .part[data-tag='Details'] {
@@ -48,6 +88,23 @@
 .stack[data-gap='l']:not([data-direction='row']) > .part[data-tag='Check'] + .part[data-tag='Check'],
 .stack[data-gap='l']:not([data-direction='row']) > .part[data-tag='Details'] + .part[data-tag='Details'] {
   margin-top: calc(var(--space-5) * -1);
+}
+
+/* Tickets lie 8 px apart in any column. */
+.column > .part[data-tag='Ticket'] + .part[data-tag='Ticket'] {
+  margin-top: calc(var(--space-2) - var(--space-4));
+}
+
+.stack:not([data-direction='row']) > .part[data-tag='Ticket'] + .part[data-tag='Ticket'] {
+  margin-top: calc(var(--space-2) - var(--space-3));
+}
+
+.stack[data-gap='s']:not([data-direction='row']) > .part[data-tag='Ticket'] + .part[data-tag='Ticket'] {
+  margin-top: 0;
+}
+
+.stack[data-gap='l']:not([data-direction='row']) > .part[data-tag='Ticket'] + .part[data-tag='Ticket'] {
+  margin-top: calc(var(--space-2) - var(--space-5));
 }
 
 /* Tones: the hue of a state, and its ink for words. */
@@ -281,6 +338,38 @@
 
 .badge {
   vertical-align: middle;
+}
+
+/* A badge of the tone of its cover would not stand out from it. */
+.coverRow .badge {
+  --badge-background: var(--surface);
+}
+
+/* The label of a button from Arc stays on one line; this one names a place, which can be long. */
+.mapLink {
+  max-width: 100%;
+  padding-block: var(--space-1);
+  overflow-wrap: anywhere;
+  text-align: start;
+  white-space: normal;
+}
+
+.mapLink > span {
+  width: auto !important;
+}
+
+.mapLink > span > span,
+.mapLink > span > span > span {
+  min-width: 0;
+  flex: 0 1 auto;
+  white-space: normal;
+}
+
+/* A part with the notice of what in it could not be read. */
+.withBroken {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
 }
 
 /* A cell wraps at a readable width; the table scrolls sideways before it cuts one. */

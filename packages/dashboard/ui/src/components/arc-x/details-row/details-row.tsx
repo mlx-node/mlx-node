@@ -3,6 +3,7 @@ import { ChevronDown } from 'lucide-react';
 import { motion, type Variants } from 'motion/react';
 import { useId, useState, type ReactElement, type ReactNode } from 'react';
 
+import { holdPlace } from '../../../lib/stick-to-bottom';
 import { motionTokens } from '../../arc/motion-tokens';
 import { useStaticMotion } from '../motion/use-static-motion';
 import { useOwnHeight } from '../stage-swap/use-own-height';
@@ -10,9 +11,8 @@ import styles from './details-row.module.css';
 
 export interface DetailsRowProps {
   label: string;
-  /** The first look only; then the row keeps its own state. */
-  defaultOpen: boolean;
-  onOpenChange?: (open: boolean) => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   /** Drawn from the first opening on. */
   children: ReactNode;
 }
@@ -56,13 +56,13 @@ const PANEL_STILL: Variants = {
 const INSIDE_STILL: Variants = { open: { y: 0, filter: 'none' }, closed: { y: 0, filter: 'none' } };
 
 /** A line that opens parts under it. */
-export function DetailsRow({ label, defaultOpen, onOpenChange, children }: DetailsRowProps): ReactElement {
+export function DetailsRow({ label, open, onOpenChange, children }: DetailsRowProps): ReactElement {
   const still = useStaticMotion();
   const buttonId = useId();
   const panelId = useId();
   const ownHeight = useOwnHeight();
-  const [open, setOpen] = useState(defaultOpen);
-  const [drawn, setDrawn] = useState(defaultOpen);
+  const [drawn, setDrawn] = useState(open);
+  if (open && !drawn) setDrawn(true);
   const state = open ? 'open' : 'closed';
   return (
     <div className={styles.root} data-state={state}>
@@ -72,10 +72,9 @@ export function DetailsRow({ label, defaultOpen, onOpenChange, children }: Detai
         className={styles.row}
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => {
-          setOpen(!open);
-          setDrawn(true);
-          onOpenChange?.(!open);
+        onClick={(event) => {
+          holdPlace(event.currentTarget);
+          onOpenChange(!open);
         }}
       >
         <span className={styles.label}>{label}</span>

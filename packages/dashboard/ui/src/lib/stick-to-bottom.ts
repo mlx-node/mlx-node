@@ -2,7 +2,8 @@
  * Follow the end of a growing thread. While pinned, content growth smoothly chases the scroll root to its end via rAF
  * (or writes directly under reduced motion / width reflows). Only the user releases it: a wheel up, an upward touch
  * swipe or PageUp / ArrowUp / Home outside a text field, clicking/dragging the scrollbar backward, or a scroll that
- * ends more than `PIN_SLACK` px from the end. Scrolling back near the end pins again.
+ * ends more than `PIN_SLACK` px from the end. Scrolling back near the end pins again. `holdPlace` keeps the place while
+ * something that the user opened gets its height.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -16,6 +17,17 @@ export const JUMP_FAR = 400;
 export const CHASE_TAU_MS = 85;
 /** Snap directly to target and stop the chase loop below this distance (px). */
 export const CHASE_SNAP_PX = 0.75;
+const HOLD = 'thread:hold';
+/** The place is kept until the thread has one height for this long. */
+const HOLD_MS = 400;
+/** An answer that streams never has one height for long. */
+const HOLD_MOST_MS = 1600;
+
+/** The user opens something at `node`: it stays where it is, and what is new shows under it. */
+export function holdPlace(node: Element | null): void {
+  node?.dispatchEvent(new Event(HOLD, { bubbles: true }));
+}
+
 /** Clamp large frame deltas (e.g. backgrounded tabs) so a single tick never teleports. */
 const MAX_DT_MS = 50;
 
@@ -154,6 +166,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
   const chase = useRef<ChaseState | null>(null);
   const ownTop = useRef<number | null>(null);
   const touchHold = useRef(false);
+  /** Starts the wait of `holdPlace` again. Null while nothing holds. */
+  const holdOn = useRef<(() => void) | null>(null);
   // The node lives in a ref: in state, or in a closure an older render left, it would keep a left thread's DOM alive.
   const contentNode = useRef<HTMLElement | null>(null);
   const [contentSet, setContentSet] = useState(0);
@@ -305,12 +319,39 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
   useEffect(() => {
     if (root === null) return;
     const targetWindow = root.ownerDocument.defaultView ?? window;
+    let holding: number | undefined;
+    let holdEnd = 0;
+    const endHold = (): boolean => {
+      targetWindow.clearTimeout(holding);
+      const held = holdOn.current !== null;
+      holdOn.current = null;
+      return held;
+    };
     const release = (): void => {
       stopChase();
+      endHold();
       if (pinnedRef.current) apply(false);
     };
+    const wait = (): void => {
+      targetWindow.clearTimeout(holding);
+      holding = targetWindow.setTimeout(
+        () => {
+          endHold();
+          if (!pinnedRef.current) apply(distanceToEnd(metrics()) <= PIN_SLACK);
+        },
+        Math.min(HOLD_MS, holdEnd - performance.now()),
+      );
+    };
+    const onHold = (): void => {
+      if (!pinnedRef.current && holdOn.current === null) return;
+      release();
+      holdOn.current = wait;
+      holdEnd = performance.now() + HOLD_MOST_MS;
+      wait();
+    };
     const clearTouchHold = (): void => {
-      if (!touchHold.current) return;
+      const held = endHold();
+      if (!touchHold.current && !held) return;
       touchHold.current = false;
       if (!pinnedRef.current && distanceToEnd(metrics()) <= PIN_SLACK) apply(true);
     };
@@ -340,6 +381,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
         event.clientX >= rect.left + root.clientLeft + root.clientWidth || event.clientX < rect.left + root.clientLeft;
       if (onScrollbar) {
         touchHold.current = false;
+        endHold();
         if (chase.current !== null) stopChase();
       }
     };
@@ -484,7 +526,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
         return;
       }
       ownTop.current = null;
-      if (touchHold.current) {
+      if (touchHold.current || holdOn.current !== null) {
         setFar(distanceToEnd(m) > JUMP_FAR);
         return;
       }
@@ -500,7 +542,10 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
     root.addEventListener('touchend', onTouchEnd, { passive: true });
     root.addEventListener('touchcancel', onTouchEnd, { passive: true });
     root.addEventListener('scroll', onScroll, { passive: true });
+    root.addEventListener(HOLD, onHold);
     return () => {
+      endHold();
+      root.removeEventListener(HOLD, onHold);
       root.removeEventListener('wheel', onWheel);
       targetWindow.removeEventListener('keydown', onKey);
       root.removeEventListener('pointerdown', onPointerDown);
@@ -529,7 +574,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
       if (pinnedRef.current) {
         if (widthChanged) toEnd();
         else chaseToEnd();
-      } else if (grew) setFresh(true);
+      } else if (holdOn.current !== null) holdOn.current();
+      else if (grew) setFresh(true);
     });
     observer.observe(content);
     return () => observer.disconnect();

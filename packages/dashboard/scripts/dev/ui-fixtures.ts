@@ -90,6 +90,7 @@ const PROMPTS: Record<string, Record<number, string>> = {
     4: 'Compare three small cameras for a hiking trip.',
   },
   parts: { 0: 'Plan five nights in Kyoto and help me pick a hotel.' },
+  travel: { 0: 'Show me how the save button gets a busy state.', 2: 'Make a page for our three days in Kyoto.' },
   edits: { 0: 'Plan a short trip.', 2: 'What should I pack?' },
 };
 

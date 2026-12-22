@@ -1,36 +1,39 @@
 import type { UiLive, UiNode } from '@mlx-node/genui/types';
-import type { ReactElement } from 'react';
+import { useEffect, useMemo, useState, type ReactElement } from 'react';
 
+import { ChatMarkdown } from '../../../ui/src/components/arc-x/chat-markdown/chat-markdown';
+import type { LinkRule } from '../../../ui/src/lib/link-rule';
+import { uiFromSnapshot } from '../../../ui/src/lib/ui-store';
 import { BuiltAnswer, type Built, builtOf } from './genui-sections';
 
 /** A part before its place in the tree is known: `at` gives the ids. */
-interface Part {
+export interface Part {
   tag: string;
   props?: UiNode['props'];
   text?: string;
   kids?: Part[];
 }
 
-function at(part: Part, id: string): UiNode[] {
+export function at(part: Part, id: string): UiNode[] {
   const kids = part.kids ?? [];
   const node: UiNode = { id, tag: part.tag, props: part.props ?? {}, kids: kids.map((_, index) => `${id}/${index}`) };
   if (part.text !== undefined) node.text = part.text;
   return [node, ...kids.flatMap((kid, index) => at(kid, `${id}/${index}`))];
 }
 
-const card = (title: string, ...kids: Part[]): Part => ({ tag: 'Card', props: { title }, kids });
+export const card = (title: string, ...kids: Part[]): Part => ({ tag: 'Card', props: { title }, kids });
 const event = (title: string, time?: string, tone = 'neutral', text?: string): Part => ({
   tag: 'Event',
   props: time === undefined ? { title, tone } : { title, time, tone },
   text,
 });
-const check = (bind: string, label: string): Part => ({ tag: 'Check', props: { bind, label } });
-const text = (words: string): Part => ({ tag: 'Text', text: words });
+export const check = (bind: string, label: string): Part => ({ tag: 'Check', props: { bind, label } });
+export const text = (words: string): Part => ({ tag: 'Text', text: words });
 
-const NARROW = 340;
+export const NARROW = 340;
 
 /** The same view in the width of the gallery and in the width of a phone. */
-function both(label: string, part: Part, values?: UiLive['values']): Built[] {
+export function both(label: string, part: Part, values?: UiLive['values']): Built[] {
   return [builtOf(label, at(part, '0'), values), builtOf(`${label}, ${NARROW} px`, at(part, '0'), values, NARROW)];
 }
 
@@ -238,6 +241,219 @@ const DEAD = card(
   { tag: 'TimeField', props: { label: 'A time' } },
 );
 
+const step = (code: string, title?: string, note?: string, file?: string): Part => {
+  const props: UiNode['props'] = { code };
+  if (title !== undefined) props.title = title;
+  if (note !== undefined) props.note = note;
+  if (file !== undefined) props.file = file;
+  return { tag: 'CodeStep', props };
+};
+const codeSteps = (props: UiNode['props'], ...kids: Part[]): Part => ({ tag: 'CodeSteps', props, kids });
+
+const SAVE = codeSteps(
+  { language: 'tsx', file: 'save-button.tsx' },
+  step(
+    `export function SaveButton() {
+  return <button>Save</button>;
+}`,
+    'Start with a button',
+    'A plain button with a fixed label.',
+  ),
+  step(
+    `import { useState } from "react";
+
+export function SaveButton() {
+  const [busy, setBusy] = useState(false);
+  return <button>Save</button>;
+}`,
+    'Track the pending state',
+    'Import useState and keep a busy flag. It starts as false, because nothing is saved yet, and only the click may turn it on for the time of the request.',
+  ),
+  step(
+    `import { useState } from "react";
+
+export function SaveButton({ onSave }) {
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    setBusy(true);
+    await onSave();
+    setBusy(false);
+  }
+  return (
+    <button onClick={save}>Save</button>
+  );
+}`,
+    'Save on click',
+    'Take an onSave prop and wrap it in the busy flag.',
+  ),
+  step(
+    `import { useState } from "react";
+
+export function SaveButton({ onSave }) {
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    setBusy(true);
+    await onSave();
+    setBusy(false);
+  }
+  return (
+    <button onClick={save} disabled={busy}>
+      {busy ? "Saving" : "Save"}
+    </button>
+  );
+}`,
+    'Show progress in the label',
+  ),
+);
+
+const CHINESE = codeSteps(
+  { language: 'python' },
+  step(
+    `# 读取用户，然后保存
+def save(user):
+    db.write(user)  # 直接写入`,
+    '先写最简单的版本',
+    '没有检查，也没有错误处理。',
+  ),
+  step(
+    `# 读取用户，检查以后再保存 👨‍👩‍👧
+def save(user):
+    if user is None:  # 没有用户
+        return False
+    db.write(user)  # 直接写入
+    return True`,
+    '检查用户是否存在',
+    '函数现在返回一个布尔值，调用的代码可以知道有没有保存成功。',
+  ),
+  step(
+    `# 读取用户，检查以后再保存 👨‍👩‍👧
+def save(user, retries=3):
+    if user is None:  # 没有用户
+        return False
+    for attempt in range(retries):  # 最多重试三次
+        if db.write(user): return True
+    return False`,
+    '失败以后重试',
+  ),
+);
+
+const LONG = codeSteps(
+  { language: 'ts', file: 'packages/server/src/routes/very/deep/in/the/tree/of/the/project/create-session-handler.ts' },
+  step(
+    `export const handler = async (request: Request) => {
+  return Response.json(await createSession(await request.json()));
+};`,
+    'One line does all',
+  ),
+  step(
+    `export const handler = async (request: Request) => {
+  const body = await request.json();
+  if (typeof body.user !== "string" || body.user.length === 0) return new Response("A user is needed to make a session", { status: 400 });
+  return Response.json(await createSession(body));
+};`,
+    'Check the body before a session is made, because the store does not check it and a session with no user can never be found again',
+    'The new line is wider than the card, so the code scrolls sideways.',
+  ),
+  step(
+    `export const handler = async (request: Request) => {
+  const body = await request.json();
+  const problem = check(body);
+  if (problem) return new Response(problem, { status: 400 });
+  return Response.json(await createSession(body));
+};`,
+    'Move the check out',
+  ),
+);
+
+const PLAIN = codeSteps(
+  { language: 'solidity' },
+  step('contract Counter {\n  uint256 count;\n}'),
+  step('contract Counter {\n  uint256 public count;\n\n  function add() external { count += 1; }\n}'),
+  step(
+    'Same words, other order:\n  function add() external { count += 1; }\ncontract Counter {\n  uint256 public count;\n}',
+  ),
+);
+
+const ONE = codeSteps({ language: 'rust' }, step('fn main() {\n    println!("Only one");\n}'));
+
+const CODE_CARD = card('In a card', text('A walk through one function.'), SAVE, {
+  tag: 'Tabs',
+  kids: [
+    { tag: 'Tab', props: { label: 'Steps' }, kids: [CHINESE] },
+    { tag: 'Tab', props: { label: 'Other' }, kids: [text('The picked step is still there when you come back.')] },
+  ],
+});
+
+const CODE_BROKEN = codeSteps({ language: 'sql' }, step('select 1;', 'It can be read'), {
+  tag: 'Broken',
+  props: { reason: 'CodeStep needs code' },
+});
+
+const TICK_MS = 40;
+const LINKS: LinkRule = { mode: 'chat', hosts: new Set() };
+
+const codeOf = (kid: Part): string => (typeof kid.props?.code === 'string' ? kid.props.code : '');
+
+/** The part when `count` letters of all its steps came: only the first step sends code that still grows. */
+function grown(part: Part, count: number): Part {
+  const kids: Part[] = [];
+  let left = count;
+  for (const kid of part.kids ?? []) {
+    if (left <= 0 && kids.length > 0) break;
+    const code = codeOf(kid);
+    const partial = left < code.length;
+    const props = { ...kid.props, code: !partial ? code : kids.length === 0 ? code.slice(0, left) : '' };
+    kids.push({ ...kid, props: partial ? { ...props, partial: true } : props });
+    left -= code.length;
+  }
+  return { ...part, kids };
+}
+
+/** Steps that arrive a few letters at a time. */
+function GrowingSteps({ part, width }: { part: Part; width?: number }): ReactElement {
+  const [count, setCount] = useState(0);
+  const total = useMemo(() => (part.kids ?? []).reduce((sum, kid) => sum + codeOf(kid).length, 0), [part]);
+  const done = count >= total;
+  useEffect(() => {
+    if (done) return undefined;
+    const timer = setInterval(() => setCount((now) => now + 4), TICK_MS);
+    return () => clearInterval(timer);
+  }, [done]);
+  const ui = useMemo(() => {
+    const [entry] = builtOf('growing', at(grown(part, count), '0')).snapshot;
+    if (!done) entry.fences[0].meta.status = 'streaming';
+    return uiFromSnapshot([entry]).get(1);
+  }, [part, count, done]);
+  return (
+    <div className="gallery-cell" style={{ width }}>
+      <span>
+        steps that arrive: {Math.min(count, total)} of {total}{' '}
+        <button type="button" onClick={() => setCount(0)}>
+          Again
+        </button>
+      </span>
+      <ChatMarkdown
+        text={'```ui\n<Card/>\n```'}
+        streaming={!done}
+        links={LINKS}
+        ui={ui}
+        uiEntry={1}
+        uiAct={undefined}
+      />
+    </div>
+  );
+}
+
+const CODE: readonly Built[] = [
+  ...both('code steps', SAVE),
+  ...both('code steps in Chinese', CHINESE),
+  ...both('code steps with long lines', LONG),
+  ...both('code steps with no titles, in a language with no colors', PLAIN),
+  ...both('one code step', ONE),
+  ...both('code steps in a card and in tabs', CODE_CARD),
+  builtOf('code steps, one cannot be read', at(CODE_BROKEN, '0')),
+];
+
 const BUILT: readonly Built[] = [
   ...both('timeline', TIMELINE),
   builtOf('timeline of one event', at({ tag: 'Timeline', kids: [event('Only one', '09:00', 'info')] }, '0')),
@@ -263,6 +479,11 @@ const BUILT: readonly Built[] = [
 export function GenUiPartsSection(): ReactElement {
   return (
     <div className="gallery-stage">
+      {CODE.map((built) => (
+        <BuiltAnswer key={built.label} built={built} />
+      ))}
+      <GrowingSteps part={SAVE} />
+      <GrowingSteps part={CHINESE} width={NARROW} />
       {BUILT.map((built) => (
         <BuiltAnswer key={built.label} built={built} />
       ))}

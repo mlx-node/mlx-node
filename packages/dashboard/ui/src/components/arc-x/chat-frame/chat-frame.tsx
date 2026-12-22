@@ -9,6 +9,8 @@ import { IconButton } from '../icon-button/icon-button';
 import styles from './chat-frame.module.css';
 
 export interface ChatFrameProps {
+  /** Something covers all of it: it takes no input. */
+  covered?: boolean;
   /** Bar, left zone: the mode switch, then the New button. */
   barStart: ReactNode;
   /** Bar, right zone: the h1, then the conversation actions. */
@@ -160,7 +162,7 @@ export function ChatFrame(props: ChatFrameProps): ReactElement {
   const drawnView = useDrawerItem(viewDrawer) ?? undefined;
   const railOpen = viewColumn || rail?.open === true;
   return (
-    <div ref={rootRef} className={styles.root}>
+    <div ref={rootRef} className={styles.root} inert={props.covered}>
       <div
         className={styles.grid}
         data-docked={docked ? '' : undefined}

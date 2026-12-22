@@ -57,8 +57,11 @@ import {
   TrendSection,
 } from './data-sections';
 import { GenUiChartsSection } from './genui-charts-sections';
+import { GenUiPageSection } from './genui-page-sections';
 import { GenUiPartsSection } from './genui-parts-sections';
+import { GenUiRouteSection } from './genui-route-sections';
 import { GenUiSettledSection, GenUiStatesSection, GenUiStreamingSection } from './genui-sections';
+import { GenUiTravelSection } from './genui-travel-sections';
 import {
   AgentMarkSection,
   ChoiceSection,
@@ -607,9 +610,27 @@ function Gallery(): ReactElement {
       </Section>
       <Section
         title="Generated views · more parts"
-        note="Timeline, details, rating, checks, date and time fields, in a wide card and at the width of a phone. Controls work: a stand-in host echoes values."
+        note="Code steps, timeline, details, rating, checks, date and time fields, in a wide card and at the width of a phone. Controls work: a stand-in host echoes values."
       >
         <GenUiPartsSection />
+      </Section>
+      <Section
+        title="Generated views · maps"
+        note="The sketch map of a way with its stops, in a wide card and at the width of a phone: real answers of the local model, water and parks, a place that comes twice, and a map that grows while it streams."
+      >
+        <GenUiRouteSection />
+      </Section>
+      <Section
+        title="Generated views · travel"
+        note="Cover, tickets, forecast, map buttons, and a timeline with ways, ends and parts inside."
+      >
+        <GenUiTravelSection />
+      </Section>
+      <Section
+        title="Generated views · a view as a page"
+        note="A small chat: the button on the top edge of a view opens it as a page over the whole box, in sight for a view with a cover, tabs or a map, else with the pointer. What is picked and set is the same in both. The buttons over the box act while a page is open."
+      >
+        <GenUiPageSection />
       </Section>
       <Section
         title="PlanList, EventRow, RuleLabel, ThreadMark"

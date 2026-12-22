@@ -1,0 +1,88 @@
+.strip {
+  --fade: var(--space-6);
+  position: relative;
+  display: flex;
+  min-width: 0;
+  gap: var(--space-1);
+  overflow: auto hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.strip::-webkit-scrollbar {
+  display: none;
+}
+
+.strip[data-end] {
+  mask-image: linear-gradient(to right, black calc(100% - var(--fade)), transparent);
+}
+
+.strip[data-start] {
+  mask-image: linear-gradient(to left, black calc(100% - var(--fade)), transparent);
+}
+
+.strip[data-start][data-end] {
+  mask-image: linear-gradient(to right, transparent, black var(--fade), black calc(100% - var(--fade)), transparent);
+}
+
+.chip {
+  --focus-outline-offset: -2px;
+  position: relative;
+  display: flex;
+  max-width: 240px;
+  min-height: var(--control-height-md);
+  flex: none;
+  align-items: center;
+  gap: var(--space-1-5);
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 0 var(--space-3);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.chip[aria-selected='true'] {
+  color: var(--foreground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chip:hover {
+    color: var(--foreground);
+  }
+}
+
+.fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--row-active);
+}
+
+.number,
+.name {
+  position: relative;
+}
+
+.number {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chip {
+    transition-duration: var(--duration-instant);
+  }
+}
