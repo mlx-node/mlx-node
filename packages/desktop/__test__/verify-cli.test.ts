@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vite-plus/test';
 
 import { APP_ENTRIES, APP_KEPT_PACKAGES } from '../scripts/app-layout.js';
-import { stageApp } from '../scripts/stage-app.js';
+import { genuiAddonFile, stageApp } from '../scripts/stage-app.js';
 import {
   buildPackagedCoreAddonProbeScript,
   buildPackagedRuntimeProbeScript,
@@ -135,20 +135,23 @@ describe('buildPackagedRuntimeProbeScript', () => {
 
 describe('verifyPackagedNativeRuntime', () => {
   const repoRoot = resolve(import.meta.dirname, '..', '..', '..');
+  // The probe loads genui, so this host needs the addon `yarn build:native` makes for it (arm64 only).
   const hasRuntimeDeps =
     Object.values(APP_ENTRIES).every((entry) =>
       existsSync(join(repoRoot, 'packages', entry.package.slice('@mlx-node/'.length), entry.file)),
     ) &&
-    Object.keys(APP_KEPT_PACKAGES).every((name) => existsSync(join(repoRoot, 'node_modules', name, 'package.json')));
+    Object.keys(APP_KEPT_PACKAGES).every((name) => existsSync(join(repoRoot, 'node_modules', name, 'package.json'))) &&
+    process.arch === 'arm64' &&
+    existsSync(join(repoRoot, 'packages', 'genui', genuiAddonFile(process.platform)));
   const stage = mkdtempSync(join(tmpdir(), 'mlx-runtime-probe-app-'));
   const appDir = join(stage, 'app');
   beforeAll(async () => {
-    if (hasRuntimeDeps) await stageApp({ repoRoot, stageDir: appDir });
+    if (hasRuntimeDeps) await stageApp({ repoRoot, stageDir: appDir, platform: process.platform });
   });
   afterAll(() => rmSync(stage, { recursive: true, force: true }));
 
   it.skipIf(!hasRuntimeDeps)(
-    'exercises Keyring, Canvas, pdfjs-dist assets, and Clairic PDF rasterization of a staged app in a live subprocess',
+    'exercises Keyring, genui, Canvas, pdfjs-dist assets, and Clairic PDF rasterization of a staged app in a live subprocess',
     () => {
       const home = mkdtempSync(join(tmpdir(), 'mlx-runtime-probe-test-'));
       try {

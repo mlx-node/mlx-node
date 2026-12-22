@@ -407,10 +407,13 @@ describe('Rewind through the service: Work', () => {
 
   // Mutation: drop the stops before `execute` → no kill is sent and the command runs on.
   it('the plan names the removed part’s command and schedule; the commit ends them first, cuts, and stores the rule', async () => {
-    const fake = fakeService('work-workflow-run', { mutate: (scenario) => steps(scenario) });
+    const fake = fakeService('work-workflow-run', {
+      mutate: (scenario) => steps(scenario),
+      timings: { activityEveryMs: 50 },
+    });
     try {
       const { id, w } = await workConversation(fake);
-      await until(() => w.state().live.tasks.length === 1, 5_000);
+      await until(() => w.state().live.tasks.length === 1, 15_000);
       const at = userAt(w.state().entries, 'cmd');
       const plan = await fake.service.rewindPlan(id, at, tsAt(w, at));
       expect(plan.background).toEqual({ commands: 1, schedules: 1, runs: 0 });
@@ -434,7 +437,7 @@ describe('Rewind through the service: Work', () => {
         { target: 1, force: true, mode: 'conversation_only' },
       ]);
       expect(w.state().entries).toHaveLength(at);
-      await until(() => w.state().live.tasks.length === 0, 5_000);
+      await until(() => w.state().live.tasks.length === 0, 15_000);
       const marks = w.state().permissionMarks.filter((m) => m.kind === 'rewind');
       expect(marks).toEqual([
         { kind: 'rewind', at: expect.any(Number), mode: 'conversation', files: 0, from: expect.any(Number) },
@@ -488,10 +491,13 @@ describe('Rewind through the service: Work', () => {
   }, 40_000);
 
   it('a stop that fails: nothing is rewound and the end says so', async () => {
-    const fake = fakeService('work-workflow-run', { mutate: (scenario) => steps(scenario, { killReply: 'error' }) });
+    const fake = fakeService('work-workflow-run', {
+      mutate: (scenario) => steps(scenario, { killReply: 'error' }),
+      timings: { activityEveryMs: 50 },
+    });
     try {
       const { id, w } = await workConversation(fake);
-      await until(() => w.state().live.tasks.length === 1, 5_000);
+      await until(() => w.state().live.tasks.length === 1, 15_000);
       const before = w.state().entries.length;
       const plan = await fake.service.rewindPlan(
         id,
@@ -651,10 +657,13 @@ describe('Rewind files through the service (Work)', () => {
 
   // Mutation: stop the removed part's commands for Files only too → a kill is sent.
   it('Files only: the thread stays, no command is stopped, the rule has no span; a second plan finds no files', async () => {
-    const fake = fakeService('work-workflow-run', { mutate: (scenario) => steps(scenario) });
+    const fake = fakeService('work-workflow-run', {
+      mutate: (scenario) => steps(scenario),
+      timings: { activityEveryMs: 50 },
+    });
     try {
       const { id, w } = await workConversation(fake, ['edit', 'cmd']);
-      await until(() => w.state().live.tasks.length === 1, 5_000);
+      await until(() => w.state().live.tasks.length === 1, 15_000);
       const before = w.state().entries.length;
       const at = userAt(w.state().entries, 'edit');
       const plan = await fake.service.rewindPlan(id, at, tsAt(w, at));

@@ -13,11 +13,15 @@ export interface LegendItem {
   hidden?: boolean;
   /** A toggle button (aria-pressed = shown); otherwise a plain key. */
   toggle?: boolean;
+  /** A toggle button that brings its series forward instead of hiding it (aria-pressed = it stays forward). */
+  kept?: boolean;
 }
 
 export interface ChartLegendProps {
   items: readonly LegendItem[];
   onToggle?: (key: string) => void;
+  /** The pointer is on a toggle button; null when it left. */
+  onHover?: (key: string | null) => void;
   label: string;
 }
 
@@ -27,7 +31,7 @@ export function LegendKey({ kind, color, pattern }: Pick<LegendItem, 'kind' | 'c
 }
 
 /** The legend above a plot: toggles for series (aria-pressed), plain keys for the rest. */
-export function ChartLegend({ items, onToggle, label }: ChartLegendProps): ReactElement {
+export function ChartLegend({ items, onToggle, onHover, label }: ChartLegendProps): ReactElement {
   return (
     <div className={styles.legend} role="group" aria-label={`${label} legend`}>
       {items.map((item) => {
@@ -43,9 +47,14 @@ export function ChartLegend({ items, onToggle, label }: ChartLegendProps): React
               key={item.key}
               type="button"
               className={styles.legendItem}
-              aria-pressed={item.hidden !== true}
+              aria-pressed={item.kept ?? item.hidden !== true}
               data-hidden={item.hidden === true ? '' : undefined}
+              data-kept={item.kept === true ? '' : undefined}
               onClick={() => onToggle(item.key)}
+              onPointerEnter={(event) => {
+                if (event.pointerType === 'mouse') onHover?.(item.key);
+              }}
+              onPointerLeave={() => onHover?.(null)}
             >
               {content}
             </button>

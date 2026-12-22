@@ -8,6 +8,7 @@ import { Disclosure } from '../disclosure/disclosure';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './range-bar.module.css';
+import { RangeTrack } from './range-track';
 
 export interface RangeBarProps {
   label: string;
@@ -104,13 +105,7 @@ export function RangeBar({
         role="img"
         aria-label={`Median ${formatVal(median)}, p10 to p90 from ${formatVal(p10)} to ${formatVal(p90)}`}
       >
-        <div className={styles.track}>
-          <motion.div
-            className={styles.band}
-            initial={staticMotion ? false : { left: `${String(medPct)}%`, width: '0%' }}
-            animate={{ left: `${String(leftPct)}%`, width: `${String(widthPct)}%` }}
-            transition={transition}
-          />
+        <RangeTrack from={leftPct / 100} to={(leftPct + widthPct) / 100} origin={medPct / 100}>
           {meanPct !== null ? (
             <motion.span
               className={styles.meanDot}
@@ -127,7 +122,7 @@ export function RangeBar({
             animate={{ left: `${String(medPct)}%` }}
             transition={transition}
           />
-        </div>
+        </RangeTrack>
       </div>
 
       <div className={styles.bounds}>

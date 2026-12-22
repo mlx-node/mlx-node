@@ -35,6 +35,7 @@ import type {
 } from './chat-types';
 import { getConnectionGeneration, getTransportUp, subscribeConnection } from './connection';
 import type { TranscriptEntry, TurnMetric } from './types';
+import { applyUiOps, type UiEntries, uiFromSnapshot } from './ui-store';
 
 export interface ConversationState {
   seq: number;
@@ -95,6 +96,8 @@ export interface ConversationState {
   queue: QueueState;
   /** Work: the agent's commands the loaded session may send; null while it holds no list (`sync`, `commands`). */
   commands: CommandView[] | null;
+  /** The generated UI's trees by entry; empty from a host that sends none. */
+  ui: UiEntries;
 }
 
 /** A conversation with nothing queued and nothing held. */
@@ -281,6 +284,7 @@ export function applyConversationEvent(
       live: event.live,
       queue: event.queue ?? NO_QUEUE,
       commands: event.commands ?? null,
+      ui: uiFromSnapshot(event.ui),
     };
   }
   if (state === null || event.seq !== state.seq + 1) return 'resync';
@@ -288,6 +292,7 @@ export function applyConversationEvent(
   switch (event.type) {
     case 'ops':
       applyOps(next, event.ops);
+      next.ui = applyUiOps(state.ui, event.ui);
       return next;
     case 'notice':
       next.notices = [...state.notices, event.notice];
@@ -350,6 +355,7 @@ export function applyConversationEvent(
       return next;
     case 'runs':
       if (event.ops !== undefined) applyOps(next, event.ops);
+      next.ui = applyUiOps(state.ui, event.ui);
       next.runs = [...event.runs];
       return next;
     case 'activity':

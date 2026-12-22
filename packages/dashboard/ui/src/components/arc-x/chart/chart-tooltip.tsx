@@ -16,15 +16,21 @@ export interface TooltipRow {
 
 export interface ChartTooltipProps {
   title: string;
+  /** The one value of a mark, under the title. */
+  value?: string;
+  /** What `value` is a share of, under it. */
+  sub?: string;
   rows: readonly TooltipRow[];
   note?: ReactNode;
 }
 
 /** The chart tooltip: the floating-panel look, one row per series. */
-export function ChartTooltip({ title, rows, note }: ChartTooltipProps): ReactElement {
+export function ChartTooltip({ title, value, sub, rows, note }: ChartTooltipProps): ReactElement {
   return (
     <div className={styles.tooltip}>
       <span className={styles.tooltipTitle}>{title}</span>
+      {value !== undefined ? <span className={styles.tooltipValue}>{value}</span> : null}
+      {sub !== undefined ? <span className={styles.tooltipNote}>{sub}</span> : null}
       {rows.map((row) => (
         <span key={row.key} className={styles.tooltipRow} data-muted={row.muted === true ? '' : undefined}>
           {row.kind !== undefined ? <LegendKey kind={row.kind} color={row.color} pattern={row.pattern} /> : null}

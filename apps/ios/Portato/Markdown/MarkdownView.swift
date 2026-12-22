@@ -5,27 +5,64 @@ struct MarkdownView: View {
   let blocks: [MarkdownBlock]
   var font: Font = .ui(.body)
   var spacing: CGFloat = 12
+  /// The views that the host built from the `ui` fences of this text. Only the top blocks of an answer get them.
+  var ui: UiRow?
+  var act: UiAct?
 
   var body: some View {
+    let fences = views
     VStack(alignment: .leading, spacing: spacing) {
-      ForEach(blocks) { MarkdownBlockView(block: $0, font: font).equatable() }
+      ForEach(blocks) { MarkdownBlockView(block: $0, font: font, ui: fences[$0.id], act: act).equatable() }
     }
     .tint(Theme.accentStrong)
+  }
+
+  /// The code blocks that are views, by block id.
+  private var views: [Int: UiBlock] {
+    guard let ui, act != nil else { return [:] }
+    let code = blocks.compactMap { block -> UiSource.CodeBlock? in
+      guard case .code(_, let text, let info) = block.body else { return nil }
+      return UiSource.CodeBlock(place: block.id, info: info, text: text, indent: block.indent)
+    }
+    var found: [Int: UiBlock] = [:]
+    for (place, index) in UiSource.align(code, ui.fences) {
+      guard case .code(let language, let text, _) = blocks.first(where: { $0.id == place })?.body else { continue }
+      let fence = ui.fences[index]
+      let key = fence.meta.key ?? ""
+      found[place] = UiBlock(
+        fence: fence, entry: ui.entry, language: language, text: text, problem: ui.problems[key],
+        fresh: key.isEmpty ? [] : ui.fresh(key))
+    }
+    return found
   }
 }
 
 struct MarkdownBlockView: View, Equatable {
   let block: MarkdownBlock
   let font: Font
+  var ui: UiBlock?
+  var act: UiAct?
+
+  static func == (a: MarkdownBlockView, b: MarkdownBlockView) -> Bool {
+    a.block == b.block && a.font == b.font && a.ui == b.ui && a.act === b.act
+  }
 
   var body: some View {
+    if let ui, let act {
+      UiBlockView(block: ui, act: act)
+    } else {
+      content
+    }
+  }
+
+  @ViewBuilder private var content: some View {
     switch block.body {
     case .paragraph(let text): Text(text).font(font).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
     case .heading(let level, let text):
       Text(text).font(heading(level)).fixedSize(horizontal: false, vertical: true)
         .padding(.top, block.id == 0 ? 0 : 6)
         .accessibilityAddTraits(.isHeader)
-    case .code(let language, let text): CodeBlock(language: language, text: text)
+    case .code(let language, let text, _): CodeBlock(language: language, text: text)
     case .list(let items, let isLoose): MarkdownList(items: items, isLoose: isLoose, font: font)
     case .quote(let blocks):
       MarkdownView(blocks: blocks, font: font, spacing: 8)
@@ -143,7 +180,7 @@ private struct MarkdownTable: View {
   }
 }
 
-private struct CappedWidth: Layout {
+struct CappedWidth: Layout {
   let limit: CGFloat
 
   nonisolated func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

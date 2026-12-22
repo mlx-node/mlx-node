@@ -22,6 +22,7 @@ import { defineConfig } from 'vite-plus';
 
 const ROOT = import.meta.dirname;
 const ADDON = '@mlx-node/core';
+const GENUI = '@mlx-node/genui';
 const CORE_DIR = join(ROOT, 'packages/core');
 
 /** Files the import graph cannot judge: a child process loads the addon, or a free-port-then-bind race. */
@@ -160,6 +161,7 @@ function findFile(base: string): string | null {
 /** A file path, `ADDON`, or null for a builtin or third-party module. */
 function resolveSpec(spec: string, from: string): string | null {
   if (spec === ADDON || spec.startsWith(`${ADDON}/`) || spec.endsWith('.node')) return ADDON;
+  if (spec === GENUI) return ADDON;
   if (spec.startsWith('.') || spec.startsWith('/')) {
     const abs = resolve(dirname(from), spec);
     if (

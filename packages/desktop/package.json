@@ -28,6 +28,7 @@
   "dependencies": {
     "@1password/sdk": "0.6.0",
     "@mlx-node/dashboard": "workspace:*",
+    "@mlx-node/genui": "workspace:*",
     "@mlx-node/lm": "workspace:*",
     "@mlx-node/server": "workspace:*",
     "electron-updater": "6.8.11",

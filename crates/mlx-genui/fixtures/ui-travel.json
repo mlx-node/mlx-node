@@ -1,0 +1,8719 @@
+{
+  "v": 1,
+  "name": "travel",
+  "about": "CodeSteps, then Cover, Route, Event with parts, Ticket, Forecast, MapLink and Tab days, then a Check that hides a stop",
+  "entry": 1,
+  "steps": [
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "The butto",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n gets a ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "busy stat",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e in two ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "steps.\n\n`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "``ui\n<Cod",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Cod",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eSteps la",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<CodeSteps la",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nguage=\"t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<CodeSteps language=\"t",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "sx\" file=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<CodeSteps language=\"tsx\" file=",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"save-but",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<CodeSteps language=\"tsx\" file=\"",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ton.tsx\">",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "CodeSteps",
+              "props": {
+                "language": "tsx",
+                "file": "save-button.tsx"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<CodeSteps language=\"tsx\" file=\"",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n  <CodeS",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tep title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"Start w",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ith a but",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ton\">\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": ""
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " export f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export f"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "unction S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function S"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "aveButton",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "() {\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton() {"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  return ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton() {\n  return"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<button>S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton() {\n  return <button>S"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ave</butt",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton() {\n  return <button>Save"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "on>;\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton() {\n  return <button>Save</button>;"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "}\n  </Cod",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "partial": true,
+                "code": "export function SaveButton() {\n  return <button>Save</button>;\n}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eStep>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "code": "export function SaveButton() {\n  return <button>Save</button>;\n}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<CodeStep",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " title=\"T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rack the ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "busy stat",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e\" note=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Disable i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t & say s",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "o.\">\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Track the busy state",
+                "note": "Disable it & say so.",
+                "partial": true,
+                "code": ""
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "import { ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "useState ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "} from \"r",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eact\";\n\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "   // 保存 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "while <Co",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "deStep> w",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "aits\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "export fu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nction Sa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "veButton(",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{ onSave ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "}) {\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  const [",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "busy, set",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Busy] = u",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "seState(f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "alse);\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "    retur",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n (\n     ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "   <butto",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n disable",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "d={busy} ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "onClick={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "() => onS",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ave(`now ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "${1 + 1}`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ")}>\n     ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "     {bus",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "y ? \"Savi",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ng\" : \"Sa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ve\"}\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "    </but",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ton>\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  );\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "}\n  </Cod",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eStep>\n</",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Track the busy state",
+                "note": "Disable it & say so.",
+                "code": "import { useState } from \"react\";\n\n// 保存 while <CodeStep> waits\nexport function SaveButton({ onSave }) {\n  const [busy, setBusy] = useState(false);\n  return (\n    <button disabled={busy} onClick={() => onSave(`now ${1 + 1}`)}>\n      {busy ? \"Saving\" : \"Save\"}\n    </button>\n  );\n}"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "CodeSteps",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n```\n\nTh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<CodeSteps language=\"tsx\" file=\"",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:0:ce56a8f5caf3e03b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "en test i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t.\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "text": "Three day",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "s in Kyot",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "o, with t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "he walk o",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "f the sec",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ond day.\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n```ui\n<S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<S",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tate umbr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State umbr",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ella={fal",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State umbrella={fal",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "se}/>\n<Co",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 3,
+            "f": 0,
+            "live": {
+              "values": {
+                "umbrella": false
+              },
+              "sent": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State umbrella={false}/>\n<Co",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ver title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State umbrella={false}/>\n<Cover",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Kyoto i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "n winter\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " subtitle",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Jan 5 t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "o 7, 2 pe",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ople\" ton",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "e=\"info\">",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "1",
+              "tag": "Cover",
+              "props": {
+                "title": "Kyoto in winter",
+                "subtitle": "Jan 5 to 7, 2 people",
+                "tone": "info"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State umbrella={false}/>\n<Cover",
+              "roots": [
+                "1"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "<Badge>3 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "1/0",
+              "tag": "Badge",
+              "props": {
+                "tone": "neutral"
+              },
+              "text": "3"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "days</Bad",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "1/0",
+            "append": " days"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ge><Badge",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " tone=\"wa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "rning\">Co",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "1/1",
+              "tag": "Badge",
+              "props": {
+                "tone": "warning"
+              },
+              "text": "Co"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ld</Badge",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "1/1",
+            "append": "ld"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "></Cover>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n<Tabs>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2",
+              "tag": "Tabs",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State umbrella={false}/>\n<Cover",
+              "roots": [
+                "1",
+                "2"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " <Tab lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "el=\"Tue 5",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" date=\"2",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "027-01-05",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\">\n    <T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0",
+              "tag": "Tab",
+              "props": {
+                "label": "Tue 5",
+                "date": "2027-01-05"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2",
+            "append": [
+              "2/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "imeline>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0",
+              "tag": "Timeline",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0",
+            "append": [
+              "2/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "      <Ev",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ent time=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"09:10\" e",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nd=\"11:25",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" title=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Tokyo to ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Kyoto\" by",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"train\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tone=\"inf",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "o\">Seats ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/0",
+              "tag": "Event",
+              "props": {
+                "title": "Tokyo to Kyoto",
+                "time": "09:10–11:25",
+                "by": "train",
+                "tone": "info"
+              },
+              "text": "Seats"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0",
+            "append": [
+              "2/0/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "on the ri",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/0",
+            "append": " on the ri"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ght see *",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/0",
+            "append": "ght see *"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "*Mount Fu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/0",
+            "append": "*Mount Fu"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ji**.</Ev",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/0",
+            "append": "ji**."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ent>\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "  <Event ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "time=\"13:",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "00\" title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Walk to",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " the mark",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "et\" by=\"f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "oot\">Slow",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/1",
+              "tag": "Event",
+              "props": {
+                "title": "Walk to the market",
+                "time": "13:00",
+                "by": "walk",
+                "tone": "neutral"
+              },
+              "text": "Slow"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0",
+            "append": [
+              "2/0/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ", with fo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1",
+            "append": ", with fo"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "od.\n     ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1",
+            "append": "od."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   <Callo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ut tone=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "warning\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "title=\"Cl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "osed on W",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ednesday\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">Many sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/1",
+              "tag": "Event",
+              "props": {
+                "title": "Walk to the market",
+                "time": "13:00",
+                "by": "walk",
+                "tone": "neutral"
+              },
+              "kids": [
+                "2/0/0/1/0"
+              ],
+              "text": "Slow, with food."
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/1/0",
+              "tag": "Callout",
+              "props": {
+                "tone": "warning",
+                "title": "Closed on Wednesday"
+              },
+              "text": "Many sta"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "lls are s",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1/0",
+            "append": "lls are s"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "hut the d",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1/0",
+            "append": "hut the d"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ay after.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1/0",
+            "append": "ay after."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "</Callout",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n       ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " <Steps><",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/1/1",
+              "tag": "Steps",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1",
+            "append": [
+              "2/0/0/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Step titl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "e=\"Leave ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "the bags\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " status=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "done\"/><S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/1/1/0",
+              "tag": "Step",
+              "props": {
+                "title": "Leave the bags",
+                "status": "done"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1/1",
+            "append": [
+              "2/0/0/1/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tep title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Lunch\"/",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "></Steps>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/1/1/1",
+              "tag": "Step",
+              "props": {
+                "title": "Lunch",
+                "status": "todo"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/1/1",
+            "append": [
+              "2/0/0/1/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n      </",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Event>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "    <Even",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "t title=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Hot bath\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">In the h",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/0/2",
+              "tag": "Event",
+              "props": {
+                "title": "Hot bath",
+                "tone": "neutral"
+              },
+              "text": "In the h"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0",
+            "append": [
+              "2/0/0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "otel.</Ev",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/0/2",
+            "append": "otel."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ent>\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "</Timelin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "e>\n    <T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "icket kin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "d=\"train\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " title=\"N",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ozomi 211",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" code=\"K",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "X-2041\" t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ime=\"09:1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "0\" end=\"1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "1:25\"><It",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/1",
+              "tag": "Ticket",
+              "props": {
+                "kind": "train",
+                "title": "Nozomi 211",
+                "code": "KX-2041",
+                "time": "09:10–11:25"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0",
+            "append": [
+              "2/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "em label=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"Seats\">7",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/1/0",
+              "tag": "Item",
+              "props": {
+                "label": "Seats"
+              },
+              "text": "7"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/1",
+            "append": [
+              "2/0/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "D, 7E</It",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/1/0",
+            "append": "D, 7E"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "em><Item ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "label=\"Ca",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "r\">12</It",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/1/1",
+              "tag": "Item",
+              "props": {
+                "label": "Car"
+              },
+              "text": "12"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0/1",
+            "append": [
+              "2/0/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "em></Tick",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "et>\n    <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Ticket ki",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nd=\"hotel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" title=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Hotel Gio",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "n\" code=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "G/77-3\" t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ime=\"Jan ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "5 to 7\"/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/0/2",
+              "tag": "Ticket",
+              "props": {
+                "kind": "hotel",
+                "title": "Hotel Gion",
+                "code": "G/77-3",
+                "time": "Jan 5 to 7"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/0",
+            "append": [
+              "2/0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n  </Tab>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n  <Tab l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "abel=\"Wed",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " 6\" date=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"2027-01-",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "06\" open>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1",
+              "tag": "Tab",
+              "props": {
+                "label": "Wed 6",
+                "date": "2027-01-06",
+                "open": true
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2",
+            "append": [
+              "2/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n    <Rou",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "te title=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"Old town",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " loop\" ar",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "eas={[{ki",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nd: \"park",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\", name: ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"Imperial",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " garden\",",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " shape: [",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "[35.017, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "135.759],",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " [35.030,",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " 135.759]",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ", [35.030",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ", 135.767",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "], [35.01",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "7, 135.76",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "7]]}, {ki",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nd: \"wate",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "r\", shape",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ": [[35.03",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ", 135.771",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "5], [35.0",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "0, 135.77",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "02], [35.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "00, 135.7",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "710], [35",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ".03, 135.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "7725]]}]}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n      <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [],
+                "places": []
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/1",
+            "append": [
+              "2/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Stop name",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Nijo Ca",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "stle\" at=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "{[35.0142",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ", 135.748",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "1]} time=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\"09:00\" e",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nd=\"10:30",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" tone=\"i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nfo\">\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle"
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/0",
+              "tag": "Stop",
+              "props": {
+                "name": "Nijo Castle",
+                "time": "09:00–10:30",
+                "tone": "info",
+                "find": "Nijo Castle"
+              },
+              "kids": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "     <Tex",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "t>The flo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/0/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "The flo"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0",
+            "append": [
+              "2/1/0/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "or sings ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0/0",
+            "append": "or sings"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "when you ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0/0",
+            "append": " when you"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "walk.</Te",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0/0",
+            "append": " walk."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "xt>\n     ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   <KeyVa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "lue><Item",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/0/1",
+              "tag": "KeyValue",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0",
+            "append": [
+              "2/1/0/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " label=\"T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "icket\">80",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/0/1/0",
+              "tag": "Item",
+              "props": {
+                "label": "Ticket"
+              },
+              "text": "80"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0/1",
+            "append": [
+              "2/1/0/0/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "0 yen</It",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/0/1/0",
+            "append": "0 yen"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "em></KeyV",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "alue>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   </Stop",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n      <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Stop name",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Nishiki",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " Market\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "at={[35.0",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "050, 135.",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "7649]} by",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"walk\" l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "eg=\"25 mi",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "n\" time=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "11:00\">Tr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.511,
+                        0.121
+                      ],
+                      [
+                        0.511,
+                        -0.3
+                      ],
+                      [
+                        0.722,
+                        -0.3
+                      ],
+                      [
+                        0.722,
+                        0.121
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.842,
+                        -0.3
+                      ],
+                      [
+                        0.807,
+                        0.67
+                      ],
+                      [
+                        0.828,
+                        0.67
+                      ],
+                      [
+                        0.868,
+                        -0.3
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.222,
+                    "y": 0.211
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.667,
+                    "y": 0.509
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/1",
+              "tag": "Stop",
+              "props": {
+                "name": "Nishiki Market",
+                "time": "11:00",
+                "by": "walk",
+                "leg": "25 min",
+                "tone": "neutral",
+                "find": "Nishiki Market"
+              },
+              "kids": [
+                "2/1/0/1/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/1/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Tr"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "y the *ta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/1/0",
+            "append": "y the *ta"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "magoyaki*",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/1/0",
+            "append": "magoyaki*"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ".</Stop>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/1/0",
+            "append": "."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "      <St",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "op name=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Ginkaku-j",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "i\" at={[3",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "5.0270, 1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "35.7982]}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " by=\"bus\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " leg=\"35 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "min\" time",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"13:30\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "place=\"Gi",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "nkaku-ji ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "temple Ky",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "oto\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  },
+                  {
+                    "id": "2/1/0/2",
+                    "place": 2
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.299,
+                        0.325
+                      ],
+                      [
+                        0.299,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.325
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.477,
+                        0.1
+                      ],
+                      [
+                        0.458,
+                        0.62
+                      ],
+                      [
+                        0.469,
+                        0.62
+                      ],
+                      [
+                        0.491,
+                        0.1
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.144,
+                    "y": 0.374
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.383,
+                    "y": 0.533
+                  },
+                  {
+                    "name": "Ginkaku-ji",
+                    "x": 0.856,
+                    "y": 0.152
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1",
+                "2/1/0/2"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/2",
+              "tag": "Stop",
+              "props": {
+                "name": "Ginkaku-ji",
+                "time": "13:30",
+                "by": "bus",
+                "leg": "35 min",
+                "tone": "neutral",
+                "find": "Ginkaku-ji temple Kyoto"
+              },
+              "kids": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "    <Stop",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " name=\"Th",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "e canal p",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ath\" by=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "walk\" leg",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"5 min\"/",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n      <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  },
+                  {
+                    "id": "2/1/0/2",
+                    "place": 2
+                  },
+                  {
+                    "id": "2/1/0/3",
+                    "place": 3
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.299,
+                        0.325
+                      ],
+                      [
+                        0.299,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.325
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.477,
+                        0.1
+                      ],
+                      [
+                        0.458,
+                        0.62
+                      ],
+                      [
+                        0.469,
+                        0.62
+                      ],
+                      [
+                        0.491,
+                        0.1
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.144,
+                    "y": 0.374
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.383,
+                    "y": 0.533
+                  },
+                  {
+                    "name": "Ginkaku-ji",
+                    "x": 0.83,
+                    "y": 0.118
+                  },
+                  {
+                    "name": "The canal path",
+                    "x": 0.882,
+                    "y": 0.186
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1",
+                "2/1/0/2",
+                "2/1/0/3"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/3",
+              "tag": "Stop",
+              "props": {
+                "name": "The canal path",
+                "by": "walk",
+                "leg": "5 min",
+                "tone": "neutral",
+                "find": "The canal path"
+              },
+              "kids": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Stop name",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"Nanzen-",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ji\" at={[",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "35.0114, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "135.7933]",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "} by=\"wal",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "k\" leg=\"3",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "0 min\" wh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "en={!umbr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ella}>Lea",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  },
+                  {
+                    "id": "2/1/0/2",
+                    "place": 2
+                  },
+                  {
+                    "id": "2/1/0/3",
+                    "place": 3
+                  },
+                  {
+                    "id": "2/1/0/4",
+                    "place": 4
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.299,
+                        0.325
+                      ],
+                      [
+                        0.299,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.325
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.477,
+                        0.1
+                      ],
+                      [
+                        0.458,
+                        0.62
+                      ],
+                      [
+                        0.469,
+                        0.62
+                      ],
+                      [
+                        0.491,
+                        0.1
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.144,
+                    "y": 0.374
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.383,
+                    "y": 0.533
+                  },
+                  {
+                    "name": "Ginkaku-ji",
+                    "x": 0.856,
+                    "y": 0.152
+                  },
+                  {
+                    "name": "The canal path",
+                    "x": 0.821,
+                    "y": 0.287
+                  },
+                  {
+                    "name": "Nanzen-ji",
+                    "x": 0.786,
+                    "y": 0.422
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1",
+                "2/1/0/2",
+                "2/1/0/3",
+                "2/1/0/4"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/4",
+              "tag": "Stop",
+              "props": {
+                "name": "Nanzen-ji",
+                "by": "walk",
+                "leg": "30 min",
+                "tone": "neutral",
+                "find": "Nanzen-ji"
+              },
+              "kids": [
+                "2/1/0/4/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/4/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Lea"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ve out in",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/4/0",
+            "append": "ve out in"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " the rain",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/4/0",
+            "append": " the rain"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ".</Stop>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/1/0/4/0",
+            "append": "."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "      <St",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "op name=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Nijo Cast",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "le\" by=\"m",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "etro\" leg",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"15 min\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "/>\n    </",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  },
+                  {
+                    "id": "2/1/0/2",
+                    "place": 2
+                  },
+                  {
+                    "id": "2/1/0/3",
+                    "place": 3
+                  },
+                  {
+                    "id": "2/1/0/4",
+                    "place": 4
+                  },
+                  {
+                    "id": "2/1/0/5",
+                    "place": 0
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.299,
+                        0.325
+                      ],
+                      [
+                        0.299,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.325
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.477,
+                        0.1
+                      ],
+                      [
+                        0.458,
+                        0.62
+                      ],
+                      [
+                        0.469,
+                        0.62
+                      ],
+                      [
+                        0.491,
+                        0.1
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.144,
+                    "y": 0.374
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.383,
+                    "y": 0.533
+                  },
+                  {
+                    "name": "Ginkaku-ji",
+                    "x": 0.856,
+                    "y": 0.152
+                  },
+                  {
+                    "name": "The canal path",
+                    "x": 0.821,
+                    "y": 0.287
+                  },
+                  {
+                    "name": "Nanzen-ji",
+                    "x": 0.786,
+                    "y": 0.422
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1",
+                "2/1/0/2",
+                "2/1/0/3",
+                "2/1/0/4",
+                "2/1/0/5"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/5",
+              "tag": "Stop",
+              "props": {
+                "name": "Nijo Castle",
+                "by": "metro",
+                "leg": "15 min",
+                "tone": "neutral",
+                "find": "Nijo Castle"
+              },
+              "kids": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Route>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "  <MapLin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "k place=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Kyoto Sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "tion\"/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/1",
+              "tag": "MapLink",
+              "props": {
+                "find": "Kyoto Station"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/1",
+            "append": [
+              "2/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   <Check",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " bind=\"um",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "brella\" l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "abel=\"It ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "rains\"/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/2",
+              "tag": "Check",
+              "props": {
+                "bind": "umbrella",
+                "label": "It rains"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/1",
+            "append": [
+              "2/1/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "  </Tab>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "  <Tab la",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "bel=\"Thu ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "7\" date=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "2027-01-0",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "7\">\n    <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/2",
+              "tag": "Tab",
+              "props": {
+                "label": "Thu 7",
+                "date": "2027-01-07"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2",
+            "append": [
+              "2/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Forecast ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "title=\"Ky",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "oto\" unit",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "=\"°C\">\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/2/0",
+              "tag": "Forecast",
+              "props": {
+                "title": "Kyoto",
+                "unit": "°C"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/2",
+            "append": [
+              "2/2/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "    <Day ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "label=\"Tu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "e\" sky=\"s",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "un\" low={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "-1} high=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "{8}/>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/2/0/0",
+              "tag": "Day",
+              "props": {
+                "label": "Tue",
+                "sky": "sun",
+                "low": -1,
+                "high": 8
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/2/0",
+            "append": [
+              "2/2/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   <Day l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "abel=\"Wed",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" sky=\"Pa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "rtly clou",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "dy\" low={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "1} high={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "9} rain={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "20}/>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/2/0/1",
+              "tag": "Day",
+              "props": {
+                "label": "Wed",
+                "sky": "partly",
+                "low": 1,
+                "high": 9,
+                "rain": 20
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/2/0",
+            "append": [
+              "2/2/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   <Day l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "abel=\"Thu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" sky=\"sl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "eet\" low=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "{-3} high",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "={2} rain",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "={80}/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/2/0/2",
+              "tag": "Day",
+              "props": {
+                "label": "Thu",
+                "sky": "snow",
+                "low": -3,
+                "high": 2,
+                "rain": 80
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/2/0",
+            "append": [
+              "2/2/0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "   </Fore",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "cast>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " <MapLink",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " place=\"F",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ushimi In",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ari Taish",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "a\">Find t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/2/1",
+              "tag": "MapLink",
+              "props": {
+                "find": "Fushimi Inari Taisha"
+              },
+              "text": "Find t"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "2/2",
+            "append": [
+              "2/2/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "he gates<",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "2/2/1",
+            "append": "he gates"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "/MapLink>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n  </Tab>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n</Tabs>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "```\n\n```u",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<State umbrella={false}/>\n<Cover",
+              "roots": [
+                "1",
+                "2"
+              ],
+              "errors": [],
+              "reads": [
+                "umbrella"
+              ],
+              "key": "3:0:7407b389ac83e857"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "i\n<Card t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card t",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "itle=\"Pac",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Pac",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "king\"><St",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 1,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Packing",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Packing\"><St",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ate night",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Packing\"><State nig",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "s={2}/>\n<",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 3,
+            "f": 1,
+            "live": {
+              "values": {
+                "nights": 2
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Check bin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "d=\"gloves",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\" label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Gloves\"/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 1,
+            "node": {
+              "id": "0/1",
+              "tag": "Check",
+              "props": {
+                "bind": "gloves",
+                "label": "Gloves"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 3,
+            "f": 1,
+            "live": {
+              "values": {
+                "nights": 2,
+                "gloves": false
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "<Slider b",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ind=\"nigh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ts\" min={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "1} max={9",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "} label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Nights\"/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 1,
+            "node": {
+              "id": "0/2",
+              "tag": "Slider",
+              "props": {
+                "bind": "nights",
+                "label": "Nights",
+                "min": 1,
+                "max": 9,
+                "step": 1
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "<Text>{ni",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 1,
+            "node": {
+              "id": "0/3",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ghts + 1}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 1,
+            "id": "0/3",
+            "append": "3"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " days</Te",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 1,
+            "id": "0/3",
+            "append": " days"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "xt></Card",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n```\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Packing\"><State nig",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "reads": [
+                "nights"
+              ],
+              "key": "3:1:dbb55898937184bf"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 3,
+          "ordinal": 0,
+          "key": "3:0:7407b389ac83e857",
+          "name": "umbrella",
+          "value": true,
+          "client": "page-a",
+          "n": 1
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  },
+                  {
+                    "id": "2/1/0/2",
+                    "place": 2
+                  },
+                  {
+                    "id": "2/1/0/3",
+                    "place": 3
+                  },
+                  {
+                    "id": "2/1/0/5",
+                    "place": 0
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.299,
+                        0.325
+                      ],
+                      [
+                        0.299,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.325
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.477,
+                        0.1
+                      ],
+                      [
+                        0.458,
+                        0.62
+                      ],
+                      [
+                        0.469,
+                        0.62
+                      ],
+                      [
+                        0.491,
+                        0.1
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.144,
+                    "y": 0.374
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.383,
+                    "y": 0.533
+                  },
+                  {
+                    "name": "Ginkaku-ji",
+                    "x": 0.856,
+                    "y": 0.152
+                  },
+                  {
+                    "name": "The canal path",
+                    "x": 0.5,
+                    "y": 0.263
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1",
+                "2/1/0/2",
+                "2/1/0/3",
+                "2/1/0/4",
+                "2/1/0/5"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "2/1/0/4",
+              "tag": "Stop",
+              "props": {
+                "name": "Nanzen-ji",
+                "by": "walk",
+                "leg": "30 min",
+                "tone": "neutral",
+                "find": "Nanzen-ji"
+              },
+              "kids": [
+                "2/1/0/4/0"
+              ],
+              "hidden": true
+            }
+          },
+          {
+            "op": "live",
+            "e": 3,
+            "f": 0,
+            "live": {
+              "values": {
+                "umbrella": true
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 1
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "3:0:7407b389ac83e857",
+            "values": {
+              "umbrella": true
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    }
+  ],
+  "snapshot": [
+    {
+      "e": 1,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<CodeSteps language=\"tsx\" file=\"",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:0:ce56a8f5caf3e03b"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "CodeSteps",
+              "props": {
+                "language": "tsx",
+                "file": "save-button.tsx"
+              },
+              "kids": [
+                "0/0",
+                "0/1"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Start with a button",
+                "code": "export function SaveButton() {\n  return <button>Save</button>;\n}"
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "CodeStep",
+              "props": {
+                "title": "Track the busy state",
+                "note": "Disable it & say so.",
+                "code": "import { useState } from \"react\";\n\n// 保存 while <CodeStep> waits\nexport function SaveButton({ onSave }) {\n  const [busy, setBusy] = useState(false);\n  return (\n    <button disabled={busy} onClick={() => onSave(`now ${1 + 1}`)}>\n      {busy ? \"Saving\" : \"Save\"}\n    </button>\n  );\n}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "e": 3,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<State umbrella={false}/>\n<Cover",
+            "roots": [
+              "1",
+              "2"
+            ],
+            "errors": [],
+            "reads": [
+              "umbrella"
+            ],
+            "key": "3:0:7407b389ac83e857"
+          },
+          "nodes": [
+            {
+              "id": "1",
+              "tag": "Cover",
+              "props": {
+                "title": "Kyoto in winter",
+                "subtitle": "Jan 5 to 7, 2 people",
+                "tone": "info"
+              },
+              "kids": [
+                "1/0",
+                "1/1"
+              ]
+            },
+            {
+              "id": "1/0",
+              "tag": "Badge",
+              "props": {
+                "tone": "neutral"
+              },
+              "text": "3 days"
+            },
+            {
+              "id": "1/1",
+              "tag": "Badge",
+              "props": {
+                "tone": "warning"
+              },
+              "text": "Cold"
+            },
+            {
+              "id": "2",
+              "tag": "Tabs",
+              "props": {},
+              "kids": [
+                "2/0",
+                "2/1",
+                "2/2"
+              ]
+            },
+            {
+              "id": "2/0",
+              "tag": "Tab",
+              "props": {
+                "label": "Tue 5",
+                "date": "2027-01-05"
+              },
+              "kids": [
+                "2/0/0",
+                "2/0/1",
+                "2/0/2"
+              ]
+            },
+            {
+              "id": "2/0/0",
+              "tag": "Timeline",
+              "props": {},
+              "kids": [
+                "2/0/0/0",
+                "2/0/0/1",
+                "2/0/0/2"
+              ]
+            },
+            {
+              "id": "2/0/0/0",
+              "tag": "Event",
+              "props": {
+                "title": "Tokyo to Kyoto",
+                "time": "09:10–11:25",
+                "by": "train",
+                "tone": "info"
+              },
+              "text": "Seats on the right see **Mount Fuji**."
+            },
+            {
+              "id": "2/0/0/1",
+              "tag": "Event",
+              "props": {
+                "title": "Walk to the market",
+                "time": "13:00",
+                "by": "walk",
+                "tone": "neutral"
+              },
+              "kids": [
+                "2/0/0/1/0",
+                "2/0/0/1/1"
+              ],
+              "text": "Slow, with food."
+            },
+            {
+              "id": "2/0/0/1/0",
+              "tag": "Callout",
+              "props": {
+                "tone": "warning",
+                "title": "Closed on Wednesday"
+              },
+              "text": "Many stalls are shut the day after."
+            },
+            {
+              "id": "2/0/0/1/1",
+              "tag": "Steps",
+              "props": {},
+              "kids": [
+                "2/0/0/1/1/0",
+                "2/0/0/1/1/1"
+              ]
+            },
+            {
+              "id": "2/0/0/1/1/0",
+              "tag": "Step",
+              "props": {
+                "title": "Leave the bags",
+                "status": "done"
+              },
+              "text": ""
+            },
+            {
+              "id": "2/0/0/1/1/1",
+              "tag": "Step",
+              "props": {
+                "title": "Lunch",
+                "status": "todo"
+              },
+              "text": ""
+            },
+            {
+              "id": "2/0/0/2",
+              "tag": "Event",
+              "props": {
+                "title": "Hot bath",
+                "tone": "neutral"
+              },
+              "text": "In the hotel."
+            },
+            {
+              "id": "2/0/1",
+              "tag": "Ticket",
+              "props": {
+                "kind": "train",
+                "title": "Nozomi 211",
+                "code": "KX-2041",
+                "time": "09:10–11:25"
+              },
+              "kids": [
+                "2/0/1/0",
+                "2/0/1/1"
+              ]
+            },
+            {
+              "id": "2/0/1/0",
+              "tag": "Item",
+              "props": {
+                "label": "Seats"
+              },
+              "text": "7D, 7E"
+            },
+            {
+              "id": "2/0/1/1",
+              "tag": "Item",
+              "props": {
+                "label": "Car"
+              },
+              "text": "12"
+            },
+            {
+              "id": "2/0/2",
+              "tag": "Ticket",
+              "props": {
+                "kind": "hotel",
+                "title": "Hotel Gion",
+                "code": "G/77-3",
+                "time": "Jan 5 to 7"
+              },
+              "kids": []
+            },
+            {
+              "id": "2/1",
+              "tag": "Tab",
+              "props": {
+                "label": "Wed 6",
+                "date": "2027-01-06",
+                "open": true
+              },
+              "kids": [
+                "2/1/0",
+                "2/1/1",
+                "2/1/2"
+              ]
+            },
+            {
+              "id": "2/1/0",
+              "tag": "Route",
+              "props": {
+                "title": "Old town loop",
+                "stops": [
+                  {
+                    "id": "2/1/0/0",
+                    "place": 0
+                  },
+                  {
+                    "id": "2/1/0/1",
+                    "place": 1
+                  },
+                  {
+                    "id": "2/1/0/2",
+                    "place": 2
+                  },
+                  {
+                    "id": "2/1/0/3",
+                    "place": 3
+                  },
+                  {
+                    "id": "2/1/0/5",
+                    "place": 0
+                  }
+                ],
+                "height": 0.72,
+                "areas": [
+                  {
+                    "kind": "park",
+                    "name": "Imperial garden",
+                    "shape": [
+                      [
+                        0.299,
+                        0.325
+                      ],
+                      [
+                        0.299,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.1
+                      ],
+                      [
+                        0.413,
+                        0.325
+                      ]
+                    ]
+                  },
+                  {
+                    "kind": "water",
+                    "shape": [
+                      [
+                        0.477,
+                        0.1
+                      ],
+                      [
+                        0.458,
+                        0.62
+                      ],
+                      [
+                        0.469,
+                        0.62
+                      ],
+                      [
+                        0.491,
+                        0.1
+                      ]
+                    ]
+                  }
+                ],
+                "places": [
+                  {
+                    "name": "Nijo Castle",
+                    "x": 0.144,
+                    "y": 0.374
+                  },
+                  {
+                    "name": "Nishiki Market",
+                    "x": 0.383,
+                    "y": 0.533
+                  },
+                  {
+                    "name": "Ginkaku-ji",
+                    "x": 0.856,
+                    "y": 0.152
+                  },
+                  {
+                    "name": "The canal path",
+                    "x": 0.5,
+                    "y": 0.263
+                  }
+                ]
+              },
+              "kids": [
+                "2/1/0/0",
+                "2/1/0/1",
+                "2/1/0/2",
+                "2/1/0/3",
+                "2/1/0/4",
+                "2/1/0/5"
+              ]
+            },
+            {
+              "id": "2/1/0/0",
+              "tag": "Stop",
+              "props": {
+                "name": "Nijo Castle",
+                "time": "09:00–10:30",
+                "tone": "info",
+                "find": "Nijo Castle"
+              },
+              "kids": [
+                "2/1/0/0/0",
+                "2/1/0/0/1"
+              ]
+            },
+            {
+              "id": "2/1/0/0/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "The floor sings when you walk."
+            },
+            {
+              "id": "2/1/0/0/1",
+              "tag": "KeyValue",
+              "props": {},
+              "kids": [
+                "2/1/0/0/1/0"
+              ]
+            },
+            {
+              "id": "2/1/0/0/1/0",
+              "tag": "Item",
+              "props": {
+                "label": "Ticket"
+              },
+              "text": "800 yen"
+            },
+            {
+              "id": "2/1/0/1",
+              "tag": "Stop",
+              "props": {
+                "name": "Nishiki Market",
+                "time": "11:00",
+                "by": "walk",
+                "leg": "25 min",
+                "tone": "neutral",
+                "find": "Nishiki Market"
+              },
+              "kids": [
+                "2/1/0/1/0"
+              ]
+            },
+            {
+              "id": "2/1/0/1/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Try the *tamagoyaki*."
+            },
+            {
+              "id": "2/1/0/2",
+              "tag": "Stop",
+              "props": {
+                "name": "Ginkaku-ji",
+                "time": "13:30",
+                "by": "bus",
+                "leg": "35 min",
+                "tone": "neutral",
+                "find": "Ginkaku-ji temple Kyoto"
+              },
+              "kids": []
+            },
+            {
+              "id": "2/1/0/3",
+              "tag": "Stop",
+              "props": {
+                "name": "The canal path",
+                "by": "walk",
+                "leg": "5 min",
+                "tone": "neutral",
+                "find": "The canal path"
+              },
+              "kids": []
+            },
+            {
+              "id": "2/1/0/4",
+              "tag": "Stop",
+              "props": {
+                "name": "Nanzen-ji",
+                "by": "walk",
+                "leg": "30 min",
+                "tone": "neutral",
+                "find": "Nanzen-ji"
+              },
+              "kids": [
+                "2/1/0/4/0"
+              ],
+              "hidden": true
+            },
+            {
+              "id": "2/1/0/4/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Leave out in the rain."
+            },
+            {
+              "id": "2/1/0/5",
+              "tag": "Stop",
+              "props": {
+                "name": "Nijo Castle",
+                "by": "metro",
+                "leg": "15 min",
+                "tone": "neutral",
+                "find": "Nijo Castle"
+              },
+              "kids": []
+            },
+            {
+              "id": "2/1/1",
+              "tag": "MapLink",
+              "props": {
+                "find": "Kyoto Station"
+              },
+              "text": ""
+            },
+            {
+              "id": "2/1/2",
+              "tag": "Check",
+              "props": {
+                "bind": "umbrella",
+                "label": "It rains"
+              }
+            },
+            {
+              "id": "2/2",
+              "tag": "Tab",
+              "props": {
+                "label": "Thu 7",
+                "date": "2027-01-07"
+              },
+              "kids": [
+                "2/2/0",
+                "2/2/1"
+              ]
+            },
+            {
+              "id": "2/2/0",
+              "tag": "Forecast",
+              "props": {
+                "title": "Kyoto",
+                "unit": "°C"
+              },
+              "kids": [
+                "2/2/0/0",
+                "2/2/0/1",
+                "2/2/0/2"
+              ]
+            },
+            {
+              "id": "2/2/0/0",
+              "tag": "Day",
+              "props": {
+                "label": "Tue",
+                "sky": "sun",
+                "low": -1,
+                "high": 8
+              }
+            },
+            {
+              "id": "2/2/0/1",
+              "tag": "Day",
+              "props": {
+                "label": "Wed",
+                "sky": "partly",
+                "low": 1,
+                "high": 9,
+                "rain": 20
+              }
+            },
+            {
+              "id": "2/2/0/2",
+              "tag": "Day",
+              "props": {
+                "label": "Thu",
+                "sky": "snow",
+                "low": -3,
+                "high": 2,
+                "rain": 80
+              }
+            },
+            {
+              "id": "2/2/1",
+              "tag": "MapLink",
+              "props": {
+                "find": "Fushimi Inari Taisha"
+              },
+              "text": "Find the gates"
+            }
+          ],
+          "live": {
+            "values": {
+              "umbrella": true
+            },
+            "sent": [],
+            "echo": {
+              "page-a": 1
+            }
+          }
+        },
+        {
+          "f": 1,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Packing\"><State nig",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "reads": [
+              "nights"
+            ],
+            "key": "3:1:dbb55898937184bf"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Packing",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/1",
+                "0/2",
+                "0/3"
+              ]
+            },
+            {
+              "id": "0/1",
+              "tag": "Check",
+              "props": {
+                "bind": "gloves",
+                "label": "Gloves"
+              }
+            },
+            {
+              "id": "0/2",
+              "tag": "Slider",
+              "props": {
+                "bind": "nights",
+                "label": "Nights",
+                "min": 1,
+                "max": 9,
+                "step": 1
+              }
+            },
+            {
+              "id": "0/3",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "3 days"
+            }
+          ],
+          "live": {
+            "values": {
+              "nights": 2,
+              "gloves": false
+            },
+            "sent": []
+          }
+        }
+      ]
+    }
+  ]
+}

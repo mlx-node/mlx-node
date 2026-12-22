@@ -1,0 +1,6864 @@
+{
+  "v": 1,
+  "name": "parts",
+  "about": "Timeline, Flow, Rings, Rating, Details, Check, DateField, TimeField, a Stat trend and the share, radar and funnel charts, then four inputs",
+  "entry": 1,
+  "steps": [
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "Here is t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "he trip i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n one pla",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ce. First",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " the days",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " and the ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "money.\n\n`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "``ui\n<Car",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Car",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "d title=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Kyoto in ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Kyoto in ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "May\" subt",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Kyoto in May\" subt",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "itle=\"5 n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Kyoto in May\" subti",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ights for",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " two\">\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Kyoto in May",
+                "subtitle": "5 nights for two",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Kyoto in May\" subti",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Timeline",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n    <Ev",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Timeline",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ent time=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"09:00\" t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "itle=\"Lan",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "d at Kans",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ai\" tone=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"success\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">Take the",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0/0",
+              "tag": "Event",
+              "props": {
+                "title": "Land at Kansai",
+                "time": "09:00",
+                "tone": "success"
+              },
+              "text": "Take the"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " **Haruka",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/0",
+            "append": " **Haruka"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "** train ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/0",
+            "append": "** train"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "to Kyoto,",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/0",
+            "append": " to Kyoto,"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " 75 minut",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/0",
+            "append": " 75 minut"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "es.</Even",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/0",
+            "append": "es."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t>\n    <E",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "vent time",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"13:00\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "title=\"Lu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nch at Ni",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "shiki mar",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ket\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0/1",
+              "tag": "Event",
+              "props": {
+                "title": "Lunch at Nishiki market",
+                "time": "13:00",
+                "tone": "neutral"
+              },
+              "text": ""
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  <Event ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "time=\"Day",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " 2\" title",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"Fushimi",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " Inari\" t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "one=\"info",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\">Go befo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0/2",
+              "tag": "Event",
+              "props": {
+                "title": "Fushimi Inari",
+                "time": "Day 2",
+                "tone": "info"
+              },
+              "text": "Go befo"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "re 8:00. ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/2",
+            "append": "re 8:00."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "The path ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/2",
+            "append": " The path"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "is quiet ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/2",
+            "append": " is quiet"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "then.</Ev",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/2",
+            "append": " then."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ent>\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Event ti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "me=\"Day 5",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\" title=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Rain in t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "he foreca",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "st\" tone=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"warning\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">Keep the",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0/3",
+              "tag": "Event",
+              "props": {
+                "title": "Rain in the forecast",
+                "time": "Day 5",
+                "tone": "warning"
+              },
+              "text": "Keep the"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0/0",
+            "append": [
+              "0/0/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " museum f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/3",
+            "append": " museum f"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "or this d",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/3",
+            "append": "or this d"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ay.</Even",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/0/3",
+            "append": "ay."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t>\n  </Ti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "meline>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Flow ti",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tle=\"Wher",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e the mon",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ey goes\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "unit=\"$\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "links={[\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "    [\"Sav",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ings\", \"T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rip\", 180",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "0], [\"Gif",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t\", \"Trip",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", 400],\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "    [\"Tri",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "p\", \"Flig",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "hts\", 980",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "], [\"Trip",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", \"Hotel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", 720], ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "[\"Trip\", ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"Food\", 5",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "00],\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{from: \"F",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ood\", to:",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \"Restaur",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ants\", va",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lue: 360}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", {from: ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"Food\", t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "o: \"Marke",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ts\", valu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e: 140}\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " ]}/>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Flow",
+              "props": {
+                "title": "Where the money goes",
+                "unit": "$",
+                "nodes": [
+                  {
+                    "name": "Savings",
+                    "column": 0
+                  },
+                  {
+                    "name": "Trip",
+                    "column": 1
+                  },
+                  {
+                    "name": "Gift",
+                    "column": 0
+                  },
+                  {
+                    "name": "Flights",
+                    "column": 2
+                  },
+                  {
+                    "name": "Hotel",
+                    "column": 2
+                  },
+                  {
+                    "name": "Food",
+                    "column": 2
+                  },
+                  {
+                    "name": "Restaurants",
+                    "column": 3
+                  },
+                  {
+                    "name": "Markets",
+                    "column": 3
+                  }
+                ],
+                "links": [
+                  {
+                    "from": 0,
+                    "to": 1,
+                    "value": 1800
+                  },
+                  {
+                    "from": 2,
+                    "to": 1,
+                    "value": 400
+                  },
+                  {
+                    "from": 1,
+                    "to": 3,
+                    "value": 980
+                  },
+                  {
+                    "from": 1,
+                    "to": 4,
+                    "value": 720
+                  },
+                  {
+                    "from": 1,
+                    "to": 5,
+                    "value": 500
+                  },
+                  {
+                    "from": 5,
+                    "to": 6,
+                    "value": 360
+                  },
+                  {
+                    "from": 5,
+                    "to": 7,
+                    "value": 140
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Chart kin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "d=\"share\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " title=\"C",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ost by pa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rt\" label",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s={[\"Flig",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "hts\", \"Ho",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tel\", \"Fo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "od\"]} ser",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ies={[{na",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "me: \"Cost",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", values",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ": [980, 7",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "20, 500]}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "]} unit=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "$\"/>\n</Ca",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/2",
+              "tag": "Chart",
+              "props": {
+                "kind": "share",
+                "labels": [
+                  "Flights",
+                  "Hotel",
+                  "Food"
+                ],
+                "series": [
+                  {
+                    "name": "Cost",
+                    "values": [
+                      980,
+                      720,
+                      500
+                    ]
+                  }
+                ],
+                "unit": "$",
+                "title": "Cost by part"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rd>\n```\n\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Kyoto in May\" subti",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:0:dcbba72823a7af15"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Two hotel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s are lef",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t. Sora i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s close t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "o everyth",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ing, Mori",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " is quiet",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ".\n\n```ui\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Card tit",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card tit",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "le=\"Sora ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Sora ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "or Mori\">",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Sora or Mori",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Sora or Mori\">",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n  <Chart",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Sora or Mori\">\n  <C",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " kind=\"ra",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "dar\" titl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e=\"Scores",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " out of 1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "0\" labels",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "={[\"Locat",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ion\", \"Ro",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "oms\", \"Fo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "od\", \"Qui",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "et\", \"Pri",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ce\"]} ser",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ies={[{na",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "me: \"Sora",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", values",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ": [9, 7, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "8, 5, 6]}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", {name: ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"Mori\", v",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "alues: [6",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", 8, 7, 9",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", 8]}]} m",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ax={10}/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/0",
+              "tag": "Chart",
+              "props": {
+                "kind": "radar",
+                "labels": [
+                  "Location",
+                  "Rooms",
+                  "Food",
+                  "Quiet",
+                  "Price"
+                ],
+                "series": [
+                  {
+                    "name": "Sora",
+                    "values": [
+                      9,
+                      7,
+                      8,
+                      5,
+                      6
+                    ]
+                  },
+                  {
+                    "name": "Mori",
+                    "values": [
+                      6,
+                      8,
+                      7,
+                      9,
+                      8
+                    ]
+                  }
+                ],
+                "max": 10,
+                "title": "Scores out of 10"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n  <Colum",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ns>\n    <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/1",
+              "tag": "Columns",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Rating la",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bel=\"Sora",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", 1,204 r",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eviews\" v",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "alue={4.3",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "}/>\n    <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/1/0",
+              "tag": "Rating",
+              "props": {
+                "value": 4.3,
+                "max": 5,
+                "label": "Sora, 1,204 reviews"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0/1",
+            "append": [
+              "0/1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Stat labe",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "l=\"Sora, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "a night\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "value={14",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "4} unit=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "$\" delta=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"+12\" tre",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nd={[118,",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " 121, 119",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", 126, 13",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "2, 129, 1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "38, 144]}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n  </Co",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/1/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Sora, a night",
+                "value": 144,
+                "unit": "$",
+                "delta": "+12",
+                "tone": "neutral",
+                "trend": [
+                  118,
+                  121,
+                  119,
+                  126,
+                  132,
+                  129,
+                  138,
+                  144
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0/1",
+            "append": [
+              "0/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lumns>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Chart ki",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nd=\"funne",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "l\" title=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"How the ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "list got ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "short\" la",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bels={[\"H",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "otels in ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Kyoto\", \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Two beds\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", \"Under ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "$150\", \"F",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ree in Ma",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "y\"]} seri",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "es={[{nam",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e: \"Hotel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s\", value",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s: [412, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "168, 61, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "14]}]}/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/2",
+              "tag": "Chart",
+              "props": {
+                "kind": "funnel",
+                "labels": [
+                  "Hotels in Kyoto",
+                  "Two beds",
+                  "Under $150",
+                  "Free in May"
+                ],
+                "series": [
+                  {
+                    "name": "Hotels",
+                    "values": [
+                      412,
+                      168,
+                      61,
+                      14
+                    ]
+                  }
+                ],
+                "title": "How the list got short"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  <Rings ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "title=\"A ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "day on fo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ot\">\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/3",
+              "tag": "Rings",
+              "props": {
+                "title": "A day on foot"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": [
+              "0/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Ring lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Steps",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\" value={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "11840} ma",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "x={10000}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " unit=\"st",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eps\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/3/0",
+              "tag": "Ring",
+              "props": {
+                "label": "Steps",
+                "value": 11840,
+                "max": 10000,
+                "unit": "steps"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0/3",
+            "append": [
+              "0/3/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  <Ring l",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "abel=\"Dis",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tance\" va",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lue={6.2}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " max={8} ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "unit=\"km\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n    <R",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/3/1",
+              "tag": "Ring",
+              "props": {
+                "label": "Distance",
+                "value": 6.2,
+                "max": 8,
+                "unit": "km"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0/3",
+            "append": [
+              "0/3/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ing label",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"Active\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " value={4",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "8} max={6",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "0} unit=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "min\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0/3/2",
+              "tag": "Ring",
+              "props": {
+                "label": "Active",
+                "value": 48,
+                "max": 60,
+                "unit": "min"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 1,
+            "id": "0/3",
+            "append": [
+              "0/3/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "</Rings>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "</Card>\n`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "``\n\nPick ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Sora or Mori\">\n  <C",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:1:b21d4cdcc9aae29d"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "your days",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " here.\n\n`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "``ui\n<Sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Sta",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "te start=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State start=",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"2027-05-",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State start=\"2027-05-",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "03\" end=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State start=\"2027-05-03\" end=\"",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\" arrive=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State start=\"2027-05-03\" end=\"\"",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"15:10\" p",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "assport={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "true}/>\n<",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "",
+                "arrive": "15:10",
+                "passport": true
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Card titl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e=\"Your p",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lan\">\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1",
+              "tag": "Card",
+              "props": {
+                "title": "Your plan",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State start=\"2027-05-03\" end=\"\"",
+              "roots": [
+                "1"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Columns>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/0",
+              "tag": "Columns",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1",
+            "append": [
+              "1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "    <Date",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Field bin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "d=\"start\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " label=\"F",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "irst day\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " min=\"202",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "7-05-01\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "max=\"2027",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "-05-31\"/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/0/0",
+              "tag": "DateField",
+              "props": {
+                "bind": "start",
+                "label": "First day",
+                "min": "2027-05-01",
+                "max": "2027-05-31"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1/0",
+            "append": [
+              "1/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n    <Dat",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eField bi",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nd=\"end\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "label=\"La",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "st day\" m",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "in={start",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "}/>\n    <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/0/1",
+              "tag": "DateField",
+              "props": {
+                "bind": "end",
+                "label": "Last day",
+                "min": "2027-05-03"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1/0",
+            "append": [
+              "1/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "TimeField",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " bind=\"ar",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rive\" lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Check",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "-in\" step",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "={15}/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/0/2",
+              "tag": "TimeField",
+              "props": {
+                "bind": "arrive",
+                "label": "Check-in",
+                "step": 15
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1/0",
+            "append": [
+              "1/0/2"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "",
+                "arrive": "15:00",
+                "passport": true
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " </Column",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s>\n  <Sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Nights\" v",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "alue={day",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s(start, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "end)}/>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Nights",
+                "value": "—",
+                "tone": "neutral"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1",
+            "append": [
+              "1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Text>Yo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/2",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "Yo"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1",
+            "append": [
+              "1/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "u land on",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": "u land on"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " {format(",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "start, \"w",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "eekday\")}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": " Mon"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", {format",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": ","
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "(start, \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "date\")}. ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": " May 3, 2027."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Cancel fo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": " Cancel fo"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "r free un",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": "r free un"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "til {form",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": "til"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "at(addDay",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s(start, ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "-7), \"dat",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "e\")}.</Te",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/2",
+            "append": " Apr 26, 2027."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "xt>\n  <De",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tails lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"What ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "to pack\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "open>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/3",
+              "tag": "Details",
+              "props": {
+                "label": "What to pack",
+                "open": true
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1",
+            "append": [
+              "1/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Check b",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ind=\"pass",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "port\" lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Passp",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ort\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/3/0",
+              "tag": "Check",
+              "props": {
+                "bind": "passport",
+                "label": "Passport"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1/3",
+            "append": [
+              "1/3/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "  <Check ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bind=\"ada",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "pter\" lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"Power",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " adapter\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n    <C",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/3/1",
+              "tag": "Check",
+              "props": {
+                "bind": "adapter",
+                "label": "Power adapter"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1/3",
+            "append": [
+              "1/3/1"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "",
+                "arrive": "15:00",
+                "passport": true,
+                "adapter": false
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "heck bind",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"shoes\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "label=\"Wa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "lking sho",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "es\"/>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/3/2",
+              "tag": "Check",
+              "props": {
+                "bind": "shoes",
+                "label": "Walking shoes"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1/3",
+            "append": [
+              "1/3/2"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "",
+                "arrive": "15:00",
+                "passport": true,
+                "adapter": false,
+                "shoes": false
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/Details>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n  <Ratin",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "g bind=\"s",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tars\" lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"How i",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "s this pl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "an?\"/>\n  ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/4",
+              "tag": "Rating",
+              "props": {
+                "bind": "stars",
+                "label": "How is this plan?",
+                "max": 5
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1",
+            "append": [
+              "1/4"
+            ]
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "",
+                "arrive": "15:00",
+                "passport": true,
+                "adapter": false,
+                "shoes": false,
+                "stars": 0
+              },
+              "sent": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Button t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "one=\"info",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\" send={\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Book Kyot",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "o from \" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "+ start +",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \" to \" +",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " end + \",",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " check-in",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " at \" + a",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rrive + \"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ".\"}>Book ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/5",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book Kyoto from 2027-05-03 to , check-in at 15:00."
+              },
+              "text": "Book"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 2,
+            "id": "1",
+            "append": [
+              "1/5"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "it</Butto",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 2,
+            "id": "1/5",
+            "append": " it"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n>\n</Card",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n```\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 2,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<State start=\"2027-05-03\" end=\"\"",
+              "roots": [
+                "1"
+              ],
+              "errors": [],
+              "reads": [
+                "start",
+                "end",
+                "arrive"
+              ],
+              "key": "1:2:e337558b67e94596"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 2,
+          "key": "1:2:e337558b67e94596",
+          "name": "end",
+          "value": "2027-05-08",
+          "client": "page-a",
+          "n": 1
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Nights",
+                "value": 5,
+                "tone": "neutral"
+              }
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/5",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book Kyoto from 2027-05-03 to 2027-05-08, check-in at 15:00."
+              },
+              "text": "Book it"
+            }
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "2027-05-08",
+                "arrive": "15:00",
+                "passport": true,
+                "adapter": false,
+                "shoes": false,
+                "stars": 0
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 1
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "1:2:e337558b67e94596",
+            "values": {
+              "start": "2027-05-03",
+              "end": "2027-05-08",
+              "arrive": "15:10",
+              "passport": true
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 2,
+          "key": "1:2:e337558b67e94596",
+          "name": "arrive",
+          "value": "16:30",
+          "client": "page-a",
+          "n": 2
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 2,
+            "node": {
+              "id": "1/5",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book Kyoto from 2027-05-03 to 2027-05-08, check-in at 16:30."
+              },
+              "text": "Book it"
+            }
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "2027-05-08",
+                "arrive": "16:30",
+                "passport": true,
+                "adapter": false,
+                "shoes": false,
+                "stars": 0
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 2
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "1:2:e337558b67e94596",
+            "values": {
+              "start": "2027-05-03",
+              "end": "2027-05-08",
+              "arrive": "16:30",
+              "passport": true
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 2,
+          "key": "1:2:e337558b67e94596",
+          "name": "adapter",
+          "value": true,
+          "client": "page-a",
+          "n": 3
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "2027-05-08",
+                "arrive": "16:30",
+                "passport": true,
+                "adapter": true,
+                "shoes": false,
+                "stars": 0
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 3
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "1:2:e337558b67e94596",
+            "values": {
+              "start": "2027-05-03",
+              "end": "2027-05-08",
+              "arrive": "16:30",
+              "passport": true,
+              "adapter": true
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 2,
+          "key": "1:2:e337558b67e94596",
+          "name": "stars",
+          "value": 4,
+          "client": "page-a",
+          "n": 4
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 1,
+            "f": 2,
+            "live": {
+              "values": {
+                "start": "2027-05-03",
+                "end": "2027-05-08",
+                "arrive": "16:30",
+                "passport": true,
+                "adapter": true,
+                "shoes": false,
+                "stars": 4
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 4
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "1:2:e337558b67e94596",
+            "values": {
+              "start": "2027-05-03",
+              "end": "2027-05-08",
+              "arrive": "16:30",
+              "passport": true,
+              "adapter": true,
+              "stars": 4
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    }
+  ],
+  "snapshot": [
+    {
+      "e": 1,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Kyoto in May\" subti",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:0:dcbba72823a7af15"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Kyoto in May",
+                "subtitle": "5 nights for two",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1",
+                "0/2"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Timeline",
+              "props": {},
+              "kids": [
+                "0/0/0",
+                "0/0/1",
+                "0/0/2",
+                "0/0/3"
+              ]
+            },
+            {
+              "id": "0/0/0",
+              "tag": "Event",
+              "props": {
+                "title": "Land at Kansai",
+                "time": "09:00",
+                "tone": "success"
+              },
+              "text": "Take the **Haruka** train to Kyoto, 75 minutes."
+            },
+            {
+              "id": "0/0/1",
+              "tag": "Event",
+              "props": {
+                "title": "Lunch at Nishiki market",
+                "time": "13:00",
+                "tone": "neutral"
+              },
+              "text": ""
+            },
+            {
+              "id": "0/0/2",
+              "tag": "Event",
+              "props": {
+                "title": "Fushimi Inari",
+                "time": "Day 2",
+                "tone": "info"
+              },
+              "text": "Go before 8:00. The path is quiet then."
+            },
+            {
+              "id": "0/0/3",
+              "tag": "Event",
+              "props": {
+                "title": "Rain in the forecast",
+                "time": "Day 5",
+                "tone": "warning"
+              },
+              "text": "Keep the museum for this day."
+            },
+            {
+              "id": "0/1",
+              "tag": "Flow",
+              "props": {
+                "title": "Where the money goes",
+                "unit": "$",
+                "nodes": [
+                  {
+                    "name": "Savings",
+                    "column": 0
+                  },
+                  {
+                    "name": "Trip",
+                    "column": 1
+                  },
+                  {
+                    "name": "Gift",
+                    "column": 0
+                  },
+                  {
+                    "name": "Flights",
+                    "column": 2
+                  },
+                  {
+                    "name": "Hotel",
+                    "column": 2
+                  },
+                  {
+                    "name": "Food",
+                    "column": 2
+                  },
+                  {
+                    "name": "Restaurants",
+                    "column": 3
+                  },
+                  {
+                    "name": "Markets",
+                    "column": 3
+                  }
+                ],
+                "links": [
+                  {
+                    "from": 0,
+                    "to": 1,
+                    "value": 1800
+                  },
+                  {
+                    "from": 2,
+                    "to": 1,
+                    "value": 400
+                  },
+                  {
+                    "from": 1,
+                    "to": 3,
+                    "value": 980
+                  },
+                  {
+                    "from": 1,
+                    "to": 4,
+                    "value": 720
+                  },
+                  {
+                    "from": 1,
+                    "to": 5,
+                    "value": 500
+                  },
+                  {
+                    "from": 5,
+                    "to": 6,
+                    "value": 360
+                  },
+                  {
+                    "from": 5,
+                    "to": 7,
+                    "value": 140
+                  }
+                ]
+              }
+            },
+            {
+              "id": "0/2",
+              "tag": "Chart",
+              "props": {
+                "kind": "share",
+                "labels": [
+                  "Flights",
+                  "Hotel",
+                  "Food"
+                ],
+                "series": [
+                  {
+                    "name": "Cost",
+                    "values": [
+                      980,
+                      720,
+                      500
+                    ]
+                  }
+                ],
+                "unit": "$",
+                "title": "Cost by part"
+              }
+            }
+          ]
+        },
+        {
+          "f": 1,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Sora or Mori\">\n  <C",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:1:b21d4cdcc9aae29d"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Sora or Mori",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1",
+                "0/2",
+                "0/3"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Chart",
+              "props": {
+                "kind": "radar",
+                "labels": [
+                  "Location",
+                  "Rooms",
+                  "Food",
+                  "Quiet",
+                  "Price"
+                ],
+                "series": [
+                  {
+                    "name": "Sora",
+                    "values": [
+                      9,
+                      7,
+                      8,
+                      5,
+                      6
+                    ]
+                  },
+                  {
+                    "name": "Mori",
+                    "values": [
+                      6,
+                      8,
+                      7,
+                      9,
+                      8
+                    ]
+                  }
+                ],
+                "max": 10,
+                "title": "Scores out of 10"
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "Columns",
+              "props": {},
+              "kids": [
+                "0/1/0",
+                "0/1/1"
+              ]
+            },
+            {
+              "id": "0/1/0",
+              "tag": "Rating",
+              "props": {
+                "value": 4.3,
+                "max": 5,
+                "label": "Sora, 1,204 reviews"
+              }
+            },
+            {
+              "id": "0/1/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Sora, a night",
+                "value": 144,
+                "unit": "$",
+                "delta": "+12",
+                "tone": "neutral",
+                "trend": [
+                  118,
+                  121,
+                  119,
+                  126,
+                  132,
+                  129,
+                  138,
+                  144
+                ]
+              }
+            },
+            {
+              "id": "0/2",
+              "tag": "Chart",
+              "props": {
+                "kind": "funnel",
+                "labels": [
+                  "Hotels in Kyoto",
+                  "Two beds",
+                  "Under $150",
+                  "Free in May"
+                ],
+                "series": [
+                  {
+                    "name": "Hotels",
+                    "values": [
+                      412,
+                      168,
+                      61,
+                      14
+                    ]
+                  }
+                ],
+                "title": "How the list got short"
+              }
+            },
+            {
+              "id": "0/3",
+              "tag": "Rings",
+              "props": {
+                "title": "A day on foot"
+              },
+              "kids": [
+                "0/3/0",
+                "0/3/1",
+                "0/3/2"
+              ]
+            },
+            {
+              "id": "0/3/0",
+              "tag": "Ring",
+              "props": {
+                "label": "Steps",
+                "value": 11840,
+                "max": 10000,
+                "unit": "steps"
+              }
+            },
+            {
+              "id": "0/3/1",
+              "tag": "Ring",
+              "props": {
+                "label": "Distance",
+                "value": 6.2,
+                "max": 8,
+                "unit": "km"
+              }
+            },
+            {
+              "id": "0/3/2",
+              "tag": "Ring",
+              "props": {
+                "label": "Active",
+                "value": 48,
+                "max": 60,
+                "unit": "min"
+              }
+            }
+          ]
+        },
+        {
+          "f": 2,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<State start=\"2027-05-03\" end=\"\"",
+            "roots": [
+              "1"
+            ],
+            "errors": [],
+            "reads": [
+              "start",
+              "end",
+              "arrive"
+            ],
+            "key": "1:2:e337558b67e94596"
+          },
+          "nodes": [
+            {
+              "id": "1",
+              "tag": "Card",
+              "props": {
+                "title": "Your plan",
+                "tone": "neutral"
+              },
+              "kids": [
+                "1/0",
+                "1/1",
+                "1/2",
+                "1/3",
+                "1/4",
+                "1/5"
+              ]
+            },
+            {
+              "id": "1/0",
+              "tag": "Columns",
+              "props": {},
+              "kids": [
+                "1/0/0",
+                "1/0/1",
+                "1/0/2"
+              ]
+            },
+            {
+              "id": "1/0/0",
+              "tag": "DateField",
+              "props": {
+                "bind": "start",
+                "label": "First day",
+                "min": "2027-05-01",
+                "max": "2027-05-31"
+              }
+            },
+            {
+              "id": "1/0/1",
+              "tag": "DateField",
+              "props": {
+                "bind": "end",
+                "label": "Last day",
+                "min": "2027-05-03"
+              }
+            },
+            {
+              "id": "1/0/2",
+              "tag": "TimeField",
+              "props": {
+                "bind": "arrive",
+                "label": "Check-in",
+                "step": 15
+              }
+            },
+            {
+              "id": "1/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Nights",
+                "value": 5,
+                "tone": "neutral"
+              }
+            },
+            {
+              "id": "1/2",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "You land on Mon, May 3, 2027. Cancel for free until Apr 26, 2027."
+            },
+            {
+              "id": "1/3",
+              "tag": "Details",
+              "props": {
+                "label": "What to pack",
+                "open": true
+              },
+              "kids": [
+                "1/3/0",
+                "1/3/1",
+                "1/3/2"
+              ]
+            },
+            {
+              "id": "1/3/0",
+              "tag": "Check",
+              "props": {
+                "bind": "passport",
+                "label": "Passport"
+              }
+            },
+            {
+              "id": "1/3/1",
+              "tag": "Check",
+              "props": {
+                "bind": "adapter",
+                "label": "Power adapter"
+              }
+            },
+            {
+              "id": "1/3/2",
+              "tag": "Check",
+              "props": {
+                "bind": "shoes",
+                "label": "Walking shoes"
+              }
+            },
+            {
+              "id": "1/4",
+              "tag": "Rating",
+              "props": {
+                "bind": "stars",
+                "label": "How is this plan?",
+                "max": 5
+              }
+            },
+            {
+              "id": "1/5",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book Kyoto from 2027-05-03 to 2027-05-08, check-in at 16:30."
+              },
+              "text": "Book it"
+            }
+          ],
+          "live": {
+            "values": {
+              "start": "2027-05-03",
+              "end": "2027-05-08",
+              "arrive": "16:30",
+              "passport": true,
+              "adapter": true,
+              "shoes": false,
+              "stars": 4
+            },
+            "sent": [],
+            "echo": {
+              "page-a": 4
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

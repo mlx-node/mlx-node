@@ -5,6 +5,9 @@ enum DemoScript {
   }
 
   private static func chat(_ thread: DemoThread) -> [DemoStep] {
+    let text = thread.entries.last?.text.string ?? ""
+    if text.contains("genui-broken") { return [.replay(.broken)] }
+    if text.contains("genui") { return [.replay(.genui)] }
     let isFirst = thread.prompts.count % 2 == 1
     return [
       .think(

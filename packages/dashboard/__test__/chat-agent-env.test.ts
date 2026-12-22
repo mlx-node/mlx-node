@@ -55,6 +55,7 @@ import {
   workWebGuardHookName,
 } from '../src/chat/agent/profiles.js';
 import { chatPaths, writeWorkGuard, writeWorkWebGuardFlag } from '../src/chat/paths.js';
+import { UI_CHAT_PROMPT } from '../src/chat/ui/prompt.js';
 
 const paths = chatPaths('/r');
 const endpoint = { url: 'http://127.0.0.1:4321', token: 'tok-INFERENCE' };
@@ -443,7 +444,7 @@ describe('session contract', () => {
           name: 'mlx-chat',
           description: 'Portato Chat mode',
           promptMode: 'full',
-          promptBody: `${CHAT_PROMPT_HEAD}\n\nA\n\nH\n\nW`,
+          promptBody: `${CHAT_PROMPT_HEAD}\n\nA\n\nH\n\nW\n\n${UI_CHAT_PROMPT}`,
           tools: ['search_tool', 'use_tool'],
           discoverSkills: true,
         },

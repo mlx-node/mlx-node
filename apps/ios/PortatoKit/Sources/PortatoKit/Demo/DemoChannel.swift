@@ -307,7 +307,11 @@ actor DemoChannel: HostChannel {
       send(.conversation(id), ["type": "gone", "reason": "deleted"])
       sendHost()
       sendLists()
-    case ("POST", "prompt", 1): try prompt(id, body)
+    case ("POST", "prompt", 1):
+      try prompt(id, body)
+      markSent(id, body.uiEvent)
+    case ("POST", "ui", 2) where rest[1] == "input": try takeInput(id, body)
+    case ("POST", "ui", 2) where rest[1] == "pass": throw Self.refuse("The demo cannot build a view again.")
     case ("POST", "cancel", 1): if threads[id]?.isBusy == true { finish(id, "cancelled") }
     case ("POST", "permission-mode", 1): setMode(id, body.mode.string.flatMap(PermissionMode.init) ?? .ask)
     case ("POST", "interactions", 2): try answer(id, rest[1], body)
@@ -461,6 +465,9 @@ actor DemoChannel: HostChannel {
         threads[id]?.steps[0] = .answered(ifNot: ifNot)
         return await ask(id, card)
       case .answered: return
+      case .replay(let name, let seconds):
+        threads[id]?.steps.removeFirst()
+        await replay(id, UiFixture(name), every: seconds)
       }
     }
     if !Task.isCancelled, threads[id] != nil { finish(id, "completed") }
@@ -504,6 +511,19 @@ actor DemoChannel: HostChannel {
     threads[id]?.cards.append(card)
     send(id, ["type": "interaction", "interaction": card])
     sendHost()
+  }
+
+  /// A recorded answer ended, and the recording goes on with another prompt.
+  func endTurn(_ id: String) {
+    push(id, "turn-end", ["stopReason": "end_turn"])
+    threads[id]?.turn = nil
+    send(id, ["type": "turn", "turn": nil, "outcome": "completed"])
+  }
+
+  func startTurn(_ id: String) {
+    let turn = DemoData.turn()
+    threads[id]?.turn = turn
+    send(id, ["type": "turn", "turn": turn])
   }
 
   /// `outcome` is a word of ``TurnEnd/outcome``.
@@ -671,6 +691,7 @@ actor DemoChannel: HostChannel {
     let restored = body.mode.string == "conversation" ? 0 : files(id, from: entry).count
     if body.mode.string != "files" {
       thread.entries.removeSubrange(entry...)
+      thread.ui.apply([.cut(from: entry)])
       thread.lastEnd = nil
     }
     threads[id] = thread
@@ -693,6 +714,8 @@ actor DemoChannel: HostChannel {
     copy.marks = thread.marks
     let end = entry.flatMap { entry in thread.prompts.first { $0 > entry } } ?? thread.entries.count
     copy.entries = Array(thread.entries[..<end])
+    copy.ui = thread.ui
+    copy.ui.apply([.cut(from: end)])
     copy.fork = ["id": .string(id), "title": .string(thread.title)]
     threads[copy.id] = copy
     sendLists()

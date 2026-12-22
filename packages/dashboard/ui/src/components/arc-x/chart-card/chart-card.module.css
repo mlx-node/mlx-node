@@ -10,6 +10,24 @@
   color: var(--foreground);
 }
 
+.root[data-flat] {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* Rows and focus rings of a chart with its own shape reach past its box, into the padding of the card around it. */
+.root[data-flat][data-own] {
+  overflow: visible;
+}
+
+.root[data-wrap] .title {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .header {
   display: flex;
   min-height: var(--control-height-sm);

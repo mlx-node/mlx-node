@@ -243,7 +243,9 @@ export function serveRuntimeOverPort(runtime: RpcRuntime, port: RpcPort, options
         case 'chat': {
           const id = data.id;
           const scope: ChatScope =
-            data.scope === 'host' ? { scope: 'host' } : { scope: 'conversation', conversationId: data.conversationId };
+            data.scope === 'host'
+              ? { scope: 'host' }
+              : { scope: 'conversation', conversationId: data.conversationId, ...(data.ui === 1 ? { ui: 1 } : {}) };
           release(id);
           if (runtime.watchChat === undefined) return;
           subscriptions.set(

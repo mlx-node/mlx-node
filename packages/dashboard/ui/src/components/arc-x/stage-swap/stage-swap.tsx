@@ -5,6 +5,7 @@ import { cn } from '../../../lib/cn';
 import { motionTokens } from '../../arc/motion-tokens';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './stage-swap.module.css';
+import { OWN_HEIGHT } from './use-own-height';
 
 export interface StageSwapProps {
   /** The stage shown. A new value slides the new stage in. */
@@ -43,15 +44,17 @@ export function StageSwap({ stage, order, children, className }: StageSwapProps)
   const still = useStaticMotion();
   const [track, setTrack] = useState({ stage, order, direction: 1 });
   if (track.stage !== stage) setTrack({ stage, order, direction: order >= track.order ? 1 : -1 });
-  const [height, setHeight] = useState<number | 'auto'>('auto');
+  const [box, setBox] = useState<{ height: number | 'auto'; direct: boolean }>({ height: 'auto', direct: false });
   const viewport = useRef<HTMLDivElement>(null);
 
   // The box follows the arriving stage, so a taller or shorter stage never jumps what sits under it.
   const measure = useCallback((node: HTMLDivElement | null) => {
     if (node === null || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(([entry]) =>
-      setHeight(entry?.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight),
-    );
+    const observer = new ResizeObserver(([entry]) => {
+      const direct = node.querySelector(`[${OWN_HEIGHT}]`) !== null;
+      viewport.current?.toggleAttribute('data-direct', direct);
+      setBox({ height: entry?.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight, direct });
+    });
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
@@ -73,8 +76,8 @@ export function StageSwap({ stage, order, children, className }: StageSwapProps)
       ref={viewport}
       className={cn(styles.viewport, className)}
       initial={false}
-      animate={{ height }}
-      transition={still ? { duration: 0 } : motionTokens.spring.smooth}
+      animate={{ height: box.height }}
+      transition={still || box.direct ? { duration: 0 } : motionTokens.spring.smooth}
       onAnimationStart={() => clip(true)}
       onAnimationComplete={() => clip(false)}
     >

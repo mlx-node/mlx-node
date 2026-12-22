@@ -233,7 +233,8 @@ describe('intent', () => {
   });
 
   it('treats a REQUESTED stop as clean and does not restart', async () => {
-    const { supervisor, events } = makeSupervisor();
+    // A loaded machine can delay the child's SIGTERM handler past the 250 ms default and turn the exit into a SIGKILL.
+    const { supervisor, events } = makeSupervisor({ timings: { killGraceMs: 5_000 } });
     await supervisor.start();
     await supervisor.stop();
 

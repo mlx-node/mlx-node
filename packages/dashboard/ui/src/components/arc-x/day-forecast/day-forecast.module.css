@@ -1,0 +1,83 @@
+.root {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  column-gap: var(--space-3);
+  list-style: none;
+}
+
+/* The columns are those of the whole list, so every bar has the same scale and the same start. */
+.day {
+  position: relative;
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  min-height: var(--row-height);
+  align-items: center;
+  padding-block: var(--space-2);
+  box-shadow: inset 0 -1px 0 var(--border-subtle);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+}
+
+.day:first-child {
+  min-height: 0;
+  padding-top: 0;
+}
+
+.day:last-child {
+  min-height: 0;
+  padding-bottom: 0;
+  box-shadow: none;
+}
+
+.label {
+  min-width: 0;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
+.sky {
+  display: grid;
+  width: 16px;
+  color: var(--text-secondary);
+}
+
+.rain {
+  display: flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.rain > svg {
+  color: var(--text-muted);
+}
+
+.low {
+  color: var(--text-secondary);
+  text-align: end;
+}
+
+.high {
+  color: var(--foreground);
+  text-align: end;
+}
+
+.bar {
+  --band-least: 8px;
+  display: block;
+  min-width: 0;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

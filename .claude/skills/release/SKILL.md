@@ -42,19 +42,20 @@ Bump every version site. In zsh, pass the file list through `xargs` (zsh does no
 OLD=0.0.27 NEW=0.0.28
 git ls-files '*package.json' | xargs grep -l "\"version\": \"$OLD\"" \
   | xargs sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/"
-sed -i '' "s/${OLD//./\\.}/$NEW/g" packages/core/index.cjs   # dots escaped: match the exact version
+sed -i '' "s/${OLD//./\\.}/$NEW/g" packages/core/index.cjs packages/genui/index.cjs   # dots escaped: match the exact version
 ```
 
 Set the changelog date: in `packages/dashboard/ui/src/lib/changelog.ts`, change the new entry's `date: null` to
 today's date (`'YYYY-MM-DD'`).
 
-Check the shape against the last release. Expect 19 files: 17 `package.json`, `packages/core/index.cjs` (56 lines)
-and `changelog.ts`. A different count means a version site was added or missed: find out why before you go on.
+Check the shape against the last release. Expect 21 files: 18 `package.json`, `packages/core/index.cjs` and
+`packages/genui/index.cjs` (56 lines each), and `changelog.ts`. A different count means a version site was added or
+missed: find out why before you go on.
 
 ```bash
 git diff --stat
-git show --stat --format= v$OLD^{commit}     # the last release: 17 files, no changelog.ts
-grep -c "$OLD" packages/core/index.cjs       # must be 0
+git show --stat --format= v$OLD^{commit}     # the last release: the same files, less any site added since
+grep -c "$OLD" packages/core/index.cjs packages/genui/index.cjs   # must be 0 for each
 grep -h '"version"' packages/desktop/package.json packages/dashboard/package.json   # both $NEW
 ```
 

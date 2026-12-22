@@ -2024,6 +2024,7 @@ __metadata:
     "@fontsource-variable/inter": "npm:5.3.0"
     "@huggingface/hub": "npm:^2.17.10"
     "@mlx-node/agent": "workspace:*"
+    "@mlx-node/genui": "workspace:*"
     "@mlx-node/image": "workspace:*"
     "@mlx-node/lm": "workspace:*"
     "@mlx-node/server": "workspace:*"
@@ -2072,6 +2073,7 @@ __metadata:
     "@1password/sdk": "npm:0.6.0"
     "@electron/packager": "npm:20.3.1"
     "@mlx-node/dashboard": "workspace:*"
+    "@mlx-node/genui": "workspace:*"
     "@mlx-node/lm": "workspace:*"
     "@mlx-node/server": "workspace:*"
     "@napi-rs/image": "npm:1.16.0"
@@ -2081,6 +2083,16 @@ __metadata:
     electron-updater: "npm:6.8.11"
     happy-dom: "npm:21.0.4"
     tldts: "npm:7.6.6"
+    vite-plus: "catalog:"
+  languageName: unknown
+  linkType: soft
+
+"@mlx-node/genui@workspace:*, @mlx-node/genui@workspace:packages/genui":
+  version: 0.0.0-use.local
+  resolution: "@mlx-node/genui@workspace:packages/genui"
+  dependencies:
+    "@napi-rs/cli": "npm:~3.11.0"
+    "@oxc-node/cli": "npm:^1.0.1"
     vite-plus: "catalog:"
   languageName: unknown
   linkType: soft

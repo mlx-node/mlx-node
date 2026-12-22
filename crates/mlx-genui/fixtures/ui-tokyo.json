@@ -1,0 +1,1872 @@
+{
+  "v": 1,
+  "name": "tokyo",
+  "about": "The 5.6 example streamed in 9-character chunks, two Slider inputs, then the Button",
+  "entry": 1,
+  "steps": [
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "Here is a",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " short pl",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "an for To",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "kyo. The ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "first two",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " days loo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "k clear.\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n```ui\n<S",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<S",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tate nigh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State nigh",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ts={3}/>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "nights": 3
+              },
+              "sent": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State nights={3}/>",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Card tit",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State nights={3}/>\n<Card tit",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "le=\"Tokyo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State nights={3}/>\n<Card title=",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", 3 days\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n  <Colu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1",
+              "tag": "Card",
+              "props": {
+                "title": "Tokyo, 3 days",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<State nights={3}/>\n<Card title=",
+              "roots": [
+                "1"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "mns>\n    ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/0",
+              "tag": "Columns",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "<Stat lab",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "el=\"High\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " value={1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "4} unit=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "°C\"/>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/0/0",
+              "tag": "Stat",
+              "props": {
+                "label": "High",
+                "value": 14,
+                "unit": "°C",
+                "tone": "neutral"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1/0",
+            "append": [
+              "1/0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Stat la",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bel=\"Rain",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\" value=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "10%\" tone",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "=\"info\"/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/0/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Rain",
+                "value": "10%",
+                "tone": "info"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1/0",
+            "append": [
+              "1/0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n  </Colu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "mns>\n  <T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "able colu",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "mns={[\"Da",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "y\", \"Sky\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ", {label:",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \"High\", ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "unit: \"°C",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"}]}>\n   ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/1",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Day",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Sky",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "High",
+                    "align": "start",
+                    "unit": "°C"
+                  }
+                ],
+                "sort": true
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Row cel",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ls={[\"Mon",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", \"Clear",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\", 14]}/>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/1",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Day",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Sky",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "High",
+                    "align": "end",
+                    "unit": "°C"
+                  }
+                ],
+                "sort": true
+              },
+              "kids": [
+                "1/1/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/1/0",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Mon",
+                  "Clear",
+                  14
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n    <Row",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " cells={[",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"Tue\", \"C",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "loudy\", 1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "2]}/>\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/1/1",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Tue",
+                  "Cloudy",
+                  12
+                ]
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1/1",
+            "append": [
+              "1/1/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/Table>\n ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " <Slider ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bind=\"nig",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "hts\" min=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{1} max={",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "7} label=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"Nights\"/",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n  <Text",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/2",
+              "tag": "Slider",
+              "props": {
+                "bind": "nights",
+                "label": "Nights",
+                "min": 1,
+                "max": 7,
+                "step": 1
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">About **",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/3",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "About **"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "{format(n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ights * 1",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "20, \"curr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ency\", \"U",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "SD\")}** f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "1/3",
+            "append": "$360.00** f"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "or the ho",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "1/3",
+            "append": "or the ho"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "tel.</Tex",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "1/3",
+            "append": "tel."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t>\n  <But",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ton tone=",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\"info\" se",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "nd={\"Book",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " \" + nigh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ts + \" ni",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ghts\"}>Bo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/4",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book 3 nights"
+              },
+              "text": "Bo"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "1",
+            "append": [
+              "1/4"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ok</Butto",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "1/4",
+            "append": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "n>\n</Card",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n```\n\nPa",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<State nights={3}/>\n<Card title=",
+              "roots": [
+                "1"
+              ],
+              "errors": [],
+              "reads": [
+                "nights"
+              ],
+              "key": "1:0:0c1403922a5ce1f6"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ck a ligh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t jacket ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "for the e",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "venings.\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 0,
+          "key": "1:0:0c1403922a5ce1f6",
+          "name": "nights",
+          "value": 4,
+          "client": "page-a",
+          "n": 1
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/3",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "About **$480.00** for the hotel."
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/4",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book 4 nights"
+              },
+              "text": "Book"
+            }
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "nights": 4
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 1
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "1:0:0c1403922a5ce1f6",
+            "values": {
+              "nights": 4
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    },
+    {
+      "call": "input",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 0,
+          "key": "1:0:0c1403922a5ce1f6",
+          "name": "nights",
+          "value": 5,
+          "client": "page-a",
+          "n": 2
+        }
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/3",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "About **$600.00** for the hotel."
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "1/4",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book 5 nights"
+              },
+              "text": "Book"
+            }
+          },
+          {
+            "op": "live",
+            "e": 1,
+            "f": 0,
+            "live": {
+              "values": {
+                "nights": 5
+              },
+              "sent": [],
+              "echo": {
+                "page-a": 2
+              }
+            }
+          }
+        ],
+        "store": [
+          {
+            "key": "1:0:0c1403922a5ce1f6",
+            "values": {
+              "nights": 5
+            },
+            "at": 1766300000000
+          }
+        ]
+      }
+    },
+    {
+      "call": "sent",
+      "args": [
+        {
+          "entry": 1,
+          "ordinal": 0,
+          "key": "1:0:0c1403922a5ce1f6",
+          "node": "1/4",
+          "kind": "send"
+        }
+      ],
+      "result": {
+        "result": {
+          "ops": [
+            {
+              "op": "live",
+              "e": 1,
+              "f": 0,
+              "live": {
+                "values": {
+                  "nights": 5
+                },
+                "sent": [
+                  "1/4"
+                ],
+                "echo": {
+                  "page-a": 2
+                }
+              }
+            }
+          ],
+          "store": [
+            {
+              "key": "1:0:0c1403922a5ce1f6",
+              "values": {
+                "nights": 5
+              },
+              "sent": [
+                "1/4"
+              ],
+              "at": 1766300000000
+            }
+          ]
+        },
+        "note": "Portato ui event 1\nThe person pressed \"Book\" in block 1 of your answer.\nThe values of that block now: {\"nights\": 5}",
+        "stale": false
+      }
+    }
+  ],
+  "snapshot": [
+    {
+      "e": 1,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<State nights={3}/>\n<Card title=",
+            "roots": [
+              "1"
+            ],
+            "errors": [],
+            "reads": [
+              "nights"
+            ],
+            "key": "1:0:0c1403922a5ce1f6"
+          },
+          "nodes": [
+            {
+              "id": "1",
+              "tag": "Card",
+              "props": {
+                "title": "Tokyo, 3 days",
+                "tone": "neutral"
+              },
+              "kids": [
+                "1/0",
+                "1/1",
+                "1/2",
+                "1/3",
+                "1/4"
+              ]
+            },
+            {
+              "id": "1/0",
+              "tag": "Columns",
+              "props": {},
+              "kids": [
+                "1/0/0",
+                "1/0/1"
+              ]
+            },
+            {
+              "id": "1/0/0",
+              "tag": "Stat",
+              "props": {
+                "label": "High",
+                "value": 14,
+                "unit": "°C",
+                "tone": "neutral"
+              }
+            },
+            {
+              "id": "1/0/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Rain",
+                "value": "10%",
+                "tone": "info"
+              }
+            },
+            {
+              "id": "1/1",
+              "tag": "Table",
+              "props": {
+                "columns": [
+                  {
+                    "label": "Day",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "Sky",
+                    "align": "start",
+                    "unit": null
+                  },
+                  {
+                    "label": "High",
+                    "align": "end",
+                    "unit": "°C"
+                  }
+                ],
+                "sort": true
+              },
+              "kids": [
+                "1/1/0",
+                "1/1/1"
+              ]
+            },
+            {
+              "id": "1/1/0",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Mon",
+                  "Clear",
+                  14
+                ]
+              }
+            },
+            {
+              "id": "1/1/1",
+              "tag": "Row",
+              "props": {
+                "cells": [
+                  "Tue",
+                  "Cloudy",
+                  12
+                ]
+              }
+            },
+            {
+              "id": "1/2",
+              "tag": "Slider",
+              "props": {
+                "bind": "nights",
+                "label": "Nights",
+                "min": 1,
+                "max": 7,
+                "step": 1
+              }
+            },
+            {
+              "id": "1/3",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "About **$600.00** for the hotel."
+            },
+            {
+              "id": "1/4",
+              "tag": "Button",
+              "props": {
+                "tone": "info",
+                "send": "Book 5 nights"
+              },
+              "text": "Book"
+            }
+          ],
+          "live": {
+            "values": {
+              "nights": 5
+            },
+            "sent": [
+              "1/4"
+            ],
+            "echo": {
+              "page-a": 2
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

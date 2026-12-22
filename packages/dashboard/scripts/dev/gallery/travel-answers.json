@@ -1,0 +1,2147 @@
+{
+  "t1": [
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0", "1", "2", "3"],
+        "errors": [],
+        "key": "1:0:t1"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Cover",
+          "props": {
+            "title": "京都一日 · 东山线",
+            "subtitle": "7:00 → 20:00 · 约 7 公里步行 + 2 段电车",
+            "tone": "info"
+          },
+          "kids": []
+        },
+        {
+          "id": "1",
+          "tag": "Route",
+          "props": {
+            "title": "伏见稻荷 → 清水寺 → 祇园 → 鸭川",
+            "stops": [
+              {
+                "id": "1/0",
+                "place": 0
+              },
+              {
+                "id": "1/1",
+                "place": 1
+              },
+              {
+                "id": "1/2",
+                "place": 2
+              },
+              {
+                "id": "1/3",
+                "place": 3
+              },
+              {
+                "id": "1/4",
+                "place": 4
+              },
+              {
+                "id": "1/5",
+                "place": 5
+              },
+              {
+                "id": "1/6",
+                "place": 6
+              },
+              {
+                "id": "1/7",
+                "place": 7
+              },
+              {
+                "id": "1/8",
+                "place": 7
+              }
+            ],
+            "height": 0.72,
+            "areas": [
+              {
+                "kind": "water",
+                "name": "鸭川",
+                "shape": [
+                  [0.44, 0.106],
+                  [0.45, 0.167],
+                  [0.46, 0.229],
+                  [0.47, 0.266],
+                  [0.44, 0.272],
+                  [0.43, 0.229],
+                  [0.42, 0.161],
+                  [0.41, 0.1]
+                ]
+              }
+            ],
+            "places": [
+              {
+                "name": "伏见稻荷大社 · 千本鸟居",
+                "x": 0.477,
+                "y": 0.62
+              },
+              {
+                "name": "清水寺",
+                "x": 0.625,
+                "y": 0.288
+              },
+              {
+                "name": "三年坂 · 二年坂",
+                "x": 0.54,
+                "y": 0.286
+              },
+              {
+                "name": "锦市场",
+                "x": 0.365,
+                "y": 0.151
+              },
+              {
+                "name": "八坂神社",
+                "x": 0.545,
+                "y": 0.133
+              },
+              {
+                "name": "祇园 · 花见小路 · 白川",
+                "x": 0.49,
+                "y": 0.217
+              },
+              {
+                "name": "高台寺",
+                "x": 0.58,
+                "y": 0.211
+              },
+              {
+                "name": "鸭川 · 先斗町",
+                "x": 0.45,
+                "y": 0.142
+              }
+            ]
+          },
+          "kids": ["1/0", "1/1", "1/2", "1/3", "1/4", "1/5", "1/6", "1/7", "1/8"]
+        },
+        {
+          "id": "1/0",
+          "tag": "Stop",
+          "props": {
+            "name": "伏见稻荷大社 · 千本鸟居",
+            "time": "07:00",
+            "by": "train",
+            "leg": "JR 奈良线 京都站起 5 分",
+            "tone": "neutral",
+            "find": "伏见稻荷大社 · 千本鸟居"
+          },
+          "kids": ["1/0/0"]
+        },
+        {
+          "id": "1/0/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "只爬到四辻看京都盆地就回头，全程 90 分钟。"
+        },
+        {
+          "id": "1/1",
+          "tag": "Stop",
+          "props": {
+            "name": "清水寺",
+            "time": "09:30",
+            "by": "train",
+            "leg": "京阪 稻荷→清水五条 10 分 + 上坡 20 分",
+            "tone": "neutral",
+            "find": "清水寺"
+          },
+          "kids": ["1/1/0"]
+        },
+        {
+          "id": "1/1/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "本堂、仁王门、音羽瀑布；顺路看三重塔。"
+        },
+        {
+          "id": "1/2",
+          "tag": "Stop",
+          "props": {
+            "name": "三年坂 · 二年坂",
+            "time": "11:00",
+            "by": "walk",
+            "leg": "下坡 10 分",
+            "tone": "neutral",
+            "find": "三年坂 · 二年坂"
+          },
+          "kids": ["1/2/0"]
+        },
+        {
+          "id": "1/2/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "石板路 + 坡道，穿好走的鞋；清水烧、七味粉都在这条街。"
+        },
+        {
+          "id": "1/3",
+          "tag": "Stop",
+          "props": {
+            "name": "锦市场",
+            "time": "12:15",
+            "by": "bus",
+            "leg": "京都巴士 17 / 206 约 15 分",
+            "tone": "neutral",
+            "find": "锦市场"
+          },
+          "kids": ["1/3/0"]
+        },
+        {
+          "id": "1/3/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "午餐就在这解决：玉子烧、豆乳甜甜圈、炸豆腐。"
+        },
+        {
+          "id": "1/4",
+          "tag": "Stop",
+          "props": {
+            "name": "八坂神社",
+            "time": "13:45",
+            "by": "walk",
+            "leg": "沿四条通 20 分",
+            "tone": "neutral",
+            "find": "八坂神社"
+          },
+          "kids": ["1/4/0"]
+        },
+        {
+          "id": "1/4/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "西楼门进，手水舍洗手，参道两边全是小店。"
+        },
+        {
+          "id": "1/5",
+          "tag": "Stop",
+          "props": {
+            "name": "祇园 · 花见小路 · 白川",
+            "time": "14:45",
+            "by": "walk",
+            "leg": "5 分",
+            "tone": "neutral",
+            "find": "祇园 · 花见小路 · 白川"
+          },
+          "kids": ["1/5/0"]
+        },
+        {
+          "id": "1/5/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "巽桥拍八坂塔；小班小巷别乱走进去。"
+        },
+        {
+          "id": "1/6",
+          "tag": "Stop",
+          "props": {
+            "name": "高台寺",
+            "time": "16:00",
+            "by": "walk",
+            "leg": "10 分",
+            "tone": "neutral",
+            "find": "高台寺"
+          },
+          "kids": ["1/6/0"]
+        },
+        {
+          "id": "1/6/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "北庭的苔庭院很静，人比清水寺少得多。"
+        },
+        {
+          "id": "1/7",
+          "tag": "Stop",
+          "props": {
+            "name": "鸭川 · 先斗町",
+            "time": "17:30",
+            "by": "walk",
+            "leg": "20 分",
+            "tone": "neutral",
+            "find": "鸭川 · 先斗町"
+          },
+          "kids": ["1/7/0"]
+        },
+        {
+          "id": "1/7/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "三条到四条的河岸散步，晚餐就在先斗町或木屋町。"
+        },
+        {
+          "id": "1/8",
+          "tag": "Stop",
+          "props": {
+            "name": "鸭川 · 先斗町",
+            "time": "19:30",
+            "by": "walk",
+            "leg": "地铁乌丸线 5 分到京都站",
+            "tone": "neutral",
+            "find": "鸭川 · 先斗町"
+          },
+          "kids": ["1/8/0"]
+        },
+        {
+          "id": "1/8/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "先斗町的灯笼巷子，晚上比白天好看。"
+        },
+        {
+          "id": "2",
+          "tag": "Details",
+          "props": {
+            "label": "全天时间表（含用餐与移动）",
+            "open": false
+          },
+          "kids": ["2/0"]
+        },
+        {
+          "id": "2/0",
+          "tag": "Timeline",
+          "props": {},
+          "kids": ["2/0/0", "2/0/1", "2/0/2", "2/0/3", "2/0/4", "2/0/5", "2/0/6", "2/0/7", "2/0/8"]
+        },
+        {
+          "id": "2/0/0",
+          "tag": "Event",
+          "props": {
+            "title": "伏见稻荷大社",
+            "time": "07:00–09:00",
+            "tone": "info"
+          },
+          "text": "6 点开山，7 点前几乎没人。走到四辻（约 40 分钟）就够，体力好再上稻荷山山顶。"
+        },
+        {
+          "id": "2/0/1",
+          "tag": "Event",
+          "props": {
+            "title": "移动：京阪 稻荷 → 清水五条",
+            "time": "09:00–09:30",
+            "tone": "neutral"
+          },
+          "text": "出站后一路上坡，慢慢走当热身。"
+        },
+        {
+          "id": "2/0/2",
+          "tag": "Event",
+          "props": {
+            "title": "清水寺",
+            "time": "09:30–11:00",
+            "tone": "info"
+          },
+          "text": "6 点开山门，8 点后旅行团到达。想要人少的机位，就把这一站挪到傍晚。"
+        },
+        {
+          "id": "2/0/3",
+          "tag": "Event",
+          "props": {
+            "title": "三年坂 · 二年坂",
+            "time": "11:00–12:15",
+            "tone": "neutral"
+          },
+          "text": "小吃当早午餐：豆乳冰淇淋、八桥、京苹果糖。"
+        },
+        {
+          "id": "2/0/4",
+          "tag": "Event",
+          "props": {
+            "title": "锦市场 午餐",
+            "time": "12:15–13:30",
+            "tone": "success"
+          },
+          "text": "多数店 17–18 点关门，别排到太晚。店里不许边走边吃，站在店门口吃完再走。"
+        },
+        {
+          "id": "2/0/5",
+          "tag": "Event",
+          "props": {
+            "title": "八坂神社 → 祇园",
+            "time": "13:45–15:45",
+            "tone": "neutral"
+          },
+          "text": "顺路可加 八坂庚申堂（绑彩色愿望球）和 圆山公园。"
+        },
+        {
+          "id": "2/0/6",
+          "tag": "Event",
+          "props": {
+            "title": "高台寺",
+            "time": "16:00–16:45",
+            "tone": "neutral"
+          },
+          "text": "17:00 关门，最后入场早半小时。"
+        },
+        {
+          "id": "2/0/7",
+          "tag": "Event",
+          "props": {
+            "title": "鸭川 → 先斗町 晚餐",
+            "time": "17:30–19:30",
+            "tone": "info"
+          },
+          "text": "10 月–3 月 鸭川纳凉床拆了；夏季（5–9 月）沿河全是床席，值得订位。"
+        },
+        {
+          "id": "2/0/8",
+          "tag": "Event",
+          "props": {
+            "title": "回京都站",
+            "time": "19:30–20:00",
+            "tone": "neutral"
+          },
+          "text": "地铁乌丸线 京都 → 四条 5 分，末班车约 24:00。"
+        },
+        {
+          "id": "3",
+          "tag": "Callout",
+          "props": {
+            "tone": "warning",
+            "title": "最容易踩的 3 个坑"
+          },
+          "text": "1）祇园一些小巷和私路挂着「禁止拍照」，违规罚款 ¥10,000，看到牌子就收手机。 2）锦市场 18 点后基本收摊，别留到最后一站。 3）京都巴士按人 ¥230 一人一次，一天坐 4 次以上买「地铁·巴士一日券」¥1,100 更划算。"
+        }
+      ]
+    }
+  ],
+  "t2": [
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0", "1", "2"],
+        "errors": [],
+        "key": "1:0:t2"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Cover",
+          "props": {
+            "title": "Lisbon in one afternoon",
+            "subtitle": "Six stops on foot from Rossio · ~3.7 km loop · 15:00 to 18:10",
+            "tone": "info"
+          },
+          "kids": []
+        },
+        {
+          "id": "1",
+          "tag": "Route",
+          "props": {
+            "title": "The loop",
+            "stops": [
+              {
+                "id": "1/0",
+                "place": 0
+              },
+              {
+                "id": "1/1",
+                "place": 1
+              },
+              {
+                "id": "1/2",
+                "place": 2
+              },
+              {
+                "id": "1/3",
+                "place": 3
+              },
+              {
+                "id": "1/4",
+                "place": 4
+              },
+              {
+                "id": "1/5",
+                "place": 5
+              },
+              {
+                "id": "1/6",
+                "place": 0
+              }
+            ],
+            "height": 0.72,
+            "places": [
+              {
+                "name": "Rossio",
+                "x": 0.218,
+                "y": 0.1
+              },
+              {
+                "name": "Igreja de São Domingos",
+                "x": 0.594,
+                "y": 0.387
+              },
+              {
+                "name": "Sé de Lisboa",
+                "x": 0.647,
+                "y": 0.455
+              },
+              {
+                "name": "Miradouro de Santa Luzia",
+                "x": 0.782,
+                "y": 0.279
+              },
+              {
+                "name": "Castelo de São Jorge",
+                "x": 0.592,
+                "y": 0.1
+              },
+              {
+                "name": "Praça do Comércio",
+                "x": 0.408,
+                "y": 0.62
+              }
+            ]
+          },
+          "kids": ["1/0", "1/1", "1/2", "1/3", "1/4", "1/5", "1/6"]
+        },
+        {
+          "id": "1/0",
+          "tag": "Stop",
+          "props": {
+            "name": "Rossio",
+            "time": "15:00",
+            "tone": "neutral",
+            "find": "Rossio"
+          },
+          "kids": ["1/0/0"]
+        },
+        {
+          "id": "1/0/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Meet under the arcades and look up before you walk away — the wave-pattern calçada pavement is the best free thing in the neighbourhood, and it is brightest in the last hour of light."
+        },
+        {
+          "id": "1/1",
+          "tag": "Stop",
+          "props": {
+            "name": "Igreja de São Domingos",
+            "by": "walk",
+            "leg": "7 min",
+            "tone": "neutral",
+            "find": "Igreja de São Domingos"
+          },
+          "kids": ["1/1/0"]
+        },
+        {
+          "id": "1/1/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The roof is black and was never rebuilt after the 1755 earthquake, on purpose. Step inside for the quiet; leave coins in the box, there is no ticket desk."
+        },
+        {
+          "id": "1/2",
+          "tag": "Stop",
+          "props": {
+            "name": "Sé de Lisboa",
+            "by": "walk",
+            "leg": "3 min",
+            "tone": "neutral",
+            "find": "Sé de Lisboa"
+          },
+          "kids": ["1/2/0"]
+        },
+        {
+          "id": "1/2/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The nave is a fortress and everyone queues for it; the small cloister on the side is nearly empty and costs almost nothing. Do both, in that order."
+        },
+        {
+          "id": "1/3",
+          "tag": "Stop",
+          "props": {
+            "name": "Miradouro de Santa Luzia",
+            "by": "walk",
+            "leg": "7 min · uphill",
+            "tone": "neutral",
+            "find": "Miradouro de Santa Luzia"
+          },
+          "kids": ["1/3/0"]
+        },
+        {
+          "id": "1/3/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Azulejo panels frame the river better than any postcard. Take the left-hand wall for shade, and order a coffee at the kiosk if your legs are complaining."
+        },
+        {
+          "id": "1/4",
+          "tag": "Stop",
+          "props": {
+            "name": "Castelo de São Jorge",
+            "by": "walk",
+            "leg": "11 min · steepest climb",
+            "tone": "neutral",
+            "find": "Castelo de São Jorge"
+          },
+          "kids": ["1/4/0"]
+        },
+        {
+          "id": "1/4/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Skip the exhibits and walk the wall circuit instead, clockwise. Arriving near closing time thins the crowd and gives you the long light over the Tagus."
+        },
+        {
+          "id": "1/5",
+          "tag": "Stop",
+          "props": {
+            "name": "Praça do Comércio",
+            "by": "walk",
+            "leg": "16 min · downhill",
+            "tone": "neutral",
+            "find": "Praça do Comércio"
+          },
+          "kids": ["1/5/0"]
+        },
+        {
+          "id": "1/5/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Walk the full width of the square with your back to the river. Eat two streets up on `Rua dos Caetanos` — the pastelarias under the arcades charge double for the same thing."
+        },
+        {
+          "id": "1/6",
+          "tag": "Stop",
+          "props": {
+            "name": "Rossio",
+            "by": "walk",
+            "leg": "9 min",
+            "tone": "neutral",
+            "find": "Rossio"
+          },
+          "kids": ["1/6/0"]
+        },
+        {
+          "id": "1/6/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The last ten minutes are the steepest of the walk, so save the gelado for the top."
+        },
+        {
+          "id": "2",
+          "tag": "Card",
+          "props": {
+            "title": "Good to know",
+            "tone": "neutral"
+          },
+          "kids": ["2/0", "2/1"]
+        },
+        {
+          "id": "2/0",
+          "tag": "Columns",
+          "props": {},
+          "kids": ["2/0/0", "2/0/1", "2/0/2", "2/0/3"]
+        },
+        {
+          "id": "2/0/0",
+          "tag": "Stat",
+          "props": {
+            "label": "Stops",
+            "value": 6,
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "2/0/1",
+          "tag": "Stat",
+          "props": {
+            "label": "On foot",
+            "value": "~55",
+            "unit": "min",
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "2/0/2",
+          "tag": "Stat",
+          "props": {
+            "label": "Distance",
+            "value": "3.7",
+            "unit": "km",
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "2/0/3",
+          "tag": "Stat",
+          "props": {
+            "label": "Total climb",
+            "value": "~90",
+            "unit": "m",
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "2/1",
+          "tag": "Callout",
+          "props": {
+            "tone": "warning",
+            "title": "Shoes"
+          },
+          "text": "The whole loop is smooth limestone cobbles, polished slippery by feet and rain. Flat soles are fine on the flat parts and a bad idea on the two climbs — the one to the castle and the last one back to Rossio."
+        }
+      ]
+    },
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0"],
+        "errors": [],
+        "key": "1:0:t2"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Choice",
+          "props": {
+            "prompt": "Want a rainy-day version?"
+          },
+          "kids": ["0/0", "0/1"]
+        },
+        {
+          "id": "0/0",
+          "tag": "Option",
+          "props": {
+            "detail": "Castle wall included",
+            "send": "Keep this loop as it is."
+          },
+          "text": "Keep it"
+        },
+        {
+          "id": "0/1",
+          "tag": "Option",
+          "props": {
+            "detail": "Swap the outdoor views for interiors",
+            "send": "Give me a rainy-day Lisbon afternoon on foot from Rossio, indoors."
+          },
+          "text": "Rainy day"
+        }
+      ]
+    }
+  ],
+  "t3": [
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0", "1", "2", "3", "4", "5"],
+        "errors": [],
+        "key": "1:0:t3"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Cover",
+          "props": {
+            "title": "Zurich → Oslo",
+            "subtitle": "Fri 5 – Sun 7 March 2027 · 2 nights in Oslo",
+            "tone": "info"
+          },
+          "kids": []
+        },
+        {
+          "id": "1",
+          "tag": "Card",
+          "props": {
+            "title": "The trip",
+            "tone": "neutral"
+          },
+          "kids": ["1/0", "1/1"]
+        },
+        {
+          "id": "1/0",
+          "tag": "Columns",
+          "props": {},
+          "kids": ["1/0/0", "1/0/1", "1/0/2"]
+        },
+        {
+          "id": "1/0/0",
+          "tag": "Stat",
+          "props": {
+            "label": "Nights",
+            "value": 2,
+            "unit": "nights",
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "1/0/1",
+          "tag": "Stat",
+          "props": {
+            "label": "Bookings",
+            "value": 3,
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "1/0/2",
+          "tag": "Stat",
+          "props": {
+            "label": "Changes on the way home",
+            "value": 2,
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "1/1",
+          "tag": "KeyValue",
+          "props": {},
+          "kids": ["1/1/0", "1/1/1", "1/1/2"]
+        },
+        {
+          "id": "1/1/0",
+          "tag": "Item",
+          "props": {
+            "label": "Out"
+          },
+          "text": "Flight Zurich → Oslo, 5 March"
+        },
+        {
+          "id": "1/1/1",
+          "tag": "Item",
+          "props": {
+            "label": "Stay"
+          },
+          "text": "Hotel Nord, 2 nights"
+        },
+        {
+          "id": "1/1/2",
+          "tag": "Item",
+          "props": {
+            "label": "Home"
+          },
+          "text": "Rail via Copenhagen and Hamburg"
+        },
+        {
+          "id": "2",
+          "tag": "Card",
+          "props": {
+            "title": "Bookings",
+            "tone": "neutral"
+          },
+          "kids": ["2/0", "2/1", "2/2"]
+        },
+        {
+          "id": "2/0",
+          "tag": "Ticket",
+          "props": {
+            "kind": "flight",
+            "title": "Zurich → Oslo",
+            "code": "ZRH8842",
+            "time": "Fri 5 Mar 2027"
+          },
+          "kids": ["2/0/0", "2/0/1", "2/0/2"]
+        },
+        {
+          "id": "2/0/0",
+          "tag": "Item",
+          "props": {
+            "label": "From"
+          },
+          "text": "Zurich (ZRH)"
+        },
+        {
+          "id": "2/0/1",
+          "tag": "Item",
+          "props": {
+            "label": "To"
+          },
+          "text": "Oslo (OSL)"
+        },
+        {
+          "id": "2/0/2",
+          "tag": "Item",
+          "props": {
+            "label": "Time"
+          },
+          "text": "Not given yet"
+        },
+        {
+          "id": "2/1",
+          "tag": "Ticket",
+          "props": {
+            "kind": "hotel",
+            "title": "Hotel Nord",
+            "code": "N-1209",
+            "time": "5 – 7 Mar 2027"
+          },
+          "kids": ["2/1/0", "2/1/1", "2/1/2"]
+        },
+        {
+          "id": "2/1/0",
+          "tag": "Item",
+          "props": {
+            "label": "Check-in"
+          },
+          "text": "Fri 5 March"
+        },
+        {
+          "id": "2/1/1",
+          "tag": "Item",
+          "props": {
+            "label": "Check-out"
+          },
+          "text": "Sun 7 March"
+        },
+        {
+          "id": "2/1/2",
+          "tag": "Item",
+          "props": {
+            "label": "Nights"
+          },
+          "text": "2"
+        },
+        {
+          "id": "2/2",
+          "tag": "Ticket",
+          "props": {
+            "kind": "train",
+            "title": "Oslo → Copenhagen → Hamburg → Zurich",
+            "time": "from Sun 7 Mar 2027"
+          },
+          "kids": ["2/2/0", "2/2/1"]
+        },
+        {
+          "id": "2/2/0",
+          "tag": "Item",
+          "props": {
+            "label": "Code"
+          },
+          "text": "Not given yet"
+        },
+        {
+          "id": "2/2/1",
+          "tag": "Item",
+          "props": {
+            "label": "Rough ride time"
+          },
+          "text": "~19 h, not counting changes"
+        },
+        {
+          "id": "3",
+          "tag": "Card",
+          "props": {
+            "title": "The way home",
+            "tone": "warning"
+          },
+          "kids": ["3/0", "3/1"]
+        },
+        {
+          "id": "3/0",
+          "tag": "Route",
+          "props": {
+            "title": "Return by rail",
+            "stops": [
+              {
+                "id": "3/0/0",
+                "place": 0
+              },
+              {
+                "id": "3/0/1",
+                "place": 1
+              },
+              {
+                "id": "3/0/2",
+                "place": 2
+              },
+              {
+                "id": "3/0/3",
+                "place": 3
+              }
+            ],
+            "height": 0.72,
+            "places": [
+              {
+                "name": "Oslo S",
+                "x": 0.505,
+                "y": 0.1
+              },
+              {
+                "name": "Copenhagen H",
+                "x": 0.549,
+                "y": 0.276
+              },
+              {
+                "name": "Hamburg Hbf",
+                "x": 0.486,
+                "y": 0.364
+              },
+              {
+                "name": "Zurich HB",
+                "x": 0.451,
+                "y": 0.62
+              }
+            ]
+          },
+          "kids": ["3/0/0", "3/0/1", "3/0/2", "3/0/3"]
+        },
+        {
+          "id": "3/0/0",
+          "tag": "Stop",
+          "props": {
+            "name": "Oslo S",
+            "time": "Sun 7 Mar",
+            "tone": "neutral",
+            "find": "Oslo S"
+          },
+          "kids": ["3/0/0/0"]
+        },
+        {
+          "id": "3/0/0/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Depart Oslo."
+        },
+        {
+          "id": "3/0/1",
+          "tag": "Stop",
+          "props": {
+            "name": "Copenhagen H",
+            "by": "train",
+            "leg": "long leg",
+            "tone": "neutral",
+            "find": "Copenhagen H"
+          },
+          "kids": ["3/0/1/0"]
+        },
+        {
+          "id": "3/0/1/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Change."
+        },
+        {
+          "id": "3/0/2",
+          "tag": "Stop",
+          "props": {
+            "name": "Hamburg Hbf",
+            "by": "train",
+            "leg": "long leg",
+            "tone": "neutral",
+            "find": "Hamburg Hbf"
+          },
+          "kids": ["3/0/2/0"]
+        },
+        {
+          "id": "3/0/2/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Change — or stop here for a night."
+        },
+        {
+          "id": "3/0/3",
+          "tag": "Stop",
+          "props": {
+            "name": "Zurich HB",
+            "by": "train",
+            "leg": "long leg",
+            "tone": "neutral",
+            "find": "Zurich HB"
+          },
+          "kids": ["3/0/3/0"]
+        },
+        {
+          "id": "3/0/3/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Home."
+        },
+        {
+          "id": "3/1",
+          "tag": "Callout",
+          "props": {
+            "tone": "warning",
+            "title": "This is a very long day"
+          },
+          "text": "Three trains in one day leaves little slack. An overnight in Copenhagen or Hamburg is the safer plan."
+        },
+        {
+          "id": "4",
+          "tag": "Callout",
+          "props": {
+            "tone": "info",
+            "title": "What I still need"
+          },
+          "text": "Flight departure and arrival times, train times and booking code, and whether you leave Oslo on 7 March."
+        },
+        {
+          "id": "5",
+          "tag": "Choice",
+          "props": {
+            "prompt": "How should I shape the way home?"
+          },
+          "kids": ["5/0", "5/1", "5/2"]
+        },
+        {
+          "id": "5/0",
+          "tag": "Option",
+          "props": {
+            "detail": "Oslo → Zurich, same day",
+            "send": "Keep the return in one long day, 7 March."
+          },
+          "text": "One day"
+        },
+        {
+          "id": "5/1",
+          "tag": "Option",
+          "props": {
+            "detail": "Copenhagen or Hamburg",
+            "send": "Add an overnight stop on the way home — help me pick where."
+          },
+          "text": "Split it"
+        },
+        {
+          "id": "5/2",
+          "tag": "Option",
+          "props": {
+            "detail": "Times, changes, price",
+            "send": "Show me train options from Oslo to Zurich around 7 March 2027."
+          },
+          "text": "Show trains"
+        }
+      ]
+    }
+  ],
+  "t4": [
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0"],
+        "errors": [],
+        "key": "1:0:t4"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Card",
+          "props": {
+            "title": "Louvre → Eiffel Tower, along the Seine",
+            "subtitle": "Right-bank quays, no bridge crossings needed",
+            "tone": "info"
+          },
+          "kids": ["0/0"]
+        },
+        {
+          "id": "0/0",
+          "tag": "Columns",
+          "props": {},
+          "kids": ["0/0/0", "0/0/1", "0/0/2"]
+        },
+        {
+          "id": "0/0/0",
+          "tag": "Stat",
+          "props": {
+            "label": "Distance",
+            "value": 5,
+            "unit": "km",
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "0/0/1",
+          "tag": "Stat",
+          "props": {
+            "label": "Non-stop walk",
+            "value": 65,
+            "unit": "min",
+            "tone": "neutral"
+          }
+        },
+        {
+          "id": "0/0/2",
+          "tag": "Stat",
+          "props": {
+            "label": "Plan for",
+            "value": 3,
+            "unit": "hours",
+            "tone": "neutral"
+          }
+        }
+      ]
+    },
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0"],
+        "errors": [],
+        "key": "1:0:t4"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Route",
+          "props": {
+            "title": "The riverside walk",
+            "stops": [
+              {
+                "id": "0/0",
+                "place": 0
+              },
+              {
+                "id": "0/1",
+                "place": 1
+              },
+              {
+                "id": "0/2",
+                "place": 2
+              },
+              {
+                "id": "0/3",
+                "place": 3
+              },
+              {
+                "id": "0/4",
+                "place": 4
+              },
+              {
+                "id": "0/5",
+                "place": 5
+              },
+              {
+                "id": "0/6",
+                "place": 6
+              },
+              {
+                "id": "0/7",
+                "place": 7
+              },
+              {
+                "id": "0/8",
+                "place": 8
+              },
+              {
+                "id": "0/9",
+                "place": 9
+              }
+            ],
+            "height": 0.42,
+            "places": [
+              {
+                "name": "Louvre",
+                "x": 0.827,
+                "y": 0.212
+              },
+              {
+                "name": "Pont des Arts",
+                "x": 0.822,
+                "y": 0.297
+              },
+              {
+                "name": "Pont Neuf",
+                "x": 0.906,
+                "y": 0.286
+              },
+              {
+                "name": "Quai Voltaire",
+                "x": 0.743,
+                "y": 0.329
+              },
+              {
+                "name": "Pont Royal",
+                "x": 0.658,
+                "y": 0.324
+              },
+              {
+                "name": "Musée d'Orsay",
+                "x": 0.646,
+                "y": 0.239
+              },
+              {
+                "name": "Pont de la Concorde",
+                "x": 0.562,
+                "y": 0.229
+              },
+              {
+                "name": "Petit Palais & Grand Palais",
+                "x": 0.44,
+                "y": 0.103
+              },
+              {
+                "name": "Pont de l'Alma",
+                "x": 0.203,
+                "y": 0.143
+              },
+              {
+                "name": "Eiffel Tower",
+                "x": 0.12,
+                "y": 0.289
+              }
+            ]
+          },
+          "kids": ["0/0", "0/1", "0/2", "0/3", "0/4", "0/5", "0/6", "0/7", "0/8", "0/9"]
+        },
+        {
+          "id": "0/0",
+          "tag": "Stop",
+          "props": {
+            "name": "Louvre",
+            "tone": "neutral",
+            "find": "Louvre"
+          },
+          "kids": ["0/0/0"]
+        },
+        {
+          "id": "0/0/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Start at the Pyramid, then walk the Louvre's riverside colonnade south to the water."
+        },
+        {
+          "id": "0/1",
+          "tag": "Stop",
+          "props": {
+            "name": "Pont des Arts",
+            "by": "walk",
+            "leg": "4 min",
+            "tone": "neutral",
+            "find": "Pont des Arts"
+          },
+          "kids": ["0/1/0"]
+        },
+        {
+          "id": "0/1/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Pedestrian bridge to the Île de la Cité — the old padlock bridge, now clear glass panels."
+        },
+        {
+          "id": "0/2",
+          "tag": "Stop",
+          "props": {
+            "name": "Pont Neuf",
+            "by": "walk",
+            "leg": "6 min",
+            "tone": "neutral",
+            "find": "Pont Neuf"
+          },
+          "kids": ["0/2/0"]
+        },
+        {
+          "id": "0/2/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Paris' oldest bridge. Below it, the pointed tip of the Île de la Cité where the two river arms meet."
+        },
+        {
+          "id": "0/3",
+          "tag": "Stop",
+          "props": {
+            "name": "Quai Voltaire",
+            "by": "walk",
+            "leg": "8 min",
+            "tone": "neutral",
+            "find": "Quai Voltaire"
+          },
+          "kids": ["0/3/0"]
+        },
+        {
+          "id": "0/3/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Antiquarian bookshops and the Hôtel Lambert. Benches along the parapet."
+        },
+        {
+          "id": "0/4",
+          "tag": "Stop",
+          "props": {
+            "name": "Pont Royal",
+            "by": "walk",
+            "leg": "5 min",
+            "tone": "neutral",
+            "find": "Pont Royal"
+          },
+          "kids": ["0/4/0"]
+        },
+        {
+          "id": "0/4/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Cross it in your head — you stay on the same bank and keep going downstream."
+        },
+        {
+          "id": "0/5",
+          "tag": "Stop",
+          "props": {
+            "name": "Musée d'Orsay",
+            "by": "walk",
+            "leg": "8 min",
+            "tone": "neutral",
+            "find": "Musée d'Orsay"
+          },
+          "kids": ["0/5/0"]
+        },
+        {
+          "id": "0/5/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The old Gare d'Orsay, a short step up from the quay. Worth 20 minutes if you book ahead."
+        },
+        {
+          "id": "0/6",
+          "tag": "Stop",
+          "props": {
+            "name": "Pont de la Concorde",
+            "by": "walk",
+            "leg": "9 min",
+            "tone": "neutral",
+            "find": "Pont de la Concorde"
+          },
+          "kids": ["0/6/0"]
+        },
+        {
+          "id": "0/6/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The Luxor obelisk and the wide crossing; the Place de la Concorde is a 5-minute detour north."
+        },
+        {
+          "id": "0/7",
+          "tag": "Stop",
+          "props": {
+            "name": "Petit Palais & Grand Palais",
+            "by": "walk",
+            "leg": "10 min",
+            "tone": "neutral",
+            "find": "Petit Palais & Grand Palais"
+          },
+          "kids": ["0/7/0"]
+        },
+        {
+          "id": "0/7/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The river bends away here, so you walk a block inland between the two palaces."
+        },
+        {
+          "id": "0/8",
+          "tag": "Stop",
+          "props": {
+            "name": "Pont de l'Alma",
+            "by": "walk",
+            "leg": "12 min",
+            "tone": "neutral",
+            "find": "Pont de l'Alma"
+          },
+          "kids": ["0/8/0"]
+        },
+        {
+          "id": "0/8/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Cross here to the Tower's side. The best photo of the lit Tower is from mid-bridge."
+        },
+        {
+          "id": "0/9",
+          "tag": "Stop",
+          "props": {
+            "name": "Eiffel Tower",
+            "by": "walk",
+            "leg": "8 min",
+            "tone": "neutral",
+            "find": "Eiffel Tower"
+          },
+          "kids": ["0/9/0"]
+        },
+        {
+          "id": "0/9/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Enter by the south esplanade ( Champ de Mars side) or the Avenue Gustave Eiffel gate."
+        }
+      ]
+    },
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0"],
+        "errors": [],
+        "key": "1:0:t4"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Choice",
+          "props": {
+            "prompt": "Want a version of this walk?"
+          },
+          "kids": ["0/0", "0/1", "0/2"]
+        },
+        {
+          "id": "0/0",
+          "tag": "Option",
+          "props": {
+            "detail": "Parks instead of quays, same finish",
+            "send": "Show me the greener version through the Tuileries gardens and Champ de Mars."
+          },
+          "text": "Greener"
+        },
+        {
+          "id": "0/1",
+          "tag": "Option",
+          "props": {
+            "detail": "Skip the sightseeing detours",
+            "send": "Show me the shortest direct route to the Eiffel Tower."
+          },
+          "text": "Shortest"
+        },
+        {
+          "id": "0/2",
+          "tag": "Option",
+          "props": {
+            "detail": "With timings for the light show",
+            "send": "Plan this walk for the evening, ending at sunset."
+          },
+          "text": "Evening"
+        }
+      ]
+    }
+  ],
+  "t5": [
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0"],
+        "errors": [],
+        "key": "1:0:t5"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Route",
+          "props": {
+            "title": "Vienna old town loop",
+            "stops": [
+              {
+                "id": "0/0",
+                "place": 0
+              },
+              {
+                "id": "0/1",
+                "place": 1
+              },
+              {
+                "id": "0/2",
+                "place": 2
+              },
+              {
+                "id": "0/3",
+                "place": 3
+              },
+              {
+                "id": "0/4",
+                "place": 4
+              },
+              {
+                "id": "0/5",
+                "place": 5
+              },
+              {
+                "id": "0/6",
+                "place": 0
+              }
+            ],
+            "height": 0.72,
+            "areas": [
+              {
+                "kind": "park",
+                "name": "Burggarten",
+                "shape": [
+                  [0.531, 0.368],
+                  [0.658, 0.314],
+                  [0.709, 0.467],
+                  [0.566, 0.521]
+                ]
+              }
+            ],
+            "places": [
+              {
+                "name": "Stephansdom",
+                "x": 0.836,
+                "y": 0.161
+              },
+              {
+                "name": "Graben & Kohlmarkt",
+                "x": 0.607,
+                "y": 0.161
+              },
+              {
+                "name": "Hofburg, Michaelerplatz",
+                "x": 0.531,
+                "y": 0.1
+              },
+              {
+                "name": "Heldenplatz & Neue Burg",
+                "x": 0.352,
+                "y": 0.559
+              },
+              {
+                "name": "Rathaus",
+                "x": 0.164,
+                "y": 0.452
+              },
+              {
+                "name": "Staatsoper & Kärntner Ring",
+                "x": 0.658,
+                "y": 0.62
+              }
+            ]
+          },
+          "kids": ["0/0", "0/1", "0/2", "0/3", "0/4", "0/5", "0/6"]
+        },
+        {
+          "id": "0/0",
+          "tag": "Stop",
+          "props": {
+            "name": "Stephansdom",
+            "tone": "neutral",
+            "find": "Stephansdom"
+          },
+          "kids": ["0/0/0"]
+        },
+        {
+          "id": "0/0/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Start at the south tower; walk around to see the tiled roof."
+        },
+        {
+          "id": "0/1",
+          "tag": "Stop",
+          "props": {
+            "name": "Graben & Kohlmarkt",
+            "by": "walk",
+            "leg": "7 min",
+            "tone": "neutral",
+            "find": "Graben & Kohlmarkt"
+          },
+          "kids": ["0/1/0"]
+        },
+        {
+          "id": "0/1/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Plague column, then the two shopping streets side by side."
+        },
+        {
+          "id": "0/2",
+          "tag": "Stop",
+          "props": {
+            "name": "Hofburg, Michaelerplatz",
+            "by": "walk",
+            "leg": "6 min",
+            "tone": "neutral",
+            "find": "Hofburg, Michaelerplatz"
+          },
+          "kids": ["0/2/0"]
+        },
+        {
+          "id": "0/2/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The square in front of the palace; the courtyard is open to visitors."
+        },
+        {
+          "id": "0/3",
+          "tag": "Stop",
+          "props": {
+            "name": "Heldenplatz & Neue Burg",
+            "by": "walk",
+            "leg": "10 min",
+            "tone": "neutral",
+            "find": "Heldenplatz & Neue Burg"
+          },
+          "kids": ["0/3/0"]
+        },
+        {
+          "id": "0/3/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Round the north wing, then the wide square with the view over the Ring."
+        },
+        {
+          "id": "0/4",
+          "tag": "Stop",
+          "props": {
+            "name": "Rathaus",
+            "by": "walk",
+            "leg": "6 min",
+            "tone": "neutral",
+            "find": "Rathaus"
+          },
+          "kids": ["0/4/0"]
+        },
+        {
+          "id": "0/4/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Neo-Gothic town hall, finished in 1883; the park opposite is small and quiet."
+        },
+        {
+          "id": "0/5",
+          "tag": "Stop",
+          "props": {
+            "name": "Staatsoper & Kärntner Ring",
+            "by": "walk",
+            "leg": "13 min",
+            "tone": "neutral",
+            "find": "Staatsoper & Kärntner Ring"
+          },
+          "kids": ["0/5/0"]
+        },
+        {
+          "id": "0/5/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Coffee break on the Ring; Karlsplatz is here if you want the U-Bahn."
+        },
+        {
+          "id": "0/6",
+          "tag": "Stop",
+          "props": {
+            "name": "Stephansdom",
+            "by": "walk",
+            "leg": "10 min",
+            "tone": "neutral",
+            "find": "Stephansdom"
+          },
+          "kids": ["0/6/0"]
+        },
+        {
+          "id": "0/6/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Back along Kärntner Strasse — the loop closes here."
+        }
+      ]
+    }
+  ],
+  "t6": [
+    {
+      "meta": {
+        "kind": "inline",
+        "status": "settled",
+        "head": "<Card/>",
+        "roots": ["0", "1"],
+        "errors": [],
+        "key": "1:0:t6"
+      },
+      "nodes": [
+        {
+          "id": "0",
+          "tag": "Cover",
+          "props": {
+            "title": "Central Park, south to the Met",
+            "subtitle": "Columbus Circle to Metropolitan Museum · about 2.2 miles",
+            "tone": "info"
+          },
+          "kids": []
+        },
+        {
+          "id": "1",
+          "tag": "Route",
+          "props": {
+            "title": "The walk",
+            "stops": [
+              {
+                "id": "1/0",
+                "place": 0
+              },
+              {
+                "id": "1/1",
+                "place": 1
+              },
+              {
+                "id": "1/2",
+                "place": 2
+              },
+              {
+                "id": "1/3",
+                "place": 3
+              },
+              {
+                "id": "1/4",
+                "place": 4
+              },
+              {
+                "id": "1/5",
+                "place": 5
+              },
+              {
+                "id": "1/6",
+                "place": 6
+              },
+              {
+                "id": "1/7",
+                "place": 7
+              },
+              {
+                "id": "1/8",
+                "place": 8
+              }
+            ],
+            "height": 0.72,
+            "areas": [
+              {
+                "kind": "park",
+                "name": "Central Park",
+                "shape": [
+                  [0.306, 0.561],
+                  [0.453, 0.62],
+                  [0.77, -0.079],
+                  [0.65, -0.142]
+                ]
+              },
+              {
+                "kind": "water",
+                "name": "The Lake",
+                "shape": [
+                  [0.551, 0.485],
+                  [0.554, 0.455],
+                  [0.573, 0.432],
+                  [0.595, 0.447],
+                  [0.592, 0.489],
+                  [0.57, 0.502]
+                ]
+              },
+              {
+                "kind": "water",
+                "name": "Onassis Reservoir",
+                "shape": [
+                  [0.423, 0.312],
+                  [0.535, 0.32],
+                  [0.551, 0.206],
+                  [0.439, 0.193]
+                ]
+              }
+            ],
+            "places": [
+              {
+                "name": "Columbus Circle",
+                "x": 0.3,
+                "y": 0.542
+              },
+              {
+                "name": "Army Plaza and the William T. Davis Fountain",
+                "x": 0.434,
+                "y": 0.609
+              },
+              {
+                "name": "Bethesda Terrace and Fountain",
+                "x": 0.415,
+                "y": 0.426
+              },
+              {
+                "name": "The Mall and Literary Walk",
+                "x": 0.479,
+                "y": 0.37
+              },
+              {
+                "name": "Bow Bridge",
+                "x": 0.563,
+                "y": 0.383
+              },
+              {
+                "name": "The Lake and Loeb Boathouse",
+                "x": 0.571,
+                "y": 0.468
+              },
+              {
+                "name": "Onassis Reservoir",
+                "x": 0.493,
+                "y": 0.286
+              },
+              {
+                "name": "86th Street Transverse",
+                "x": 0.586,
+                "y": 0.202
+              },
+              {
+                "name": "The Metropolitan Museum of Art",
+                "x": 0.599,
+                "y": 0.303
+              }
+            ]
+          },
+          "kids": ["1/0", "1/1", "1/2", "1/3", "1/4", "1/5", "1/6", "1/7", "1/8"]
+        },
+        {
+          "id": "1/0",
+          "tag": "Stop",
+          "props": {
+            "name": "Columbus Circle",
+            "time": "09:00",
+            "tone": "neutral",
+            "find": "Columbus Circle"
+          },
+          "kids": ["1/0/0"]
+        },
+        {
+          "id": "1/0/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Start at the circle, then cut east under 59th Street. The southwest corner of the park is your gate."
+        },
+        {
+          "id": "1/1",
+          "tag": "Stop",
+          "props": {
+            "name": "Army Plaza and the William T. Davis Fountain",
+            "by": "walk",
+            "leg": "10 min",
+            "tone": "neutral",
+            "find": "Army Plaza and the William T. Davis Fountain"
+          },
+          "kids": ["1/1/0"]
+        },
+        {
+          "id": "1/1/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "A good first look: the plaza fountain, and the arch of the Plaza Hotel opposite."
+        },
+        {
+          "id": "1/2",
+          "tag": "Stop",
+          "props": {
+            "name": "Bethesda Terrace and Fountain",
+            "by": "walk",
+            "leg": "15 min",
+            "tone": "neutral",
+            "find": "Bethesda Terrace and Fountain"
+          },
+          "kids": ["1/2/0"]
+        },
+        {
+          "id": "1/2/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The terrace stairway is the classic photo. Sit a minute on the edge before going on."
+        },
+        {
+          "id": "1/3",
+          "tag": "Stop",
+          "props": {
+            "name": "The Mall and Literary Walk",
+            "by": "walk",
+            "leg": "3 min",
+            "tone": "neutral",
+            "find": "The Mall and Literary Walk"
+          },
+          "kids": ["1/3/0"]
+        },
+        {
+          "id": "1/3/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Elm trees and American elms in a long straight line, with the Statue of Freedom above the trees."
+        },
+        {
+          "id": "1/4",
+          "tag": "Stop",
+          "props": {
+            "name": "Bow Bridge",
+            "by": "walk",
+            "leg": "4 min",
+            "tone": "neutral",
+            "find": "Bow Bridge"
+          },
+          "kids": ["1/4/0"]
+        },
+        {
+          "id": "1/4/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The most photographed bridge in the park, looking back at the skyscrapers."
+        },
+        {
+          "id": "1/5",
+          "tag": "Stop",
+          "props": {
+            "name": "The Lake and Loeb Boathouse",
+            "by": "walk",
+            "leg": "6 min",
+            "tone": "neutral",
+            "find": "The Lake and Loeb Boathouse"
+          },
+          "kids": ["1/5/0"]
+        },
+        {
+          "id": "1/5/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Rowboats when the weather is kind. The north end of the lake feeds the channel to the reservoir."
+        },
+        {
+          "id": "1/6",
+          "tag": "Stop",
+          "props": {
+            "name": "Onassis Reservoir",
+            "by": "walk",
+            "leg": "10 min",
+            "tone": "neutral",
+            "find": "Onassis Reservoir"
+          },
+          "kids": ["1/6/0"]
+        },
+        {
+          "id": "1/6/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "The big lake: a 1.58 mile track around it, with the whole skyline on one side."
+        },
+        {
+          "id": "1/7",
+          "tag": "Stop",
+          "props": {
+            "name": "86th Street Transverse",
+            "by": "walk",
+            "leg": "10 min",
+            "tone": "neutral",
+            "find": "86th Street Transverse"
+          },
+          "kids": ["1/7/0"]
+        },
+        {
+          "id": "1/7/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Cross to 5th Avenue here, and the park turns to museum row."
+        },
+        {
+          "id": "1/8",
+          "tag": "Stop",
+          "props": {
+            "name": "The Metropolitan Museum of Art",
+            "by": "walk",
+            "leg": "6 min",
+            "tone": "neutral",
+            "find": "The Metropolitan Museum of Art"
+          },
+          "kids": ["1/8/0"]
+        },
+        {
+          "id": "1/8/0",
+          "tag": "Text",
+          "props": {
+            "muted": false
+          },
+          "text": "Enter at the 81st Street steps. Tickets are timed, so book ahead if you plan to go in."
+        }
+      ]
+    }
+  ]
+}

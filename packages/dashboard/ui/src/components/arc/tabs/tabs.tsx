@@ -3,7 +3,7 @@ import * as TabsPrimitive from "@radix-ui/react-tabs";
 import { createContext, useCallback, useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, RefObject } from "react";
 import { ChevronLeft as NavArrowLeft, ChevronRight as NavArrowRight } from "lucide-react";
-import { AnimatePresence, LayoutGroup, animate, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, LayoutGroup, animate, motion, motionValue, useReducedMotion } from "motion/react";
 import type { AnimationPlaybackControls, Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
 import styles from "./tabs.module.css";
@@ -11,6 +11,9 @@ import styles from "./tabs.module.css";
 type RootProps = ComponentPropsWithoutRef<typeof TabsPrimitive.Root>;
 /** `direction` is +1 when the new tab sits after the old one; `panelHeightRef` holds the visible panel height so the next panel can morph from it; `leavingRectRef` pins the outgoing panel where it was on screen. */
 const TabsContext = createContext<{ active: string; layoutId: string; direction: number; panelHeightRef: RefObject<number | null>; leavingRectRef: RefObject<DOMRect | null> }>({ active: "", layoutId: "tabs", direction: 1, panelHeightRef: { current: null }, leavingRectRef: { current: null } });
+
+/** The page keeps its scroll position while a panel is measured: with less content the browser would cut it. */
+function holdHeight(node: HTMLElement) { node.style.minHeight = `${Math.ceil(node.getBoundingClientRect().height)}px`; return () => { node.style.minHeight = ""; }; }
 
 export function Tabs({ value, defaultValue, onValueChange, className, ...props }: RootProps) {
   const [internal, setInternal] = useState(defaultValue ?? "");
@@ -22,6 +25,7 @@ export function Tabs({ value, defaultValue, onValueChange, className, ...props }
   const leavingRectRef = useRef<DOMRect | null>(null);
   function handleChange(next: string) {
     const frame = root.current;
+    if (frame) requestAnimationFrame(holdHeight(frame));
     leavingRectRef.current = frame?.querySelector(':scope > [role="tabpanel"][data-state="active"]')?.getBoundingClientRect() ?? null;
     const order = frame ? Array.from(frame.querySelectorAll<HTMLElement>('[role="tab"][data-value]')).filter(tab => tab.closest(`.${styles.root}`) === frame).map(tab => tab.dataset.value) : [];
     const from = order.indexOf(active), to = order.indexOf(next);
@@ -117,17 +121,33 @@ export function TabsContent({ className, value, forceMount, children, ...props }
     if (!selected) { const before = leavingRectRef.current; const now = node.getBoundingClientRect(); if (before) node.style.translate = `${before.left - now.left}px ${before.top - now.top}px`; node.inert = true; return; }
     node.style.translate = ""; node.inert = false;
     const from = panelHeightRef.current;
-    const to = node.offsetHeight;
+    let to = node.offsetHeight;
+    const height = motionValue(from ?? to);
     let controls: AnimationPlaybackControls | undefined;
-    const release = () => { node.style.height = ""; node.style.overflow = ""; };
-    if (from !== null && Math.abs(from - to) > 1 && !reduced) {
-      if (to > from) node.style.overflow = "clip";
-      controls = animate(node, { height: [from, to] }, { ...motionTokens.spring.smooth, onComplete: release });
-    }
+    const release = () => { controls = undefined; node.style.height = ""; node.style.overflow = ""; };
+    const glide = () => {
+      node.style.height = `${height.get()}px`;
+      node.style.overflow = to > height.get() ? "clip" : "";
+      controls = animate(height, to, { ...motionTokens.spring.smooth, onUpdate: value => { node.style.height = `${value}px`; }, onComplete: release });
+    };
+    if (from !== null && Math.abs(from - to) > 1 && !reduced) glide();
     panelHeightRef.current = controls && from !== null ? from : to;
     const observer = new ResizeObserver(() => { panelHeightRef.current = node.offsetHeight; });
     observer.observe(node);
-    return () => { observer.disconnect(); controls?.stop(); release(); };
+    // A part that measures itself, or an answer that still streams, gives the panel another height while it glides.
+    const inside = new ResizeObserver(() => {
+      if (!controls) return;
+      const letGo = node.parentElement ? holdHeight(node.parentElement) : undefined;
+      node.style.height = "";
+      const next = node.offsetHeight;
+      node.style.height = `${height.get()}px`;
+      letGo?.();
+      if (Math.abs(next - to) <= 1) return;
+      to = next;
+      glide();
+    });
+    for (const child of node.children) inside.observe(child);
+    return () => { observer.disconnect(); inside.disconnect(); controls?.stop(); release(); };
   }, [selected, reduced, forceMount, panelHeightRef, leavingRectRef]);
   if (forceMount) return <TabsPrimitive.Content {...props} value={value} forceMount className={classes}>{children}</TabsPrimitive.Content>;
   return <AnimatePresence initial={false} mode="popLayout" custom={direction}>

@@ -1,0 +1,77 @@
+.row {
+  box-sizing: border-box;
+  display: grid;
+  width: 100%;
+  min-height: var(--row-height-dense);
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  column-gap: var(--space-2-5);
+  border: 0;
+  border-radius: var(--radius-chip);
+  padding: 5px 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  /* The height of the box: it stands on the first line, and a row of one line is 28 px. */
+  line-height: 18px;
+  text-align: start;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.row:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.box {
+  position: relative;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--control-glyph);
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.fill,
+.mark {
+  position: absolute;
+  inset: -1px;
+}
+
+.fill {
+  border-radius: inherit;
+  background: var(--control-on);
+}
+
+.mark {
+  width: 18px;
+  height: 18px;
+}
+
+.label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.row[aria-checked='true'] > .label {
+  color: var(--text-secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:hover:not(:disabled) > .box {
+    border-color: var(--text-muted);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .box,
+  .label {
+    transition: none;
+  }
+}

@@ -27,6 +27,7 @@
     }
 
     private static func chat(_ id: String) -> DemoThread {
+      if id.hasPrefix("chat-ui") { return views(id) }
       var thread = DemoThread(id, .chat, "How does a heat pump work?", ago: 20)
       thread.entries = [
         entry("user", 900, ["text": "Which small camera is best for a hiking trip?"]),
@@ -66,6 +67,74 @@
         entry("turn-end", 60, ["stopReason": "end_turn"]),
       ]
       return thread
+    }
+
+    /// Answers with views: settled, one that streams, and the views that did not draw.
+    private static func views(_ id: String) -> DemoThread {
+      switch id {
+      case "chat-ui-live":
+        var thread = DemoThread(id, .chat, "Plan a five day trip", ago: 20)
+        let (entries, ui) = settled([.tokyo])
+        thread.entries = entries + [entry("user", 2, ["text": "Plan a five day trip and help me pick a hotel."])]
+        thread.ui = ui
+        thread.turn = turn()
+        thread.steps = [.replay(.genui, seconds: 0.25)]
+        return thread
+      case "chat-ui-broken":
+        var thread = DemoThread(id, .chat, "Show the plan as a card", ago: 20)
+        let (entries, ui) = settled([.broken])
+        thread.entries = entries + [
+          entry("user", 40, ["text": "Show the plans side by side."]),
+          entry("assistant", 38, end: 30, ["text": .string(undrawn)]),
+          entry("turn-end", 30, ["stopReason": "end_turn"]),
+        ]
+        thread.ui = ui
+        thread.ui.apply(undrawnOps(entries.count + 1).map(UiOp.init))
+        return thread
+      default:
+        var thread = DemoThread(id, .chat, "Compare three small cameras", ago: 20)
+        (thread.entries, thread.ui) = settled([.tokyo, .genui, .budget, .widgets])
+        return thread
+      }
+    }
+
+    /// No part of the first view drew, and the view that the second one asked for could not be built.
+    static let undrawn = """
+      The first view did not draw.
+
+      ```ui
+      <Card title="Plans"
+        <Stat label="Basic" value={10}
+      ```
+
+      Then I asked for a view of both plans.
+
+      ```ui-request
+      {intent: "compare the two plans by price"}
+      ```
+      """
+
+    private static func undrawnOps(_ entry: Int) -> [JSON] {
+      let e = JSON.number(Double(entry))
+      return [
+        [
+          "op": "fence", "e": e, "f": 0,
+          "meta": [
+            "kind": "inline", "status": "broken", "head": "<Card title=\"Plans\"\n  <Stat labe", "roots": [],
+            "errors": [["line": 2, "col": 3, "code": "syntax", "message": "unexpected character in a tag"]],
+            "key": .string("\(entry):0:5f1c0a9e72d4b318"),
+          ],
+        ],
+        [
+          "op": "fence", "e": e, "f": 1,
+          "meta": [
+            "kind": "pass", "status": "failed", "head": "{intent: \"compare the two plans ", "roots": [],
+            "errors": [["line": 3, "col": 5, "code": "syntax", "message": "expected \">\" to end the start tag"]],
+            "key": .string("\(entry):1:a3e8b6d0c9174f25"),
+            "source": "```ui\n<Card title=\"Plans\">\n  <Stat label=\"Basic\" value={10}\n</Card>\n```",
+          ],
+        ],
+      ]
     }
 
     static let thought = """

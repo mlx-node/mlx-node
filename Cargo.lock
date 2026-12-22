@@ -1899,6 +1899,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlx-genui"
+version = "0.0.0"
+dependencies = [
+ "criterion",
+ "memchr",
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "mlx-metal"
 version = "0.0.0"
 dependencies = [

@@ -30,6 +30,7 @@
   "dependencies": {
     "@huggingface/hub": "^2.17.10",
     "@mlx-node/agent": "workspace:*",
+    "@mlx-node/genui": "workspace:*",
     "@mlx-node/image": "workspace:*",
     "@mlx-node/lm": "workspace:*",
     "@mlx-node/server": "workspace:*",

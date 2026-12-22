@@ -252,9 +252,12 @@ export function subscribeChatHost(onEvent: (event: ChatHostEvent) => void): Subs
   return { close: unsubscribe };
 }
 
-/** Watch one conversation: a `sync` first, then numbered events. Same lifetime rule as {@link subscribeChatHost}. */
+/**
+ * Watch one conversation: a `sync` first, then numbered events, with the generated UI's trees (`ui: 1`). Same
+ * lifetime rule as {@link subscribeChatHost}.
+ */
 export function subscribeConversation(id: string, onEvent: (event: ConversationEvent) => void): Subscription {
-  const unsubscribe = requireClient().watchChat({ scope: 'conversation', conversationId: id }, (event) =>
+  const unsubscribe = requireClient().watchChat({ scope: 'conversation', conversationId: id, ui: 1 }, (event) =>
     onEvent(event as ConversationEvent),
   );
   return { close: unsubscribe };

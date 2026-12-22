@@ -546,6 +546,8 @@ export interface FakeServiceOptions {
   modelSize?: ChatServiceOptions['modelSize'];
   /** The agent to start instead of the fake one. */
   launch?: AgentLaunch;
+  /** The generated UI engine's loader (default: none, so views draw as code). */
+  genui?: ChatServiceOptions['genui'];
 }
 
 export interface FakeService {
@@ -660,6 +662,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
             browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
           }),
       ...(options.logins === undefined ? {} : { logins: options.logins }),
+      ...(options.genui === undefined ? {} : { genui: options.genui }),
     });
   const records = (): Json[] => readRecords(recordTo);
   const fake: FakeService = {

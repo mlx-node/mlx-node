@@ -142,6 +142,7 @@ export function manageRuntimeCall(request: RemoteHostApiRequest): ApiCall {
 export function hostControlTimeoutMs(call: ApiCall): number | null {
   if (call.method === 'GET' && call.body === undefined) {
     if (call.path === '/api/runtime/live') return TELEMETRY_CALL_MS;
+    if (call.path === '/api/chat/ui') return TELEMETRY_CALL_MS;
     if (call.path.startsWith('/api/runtime/series?')) {
       const url = URL.canParse(call.path, 'http://localhost') ? new URL(call.path, 'http://localhost') : null;
       return url?.origin === 'http://localhost' && url.pathname === '/api/runtime/series' ? TELEMETRY_CALL_MS : null;

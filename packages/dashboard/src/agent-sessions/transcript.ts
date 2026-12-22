@@ -12,6 +12,7 @@ import {
   base64Bytes,
   diskPicturesRef,
   isModelNoteText,
+  isUiNoteText,
   nameOfUri,
   readFileNote,
   readFolderNote,
@@ -260,7 +261,7 @@ function summarizeDropped(
     }
     if (!n.xai) {
       if (tag === 'user_message_chunk') {
-        if (isModelNoteBlock(n.update.content)) continue;
+        if (isHiddenNoteBlock(n.update.content)) continue;
         const meta = isRecord(n.update._meta) ? n.update._meta : {};
         if (meta.hideFromScrollback === true) {
           hasOpenDroppedTurn = true;
@@ -2280,7 +2281,7 @@ export class TranscriptReducer {
     if (!n.xai) {
       switch (tag) {
         case 'user_message_chunk': {
-          if (isModelNoteBlock(update.content)) break;
+          if (isHiddenNoteBlock(update.content)) break;
           const meta = isRecord(update._meta) ? update._meta : {};
           if (str(meta.modelId) !== null) this.model = meta.modelId as string;
           const wasOpen = this.openTurn;
@@ -3036,11 +3037,21 @@ export function promptPictureBlocks(
   return found;
 }
 
+function noteText(block: unknown): string | null {
+  if (!isRecord(block) || block.type !== 'resource' || !isRecord(block.resource)) return null;
+  return str(block.resource.text);
+}
+
 /** A resource block that holds the app's model note: the model reads it, the user never sees it. */
 function isModelNoteBlock(block: unknown): boolean {
-  if (!isRecord(block) || block.type !== 'resource' || !isRecord(block.resource)) return false;
-  const text = str(block.resource.text);
+  const text = noteText(block);
   return text !== null && isModelNoteText(text);
+}
+
+/** A resource block that holds one of the app's hidden notes (a model note or a ui note). */
+function isHiddenNoteBlock(block: unknown): boolean {
+  const text = noteText(block);
+  return text !== null && (isModelNoteText(text) || isUiNoteText(text));
 }
 
 /**
@@ -3074,6 +3085,7 @@ export function promptModels(text: string): PromptModels {
       if (meta.promptIndex === firstIndex) start = null;
       continue;
     }
+    if (isHiddenNoteBlock(update.content)) continue;
     if (meta.promptIndex === lastIndex) continue;
     const model = str(meta.modelId);
     if (firstIndex === null) {

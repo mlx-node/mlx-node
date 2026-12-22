@@ -1,0 +1,1442 @@
+{
+  "v": 1,
+  "name": "edits",
+  "about": "Whole-text replaces that remove a node (del) and a fence (drop), then a rewind (cut) and a new answer",
+  "entry": 1,
+  "steps": [
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "Two views",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " for the ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "trip.\n\n``",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "`ui\n<Card",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " title=\"T",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"T",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "rip\">\n  <",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Trip",
+                "tone": "neutral"
+              },
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Trip\">\n  <",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Stat labe",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Card title=\"Trip\">\n  <Stat labe",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "l=\"Days\" ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "value={5}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n  <Sta",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Stat",
+              "props": {
+                "label": "Days",
+                "value": 5,
+                "tone": "neutral"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "Cost\" val",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ue={1200}",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": " unit=\"$\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/>\n  <Tex",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Stat",
+              "props": {
+                "label": "Cost",
+                "value": 1200,
+                "unit": "$",
+                "tone": "neutral"
+              }
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "t>The num",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/2",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "The num"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 1,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/2"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "bers so f",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/2",
+            "append": "bers so f"
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ar.</Text",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 0,
+            "id": "0/2",
+            "append": "ar."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": ">\n</Card>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n```\n\n```",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Trip\">\n  <Stat labe",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:0:fab0b9dcdd2e2a91"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ui\n<Callo",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Callo",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ut tone=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Callout tone=\"",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "info\" tit",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Callout tone=\"info\" tit",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "le=\"Weath",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Callout tone=\"info\" title=\"Weat",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "er\">Dry a",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 1,
+            "node": {
+              "id": "0",
+              "tag": "Callout",
+              "props": {
+                "tone": "info",
+                "title": "Weather"
+              },
+              "text": "Dry a"
+            }
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Callout tone=\"info\" title=\"Weat",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "ll week.<",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 1,
+            "f": 1,
+            "id": "0",
+            "append": "ll week."
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "/Callout>",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "append": "\n```\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 1,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Callout tone=\"info\" title=\"Weat",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:1:f3f801ceeccab2c8"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "Two views for the trip.\n\n```ui\n<Card title=\"Trip\">\n  <Stat label=\"Days\" value={5}/>\n  <Text>The numbers so far.</Text>\n</Card>\n```\n\n```ui\n<Callout tone=\"info\" title=\"Weather\">Dry all week.</Callout>\n```\n",
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Trip",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 1,
+            "f": 0,
+            "node": {
+              "id": "0/1",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "The numbers so far."
+            }
+          },
+          {
+            "op": "del",
+            "e": 1,
+            "f": 0,
+            "ids": [
+              "0/2"
+            ]
+          },
+          {
+            "op": "fence",
+            "e": 1,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Card title=\"Trip\">\n  <Stat labe",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "1:0:e1712c9ebf235df3"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 1,
+            "text": "One view for the trip.\n\n```ui\n<Card title=\"Trip\">\n  <Stat label=\"Days\" value={5}/>\n  <Text>The numbers so far.</Text>\n</Card>\n```\n",
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "drop",
+            "e": 1,
+            "from": 1
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "text": "A packing",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": " list.\n\n`",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "``ui\n<Lis",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Lis",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "t>\n  <Ite",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Group",
+              "props": {},
+              "kids": []
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<List>\n  <Ite",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "m label=\"",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<List>\n  <Item label=\"",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "Boots\">1 ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/0",
+              "tag": "Group",
+              "props": {},
+              "kids": [
+                "0/0/0"
+              ]
+            }
+          },
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0/0/0",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "1"
+            }
+          },
+          {
+            "op": "kids",
+            "e": 3,
+            "f": 0,
+            "id": "0",
+            "append": [
+              "0/0"
+            ]
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<List>\n  <Item label=\"Boots\">1 ",
+              "roots": [
+                "0"
+              ],
+              "errors": [
+                {
+                  "line": 2,
+                  "col": 3,
+                  "code": "syntax",
+                  "message": "<Item> goes inside <KeyValue>"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "pair</Ite",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0/0/0",
+            "append": " pair"
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<List>\n  <Item label=\"Boots\">1 p",
+              "roots": [
+                "0"
+              ],
+              "errors": [
+                {
+                  "line": 2,
+                  "col": 3,
+                  "code": "syntax",
+                  "message": "<Item> goes inside <KeyValue>"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "m>\n</List",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": ">\n```\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<List>\n  <Item label=\"Boots\">1 p",
+              "roots": [
+                "0"
+              ],
+              "errors": [
+                {
+                  "line": 2,
+                  "col": 3,
+                  "code": "syntax",
+                  "message": "<Item> goes inside <KeyValue>"
+                }
+              ],
+              "key": "3:0:0718a0776dd273da"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "cut",
+      "args": [
+        2
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "cut",
+            "from": 2
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "text": "Pack ligh",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "t.\n\n```ui",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "\n<Badge t",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Badge t",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "one=\"succ",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Badge tone=\"succ",
+              "roots": [],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "ess\">Carr",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "node",
+            "e": 3,
+            "f": 0,
+            "node": {
+              "id": "0",
+              "tag": "Badge",
+              "props": {
+                "tone": "success"
+              },
+              "text": "Carr"
+            }
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Badge tone=\"success\">Carr",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "y-on only",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "text",
+            "e": 3,
+            "f": 0,
+            "id": "0",
+            "append": "y-on only"
+          },
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "streaming",
+              "head": "<Badge tone=\"success\">Carry-on o",
+              "roots": [
+                "0"
+              ],
+              "errors": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "</Badge>\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "append": "```\n",
+            "done": false
+          }
+        ]
+      ],
+      "result": {
+        "ops": [
+          {
+            "op": "fence",
+            "e": 3,
+            "f": 0,
+            "meta": {
+              "kind": "inline",
+              "status": "settled",
+              "head": "<Badge tone=\"success\">Carry-on o",
+              "roots": [
+                "0"
+              ],
+              "errors": [],
+              "key": "3:0:5dca8320374676a0"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "call": "update",
+      "args": [
+        [
+          {
+            "entry": 3,
+            "done": true
+          }
+        ]
+      ],
+      "result": {
+        "ops": []
+      }
+    }
+  ],
+  "snapshot": [
+    {
+      "e": 1,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Card title=\"Trip\">\n  <Stat labe",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "1:0:e1712c9ebf235df3"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Card",
+              "props": {
+                "title": "Trip",
+                "tone": "neutral"
+              },
+              "kids": [
+                "0/0",
+                "0/1"
+              ]
+            },
+            {
+              "id": "0/0",
+              "tag": "Stat",
+              "props": {
+                "label": "Days",
+                "value": 5,
+                "tone": "neutral"
+              }
+            },
+            {
+              "id": "0/1",
+              "tag": "Text",
+              "props": {
+                "muted": false
+              },
+              "text": "The numbers so far."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "e": 3,
+      "fences": [
+        {
+          "f": 0,
+          "meta": {
+            "kind": "inline",
+            "status": "settled",
+            "head": "<Badge tone=\"success\">Carry-on o",
+            "roots": [
+              "0"
+            ],
+            "errors": [],
+            "key": "3:0:5dca8320374676a0"
+          },
+          "nodes": [
+            {
+              "id": "0",
+              "tag": "Badge",
+              "props": {
+                "tone": "success"
+              },
+              "text": "Carry-on only"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

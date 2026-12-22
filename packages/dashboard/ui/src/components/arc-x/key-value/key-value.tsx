@@ -35,6 +35,8 @@ export interface KeyValueProps {
   layout?: 'grid' | 'rows';
   loading?: boolean;
   ariaLabel?: string;
+  /** Labels and values wrap onto more lines instead of ending in an ellipsis. */
+  wrap?: boolean;
   className?: string;
 }
 
@@ -50,10 +52,16 @@ export function KeyValue({
   layout = 'grid',
   loading = false,
   ariaLabel,
+  wrap = false,
   className,
 }: KeyValueProps): ReactElement {
   return (
-    <dl className={cn(styles.root, className)} data-layout={layout} aria-label={ariaLabel}>
+    <dl
+      className={cn(styles.root, className)}
+      data-layout={layout}
+      data-wrap={wrap ? '' : undefined}
+      aria-label={ariaLabel}
+    >
       {items.map((item, index) => (
         <div key={item.key} className={styles.row}>
           <dt className={styles.label}>

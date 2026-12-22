@@ -7,8 +7,13 @@
   overflow-clip-margin: var(--space-6);
 }
 
+/* A part inside springs its own height: the box is as high as its stage in every frame. */
+.viewport[data-direct] {
+  height: auto !important;
+}
+
 /* While the height springs, the leaving stage is clipped at the bottom too. */
-.viewport[data-resizing] {
+.viewport[data-resizing]:not([data-direct]) {
   overflow-y: clip;
 }
 

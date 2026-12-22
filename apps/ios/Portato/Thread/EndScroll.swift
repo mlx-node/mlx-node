@@ -1,15 +1,32 @@
 import SwiftUI
 
+/// The person opens something in a row: it stays where it is, and what is new shows under it.
+@Observable
+final class PlaceHold {
+  private(set) var count = 0
+  func hold() { count += 1 }
+}
+
+extension EnvironmentValues {
+  @Entry var placeHold: PlaceHold?
+}
+
 /// Rows that stay at the end until the person scrolls up.
 struct EndScroll<Content: View>: View {
   let rows: Int
   let isRunning: Bool
   /// The last row gets more words.
   let isGrowing: Bool
+  /// Each new number is a wish to see the end.
+  var toEnd = 0
   @ViewBuilder let content: Content
   @State private var position = ScrollPosition(edge: .bottom)
   @State private var isAtEnd = true
   @State private var isTouched = false
+  @State private var hold = PlaceHold()
+  @State private var isHeld = false
+  /// The height changed since the last look at it.
+  @State private var isMoving = false
   /// The person writes in a row, for example in an email: the page stays at that field.
   @FocusState private var isWriting: Bool
   /// How far down the page was during this touch. A slow drag moves less than a point in each frame.
@@ -27,6 +44,7 @@ struct EndScroll<Content: View>: View {
   var body: some View {
     ScrollView {
       LazyVStack(spacing: 0) { content }
+        .environment(\.placeHold, hold)
         .focused($isWriting)
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
@@ -45,14 +63,21 @@ struct EndScroll<Content: View>: View {
     .onScrollPhaseChange { _, phase in
       let wasTouched = isTouched
       isTouched = phase == .tracking || phase == .interacting || phase == .decelerating
-      if isTouched, !wasTouched { lowest = place?.top ?? 0 }
+      if isTouched, !wasTouched {
+        lowest = place?.top ?? 0
+        if isHeld { (isHeld, isAtEnd) = (false, place?.isEnd ?? true) }
+      }
       // What came under the finger waits for its end.
-      if wasTouched, !isTouched, isAtEnd, !isWriting { goToEnd(animated: true) }
+      if wasTouched, !isTouched, isAtEnd, !isWriting, !isHeld { goToEnd(animated: true) }
     }
     .onScrollGeometryChange(for: Place.self) { Place($0) } action: { old, new in
       place = new
       let isResized = !old.hasSameSize(as: new)
       if isTouched { lowest = max(lowest, new.top) }
+      if isHeld {
+        isMoving = isMoving || isResized
+        return
+      }
       // A glide only goes down, so a move up is a person: a finger, VoiceOver or a tap on the status bar.
       let isLeft =
         isTouched ? new.top < lowest - 1 : new.top < old.top - 1 && new.content >= old.content && new.room <= old.room
@@ -66,7 +91,7 @@ struct EndScroll<Content: View>: View {
       guard isResized, isSettled, abs(new.way) > 1 else { return }
       Task {
         // A finger that came down in the same moment is known only now.
-        if isAtEnd, !isTouched, !isWriting { goToEnd(animated: new.gap < new.room) }
+        if isAtEnd, !isTouched, !isWriting, !isHeld { goToEnd(animated: new.gap < new.room) }
       }
     }
     .task {
@@ -74,7 +99,24 @@ struct EndScroll<Content: View>: View {
       isSettled = true
       if isAtEnd, !isTouched { goToEnd(animated: false) }
     }
+    .task(id: hold.count) {
+      guard hold.count > 0 else { return }
+      isHeld = true
+      // An answer that streams never has one height for long.
+      for _ in 0..<4 {
+        isMoving = false
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled, isHeld else { return }
+        if !isMoving { break }
+      }
+      isHeld = false
+      isAtEnd = place?.isEnd ?? isAtEnd
+    }
     .onChange(of: rows) { if !isAtEnd { hasNews = true } }
+    .onChange(of: toEnd) {
+      (isAtEnd, isHeld) = (true, false)
+      goToEnd(animated: true)
+    }
     .onChange(of: isRunning) {
       if !isRunning { withAnimation(Motion.pick(Motion.smooth, reduce: reduce)) { floor = 0 } }
     }

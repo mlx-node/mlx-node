@@ -1,0 +1,157 @@
+.root {
+  --cell: 36px;
+  --most: 24px;
+  --room: 6px;
+  position: relative;
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--space-1-5);
+}
+
+.root[data-small] {
+  --cell: 20px;
+  --most: 18px;
+  --room: 2px;
+}
+
+.label {
+  max-width: 100%;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.line {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: var(--space-0-5);
+}
+
+/* The free space of the last cell counts for the 8 px before the words. */
+.stars {
+  display: grid;
+  min-width: 0;
+  grid-auto-columns: minmax(0, var(--cell));
+  grid-auto-flow: column;
+  column-gap: 2px;
+  margin-inline-end: calc(8px - var(--cell) + var(--most));
+  touch-action: pan-y;
+  user-select: none;
+}
+
+/* Cells get narrower on a narrow card, and their stars with them. The star stands at the start of its cell, so the first
+   one lines up with the label; the place to press lies around the star. */
+.cell {
+  container-type: inline-size;
+  position: relative;
+  display: grid;
+  height: var(--cell);
+  align-items: center;
+}
+
+.star,
+.hit {
+  --star: min(var(--most), 100cqi - var(--room));
+}
+
+.star {
+  display: grid;
+  width: var(--star);
+  aspect-ratio: 1;
+  pointer-events: none;
+}
+
+.star > span {
+  display: grid;
+  grid-area: 1 / 1;
+}
+
+.star svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.empty {
+  color: var(--border-strong);
+}
+
+.root[data-rated] .empty {
+  color: var(--border);
+}
+
+/* Opacity, not a clear color: the fill and the outline of the star lie on each other. */
+.kept {
+  color: var(--accent);
+  opacity: 0.3;
+}
+
+.fill {
+  color: var(--accent);
+}
+
+.root[data-rated] .empty svg,
+.kept svg,
+.fill svg {
+  fill: currentcolor;
+}
+
+.hit {
+  --side: calc((100cqi - var(--star)) / 2 + 1px);
+  /* Inside the cell: the next cell would draw over it. */
+  --focus-outline-offset: -2px;
+  position: absolute;
+  top: 0;
+  right: calc(var(--side) - 2px);
+  bottom: 0;
+  left: calc(var(--side) * -1);
+  border: 0;
+  border-radius: var(--radius-inset);
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.hit:disabled {
+  cursor: not-allowed;
+}
+
+.words {
+  display: inline-grid;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.words[data-none] {
+  color: var(--text-muted);
+}
+
+.words > span {
+  grid-area: 1 / 1;
+}
+
+.sizer {
+  visibility: hidden;
+}
+
+.root[data-disabled] > .line {
+  opacity: 0.5;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

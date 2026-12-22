@@ -1,5 +1,5 @@
 import { PresenceContext, usePresence } from 'motion/react';
-import { useContext, useLayoutEffect, useMemo, type ReactElement, type ReactNode } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, type ReactElement, type ReactNode } from 'react';
 
 const joinNothing = (): (() => void) => () => {};
 
@@ -16,10 +16,15 @@ export function TimedExit({ seconds, children }: { seconds: number; children: Re
     () => (presence === null ? null : { ...presence, register: joinNothing, onExitComplete: undefined }),
     [presence],
   );
+  // Another function after each render of AnimatePresence: the time must not start again with it.
+  const remove = useRef(safeToRemove);
   useLayoutEffect(() => {
-    if (present || safeToRemove === undefined) return;
-    const timer = window.setTimeout(safeToRemove, seconds * 1000);
+    remove.current = safeToRemove;
+  });
+  useLayoutEffect(() => {
+    if (present) return;
+    const timer = window.setTimeout(() => remove.current?.(), seconds * 1000);
     return () => window.clearTimeout(timer);
-  }, [present, safeToRemove, seconds]);
+  }, [present, seconds]);
   return <PresenceContext.Provider value={apart}>{children}</PresenceContext.Provider>;
 }

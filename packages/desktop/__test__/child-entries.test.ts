@@ -39,6 +39,12 @@ const ADDON_PACKAGES = [
 ];
 
 /**
+ * Napi packages the Control Panel may load: each maps only its own small `.node` (no Metal, no `@mlx-node/core`) and
+ * has no `src` tree to walk, so the walk stops at it. "a native leaf the Control Panel may load" holds each one to that.
+ */
+const NATIVE_LEAF_PACKAGES = ['@mlx-node/genui'];
+
+/**
  * Native-free leaves of otherwise addon-mapping packages — the analogue of
  * `@mlx-node/server/host/env-policy` for the lm package. Walked INTO (their
  * own import graphs must stay clean under this same walk) but never counted
@@ -205,6 +211,7 @@ function walk(entry: string): Walk {
       ) {
         continue;
       }
+      if (NATIVE_LEAF_PACKAGES.includes(specifier.split('/').slice(0, 2).join('/'))) continue;
       const source = workspaceSourceFor(specifier);
       if (source === null) unresolved.add(specifier);
       else queue.push({ file: source, erased: edgeErased });
@@ -284,8 +291,21 @@ describe('CONTROL PANEL never links the native addon', () => {
       './session.js',
       './shutdown-timings.js',
       '@mlx-node/dashboard',
+      '@mlx-node/genui',
       'node:fs',
     ]);
+  });
+});
+
+describe('a native leaf the Control Panel may load', () => {
+  it.each(NATIVE_LEAF_PACKAGES)('%s depends on nothing and its loader names no other addon', (name) => {
+    const dir = resolve(ROOT, 'packages', name.slice('@mlx-node/'.length));
+    const manifest = JSON.parse(readFileSync(resolve(dir, 'package.json'), 'utf-8')) as {
+      dependencies?: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+    };
+    expect({ ...manifest.dependencies, ...manifest.optionalDependencies }).toEqual({});
+    expect(readFileSync(resolve(dir, 'index.cjs'), 'utf-8')).not.toContain('@mlx-node/core');
   });
 });
 

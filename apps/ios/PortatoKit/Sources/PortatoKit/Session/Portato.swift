@@ -7,6 +7,7 @@ import PortatoPush
 public final class Portato {
   public let vault: HostVault
   public let push: PushRegistration
+  public let pages: KeptPages
   public private(set) var session: HostSession?
 
   @ObservationIgnored private let defaults: UserDefaults
@@ -18,9 +19,10 @@ public final class Portato {
   /// Without a `system` there are no notifications.
   public init(
     vault: HostVault = HostVault(), defaults: UserDefaults = .standard, system: (any PushSystem)? = nil,
-    service: PushServiceClient = PushServiceClient()
+    service: PushServiceClient = PushServiceClient(), pages: KeptPages = KeptPages()
   ) {
     self.vault = vault
+    self.pages = pages
     self.defaults = defaults
     push = PushRegistration(
       defaults: defaults, keys: PushKeychain(), service: service, system: system, environment: .current(),
@@ -34,6 +36,7 @@ public final class Portato {
     /// Opens a session that is not in the vault: a debug screen.
     public init(demo session: HostSession, defaults: UserDefaults = .standard) {
       vault = HostVault()
+      pages = KeptPages()
       self.defaults = defaults
       push = PushRegistration(
         defaults: defaults, keys: PushKeychain(), service: PushServiceClient(), system: nil, environment: .sandbox,
@@ -67,7 +70,9 @@ public final class Portato {
   }
 
   public func leaveDemo() {
-    if session?.isDemo == true { close() }
+    guard session?.isDemo == true else { return }
+    close()
+    pages.forget(SavedHost.demo.id)
   }
 
   public func forget(_ host: SavedHost) {
@@ -76,14 +81,19 @@ public final class Portato {
     let client = vault.client(for: host)
     vault.forget(host.id)
     push.forget(host.id)
+    pages.forget(host.id)
     images[host.id] = nil
     uploads[host.id] = nil
     Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }
   }
 
-  public func enterBackground() async { await session?.pause() }
+  public func enterBackground() async {
+    pages.save()
+    await session?.pause()
+  }
   public func enterForeground() async {
+    pages.readAgain()
     await session?.resume()
     await push.begin()
   }

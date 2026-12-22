@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "./packages/core" },
+    { "path": "./packages/genui" },
     { "path": "./packages/asr" },
     { "path": "./packages/rerank" },
     { "path": "./packages/tts" },

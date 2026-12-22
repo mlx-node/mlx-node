@@ -17,7 +17,13 @@ import {
 } from '../../core/metallib-select.js';
 import { PDFJS_WORKER, pdfjsBase } from '../../dashboard/ui/pdfjs-assets.js';
 import { brokenAppImports } from './app-imports.js';
-import { APP_FRAME_PRELOAD, APP_PRELOAD, APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
+import {
+  APP_FRAME_PRELOAD,
+  APP_PRELOAD,
+  APP_RUNTIME_DIRS,
+  APP_RUNTIME_FILES,
+  GENUI_ADDON_FILES,
+} from './app-layout.js';
 
 /**
  * The three native files, which MUST end up in ONE directory together.
@@ -221,6 +227,7 @@ export function entitlementsFor(file: string, appName: string, plists: { main: s
 /** Bundle entries, kept packages and the macOS native addons inside a staged macOS app. */
 export const DARWIN_APP_RUNTIME_FILES = [
   ...APP_RUNTIME_FILES,
+  `node_modules/@mlx-node/genui/${GENUI_ADDON_FILES.darwin}`,
   'node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node',
   'node_modules/@napi-rs/keyring-darwin-arm64/keyring.darwin-arm64.node',
 ] as const;

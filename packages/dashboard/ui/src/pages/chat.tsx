@@ -1,3 +1,4 @@
+import type { UiEvent } from '@mlx-node/genui/types';
 import {
   BellRing,
   Copy,
@@ -62,6 +63,8 @@ import { contextShare } from '../components/arc-x/composer/context-ring';
 import { ConfirmDialog } from '../components/arc-x/confirm-dialog/confirm-dialog';
 import { ContextWindow } from '../components/arc-x/context-panel/context-window';
 import type { ConversationItem } from '../components/arc-x/conversation-list/conversation-list';
+import { UiViews, useUiPages } from '../components/arc-x/gen-ui-page/gen-ui-page';
+import type { UiAct } from '../components/arc-x/gen-ui/gen-ui-block';
 import { GoalStrip } from '../components/arc-x/goal-strip/goal-strip';
 import { InteractionPresence } from '../components/arc-x/interaction-card/interaction-card';
 import { ModelPicker } from '../components/arc-x/model-picker/model-picker';
@@ -145,13 +148,14 @@ import { sessionUsage } from '../lib/session-usage';
 import { useStickToBottom } from '../lib/stick-to-bottom';
 import { toast } from '../lib/toast';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
+import { createUiEcho, pressRoute, type UiEcho } from '../lib/ui-echo';
 import { useJson } from '../lib/use-api';
 import { oneLine } from '../lib/web-tools';
 import { type AppCommand, useCommands } from '../shell/commands';
 import { useCrumbs } from '../shell/crumbs';
 import { type Hotkey, useHotkeys, usePageSearch } from '../shell/hotkeys';
 import { readLiveLocation } from '../shell/live-location';
-import { useScrollRoot } from '../shell/scroll-root';
+import { useCover, useScrollRoot } from '../shell/scroll-root';
 import { messageAgent, stopAgent } from './chat/agent-actions';
 import { AgentPane } from './chat/agent-pane';
 import {
@@ -391,6 +395,13 @@ function writeRailPref(pref: RailPref): RailPref {
 }
 let newVisits = 0;
 const glyph = (icon: typeof Copy): ReactNode => createElement(icon, { size: 16, strokeWidth: 1.75 });
+
+/** The sentence a refused view call shows on its view. */
+function uiRefusal(error: unknown): string {
+  const reason = error instanceof DashboardApiError ? error.reason : undefined;
+  const refused: Readonly<Record<string, string>> = CHAT.genui.refused;
+  return reason !== undefined && Object.hasOwn(refused, reason) ? refused[reason]! : CHAT.genui.noAnswer;
+}
 
 function chatUrl(id: string): string {
   return `/chat?c=${encodeURIComponent(id)}`;
@@ -1250,6 +1261,7 @@ export default function Chat(): ReactElement {
   }, [setDraft]);
 
   const root = useScrollRoot();
+  const cover = useCover();
   const stick = useStickToBottom(root, threadKey);
   const threadJump = useRef<((at: number) => void) | null>(null);
 
@@ -1353,6 +1365,7 @@ export default function Chat(): ReactElement {
     text: string,
     files: readonly DraftAttachment[] = [],
     from: 'composer' | 'resend' = 'resend',
+    uiEvent?: UiEvent,
   ): Promise<void> => {
     if (text.trim() === '' || phase !== 'idle') return;
     const typed = slashDraft(text, mode, commandList);
@@ -1527,6 +1540,7 @@ export default function Chat(): ReactElement {
           text,
           ...(attachments === undefined ? {} : { attachments }),
           ...(planSent === undefined ? {} : { plan: planSent }),
+          ...(uiEvent === undefined ? {} : { uiEvent }),
         });
         if (getDraftHostScope() !== startedScope) {
           sent();
@@ -1600,6 +1614,7 @@ export default function Chat(): ReactElement {
     files: readonly DraftAttachment[],
     now = false,
     from: 'composer' | 'resend' = 'composer',
+    uiEvent?: UiEvent,
   ): Promise<void> => {
     if (isNew || conversationId === null || text.trim() === '') return;
     // App commands are never queued: one whose op is on while the agent is busy (`/context`) runs now.
@@ -1645,6 +1660,7 @@ export default function Chat(): ReactElement {
         ...(attachments === undefined ? {} : { attachments }),
         ...(planSent === undefined ? {} : { plan: planSent }),
         whenBusy,
+        ...(uiEvent === undefined ? {} : { uiEvent }),
       });
       if (getDraftHostScope() !== startedScope) return;
       dropSentStages(files, inputs);
@@ -3532,6 +3548,14 @@ export default function Chat(): ReactElement {
   const keptFor =
     lastSent !== null && lastSent.place === conversationId && lastSent.files.length > 0 ? lastSent.text : null;
   const resend = (action: Extract<TurnAction, { text: string }>): void => {
+    if (action.kind === 'ui') {
+      const { entry, ordinal, key } = action.event;
+      const route = pressRoute(phase);
+      uiEcho?.problem({ entry, ordinal, key }, route === 'refuse' ? CHAT.genui.notNow : null);
+      if (route === 'send') void send(action.text, [], 'resend', action.event);
+      else if (route === 'queue') void queueMessage(action.text, [], false, 'resend', action.event);
+      return;
+    }
     const files =
       action.kind === 'send-again' && keptFor !== null && keptFor === action.text && lastSent !== null
         ? resendFiles(lastSent.files, DROPPED_STAGES)
@@ -3558,6 +3582,49 @@ export default function Chat(): ReactElement {
     }
     resendRef.current(action);
   }, []);
+
+  // The views of this conversation: the local echo of their controls, and what their buttons and Try again do.
+  const [uiEcho, setUiEcho] = useState<UiEcho | null>(null);
+  useEffect(() => {
+    if (conversationId === null) {
+      setUiEcho(null);
+      return undefined;
+    }
+    const path = conversationPath(conversationId);
+    const echo = createUiEcho({
+      post: (input) => mutate('POST', `${path}/ui/input`, input),
+      message: uiRefusal,
+    });
+    setUiEcho(echo);
+    return () => echo.close();
+  }, [conversationId]);
+  const convUi = conv?.ui;
+  useEffect(() => {
+    if (uiEcho !== null && convUi !== undefined) uiEcho.confirm(convUi);
+  }, [uiEcho, convUi]);
+  const uiAct = useMemo<UiAct | undefined>(() => {
+    if (uiEcho === null || conversationId === null) return undefined;
+    const path = conversationPath(conversationId);
+    return {
+      send: (text, event) =>
+        uiEcho.action(event, (now, textNow) => onTurnAction({ kind: 'ui', text: textNow ?? text, event: now })),
+      input: (ref, name, value) => uiEcho.input(ref, name, value),
+      pass: (ref) => {
+        mutate('POST', `${path}/ui/pass`, { entry: ref.entry, ordinal: ref.ordinal, key: ref.key }).then(
+          () => uiEcho.problem(ref, null),
+          (error: unknown) => uiEcho.problem(ref, uiRefusal(error)),
+        );
+      },
+    };
+  }, [uiEcho, conversationId, onTurnAction]);
+  const uiPages = useUiPages({
+    id: present && gone === null ? conversationId : null,
+    ui: convUi,
+    act: uiAct,
+    echo: uiEcho,
+    cover,
+    fallbackFocus: () => composerRef.current,
+  });
 
   const forkOf = conv?.conversation.forkOf;
   const forkMode = conv?.conversation.mode;
@@ -3628,54 +3695,58 @@ export default function Chat(): ReactElement {
     );
   } else {
     body = (
-      <ChatThread
-        conversationId={conversationId}
-        mode={mode}
-        entries={entries}
-        turns={conv?.turns ?? NO_TURNS}
-        turn={threadTurn}
-        lastEnd={lastEnd}
-        creating={sendingHere && turn === null}
-        host={threadHost}
-        modelSize={modelSize}
-        unload={threadUnload}
-        asOfMs={view.asOfMs}
-        model={threadModel}
-        transcriptError={conv?.transcriptError ?? null}
-        inspectHref={
-          conversationId === null ? undefined : `/sessions/${encodeURIComponent(conversationId)}?tab=activity`
-        }
-        onTurnAction={onTurnAction}
-        canInstallAgent={canInstallAgent}
-        keptFor={keptFor}
-        actionDisabledReason={engineReason}
-        onStatus={announce}
-        contentRef={stick.contentRef}
-        folder={openFolder}
-        tempRoot={permissionTemp}
-        card={cardNode}
-        asking={turnAsks}
-        askCalls={askCalls}
-        marks={permissionMarks}
-        loginEnds={conv?.loginEnds}
-        compaction={conv?.compaction ?? null}
-        hookRun={conv?.hookRun ?? null}
-        recap={recapWait}
-        retry={conv?.retry ?? null}
-        runs={conv?.runs}
-        agentAsks={agentAsks}
-        jumpRef={threadJump}
-        onStopRun={stopRun}
-        agentHandlers={mode === 'work' ? agentHandlers : undefined}
-        openAgent={viewRow?.childId ?? null}
-        agentMarksOpen={marksOpen}
-        live={conv?.live}
-        onReadPdf={mode === 'work' && seesImages && pdfTool ? readPdfNow : undefined}
-        agentLive={conv?.conversation.hot === true}
-        rewind={threadRewind}
-        onRemoveRule={mode === 'work' ? removeThreadRule : undefined}
-        top={forkTop}
-      />
+      <UiViews echo={uiEcho} pages={uiPages.pages}>
+        <ChatThread
+          conversationId={conversationId}
+          mode={mode}
+          entries={entries}
+          turns={conv?.turns ?? NO_TURNS}
+          turn={threadTurn}
+          lastEnd={lastEnd}
+          creating={sendingHere && turn === null}
+          host={threadHost}
+          modelSize={modelSize}
+          unload={threadUnload}
+          asOfMs={view.asOfMs}
+          model={threadModel}
+          transcriptError={conv?.transcriptError ?? null}
+          inspectHref={
+            conversationId === null ? undefined : `/sessions/${encodeURIComponent(conversationId)}?tab=activity`
+          }
+          onTurnAction={onTurnAction}
+          ui={conv?.ui}
+          uiAct={uiAct}
+          canInstallAgent={canInstallAgent}
+          keptFor={keptFor}
+          actionDisabledReason={engineReason}
+          onStatus={announce}
+          contentRef={stick.contentRef}
+          folder={openFolder}
+          tempRoot={permissionTemp}
+          card={cardNode}
+          asking={turnAsks}
+          askCalls={askCalls}
+          marks={permissionMarks}
+          loginEnds={conv?.loginEnds}
+          compaction={conv?.compaction ?? null}
+          hookRun={conv?.hookRun ?? null}
+          recap={recapWait}
+          retry={conv?.retry ?? null}
+          runs={conv?.runs}
+          agentAsks={agentAsks}
+          jumpRef={threadJump}
+          onStopRun={stopRun}
+          agentHandlers={mode === 'work' ? agentHandlers : undefined}
+          openAgent={viewRow?.childId ?? null}
+          agentMarksOpen={marksOpen}
+          live={conv?.live}
+          onReadPdf={mode === 'work' && seesImages && pdfTool ? readPdfNow : undefined}
+          agentLive={conv?.conversation.hot === true}
+          rewind={threadRewind}
+          onRemoveRule={mode === 'work' ? removeThreadRule : undefined}
+          top={forkTop}
+        />
+      </UiViews>
     );
   }
 
@@ -3982,6 +4053,7 @@ export default function Chat(): ReactElement {
   return (
     <div ref={pageRef} className="min-w-0">
       <ChatFrame
+        covered={uiPages.covered}
         barStart={
           <>
             <ModeSwitch mode={mode} active={host?.active ?? []} onChange={switchMode} />
@@ -4195,11 +4267,13 @@ export default function Chat(): ReactElement {
                               off: (item) =>
                                 !steerOpen
                                   ? CHAT.queue.sendNowOffStarting
-                                  : item.files.length > 0
-                                    ? CHAT.queue.sendNowOffFiles
-                                    : isSlashText(item.text)
-                                      ? CHAT.queue.sendNowOffSlash
-                                      : null,
+                                  : item.view === true
+                                    ? CHAT.queue.sendNowOffView
+                                    : item.files.length > 0
+                                      ? CHAT.queue.sendNowOffFiles
+                                      : isSlashText(item.text)
+                                        ? CHAT.queue.sendNowOffSlash
+                                        : null,
                               busy: queueControls.sending,
                               onSend: queueControls.sendNow,
                             }
@@ -4285,6 +4359,7 @@ export default function Chat(): ReactElement {
       >
         <SwapCell active={threadKey} items={{ [threadKey]: body }} className="h-full" />
       </ChatFrame>
+      {uiPages.page}
       <div role="status" aria-live="polite" className="sr-only">
         <span key={status.n}>{status.text}</span>
       </div>

@@ -241,6 +241,7 @@ async function startFixtureRuntime(home: string, noticeControl: (event: NoticeEv
     codingAgents: { home, env: {} },
     prepareDelegation: async () => fixture.FIXTURE_COMMAND,
     chat: { ...harnessChatOptions(home, providers.baseUrls, engine.url), tempRoots: harnessTempRoot(home) },
+    genui: () => import('@mlx-node/genui'),
     systemOneHistoryPath: join(home, 'desktop', 'systemone-history.json'),
     whatsNew: { path: join(home, 'desktop', 'whats-new.json'), earlierData: false },
     imagesDir: join(home, 'images'),

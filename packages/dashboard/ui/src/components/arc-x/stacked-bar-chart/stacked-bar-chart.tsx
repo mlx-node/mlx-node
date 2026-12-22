@@ -7,13 +7,13 @@ import { ChartLegend, type LegendItem } from '../chart/chart-legend';
 import { tableCell, type ChartTableSpec } from '../chart/chart-table';
 import { ChartTooltip, type TooltipRow } from '../chart/chart-tooltip';
 import type { Rect } from '../chart/morph';
-import { barPath, svgId } from '../chart/paths';
+import { barPath, dropPath, svgId } from '../chart/paths';
 import { ReshapeBar } from '../chart/reshape-bar';
 import { bandIndex, bandLayout, linearScale, niceTicks, sparseLabels } from '../chart/scale';
 import type { ChartPoint, ChartSeries } from '../chart/types';
 import { useChartSize } from '../chart/use-chart-size';
 import { useReshape } from '../chart/use-reshape';
-import { defaultChartFormat, labelWidthPx, withUnit } from '../chart/value-format';
+import { defaultChartFormat, headWithUnit, labelWidthPx, withUnit } from '../chart/value-format';
 import { useRichMotion } from '../motion/use-entrance';
 import styles from './stacked-bar-chart.module.css';
 
@@ -117,17 +117,23 @@ function BarPlot(props: BarPlotProps): ReactElement {
   const plotWidth = plotWidthOf(width, 4);
 
   let high = 0;
+  /** Under 0 in grouped mode only: a stack of parts has no part under zero. */
+  let low = 0;
   for (const point of data) {
     if (mode === 'stacked') {
       let sum = 0;
       for (const item of visible) sum += Math.max(0, valueOf(point, item.key) ?? 0);
       high = Math.max(high, sum);
     } else {
-      for (const item of visible) high = Math.max(high, valueOf(point, item.key) ?? 0);
+      for (const item of visible) {
+        high = Math.max(high, valueOf(point, item.key) ?? 0);
+        low = Math.min(low, valueOf(point, item.key) ?? 0);
+      }
     }
   }
-  const axis = niceTicks(0, high > 0 ? high : 1);
+  const axis = niceTicks(low, high > 0 || low < 0 ? high : 1);
   const y = linearScale([axis.min, axis.max], [height, 0]);
+  const zero = y(0);
   const grouped = groupedLayout(count, plotWidth, visible.length);
   const layout = mode === 'stacked' ? bandLayout(count, plotWidth, MAX_BAR, STACK_GAP) : grouped.layout;
 
@@ -158,20 +164,21 @@ function BarPlot(props: BarPlotProps): ReactElement {
       const { barWidth, innerGap } = grouped;
       visible.forEach((item, slot) => {
         const value = valueOf(point, item.key);
-        if (value === null || value <= 0) return;
+        if (value === null || value === 0) return;
         const left = x + slot * (barWidth + innerGap);
-        const top = y(value);
+        const top = value > 0 ? y(value) : zero;
+        const bottom = value > 0 ? zero : y(value);
         bars.push({
           key: item.key,
           series: item,
           seriesIndex: series.indexOf(item),
-          rect: { x: left, y: top, width: barWidth, height: height - top },
-          d: barPath(left, top, barWidth, height, BAR_RADIUS),
+          rect: { x: left, y: top, width: barWidth, height: bottom - top },
+          d: (value > 0 ? barPath : dropPath)(left, top, barWidth, bottom, BAR_RADIUS),
         });
       });
     }
     const allNull = visible.every((item) => valueOf(point, item.key) === null);
-    const top = bars.reduce((min, bar) => Math.min(min, bar.rect.y), height);
+    const top = bars.reduce((min, bar) => Math.min(min, bar.rect.y), zero);
     return { point, index, x, bars, allNull, top };
   });
 
@@ -247,7 +254,7 @@ function BarPlot(props: BarPlotProps): ReactElement {
   };
 
   const table: ChartTableSpec = {
-    head: ['Period', ...series.map((item) => `${item.label} (${props.unit})`), ...(withTotal ? ['Total'] : [])],
+    head: ['Period', ...series.map((item) => headWithUnit(item.label, props.unit)), ...(withTotal ? ['Total'] : [])],
     rows: data.map((point) => ({
       key: point.key,
       current: props.selectedKey === point.key,
@@ -287,7 +294,7 @@ function BarPlot(props: BarPlotProps): ReactElement {
     ({
       '--i': index,
       '--n': Math.max(1, count),
-      transformOrigin: `${String(x)}px ${String(height)}px`,
+      transformOrigin: `${String(x)}px ${String(zero)}px`,
     }) as CSSProperties;
 
   return (
@@ -340,7 +347,7 @@ function BarPlot(props: BarPlotProps): ReactElement {
                   '--c': bar.series.color,
                   ...(alt ? { fill: `url("#${uid}-h${String(bar.seriesIndex)}")` } : {}),
                 } as CSSProperties;
-                const born = mounted ? { x: bar.rect.x, y: height, width: bar.rect.width, height: 0 } : undefined;
+                const born = mounted ? { x: bar.rect.x, y: zero, width: bar.rect.width, height: 0 } : undefined;
                 return rich ? (
                   <ReshapeBar
                     key={bar.key}
@@ -362,7 +369,7 @@ function BarPlot(props: BarPlotProps): ReactElement {
                 );
               })}
               {column.allNull ? (
-                <rect className={styles.dash} x={column.x + layout.band / 2 - 3} y={height - 2} width={6} height={2} />
+                <rect className={styles.dash} x={column.x + layout.band / 2 - 3} y={zero - 2} width={6} height={2} />
               ) : null}
               {props.selectedKey === column.point.key ? (
                 <rect className={styles.selected} x={column.x} y={height + 3} width={layout.band} height={2} />
