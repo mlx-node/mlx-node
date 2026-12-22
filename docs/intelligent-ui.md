@@ -1726,7 +1726,7 @@ Data
   One Row per line. Cells are strings, numbers or null. Numbers stay numbers: 14, not "14". A Row can take a tone.
 - <Chart kind="bar" labels={["Mon", "Tue"]} series={[{name: "Rain", values: [3, 0]}]} unit="mm" title="…"/>
   kind: bar, line or area. At most 8 series. Add stacked for stacked bars. Three more kinds:
-  share: parts of one whole, 1 series. funnel: stages that get smaller, 1 series.
+  share: parts of one whole, 1 series, 2 to 12 labels. funnel: stages that get smaller, 1 series, 2 to 8 labels.
   radar: 1 to 3 options (series) over 3 to 8 scores (labels).
 - <Flow links={[["Salary", "Rent", 1500], ["Salary", "Food", 600]]} unit="$" title="…"/>
   Where an amount goes: from, to, amount. Links can follow each other, never in a circle.

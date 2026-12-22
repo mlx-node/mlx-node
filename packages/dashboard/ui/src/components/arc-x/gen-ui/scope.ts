@@ -28,6 +28,8 @@ export interface UiScope {
   fresh: ReadonlySet<string>;
   /** Seconds each part of the newest batch waits before it enters; a part that is not in it does not move. */
   delays: ReadonlyMap<string, number>;
+  /** The `Details` that a person opened or closed, for one that comes back with its tab. */
+  opened: Map<string, boolean>;
   /** Inline Markdown, drawn as the answer draws its words. */
   markdown: (text: string) => ReactNode;
   /** The fence's text, for "Show source". */

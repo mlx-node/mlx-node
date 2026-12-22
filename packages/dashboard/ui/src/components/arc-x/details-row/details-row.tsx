@@ -12,6 +12,7 @@ export interface DetailsRowProps {
   label: string;
   /** The first look only; then the row keeps its own state. */
   defaultOpen: boolean;
+  onOpenChange?: (open: boolean) => void;
   /** Drawn from the first opening on. */
   children: ReactNode;
 }
@@ -55,7 +56,7 @@ const PANEL_STILL: Variants = {
 const INSIDE_STILL: Variants = { open: { y: 0, filter: 'none' }, closed: { y: 0, filter: 'none' } };
 
 /** A line that opens parts under it. */
-export function DetailsRow({ label, defaultOpen, children }: DetailsRowProps): ReactElement {
+export function DetailsRow({ label, defaultOpen, onOpenChange, children }: DetailsRowProps): ReactElement {
   const still = useStaticMotion();
   const buttonId = useId();
   const panelId = useId();
@@ -74,6 +75,7 @@ export function DetailsRow({ label, defaultOpen, children }: DetailsRowProps): R
         onClick={() => {
           setOpen(!open);
           setDrawn(true);
+          onOpenChange?.(!open);
         }}
       >
         <span className={styles.label}>{label}</span>

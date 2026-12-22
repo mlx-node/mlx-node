@@ -25,6 +25,7 @@ import { CHAT } from '../../../lib/chat-strings';
 import { Button } from '../../arc/button/button';
 import { motionTokens } from '../../arc/motion-tokens';
 import { useStaticMotion } from '../motion/use-static-motion';
+import { reveal } from '../picker-field/reveal';
 import { Reels, type ReelColumn, type ReelsHandle } from '../reels/reels';
 import {
   addDays,
@@ -205,6 +206,8 @@ export function MonthPanel({ value, min, max, onPick }: MonthPanelProps): ReactE
     if (button === null || button === undefined) return;
     focusNext.current = false;
     button.focus({ preventScroll: true });
+    const panel = button.closest<HTMLElement>('[role="dialog"]');
+    if (panel !== null) reveal(panel, button);
   });
 
   const onDayKeyDown = (event: KeyboardEvent, day: Day): void => {

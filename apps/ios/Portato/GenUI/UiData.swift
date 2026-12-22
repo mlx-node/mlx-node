@@ -8,6 +8,7 @@ struct UiTable: View {
   let part: UiPart
   let scope: UiScope
   @Environment(\.accessibilityReduceMotion) private var reduce
+  @Environment(\.uiBeside) private var isBeside
   @State private var sort: Sort?
 
   private struct Sort: Equatable {
@@ -73,7 +74,7 @@ struct UiTable: View {
   private func scrolling(_ columns: [Column], _ rows: [UiPart]) -> some View {
     ScrollView(.horizontal) { grid(columns, rows) }
       .scrollIndicators(.hidden)
-      .scrollClipDisabled()
+      .scrollClipDisabled(!isBeside)
   }
 
   /// Each column is as wide as its words. The free width goes to the gaps, which are columns of their own.

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { CHAT } from '../../../lib/chat-strings';
 import { useStaticMotion } from '../motion/use-static-motion';
 import { PickerField } from '../picker-field/picker-field';
-import { dayText, showDay, type Day, type DayLimits } from './calendar-day';
+import { showDay, type Day, type DayLimits } from './calendar-day';
 import styles from './date-field.module.css';
 import { MonthPanel } from './month-panel';
 
@@ -54,7 +54,8 @@ export function DateField(props: DateFieldProps): ReactElement {
         min={min}
         max={max}
         onPick={(day) => {
-          if (value === null || dayText(day) !== dayText(value)) onValueChange(day);
+          // Also the day that shows already: it can stand there only because of a limit that moved.
+          onValueChange(day);
           window.clearTimeout(closing.current);
           if (still) setOpen(false);
           else closing.current = window.setTimeout(() => setOpen(false), STAY);

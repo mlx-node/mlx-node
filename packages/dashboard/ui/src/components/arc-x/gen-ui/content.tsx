@@ -47,8 +47,13 @@ export function UiRating({ node }: { node: UiNode }): ReactElement {
 }
 
 export function UiDetails({ node, children }: { node: UiNode; children: ReactNode }): ReactElement {
+  const { opened } = useUiScope();
   return (
-    <DetailsRow label={shown(node.props.label)} defaultOpen={flag(node, 'open')}>
+    <DetailsRow
+      label={shown(node.props.label)}
+      defaultOpen={opened.get(node.id) ?? flag(node, 'open')}
+      onOpenChange={(open) => opened.set(node.id, open)}
+    >
       <div className={styles.column}>{children}</div>
     </DetailsRow>
   );

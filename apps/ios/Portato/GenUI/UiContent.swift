@@ -209,23 +209,16 @@ struct UiDetails: View {
   let part: UiPart
   let scope: UiScope
   @Environment(\.accessibilityReduceMotion) private var reduce
-  @State private var isOpen: Bool
-  /// The parts are drawn from the first opening on, so that they keep their own state.
-  @State private var isDrawn: Bool
 
-  init(part: UiPart, scope: UiScope) {
-    (self.part, self.scope) = (part, scope)
-    let isOpen = part.node.flag("open")
-    _isOpen = State(initialValue: isOpen)
-    _isDrawn = State(initialValue: isOpen)
-  }
+  private var isOpen: Bool { scope.opened.rows[part.id] ?? part.node.flag("open") }
+  /// The parts are drawn from the first opening on, so that they keep their own state.
+  private var isDrawn: Bool { scope.opened.rows[part.id] != nil || part.node.flag("open") }
 
   var body: some View {
     let label = part.node.string("label") ?? ""
     VStack(alignment: .leading, spacing: 0) {
       Button {
-        isOpen.toggle()
-        isDrawn = true
+        scope.opened.rows[part.id] = !isOpen
       } label: {
         HStack(spacing: 20) {
           Text(label)

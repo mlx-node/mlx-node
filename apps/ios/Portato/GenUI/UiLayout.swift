@@ -6,6 +6,8 @@ extension EnvironmentValues {
   @Entry var uiCardTitle: String?
   /// The parts stand side by side, in the middle or at the end: a row of a control is only as wide as its words.
   @Entry var uiHugs = false
+  /// Another part stands beside this one, with no edge of a card between them: what scrolls sideways stays in its place.
+  @Entry var uiBeside = false
 }
 
 /// A titled surface: the panel of the desktop. A card inside a card has no surface of its own.
@@ -13,6 +15,7 @@ struct UiCard: View {
   let part: UiPart
   let scope: UiScope
   @Environment(\.uiCardTitle) private var outer
+  @Environment(\.uiBeside) private var isBeside
 
   var body: some View {
     let title = part.node.string("title") ?? "", subtitle = part.node.string("subtitle") ?? ""
@@ -25,6 +28,7 @@ struct UiCard: View {
         .fixedSize(horizontal: false, vertical: true)
       }
       UiRows(parts: part.kids, scope: scope, gap: 16).environment(\.uiCardTitle, title).environment(\.uiHugs, false)
+        .environment(\.uiBeside, outer != nil && isBeside)
     }
     if outer == nil {
       // Cards side by side end on one line.
@@ -103,7 +107,7 @@ struct UiStack: View {
     } else if part.node.string("direction") == "row" {
       ViewThatFits(in: .horizontal) {
         HStack(alignment: align == "center" ? .center : align == "end" ? .bottom : .top, spacing: gap) {
-          UiKids(parts: part.kids, scope: scope).environment(\.uiHugs, true)
+          UiKids(parts: part.kids, scope: scope).environment(\.uiHugs, true).environment(\.uiBeside, true)
         }
         column
       }
@@ -121,7 +125,7 @@ struct UiColumns: View {
 
   var body: some View {
     ColumnsLayout(minimum: part.isStats ? 140 : 220, spacing: part.isStats ? 16 : 12) {
-      UiKids(parts: part.kids, scope: scope).environment(\.uiHugs, false)
+      UiKids(parts: part.kids, scope: scope).environment(\.uiHugs, false).environment(\.uiBeside, true)
     }
   }
 }

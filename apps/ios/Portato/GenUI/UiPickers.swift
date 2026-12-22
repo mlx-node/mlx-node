@@ -234,12 +234,12 @@ private struct DayPicker: View {
       ScrollView {
         DayCalendar(
           day: shown, first: UiDay.first.held(min: min, max: max), last: UiDay.last.held(min: min, max: max),
-          calendar: calendar, pick: { if $0 != day { set($0) } }, turn: { if day == nil { marked = $0 } }
+          calendar: calendar, pick: { set($0) }, turn: { if day == nil { marked = $0 } }
         )
         .frame(width: 320)
       }
       .scrollBounceBehavior(.basedOnSize)
-      PickerKeys(isSet: day != nil, clear: { set(nil) }, done: { if day == nil { set(shown) } })
+      PickerKeys(isSet: day != nil, clear: { set(nil) }, done: { set(shown) })
     }
     .padding(.horizontal, 8)
   }
@@ -266,7 +266,9 @@ private struct DayCalendar: UIViewRepresentable {
       let month = UiDay(date, in: shown.calendar), days = UiDay.days(of: month.month, month.year)
       guard let day = UiDay(year: month.year, month: month.month, day: min(shown.day.day, days)) else { return }
       // The wheels set the date, as in the system's date picker. The arrows only turn the page.
-      if hasWheels(view) { shown.pick(day.held(min: shown.first, max: shown.last)) } else { shown.turn(day) }
+      guard hasWheels(view) else { return shown.turn(day) }
+      let next = day.held(min: shown.first, max: shown.last)
+      if next != shown.day { shown.pick(next) }
     }
 
     private func hasWheels(_ view: UIView) -> Bool {

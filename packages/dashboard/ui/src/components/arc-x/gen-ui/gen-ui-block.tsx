@@ -163,6 +163,8 @@ export const GenUiBlock = memo(function GenUiBlock(props: GenUiBlockProps): Reac
     });
   }
 
+  const [opened] = useState(() => new Map<string, boolean>());
+
   const scope = useMemo<UiScope>(
     () => ({
       fence,
@@ -172,10 +174,11 @@ export const GenUiBlock = memo(function GenUiBlock(props: GenUiBlockProps): Reac
       sent,
       fresh: marks.fresh,
       delays: arrivals.delays,
+      opened,
       markdown: props.markdown,
       source: props.source,
     }),
-    [fence, ref, act, values, sent, marks.fresh, arrivals.delays, props.markdown, props.source],
+    [fence, ref, act, values, sent, marks.fresh, arrivals.delays, opened, props.markdown, props.source],
   );
 
   const problem =

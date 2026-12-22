@@ -68,6 +68,7 @@ private struct FlowPlot: View {
   /// The width of the card.
   let room: CGFloat
   @Environment(\.accessibilityReduceMotion) private var reduce
+  @Environment(\.uiBeside) private var isBeside
   /// The id of the picked name or link: the places change when a name comes or goes.
   @State private var picked: String?
   /// The trace drains in the color it came in.
@@ -152,7 +153,7 @@ private struct FlowPlot: View {
     }
     .scrollIndicators(.hidden)
     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-    .scrollClipDisabled()
+    .scrollClipDisabled(!isBeside)
     // The tip stays by its mark, in the part that is on the screen.
     .onScrollGeometryChange(for: CGFloat.self, of: \.contentOffset.x) { scrolled = $1 }
     .firstDraw($isDrawn, Motion.smooth)

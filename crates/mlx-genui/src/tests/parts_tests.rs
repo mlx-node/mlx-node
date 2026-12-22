@@ -698,6 +698,21 @@ fn two_dates_that_limit_each_other_settle_on_a_good_pair() {
 }
 
 #[test]
+fn a_held_date_that_was_picked_again_stays() {
+    let source = "<State start=\"2027-05-01\" end=\"2027-05-05\"/><DateField bind=\"start\"/><DateField bind=\"end\" min={start}/>";
+    for (picks_again, want) in [(true, "2027-05-10"), (false, "2027-05-05")] {
+        let (mut d, _, _) = tree(source);
+        put_in(&mut d, "start", json!("2027-05-10"), 1.0);
+        assert_eq!(values(&d)["end"], "2027-05-10");
+        if picks_again {
+            put_in(&mut d, "end", json!("2027-05-10"), 2.0);
+        }
+        put_in(&mut d, "start", json!("2027-05-01"), 3.0);
+        assert_eq!(values(&d)["end"], want, "{picks_again}");
+    }
+}
+
+#[test]
 fn the_values_of_a_date_field() {
     let (mut d, _, m) = tree(
         "<State a=\"2027-05-20\" b=\"May 3\" c=\"2026-01-01\" e={null}/><DateField bind=\"a\"/><DateField bind=\"b\"/><DateField bind=\"c\" min={a}/><DateField bind=\"e\" min=\"2027-01-01\"/><DateField bind=\"f\"/>",

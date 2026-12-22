@@ -74,14 +74,24 @@ final class UiArrivals {
   func delay(_ id: String) -> Double? { delays[id] }
 }
 
+/// The `Details` that the person opened or closed. It stands over the parts, so a tab that comes back, or a row that
+/// becomes a column, finds it.
+@Observable
+final class UiOpened {
+  var rows: [String: Bool] = [:]
+}
+
 /// Everything a part needs besides its own data. Equal while the fence keeps its key and status.
 struct UiScope: Equatable {
   /// Nil until the view settled: its inputs and buttons wait until then.
   let fence: UiFenceRef?
   let act: UiAct
   let arrivals: UiArrivals
+  let opened: UiOpened
 
-  static func == (a: UiScope, b: UiScope) -> Bool { a.fence == b.fence && a.act === b.act && a.arrivals === b.arrivals }
+  static func == (a: UiScope, b: UiScope) -> Bool {
+    a.fence == b.fence && a.act === b.act && a.arrivals === b.arrivals && a.opened === b.opened
+  }
 }
 
 extension EnvironmentValues {
@@ -106,6 +116,7 @@ struct UiBlockView: View {
   let block: UiBlock
   let act: UiAct
   @State private var arrivals = UiArrivals()
+  @State private var opened = UiOpened()
 
   static let fix = "Fix the broken view in your last answer."
 
@@ -144,7 +155,8 @@ struct UiBlockView: View {
   private var parts: some View {
     let parts = UiPart.tree(block.fence, fresh: block.fresh)
     arrivals.see(UiPart.order(parts), enters: block.fence.meta.status == .streaming)
-    let scope = UiScope(fence: block.fence.meta.status == .settled ? block.ref : nil, act: act, arrivals: arrivals)
+    let scope = UiScope(
+      fence: block.fence.meta.status == .settled ? block.ref : nil, act: act, arrivals: arrivals, opened: opened)
     return VStack(alignment: .leading, spacing: 12) { UiKids(parts: parts, scope: scope) }
   }
 

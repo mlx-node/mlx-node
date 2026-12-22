@@ -106,6 +106,18 @@ const DETAILS = card(
   text('The part after them follows the height.'),
 );
 
+const DETAILS_TABS: Part = {
+  tag: 'Tabs',
+  kids: [
+    {
+      tag: 'Tab',
+      props: { label: 'Pack' },
+      kids: [{ tag: 'Details', props: { label: 'What to pack' }, kids: [text('A coat and a hat.')] }],
+    },
+    { tag: 'Tab', props: { label: 'Money' }, kids: [text('Bring cash.')] },
+  ],
+};
+
 const DETAILS_STACK: Part = {
   tag: 'Stack',
   props: { direction: 'column', gap: 'l', align: 'start' },
@@ -232,6 +244,7 @@ const BUILT: readonly Built[] = [
   builtOf('timeline of 50 events', at(TIMELINE_MANY, '0'), {}, NARROW),
   ...both('details', DETAILS, { passport: true, shoes: false, inside: '' }),
   ...both('details in a Stack', DETAILS_STACK),
+  builtOf('details in tabs', at(DETAILS_TABS, '0')),
   ...both('rating', RATING, { four: 4, none: 0, ten: 7 }),
   ...both('rating and check in a row', RATING_ROW, { four: 4, passport: true }),
   ...both('20 checks', CHECKS, CHECK_VALUES),

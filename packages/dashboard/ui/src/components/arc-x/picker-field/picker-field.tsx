@@ -10,6 +10,7 @@ import { motionTokens } from '../../arc/motion-tokens';
 import { Popover, PopoverContent, PopoverTrigger } from '../../arc/popover/popover';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './picker-field.module.css';
+import { reveal } from './reveal';
 
 export interface PickerFieldProps {
   label: string;
@@ -115,6 +116,10 @@ export function PickerField(props: PickerFieldProps): ReactElement {
             if (node === null) return;
             event.preventDefault();
             node.focus({ preventScroll: true });
+            // The panel has its place and its height only with the next frame.
+            requestAnimationFrame(() => {
+              if (panel.current !== null) reveal(panel.current, node);
+            });
           }}
           onCloseAutoFocus={(event) => {
             // A press on another control keeps the focus there; anywhere else it comes back to the field.
