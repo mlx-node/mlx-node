@@ -159,6 +159,7 @@ struct PersonalTests {
       ("REMINDER_SET id=j_1 at=2026-12-25T17:00 friday", at.map { .reminder(job: "j_1", at: $0) }),
       ("TASK_STARTED id=j_2", .task(job: "j_2", at: nil)), ("TASK_SET id=j_2 at=2026-12-25T17:00", .task(job: "j_2", at: at)),
       ("ROUTINE_DRAFT shown id=j_3", .draft(job: "j_3")), ("MONITOR_DRAFT shown id=j_3", .draft(job: "j_3")),
+      ("REMINDER_DRAFT shown id=j_3", .draft(job: "j_3")), ("TASK_DRAFT shown id=j_3", .draft(job: "j_3")),
       ("ROUTINE_CHANGED id=j_4", .changed(job: "j_4")),
       ("JOB_SET id=all state=paused until=2026-12-25T17:00", .jobSet(job: "all", state: .paused, until: at)),
       ("JOB_SET id=j_4 state=off", .jobSet(job: "j_4", state: .off, until: nil)),
@@ -210,6 +211,7 @@ struct PersonalTests {
     let news: [[String: JSON]] = [["reads": "mail"], ["delivery": "sms"], ["target": ["type": "mail"]], ["target": nil]]
     for new in news { #expect(job(new)?.input.isUnknown == true, "\(new)") }
     #expect(job(["kind": "routine", "target": nil])?.input.isUnknown == false)
+    #expect(job([:])?.isFromPage == false && job(["fromPage": true])?.isFromPage == true)
     // A change that this app cannot read is still a change.
     let change = try #require(job(["state": "on", "proposal": ["input": ["kind": "dream"], "when": "At night"]]))
     #expect(change.isProposed && change.proposal?.input.isUnknown == true && !change.input.isUnknown)

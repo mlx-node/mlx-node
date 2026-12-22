@@ -58,7 +58,14 @@ final class PersonalActions {
   // MARK: Jobs
 
   func accept(_ job: PersonalJob, _ isAccepted: Bool) async {
-    await notice.run { [store] () throws(RemoteError) in try await store.answer(proposal: job, accept: isAccepted) }
+    let isDone = await notice.run { [store] () throws(RemoteError) in
+      try await store.answer(proposal: job, accept: isAccepted)
+    }
+    guard isDone else { return }
+    // The card goes with its button.
+    let isNew = job.state == .draft
+    let words = isAccepted ? (isNew ? "It is on" : "Changed") : (isNew ? "Not turned on" : "Not changed")
+    AccessibilityNotification.Announcement(words).post()
   }
 
   /// `words` take the place of the button.

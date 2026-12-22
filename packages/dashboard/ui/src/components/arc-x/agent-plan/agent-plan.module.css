@@ -237,6 +237,12 @@
   justify-self: center;
 }
 
+.note {
+  padding-left: calc(var(--ap-lead) + var(--ap-gap));
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
 .answers {
   display: flex;
   flex-wrap: wrap;

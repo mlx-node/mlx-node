@@ -330,7 +330,7 @@ export function typedNow(typed: readonly string[]): string[] {
 }
 
 /** Too short to say all by itself. */
-export function isShort(message: string): boolean {
+function isShort(message: string): boolean {
   return wordCount(wordsOf(message)) < SHORT_MESSAGE;
 }
 

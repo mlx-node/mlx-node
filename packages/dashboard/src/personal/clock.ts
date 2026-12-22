@@ -5,7 +5,7 @@
 
 import { BRIEF_LATE_MAX_MS, briefPlan, nextBriefAt } from './brief.js';
 import { firstTime, lastMissed, nextTime, ROUTINE_LATE_MAX_MS, timeAfter } from './plan.js';
-import type { JobRow, MessageRow, PersonalNotices, PersonalStore } from './ports.js';
+import type { JobPatch, JobRow, MessageRow, PersonalNotices, PersonalStore } from './ports.js';
 import { plainMessage, plannedAt } from './run-end.js';
 import type { Runner } from './runner.js';
 import { bodyOf, sendDue, sendReturned } from './tell.js';
@@ -25,6 +25,8 @@ const BRIEF_WAIT_MS = 15 * MINUTE_MS;
 const ROUTINE_RUNS_A_DAY = 24;
 const LIST_ROWS = 8;
 const LATER_MAX = 500;
+/** After the last time of a job. A change of it that still waits was for a time that is over now. */
+const OVER = { nextAt: null, proposal: null } satisfies JobPatch;
 
 const TIME_KEY = 'clock.time';
 const ZONE_KEY = 'clock.zone';
@@ -183,7 +185,7 @@ export class Clock {
       } else if (job.nextAt === null && !store.openRuns().some((run) => run.jobId === job.id)) {
         // The user changed it while its last run worked, so the end of that run did not count for it.
         const isOver = job.plan.type === 'once' && job.plan.at <= now;
-        store.patchJob(job.id, isOver ? { state: 'ended' } : { nextAt: firstTime(job, now, zone) });
+        store.patchJob(job.id, isOver ? { ...OVER, state: 'ended' } : { nextAt: firstTime(job, now, zone) });
       }
     }
   }
@@ -257,10 +259,10 @@ export class Clock {
         input: null,
         sources: [],
       },
-      { nextAt: next },
+      next === null ? OVER : { nextAt: next },
     );
     // This very time ran already: the job must still move on, or it is due with each tick.
-    if (run === null) store.patchJob(job.id, next === null ? { nextAt: null, state: 'ended' } : { nextAt: next });
+    if (run === null) store.patchJob(job.id, next === null ? { ...OVER, state: 'ended' } : { nextAt: next });
     return run;
   }
 
@@ -336,7 +338,7 @@ export class Clock {
       ends.forgetDropped();
     }
     for (const job of due) {
-      if (job.plan.type === 'once') store.patchJob(job.id, { state: 'ended', nextAt: null });
+      if (job.plan.type === 'once') store.patchJob(job.id, { ...OVER, state: 'ended' });
       else {
         const nextAt = job.kind === 'monitor' ? now : timeAfter(job.plan, job.nextAt!, now, zone);
         store.patchJob(job.id, { nextAt });

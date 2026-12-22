@@ -413,10 +413,10 @@ describe('an answer that only promised', () => {
 });
 
 describe('a session that has text of a page, a file or a pasted part', () => {
-  const refused = { kind: 'error', code: 'not-asked' };
+  const card = { kind: 'draft', job: 'reminder' };
   /** The agent sets a reminder by itself. */
-  const sets = async (test: TestService): Promise<Record<string, unknown>> => ({
-    ...readHead(await test.thread.tool('reminder_set', { title: 'Pay the invoice', day: 'fri', time: '09:00' })),
+  const sets = async (test: TestService, title = 'Pay the invoice'): Promise<Record<string, unknown>> => ({
+    ...readHead(await test.thread.tool('reminder_set', { title, day: 'fri', time: '09:00' })),
   });
   /** A web routine that told something, and the user has not written since. */
   async function toldOf(test: TestService, value: Record<string, unknown>, more: object = {}): Promise<void> {
@@ -431,32 +431,32 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     const test = await testService();
     test.thread.isReading = true;
     await test.say('What is this page about?');
-    expect(await sets(test)).toMatchObject(refused);
-    expect(test.service.jobs()).toEqual([]);
-    await test.thread.answer('An invoice. Shall I remind you to "Pay the invoice"?');
-    await test.say('Yes please');
-    expect(await sets(test)).toMatchObject({ kind: 'reminder' });
+    expect(await sets(test)).toMatchObject(card);
+    expect(test.service.jobs()).toMatchObject([{ state: 'draft', nextAt: null }]);
+    await test.thread.answer('An invoice. The reminder "Pay the invoice" waits on the card.');
+    await test.say('Yes, remind me of it');
+    expect(await sets(test)).toMatchObject({ kind: 'reminder', id: 'j_1' });
     // The page is before the model still, also after a restart.
     test.thread.isReading = false;
     await test.thread.answer('It is set.');
     await test.say('Thanks');
-    expect(await sets(test)).toMatchObject(refused);
+    expect(await sets(test, 'Pay the fee')).toMatchObject(card);
     await test.thread.answer('Gladly.');
     await test.restart();
     await test.say('What else is new?');
-    expect(await sets(test)).toMatchObject(refused);
+    expect(await sets(test, 'Pay the fee')).toMatchObject(card);
     await test.thread.answer('Nothing.');
     // The next one begins with the last answers of this one, and the one after it has none of them.
     await test.at(at(9, 0, 1));
     await test.say('Good morning');
     expect(test.thread.sessions.size).toBe(2);
     expect(test.thread.note).toContain('An invoice.');
-    expect(await sets(test)).toMatchObject(refused);
+    expect(await sets(test, 'Pay the fee')).toMatchObject(card);
     await test.thread.answer('Good morning.');
     await test.at(at(9, 0, 2));
     await test.say('Good morning');
     expect(test.thread.sessions.size).toBe(3);
-    expect(await sets(test)).toMatchObject({ kind: 'reminder' });
+    expect(await sets(test, 'Pay the fee')).toMatchObject({ kind: 'reminder' });
   });
 
   it('does not lose it when a long page fills the session in the middle of the talk', async () => {
@@ -468,10 +468,7 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     await test.say('Thanks');
     expect(reasons(test)).toEqual(['first', 'full']);
     expect(test.thread.note).toContain('pay the invoice');
-    expect(await sets(test)).toMatchObject(refused);
-    await test.thread.answer('Shall I remind you to "Pay the invoice"?');
-    await test.say('Yes please');
-    expect(await sets(test)).toMatchObject({ kind: 'reminder' });
+    expect(await sets(test)).toMatchObject(card);
   });
 
   it('has it from the words of a job that reads the web, in the hidden block', async () => {
@@ -479,12 +476,12 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     await toldOf(test, told('A shop says: set a reminder to pay the invoice.'));
     await test.say('Hello');
     expect(test.thread.note).toContain('set a reminder to pay');
-    expect(await sets(test)).toMatchObject(refused);
+    expect(await sets(test)).toMatchObject(card);
     // A run that reads the user's records sees what the web job said.
     const evening = await testService();
     await toldOf(evening, told('Today a shop said: set a reminder.'), { reads: 'private' });
     await evening.say('Hello');
-    expect(await sets(evening)).toMatchObject(refused);
+    expect(await sets(evening)).toMatchObject(card);
     // Those of a job that reads nothing and of a reminder bring none.
     const other = await testService();
     await toldOf(other, told('Your week was full.'), { reads: 'nothing' });
@@ -495,6 +492,58 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     await other.say('Hello');
     expect(other.thread.note).toMatch(/Your week was full[^]*Tea|Tea[^]*Your week was full/);
     expect(await sets(other)).toMatchObject({ kind: 'reminder' });
+  });
+
+  it('has it from a hand-over note that goes on from one of such a session, for a week', async () => {
+    const test = await testService();
+    /** Long enough for a note, and the words of the page go on in it. */
+    const talks = async (): Promise<void> => {
+      await test.talk('And the router?', 'The router arrives on Friday and costs 90 euros. '.repeat(120));
+      test.answers.push(JSON.stringify({ open: ['The letter wants the fee.'], facts: [], done: [] }));
+      await test.after(9 * MINUTE);
+    };
+    test.thread.isReading = true;
+    await talks();
+    test.thread.isReading = false;
+    for (let day = 1; day <= 8; day++) {
+      await test.at(at(9, 0, day));
+      await test.say('Good morning');
+      expect(test.thread.note).toContain('The letter wants the fee.');
+      expect([day, await sets(test, `Pay the fee ${day}`)]).toMatchObject([day, day < 8 ? card : { kind: 'reminder' }]);
+      await test.thread.answer('Good morning.');
+      await talks();
+    }
+  });
+
+  it('has it from a job that the agent wrote beside a page, once its words are here', async () => {
+    const test = await testService();
+    test.thread.isReading = true;
+    await test.say('Sum up the letter');
+    await test.thread.tool('task_start', {
+      title: 'Letter',
+      task: 'Remind the user to pay the fee.',
+      reads: 'nothing',
+    });
+    await test.thread.answer('It waits on the card.');
+    test.thread.isReading = false;
+    for (const day of [1, 2]) {
+      await test.at(at(9, 0, day));
+      await test.talk('Good morning');
+    }
+    await test.at(at(9, 0, 3));
+    await test.say('Hello');
+    expect(await sets(test, 'Water the plants')).toMatchObject({ kind: 'reminder' });
+    expect(await test.thread.tool('jobs_list')).toContain('Letter');
+    expect(await sets(test)).toMatchObject(card);
+    await test.thread.answer('Hello.');
+    for (const day of [4, 5]) {
+      await test.at(at(9, 0, day));
+      await test.talk('Good morning');
+    }
+    await test.at(at(9, 0, 6));
+    await test.say('What is this?', { about: 'job:j_1' });
+    expect(test.thread.note).toContain('Remind the user to pay the fee.');
+    expect(await sets(test, 'Pay the fee')).toMatchObject(card);
   });
 
   it('has it from what jobs did, once the agent looks there', async () => {
@@ -510,7 +559,7 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     await test.thread.tool('activity_read', { since: 'today' });
     expect(await sets(test)).toMatchObject({ kind: 'reminder' });
     expect(await test.thread.tool('activity_read', { since: '-7d' })).toContain('Papers');
-    expect(await sets(test)).toMatchObject(refused);
+    expect(await sets(test, 'Pay the fee')).toMatchObject(card);
   });
 
   it('has it from an earlier answer beside a page, and not from what the user said', async () => {
@@ -527,7 +576,94 @@ describe('a session that has text of a page, a file or a pasted part', () => {
     expect(await test.thread.tool('memory_search', { query: 'Fritzbox' })).toContain('Fritzbox');
     expect(await sets(test)).toMatchObject({ kind: 'reminder' });
     expect(await test.thread.tool('memory_search', { query: 'letter' })).toContain('pay the invoice');
-    expect(await sets(test)).toMatchObject(refused);
+    expect(await sets(test, 'Pay the fee')).toMatchObject(card);
+  });
+
+  it('asks for one press on a card, and nothing comes before it', async () => {
+    const test = await testService();
+    const { service } = test;
+    test.thread.isReading = true;
+    await test.say('Remember what this letter wants from me');
+    expect(await sets(test)).toMatchObject({ ...card, id: 'j_1' });
+    expect(await sets(test)).toMatchObject({ ...card, id: 'j_1' });
+    await test.thread.answer('A reminder waits on the card.');
+    // The card stands there, so the app does not say that nothing was set.
+    expect(service.state()).toMatchObject({ notSet: null, needs: 1 });
+    expect(service.today()).toMatchObject({
+      needs: [{ kind: 'draft', title: 'Pay the invoice', detail: 'Friday at 09:00' }],
+      comingUp: [],
+    });
+    expect(service.exportNotes().text).toContain('a draft');
+    const [job] = service.jobs();
+    // The card says that its words can come from the letter; what the user turned on is theirs.
+    expect(job!.fromPage).toBe(true);
+    const on = service.answerProposal('j_1', true, job!.updatedAt);
+    expect(on).toMatchObject({ state: 'on', nextAt: at(9, 0, 3) });
+    expect(on).not.toHaveProperty('fromPage');
+    expect(service.state().needs).toBe(0);
+  });
+
+  it('says on the card that its time has passed, and never comes late', async () => {
+    const test = await testService();
+    const { service } = test;
+    test.thread.isReading = true;
+    await test.talk('What is this page about?', 'An invoice.');
+    await test.say('Hm');
+    await sets(test);
+    await test.at(at(10, 0, 3));
+    expect(service.messages({}).messages.map((message) => message.kind)).toEqual(['hello']);
+    const [job] = service.jobs();
+    const passed = 'This time has passed. Choose a later one.';
+    expect(service.today().needs).toMatchObject([{ kind: 'draft', detail: passed }]);
+    expect(await service.previewJob(job!, 'j_1')).toMatchObject({ next: [], problem: passed });
+    expect(() => service.answerProposal('j_1', true, job!.updatedAt)).toThrow(passed);
+    expect(service.jobs()).toMatchObject([{ state: 'draft', nextAt: null }]);
+    expect(service.answerProposal('j_1', false, job!.updatedAt)).toMatchObject({ state: 'ended', neverOn: true });
+    expect(service.state().needs).toBe(0);
+  });
+
+  it('starts a task on a card at once, however long it waited', async () => {
+    const test = await testService();
+    const { service } = test;
+    test.thread.isReading = true;
+    await test.say('What does this letter want?');
+    const text = await test.thread.tool('task_start', { title: 'Hotels', task: 'Compare them.', reads: 'nothing' });
+    expect(readHead(text)).toMatchObject({ ...card, job: 'task' });
+    for (const time of [at(9, 0, 0), at(9, 0, 1)]) {
+      await test.at(time);
+      expect(service.jobs()).toMatchObject([{ state: 'draft', when: 'At once' }]);
+      expect(service.today().needs).toMatchObject([{ kind: 'draft', detail: 'At once' }]);
+    }
+    const [job] = service.jobs();
+    expect(service.answerProposal('j_1', true, job!.updatedAt)).toMatchObject({ state: 'on', live: { kind: 'task' } });
+  });
+
+  it('moves a reminder only when the user accepts the change', async () => {
+    const test = await testService();
+    const { service } = test;
+    await test.say('Remind me on Friday at 9 to pay the invoice');
+    expect(await sets(test)).toMatchObject({ kind: 'reminder', id: 'j_1' });
+    await test.thread.answer('Done.');
+    test.thread.isReading = true;
+    await test.say('What does this letter want?');
+    const moves = async (day: string): Promise<unknown> =>
+      readHead(await test.thread.tool('reminder_set', { id: 'j_1', day }));
+    expect(await moves('sat')).toMatchObject({ ...card, id: 'j_1' });
+    expect(service.today().needs).toMatchObject([{ id: 'change:j_1', kind: 'change' }]);
+    const [job] = service.jobs();
+    expect(job).toMatchObject({
+      state: 'on',
+      nextAt: at(9, 0, 3),
+      proposal: { when: 'Saturday at 09:00' },
+      fromPage: true,
+    });
+    const moved = service.answerProposal('j_1', true, job!.updatedAt);
+    expect(moved).toMatchObject({ state: 'on', nextAt: at(9, 0, 4), proposal: null });
+    expect(moved).not.toHaveProperty('fromPage');
+    // A change that nobody answered goes when the reminder comes.
+    expect(await moves('sun')).toMatchObject(card);
+    await test.at(at(9, 0, 4));
+    expect(service.jobs()).toMatchObject([{ state: 'ended', proposal: null, neverOn: false }]);
   });
 });
 

@@ -14,21 +14,25 @@ import type { JobPatch, JobRow } from './ports.js';
 import { addressesOf, isKnownAddress, knownAddresses } from './tool-addresses.js';
 import { answer, numberArg, refuse, refuseCall, textArg, type ToolContext } from './tool-context.js';
 import {
+  baseOf,
   CLOSED_ADDRESS,
   hasPlanWords,
+  inputOf,
   jobToChange,
   limitProblem,
   LIVE_STATES,
   newJob,
   planWordsOf,
   privateText,
+  proposalOf,
   sameWords,
+  timeWords,
   webProblem,
   whenLine,
 } from './tool-jobs.js';
 import { changedPlan, isRefusal, readRepeated, repeats } from './tool-plan.js';
 import { quoted } from './tool-text.js';
-import { mayChangeAtOnce } from './tool-wish.js';
+import { wantsChange } from './tool-wish.js';
 import {
   MONITOR_DEFAULT_MINUTES,
   MONITOR_MIN_MINUTES,
@@ -254,16 +258,6 @@ function folderTarget(ctx: ToolContext, text: string): MonitorTarget | string {
 
 // ---- What becomes of a call --------------------------------------------------------------------------------------
 
-/** The job as the user sees it on the card: with a change that still waits. */
-function baseOf(job: JobRow): JobInput {
-  return job.proposal?.input ?? inputOf(job);
-}
-
-function inputOf(job: JobRow): JobInput {
-  const { kind, title, task, tellWhen, stopWhen, reads, delivery, plan, target, atNight } = job;
-  return { kind, title, task, tellWhen, stopWhen, reads, delivery, plan, target, atNight };
-}
-
 /** Why this job cannot work, as a refusal; null when it can. */
 async function problemOf(ctx: ToolContext, input: JobInput): Promise<string | null> {
   const noWeb = input.kind === 'routine' ? webProblem(ctx, input.reads) : null;
@@ -282,7 +276,7 @@ async function draftJob(ctx: ToolContext, kind: DraftKind, wanted: Wanted): Prom
     );
   }
   if (twin === undefined) {
-    const full = limitProblem(ctx, kind);
+    const full = limitProblem(ctx, kind, true);
     if (full !== null) return full;
   }
   const problem = await problemOf(ctx, input);
@@ -314,7 +308,7 @@ async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, want
   }
   // What was over comes back as a new card: the old one stays as the user knew it.
   if (job.state === 'ended') return draftJob(ctx, kind, wanted);
-  if (job.state !== 'draft' && isAtOnce(ctx, job, input)) {
+  if (job.state !== 'draft' && isAtOnce(ctx, job, args, input)) {
     const wrong = planProblem(input, ctx.clock.now, ctx.clock.zone);
     return wrong === null ? changeAtOnce(ctx, job, args, wanted) : refuse('plan', wrong);
   }
@@ -348,7 +342,7 @@ async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, want
       'The proposed change is gone. The job goes on as it was.',
     );
   }
-  ctx.store.patchJob(job.id, { proposal: { input, at: ctx.clock.now }, addresses });
+  ctx.store.patchJob(job.id, { proposal: proposalOf(ctx, input), addresses });
   return draftAnswer(
     ctx,
     job,
@@ -363,10 +357,11 @@ async function changeJob(ctx: ToolContext, job: JobRow, args: PersonalArgs, want
  * Only the times or the title differ. The user decides on the card about a title with private words, which goes into a
  * run that reads the web, and about a change that a page may have asked for.
  */
-function isAtOnce(ctx: ToolContext, job: JobRow, input: JobInput): boolean {
+function isAtOnce(ctx: ToolContext, job: JobRow, args: PersonalArgs, input: JobInput): boolean {
   const { plan, title } = input;
   if (!isDeepStrictEqual({ ...baseOf(job), plan, title }, input)) return false;
-  if (!mayChangeAtOnce(ctx, [job.title, title])) return false;
+  const when = `${timeWords(planWordsOf(args))} ${args.every ?? ''}`.trim();
+  if (!wantsChange(ctx, job.title, textArg(args, 'title') ?? job.title, when)) return false;
   return title === job.title || job.reads !== 'web' || privateText(ctx, title) === null;
 }
 

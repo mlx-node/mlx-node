@@ -685,7 +685,8 @@ export class Runner implements RunDataSource {
   }
 
   private briefEnded(live: LiveRun, end: HostRunEnd): void {
-    const read = live.asked ? readBriefOutput(valueOf(end), live.lines.length, this.contextOf(live, end)) : null;
+    const context = this.contextOf(live, end);
+    const read = live.asked ? readEnd(end, (value) => readBriefOutput(value, live.lines.length, context)) : null;
     this.ends.brief(live.run, live.lines, read?.points ?? null, {
       tokens: end.tokens,
       why: read === null ? 'The model gave no list, so the app made it.' : read.reason,
@@ -698,8 +699,9 @@ export class Runner implements RunDataSource {
 
   private outcomeOf(live: LiveRun, job: JobRow, end: HostRunEnd): GateInput['outcome'] {
     const context = this.contextOf(live, end);
-    const words = tellsLastWords(job) ? lastWords(end) : null;
-    const output = readRunOutput(valueOf(end), context) ?? (words === null ? null : readRunText(words, context));
+    const words = tellsLastWords(job, end) ? lastWords(end) : null;
+    const output =
+      readEnd(end, (value) => readRunOutput(value, context)) ?? (words === null ? null : readRunText(words, context));
     if (output === null)
       return { ok: false, why: failWords(end, job.kind === 'task' ? TASK_LIMITS.ms : RUN_LIMITS.ms) };
     if (job.kind !== 'monitor') return { ok: true, output };
@@ -742,14 +744,17 @@ function lastWords(end: HostRunEnd): string | null {
   return end.outcome === 'completed' || end.outcome === 'output-limit' || end.cut !== null ? end.text : null;
 }
 
-/** The value of a run, also one that the model wrote as text, such as in a code fence. */
-function valueOf(end: HostRunEnd): unknown {
-  return end.value ?? firstJsonObject(lastWords(end) ?? '');
+/** The value of a run, also one that the model wrote as text: there the first object that `read` takes counts. */
+function readEnd<T>(end: HostRunEnd, read: (value: unknown) => T | null): T | null {
+  return read(end.value ?? firstJsonObject(lastWords(end) ?? '', (value) => read(value) !== null));
 }
 
-/** The user waits for each result of these, so without a value they tell what they wrote. */
-function tellsLastWords(job: JobRow): boolean {
-  return job.kind === 'task' || (job.kind === 'routine' && tellsAlways(job.tellWhen));
+/**
+ * The user waits for each result of these, so without a value they tell what they wrote. The text of a turn that a
+ * limit cut may be half a thought: only the user who waits for a task gets it.
+ */
+function tellsLastWords(job: JobRow, end: HostRunEnd): boolean {
+  return job.kind === 'task' || (job.kind === 'routine' && tellsAlways(job.tellWhen) && end.cut === null);
 }
 
 function failWords(end: HostRunEnd, maxMs: number): string {

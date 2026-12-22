@@ -19,7 +19,7 @@ A task runs once, without the user. The user gets a message with a report when i
 4. Start it:
    {"tool_name": "mlx_personal__task_start", "tool_input": {"title": "<2 to 5 words>", "task": "<text>", "reads": "web"}}
    For later add "day" and "time": "by tomorrow morning" is "day": "tomorrow", "time": "06:00".
-5. Say in one sentence what you started and when it runs. Do not answer the question yourself as well.
+5. Say in one sentence what you started and when it runs. If the result names a card, it has not started: say that the user turns it on there. Do not answer the question yourself as well.
 
 Rules
 - A task cannot buy, book, send or open files.

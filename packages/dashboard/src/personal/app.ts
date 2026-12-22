@@ -85,7 +85,7 @@ export function openPersonal(service: PersonalService): void {
   setImmediate(() => void service.open().catch(() => fault('open')));
 }
 
-/** Before the chat service closes, so a run that the quit ends waits for the next start. */
+/** Before the agent of Personal stops, so a run that the quit ends waits for the next start. */
 export async function closePersonal(service: PersonalService | null): Promise<void> {
   if (service === null) return;
   let timer: NodeJS.Timeout | undefined;

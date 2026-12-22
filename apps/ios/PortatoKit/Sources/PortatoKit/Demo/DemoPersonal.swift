@@ -578,7 +578,7 @@ extension DemoPersonal {
       "m_1", "hello", "Hello",
       """
       I am Ada. I can remind you, watch a page for you, look things up at a time you choose, and keep notes of what you \
-      tell me. Your notes stay on your computer.
+      tell me. I work only while Portato runs. Your notes stay on your computer.
       """, ago: 0)
   }
 

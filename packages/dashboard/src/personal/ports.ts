@@ -96,7 +96,8 @@ export interface JobRow extends JobInput {
   updatedAt: number;
   nextAt: number | null;
   pausedUntil: number | null;
-  proposal: { input: JobInput; at: number } | null;
+  /** `fromPage`: as in `PersonalJob`. */
+  proposal: { input: JobInput; at: number; fromPage?: true } | null;
   answers: Array<{ question: string; reply: string; at: number }>;
   /** The addresses its runs may open from the start: typed by the user, or known to the session it was made in. */
   addresses: string[];
@@ -433,6 +434,7 @@ export interface HostRunEnd {
   value: unknown;
   /** The last answer as text, when no fitting value came. */
   text: string | null;
+  /** The limit that ended the run, or the turn that `text` is from. */
   cut: 'steps' | 'time' | null;
   /** A fixed code of a failure, never words of a model. */
   error: string | null;
@@ -475,7 +477,7 @@ export interface ThreadHost {
   turn(conversationId: string): { startedAt: number } | null;
   /** The session's address ledger. */
   addresses(conversationId: string): readonly string[];
-  /** The running turn has text of somebody else: a page, a search result, a file or a pasted part. */
+  /** The session has text of somebody else, until it ends: a page, a search result, a file or a pasted part. */
   hasRead(conversationId: string): boolean;
   entries(sessionId: string): Promise<Pick<ThreadPartBody, 'entries' | 'turns' | 'transcriptError'>>;
   /** Ends the session on the agent; its files stay. */

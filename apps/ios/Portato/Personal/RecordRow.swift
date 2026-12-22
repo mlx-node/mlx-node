@@ -91,7 +91,13 @@ struct RecordRow: View {
   /// A card without buttons: an older one of the same job, or one that got its answer.
   private func proposal(_ job: PersonalJob?) -> Line {
     let title = PlainText.wordsLine(job?.title ?? call.title)
-    let icon = call.tool == .draftMonitor ? "eye" : call.tool == .startTask ? "bolt" : "repeat"
+    let icon: String
+    switch call.tool {
+    case .remind: icon = "bell"
+    case .startTask: icon = "bolt"
+    case .draftMonitor: icon = "eye"
+    default: icon = "repeat"
+    }
     let text: String
     switch job?.state {
     case nil: text = store.jobs == nil ? "Proposed" : "It has ended"
@@ -101,7 +107,9 @@ struct RecordRow: View {
     case .paused: text = job?.proposal == nil ? "It is paused" : "Changed below"
     case .ended: text = job?.wasNeverOn == true ? "Not turned on" : "It has ended"
     }
-    return Line(icon: icon, text: text, detail: title, refused: job?.wasNeverOn == true ? job : nil, job: job?.id)
+    // Once its time has passed the row opens the job, where Change gives it a new one.
+    let refused = job.flatMap { $0.wasNeverOn && !$0.hasPassed() ? $0 : nil }
+    return Line(icon: icon, text: text, detail: title, refused: refused, job: job?.id)
   }
 
   private func words(_ head: PersonalHead) -> Line? {

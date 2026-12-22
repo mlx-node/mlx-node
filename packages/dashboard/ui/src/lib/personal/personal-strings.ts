@@ -158,7 +158,12 @@ export const PERSONAL = {
     reminder: 'Reminder set for {when}',
     taskNow: 'Started a task',
     taskLater: 'Task set for {when}',
-    draft: { routine: 'Wrote a routine', monitor: 'Wrote a monitor', task: 'Wrote a task' },
+    draft: {
+      reminder: 'Wrote a reminder',
+      routine: 'Wrote a routine',
+      monitor: 'Wrote a monitor',
+      task: 'Wrote a task',
+    },
     changed: { routine: 'Changed a routine', monitor: 'Changed a monitor' },
     jobSet: { on: 'Turned it on', off: 'Turned it off', paused: 'Paused it' },
     pausedUntil: 'Paused it until {when}',

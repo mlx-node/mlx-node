@@ -332,7 +332,7 @@ export class FakePersonal implements PersonalApi {
     const now = Date.now();
     const jobs = this.store
       .jobs({ states: ['draft', 'on', 'paused'] })
-      .flatMap((job) => jobNeeds(job, planWords(job.plan, now, this.zone())));
+      .flatMap((job) => jobNeeds(job, { now, zone: this.zone() }));
     const messages = this.store.messages({ limit: 200, open: true }).filter((message) => needsUser(message, now));
     return [...jobs, ...messages.map((message) => messageNeed(message, { now, zone: this.zone() }))].sort(
       (a, b) => b.at - a.at,
@@ -476,21 +476,18 @@ export class FakePersonal implements PersonalApi {
 
   // ---- Jobs and runs
 
-  private wireJob({
-    seen: _seen,
-    addresses: _addresses,
-    sessionId: _session,
-    fails: _fails,
-    ...job
-  }: JobRow): PersonalJob {
+  private wireJob({ seen: _seen, addresses: _addresses, sessionId, fails: _fails, ...job }: JobRow): PersonalJob {
     const now = Date.now();
     const zone = this.zone();
     const words = (input: JobInput): string =>
       input.plan.type === 'once' && input.plan.at === 0 ? 'At once' : planWords(input.plan, now, zone);
     const runs = this.store.runsOf(job.id, 20);
     const live = runs.find((run) => run.endedAt === null) ?? null;
+    // In the sample each chat that made a draft had read something.
+    const isFromPage = job.state === 'draft' ? sessionId !== null : job.proposal?.fromPage === true;
     return {
       ...job,
+      ...(isFromPage ? { fromPage: true } : {}),
       when: words(job),
       proposal: job.proposal === null ? null : { ...job.proposal, when: words(job.proposal.input) },
       live,

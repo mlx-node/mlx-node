@@ -42,6 +42,8 @@ export class JobDesk {
     private readonly checker: MonitorChecker,
     /** The user made a record by hand. */
     private readonly onMade: () => void,
+    /** The session has text of somebody else. */
+    private readonly hasRead: (sessionId: string) => boolean,
   ) {}
 
   // ---- Reading ---------------------------------------------------------------------------------------------------
@@ -72,8 +74,15 @@ export class JobDesk {
     const room = this.core.live();
     const open = new Map(room.store.openRuns().map((run) => [run.jobId, run]));
     const clock = this.core.clock();
-    const since = this.core.day();
-    return rows.map((job) => wireJob(job, { ...room, clock, day: since, live: open.get(job.id) ?? null }));
+    const day = this.core.day();
+    return rows.map((job) =>
+      wireJob(job, { ...room, clock, day, live: open.get(job.id) ?? null, isOfPage: (row) => this.isOfPage(row) }),
+    );
+  }
+
+  /** The agent wrote it in a chat with text of somebody else, so its words can be from there. */
+  isOfPage({ sessionId }: JobRow): boolean {
+    return sessionId !== null && this.hasRead(sessionId);
   }
 
   private wireOne(job: JobRow): PersonalJob {

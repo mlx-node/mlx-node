@@ -2,13 +2,13 @@
 
 import { nextBriefAt } from '../brief.js';
 import type { DayClock } from '../day-words.js';
-import { planWords } from '../plan.js';
+import { planProblem } from '../plan.js';
 import type { JobRow, MessageRow, PersonalStore } from '../ports.js';
 import { oneLine } from '../prompts.js';
 import type { ComingItem, NeedItem, PersonalToday } from '../types.js';
 import { dayWords } from '../zone-time.js';
 import type { PersonalCore } from './core.js';
-import { wireMessage } from './rows.js';
+import { whenWords, wireMessage } from './rows.js';
 
 const COMING_MS = 48 * 3_600_000;
 const COMING_MAX = 8;
@@ -39,10 +39,8 @@ export class TodayDesk {
     const { room, saved } = this.core;
     if (room === null || !saved.on) return [];
     const clock = this.core.clock();
-    const { now, zone } = clock;
-    const jobs = room.store
-      .jobs({ states: ['draft', 'on', 'paused'] })
-      .flatMap((job) => jobNeeds(job, planWords(job.plan, now, zone)));
+    const { now } = clock;
+    const jobs = room.store.jobs({ states: ['draft', 'on', 'paused'] }).flatMap((job) => jobNeeds(job, clock));
     const messages = room.store.messages({ limit: OPEN_MAX, open: true }).filter((message) => needsUser(message, now));
     return [...jobs, ...messages.map((message) => messageNeed(message, clock))].sort((a, b) => b.at - a.at);
   }
@@ -88,11 +86,12 @@ export class TodayDesk {
   }
 }
 
-/** `when`: the plan of the job in words. */
-export function jobNeeds(job: JobRow, when: string): NeedItem[] {
+export function jobNeeds(job: JobRow, clock: DayClock): NeedItem[] {
   const need = { title: job.title, jobId: job.id, messageId: null };
   if (job.state === 'draft') {
-    return [{ ...need, id: `draft:${job.id}`, kind: 'draft', detail: when, at: job.updatedAt }];
+    // When it comes, or why it cannot.
+    const detail = planProblem(job, clock.now, clock.zone) ?? whenWords(job, clock);
+    return [{ ...need, id: `draft:${job.id}`, kind: 'draft', detail, at: job.updatedAt }];
   }
   const needs: NeedItem[] = [];
   if (job.proposal !== null) {

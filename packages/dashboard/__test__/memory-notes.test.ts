@@ -479,7 +479,7 @@ describe('MemoryLearned', () => {
     const changes = [
       change(5, { op: 'edit', before: 'Learned four' }),
       change(4, { by: 'tidy', op: 'merge', batch: 'night' }),
-      change(3, { by: 'tidy', op: 'forget', batch: 'night' }),
+      change(3, { by: 'tidy', op: 'end', batch: 'night' }),
       change(2, { undone: true }),
     ];
     const page = mount(createElement(MemoryLearned, { changes, onUndo, onUndoBatch, onOpen }));
@@ -495,10 +495,12 @@ describe('MemoryLearned', () => {
     const tidy = byRole(page, 'button', 'Tidied up 2 notes');
     expect(tidy?.getAttribute('aria-expanded')).toBe('false');
     click(tidy);
-    click(byRole(page, 'button', 'Learned 4'));
-    expect(onOpen).toHaveBeenCalledExactlyOnceWith('n4');
-    // A note that is gone cannot open.
+    // A note that is gone cannot open: a double that another note holds, and one that is over.
+    expect(page.textContent).toContain('Learned 4');
+    expect(byRole(page, 'button', 'Learned 4')).toBeNull();
     expect(byRole(page, 'button', 'Learned 3')).toBeNull();
+    click(byRole(page, 'button', 'Learned 5'));
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith('n5');
   });
 
   it('offers no Undo that cannot work, and one for a tidy while a part of it can go back', () => {

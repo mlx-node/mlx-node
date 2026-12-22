@@ -51,18 +51,21 @@ export function clipTokens(text: string, tokens: number): string {
 const OBJECT_TRIES = 20;
 
 /**
- * The first whole JSON object in a model's answer: a code fence or a sentence around it is skipped, and so is a brace
- * that starts none. Null when there is none.
+ * The first whole JSON object in a model's answer that `fits`, also one inside another: a code fence or a sentence
+ * around it is skipped, and so is a brace that starts none. Null when there is none.
  */
-export function firstJsonObject(text: string): Record<string, unknown> | null {
+export function firstJsonObject(
+  text: string,
+  fits: (value: Record<string, unknown>) => boolean = () => true,
+): Record<string, unknown> | null {
   let start = text.indexOf('{');
   for (let tries = 0; start !== -1 && tries < OBJECT_TRIES; tries++) {
     const end = objectEnd(text, start);
     if (end !== null) {
       try {
         const value: unknown = JSON.parse(text.slice(start, end));
-        if (typeof value === 'object' && value !== null && !Array.isArray(value))
-          return value as Record<string, unknown>;
+        // A text between two braces is an object or no JSON.
+        if (fits(value as Record<string, unknown>)) return value as Record<string, unknown>;
       } catch {
         // No JSON between these braces: the next one may start it.
       }
@@ -70,6 +73,18 @@ export function firstJsonObject(text: string): Record<string, unknown> | null {
     start = text.indexOf('{', start + 1);
   }
   return null;
+}
+
+/** Whether a text is JSON objects and nothing else, also in a code fence. The last one may be cut off. */
+export function isOnlyJson(text: string): boolean {
+  let rest = text.replace(/```\w*/g, '').trim();
+  if (rest === '') return false;
+  while (rest.startsWith('{')) {
+    const end = objectEnd(rest, 0);
+    if (end === null) return true;
+    rest = rest.slice(end).trimStart();
+  }
+  return rest === '';
 }
 
 /** The index after the brace that closes the one at `start`; null when the text ends first. */

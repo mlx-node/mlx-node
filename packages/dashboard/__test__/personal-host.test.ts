@@ -755,20 +755,63 @@ describe('a background run', () => {
     expect(sentOf(fake, 'session/prompt')).toHaveLength(4);
   });
 
+  it('of two answers the one with the value counts, then one whose turn was not cut, then the longer', async () => {
+    const schema = { type: 'object', required: ['result'] };
+    const json = '{"result":"silent"}';
+    const prose = 'I have written {all} of it in the message above, please look there.';
+    const spent = { end: { stopReason: 'cancelled', meta: { cancellationCategory: 'max_turns_reached' } } };
+    const { fake } = rig({
+      runs: [
+        { match: 'Job A', steps: [{ text: prose }, ...DONE] },
+        { match: 'Again A', steps: [{ text: json }, ...DONE] },
+        { match: 'Job B', steps: [{ text: json }, ...DONE] },
+        { match: 'Again B', steps: [{ text: prose }, ...DONE] },
+        { match: 'Job C', steps: [{ text: 'Let me search for more papers about this.' }, spent] },
+        { match: 'Again C', steps: [{ text: 'Paper A is out.' }, ...DONE] },
+        { match: 'Job D', steps: [{ text: 'Let me search for more papers about this.' }, spent] },
+        { match: 'Again D', steps: [...DONE] },
+      ],
+    });
+    const run = (name: string) =>
+      fake.service.runHost.run(runInput({ prompt: `Job ${name}`, askAgain: `Again ${name}`, schema }));
+    expect(await run('A')).toMatchObject({ outcome: 'completed', value: null, text: json });
+    expect(await run('B')).toMatchObject({ outcome: 'completed', value: null, text: json });
+    expect(await run('C')).toMatchObject({ outcome: 'completed', text: 'Paper A is out.', cut: null });
+    // Nothing better came: the text is still from the turn that the limit cut.
+    expect(await run('D')).toMatchObject({ text: 'Let me search for more papers about this.', cut: 'steps' });
+  });
+
+  it('a whole answer stays one when the limit cuts only the question after it', async () => {
+    const report = 'Paper A is out, and it is the best of the three.';
+    const spent = { end: { stopReason: 'cancelled', meta: { cancellationCategory: 'max_turns_reached' } } };
+    const { fake } = rig({
+      runs: [
+        { match: 'Job A', steps: [{ text: report }, ...DONE] },
+        { match: 'Again A', steps: [{ text: 'I will' }, { sleepMs: 20_000 }, ...DONE] },
+        { match: 'Job B', steps: [{ text: report }, ...DONE] },
+        { match: 'Again B', steps: [spent] },
+      ],
+    });
+    for (const name of ['A', 'B']) {
+      const input = runInput({ prompt: `Job ${name}`, askAgain: `Again ${name}`, maxMs: name === 'A' ? 400 : 20_000 });
+      expect(await fake.service.runHost.run(input)).toMatchObject({ outcome: 'completed', text: report, cut: null });
+    }
+  });
+
   it('ends at its time and at its steps, and an abort is no failure', async () => {
     const { fake, personal } = rig({
       runs: [
         { match: 'slow', steps: [{ text: 'Half of it.' }, { sleepMs: 20_000 }, ...DONE] },
-        {
-          match: 'steps',
+        ...['steps', 'and again'].map((match) => ({
+          match,
           steps: [{ end: { stopReason: 'cancelled', meta: { cancellationCategory: 'max_turns_reached' } } }],
-        },
+        })),
       ],
     });
     const { runHost } = fake.service;
     const late = await runHost.run(runInput({ prompt: 'slow', maxMs: 150 }));
     expect(late).toMatchObject({ value: null, cut: 'time', text: 'Half of it.' });
-    const spent = await runHost.run(runInput({ prompt: 'steps' }));
+    const spent = await runHost.run(runInput({ prompt: 'steps', askAgain: 'and again' }));
     expect(spent).toMatchObject({ value: null, cut: 'steps' });
 
     const stop = new AbortController();

@@ -17,10 +17,9 @@ import type { PersonalStore, SaidRow } from './ports.js';
 import { answer, numberArg, refuse, textArg, typedNow, type ToolContext } from './tool-context.js';
 import { DAY_SENTENCE } from './tool-plan.js';
 import { excerpt, quoted } from './tool-text.js';
-import { wantsToForget, wishWords } from './tool-wish.js';
-import { holdsNote, mayEnd, mayReplace, sameMatter, sameSubject } from './two-notes.js';
+import { wantsToForget } from './tool-wish.js';
+import { holdsNote, mayReplace, sameMatter, sameSubject } from './two-notes.js';
 import { PERSONAL_LIMITS, type NoteKind, type PersonalNote } from './types.js';
-import { sentencesOf } from './words.js';
 import { dateIn, dayLabel, endOfDay, momentLabel } from './zone-time.js';
 
 const SEARCH_RESULTS = 8;
@@ -227,17 +226,15 @@ export function memoryForget(ctx: ToolContext, args: PersonalArgs): string {
 
 /** A page can tell the agent to forget things, so the user's own words have to show the wish. Null: go on. */
 function forgetProblem(ctx: ToolContext, note: PersonalNote): string | null {
-  const words = wishWords(ctx);
-  const asks = asksToForget(words);
-  const isNamed = sharesWord(note.text, words);
-  const isOver = (): boolean => sentencesOf(words).some(({ text }) => mayEnd(note.text, text));
-  if (ctx.hasRead && !isOver() && !wantsToForget(ctx, note.text)) {
+  if (!wantsToForget(ctx, note.text)) {
     return refuse(
       'not-asked',
-      `Nothing was forgotten. This chat has text of a page, a file or somebody else, and the user did not ask to forget this note. Ask the user if you should forget this note: ${quoted(note.text)} When they say yes, call it again.`,
+      `Nothing was forgotten. This chat has text of a page, a file or somebody else, and the user did not ask to forget this note. Ask the user in one question that has its words: Should I forget the note ${quoted(note.text)}? When they say yes, call it again. If you asked that already, do not ask again: they can delete it on the Memory page.`,
     );
   }
-  if (forgottenNow(ctx) < FORGET_MAX || (asks && (isNamed || asksToForgetAll(words)))) return null;
+  const words = typedForTurn(ctx.typed).join('\n');
+  const isAsked = asksToForget(words) && (sharesWord(note.text, words) || asksToForgetAll(words));
+  if (forgottenNow(ctx) < FORGET_MAX || isAsked) return null;
   return refuse(
     'too-many',
     `Nothing more was forgotten: ${FORGET_MAX} notes are the most in one answer, unless the user asks for all of them. Tell the user which notes are left and ask.`,

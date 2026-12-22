@@ -12,6 +12,7 @@ import type { ApiCall } from '../src/runtime.js';
 import { ROUTINES } from '../ui/src/components/arc-x/agent-routines/agent-routines.js';
 import { emptyRoutineDraft, ROUTINE_FORM as FORM } from '../ui/src/components/arc-x/agent-routines/routine-form.js';
 import { planFacts } from '../ui/src/components/personal/plan-facts.js';
+import { THREAD } from '../ui/src/components/personal/thread-strings.js';
 import { bumpConnectionGeneration } from '../ui/src/lib/connection.js';
 import { PERSONAL } from '../ui/src/lib/personal/personal-strings.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
@@ -242,6 +243,10 @@ describe('the plan card', () => {
     expect(said({ delivery: 'brief' })).toEqual(['each time, with the brief', '']);
     expect(said({ delivery: 'brief' }, true)).toEqual(['each time, without a notification', '']);
     expect(said({ kind: 'task', delivery: 'brief', atNight: true })).toEqual(['when it is done', '']);
+    expect(said({ kind: 'reminder', atNight: true })).toEqual(['each time', '']);
+    const plan: JobInput['plan'] = { type: 'once', at: Date.now() };
+    expect(said({ kind: 'reminder', atNight: true, plan })).toEqual(['at this time', 'after this one time']);
+    expect(said({ kind: 'task', plan })).toEqual(['when it is done', 'after this one time']);
   });
 });
 
@@ -416,6 +421,25 @@ describe('a proposal', () => {
     await waitFor(() => byRole(document.body, 'region', WORDS.proposal.title) === null);
     // Its buttons are gone.
     expect(document.activeElement).toBe(titleOf('j_1'));
+  });
+});
+
+describe('the switch of a draft', () => {
+  it('opens the row first, so nobody turns on what they have not read', async () => {
+    const draft = personalJob({ state: 'draft', nextAt: null, updatedAt: 77, fromPage: true });
+    await open('/personal/routines', {
+      '/personal/jobs': { jobs: [draft] },
+      '/personal/jobs/j_1': { job: draft, runs: [] },
+      'POST /personal/jobs/j_1/proposal': changed(draft, { state: 'on' }),
+    });
+    await press(control('switch', 'Papers'));
+    await waitFor(() => document.body.textContent.includes(WORDS.draft.text));
+    expect(document.body.textContent).toContain(THREAD.plan.fromPage);
+    expect(control('switch', 'Papers').getAttribute('aria-checked')).toBe('false');
+    expect(answersTo('POST', 'jobs/j_1/proposal')).toEqual([]);
+    await press(control('switch', 'Papers'));
+    await waitFor(() => answersTo('POST', 'jobs/j_1/proposal').length === 1);
+    expect(answersTo('POST', 'jobs/j_1/proposal')[0]?.body).toEqual({ accept: true, seen: 77 });
   });
 });
 

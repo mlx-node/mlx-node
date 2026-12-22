@@ -160,6 +160,7 @@ describe('the first line of a result', () => {
     { kind: 'task', id: 'j_10', at: '2026-12-23T06:00' },
     { kind: 'draft', job: 'routine', id: 'j_12' },
     { kind: 'draft', job: 'task', id: 'j_12' },
+    { kind: 'draft', job: 'reminder', id: 'j_12' },
     { kind: 'changed', job: 'monitor', id: 'j_12' },
     { kind: 'jobs', count: 0 },
     { kind: 'job-set', id: 'all', state: 'paused', until: '2026-12-29T07:00' },

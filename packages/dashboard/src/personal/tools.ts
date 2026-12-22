@@ -22,7 +22,6 @@ import { jobOf, reminderSet, taskStart } from './tool-jobs.js';
 import { memoryForget, memorySave, memorySearch } from './tool-notes.js';
 import { activityRead, jobSet, jobsList } from './tool-records.js';
 import { cleanTitle } from './tool-title.js';
-import { wishProblem } from './tool-wish.js';
 import type { JobReads } from './types.js';
 import { zoneOf } from './zone-time.js';
 
@@ -89,7 +88,7 @@ export class PersonalToolbox implements PersonalTools {
     const title = textArg(args, 'title');
     if (title !== undefined) args.title = cleanTitle(title, [...turn.typed, titleOf(ctx, args)]);
     if (args.title === '') return refuseCall(tool, '"title" needs words, and no link.');
-    return wishProblem(ctx, tool, args) ?? TOOLS[tool](ctx, args);
+    return TOOLS[tool](ctx, args);
   }
 
   private context(call: ToolCall, turn: ToolTurn, signal: AbortSignal): Context {

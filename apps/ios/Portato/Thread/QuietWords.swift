@@ -189,16 +189,24 @@ extension Outcome {
     }
   }
 
-  static func action(_ mark: TurnEndMark) -> Action? {
+  static func action(_ mark: TurnEndMark, mode: ChatMode) -> Action? {
     if mark.lengthLimit || mark.stopReason == "max_tokens" { return .goOn }
+    if stoppedLoop(mark, mode) { return .sendAgain(losesFiles: false) }
     return mark.stopReason == "cancelled" && !mark.hookStopped ? .sendAgain(losesFiles: false) : nil
   }
 
+  /// Chat and Work show no line for a model that the agent stopped.
+  private static func stoppedLoop(_ mark: TurnEndMark, _ mode: ChatMode) -> Bool {
+    mode == .personal && mark.stopReason == "end_turn" && mark.agentStopped
+  }
+
   /// How a stored turn ended; nil for a normal end.
-  init?(_ mark: TurnEndMark) {
+  init?(_ mark: TurnEndMark, mode: ChatMode) {
     let detail = mark.error.flatMap { $0.isEmpty ? nil : PlainText.visible($0) }
     if mark.lengthLimit || mark.stopReason == "max_tokens" {
       self.init(text: "The answer hit the length limit.", detail: detail, tone: detail == nil ? .warning : .danger)
+    } else if Self.stoppedLoop(mark, mode) {
+      self.init(text: "Stopped: too many tool calls.", detail: detail, tone: .warning)
     } else if mark.stopReason == "cancelled" {
       self.init(
         text: mark.hookStopped ? "Stopped by a hook." : "This answer stopped before the end.", detail: detail,

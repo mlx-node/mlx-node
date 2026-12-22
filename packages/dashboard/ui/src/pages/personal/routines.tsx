@@ -110,6 +110,8 @@ export default function Routines(): ReactElement {
 
   const turn = (id: string, on: boolean): void => {
     const job = realOf(id);
+    // Nobody turns on what they have not seen: the row opens with the whole text and the question.
+    if (on && job.state === 'draft' && openId !== id) return showRow(id);
     void act(on ? failed.on : failed.off, async () => {
       if (!on) await setJobState(id, 'paused');
       else if (job.state === 'draft') await answerProposal(job, true);

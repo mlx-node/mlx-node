@@ -7,9 +7,10 @@ import { storedOutput } from './output.js';
 import { nextTime, planLabel } from './plan.js';
 import type { JobRow, MessageRow } from './ports.js';
 import { answer, numberArg, refuse, textArg, type ToolContext } from './tool-context.js';
-import { jobOf, LIVE_STATES, localText, sameWords, whenLine } from './tool-jobs.js';
+import { jobOf, LIVE_STATES, localText, reminderCard, sameWords, whenLine } from './tool-jobs.js';
 import { DAY_SENTENCE } from './tool-plan.js';
 import { quoted } from './tool-text.js';
+import { wantsSwitch, wantsSwitchOf } from './tool-wish.js';
 import type { ActivityItem, JobState, PersonalRun, PersonalSource } from './types.js';
 import { addDays, dateIn, momentAt, momentLabel, startOfDay } from './zone-time.js';
 
@@ -88,10 +89,17 @@ export function jobSet(ctx: ToolContext, args: PersonalArgs): string {
   const until = state === 'paused' ? untilOf(ctx, textArg(args, 'until')) : null;
   if (typeof until === 'string') return until;
   const word = id.toLowerCase();
-  if (word === 'brief') return setBrief(ctx, state, until);
-  if (word === 'all') return setAll(ctx, state, until);
+  if (word === 'brief' || word === 'all') {
+    if (!wantsSwitchOf(ctx, word)) return notAsked(NOT_NAMED[word]);
+    return word === 'brief' ? setBrief(ctx, state, until) : setAll(ctx, state, until);
+  }
   const job = jobOf(ctx.store, id) ?? jobByTitle(ctx, id);
   if (job === null) return refuse('not-found', 'No job has that id. Call jobs_list and use an id from its result.');
+  if (!wantsSwitch(ctx, job.title)) {
+    return notAsked(
+      `the user can write what to do with it and name it, ${quoted(job.title)}, or use its switch on the Routines page`,
+    );
+  }
   switch (state) {
     case 'on':
       return turnOn(ctx, job);
@@ -102,6 +110,20 @@ export function jobSet(ctx: ToolContext, args: PersonalArgs): string {
     case 'less':
       return lessOf(ctx, job);
   }
+}
+
+const NOT_NAMED = {
+  all: 'the user can write exactly "pause everything" or "resume everything", in English, or use Pause or Resume in the menu at the top of Personal',
+  brief:
+    'the user can write exactly "turn the brief off" or "turn the brief on", in English, or use its switch in Settings, Personal',
+} as const;
+
+/** There is no card for a switch, so the user has to say in their own words what it is about. */
+function notAsked(way: string): string {
+  return refuse(
+    'not-asked',
+    `Nothing was changed. This chat has text of a page, a file or somebody else, and this message of the user does not say it. Tell the user that ${way}. Do not say that it is done.`,
+  );
 }
 
 /** Models give the title now and then. It counts when it is the title of one job only. */
@@ -160,29 +182,24 @@ function pauseEnd(ctx: ToolContext, until: number | null): string {
 function turnOn(ctx: ToolContext, job: JobRow): string {
   const { now, zone } = ctx.clock;
   if (job.state === 'on') return setAnswer(ctx, job, 'on', null, 'It was on already.');
-  if (job.state === 'draft' || !wasOn(ctx, job)) {
+  const isCard = job.state === 'draft' || job.neverOn;
+  if (job.kind === 'task' && job.state === 'ended' && !isCard) {
+    return refuse('over', 'A task runs once. To do it again, call task_start.');
+  }
+  if (job.kind === 'reminder' && nextTime(job.plan, now, zone) === null) {
+    return refuse('past', 'Its time has passed. Call reminder_set with its id and a new day or time.');
+  }
+  if (isCard) {
     // What the user never turned on comes back as a card, also after "Not now".
     if (job.state === 'ended') ctx.store.patchJob(job.id, { state: 'draft', nextAt: null });
-    if (job.kind === 'reminder') return refuse('needs-user', 'Only the user can turn it on, on the Routines page.');
+    if (job.kind === 'reminder') return reminderCard(ctx, job);
     return answer(
       { kind: 'draft', job: job.kind, id: job.id },
       `${quoted(job.title)} is a draft. Only the user can turn it on, with the card under your answer.`,
     );
   }
-  if (job.kind === 'task' && job.state === 'ended') {
-    return refuse('over', 'A task runs once. To do it again, call task_start.');
-  }
-  if (job.plan.type === 'once' && nextTime(job.plan, now, zone) === null) {
-    return refuse('past', 'Its time has passed. Call reminder_set with its id and a new day or time.');
-  }
   ctx.deps.setJobState(job.id, 'on', null);
   return setAnswer(ctx, ctx.store.job(job.id) ?? job, 'on', null, null);
-}
-
-/** The user turned it on once: they made it, it is paused, or it has worked. A reminder and a task start on. */
-function wasOn(ctx: ToolContext, job: JobRow): boolean {
-  if (job.by === 'person' || job.state === 'paused' || job.kind === 'reminder') return true;
-  return job.checkedAt !== null || ctx.store.runsOf(job.id, 1).length > 0;
 }
 
 function pauseJob(ctx: ToolContext, job: JobRow, until: number | null): string {

@@ -107,6 +107,8 @@ export interface AgentPlanProps {
   stopWhen: string;
   /** A full sentence when the plan cannot work. Turn on is off while it stands. */
   problem?: string | null;
+  /** What to know before the answer. */
+  note?: string | null;
   /** For a change of a plan that is on. */
   was?: AgentPlanWas;
   /** Writes a time. Default: the day and the clock of this computer. */
@@ -249,6 +251,7 @@ export function AgentPlan({
   tellWhen,
   stopWhen,
   problem = null,
+  note = null,
   was,
   timeText = clockText,
   state,
@@ -267,6 +270,7 @@ export function AgentPlan({
   const titleId = `${id}-title`;
   const factsId = `${id}-facts`;
   const noticeId = `${id}-notice`;
+  const noteId = `${id}-note`;
   const footRef = useRef<HTMLDivElement>(null);
   const putAway = state === 'discarded' || state === 'replaced';
   const [shownState, setShownState] = useState(state);
@@ -420,6 +424,11 @@ export function AgentPlan({
                   <span>{noticeText}</span>
                 </p>
               )}
+              {state === 'waiting' && note !== null ? (
+                <p id={noteId} className={styles.note}>
+                  {note}
+                </p>
+              ) : null}
               {state === 'waiting' ? (
                 <div className={styles.answers}>
                   <Button
@@ -441,7 +450,7 @@ export function AgentPlan({
                     data-focus-here=""
                     loading={busy === 'turn-on'}
                     disabled={problem !== null || busy === 'not-now'}
-                    aria-describedby={noticeText === null ? undefined : noticeId}
+                    aria-describedby={noticeText !== null ? noticeId : note !== null ? noteId : undefined}
                     onClick={onTurnOn}
                   >
                     {words.turnOn}

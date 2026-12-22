@@ -154,7 +154,8 @@ public enum PersonalHead: Sendable, Equatable {
     case ("TASK_SET", let id?):
       guard let at else { return nil }
       self = .task(job: id, at: at)
-    case ("ROUTINE_DRAFT", let id?), ("MONITOR_DRAFT", let id?), ("TASK_DRAFT", let id?): self = .draft(job: id)
+    case ("REMINDER_DRAFT", let id?), ("TASK_DRAFT", let id?), ("ROUTINE_DRAFT", let id?), ("MONITOR_DRAFT", let id?):
+      self = .draft(job: id)
     case ("ROUTINE_CHANGED", let id?), ("MONITOR_CHANGED", let id?): self = .changed(job: id)
     case ("JOB_SET", let id?):
       guard let state = values["state"].flatMap({ JobSwitch(rawValue: String($0)) }) else { return nil }

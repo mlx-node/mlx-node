@@ -7,6 +7,7 @@
 import { needleList, redactText } from '../chat/redact.js';
 import { capChars, cleanText, oneLineField } from '../chat/web/normalize.js';
 import { readDeadline, type DayClock } from './day-words.js';
+import { isOnlyJson } from './json-text.js';
 import { PERSONAL_LIMITS, type PersonalSource, type RunText } from './types.js';
 
 export const QUESTION_CHARS = 300;
@@ -90,8 +91,12 @@ export function readRunOutput(value: unknown, context: OutputContext): RunOutput
   };
 }
 
-/** The last text of a task that gave no value: the user waits for it, so it is told as the report. */
+/**
+ * The last text of a task that gave no value: the user waits for it, so it is told as the report. Null for the form
+ * itself with a wrong result: that is no text to read.
+ */
 export function readRunText(text: string, context: OutputContext): RunOutput | null {
+  if (/"result\\?"\s*:/.test(text) && isOnlyJson(text)) return null;
   const report = shownText(text, PERSONAL_LIMITS.report, context);
   if (report === '') return null;
   const message = firstSentences(report);

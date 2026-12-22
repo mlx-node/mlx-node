@@ -203,6 +203,26 @@ describe('the value of a run', () => {
     expect(readRunText('Done.', context)).toMatchObject({ message: 'Done.', report: null });
     expect(readRunText(' https://evil.example ', context)).toBeNull();
   });
+
+  test('the form with a wrong result word is no text to show, also in a fence or cut off', () => {
+    const wrong = JSON.stringify({ result: 'done', message: 'I found {three} "papers".', report: '```js\n{}\n```' });
+    for (const text of [
+      wrong,
+      `\`\`\`json\n${wrong}\n\`\`\`\n`,
+      `{"thought": "I am ready."}\n${wrong}`,
+      wrong.slice(0, 40),
+      '{"result": "tell"}',
+      // A call that the model wrote as text, with its arguments as text too.
+      JSON.stringify({ name: 'StructuredOutput', arguments: wrong }),
+    ]) {
+      expect(readRunText(text, context)).toBeNull();
+    }
+    // Here somebody asked for JSON, and here the answer stands beside it.
+    expect(readRunText('{"price": 299, "shop": "A"}', context)).toMatchObject({ result: 'tell' });
+    expect(readRunText(`The first paper is the best.\n${wrong}`, context)?.message).toBe(
+      'The first paper is the best.',
+    );
+  });
 });
 
 test('a brief picks by number, and only numbers of its list', () => {

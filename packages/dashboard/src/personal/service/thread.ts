@@ -35,6 +35,7 @@ const GOT_KEY = 'thread.got';
 /** The sessions that hold text of somebody else, the newest last. */
 const READ_KEY = 'thread.read';
 const READ_MAX = 1_000;
+const NOTE_READ_MS = 7 * 86_400_000;
 /** The last session that ended without a note of the user in it. */
 const NO_NOTES_KEY = 'thread.no-notes';
 /** The session that began with words of a part that the user deleted since. */
@@ -134,15 +135,17 @@ export class ThreadDesk {
   /**
    * The session holds text of somebody else: a page, a file, a pasted part, or words of the app that quote one. It stays
    * before the model, so this is true until the session ends, also after a restart. The next session begins with the
-   * last answers of this one, which can quote it, so it is true there too, and not in the one after that.
+   * last answers of this one, which can quote it, so it is true there too. After that it is true where the words still
+   * come along in a hand-over note, which goes on from the note before it: for a week at most.
    */
   hasRead(sessionId: string): boolean {
     if (this.didRead(sessionId)) return true;
     const store = this.core.store();
     const before = store.sessions(1, sessionId)[0];
     if (before === undefined) return false;
+    if (this.didRead(before.sessionId)) return true;
     const note = noteAfter(store, before, this.core.now());
-    return this.didRead(before.sessionId) || (note !== null && this.didRead(note.sessionId));
+    return note !== null && this.core.now() - note.lastAt < NOTE_READ_MS && this.hasRead(note.sessionId);
   }
 
   /** Such a text came in this session itself. */

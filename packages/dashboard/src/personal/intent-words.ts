@@ -33,12 +33,16 @@ export function asksToForgetAll(text: string): boolean {
   const sentences = sentencesOf(text).map((sentence) => sentence.text);
   return sentences.some((sentence, i) => {
     if (!asksToForget(sentence)) return false;
-    const words = wordsOf(sentence).map((word) => word.text);
-    if (words.some((word) => ALL_WORDS.has(word)) || ALL_CJK.test(sentence)) return true;
+    if (saysAll(sentence)) return true;
     // "Delete my notes. All of them." But not "Forget the car. Tell me all about Rome."
     const next = sentences[i + 1] ?? '';
     return ALL_WORDS.has(wordsOf(next)[0]?.text) && !/[?？]\s*$/.test(next);
   });
+}
+
+/** "Everything", "alle", "全部". */
+export function saysAll(sentence: string): boolean {
+  return wordsOf(sentence).some((word) => ALL_WORDS.has(word.text)) || ALL_CJK.test(sentence);
 }
 
 interface Phrases {

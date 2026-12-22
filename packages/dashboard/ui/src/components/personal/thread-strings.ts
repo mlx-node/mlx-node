@@ -113,9 +113,14 @@ export const THREAD = {
     loading: 'Loading the plan',
     failed: 'The plan did not load.',
     below: 'Changed below',
+    /** On a card that was written in a chat with text of somebody else. */
+    fromPage: 'Some of these words can come from a page or a file. Check them first.',
     show: 'Show',
     lookFor: '{url}, near "{words}"',
+    /** How a plan that comes once stops. */
+    once: 'after this one time',
     tells: {
+      once: 'at this time',
       each: 'each time',
       change: 'at each change',
       end: 'when it is done',

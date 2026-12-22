@@ -980,8 +980,16 @@ describe('a proposed job', () => {
     turnOn.focus();
     await press(turnOn);
     await shows(THREAD.plan.on);
+    expect(document.body.textContent).not.toContain(THREAD.plan.fromPage);
     expect(posts('/personal/jobs/j_5/proposal')).toEqual([{ accept: true, seen: NOW }]);
     expect(document.querySelector('[data-proposal]')!.contains(document.activeElement)).toBe(true);
+  });
+
+  it('says that its words can come from a page, when the chat had one', async () => {
+    await open(world({ '/personal/jobs': { jobs: [{ ...draft, fromPage: true }] } }));
+    await shows(THREAD.plan.fromPage);
+    const id = button(THREAD.plan.turnOn).getAttribute('aria-describedby');
+    expect(document.getElementById(id ?? '')?.textContent).toBe(THREAD.plan.fromPage);
   });
 
   it('of a monitor names no next time before its first look has ended', async () => {
@@ -1070,6 +1078,29 @@ describe('a proposed job', () => {
     await open(world({ '/personal/jobs': { jobs: [refused] } }));
     await shows(THREAD.plan.notOn);
     expect(byRole(document, 'button', THREAD.plan.turnOn)).not.toBeNull();
+  });
+
+  it('of a reminder says it when its time passes on the open card, and cannot be turned on any more', async () => {
+    const plan = { type: 'once' as const, at: Date.now() + 1_500 };
+    const reminder = { ...draft, kind: 'reminder' as const, task: '', plan };
+    const passed = 'This time has passed. Choose a later one.';
+    const previews = sequence({ when: '', next: [plan.at], problem: null }, { when: '', next: [], problem: passed });
+    await open(world({ '/personal/jobs': { jobs: [reminder] }, 'POST /personal/jobs/preview': previews }));
+    await waitFor(() => posts('/personal/jobs/preview').length === 1, 4_000);
+    expect(document.body.textContent).not.toContain(passed);
+    await waitFor(() => Date.now() > plan.at, 3_000);
+    // The clock of the window moves, as it does with each minute.
+    act(() => void document.dispatchEvent(new Event('visibilitychange')));
+    await shows(passed);
+    expect((button(THREAD.plan.turnOn) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('of a reminder that nobody turned on offers it only while its time is ahead', async () => {
+    const refused = { ...draft, kind: 'reminder' as const, state: 'ended' as const, neverOn: true };
+    const jobs = [{ ...refused, plan: { type: 'once' as const, at: Date.now() - 60_000 } }];
+    await open(world({ '/personal/jobs': { jobs } }));
+    await shows(THREAD.plan.notOn);
+    expect(byRole(document, 'button', THREAD.plan.turnOn)).toBeNull();
   });
 
   it('has buttons on its newest card only; the older one leads there', async () => {

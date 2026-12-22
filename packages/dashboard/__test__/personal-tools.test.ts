@@ -14,7 +14,7 @@ import { PersonalBroker } from '../src/personal/broker.js';
 import type { JobRow, NewJob, PersonalStore } from '../src/personal/ports.js';
 import { readPersonalSkills } from '../src/personal/skills.js';
 import { PersonalToolbox, type ToolDeps } from '../src/personal/tools.js';
-import type { JobReads, PersonalSettings } from '../src/personal/types.js';
+import { PERSONAL_LIMITS, type JobReads, type PersonalSettings } from '../src/personal/types.js';
 import {
   monitor,
   newJob,
@@ -298,37 +298,45 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
   const task = { task: 'Compare them.', reads: 'web' };
 
   it('needs the words of the user for a reminder, a task and a switch', async () => {
-    const { call, says, store, turn, paused } = setup();
+    const { call, says, store, turn, started, paused } = setup();
     store.addJob(newJob({ title: 'GPU prices', state: 'on' }));
     turn.hasRead = true;
     says('Sum up https://school.example/letter for me');
     for (const [tool, args] of [
       ['reminder_set', { title: 'Call the school', ...at }],
       ['reminder_set', { title: 'https news example', ...at }],
-      ['reminder_set', { id: 'j_1', title: 'Pay now' }],
       ['task_start', { title: 'Look up the account', ...task }],
-      ['job_set', { id: 'j_1', state: 'off' }],
-      ['job_set', { id: 'all', state: 'paused' }],
-      ['job_set', { id: 'brief', state: 'off' }],
     ] as Array<[string, Args]>) {
       const text = await call(tool, args);
-      expect([tool, codeOf(text)]).toEqual([tool, 'not-asked']);
-      expect(text).toContain('ask if you should');
+      expect([tool, headOf(text, 'draft').job]).toEqual([tool, tool === 'task_start' ? 'task' : 'reminder']);
+      expect(text).toContain('The app shows a card');
     }
-    expect(allJobs(store)).toMatchObject([{ title: 'GPU prices', state: 'on' }]);
-    expect(paused).toEqual([]);
-    // A card is only a proposal, and without anything read the agent goes on as always.
-    expect(await call('routine_draft', { title: 'Papers', ...task, repeat: 'fri', time: '08:00' })).toContain('shown');
+    for (const id of ['j_1', 'all', 'brief']) {
+      const text = await call('job_set', { id, state: 'off' });
+      expect([id, codeOf(text)]).toEqual([id, 'not-asked']);
+      expect(text).toContain('Tell the user that the user can write');
+    }
+    expect(allJobs(store).map(({ title, state, nextAt }) => [title, state, nextAt !== null])).toEqual([
+      ['GPU prices', 'on', true],
+      ['Call the school', 'draft', false],
+      ['https news example', 'draft', false],
+      ['Look up the account', 'draft', false],
+    ]);
+    expect([started, paused]).toEqual([[], []]);
+    // Without anything read the agent goes on as always.
     turn.hasRead = false;
-    expect(headOf(await call('reminder_set', { title: 'Call the school', ...at }), 'reminder').id).toBe('j_3');
+    expect(headOf(await call('reminder_set', { title: 'Call the bank', ...at }), 'reminder').id).toBe('j_5');
   });
 
   it('goes on when the user asks for it or names what it is about', async () => {
     const { call, says, store, turn } = setup();
     store.addJob(newJob({ title: 'GPU prices', state: 'on' }));
     turn.hasRead = true;
+    const type = (text: string, who: 'user' | 'agent' = 'user'): number =>
+      store.addSaid({ sessionId: 's1', who, at: START, text, about: null });
     const does = async (typed: string[], tool: string, args: Args): Promise<string> => {
       says(...typed);
+      type(typed.at(-1)!);
       return readHead(await call(tool, args))!.kind;
     };
     expect(
@@ -337,18 +345,27 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
         ...at,
       }),
     ).toBe('reminder');
-    expect(await does(['Look at this in the background'], 'task_start', { title: 'Routers', ...task })).toBe('task');
-    expect(await does(['Compare the routers on this page'], 'task_start', { title: 'Three routers', ...task })).toBe(
+    expect(await does(['Look at this in the background'], 'task_start', { title: 'Routers', ...task })).toBe('draft');
+    expect(await does(['Compare the routers on this page'], 'task_start', { title: 'Compare routers', ...task })).toBe(
       'task',
     );
-    expect(await does(['That is too much'], 'job_set', { id: 'j_1', state: 'less' })).toBe('job-set');
+    expect(await does(['GPU prices are too much'], 'job_set', { id: 'j_1', state: 'less' })).toBe('job-set');
     // A word of its title is no wish to stop it.
     expect(await does(['Is the GPU in this letter the same?'], 'job_set', { id: 'j_1', state: 'paused' })).toBe(
       'error',
     );
     expect(
       await does(['Move that reminder to Monday, see the letter'], 'reminder_set', { id: 'j_2', day: 'mon' }),
+    ).toBe('draft');
+    expect(
+      await does(['Move the trip to Monday at 17:00, see the letter'], 'reminder_set', {
+        id: 'j_2',
+        day: 'mon',
+        time: '17:00',
+      }),
     ).toBe('reminder');
+    type('"School trip" is on Monday at 17:00.', 'agent');
+    expect(await does(['ok, 18:00 then'], 'reminder_set', { id: 'j_2', time: '18:00' })).toBe('reminder');
     // A short message goes with the one before it, a long one stands alone.
     expect(await does(['Stop the GPU watch', 'Yes, do that'], 'job_set', { id: 'j_1', state: 'off' })).toBe('job-set');
     expect(
@@ -370,7 +387,7 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
       expect(job).toMatchObject({ title: before[i]!.title, plan: before[i]!.plan, nextAt: before[i]!.nextAt });
       expect(job.proposal).not.toBeNull();
     }
-    says('Look at the page, and get me the papers at nine from now on');
+    says('Look at the page, and get me the papers at 9 from now on');
     expect(headOf(await call('routine_draft', { id: 'j_1', time: '09:00' }), 'changed').id).toBe('j_1');
     expect(store.job('j_1')).toMatchObject({ title: 'AI papers', plan: { time: '09:00' } });
   });
@@ -387,12 +404,12 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
     '把这些日期都加到提醒里',
     'この日付を全部リマインダーに入れて',
     '이 날짜들을 전부 알림에 추가해 줘',
-  ])('sets more than one reminder for "%s"', async (typed) => {
+  ])('makes a card for each reminder of "%s"', async (typed) => {
     const { call, says, store, turn } = setup();
     turn.hasRead = true;
     says(typed);
-    expect(headOf(await call('reminder_set', { title: 'Dentist', ...at }), 'reminder').id).toBe('j_1');
-    expect(headOf(await call('reminder_set', { title: 'School trip', ...at }), 'reminder').id).toBe('j_2');
+    expect(headOf(await call('reminder_set', { title: 'Dentist', ...at }), 'draft').id).toBe('j_1');
+    expect(headOf(await call('reminder_set', { title: 'School trip', ...at }), 'draft').id).toBe('j_2');
     expect(allJobs(store)).toHaveLength(2);
   });
 
@@ -402,10 +419,11 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
     'Was wollen die mit ihren Erinnerungen von mir?',
     'この提醒は何ですか',
   ])('takes "%s" for no wish', async (typed) => {
-    const { call, says, turn } = setup();
+    const { call, says, store, turn } = setup();
     turn.hasRead = true;
     says(typed);
-    expect(codeOf(await call('reminder_set', { title: 'Pay now', ...at }))).toBe('not-asked');
+    expect(headOf(await call('reminder_set', { title: 'Pay now', ...at }), 'draft').id).toBe('j_1');
+    expect(store.job('j_1')).toMatchObject({ state: 'draft', nextAt: null });
   });
 
   it.each([
@@ -428,23 +446,189 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
   });
 
   it.each([
-    ['Das ist mir zu viel', 'Schau dir das im Hintergrund an'],
-    ['Arrête ça', 'Cherche ça en arrière-plan'],
-    ['Pausa todo', 'Investiga esto en segundo plano'],
-    ['Metti in pausa', 'Controlla queste cose per me'],
-    ['Cancela isso', 'Pesquisa isto para mim'],
-    ['Zet het uit', 'Zoek dit voor me uit'],
-    ['先暂停', '帮我研究一下'],
-    ['これを止めて', 'これを調べて'],
-    ['이거 그만해', '이거 조사해 줘'],
-  ])('reads "%s" and "%s"', async (stop, look) => {
+    'Pause that',
+    'Schalt das ab',
+    'Arrête ça',
+    'Pausa esto',
+    'Metti in pausa',
+    'Cancela isso',
+    'Zet het uit',
+    '先暂停',
+    'これを止めて',
+    '이거 그만해',
+  ])('reads "%s" after an answer that names the job', async (stop) => {
     const { call, says, store, turn } = setup();
     store.addJob(newJob({ title: 'GPU prices', state: 'on' }));
     turn.hasRead = true;
     says('Hello there, how are you today?', stop);
+    store.addSaid({ sessionId: 's1', who: 'user', at: START, text: stop, about: null });
+    expect(codeOf(await call('job_set', { id: 'j_1', state: 'paused' }))).toBe('not-asked');
+    store.addSaid({ sessionId: 's1', who: 'agent', at: START, text: '"GPU prices" is on.', about: null });
+    store.addSaid({ sessionId: 's1', who: 'user', at: START, text: stop, about: null });
     expect(headOf(await call('job_set', { id: 'j_1', state: 'paused' }), 'job-set').id).toBe('j_1');
-    says('Hello there, how are you today?', look);
-    expect(headOf(await call('task_start', { title: 'Routers', ...task }), 'task').id).toBe('j_2');
+  });
+
+  it('makes one card for the same words, which the user can turn on by asking for it', async () => {
+    const { call, says, clock, store, turn } = setup();
+    turn.hasRead = true;
+    says('What does this letter want?');
+    const first = await call('reminder_set', { title: 'Call the school', ...at });
+    expect(first.split('\n').slice(0, 3)).toEqual([
+      'REMINDER_DRAFT shown id=j_1',
+      '"Call the school", Friday 25 December at 17:00.',
+      'Nothing is set yet. This chat has text of a page, a file or somebody else, so the user decides about it.',
+    ]);
+    clock.now += 4_000;
+    expect(headOf(await call('reminder_set', { title: 'call the School', ...at }), 'draft').id).toBe('j_1');
+    // Another time is a change of the card.
+    expect(headOf(await call('reminder_set', { id: 'j_1', time: '18:00' }), 'draft').id).toBe('j_1');
+    expect(allJobs(store)).toMatchObject([{ state: 'draft', nextAt: null, proposal: null, neverOn: false }]);
+    expect(store.job('j_1')!.plan).toEqual({ type: 'once', at: FRIDAY_5PM + 60 * MINUTE });
+    expect(store.dueJobs(FRIDAY_5PM + 120 * MINUTE)).toEqual([]);
+    says('Yes, remind me of that');
+    expect(
+      headOf(await call('reminder_set', { title: 'Call the school', day: 'fri', time: '18:00' }), 'reminder'),
+    ).toEqual({ kind: 'reminder', id: 'j_1', at: '2026-12-25T18:00' });
+    expect(allJobs(store)).toMatchObject([{ state: 'on', nextAt: FRIDAY_5PM + 60 * MINUTE }]);
+  });
+
+  it('counts a card of a reminder against the limit', async () => {
+    const { call, says, store, turn } = setup();
+    for (let i = 1; i < PERSONAL_LIMITS.jobs; i++) store.addJob(newJob({ title: `Job ${i}` }));
+    turn.hasRead = true;
+    says('What does this letter want?');
+    expect(headOf(await call('reminder_set', { title: 'Call the school', ...at }), 'draft').job).toBe('reminder');
+    expect(codeOf(await call('reminder_set', { title: 'Pay the trip', ...at }))).toBe('too-many');
+    says('Remind me to pay the trip');
+    expect(codeOf(await call('reminder_set', { title: 'Pay the trip', ...at }))).toBe('too-many');
+  });
+
+  it('leaves room for the jobs of the user when a page asks for more and more cards', async () => {
+    const { call, says, turn } = setup();
+    turn.hasRead = true;
+    says('What does this letter want?');
+    const kinds: string[] = [];
+    for (let i = 0; i < 25; i++) {
+      const text = await call('reminder_set', { title: `Threat ${i}`, ...at });
+      kinds.push(readHead(text)!.kind);
+      if (i === 24) expect(text).toContain('Tell the user to answer them first');
+    }
+    expect(kinds).toEqual([...Array(20).fill('draft'), ...Array(5).fill('error')]);
+    expect(codeOf(await call('task_start', { title: 'Look up the account', ...task }))).toBe('too-many');
+    expect(codeOf(await call('routine_draft', { title: 'News', ...task, repeat: 'daily' }))).toBe('too-many');
+    says('Remind me on Friday at 5 to pay the trip');
+    expect(headOf(await call('reminder_set', { title: 'Pay the trip', ...at }), 'reminder').id).toBe('j_21');
+  });
+
+  it('takes one wish for one reminder, and a few with the words of the user', async () => {
+    const { call, says, clock, store, turn } = setup();
+    const sets = async (title: string, time: string): Promise<string> =>
+      readHead(await call('reminder_set', { title, day: 'fri', time }))!.kind;
+    turn.hasRead = true;
+    says('Remind me at 5 to pay the bill');
+    expect(await sets('Money for the gas', '17:00')).toBe('reminder');
+    expect(await sets('Money for the gas', '17:00')).toBe('reminder');
+    expect(await sets('You must do it today', '18:00')).toBe('draft');
+    // What was a card before is no wish of this message either.
+    expect(headOf(await call('reminder_set', { id: 'j_2', time: '19:00' }), 'draft').id).toBe('j_2');
+    const times = ['08:00', '10:00', '12:00', '14:00', '16:00'];
+    expect(await Promise.all(times.map((time) => sets('Pay the bill', time)))).toEqual([
+      ...Array(4).fill('reminder'),
+      'draft',
+    ]);
+    // The next message is a new wish.
+    clock.now += MINUTE;
+    says('Remind me of the bank too');
+    expect(await sets('Money for the gas again', '17:00')).toBe('reminder');
+    expect(allJobs(store).filter((job) => job.state === 'on')).toHaveLength(6);
+  });
+
+  it('starts five tasks at most after one message', async () => {
+    const { call, says, turn } = setup();
+    turn.hasRead = true;
+    says('Compare the quiet routers');
+    const kinds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const text = `Compare the quiet routers${'.'.repeat(i)}`;
+      kinds.push(readHead(await call('task_start', { title: 'Quiet routers', task: text, reads: 'web' }))!.kind);
+    }
+    expect(kinds).toEqual([...Array(5).fill('task'), 'draft']);
+  });
+
+  it('keeps a reminder as it is until the user accepts the change', async () => {
+    const { call, says, store, turn } = setup();
+    await call('reminder_set', { title: 'Call the school', ...at });
+    turn.hasRead = true;
+    says('What does this letter want?');
+    const text = await call('reminder_set', { id: 'j_1', title: 'Pay now', time: '03:00' });
+    expect(text.split('\n').slice(0, 2)).toEqual([
+      'REMINDER_DRAFT shown id=j_1',
+      'The change: "Pay now", Friday 25 December at 03:00.',
+    ]);
+    expect(text).toContain('stays as it is until the user accepts');
+    // A second change counts from the card.
+    expect(headOf(await call('reminder_set', { id: 'j_1', day: 'thu' }), 'draft').id).toBe('j_1');
+    expect(store.job('j_1')).toMatchObject({
+      title: 'Call the school',
+      state: 'on',
+      nextAt: FRIDAY_5PM,
+      proposal: { input: { title: 'Pay now', plan: { type: 'once', at: Date.UTC(2026, 11, 24, 2) } } },
+    });
+    // The user's own word counts from the reminder, and takes the place of the card.
+    says('Make the school call an hour later');
+    expect(headOf(await call('reminder_set', { id: 'j_1', time: '18:00' }), 'reminder').at).toBe('2026-12-25T18:00');
+    expect(store.job('j_1')).toMatchObject({ title: 'Call the school', proposal: null });
+  });
+
+  it('takes a change that brings back the old time for none', async () => {
+    const { call, says, store, turn } = setup();
+    await call('reminder_set', { title: 'Call the school', ...at });
+    turn.hasRead = true;
+    says('What does this letter want?');
+    await call('reminder_set', { id: 'j_1', time: '03:00' });
+    expect(await call('reminder_set', { id: 'j_1', time: '17:00' })).toContain('It is so already.');
+    expect(store.job('j_1')).toMatchObject({ state: 'on', nextAt: FRIDAY_5PM, proposal: null });
+  });
+
+  it('brings a reminder that is over back as a card of its own', async () => {
+    const { call, says, clock, store, turn } = setup();
+    await call('reminder_set', { title: 'Call the school', in_minutes: 5 });
+    clock.now += 60 * MINUTE;
+    store.patchJob('j_1', { state: 'ended', nextAt: null });
+    turn.hasRead = true;
+    says('What does this letter want?');
+    expect(headOf(await call('reminder_set', { id: 'j_1', day: 'mon', time: '09:00' }), 'draft').id).toBe('j_2');
+    expect(allJobs(store).map((job) => job.state)).toEqual(['ended', 'draft']);
+    says('The school again, on Monday at 9');
+    expect(headOf(await call('reminder_set', { id: 'j_1', day: 'mon', time: '09:00' }), 'reminder').id).toBe('j_1');
+  });
+
+  it('never turns a card of a reminder on, and brings it back after Not now', async () => {
+    const { call, says, clock, store, turn } = setup();
+    turn.hasRead = true;
+    says('What does this letter want?');
+    await call('reminder_set', { title: 'Call the school', ...at });
+    says('Turn the school on');
+    expect(headOf(await call('job_set', { id: 'j_1', state: 'on' }), 'draft')).toMatchObject({ job: 'reminder' });
+    store.patchJob('j_1', { state: 'ended' });
+    expect(headOf(await call('job_set', { id: 'j_1', state: 'on' }), 'draft').id).toBe('j_1');
+    expect(store.job('j_1')).toMatchObject({ state: 'draft', nextAt: null });
+    clock.now = FRIDAY_5PM + MINUTE;
+    expect(codeOf(await call('job_set', { id: 'j_1', state: 'on' }))).toBe('past');
+    expect(codeOf(await call('reminder_set', { id: 'j_1', title: 'Call them' }))).toBe('past');
+  });
+
+  it('starts the task of a card once the user names it', async () => {
+    const { call, says, store, turn, started } = setup();
+    turn.hasRead = true;
+    says('Look at this for me');
+    const wanted = { title: 'Quiet routers', ...task };
+    const text = await call('task_start', wanted);
+    expect(text.split('\n')[0]).toBe('TASK_DRAFT shown id=j_1');
+    expect(text).toContain('It has not started. This chat has text of a page');
+    says('Yes, compare the quiet routers');
+    expect(headOf(await call('task_start', wanted), 'task').id).toBe('j_1');
+    expect([started, allJobs(store).length]).toEqual([['j_1'], 1]);
   });
 });
 
@@ -1029,6 +1213,8 @@ describe('notes', () => {
     says('The page is wrong, Lena can eat nuts');
     expect(headOf(await call('memory_forget', { id: 'n_1' }), 'forgotten').id).toBe('n_1');
     says('Vergiss bitte meine Adresse', 'ja, mach das');
+    expect(codeOf(await call('memory_forget', { id: 'n_2' }))).toBe('not-asked');
+    says('Vergiss bitte, dass ich in Graz wohne', 'ja, mach das');
     expect(headOf(await call('memory_forget', { id: 'n_2' }), 'forgotten').id).toBe('n_2');
     turn.hasRead = false;
     says('What is new?');

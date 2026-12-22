@@ -6,6 +6,7 @@
 
 import type { UpdateLine } from '../../agent-sessions/transcript.js';
 import { awakeTimer } from '../../personal/awake-timer.js';
+import { firstJsonObject } from '../../personal/json-text.js';
 import type { HostRunEnd, HostRunInput, RunHost } from '../../personal/ports.js';
 import type { PersonalSource } from '../../personal/types.js';
 import { withoutFileMarks } from '../file-marks.js';
@@ -101,8 +102,24 @@ class RunClock {
   }
 }
 
-function longer(a: string, b: string): string {
-  return b.length > a.length ? b : a;
+/** One turn of a run and what it said after its last call. */
+interface Said {
+  turn: TurnResult;
+  text: string;
+}
+
+/** Which of two answers is the run's: one that holds the value as text, else the longer. */
+function answerOf(first: Said, second: Said, schema: HostRunInput['schema']): Said {
+  const keys = Array.isArray(schema.required) ? schema.required : [];
+  const hasValue = (said: Said): boolean =>
+    firstJsonObject(said.text, (value) => keys.every((key) => Object.hasOwn(value, key))) !== null;
+  if (hasValue(second)) return second;
+  if (hasValue(first)) return first;
+  // Of a turn that was cut at a call only the words before that call are left.
+  const wasCut = first.turn.outcome === 'tool-loop' || first.turn.outcome === 'tool-refused';
+  if (wasCut && second.text !== '') return second;
+  // The report may stand in the first answer, with a word about it in the second.
+  return second.text.length > first.text.length ? second : first;
 }
 
 export class PersonalRuns implements RunHost {
@@ -153,22 +170,30 @@ export class PersonalRuns implements RunHost {
         const error = first.failure?.code ?? (outcome === 'cancelled' ? null : 'model-load-failed');
         return this.ended(sessionId, watch, { outcome, error });
       }
-      let text = watch.takeAnswer();
       let last = first;
+      let said: Said = { turn: first, text: watch.takeAnswer() };
       const open = first.value === undefined && first.outcome !== undefined && ASKS_AGAIN.has(first.outcome);
       if (open && !clock.timedOut && !input.signal.aborted) {
         const second = await this.turn(sessionId, input.askAgain, input, clock);
-        // The report may stand in the first answer, with a word about it in the second.
-        text = longer(text, watch.takeAnswer());
+        said = answerOf(said, { turn: second, text: watch.takeAnswer() }, input.schema);
         if (second.unsent !== true) last = second;
       }
-      const spent = first.stepsSpent === true || last.stepsSpent === true;
+      const { text } = said;
+      let cut: HostRunEnd['cut'] = null;
+      if (clock.timedOut) cut = 'time';
+      else if (said.turn.stepsSpent === true || last.stepsSpent === true) cut = 'steps';
+      // The limit cut the second question only: the answer before it is whole.
+      const isWhole = cut !== null && said.turn === first && first.outcome === 'completed' && text !== '';
+      if (isWhole && last.value === undefined) {
+        last = first;
+        cut = null;
+      }
       const value = last.value ?? null;
       return this.ended(sessionId, watch, {
         outcome: last.outcome ?? 'interrupted',
         value,
         text: value !== null || text === '' ? null : redactText(text, needleList(this.needles())),
-        cut: value !== null ? null : clock.timedOut ? 'time' : spent ? 'steps' : null,
+        cut: value !== null ? null : cut,
         error: value === null ? (last.failure?.code ?? null) : null,
         tokens: last.totalTokens ?? first.totalTokens ?? null,
       });

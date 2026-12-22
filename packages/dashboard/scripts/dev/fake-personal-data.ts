@@ -373,8 +373,8 @@ export function seedPersonal(context: SeedContext): void {
   });
   note('flatTwice', on(4, '12:00'), 'writer', {
     kind: 'fact',
-    text: 'Lives on the third floor.',
-    quote: 'third floor, no lift',
+    text: 'The flat is on the third floor.',
+    quote: 'the flat is on the third floor',
     sessionId: 'dev-personal-2',
   });
   note('trip', on(3, '19:40'), 'writer', {
@@ -393,14 +393,13 @@ export function seedPersonal(context: SeedContext): void {
   });
   note('coffee', on(2, '10:05'), 'person', { kind: 'preference', text: 'Drinks coffee only before noon.' });
   step(on(2, '03:10'), () => {
-    store.editNote(notes.flat!, { text: 'The flat has 80 m² on the third floor, without a lift.' }, 'tidy', 'night-1');
-    store.endNote(notes.flatTwice!, 'tidy', 'night-1');
+    store.endNote(notes.flatTwice!, 'tidy', 'night-1', 'merge');
     endedRun(context, {
       jobId: null,
       kind: 'tidy',
-      title: 'Nightly tidy',
+      title: 'Tidied the notes',
       result: 'quiet',
-      why: 'Merged two notes that said the same.',
+      why: 'One note said the same as another one.',
       tokens: 2_100,
     });
   });
@@ -950,6 +949,7 @@ export function seedPersonal(context: SeedContext): void {
       ],
       proposal: {
         at: clock.now,
+        fromPage: true,
         input: {
           ...job({ kind: 'routine', title: input.title, plan: input.plan }),
           task: input.task,

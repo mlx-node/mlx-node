@@ -446,6 +446,8 @@ public struct TurnEndMark: Sendable, Equatable {
   public var error: String?
   public var lengthLimit: Bool
   public var hookStopped: Bool
+  /// The agent ended the turn itself: the model made one call again and again.
+  public var agentStopped: Bool
 
   init(_ json: JSON) {
     stopReason = json.stopReason.string ?? ""
@@ -453,6 +455,7 @@ public struct TurnEndMark: Sendable, Equatable {
     error = json.error.string
     lengthLimit = json.lengthLimit.bool ?? false
     hookStopped = json.hookStopped.bool ?? false
+    agentStopped = json.agentStopped.bool ?? false
   }
 }
 

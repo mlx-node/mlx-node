@@ -22,7 +22,7 @@ const WORDS = {
   error: 'PERSONAL_ERROR',
 } as const;
 
-export type DraftKind = 'routine' | 'monitor' | 'task';
+export type DraftKind = 'reminder' | 'routine' | 'monitor' | 'task';
 
 export type PersonalHead =
   | { kind: 'found'; notes: number; talks: number }
@@ -148,6 +148,7 @@ function localTime(text: string | undefined): string | null {
 }
 
 const DRAFTS: Readonly<Record<string, DraftKind>> = {
+  REMINDER_DRAFT: 'reminder',
   ROUTINE_DRAFT: 'routine',
   MONITOR_DRAFT: 'monitor',
   TASK_DRAFT: 'task',

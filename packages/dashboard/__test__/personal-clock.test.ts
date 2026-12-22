@@ -53,6 +53,21 @@ describe('reminders', () => {
     expect(next(parts, 'j_2')).toBe('Saturday 2026-12-26 09:00');
   });
 
+  test('drops a change that still waits when it comes for the last time', async () => {
+    const parts = await personalParts({}, (store) => {
+      for (const [title, plan] of [
+        ['Call Lena', { type: 'once', at: START + HOUR }],
+        ['Pills', daily('09:14')],
+      ] as const) {
+        const job = store.addJob(reminder(title, START + HOUR, { plan }));
+        store.patchJob(job.id, { proposal: { at: START, input: { ...job, title: 'Later' } } });
+      }
+    });
+    await parts.after(HOUR);
+    expect(parts.store.job('j_1')).toMatchObject({ state: 'ended', proposal: null });
+    expect(parts.store.job('j_2')).toMatchObject({ state: 'on', proposal: { input: { title: 'Later' } } });
+  });
+
   test('told late and put off to another day, it still names the right day', async () => {
     const parts = await personalParts({}, (store) => store.addJob(reminder('Bins', at('2026-12-22T23:55'))));
     await parts.at(at('2026-12-23T00:05'));

@@ -49,7 +49,10 @@ export interface NoteChange {
   at: number;
   by: NoteAuthor;
   op: 'add' | 'edit' | 'forget' | 'restore' | 'merge' | 'end';
-  /** The note's text after the change; the text before it for `forget` and `end`. Empty once a forgotten note is gone. */
+  /**
+   * The note's text after the change; the text before it for `forget`, `end` and `merge`. Empty once a forgotten note
+   * is gone.
+   */
   text: string;
   /** The text before an edit. */
   before: string | null;
@@ -229,6 +232,8 @@ export interface PersonalJob extends JobInput {
   ticks: RunTick[];
   /** The agent proposed it, and it ended before the user ever turned it on. */
   neverOn?: boolean;
+  /** The draft or the change that waits was written in a chat with text of somebody else, so its words can be from there. */
+  fromPage?: true;
 }
 
 /**
@@ -499,6 +504,8 @@ export const PERSONAL_LIMITS = {
   /** Jobs that are on, paused or a draft. */
   jobs: 100,
   monitors: 30,
+  /** Of them the drafts, which wait on a card: a page that asks for more and more leaves room for the user's own. */
+  drafts: 20,
   title: 80,
   task: 4_000,
   condition: 400,

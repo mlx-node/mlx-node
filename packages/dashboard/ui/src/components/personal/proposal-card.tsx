@@ -109,7 +109,11 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
   const isBriefOff = useSettings().data?.brief.on === false;
   const state = job === null ? null : stateOf(job);
   const input = job === null ? null : (job.proposal?.input ?? job);
-  const preview = usePreview(jobId, state === 'waiting' ? input : null, `${jobId} ${String(job?.updatedAt)}`);
+  // Its time can pass while the card waits: then it is asked once more, and says so.
+  const isPast =
+    input !== null && input.kind === 'reminder' && input.plan.type === 'once' && input.plan.at <= times.now;
+  const version = `${jobId} ${String(job?.updatedAt)} ${isPast}`;
+  const preview = usePreview(jobId, state === 'waiting' ? input : null, version);
 
   if (isGone) {
     return (
@@ -169,7 +173,7 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
 
   // A monitor that was just turned on looks at once: a time that is now is no next one.
   const isAhead = job.nextAt !== null && job.nextAt - times.now >= MINUTE_MS;
-  const next = state === 'waiting' ? (preview?.next ?? []) : isAhead ? [job.nextAt!] : [];
+  const ahead = state === 'waiting' ? (preview?.next ?? []) : isAhead ? [job.nextAt!] : [];
   return (
     <div
       ref={rootRef}
@@ -183,10 +187,12 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
       <AgentPlan
         kind={job.kind}
         {...planFacts(input, job.proposal?.when ?? job.when, isBriefOff)}
-        next={next}
+        // What comes once has its time in the plan already.
+        next={input.plan.type === 'once' ? [] : ahead}
         was={job.proposal === null ? undefined : planFacts(job, job.when, isBriefOff)}
         timeText={times.moment}
         problem={preview?.problem ?? null}
+        note={job.fromPage === true ? THREAD.plan.fromPage : null}
         state={state}
         busy={busy}
         error={error}
@@ -196,7 +202,7 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
         // A change is taken or left as a whole; its form is on the Routines page.
         onChange={job.state === 'draft' ? () => setEdited(true) : undefined}
         onOpen={() => void navigate(jobAddress(job.id))}
-        onUndo={job.neverOn === true ? () => answer('turn-on', () => setJobState(job.id, 'on')) : undefined}
+        onUndo={job.neverOn === true && !isPast ? () => answer('turn-on', () => setJobState(job.id, 'on')) : undefined}
       />
     </div>
   );

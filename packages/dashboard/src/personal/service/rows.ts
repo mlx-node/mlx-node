@@ -3,7 +3,7 @@
 import type { DayClock } from '../day-words.js';
 import { planWords } from '../plan.js';
 import type { JobRow, MessageRow } from '../ports.js';
-import type { PersonalJob, PersonalMessage, PersonalRun } from '../types.js';
+import type { JobInput, PersonalJob, PersonalMessage, PersonalRun } from '../types.js';
 import type { Room } from './core.js';
 
 const ANSWERS_SHOWN = 5;
@@ -16,11 +16,20 @@ interface JobContext extends Pick<Room, 'store' | 'runner'> {
   /** The local date, for the looks of today. */
   day: string;
   live: PersonalRun | null;
+  /** The chat it was made in had text of somebody else. */
+  isOfPage: (job: JobRow) => boolean;
 }
 
-export function wireJob(job: JobRow, { store, runner, clock, day, live }: JobContext): PersonalJob {
-  const words = (plan: PersonalJob['plan']): string => planWords(plan, clock.now, clock.zone);
+/** When a job comes, in words. A task on a card starts with the press, once the time it was made for has come. */
+export function whenWords({ kind, state, neverOn, plan }: JobRow, { now, zone }: DayClock): string {
+  const isDue = plan.type === 'once' && plan.at <= now;
+  return kind === 'task' && isDue && (state === 'draft' || neverOn) ? 'At once' : planWords(plan, now, zone);
+}
+
+export function wireJob(job: JobRow, { store, runner, clock, day, live, isOfPage }: JobContext): PersonalJob {
   const { id, kind, title, task, tellWhen, stopWhen, reads, delivery, plan, target, atNight, proposal } = job;
+  const when = (input: JobInput): string => planWords(input.plan, clock.now, clock.zone);
+  const isFromPage = job.state === 'draft' ? isOfPage(job) : proposal?.fromPage === true;
   return {
     id,
     kind,
@@ -35,10 +44,10 @@ export function wireJob(job: JobRow, { store, runner, clock, day, live }: JobCon
     atNight,
     state: job.state,
     quote: job.quote,
-    when: words(plan),
+    when: whenWords(job, clock),
     nextAt: job.state === 'on' ? job.nextAt : null,
     pausedUntil: job.pausedUntil,
-    proposal: proposal === null ? null : { ...proposal, when: words(proposal.input.plan) },
+    proposal: proposal === null ? null : { input: proposal.input, when: when(proposal.input), at: proposal.at },
     live,
     waiting: runner.waitReason(id),
     problem: job.problem,
@@ -52,6 +61,7 @@ export function wireJob(job: JobRow, { store, runner, clock, day, live }: JobCon
     last: store.runsOf(id, LAST_RUNS).find((run) => run.endedAt !== null) ?? null,
     ticks: store.ticks(id).slice(-TICKS_SHOWN),
     neverOn: job.neverOn,
+    ...(isFromPage ? { fromPage: true } : {}),
   };
 }
 

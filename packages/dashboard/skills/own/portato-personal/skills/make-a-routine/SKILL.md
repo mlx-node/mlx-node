@@ -15,7 +15,7 @@ description: Turn something into a routine that runs by itself at a time. Use fo
 3. The app shows a card with the whole text and the next three times. The routine is off until the user turns it on. Say that in one sentence.
 4. If the user has not seen a result yet, offer to do it once now. Do not do it without being asked.
 
-To change one, send the same call with its "id" and only the parts that change. New days or a new time work at once. For any other change the user gets a card, and the old routine goes on until the user accepts it.
+To change one, send the same call with its "id" and only the parts that change. New days or a new time work at once in most chats. For any other change the user gets a card, and the old routine goes on until the user accepts it. The result says which it is.
 
 Rules
 - A routine reads and prepares. It cannot send, buy, book or delete. Say what the user will still have to do.

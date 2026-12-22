@@ -115,7 +115,8 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
     args: { id: { ...id('The note id'), required: true } },
   },
   reminder_set: {
-    description: 'Tell the user something at a time, once or again and again. With an id it changes that reminder.',
+    description:
+      'Tell the user something at a time, once or again and again. With an id it changes that reminder. The result says if it is set or waits for the user on a card.',
     example: '{"title": "Call the school", "day": "fri", "time": "17:00"}',
     args: {
       id: id('The reminder to change'),
@@ -132,7 +133,8 @@ export const TOOL_SPECS: Readonly<Record<PersonalToolName, ToolSpec>> = {
     },
   },
   task_start: {
-    description: 'Start one background run, now or at a day and time. The user gets a message with the result.',
+    description:
+      'Start one background run, now or at a day and time. The user gets a message with its result. The answer says if it starts or waits for the user on a card.',
     example: '{"title": "Compare three routers", "task": "<what to do>", "reads": "web"}',
     args: {
       title: { ...title, required: true },

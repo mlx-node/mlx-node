@@ -1,7 +1,7 @@
 import PortatoKit
 import SwiftUI
 
-/// A routine, a monitor or a change that the agent wrote and that waits for the person. Its whole text is on the card.
+/// A job or a change of one that the agent wrote and that waits for the person. Its whole text is on the card.
 struct ProposalCard: View {
   let job: PersonalJob
   let actions: PersonalActions
@@ -26,6 +26,10 @@ struct ProposalCard: View {
         JobFacts(input: job.input, when: job.when, isBriefOff: store.isBriefOff)
       }
       NextTimes(input: input, job: job.id, store: store, isOnline: isOnline)
+      if job.isFromPage {
+        Text("Some of these words can come from a page or a file. Check them first.")
+          .font(.ui(.footnote)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+      }
       if !isOnline {
         Text("\(actions.session.host.name) is not connected.").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
       }

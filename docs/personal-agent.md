@@ -46,6 +46,9 @@ needs a model no             yes            only after a change        yes
 made in chat  on at once     a card         a card                     starts at once
 ```
 
+In a chat that has text of somebody else (a page, a file, a pasted text), a reminder, a task or a change of a reminder that the user did not plainly ask for is a card too, and
+nothing is set before the press.
+
 ## Desktop
 
 One item in the sidebar, **Personal**, below Chat. Four tabs on top of its page: **Personal**, **Routines**, **Memory**,
@@ -100,9 +103,10 @@ In the tab row of the thread, ⌕ is the search, ▤ shows Today, and ⋯ has Pa
   opens its form, as long as the job has not ended. A call that needs the web says "Web search is off" with a link to
   the Web Search settings when no provider is on. A day that is over is named by its date. A row finds its record by the
   first line of the tool's result (`id=`, `change=`).
-- A proposed routine or monitor is a **card with the whole text**: title, plan in words, the next three times, the whole address or
+- A proposed job is a **card with the whole text**: title, plan in words, the next three times when it repeats, the whole address or
   search words, what it reads, when it tells, when it stops. Buttons: **Turn on**, **Change** (opens the editor), **Not now**. For a job that
-  is on it shows old and new, with **Use this**. Only the newest card of a job has buttons.
+  is on it shows old and new, with **Use this**. Only the newest card of a job has buttons. A reminder whose time passed on the card says so and
+  cannot be turned on; **Change** gives it a new time.
 - When the user asked for a reminder or a note and the answer made no record, a row says **Nothing was set** with a
   button that opens the form with the user's words. It comes also when an error or a limit ended the answer, and not
   after a stop.
@@ -128,9 +132,10 @@ it does not show: **Brief**, **Needs you**, **Coming up**, **Watching**. Each ro
 that comes back opens its message.
 
 **Needs you** holds: drafts and proposed changes, jobs that the app paused with a problem, due reminders, and open
-messages that have a question or a date to act by that has not passed. Nothing else counts. A reminder that was read
-counts for 7 days after it came; then its card stays open in the thread and needs nobody. A question or a dated message
-from another day begins with its day: "Yesterday: Which size?"
+messages that have a question or a date to act by that has not passed. Nothing else counts. The card of a reminder whose
+time has passed says so there, and a task that starts with the press says "At once". A reminder that was read counts for
+7 days after it came; then its card stays open in the thread and needs nobody. A question or a dated message from
+another day begins with its day: "Yesterday: Which size?"
 
 **Mark all messages done** closes the open messages from two on. A question ends with its answer, so it stays, and the
 button then reads **Mark all but the questions done**. A new message of the same job closes the older one, and so does a
@@ -380,10 +385,11 @@ A run never has both. The thread has both, because "find a restaurant for tonigh
   unless the user typed them in this session.
 - A search can still carry a word from the notes, such as a city or a diet, to the search provider. The first run says so.
 - **Text of somebody else marks the session.** A page, a search result, a file, a pasted part, a message in the now block whose words can come from one (not a reminder, nor
-  the message of a job that reads nothing; a monitor always counts), `activity_read`, and an earlier answer from a marked session that `memory_search` finds: each marks the
-  session. The text stays before the model, so the mark stays until the session ends, also after a restart (`thread.read` in the store's `meta`). The next session begins with
-  the last answers of this one, so it counts as marked too, and the one after it does not. There a note, a forget, a reminder, a task and a switch need more of the user's own
-  words: see Memory and the tools.
+  the message of a job that reads nothing; a monitor always counts), `activity_read`, an earlier answer from a marked session that `memory_search` finds, and a job that the agent
+  wrote in a marked session, when the user writes about it or `jobs_list` shows it as a draft: each marks the session. The text stays before the model, so the mark stays until
+  the session ends, also after a restart (`thread.read` in the store's `meta`). The next session begins with the last answers of this one, so it counts as marked too. After that
+  a session counts as marked as long as its hand-over note goes on from the note of a marked one, back to notes that are a week old. In a marked session a note, a forget, a
+  reminder, a task and a switch need more of the user's own words: see Memory and the tools.
 
 With an engine on another computer the notes stay here until the user allows it (`notesElsewhere`): no note is in the now block, `memory_search` is refused, and `activity_read` and the now block have no words of a
 note, of the brief, or of a job that reads the notes or is gone. `<earlier_chat>` has no hand-over note, and of a session with notes only what the user typed, without the words of a note. Runs and calls of the app wait
@@ -414,9 +420,10 @@ note, of the brief, or of a job that reads the notes or is gone. `<earlier_chat>
 - **A new note does not wipe out an old one.** `memory_save` with an id changes the note when the new text keeps what the old one says, or when the user says that it changed ("now", "moved", "my new address", "not any more").
   The two notes must be about the same person and share more than the name. What the user can have several of (languages, pets, tastes, allergies) needs more than a "now".
   Else the new text is a second note with its own id, and the answer names the old one, which stays. The answer also names a near note that can be out of date.
-- **`memory_forget`** takes at most three notes a turn, unless the user asked for all of them or for the notes with that name. In a marked session the user must have asked to
-  forget this note, said that what it says is over, or said yes to an offer that names it (`not-asked`). "Forget it" is about what was just said. A request that shares no word
-  with any note ("Forget my address") counts for the note that the agent picks. The typed request to forget is hidden together with the note, and Undo brings both back.
+- **`memory_forget`** takes at most three notes a turn, unless the user asked for all of them or for the notes with that name. In a marked session the user must have named
+  what to forget with a word of the note, said that what it says is over, or said yes to a last question that asks for it with the words of the note. "Delete all of them" names
+  no note there. Else `not-asked`: the agent asks with the words of the note, but only once, and the user can delete it, or all of them, on the Memory page. "Forget it" is about the note that
+  the last answer has in full. The typed request to forget is hidden together with the note, and Undo brings both back.
 - **Pasted text is not typed text.** The client names the pasted parts (more than 80 characters). A client that sends no list: a message of over 1,000 characters counts as pasted.
 - **The memory writer** runs when the thread was quiet for 90 seconds and a model is in memory: one call without tools. It sees typed text only, and code drops a note whose quote is not in
   the message or whose text has a number or an address that the quote does not have. A question, its opposite and a request to forget give no note, and what the user forgot after a message is not learned from that
@@ -456,8 +463,9 @@ first notification is taken away.
    never called it has failed.
 5. **The answer** is one JSON object. The agent checks it against a loose schema: only `result` is required (for the brief only `points`), an empty field or `null` is fine,
    and a key that it does not know does no harm. The app then cleans each field. When the turn ends without one, the host asks once more in the same session: "Call
-   StructuredOutput now with what you have." When that fails too, a JSON object in the last text counts, also in a code fence. Without one, a task and a routine that tells
-   each time tell their last text; any other run has failed.
+   StructuredOutput now with what you have." When that fails too, the first JSON object in the last text that is a result counts, also in a code fence. Without one, a task
+   tells its last text, and so does a routine that tells each time, unless a limit cut that turn: then the text may be half a thought. Text that is only JSON with a wrong
+   result word is never told. Any other run has failed.
 6. **The end**: the gate decides, one transaction writes the run, its message, the job's next time and what the monitor saw, and the session is closed. When the store takes no
    write, as on a full disk, a later tick writes the end, and the agent is not asked again meanwhile.
 
@@ -478,8 +486,8 @@ write that fails loses no reminder.
 rule. A run with other access gets the rules too, but not one of a web job that runs without a provider: a later run gets what it told. A monitor of a page, a search or a feed takes `web` (when a provider is set) or `nothing`; a folder and a reminder take `nothing`. A `task_start` that reads the web and whose text has a private
 part (the check of the thread's web calls) becomes a draft with a card. When a job gets the web, its next runs get nothing of what its earlier runs told, and no answer to them.
 
-**A changed job.** With the id of a job that is on, a draft tool changes days, time and title at once; in a marked session only when the user's words name the job with a time
-or with its new title, or say yes to the change. Any other change is kept as a proposal, and the job goes on as it is until the user accepts it. Turn on and Use this name the
+**A changed job.** With the id of a job that is on, a draft tool changes days, time and title at once; in a marked session only when the user plainly asks for it
+(see [the tools](#tools-of-mlx_personal)). Any other change is kept as a proposal, and the job goes on as it is until the user accepts it. Turn on and Use this name the
 version that the user saw; when it moved, the answer is 409. A draft that nobody answered ends after 14 days.
 
 **A question** of a run waits in its message. The user's reply closes the message and is saved with the job; the next run has it in its first message. For a task that ended, the now block names the task and the agent starts a new one.
@@ -555,11 +563,22 @@ Arguments are strings and numbers only, results are plain text of at most 16,000
 - `repeat`: `daily`, `weekdays`, `mon,thu`, `2weeks:tue`, `monthly:15`, `yearly`, `every:120`. Any other form: `PERSONAL_ERROR repeat` with the nearest two that work.
 - The host keeps the typed message of the turn as the job's `quote`.
 - A `title` has no address, except one that the user typed or that the job's title has already, and no hidden characters. A title with nothing else in it is refused.
-- In a marked session `reminder_set`, `task_start` and `job_set` need the user's typed words (`tool-wish.ts`). A wish for a reminder in this message is enough. A task needs a
-  word of its title or a wish that names nothing ("look into it for me"). A switch needs the name of the job or a wish that names nothing ("turn that off", "pause
-  everything"). A new title that is mostly the user's words is enough too. A yes, a day or a time counts for the question or offer of the last answer, or of a message told
-  since then, that names the thing; "Shall I?" stands for the text before it. The wish of the message before counts only when this one goes on from it. Thanks, praise and a
-  yes to another question open nothing. Else: `PERSONAL_ERROR not-asked`. The model names the thing and asks, and the user's yes is enough then.
+- In a marked session a doubtful wish costs the user one press, in every language (`tool-wish.ts`). `reminder_set` and `task_start` work at once when each word and number of the
+  title stands in what the user typed, with no "not" more, and nothing hides in signs or single letters. Of the text of a task at least half has to be typed, with each number and
+  address. For one reminder of an answer it is also enough that this message asks for one, or that it is a short answer after one that did: then its title can have other words,
+  but no number and no address that the user did not type. At most five reminders and five tasks work at once after one message.
+- A changed time works at once when it stands in the message as a number, and the message names the job or goes on from an answer that does; without the number the message needs
+  the whole title. A new title needs a word that the user typed.
+- Else the result is `REMINDER_DRAFT` or `TASK_DRAFT` (a change waits as a proposal), and the app shows the card. The same words make one card. The clock leaves a draft alone.
+  A draft counts against the limits, and at most 20 drafts wait: then the tools answer `too-many`, and what the user plainly asks for still works.
+- `job_set` has no card. In a marked session it needs a word of the job's title in what the user typed, and no other job may have more of these words; or a short "turn that off"
+  after an answer or a message of the job that has the whole title; or a yes to a last question that has the whole title and asks for a switch, or quotes the title. `all` and
+  `brief` need a word for switching in this very message, and not in a question that begins with a word such as "how" or "what", or a yes to a question for just that ("Shall I
+  pause everything until Monday?"). Only jobs that are on, paused or a draft count as another job. Else `not-asked`: the agent says to name the job or to use its switch on the
+  Routines page; for `all` and `brief` it gives the exact English words, which work in every language, or names the menu or the switch in Settings. The words for switching are
+  the one list of this rule.
+- A card that was written in a marked session says "Some of these words can come from a page or a file. Check them first." (`fromPage` of the job). On the Routines page the
+  switch of a draft opens its row first, and turns it on from there.
 - `jobs_list` says first when Personal is paused: "Routines, monitors and the brief are paused. Reminders and tasks still come."
 - `job_set` with `on` works for a job that the user turned on before. A draft stays a draft until the user presses the button. The id `brief` is the brief, `all` is Pause.
 - An error is `PERSONAL_ERROR <code>` and one sentence that says what to do.
@@ -608,8 +627,10 @@ Arguments are strings and numbers only, results are plain text of at most 16,000
 - What is a denial, a doubt or a word about somebody else is found with word lists, in the languages of the memory rules. A question that says more than the note ("Do I have
   diabetes if I'm thirsty all the time?") can still become a note. Undo takes it back. The tests hold the sentences that the lists were made for, so a green test does not say
   how often a new sentence fails. A new word goes into a list only with a sentence from a real run that failed.
-- What the user asks for is found with word lists too. In a marked session the agent has to ask about an unusual wish. A few sentences about a page ("The recipe has no nuts
-  any more") can still count as a word about a note.
+- What the user asks for is found with word lists too. In a marked session an unusual wish is one press on a card, or, for a switch or a note, one more message. A few sentences about a page can still
+  count as a wish: "The recipe has no nuts any more" and "Delete the nuts from the recipe" for a note, "Read me the part on GPU prices" for the switch of a job with GPU in its
+  title, "Stop reading" for a pause of everything. The answer shows a row for each of them, and all of them can be taken back.
+- A line of a page that the hand-over notes carry on for more than a week does not mark a session any more.
 - While notes stay on this computer and the engine is on another one, the model does not get the messages of a job that reads nothing either.
 - When the engine moves to another computer between the last check and the send, that one message can still go there.
 - A page can learn a few letters by the names of its own subdomains, because the agent may open links that the page shows (at most 5 of one page in an answer, and 5 in a whole

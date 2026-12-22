@@ -164,6 +164,58 @@ describe('the end of a run', () => {
     expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({ result: 'failed' });
   });
 
+  test('it tells no text of a turn that a limit cut: that may be half a thought', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(newJob({ nextAt: START }));
+      store.addJob(newJob({ nextAt: START }));
+      store.addJob(newJob({ nextAt: START }));
+    });
+    const text = 'Let me search for more papers.';
+    await parts.host.last.end({ outcome: 'tool-loop', cut: 'steps', text });
+    await parts.host.last.end({ outcome: 'cancelled', cut: 'time', text });
+    expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({ result: 'failed', why: 'It took too many steps.' });
+    expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({
+      result: 'failed',
+      why: 'It took longer than 5 minutes.',
+    });
+    expect(parts.store.messages({ limit: 9 })).toHaveLength(0);
+    // A whole value in it is no half of one.
+    const value = JSON.stringify(told('Paper A is out.'));
+    await parts.host.last.end({ outcome: 'cancelled', cut: 'time', text: value });
+    expect(lastMessage(parts)).toMatchObject({ text: 'Paper A is out.' });
+  });
+
+  test('the first object that is a result counts, not another one before it', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(task());
+      store.addJob(newJob({ nextAt: START }));
+    });
+    const plan = JSON.stringify({ steps: [{ search: 'routers' }], result: 'open' });
+    const value = JSON.stringify(told('Take the first.'));
+    await parts.host.last.end({ value: null, text: `${plan}\n\n${value}` });
+    expect(lastMessage(parts)).toMatchObject({ text: 'Take the first.', report: null });
+    const call = JSON.stringify({ name: 'StructuredOutput', arguments: told('Paper A is out.') });
+    await parts.host.last.end({ value: null, text: call });
+    expect(lastMessage(parts)).toMatchObject({ text: 'Paper A is out.', report: null });
+  });
+
+  test('a last text that is only JSON with a wrong result word is no answer', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(task());
+      store.addJob(newJob({ nextAt: START }));
+    });
+    const text = '```json\n{"result": "done", "message": "I compared them."}\n```';
+    await parts.host.last.end({ value: null, text });
+    expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({
+      result: 'failed',
+      why: 'The model gave no clear answer.',
+    });
+    expect(lastMessage(parts)?.text).toBe('This did not work. The model gave no clear answer.');
+    await parts.host.last.end({ value: null, text });
+    expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({ result: 'failed' });
+    expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
+  });
+
   test('a value that stands in the last text counts, also in a code fence', async () => {
     const parts = await personalParts({}, (store) => {
       store.addJob(task());

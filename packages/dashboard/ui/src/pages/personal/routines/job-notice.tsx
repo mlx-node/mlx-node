@@ -4,6 +4,7 @@ import { ROUTINES } from '../../../components/arc-x/agent-routines/agent-routine
 import { placeOf, readsText, stopsText, tellsText } from '../../../components/arc-x/agent-routines/routine-words';
 import { NoticeLine } from '../../../components/arc-x/notice-line/notice-line';
 import { Button } from '../../../components/arc/button/button';
+import { THREAD } from '../../../components/personal/thread-strings';
 import { tildePath } from '../../../lib/paths';
 import { problemWords } from '../../../lib/personal/problem-words';
 import { useTimes } from '../../../lib/personal/times';
@@ -150,7 +151,7 @@ export function JobNotice({ job, home, isBriefOff, onAnswered }: JobNoticeProps)
         <NoticeLine
           tone="neutral"
           wrap
-          text={text}
+          text={job.fromPage === true ? `${text} ${THREAD.plan.fromPage}` : text}
           action={<Buttons yes={on} no={not} pressed={pressed} onAnswer={(accept) => void answer(accept)} />}
         />
         <Problem text={problem} />
@@ -186,6 +187,7 @@ export function JobNotice({ job, home, isBriefOff, onAnswered }: JobNoticeProps)
           ))}
         </dl>
       )}
+      {job.fromPage === true ? <p className={styles.quiet}>{THREAD.plan.fromPage}</p> : null}
       <Buttons yes={WORDS.use} no={WORDS.keep} pressed={pressed} onAnswer={(accept) => void answer(accept)} />
       <Problem text={problem} />
     </section>

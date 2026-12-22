@@ -30,7 +30,7 @@ export interface MemoryChange {
   by: MemoryAuthor;
   /** `end`: the note is over and no longer used. */
   op: 'add' | 'edit' | 'forget' | 'restore' | 'merge' | 'end';
-  /** After the change; before it for `forget` and `end`. */
+  /** After the change; before it for `forget`, `end` and `merge`. */
   text: string;
   /** Before an edit. */
   before: string | null;
@@ -68,6 +68,9 @@ const ICONS: Record<MemoryChange['op'], LucideIcon> = {
   merge: Merge,
   end: CalendarCheck,
 };
+
+/** The note is no longer there after these. */
+const GONE: ReadonlySet<MemoryChange['op']> = new Set(['forget', 'end', 'merge']);
 
 interface Line {
   key: string;
@@ -197,7 +200,7 @@ function ChangeLine({
 
 /** What happened is the icon for the eye, and a word for a screen reader. */
 function ChangeText({ change, onOpen }: { change: MemoryChange; onOpen?: (noteId: string) => void }): ReactElement {
-  const gone = change.undone || change.op === 'forget' || change.op === 'end';
+  const gone = change.undone || GONE.has(change.op);
   return (
     <>
       <span className={styles.srOnly}>{`${MEMORY.ops[change.op]}: `}</span>

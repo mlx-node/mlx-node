@@ -434,11 +434,18 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
   public var ticks: [RunTick]
   /// The agent proposed it, and it ended before the person ever turned it on.
   public var wasNeverOn: Bool
+  /// The draft or the change that waits was written in a chat with text of somebody else.
+  public var isFromPage: Bool
 
   public var kind: JobKind { input.kind }
   public var title: String { input.title }
   /// It waits for the person: a draft, or a change to a job that is on.
   public var isProposed: Bool { state == .draft || proposal != nil }
+  /// A reminder whose one time is over: only a new time turns it on.
+  public func hasPassed(at now: Date = .now) -> Bool {
+    guard kind == .reminder, case .once(let at) = input.plan else { return false }
+    return at <= now
+  }
 
   init?(_ json: JSON) {
     guard let id = json.id.string, let input = JobInput(json), let state = json.state.string.flatMap(JobState.init)
@@ -467,6 +474,7 @@ public struct PersonalJob: Sendable, Equatable, Identifiable {
     last = PersonalRun(json.last)
     ticks = json.ticks.array.compactMap(RunTick.init)
     wasNeverOn = state == .ended && json.neverOn.bool == true
+    isFromPage = json.fromPage.bool == true
   }
 }
 

@@ -70,7 +70,13 @@ export class PersonalService implements PersonalApi {
     this.messageDesk = new MessageDesk(core);
     this.noteDesk = new NoteDesk(core);
     this.todayDesk = new TodayDesk(core);
-    this.jobDesk = new JobDesk(core, this.engine, checker, () => this.threads.clearNotSet());
+    this.jobDesk = new JobDesk(
+      core,
+      this.engine,
+      checker,
+      () => this.threads.clearNotSet(),
+      (sessionId) => this.threads.hasRead(sessionId),
+    );
     this.board = new StateBoard(core, { thread: this.threads, today: this.todayDesk });
     const agent = new AgentSide(core, {
       engine: this.engine,

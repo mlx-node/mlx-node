@@ -162,6 +162,16 @@ struct PersonalWordsTests {
     #expect(try !job("routine", plan, nextAt: nil, state: "on", ["neverOn": true]).wasNeverOn)
   }
 
+  @Test func onlyAReminderThatComesOnceCanPass() throws {
+    let once: JSON = ["type": "once", "at": 1_000]
+    func passed(_ kind: String, _ plan: JSON, at seconds: Double) throws -> Bool {
+      try job(kind, plan, nextAt: nil, state: "draft").hasPassed(at: Date(timeIntervalSince1970: seconds))
+    }
+    #expect(try passed("reminder", once, at: 1) && !passed("reminder", once, at: 0.9))
+    // A task whose time is over starts at once.
+    #expect(try !passed("task", once, at: 2) && !passed("reminder", ["type": "every", "minutes": 60], at: 2))
+  }
+
   @Test func whatAnOlderComputerDoesNotSay() throws {
     let message = try #require(PersonalMessage(["id": "m_1", "points": [["text": "A"]]]))
     #expect(!message.hasEndedJob && !message.isJobGone && message.points[0].runId == nil)

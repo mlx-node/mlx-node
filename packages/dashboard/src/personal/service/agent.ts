@@ -83,8 +83,17 @@ export class AgentSide implements PersonalAgentSource {
         const head = readHead(answer);
         if (RECORDS.has(head?.kind ?? '')) parts.thread.madeRecord();
         if (head?.kind === 'saved' || head?.kind === 'known') parts.thread.gotNotes([head.id]);
+        const isDraftOfPage = (): boolean =>
+          core
+            .store()
+            .jobs({ states: ['draft'] })
+            .some((job) => parts.jobs.isOfPage(job));
         // What runs said can quote the pages they read.
-        if (head?.kind === 'detail' || (head?.kind === 'activity' && head.count > 0)) {
+        if (
+          head?.kind === 'detail' ||
+          (head?.kind === 'activity' && head.count > 0) ||
+          (head?.kind === 'jobs' && isDraftOfPage())
+        ) {
           parts.thread.markRead(call.sessionId);
         }
         return answer;
@@ -228,6 +237,7 @@ export class AgentSide implements PersonalAgentSource {
           changes: store.noteChanges({ limit: CHANGES_MAX, since: Math.max(session.startedAt, lastTyped) }),
           notes: store.notes(),
         };
+    const about = subjectOf(store, prompt.about);
     const block = nowBlock({
       ...core.clock(),
       web: core.deps.webRules() !== null,
@@ -237,12 +247,13 @@ export class AgentSide implements PersonalAgentSource {
       routines: isOn.length - monitors,
       pasted: pastedTexts(prompt.pasted),
       noteChanges,
-      about: subjectOf(store, prompt.about),
+      about,
       told: store.messages({ limit: TOLD_ROWS, since: lastTyped }),
       setNothing: parts.thread.notSet !== null,
       first: first ? { user: parts.thread.aboutUser(), earlier: parts.thread.earlierOf(session) } : null,
     });
-    if (block.messages.some((message) => quotesPages(store, message))) parts.thread.markRead(sessionId);
+    const isOfPage = about?.type === 'job' && parts.jobs.isOfPage(about.job);
+    if (isOfPage || block.messages.some((message) => quotesPages(store, message))) parts.thread.markRead(sessionId);
     if (noteChanges !== null) parts.thread.gotNotes([...block.noteIds, ...shownNotes(noteChanges)]);
     return { text: block.text, addresses: block.addresses };
   }
