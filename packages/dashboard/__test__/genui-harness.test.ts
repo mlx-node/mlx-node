@@ -45,8 +45,24 @@ function holdScene(scenario: Json, go: string): void {
   });
 }
 
-const turnsEnded = (events: readonly ConversationEvent[]): number =>
-  events.filter((e) => e.type === 'turn' && e.turn === null).length;
+/** The answers that ended. One that ended before the page began to watch is in its first `sync`, with no `turn` event. */
+function turnsEnded(events: readonly ConversationEvent[]): number {
+  const sync = events[0] as Sync | undefined;
+  const before = sync?.turn === null ? sync.entries.filter((e) => e.kind === 'assistant').length : 0;
+  return before + events.filter((e) => e.type === 'turn' && e.turn === null).length;
+}
+
+/** How often a marker's view failed, one that failed before the page began to watch too. */
+function passFailures(events: readonly ConversationEvent[]): number {
+  const sync = events[0] as Sync | undefined;
+  const before = statuses(sync?.ui ?? []).some(([kind, status]) => kind === 'pass' && status === 'failed') ? 1 : 0;
+  const later = events.filter(
+    (e) =>
+      e.type === 'ops' &&
+      (e.ui ?? []).some((op) => op.op === 'fence' && op.meta.kind === 'pass' && op.meta.status === 'failed'),
+  );
+  return before + later.length;
+}
 
 /** The first `sync` of a new page of the conversation: the trees it draws. */
 async function trees(fake: FakeService, id: string): Promise<UiEntry[]> {
@@ -66,13 +82,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      const failed = (): boolean =>
-        events.some(
-          (e) =>
-            e.type === 'ops' &&
-            (e.ui ?? []).some((op) => op.op === 'fence' && op.meta.kind === 'pass' && op.meta.status === 'failed'),
-        );
-      await until(() => events.some((e) => e.type === 'turn' && e.turn === null) && failed(), 10_000);
+      await until(() => turnsEnded(events) === 1 && passFailures(events) > 0, 10_000);
       expect((events[0] as Sync).ui).toBeDefined();
 
       const later: ConversationEvent[] = [];
@@ -114,7 +124,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      await until(() => events.some((e) => e.type === 'turn' && e.turn === null), 10_000);
+      await until(() => turnsEnded(events) === 1, 10_000);
       const later: ConversationEvent[] = [];
       const offLater = fake.service.watchConversation(id, (event) => later.push(event), 'local', 1);
       await until(() => later.length > 0);
@@ -139,7 +149,7 @@ describe('the genui harness scene', () => {
       expect(text.startsWith(`${UI_NOTE_MARKER}\n`)).toBe(true);
       expect(text).toContain('- line 2, column 3, syntax:');
       // A stale key marks nothing and sends no note; the words still go.
-      await until(() => events.filter((e) => e.type === 'turn' && e.turn === null).length === 2, 10_000);
+      await until(() => turnsEnded(events) === 2, 10_000);
       await fake.service.prompt(id, 'again', [], undefined, undefined, false, {
         ...uiEvent,
         key: '1:0:0000000000000000',
@@ -282,12 +292,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      // The answer may end before the page's `sync`.
-      const ended = (): boolean => {
-        const sync = events[0] as Sync | undefined;
-        return turnsEnded(events) === 1 || (sync?.turn === null && sync.entries.some((e) => e.kind === 'assistant'));
-      };
-      await until(ended, 10_000);
+      await until(() => turnsEnded(events) === 1, 10_000);
       const entry = (await trees(fake, id))[0]!;
       const uiEvent = { entry: entry.e, ordinal: 0, key: entry.fences[0]!.meta.key!, node: '', kind: 'fix' as const };
       await fake.service.prompt(id, 'hold-on', [], false);
@@ -328,13 +333,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      const failed = (): boolean =>
-        events.some(
-          (e) =>
-            e.type === 'ops' &&
-            (e.ui ?? []).some((op) => op.op === 'fence' && op.meta.kind === 'pass' && op.meta.status === 'failed'),
-        );
-      await until(() => turnsEnded(events) === 1 && failed(), 10_000);
+      await until(() => turnsEnded(events) === 1 && passFailures(events) > 0, 10_000);
       off();
       await fake.service.close();
       const file = join(fake.paths.uiState, `${id}.json`);
@@ -413,13 +412,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      const failures = (): number =>
-        events.filter(
-          (e) =>
-            e.type === 'ops' &&
-            (e.ui ?? []).some((op) => op.op === 'fence' && op.meta.kind === 'pass' && op.meta.status === 'failed'),
-        ).length;
-      await until(() => turnsEnded(events) === 1 && failures() > 0, 10_000);
+      await until(() => turnsEnded(events) === 1 && passFailures(events) > 0, 10_000);
       const fences = (await trees(fake, id)).flatMap((e) =>
         e.fences.map((f) => ({ entry: e.e, ordinal: f.f, meta: f.meta })),
       );
@@ -428,11 +421,11 @@ describe('the genui harness scene', () => {
 
       const forked = fake.service.fork(id);
       await until(() => fake.sent().some((m) => m.method === '_x.ai/session/fork'));
-      const before = failures();
+      const before = passFailures(events);
       await fake.service.uiPass(id, ref);
       writeFileSync(go, '');
       await forked;
-      await until(() => failures() > before, 5_000);
+      await until(() => passFailures(events) > before, 5_000);
       off();
     } finally {
       await fake.close();
@@ -457,13 +450,7 @@ describe('the genui harness scene', () => {
       const id = conversation.id;
       const events: ConversationEvent[] = [];
       const off = fake.service.watchConversation(id, (event) => events.push(event), 'local', 1);
-      const failed = (): boolean =>
-        events.some(
-          (e) =>
-            e.type === 'ops' &&
-            (e.ui ?? []).some((op) => op.op === 'fence' && op.meta.kind === 'pass' && op.meta.status === 'failed'),
-        );
-      await until(() => turnsEnded(events) === 1 && failed(), 10_000);
+      await until(() => turnsEnded(events) === 1 && passFailures(events) > 0, 10_000);
       await expect(fake.service.fork(id)).rejects.toMatchObject({ reason: 'agent-slow' });
       off();
       await fake.service.delete(id);
