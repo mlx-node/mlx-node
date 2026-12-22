@@ -149,8 +149,10 @@ struct PersonalStartView: View {
 
   private var notes: some View {
     section("May I keep notes from what you type?") {
-      Toggle(isOn: $answers.learns) { title("Keep notes from what I type", "You can turn this off at any time.") }
-        .tint(Theme.success).settingsRow()
+      Toggle(isOn: $answers.learns) {
+        title("Keep notes from what I type", "You can turn this off in the settings of Personal on \(session.host.name).")
+      }
+      .tint(Theme.success).settingsRow()
     } note: {
       Text("They stay on \(session.host.name). You can read, change and delete each one.")
       Text("A web search sends its words to your search provider.")

@@ -8,6 +8,11 @@ import { capChars, oneLineField } from '../../chat/web/normalize.js';
 /** The most a run gets through `job_data`. */
 export const DATA_CHARS = 12_000;
 
+/** How much of the tags of `html` a look reads: more than an honest page needs, and never a time without end. */
+export function tagLimit(html: string): number {
+  return 10 * html.length;
+}
+
 /** 66 bits of SHA-256, short enough for thousands of them in one record. */
 export function shortHash(text: string): string {
   return createHash('sha256').update(text).digest('base64url').slice(0, 11);

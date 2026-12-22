@@ -40,6 +40,7 @@ import { useSayNews } from './thread/news';
 import { NotSet } from './thread/not-set';
 import { type LiveFacts, PartView, withSent } from './thread/part-view';
 import { type ShownPart, useThreadOpen } from './thread/parts';
+import { PauseMenu } from './thread/pause-menu';
 import { lastSaid, sentAt, useKeptRows } from './thread/rows';
 import { useFocusRoom } from './thread/scroll-room';
 import { ThreadSearch } from './thread/search';
@@ -148,7 +149,9 @@ function useKeptPlace(root: HTMLElement | null, column: { current: HTMLElement |
     if (root === null || box === null || firstId === null) return;
     const offsetOf = (id: string): number | null => {
       const part = box.querySelector(`[data-part="${CSS.escape(id)}"]`);
-      return part === null ? null : part.getBoundingClientRect().top + root.scrollTop;
+      // By its first turn: a line above it, such as its day, can go when an older part has the same.
+      const place = part?.querySelector('[data-turn]') ?? part;
+      return place === null ? null : place.getBoundingClientRect().top + root.scrollTop;
     };
     const before = was.current;
     if (before !== null && before.id !== firstId) {
@@ -162,7 +165,7 @@ function useKeptPlace(root: HTMLElement | null, column: { current: HTMLElement |
 
 /** The status line names the engine or the model that is missing, so the message box does not say it again. */
 function saysEngine(state: PersonalState | null): boolean {
-  if (state === null || state.isPaused || state.now.running !== null) return false;
+  if (state === null || state.now.running !== null) return false;
   const why = state.now.waiting?.why;
   return why === 'engine-off' || why === 'no-model';
 }
@@ -179,15 +182,17 @@ export default function Thread(): ReactElement {
   const isEngineSaid = usePersonalValue(saysEngine);
   const liveId = useLiveId();
   const sending = useSending();
-  const { parts: open, isLoading, error, reload, earlier, conversation } = useThreadOpen(liveId);
+  const { parts: open, place, isLoading, error, reload, earlier, conversation } = useThreadOpen(liveId);
   const conv: ConversationState | null = conversation.state?.conversation.id === liveId ? conversation.state : null;
   const threadHost = useThreadHost();
 
   const [status, setStatus] = useState({ n: 0, text: '' });
   const announce = useCallback((text: string) => setStatus(({ n }) => ({ n: n + 1, text })), []);
 
+  /** The cards before the first message of the user; null until the first page has them. */
+  const [alone, setAlone] = useState<readonly PersonalMessage[] | null>(null);
   // The message on its way stands where the stream will have it.
-  const parts = useMemo(() => {
+  const drawn = useMemo(() => {
     if (sending === null) return open;
     const last = open.at(-1);
     if (last?.id === liveId) return [...open.slice(0, -1), withSent(last, sending)];
@@ -203,18 +208,25 @@ export default function Thread(): ReactElement {
     };
     return [...open, withSent(first, sending)];
   }, [open, sending, liveId]);
+  // The cards of the first page stay above the first message until its part has them.
+  const parts = useMemo(
+    () =>
+      alone !== null && drawn.length === 1 && drawn[0]!.messages.length === 0
+        ? [{ ...drawn[0]!, messages: alone }]
+        : drawn,
+    [alone, drawn],
+  );
 
   const isFirst =
     !isLoading && error === null && !earlier.hasMore && parts.every(({ entries }) => entries.length === 0);
-  /** The cards before the first message of the user; null until the first page has them. */
-  const [alone, setAlone] = useState<readonly PersonalMessage[] | null>(null);
   const messages = useMemo(
     () => (isFirst ? [...(alone ?? [])] : parts.flatMap((part) => part.messages)).sort(byTime),
     [isFirst, alone, parts],
   );
   const looking = useLooking();
   const unread = messages.filter(({ read }) => !read);
-  const newSince = useNewSince(unread, looking);
+  // Older parts come one by one at first, and the first unread card can be in the last of them.
+  const newSince = useNewSince(isLoading ? [] : unread, looking);
   const rows = useKeptRows(parts, { date: times.date, newFrom: newSince.from });
 
   // Where things are.
@@ -224,7 +236,7 @@ export default function Thread(): ReactElement {
   const dock = useRef<HTMLDivElement | null>(null);
   const isReady = !isLoading;
   const isShown = isFirst ? alone !== null : isReady;
-  const stick = useStickToBottom(root, 'personal', {
+  const stick = useStickToBottom(root, place, {
     newest: isShown ? [lastSaid(parts), messages.at(-1)?.id] : null,
   });
   useSayNews(isShown ? messages : null, {
@@ -260,7 +272,7 @@ export default function Thread(): ReactElement {
   }, [sends, pin]);
   useKeptPlace(root, column, parts[0]?.id ?? null);
   const say = useCallback((sentence: string) => void toast.info(sentence), []);
-  const { goTo, shown } = useAim({ root, column, parts, earlier, isReady, still, say });
+  const { goTo, isOnTheWay, shown } = useAim({ root, column, parts, earlier, isReady, still, say });
   const statusLine = useRef<HTMLDivElement>(null);
   useFocusRoom(root, columnNode, { top: statusLine, bottom: dock });
   useReadWhenSeen(root, columnNode, {
@@ -299,6 +311,18 @@ export default function Thread(): ReactElement {
       node?.setSelectionRange(node.value.length, node.value.length);
     });
   }, []);
+  // Who comes to the page can write at once. The focus comes from the page change alone, never from what has it now.
+  const isNamed = useRef(wantedMessage !== null || wantedPart !== null);
+  useEffect(() => {
+    if (isNamed.current || window.matchMedia?.('(pointer: coarse)').matches) return;
+    // After the page change has put the focus on the page.
+    const timer = setTimeout(() => {
+      const at = document.activeElement;
+      if (at === document.body || at === root) box.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [root]);
+
   const quiet = useQuieted();
   const isBriefOff = useSettings().data?.brief.on === false;
   const { quieted, add: onQuieted } = quiet;
@@ -384,7 +408,7 @@ export default function Thread(): ReactElement {
     <MessageHandlersContext.Provider value={handlers}>
       <NewestProposalsContext.Provider value={proposals}>
         <PersonalBarActions>
-          <ThreadSearch name={name} onOpen={(hit) => goTo(aimOf(hit))} />
+          <ThreadSearch name={name} isBusy={isOnTheWay} onOpen={(hit) => goTo(aimOf(hit))} />
           <IconButton
             ref={todayButton}
             label={rail.isOpen ? THREAD.today.close : THREAD.today.open}
@@ -396,6 +420,7 @@ export default function Thread(): ReactElement {
               rail.toggle();
             }}
           />
+          <PauseMenu />
         </PersonalBarActions>
         <div ref={frame}>
           <ChatFrame

@@ -3,6 +3,7 @@
  * quiet, before the engine frees the model. Code copies the three lists and drops every web address.
  */
 
+import { isPlaceholder } from '../chat/personal/args.js';
 import { AskAgain, askWithLess } from './ask-json.js';
 import { withoutAddresses } from './evidence.js';
 import { clipTokens, tokensOf } from './json-text.js';
@@ -215,10 +216,12 @@ export interface HandoverLists {
   done: string[];
 }
 
-/** The three lists without web addresses; null when none of them is there. */
+/** The three lists without web addresses; null when none of them is there, or when no line in them says something. */
 export function readHandover(raw: Record<string, unknown>): HandoverLists | null {
-  if (![raw.open, raw.facts, raw.done].some(Array.isArray)) return null;
-  return { open: lines(raw.open), facts: lines(raw.facts), done: lines(raw.done) };
+  const given = [raw.open, raw.facts, raw.done].filter(Array.isArray);
+  const lists = { open: lines(raw.open), facts: lines(raw.facts), done: lines(raw.done) };
+  const isEmpty = Object.values(lists).every((list) => list.length === 0);
+  return given.length === 0 || (isEmpty && given.some((list) => list.length > 0)) ? null : lists;
 }
 
 function lines(raw: unknown): string[] {
@@ -226,6 +229,6 @@ function lines(raw: unknown): string[] {
   return raw
     .filter((line): line is string => typeof line === 'string')
     .map((line) => oneLine(withoutAddresses(line), LINE_CHARS))
-    .filter((line) => line !== '')
+    .filter((line) => line !== '' && !isPlaceholder(line))
     .slice(0, LINES_MAX);
 }

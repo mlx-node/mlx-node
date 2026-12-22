@@ -9,6 +9,12 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import type { PersonalState } from '../src/personal/types.js';
 import type { ApiCall } from '../src/runtime.js';
 import { ONBOARDING_SURVEY_WORDS as SURVEY } from '../ui/src/components/arc-x/onboarding-survey/onboarding-survey.js';
+import {
+  BACKGROUND_GET_MESSAGE,
+  BACKGROUND_MESSAGE,
+  OPEN_AT_LOGIN_SET_MESSAGE,
+  resetBackgroundForTest,
+} from '../ui/src/lib/personal/background.js';
 import { SETTINGS_PERSONAL } from '../ui/src/lib/personal/personal-settings-strings.js';
 import { PERSONAL } from '../ui/src/lib/personal/personal-strings.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
@@ -77,6 +83,29 @@ function onStudio(): void {
   } as unknown as RemoteState;
   act(() => api!.emitLive({ type: 'remote', state } as never));
 }
+interface Posted {
+  type?: string;
+  requestId?: string;
+  on?: boolean;
+}
+/** The desktop app, which starts at login or not. Gives what the page asks MAIN for. */
+function inTheApp(startsAtLogin: boolean): Posted[] {
+  const posted: Posted[] = [];
+  vi.spyOn(customElements, 'get').mockImplementation((name: string) =>
+    name === 'webview' ? (HTMLElement as unknown as CustomElementConstructor) : undefined,
+  );
+  vi.spyOn(window, 'postMessage').mockImplementation((message: unknown) => {
+    const { type, requestId } = message as Posted;
+    posted.push(message as Posted);
+    if (type !== BACKGROUND_GET_MESSAGE) return;
+    const background = { openAtLogin: { on: startsAtLogin, needsApproval: false }, closingQuits: false };
+    const data = { type: BACKGROUND_MESSAGE, requestId, background };
+    window.dispatchEvent(new MessageEvent('message', { data, source: window }));
+  });
+  return posted;
+}
+const loginSwitch = (): HTMLElement | null => byRole(document.body, 'switch', SURVEY.times.login);
+
 async function next(name: string): Promise<void> {
   await waitFor(() => button(name) !== undefined);
   await press(button(name)!);
@@ -90,6 +119,7 @@ afterEach(async () => {
   api = undefined;
   await closed;
   sessionStorage.clear();
+  resetBackgroundForTest();
   vi.restoreAllMocks();
 });
 
@@ -147,6 +177,44 @@ describe('the first run', () => {
     await waitFor(() => posts('start').length === 1);
     expect(posts('start')[0]).toMatchObject({ userName: 'Lena' });
     await waitFor(() => sessionStorage.length === 0);
+  });
+
+  it('asks for the start at login, and turns it on only once Personal has started', async () => {
+    const posted = inTheApp(false);
+    const asked = (): unknown[] => posted.filter(({ type }) => type === OPEN_AT_LOGIN_SET_MESSAGE).map(({ on }) => on);
+    const start = sequence(STUB_FAILURE, { state: personalState() });
+    await open(fresh, { 'POST /personal/start': start });
+    for (const title of [SURVEY.style.title, SURVEY.times.title]) {
+      await next(SURVEY.next);
+      await waitFor(() => shows(title));
+    }
+    await waitFor(() => loginSwitch() !== null);
+    expect(loginSwitch()!.getAttribute('aria-checked')).toBe('false');
+    await press(loginSwitch()!);
+    unmountAll();
+    api?.();
+
+    await open(fresh, { 'POST /personal/start': start });
+    await waitFor(() => loginSwitch()?.getAttribute('aria-checked') === 'true', 4_000);
+    await next(SURVEY.next);
+    await next(SURVEY.finish);
+    await waitFor(() => button(SURVEY.tryAgain) !== undefined);
+    expect(asked()).toEqual([]);
+    await next(SURVEY.tryAgain);
+    await waitFor(() => asked().length > 0);
+    expect(asked()).toEqual([true]);
+    expect(posts('start')[0]).not.toHaveProperty('login');
+  });
+
+  it('does not ask for the start at login of another computer', async () => {
+    inTheApp(true);
+    await open(fresh);
+    onStudio();
+    for (const title of [SURVEY.style.title, SURVEY.times.title]) {
+      await next(SURVEY.next);
+      await waitFor(() => shows(title));
+    }
+    expect(loginSwitch()).toBeNull();
   });
 
   it('keeps no answers of what was deleted', async () => {

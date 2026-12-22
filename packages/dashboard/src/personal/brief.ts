@@ -8,8 +8,8 @@ import type { DayClock } from './day-words.js';
 import { BRIEF_POINTS, POINT_CHARS, shownLine, type BriefOutput } from './output.js';
 import { nextTime } from './plan.js';
 import type { NewMessage, PersonalStore } from './ports.js';
-import type { MessagePoint, PersonalSettings, PersonalSource } from './types.js';
-import { addDays, dateIn, endOfDay, isClock, momentLabel } from './zone-time.js';
+import type { MessagePoint, PersonalSettings, PersonalSource, Plan } from './types.js';
+import { addDays, dateIn, endOfDay, isClock, localOf, momentLabel } from './zone-time.js';
 
 const LINES_MAX = 40;
 const DAY_MS = 86_400_000;
@@ -18,7 +18,8 @@ const FRESH_MS = 14 * DAY_MS;
 /** A brief later than this is not made up for. */
 export const BRIEF_LATE_MAX_MS = DAY_MS / 6;
 
-export const NOTHING_TODAY = 'Nothing needs you today.';
+/** What an earlier day left open can still need the user: the brief says only what it knows. */
+export const NOTHING_TODAY = 'Nothing new for today.';
 
 /** One thing a brief can be about. Its place in the list, from 1, is its number. */
 export interface BriefLine {
@@ -31,23 +32,18 @@ export interface BriefLine {
   itemId: number | null;
   /** The run that said it: its page has the whole text. */
   runId: string | null;
+  /** The text begins with its time: it stays as it is, and no date stands beside it. */
+  hasTime: boolean;
+}
+
+export function briefPlan({ days, time }: PersonalSettings['brief']): Plan {
+  const all = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+  return { type: 'week', days: days === 'weekdays' ? all.slice(0, 5) : [...all], time, every: 1, from: '1970-01-01' };
 }
 
 /** The next time of the brief after `after`; null when it is off. */
 export function nextBriefAt(brief: PersonalSettings['brief'], after: number, zone: string): number | null {
-  if (!brief.on || !isClock(brief.time)) return null;
-  const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
-  return nextTime(
-    {
-      type: 'week',
-      days: brief.days === 'weekdays' ? days.slice(0, 5) : [...days],
-      time: brief.time,
-      every: 1,
-      from: '1970-01-01',
-    },
-    after,
-    zone,
-  );
+  return brief.on && isClock(brief.time) ? nextTime(briefPlan(brief), after, zone) : null;
 }
 
 /** Everything the brief can be about now, the most pressing first. */
@@ -63,7 +59,7 @@ export function collectBrief(store: PersonalStore, clock: DayClock): BriefLine[]
   }));
   const lines = [
     ...messages,
-    ...remindersUntil(store, now, endOfDay(today, zone)),
+    ...remindersOf(store, clock, today),
     ...plansUntil(store, now, endOfDay(addDays(today, 2), zone)),
     ...pausedJobs(store),
     ...kept.filter((item) => !messages.some((message) => message.itemId === item.itemId)),
@@ -85,6 +81,7 @@ function line(text: string, rest: Partial<BriefLine>): BriefLine {
     source: null,
     itemId: null,
     runId: null,
+    hasTime: false,
     ...rest,
   };
 }
@@ -107,12 +104,16 @@ function openMessages(store: PersonalStore, now: number, soon: number): BriefLin
     );
 }
 
-function remindersUntil(store: PersonalStore, now: number, until: number): BriefLine[] {
+/** What still comes on this day. */
+function remindersOf(store: PersonalStore, { now, zone }: DayClock, day: string): BriefLine[] {
+  const until = endOfDay(day, zone);
   return store
     .jobs({ kinds: ['reminder'], states: ['on'] })
     .filter((job) => job.plan.type !== 'every' && job.nextAt !== null && job.nextAt > now && job.nextAt <= until)
     .sort((a, b) => a.nextAt! - b.nextAt!)
-    .map((job) => line(`Reminder: ${job.title}`, { actBy: job.nextAt, jobId: job.id }));
+    .map((job) =>
+      line(`${localOf(job.nextAt!, zone).time} ${job.title}`, { actBy: job.nextAt, jobId: job.id, hasTime: true }),
+    );
 }
 
 function plansUntil(store: PersonalStore, now: number, until: number): BriefLine[] {
@@ -167,7 +168,7 @@ export function briefData(lines: readonly BriefLine[], zone: string): string {
 
 /**
  * The brief as a message. Without `picked` the app takes the first three. Dates, jobs and sources come from the
- * records, never from the model.
+ * records, never from the model, and so do the words of a line that has its time in them.
  */
 export function briefMessage(
   lines: readonly BriefLine[],
@@ -177,8 +178,8 @@ export function briefMessage(
     .filter((point) => lines[point.item - 1] !== undefined)
     .slice(0, BRIEF_POINTS);
   const points: MessagePoint[] = chosen.map(({ item, text }) => {
-    const { actBy, jobId, source, runId } = lines[item - 1]!;
-    return { text, actBy, jobId, source, runId };
+    const { text: own, hasTime, actBy, jobId, source, runId } = lines[item - 1]!;
+    return { text: hasTime ? own : text, actBy: hasTime ? null : actBy, jobId, source, runId };
   });
   const rest = lines.filter((_line, i) => !chosen.some((point) => point.item === i + 1));
   return {

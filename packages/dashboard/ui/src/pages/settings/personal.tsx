@@ -27,7 +27,7 @@ import { Switch } from '../../components/arc/switch/switch';
 import { TimePicker } from '../../components/arc/time-picker/time-picker';
 import { fill } from '../../lib/chat-strings';
 import { getConnectionGeneration, subscribeConnection } from '../../lib/connection';
-import { askBackground, setOpenAtLogin, useBackground } from '../../lib/personal/background';
+import { askBackground, type Background, setOpenAtLogin, useBackground } from '../../lib/personal/background';
 import { languageName, LANGUAGES } from '../../lib/personal/languages';
 import { settingsList, useSettings } from '../../lib/personal/lists';
 import { SETTINGS_PERSONAL } from '../../lib/personal/personal-settings-strings';
@@ -57,6 +57,7 @@ const words = SETTINGS_PERSONAL;
 const COMPUTER = 'computer';
 
 type Change = Partial<PersonalSettings>;
+type LoginStart = NonNullable<Background['openAtLogin']>;
 
 /** A switch or a choice shows at once; when the host refuses it, the old value is back and a toast says so. */
 function change(next: Change): void {
@@ -436,6 +437,35 @@ function WorkSection({ settings }: { settings: PersonalSettings }): ReactElement
   );
 }
 
+function LoginRow({ login, switchRef }: { login: LoginStart; switchRef?: Ref<HTMLButtonElement> }): ReactElement {
+  const text = words.background;
+  return (
+    <SwitchRow
+      title={text.login}
+      note={login.on && login.needsApproval ? text.approve : text.loginNote}
+      isOn={login.on}
+      onChange={setOpenAtLogin}
+      switchRef={switchRef}
+    />
+  );
+}
+
+/** The start at login outlives Delete everything, and this is its only switch. It stays while the page is open. */
+function LoginLeft(): ReactElement | null {
+  const isElsewhere = useRemoteSnapshot()?.isRemoteSession === true;
+  const login = useBackground()?.openAtLogin ?? null;
+  const [wasOn, setWasOn] = useState(false);
+  if (login?.on === true && !wasOn) setWasOn(true);
+  if (login === null || !wasOn || isElsewhere) return null;
+  return (
+    <PageSection title={words.background.title}>
+      <div className={shared.group}>
+        <LoginRow login={login} />
+      </div>
+    </PageSection>
+  );
+}
+
 /** What keeps Portato running without a window: only in the desktop app, and for the Personal of this computer. */
 function BackgroundSection(): ReactElement | null {
   const background = useBackground();
@@ -454,15 +484,7 @@ function BackgroundSection(): ReactElement | null {
   return (
     <PageSection title={text.title}>
       <div className={shared.group}>
-        {openAtLogin === null ? null : (
-          <SwitchRow
-            title={text.login}
-            note={openAtLogin.on && openAtLogin.needsApproval ? text.approve : text.loginNote}
-            isOn={openAtLogin.on}
-            onChange={setOpenAtLogin}
-            switchRef={login}
-          />
-        )}
+        {openAtLogin === null ? null : <LoginRow login={openAtLogin} switchRef={login} />}
         {closingQuits ? (
           <ActionRow title={text.closing} note={text.closingNote}>
             <Button
@@ -583,11 +605,14 @@ function Body(): ReactElement {
   }
   if (!state.isSetUp) {
     return (
-      <Instead text={state.problem === null ? words.instead.firstRun : words.instead.problemAtFirst}>
-        <ButtonLink to="/personal" size="sm">
-          {state.problem === null ? words.instead.setUp : words.instead.open}
-        </ButtonLink>
-      </Instead>
+      <>
+        <Instead text={state.problem === null ? words.instead.firstRun : words.instead.problemAtFirst}>
+          <ButtonLink to="/personal" size="sm">
+            {state.problem === null ? words.instead.setUp : words.instead.open}
+          </ButtonLink>
+        </Instead>
+        <LoginLeft />
+      </>
     );
   }
   return <Sections state={state} />;

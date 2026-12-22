@@ -28,7 +28,7 @@ import { personalServerScript, webServerScript } from '../src/chat/service.js';
 import type { ConversationEvent } from '../src/chat/types.js';
 import { PersonalBroker } from '../src/personal/broker.js';
 import type { HostRunInput, ToolCall } from '../src/personal/ports.js';
-import { RUN_SCHEMA } from '../src/personal/prompts.js';
+import { BRIEF_SCHEMA, RUN_SCHEMA } from '../src/personal/prompts.js';
 import {
   FakePersonal,
   fakeService,
@@ -254,6 +254,63 @@ describe.skipIf(BIN === undefined)('Personal on the real agent', () => {
       expect(sent).toContain('https://v.example/@mara');
       expect(sent).not.toContain('WORDS OF THE FILE');
       expect(JSON.stringify((await threadHost.entries(id)).entries)).toContain(JSON.stringify(letter).slice(1, -1));
+    });
+  }, 180_000);
+
+  it('a model that calls a tool by its own name, gives nothing, or makes one call again and again', async () => {
+    await withAgent(async ({ fake, personal, asked, seen, answer }) => {
+      const { threadHost } = fake.service;
+      const { conversationId: id } = await threadHost.create({ modelId: null, thinking: 'low', addresses: [] });
+      const view = page(fake.service, id);
+      await view.synced;
+      const sends = async (text: string): Promise<unknown> => {
+        const reply = await threadHost.prompt(id, { text, pasted: [], about: null }, null, false);
+        return (await view.endOf((reply as { turnId: string }).turnId)).outcome;
+      };
+      const milk = { title: 'Milk', time: '18:00' };
+      const direct: ModelReply = { blocks: [{ type: 'tool_use', name: 'mlx_personal__reminder_set', input: milk }] };
+      answer((q) => (hasToolResult(lastMessage(q)) ? says('I will remind you.') : direct));
+      expect(await sends('Remind me of milk')).toBe('completed');
+      expect(asked).toMatchObject([{ kind: 'thread', tool: 'reminder_set', args: milk }]);
+
+      // Only thoughts and no answer: three tries and no more, and what was made stays.
+      seen.length = 0;
+      answer(() => ({ blocks: [{ type: 'thinking', thinking: 'Hm.' }] }));
+      expect(await sends('And now?')).toBe('model-error');
+      expect(seen).toHaveLength(3);
+      expect(asked).toHaveLength(1);
+
+      answer(() => calls('jobs_list', {}));
+      expect(await sends('What is on?')).toBe('tool-loop');
+      expect(personal.answered.map(({ outcome }) => outcome)).toEqual(['completed', 'model-error', 'tool-loop']);
+      const { entries } = await threadHost.entries(id);
+      expect(entries.findLast((entry) => entry.kind === 'turn-end')).toMatchObject({
+        stopReason: 'end_turn',
+        agentStopped: true,
+      });
+      view.off();
+    });
+  }, 180_000);
+
+  it('a run: a value with a slip in its form comes through at the first call', async () => {
+    await withAgent(async ({ fake, seen, answer }) => {
+      const told = { result: 'tell', message: 'Tickets are on sale.' };
+      const nulls = { report: null, question: null, act_by: null, sources: null, stop: null, reason: null };
+      const point = { item: 1, text: 'Call the school.' };
+      const slips: Array<[Record<string, unknown>, Json]> = [
+        [RUN_SCHEMA, told],
+        [RUN_SCHEMA, { ...told, ...nulls }],
+        [RUN_SCHEMA, { ...told, question: '', stop: '', sources: 'https://a.example' }],
+        [RUN_SCHEMA, { ...told, confidence: 0.9 }],
+        [BRIEF_SCHEMA, { points: [{ ...point, why: 'today' }], reason: null }],
+        [BRIEF_SCHEMA, { points: Array(5).fill(point) }],
+      ];
+      for (const [schema, slip] of slips) {
+        seen.length = 0;
+        answer(() => value(slip));
+        const { value: got } = await fake.service.runHost.run(runInput({ schema }));
+        expect([got, seen.length]).toEqual([slip, 1]);
+      }
     });
   }, 180_000);
 

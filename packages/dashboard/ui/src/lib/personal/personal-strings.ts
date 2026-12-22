@@ -167,5 +167,6 @@ export const PERSONAL = {
     skill: 'Read how to do this',
     jobData: 'Read its data',
     failed: 'That did not work',
+    noWeb: 'Web search is off',
   },
 } as const;

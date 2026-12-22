@@ -44,6 +44,7 @@ it('says in its first card what it does with notes', async () => {
   const hello = async (learn: boolean): Promise<string> =>
     (await testService({ start: { learn } })).service.messages({}).messages[0]!.text;
   expect(await hello(true)).toContain('keep notes of what you tell me');
+  expect(await hello(true)).toContain('I work only while Portato runs.');
   expect(await hello(false)).toContain('keep the notes you ask me for');
 });
 
@@ -156,7 +157,7 @@ describe('a day with Personal', () => {
     expect(notices.told).toHaveLength(before + 1);
 
     // The next day has a session of its own, with the note and what was said.
-    await test.say('What did we talk about?');
+    await test.say('What did we talk about? And remind me at 10 to water the plants');
     expect(test.service.thread().parts.map((part) => part.why)).toEqual(['day', 'first']);
     expect(test.thread.calls).toContain('close thread-1');
     expect(test.thread.note).toContain('Lena is allergic to nuts.');
@@ -412,7 +413,7 @@ describe('the state', () => {
     await test.runs.last.end({ value: told('A question.', { question: 'Which size?' }) });
     expect(service.today().needs.map((need) => [need.kind, need.detail, need.asks])).toEqual([
       ['message', 'Which size?', true],
-      ['message', 'Reminder for 08:15.', false],
+      ['message', 'Reminder for Tue, Dec 22 at 08:15.', false],
       ['draft', 'Every 6 hours', undefined],
     ]);
     service.doneMessages(service.today().needs.flatMap((need) => need.messageId ?? []));
@@ -420,6 +421,46 @@ describe('the state', () => {
     expect(service.state().needs).toBe(0);
     expect(service.job(id).job).toMatchObject({ state: 'ended', neverOn: true });
     expect(service.jobs().find((job) => job.id === routine.id)?.neverOn).toBe(false);
+  });
+
+  it('names the day of what still waits from another day', async () => {
+    const test = await testService();
+    const { service } = test;
+    await service.addJob(reminder('Tea', START + MINUTE));
+    const routine = await service.addJob(jobInput({ reads: 'nothing', title: 'Trip' }));
+    await test.after(MINUTE);
+    service.runJob(routine.id);
+    await settle();
+    await test.runs.last.end({ value: told('Two trains.', { question: 'Shall I look for tomorrow?' }) });
+    const words = (): string[] => service.today().needs.map((need) => need.detail);
+    const tea = 'Reminder for Tue, Dec 22 at 08:15.';
+    expect(words()).toEqual(['Shall I look for tomorrow?', tea]);
+    await test.at(at(9, 0, 1));
+    expect(words()).toEqual(['Yesterday: Shall I look for tomorrow?', tea]);
+    await test.at(at(9, 0, 3));
+    expect(words()).toEqual(['Tuesday: Shall I look for tomorrow?', tea]);
+  });
+
+  it('counts a reminder that was read for seven days, and one that nobody has seen until it is read', async () => {
+    const test = await testService();
+    const { service } = test;
+    await service.addJob(reminder('Pay the bill', START + MINUTE));
+    await service.addJob(reminder('Water the plants', START + 2 * MINUTE));
+    await test.after(2 * MINUTE);
+    const titles = (): string[] => service.today().needs.map((need) => need.title);
+    const bill = service.messages({}).messages.find((message) => message.title === 'Pay the bill')!;
+    service.readMessages([bill.id]);
+    await test.at(START + 6 * DAY);
+    expect(titles()).toEqual(['Water the plants', 'Pay the bill']);
+    await test.at(START + 8 * DAY);
+    expect(titles()).toEqual(['Water the plants']);
+    expect(service.state().needs).toBe(1);
+    // The card itself stays open, and one that the user puts off counts again from its return.
+    expect(service.message(bill.id)).toMatchObject({ state: 'open' });
+    service.answerMessage(bill.id, 'later', START + 9 * DAY);
+    await test.at(START + 9 * DAY);
+    service.readMessages([bill.id]);
+    expect(titles()).toEqual(['Pay the bill', 'Water the plants']);
   });
 
   it('has what the user put off in the list of what comes, and not as the next thing to do', async () => {

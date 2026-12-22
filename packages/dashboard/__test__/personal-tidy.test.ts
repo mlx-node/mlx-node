@@ -118,6 +118,12 @@ describe('what it changes', () => {
     t.have({ text: 'Lena is allergic to nuts.' });
     expect(await night(t)).toBe('done');
     expect(t.texts()).toEqual(['Likes green tea.', 'Lena is allergic to nuts and eggs.']);
+    // Both are still true, so no list may say that they ended.
+    const gone = t.store.changes.filter((change) => change.op !== 'add');
+    expect(gone.map((change) => [change.op, change.text])).toEqual([
+      ['merge', 'Likes tea.'],
+      ['merge', 'Lena is allergic to nuts.'],
+    ]);
   });
 
   it('does not lose a word that only one of them has, or a sentence that says no', async () => {
@@ -214,9 +220,9 @@ describe('what it changes', () => {
     t.have({ text: 'Works in Graz.' });
     t.have({ text: 'Works at a bank in Graz.' });
     await night(t);
-    const ended = t.store.changes.filter((change) => change.op === 'end');
-    expect(ended).toHaveLength(2);
-    expect(ended[0].batch).toBe(ended[1].batch);
+    const merged = t.store.changes.filter((change) => change.op === 'merge');
+    expect(merged).toHaveLength(2);
+    expect(merged[0].batch).toBe(merged[1].batch);
     expect(t.store.runs).toMatchObject([
       {
         kind: 'tidy',
@@ -241,9 +247,9 @@ describe('what it changes', () => {
     expect(await night(t)).toBe('later');
     t.clock.now += 300_000;
     expect(await t.tidy.run()).toBe('done');
-    const ended = t.store.changes.filter((change) => change.op === 'end');
-    expect(ended).toHaveLength(2);
-    expect(ended[0].batch).toBe(ended[1].batch);
+    const merged = t.store.changes.filter((change) => change.op === 'merge');
+    expect(merged).toHaveLength(2);
+    expect(merged[0].batch).toBe(merged[1].batch);
   });
 
   it('reads many notes in parts, some of them the next night', async () => {

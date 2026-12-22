@@ -424,7 +424,7 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `agent-memory.tsx` | `memory-groups.tsx`, `memory-pill.tsx` | Kept: groups by kind that fold when they empty, a new note that flies from the field to its row, the "Memory updated" pill with Undo. Gone: the card header, the storage meter, the list with its own scroll, the undo bars in the list (`arc-x/undo-toast` does it), the sample notes and all state. The setting rows are one switch, for learning from what the person types (`MemoryLearn` in `memory-toolbar.tsx`). Added: totals and "Show more" from the caller, a line in the place of a deleted note, no motion when many rows change. |
+| `agent-memory.tsx` | `memory-groups.tsx` | Kept: groups by kind that fold when they empty, a new note that flies from the field to its row. Gone: the "Memory updated" pill, the card header, the storage meter, the list with its own scroll, the undo bars in the list (`arc-x/undo-toast` does it), the sample notes and all state. The setting rows are one switch, for learning from what the person types (`MemoryLearn` in `memory-toolbar.tsx`). Added: totals and "Show more" from the caller, a line in the place of a deleted note, no motion when many rows change. |
 | `memory-toolbar.tsx` | `memory-toolbar.tsx` | Kept: the filter, and the search that widens from a button over it. In a wide place the search field is always there. |
 | `memory-add.tsx` | `memory-add.tsx` | Kept: the field in the list. Gone: the guess of the kind from keywords; the person picks it. |
 | `memory-row.tsx` | `memory-row.tsx` | Kept: the row that turns into its editor, pin and delete. Gone: portraits. Added: the words it came from with a link to them, who wrote it, how long it holds, a mark for "In the current conversation". |
@@ -574,8 +574,8 @@ follows the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.
 
 | Upstream file | Here | What changed |
 |---|---|---|
-| `notification-preferences.tsx` | `notification-preferences.tsx` | Kept: rows with a note, the tick that rises beside a saved row, the failed save with "Try again", the sample notification. Changed: from a matrix of channels to three rows (quiet hours, notifications a day, the words of a notification), controlled, with one callback for each change. Gone: channels, projects and their overrides, the simulated save. |
-| `notification-preferences.module.css` | `notification-preferences.module.css` | Row, tick and sample rules only; tokens and `var()` durations. |
+| `notification-preferences.tsx` | `notification-preferences.tsx` | Kept: rows with a note, the tick that rises beside a saved row, the failed save with "Try again". Changed: from a matrix of channels to three rows (quiet hours, notifications a day, the words of a notification), controlled, with one callback for each change. Gone: channels, projects and their overrides, the sample notification, the simulated save. |
+| `notification-preferences.module.css` | `notification-preferences.module.css` | Row and tick rules only; tokens and `var()` durations. |
 | `notification-preferences-data.ts` | none | Not taken. |
 
 ## Generated views

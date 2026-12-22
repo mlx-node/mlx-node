@@ -7,7 +7,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { TranscriptEntry, TurnMetric } from '../src/agent-sessions/types.js';
-import { headLine } from '../src/chat/personal/result-text.js';
+import { headLine, refusalText } from '../src/chat/personal/result-text.js';
 import type { TranscriptOp, TurnState } from '../src/chat/types.js';
 import type { MessagePoint, PersonalMessage, PersonalRun, ThreadPart, ThreadPartBody } from '../src/personal/types.js';
 import type { ChatScope } from '../src/rpc/protocol.js';
@@ -22,6 +22,7 @@ import { getDraftHostScope, writeFailedInScope } from '../ui/src/pages/chat/draf
 import { forgetConversation } from '../ui/src/pages/chat/use-conversation.js';
 import { ROUTINES_PAGE } from '../ui/src/pages/personal/routines/routines-strings.js';
 import { putDraft } from '../ui/src/pages/personal/thread/draft.js';
+import { type ShownPart, useThreadOpen } from '../ui/src/pages/personal/thread/parts.js';
 import { READ_MS } from '../ui/src/pages/personal/thread/seen.js';
 import { AppShell } from '../ui/src/shell/app-shell.js';
 import { APP_ROUTES } from '../ui/src/shell/routes.js';
@@ -210,6 +211,52 @@ afterEach(async () => {
   api = undefined;
   await closed;
   vi.restoreAllMocks();
+});
+
+describe('the message box', () => {
+  it('has the focus when the user comes to the thread', async () => {
+    await open(ONE());
+    await shows('Good morning to you');
+    await waitFor(() => document.activeElement === box());
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => box() === null);
+    await act(() => router.navigate('/personal'));
+    await waitFor(() => box() !== null && document.activeElement === box(), 4_000);
+  });
+
+  it('leaves the focus on a tab that was pressed, on the card of the address, and on a touch screen', async () => {
+    const world = ONE([personalMessage({ id: 'm_7' })]);
+    const pause = (): Promise<void> => act(() => new Promise<void>((resolve) => setTimeout(resolve, 60)));
+    await open({ ...world, routes: { ...world.routes, '/personal/notes': { notes: [], total: 0, hasMore: false } } });
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => box() === null);
+    const tab = byRole(document, 'tab', PERSONAL.tabs.thread)!;
+    act(() => {
+      tab.focus();
+      void router.navigate('/personal');
+    });
+    await waitFor(() => box() !== null, 4_000);
+    await pause();
+    expect(document.activeElement).toBe(byRole(document, 'tab', PERSONAL.tabs.thread));
+
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => box() === null);
+    act(() => (document.activeElement as HTMLElement).blur());
+    await act(() => router.navigate('/personal?m=m_7'));
+    await waitFor(() => document.activeElement?.getAttribute('data-message') === 'm_7', 4_000);
+    await pause();
+    expect(document.activeElement!.getAttribute('data-message')).toBe('m_7');
+
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => box() === null);
+    act(() => (document.activeElement as HTMLElement).blur());
+    const touch = vi.spyOn(navigator, 'maxTouchPoints', 'get').mockReturnValue(5);
+    await act(() => router.navigate('/personal'));
+    await waitFor(() => box() !== null, 4_000);
+    await pause();
+    expect(document.activeElement).not.toBe(box());
+    touch.mockRestore();
+  });
 });
 
 describe('a message on its way', () => {
@@ -489,6 +536,96 @@ describe('older parts', () => {
     expect(calls.some(({ path }) => path.endsWith('/thread/s1'))).toBe(false);
   });
 
+  /** Eight sessions, the newest first: s8 has a page of entries, each one before it `size`. */
+  const past = (size: number): ThreadPartBody[] =>
+    Array.from({ length: 8 }, (_part, i) => {
+      const at = NOW - i * 86_400_000;
+      const entries = Array.from({ length: i === 0 ? 20 : size }, (_line, n) =>
+        (n % 2 === 0 ? user : answer)(`part ${8 - i} line ${n}`, at),
+      );
+      return bodyOf(partOf(`s${8 - i}`, at), entries);
+    });
+  /** How many parts the page had, each time that changed. */
+  const counted = (): number[] => {
+    const seen: number[] = [parts().length];
+    const observer = new MutationObserver(() => {
+      if (seen.at(-1) !== parts().length) seen.push(parts().length);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return seen;
+  };
+
+  it('open one after the other down to an old place, and do not all come again with the next visit', async () => {
+    const all = past(60);
+    await open({ routes: threadOf(...all), conversations: { s8: sync('s8', all[0]!.entries) } });
+    await shows('part 8 line 18');
+    const seen = counted();
+    await act(() => router.navigate('/personal?part=s3'));
+    await waitFor(() => document.activeElement?.getAttribute('data-part') === 's3', 8_000);
+    expect(seen).toEqual([1, 2, 3, 4, 5, 6]);
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => box() === null);
+    await act(() => router.navigate('/personal'));
+    await shows('part 8 line 18');
+    expect(parts()).toEqual(['s8']);
+  });
+
+  it('stop on the way to an old place when the user presses Escape or scrolls', async () => {
+    const all = past(2);
+    await open({ routes: threadOf(...all), conversations: { s8: sync('s8', all[0]!.entries) } });
+    await shows('part 8 line 18');
+    for (const [part, stop] of [
+      ['s5', () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))],
+      ['s1', () => window.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }))],
+    ] as const) {
+      const count = parts().length + 1;
+      const observer = new MutationObserver(() => {
+        if (parts().length < count) return;
+        observer.disconnect();
+        stop();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      await act(() => router.navigate(`/personal?part=${part}`));
+      await waitFor(() => parts().length >= count, 4_000);
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+      // One more can be on its way.
+      expect(parts().length).toBeLessThanOrEqual(count + 1);
+      expect(parts()).not.toContain(part);
+    }
+    // The way there is still open, and so few parts are there again at the next visit.
+    await act(() => router.navigate('/personal?part=s1'));
+    await waitFor(() => document.activeElement?.getAttribute('data-part') === 's1', 8_000);
+    await act(() => router.navigate('/personal/memory'));
+    await waitFor(() => box() === null);
+    await act(() => router.navigate('/personal'));
+    await shows('part 8 line 18');
+    expect(parts()).toHaveLength(8);
+  });
+
+  it('open no more of them when the user goes to a card that is there', async () => {
+    const all = past(2);
+    const card = personalMessage({ id: 'm_9', at: NOW + 1, read: true });
+    all[0] = { ...all[0]!, messages: [card] };
+    await open({
+      routes: { ...threadOf(...all), '/personal/messages/m_9': { message: card } },
+      conversations: { s8: sync('s8', all[0]!.entries) },
+    });
+    await shows('part 8 line 18');
+    let count = 0;
+    const observer = new MutationObserver(() => {
+      if (parts().length < 2) return;
+      observer.disconnect();
+      count = parts().length;
+      void router.navigate('/personal?m=m_9');
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    await act(() => router.navigate('/personal?part=s1'));
+    await waitFor(() => document.activeElement?.getAttribute('data-message') === 'm_9', 4_000);
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 200)));
+    // One more can be on its way.
+    expect(parts().length).toBeLessThanOrEqual(count + 1);
+  });
+
   it('say why one did not load, and ask again only when the user does', async () => {
     await open({
       routes: {
@@ -525,6 +662,22 @@ describe('older parts', () => {
     expect(router.state.location.search).toBe('');
   });
 
+  it('stay closed when the user presses Escape before the page knows where the message is', async () => {
+    const old = many('s1', NOW - 86_400_000);
+    old.messages = [personalMessage({ id: 'm_old', at: NOW - 86_400_000, read: true })];
+    const where = deferred({ message: old.messages[0] });
+    await open({
+      path: '/personal?m=m_old',
+      routes: { ...threadOf(many('s2', NOW), old), '/personal/messages/m_old': where.body },
+      conversations: { s2: sync('s2', many('s2', NOW).entries) },
+    });
+    await waitFor(() => calls.some(({ path }) => path.endsWith('/messages/m_old')));
+    act(() => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    where.release();
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 200)));
+    expect(parts()).toEqual(['s2']);
+  });
+
   it('says that a message is gone, and stays where it is', async () => {
     const said = vi.spyOn(toast, 'info');
     const world = ONE();
@@ -537,6 +690,28 @@ describe('older parts', () => {
     expect(said.mock.calls).toEqual([[THREAD.search.messageGone]]);
     expect(parts()).toEqual(['s1']);
     expect(calls.filter(({ path }) => path.endsWith('/messages/m_9'))).toHaveLength(1);
+  });
+});
+
+describe('"New since"', () => {
+  it('stands above the first unread card, also when that card comes with an older part', async () => {
+    const day = 86_400_000;
+    const card = (id: string, at: number): PersonalMessage => personalMessage({ id, title: `Card ${id}`, at });
+    const old = bodyOf(partOf('s0', NOW - day), [user('Yesterday', NOW - day)], [card('m_10', NOW - day + 1)]);
+    const late = deferred(old);
+    await open({
+      routes: {
+        ...threadOf(bodyOf(S1, [user('Good morning')], [card('m_15', NOW + 1)]), old),
+        '/personal/thread/s0': late.body,
+      },
+      conversations: { s1: sync('s1', [user('Good morning')]) },
+    });
+    await flush();
+    late.release();
+    await shows('Card m_10');
+    const line = document.querySelector('[data-new-since]')!;
+    expect(line.nextElementSibling!.getAttribute('data-message')).toBe('m_10');
+    expect(document.querySelectorAll('[data-new-since]')).toHaveLength(1);
   });
 });
 
@@ -809,6 +984,17 @@ describe('a proposed job', () => {
     expect(document.querySelector('[data-proposal]')!.contains(document.activeElement)).toBe(true);
   });
 
+  it('of a monitor names no next time before its first look has ended', async () => {
+    const look = personalJob({ ...draft, kind: 'monitor', state: 'on', nextAt: Date.now(), updatedAt: NOW + 1 });
+    await open(world({ 'POST /personal/jobs/j_5/proposal': { job: look } }));
+    await waitFor(() => byRole(document, 'button', THREAD.plan.turnOn) !== null, 4_000);
+    await press(button(THREAD.plan.turnOn));
+    const card = document.querySelector('[data-proposal]')!;
+    await waitFor(() => byRole(card, 'button', THREAD.plan.turnOn) === null);
+    expect(card.textContent).toContain(THREAD.plan.on);
+    expect(card.textContent).not.toContain('Next');
+  });
+
   it('shows the version of now when it changed meanwhile, and turns that one on only when asked again', async () => {
     const moved = { ...draft, title: 'Papers and talks', updatedAt: NOW + 9 };
     await open(
@@ -919,6 +1105,86 @@ describe('a routine that was changed by name', () => {
   });
 });
 
+describe('a row of a call', () => {
+  const call = (tool_name: string, output: string): TranscriptEntry => ({
+    kind: 'tool',
+    ts: NOW,
+    id: 'c1',
+    name: 'use_tool',
+    title: '',
+    status: 'completed',
+    input: JSON.stringify({ tool_name: `mlx_personal__${tool_name}`, tool_input: { title: 'Call the school' } }),
+    output,
+  });
+  const page = (row: TranscriptEntry, routes: ApiStub = {}): World => {
+    const entries = [user('Remind me at 5 to call the school'), row, answer('I will')];
+    return { routes: { ...threadOf(bodyOf(S1, entries)), ...routes }, conversations: { s1: sync('s1', entries) } };
+  };
+  const change = (): Element | null => byRole(document, 'link', `${THREAD.rows.change}: Call the school`);
+
+  it('that set a reminder leads to its form while the reminder is there', async () => {
+    const reminder = headLine({ kind: 'reminder', id: 'j_4', at: '2026-12-23T09:00' });
+    const live = personalJob({ id: 'j_4', kind: 'reminder', title: 'Call the school' });
+    // The host keeps a job in the list for a while after its end.
+    const jobs = sequence({ jobs: [live] }, { jobs: [{ ...live, state: 'ended', nextAt: null }] });
+    await open(page(call('reminder_set', reminder), { '/personal/jobs': jobs }));
+    await waitFor(() => change() !== null, 4_000);
+    expect(change()!.getAttribute('href')).toBe('/personal/routines?j=j_4&edit=1');
+    push({ conversationId: 's1', rev: { ...personalState().rev, jobs: 2 } });
+    await waitFor(() => change() === null, 4_000);
+    expect(text()).toContain('Call the school');
+  });
+
+  it('that needs the web says that Web search is off, with the way to its settings', async () => {
+    await open(page(call('routine_draft', refusalText('no-web', 'Web search is off. Tell the user.'))));
+    await shows(PERSONAL.tools.noWeb);
+    expect(byRole(document, 'link', CHAT.webSettings)!.getAttribute('href')).toBe('/providers');
+    expect(text()).not.toContain('Tell the user');
+  });
+});
+
+describe('Pause', () => {
+  it('stands in the menu beside Today, and says until when it lasts; Resume takes its place', async () => {
+    const until = NOW + 3_600_000;
+    const paused = personalState({ conversationId: 's1', isPaused: true, pausedUntil: until });
+    const world = ONE();
+    await open({
+      ...world,
+      routes: {
+        ...world.routes,
+        'POST /personal/pause': { state: paused },
+        'POST /personal/resume': { state: personalState({ conversationId: 's1' }) },
+      },
+    });
+    await shows('Good morning to you');
+    await press(button(THREAD.menu.label));
+    const items = (): string[] =>
+      [...document.querySelectorAll('[role=menuitem]')].map((item) => item.getAttribute('data-label') ?? '');
+    expect(items()).toEqual(
+      [THREAD.menu.hour, THREAD.menu.tomorrow, THREAD.menu.pause, PERSONAL.store.settings].map((label) =>
+        label.toLowerCase(),
+      ),
+    );
+    await press(byRole(document, 'menuitem', THREAD.menu.hour)!);
+    await waitFor(() => posts('/personal/pause').length === 1);
+    expect(posts('/personal/pause')).toEqual([{ until: 'hour' }]);
+    await shows('Paused until');
+    await press(button(THREAD.menu.label));
+    expect(items()).toEqual([THREAD.menu.resume, PERSONAL.store.settings].map((label) => label.toLowerCase()));
+    await press(byRole(document, 'menuitem', THREAD.menu.resume)!);
+    await waitFor(() => posts('/personal/resume').length === 1);
+    await waitFor(() => !text().includes('Paused until'), 4_000);
+  });
+
+  it('does not hide why the task of the user does not start', async () => {
+    const waiting = { count: 1, why: 'engine-off' as const };
+    await open({ ...ONE(), state: { isPaused: true, now: { ...personalState().now, waiting } } });
+    await shows(PERSONAL.waiting['engine-off']);
+    expect(byRole(document, 'button', THREAD.status.start)).not.toBeNull();
+    expect(text()).not.toContain(THREAD.status.paused);
+  });
+});
+
 describe('older parts by keyboard', () => {
   it('are announced, and the keyboard goes on from the oldest one when the button is gone', async () => {
     const old = bodyOf(partOf('s0', NOW - 86_400_000), [user('Which routers?', NOW - 86_400_000)]);
@@ -1003,6 +1269,67 @@ describe('the first page', () => {
     expect(box()!.value).toBe(stretch);
     expect(posts('/personal/prompt')).toEqual([]);
   });
+
+  it('shows the ideas that need the web behind the others while no provider is on', async () => {
+    await open({ routes: { '/personal/thread': { parts: [], hasMore: false } } });
+    await shows('Watch a page for a change');
+    expect(text()).toContain('Plan my day');
+    expect(text()).not.toContain('Something to read each morning');
+  });
+
+  it('keeps its card, and the first message under it, while the new conversation loads', async () => {
+    const hello = personalMessage({ id: 'm_1', kind: 'hello', title: 'Hello', text: 'I am here.', at: NOW - 60_000 });
+    const first = partOf('s1', NOW);
+    const body = deferred(bodyOf(first, [user('Remind me at 5')], [hello]));
+    await open({
+      routes: {
+        '/personal/thread': sequence({ parts: [], hasMore: false }, { parts: [first], hasMore: false }),
+        '/personal/thread/s1': body.body,
+        '/personal/messages': { messages: [hello], hasMore: false },
+        'POST /personal/prompt': { conversationId: 's1', reply: { turnId: 't1' } },
+      },
+    });
+    await shows('I am here.');
+    const lost: string[] = [];
+    const look = (): void => {
+      if (isIn('Remind me at 5') !== 1 || !text().includes('I am here.')) lost.push(text());
+      if (text().includes(PERSONAL.loading)) lost.push(PERSONAL.loading);
+    };
+    write('Remind me at 5', 'insertText');
+    await enter();
+    look();
+    const observer = new MutationObserver(look);
+    observer.observe(document.body, { childList: true, subtree: true });
+    await waitFor(() => posts('/personal/prompt').length === 1);
+    push({ conversationId: 's1', rev: { ...personalState().rev, thread: 2 } });
+    await waitFor(() => calls.some(({ path }) => path.endsWith('/thread/s1')), 4_000);
+    await flush();
+    body.release();
+    await waitFor(() => parts()[0] === 's1');
+    await flush();
+    observer.disconnect();
+    expect(lost).toEqual([]);
+  });
+});
+
+describe('an answer that arrives', () => {
+  it('leaves the "To" lines of the part as they are, so that the messages of the user are not drawn again', async () => {
+    await open(ONE());
+    await shows('Good morning to you');
+    let shown: ShownPart | undefined;
+    function Probe(): null {
+      shown = useThreadOpen('s1').parts.at(-1);
+      return null;
+    }
+    mount(createElement(Probe));
+    const last = (): string => JSON.stringify(shown?.entries.at(-1));
+    await waitFor(() => last().includes('Good morning to you'));
+    const { about } = shown!;
+    ops('s1', 1, { op: 'push', entry: answer('One') });
+    ops('s1', 2, { op: 'text', index: 2, append: ' word more' });
+    await waitFor(() => last().includes('One word more'));
+    expect(shown!.about).toBe(about);
+  });
 });
 
 describe('the search', () => {
@@ -1038,6 +1365,43 @@ describe('the search', () => {
     await waitFor(() => parts().length === 2, 4_000);
     await waitFor(() => document.activeElement?.textContent?.includes('Which routers?') === true, 4_000);
     expect(document.activeElement!.closest('[data-part]')!.getAttribute('data-part')).toBe('s0');
+  });
+
+  it('has the focus on its button on the way, and keeps it when the user presses Escape', async () => {
+    const old = bodyOf(partOf('s0', NOW - 86_400_000), [user('Which routers?', NOW - 86_400_000)]);
+    const filler = Array.from({ length: 24 }, (_, i) => (i % 2 === 0 ? user(`Ask ${i}`) : answer(`Say ${i}`)));
+    const late = deferred(old);
+    await open({
+      routes: {
+        ...threadOf(bodyOf(S1, filler), old),
+        '/personal/thread/s0': late.body,
+        '/personal/search': {
+          hits: [{ sessionId: 's0', at: NOW - 86_400_000, who: 'user', text: 'Which routers?' }],
+          hasMore: false,
+        },
+      },
+      conversations: { s1: sync('s1', filler) },
+    });
+    await shows('Ask 22');
+    await press(button(THREAD.search.open));
+    await waitFor(() => byRole(document, 'searchbox') !== null);
+    const field = byRole(document, 'searchbox') as HTMLInputElement;
+    act(() => {
+      Reflect.set(HTMLInputElement.prototype, 'value', 'routers', field);
+      field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    });
+    await waitFor(() => document.querySelector('[data-hits] button') !== null, 4_000);
+    act(() => field.focus());
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    const hasFocus = (): boolean => document.activeElement === button(THREAD.search.open);
+    await waitFor(hasFocus);
+    act(() => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    late.release();
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 200)));
+    expect(parts()).toEqual(['s1']);
+    expect(hasFocus()).toBe(true);
   });
 
   it('goes to the card when the words are those of a card', async () => {

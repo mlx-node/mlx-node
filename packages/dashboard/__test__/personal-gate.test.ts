@@ -61,6 +61,11 @@ describe('line 1: what the user asked for by hand', () => {
     expect(gate({ byHand: true, last })).toMatchObject({ to: 'message' });
   });
 
+  test('Run now ends only a job that has a condition to end', () => {
+    expect(gate({ byHand: true }, { stop: true })).toMatchObject({ ends: false, text: 'The card is back.' });
+    expect(gate({ byHand: true, stopWhen: 'it is sold out' }, { stop: true })).toMatchObject({ ends: true });
+  });
+
   test('a failure is told, and pauses nothing', () => {
     expect(gate({ ...broken, kind: 'task', fails: 2 })).toMatchObject({
       to: 'message',

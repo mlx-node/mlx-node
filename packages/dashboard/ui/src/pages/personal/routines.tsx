@@ -127,10 +127,12 @@ export default function Routines(): ReactElement {
   };
 
   const runs = detail.data?.runs;
+  // A failed run is no result: while its failure counts, the job shows it as its problem.
+  const isResult = (item: PersonalRun | null): boolean => item?.messageId != null && item.result !== 'failed';
   const messageId =
     open === undefined || open.kind === 'reminder'
       ? null
-      : (open.last?.messageId ?? runs?.find((item) => item.messageId !== null)?.messageId ?? null);
+      : ([open.last, ...(runs ?? [])].find(isResult)?.messageId ?? null);
 
   const list = {
     now,

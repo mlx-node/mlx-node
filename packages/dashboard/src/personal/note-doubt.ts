@@ -440,9 +440,15 @@ function saysNoTo(part: string, words: ReadonlySet<string>, known = words): bool
   return endsWithNo(part) && shareIn(words, about) > 0 && shareIn(about, known) === 1;
 }
 
-/** The user says no to one of `words`, which are of the note `known`: "I am not vegetarian any more". */
+/**
+ * The user says no to one of `words`, which are of the note `known`: "I am not vegetarian any more". A part of the
+ * sentence with another word in it is about that one: "I'm not allergic to eggs" says nothing about nuts.
+ */
 export function saysNoAbout(sentence: string, words: readonly string[], known: string): boolean {
-  return sentence.split(SEGMENTS).some((part) => saysNoTo(part, new Set(words), wordsWithoutNo(known)));
+  const all = wordsWithoutNo(known);
+  return sentence
+    .split(SEGMENTS)
+    .some((part) => isInside(wordsWithoutNo(part), all) && saysNoTo(part, new Set(words), all));
 }
 
 /** The sentence has the words of the note and says the opposite. */

@@ -1011,6 +1011,11 @@ interface CreateRecord {
  * engine's address and token are the same, so a start after a refresh would miss the new model.
  */
 const AGENT_MODELS_CACHE = 'models_cache.json';
+/**
+ * Personal: how often a model call is tried that fails or comes back empty. With the agent's own 15 the user waits five
+ * minutes for a model that has no answer.
+ */
+const PERSONAL_MODEL_TRIES = 3;
 
 function listsModel(running: Running, modelId: string): boolean {
   return running.models.some((m) => m.modelId === modelId);
@@ -1071,8 +1076,6 @@ interface TurnRecord {
   /** Personal: permission requests of this turn, and those that reached no tool of the session. */
   calls: number;
   refusals: number;
-  /** Personal: text of somebody else is in this turn: a page, a search result, a file or a pasted part. */
-  hasRead: boolean;
   /** Goes up at each allow by the user: a count given back after it would be counted twice. */
   approvalEpoch: number;
   /** Chat and the thread of Personal. */
@@ -1178,8 +1181,13 @@ interface HostSession {
   ledgerFile: string | null;
   /** The last write of `ledgerFile` failed: the file may miss members, so the next permission request writes it. */
   ledgerDirty: boolean;
-  /** Personal, the thread: the addresses of the ledger that came from a page. */
+  /** Personal: the addresses of the ledger that came from a page. */
   links: PageLinks;
+  /**
+   * Personal: the session holds text of somebody else: a page, a search result, a file or a pasted part. It stays before
+   * the model, so this stays true until the session ends.
+   */
+  hasRead: boolean;
   /** Work: per-session fail-closed consent gate file read by `mlx_web` (`MLX_WEB_GATE`). */
   gateFile: string | null;
   /** Work: single-use grants written to `gateFile` while Gmail web consent is active. */
@@ -1908,9 +1916,9 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.ledger ?? null;
   }
 
-  /** Personal: the running turn has text of somebody else: a page, a search result, a file or a pasted part. */
+  /** Personal: the session holds text of somebody else: a page, a search result, a file or a pasted part. */
   hasRead(sessionId: string): boolean {
-    return this.sessions.get(sessionId)?.turn?.hasRead === true;
+    return this.sessions.get(sessionId)?.hasRead === true;
   }
 
   /**
@@ -2570,7 +2578,6 @@ export class AgentHost {
       gmailApprovals: 0,
       calls: 0,
       refusals: 0,
-      hasRead: attachments.length > 0 || opts.typed?.hasPasted === true,
       approvalEpoch: 0,
       capTimer: null,
       capLeft: null,
@@ -2588,6 +2595,7 @@ export class AgentHost {
       runCommand: this.mode === 'work' ? workflowCommand(text) : null,
     };
     session.turn = turn;
+    if (attachments.length > 0 || opts.typed?.hasPasted === true) session.hasRead = true;
     // The agent drops a recap it is writing when a typed prompt comes.
     if (session.recap !== null) this.endRecap(session, session.recap, 'cancelled');
     this.clearIdle();
@@ -4158,6 +4166,7 @@ export class AgentHost {
             endpoint,
             username: this.opts.username ?? userInfo().username,
             maxAnswerTokens: this.opts.maxAnswerTokens(),
+            ...(this.mode === 'personal' ? { maxRetries: PERSONAL_MODEL_TRIES } : {}),
           });
     if (launch.env !== undefined) Object.assign(env, launch.env);
     // Never `$HOME`: the agent reads its process cwd as a project (its `.mcp.json` and its `.claude`, `.agents` and
@@ -4602,6 +4611,7 @@ export class AgentHost {
       ledgerFile,
       ledgerDirty: false,
       links: new PageLinks(),
+      hasRead: false,
       gateFile,
       gateGrants: [],
       web: NO_WEB,
@@ -4717,6 +4727,7 @@ export class AgentHost {
       if (isWebToolName(entry.name)) {
         const result = parseWebResultText(entry.output);
         if (result !== null) {
+          if (result.kind !== 'error') session.hasRead = true;
           if (this.mode === 'personal') session.links.learn(result, session.ledger, null);
           applyWebResult(result, { ledger: session.ledger });
         }
@@ -6765,7 +6776,7 @@ export class AgentHost {
     const result = readWebToolResult(update);
     this.pruneGateGrantForUpdate(session, update, result !== null);
     if (result === null) return;
-    if (session.turn !== null && result.kind !== 'error') session.turn.hasRead = true;
+    if (result.kind !== 'error') session.hasRead = true;
     if (this.mode === 'personal') session.links.learn(result, session.ledger, session.turn?.turnId ?? null);
     const before = session.ledger.size;
     applyWebResult(result, {
@@ -6940,18 +6951,19 @@ export class AgentHost {
     const { run } = session;
     const profile = run === null ? 'personal' : 'personal-run';
     const web = sessionServers(session, this.mode, this.opts.webServer !== undefined).includes(WEB_SERVER_NAME);
+    const tools = personalToolKeys(profile, web);
     const decision = decidePersonalPermission(req, {
       sessionGuarded: session.guarded,
-      tools: personalToolKeys(profile, web),
+      tools,
       calls: turn.calls,
       callsMax: run === null ? PERSONAL_CALLS_PER_TURN_MAX : null,
       refusals: turn.refusals,
-      refuseWeb: run === null ? (tool, value) => this.refuseWeb(session, turn, tool, value) : null,
+      refuseWeb: (tool, value) => this.refuseWeb(session, turn, tool, value),
     });
     turn.calls += 1;
     if (decision.kind === 'approve') {
       if (session.ledgerDirty) this.saveLedger(session);
-      if (run !== null) run.tap.onStep(calledTool(req));
+      if (run !== null) run.tap.onStep(calledTool(req, tools));
       return { outcome: decision.answer };
     }
     if (decision.kind === 'note') {
@@ -6965,13 +6977,14 @@ export class AgentHost {
     return PERMISSION_CANCELLED;
   }
 
-  /** The thread's check of a web call: a sentence for the model refuses it. */
+  /** The check of a web call of Personal: a sentence for the model refuses it. A run has no notes, only its links. */
   private refuseWeb(
     session: HostSession,
     turn: TurnRecord,
     tool: 'web_search' | 'web_fetch',
     value: string,
   ): string | null {
+    if (session.run !== null) return tool === 'web_fetch' ? session.links.openInRun(value) : null;
     const why = this.personal?.refuseWeb({ sessionId: session.id, tool, value }) ?? null;
     if (why !== null || tool === 'web_search') return why;
     return session.links.open(value, turn.turnId);
@@ -8485,9 +8498,9 @@ function profileOf(mode: ChatMode, session: HostSession): SessionProfile {
   return mode === 'personal' && session.run !== null ? 'personal-run' : mode;
 }
 
-/** The tool a call through `use_tool` names, without its server. */
-function calledTool(req: PermissionRequest): string {
-  const name = webCallShape(req)?.toolName ?? '';
+/** The tool of `tools` that a call names, without its server. */
+function calledTool(req: PermissionRequest, tools: readonly string[]): string {
+  const name = webCallShape(req, tools)?.toolName ?? '';
   const at = name.indexOf('__');
   return at === -1 ? name : name.slice(at + 2);
 }

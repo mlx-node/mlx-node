@@ -276,13 +276,15 @@ function twice(line: OutcomeLine | null): OutcomeLine | null {
   return line === null ? null : { ...line, text: CHAT.outcomes['output-limit-twice'] };
 }
 
-/** The outcome of a stored turn, from its `turn-end`. */
-export function storedOutcome(end: TurnEnd): OutcomeLine | null {
+/** The outcome of a stored turn, from its `turn-end`. `mode`: Chat and Work show no line for a model the agent stopped. */
+export function storedOutcome(end: TurnEnd, mode?: ChatMode): OutcomeLine | null {
   const o = CHAT.outcomes;
   if (end.lengthLimit === true) return { tone: 'warning', glyph: 'alert', text: o['output-limit'], action: 'continue' };
   const detail = end.error !== undefined && end.error !== '' ? end.error : undefined;
   let line: OutcomeLine | null;
-  if (end.stopReason === 'end_turn') line = null;
+  if (end.stopReason === 'end_turn' && end.agentStopped === true && mode === 'personal')
+    line = { tone: 'warning', glyph: 'alert', text: o['tool-loop'], action: 'send-again' };
+  else if (end.stopReason === 'end_turn') line = null;
   else if (end.stopReason === 'cancelled' && end.hookStopped === true) line = HOOK_STOPPED;
   else if (end.stopReason === 'cancelled')
     line = { tone: 'neutral', glyph: 'stop', text: o['stopped-stored'], action: 'send-again' };
@@ -329,7 +331,7 @@ export function turnOutcome(turn: ThreadTurn, state: TurnEndState): OutcomeLine 
     state.app === undefined ? null : appEndFor({ end: turn.end, startedAt: turnStartedAt(turn) }, state.app);
   if (appEnd !== null) return { tone: 'warning', glyph: 'alert', text: appEndText(appEnd), action: 'continue' };
   if (turn.end !== null) {
-    const line = storedOutcome(turn.end);
+    const line = storedOutcome(turn.end, state.mode);
     return isLengthEnd(turn.end) && continuedWithoutTool(turn) ? twice(line) : line;
   }
   if (state.reportUnfinished !== false && turn.entries.some(startsTurn))

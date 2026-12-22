@@ -18,7 +18,6 @@ import {
 } from '../ui/src/components/arc-x/memory-notes/memory-groups.js';
 import { MemoryLearned, type MemoryChange } from '../ui/src/components/arc-x/memory-notes/memory-learned.js';
 import { matchesWords, searchWords } from '../ui/src/components/arc-x/memory-notes/memory-parts.js';
-import { MemoryPill } from '../ui/src/components/arc-x/memory-notes/memory-pill.js';
 import type { MemoryNote } from '../ui/src/components/arc-x/memory-notes/memory-row.js';
 import { MemoryLearn, MemoryToolbar } from '../ui/src/components/arc-x/memory-notes/memory-toolbar.js';
 import { MEMORY_KINDS } from '../ui/src/components/arc-x/memory-notes/memory-words.js';
@@ -455,35 +454,6 @@ describe('MemoryToolbar and MemoryLearn', () => {
     expect(document.getElementById(described)?.textContent).toBe('New notes are made from your messages');
     click(control);
     expect(onChange).toHaveBeenCalledWith(false);
-  });
-});
-
-describe('MemoryPill', () => {
-  it('takes the note back, says so, and keeps the focus in the pill', async () => {
-    const onUndo = vi.fn(() => Promise.resolve());
-    const props = { text: 'Has a cat', onUndo, onOpen: vi.fn() };
-    const page = mount(createElement(MemoryPill, props));
-    const pill = byRole(page, 'group', 'Memory updated: Has a cat');
-    click(byRole(page, 'button', 'Open in Memory: Has a cat'));
-    expect(props.onOpen).toHaveBeenCalledOnce();
-    click(byRole(page, 'button', 'Undo: Has a cat'));
-    await settle();
-    rerender(createElement(MemoryPill, { ...props, undone: true }));
-    expect(onUndo).toHaveBeenCalledOnce();
-    expect(byRole(page, 'status')?.textContent).toBe('Undone');
-    expect(document.activeElement).toBe(pill);
-    await waitFor(() => allByRole(page, 'button').length === 0);
-  });
-
-  it('shows why an undo failed and can try again', async () => {
-    const onUndo = vi.fn(() => Promise.reject(new Error('')));
-    const page = mount(createElement(MemoryPill, { text: 'Has a cat', onUndo }));
-    click(byRole(page, 'button', 'Undo: Has a cat'));
-    await settle();
-    expect(byRole(page, 'status')?.textContent).toBe('Could not undo. Try again.');
-    click(byRole(page, 'button', 'Undo: Has a cat'));
-    await settle();
-    expect(onUndo).toHaveBeenCalledTimes(2);
   });
 });
 

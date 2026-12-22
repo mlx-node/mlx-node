@@ -47,17 +47,17 @@ A subject has one notice at most. A later one takes its place, and the same thin
 
 Personal decides itself when a message is told: its quiet hours and its limit for a day are not of this page.
 
-| Subject             | What                            | Needs the person                          | Buttons     | A click opens |
-| ------------------- | ------------------------------- | ----------------------------------------- | ----------- | ------------- |
-| `tell:<message id>` | one message                     | a reminder, a problem and a question: yes | Done, Later | its card      |
-| `tell:held`         | the messages of a night, as one | no                                        | none        | the page      |
-| `personal`          | the end of a turn in the thread | no                                        | none        | the page      |
+| Subject             | What                                                             | Needs the person                          | Buttons     | A click opens |
+| ------------------- | ---------------------------------------------------------------- | ----------------------------------------- | ----------- | ------------- |
+| `tell:<message id>` | one message                                                      | a reminder, a problem and a question: yes | Done, Later | its card      |
+| `tell:held`         | the messages of a night, or more than two late reminders, as one | no                                        | none        | the page      |
+| `personal`          | the end of a turn in the thread                                  | no                                        | none        | the page      |
 
 - A tell follows the table of the next section, with its own setting in place of the two switches. `MIN_WORK_MS` does not
   count for it.
-- While a paired device has Personal open, this computer shows no tell, but every phone that wants tells gets it at once.
-  The page on the phone can be covered or scrolled up, so the app there decides whether it shows the notification. For the
-  end of a turn the table counts as for any work.
+- While a paired device has Personal open, this computer shows no tell, but every phone that wants tells gets it at
+  once. The page on the phone can be covered, scrolled up or without anybody for two minutes, so the app there decides
+  whether it shows the notification. For the end of a turn the table counts as for any work.
 - It waits until it is over: read, Done, Later or answered, on any device. Then it leaves every device, the phones too,
   also when it needs nobody. `tell:held` ends with the first of its messages.
 - It waits on Personal's page, so it stays when the Control Panel process ends, and the next process can still end it. When
@@ -105,10 +105,11 @@ The title is the conversation's title. The body is fixed words, at most with the
 has a command, a path, an email address or words of the answer. Besides the title, the lock screen shows nothing
 private, and an approval always needs a look at the card.
 
-A tell is the one exception: its title is the message's title, and its body is the text without Markdown. Each device can
-show fixed words in place of both. The title is then "Personal", because a message's title can name a job. The body is "A
-reminder is due", "A question for you" or "Something for you". Both travel in the notice, and the router and the sender
-pick one for each device. A notice of several messages at once, such as those of a night, always has fixed words: "4 new messages".
+A tell is the one exception: its title is the title of the job, or "Brief", and its body is the text without Markdown,
+for a brief its points; a question stands at the end. Each device can show fixed words in place of both. The title is
+then "Personal", because a title can say what a job is about. The body is "A reminder is due", "A question for you" or
+"Something for you". Both travel in the notice, and the router and the sender pick one for each device. A notice of
+several messages at once, such as those of a night, always has fixed words: "4 new messages".
 
 ## Settings
 

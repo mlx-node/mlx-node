@@ -6,7 +6,7 @@ import { act, createElement, type ReactElement } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import type { JobInput, JobPreview, PersonalJob } from '../src/personal/types.js';
+import type { JobInput, JobPreview, PersonalJob, PersonalRun } from '../src/personal/types.js';
 import { zoneOf } from '../src/personal/zone-time.js';
 import type { ApiCall } from '../src/runtime.js';
 import { ROUTINES } from '../ui/src/components/arc-x/agent-routines/agent-routines.js';
@@ -505,6 +505,27 @@ describe('a link to a job', () => {
     router.subscribe(({ location }) => went.push(location.pathname + location.search));
     await press(control('button', WORDS.result.open));
     expect(went[0]).toBe('/personal?m=m_1');
+  });
+
+  it('does not call an old failure the last result once the job works again', async () => {
+    const paused = 'It did not work 3 times in a row, so it is paused.';
+    const failed = { ...RUN, id: 'r_2', state: 'failed', result: 'failed', messageId: 'm_2' };
+    const told = { ...RUN, messageId: 'm_1' };
+    const job = personalJob({ last: { ...RUN, id: 'r_3', result: 'brief' } as PersonalRun });
+    const quiet = personalJob({ id: 'j_2', title: 'Tickets' });
+    await open('/personal/routines?j=j_1', {
+      '/personal/jobs': { jobs: [job, quiet] },
+      '/personal/jobs/j_1': { job, runs: [job.last, failed, told] },
+      '/personal/jobs/j_2': { job: quiet, runs: [failed] },
+      '/personal/messages/m_1': { message: personalMessage({ text: 'One of them is about paged memory.' }) },
+      '/personal/messages/m_2': { message: personalMessage({ id: 'm_2', kind: 'problem', text: paused }) },
+    });
+    await waitFor(() => shows('One of them is about paged memory.'));
+    expect(shows(paused)).toBe(false);
+    await press(titleOf('j_2'));
+    await waitFor(() => rowOf('j_2')!.textContent!.includes(ROUTINES.results.failed));
+    expect(shows(ROUTINES.result)).toBe(false);
+    expect(answersTo('GET', 'messages/m_2')).toEqual([]);
   });
 });
 

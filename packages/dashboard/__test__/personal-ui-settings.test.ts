@@ -15,7 +15,11 @@ import {
   NOTIFICATIONS_MESSAGE,
   NOTIFICATIONS_SET_MESSAGE,
 } from '../ui/src/lib/notification-settings.js';
-import { BACKGROUND_MESSAGE, resetBackgroundForTest } from '../ui/src/lib/personal/background.js';
+import {
+  BACKGROUND_MESSAGE,
+  OPEN_AT_LOGIN_SET_MESSAGE,
+  resetBackgroundForTest,
+} from '../ui/src/lib/personal/background.js';
 import { SETTINGS_PERSONAL as WORDS } from '../ui/src/lib/personal/personal-settings-strings.js';
 import { forgetShown } from '../ui/src/lib/personal/resource.js';
 import { SETTINGS } from '../ui/src/lib/settings-strings.js';
@@ -408,9 +412,9 @@ describe('what belongs to this computer', () => {
     vi.spyOn(window, 'postMessage').mockImplementation((message: unknown) => void posted.push(message as Posted));
     return posted;
   }
-  function answer(posted: readonly Posted[], closingQuits: boolean): void {
+  function answer(posted: readonly Posted[], closingQuits: boolean, on = false): void {
     const { requestId } = posted.findLast(({ type }) => type === 'mlx:background-get')!;
-    const background = { openAtLogin: { on: false, needsApproval: false }, closingQuits };
+    const background = { openAtLogin: { on, needsApproval: false }, closingQuits };
     const data = { type: BACKGROUND_MESSAGE, requestId, background };
     act(() => void window.dispatchEvent(new MessageEvent('message', { data, source: window })));
   }
@@ -448,6 +452,21 @@ describe('what belongs to this computer', () => {
     answer(posted, false);
     expect(shows(WORDS.background.closing)).toBe(false);
     expect(document.activeElement).toBe(control('switch', WORDS.background.login));
+  });
+
+  it('can still stop the start at login after everything was deleted', async () => {
+    const posted = inTheApp();
+    await open({}, personalState({ on: false, isSetUp: false }));
+    await waitFor(() => shows(WORDS.instead.firstRun));
+    answer(posted, true);
+    expect(shows(WORDS.background.title)).toBe(false);
+    act(() => void window.dispatchEvent(new Event('focus')));
+    answer(posted, true, true);
+    expect(allByRole(document.body, 'switch').map(accessibleName)).toEqual([WORDS.background.login]);
+    expect(shows(WORDS.background.closing)).toBe(false);
+    await press(control('switch', WORDS.background.login));
+    expect(posted.findLast(({ type }) => type === OPEN_AT_LOGIN_SET_MESSAGE)).toMatchObject({ on: false });
+    expect(isOn(WORDS.background.login)).toBe(false);
   });
 
   it('is not offered for the Personal of another computer, and neither is Delete everything', async () => {

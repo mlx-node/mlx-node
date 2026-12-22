@@ -79,7 +79,7 @@ export const CHANGE = `SELECT id, note, at, by, op, text, before, was, batch, un
 /** Undo of a change works now. A note that is gone comes back only by the change that took it away. */
 function mayUndo({ op, undone, note_is, stale }: ChangeData): boolean {
   if (undone === 1 || note_is === null || stale === 1) return false;
-  return (op === 'forget' || op === 'end') === (note_is !== 'live');
+  return (op === 'forget' || op === 'end' || op === 'merge') === (note_is !== 'live');
 }
 
 export function toChange(row: ChangeData): NoteChange {
@@ -313,7 +313,7 @@ export function noteStore(db: Database, forgetting: Forgetting): NoteStore {
         const change = record({
           note: row.n,
           by,
-          op: by === 'tidy' ? 'merge' : 'edit',
+          op: 'edit',
           text: to?.text ?? row.text,
           before: row.text,
           was: contentOf(row),
@@ -330,12 +330,12 @@ export function noteStore(db: Database, forgetting: Forgetting): NoteStore {
       });
     },
 
-    endNote(id, by, batch) {
+    endNote(id, by, batch, op = 'end') {
       return db.write(() => {
         const row = live(numberOf('n', id));
         if (row === null) return null;
         db.run(`UPDATE notes SET gone = 'ended', gone_at = ? WHERE n = ?`, db.now(), row.n);
-        return record({ note: row.n, by, op: 'end', text: row.text, batch });
+        return record({ note: row.n, by, op, text: row.text, batch });
       });
     },
 

@@ -12,7 +12,7 @@ A monitor looks again and again. It uses the model only when something changed.
    - feed: the address of an RSS or Atom feed. Good for blogs, releases and news of one site.
    - search: 2 to 6 search words. Good for a topic without one page.
    - folder: a folder on this computer. The monitor sees names, sizes and times, never the content.
-2. For a page, open it once now with web_fetch, and check that what the user wants to watch is in the text. If it is not, say so and offer a search.
+2. For a page: if you have mlx_web__web_fetch, open it once now and check that what the user wants to watch is in the text. If it is not, say so and offer a search. If you do not have it, go to step 3: the first look checks the page.
 3. Propose it:
    {"tool_name": "mlx_personal__monitor_draft", "tool_input": {"title": "<2 to 5 words>", "watch": "page", "target": "<address, words or folder>", "look_for": "<words near the part to watch, only for a page>", "every": 60, "tell_when": "<what is worth a message>", "stop_when": "<a condition, or leave out>"}}
    - every: minutes. Leave it out for the usual: a page and a feed each hour, a search four times a day, a folder each 5 minutes.

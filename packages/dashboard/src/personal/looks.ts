@@ -12,7 +12,7 @@ import { nextTime } from './plan.js';
 import type { JobPatch, JobRow, MonitorChecker, MonitorLook, MonitorNews, PersonalStore } from './ports.js';
 import type { PendingSeen, RunEnds } from './run-end.js';
 import { PERSONAL_LIMITS, type MonitorTarget, type PersonalRun, type WaitReason } from './types.js';
-import { addDays, dateIn, momentWords, startOfDay } from './zone-time.js';
+import { addDays, dateIn, startOfDay, storedMoment } from './zone-time.js';
 
 export const LOOKS_AT_ONCE = 2;
 /** Runs a day that one monitor, and all of them, may start by themselves. */
@@ -366,7 +366,7 @@ function appOutput(message: string, reason: string, sources: RunOutput['sources'
 }
 
 function nothingNew({ changedAt }: JobRow, now: number, zone: string): string {
-  return `There is nothing new since ${changedAt === null ? 'the first look' : momentWords(changedAt, now, zone)}.`;
+  return `There is nothing new since ${changedAt === null ? 'the first look' : storedMoment(changedAt, now, zone)}.`;
 }
 
 function unsettledWords({ state }: JobRow): string {

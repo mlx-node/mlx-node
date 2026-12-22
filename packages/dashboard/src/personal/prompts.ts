@@ -143,7 +143,7 @@ export interface SkillLine {
 }
 
 const NO_WEB =
-  '# Web\nThere is no web search now. If a question needs it, say that the user can choose a provider on the Web Search page.';
+  '# Web\nThere is no web search now. If a question needs it, say that the user can choose a provider on the Web Search page. You cannot open a page here. Watching a page, a feed or a folder still works.';
 
 /** The system prompt of a thread session. `web`: the text of Chat's web rules; null when no provider is set. */
 export function threadSystem(input: { agentName: string; skills: readonly SkillLine[]; web: string | null }): string {
@@ -390,39 +390,40 @@ export function runMessage(input: {
   return lines.join('\n');
 }
 
-/** The form of a run's answer. The app checks it again. */
+const TEXT = ['string', 'null'];
+
+/**
+ * The form of a run's answer, as loose as `output.ts` reads it. The agent refuses what does not fit and does not name
+ * the field, so a small model sends the same again until the whole answer is lost.
+ */
 export const RUN_SCHEMA: Record<string, unknown> = {
   type: 'object',
-  additionalProperties: false,
-  required: ['result', 'reason'],
+  required: ['result'],
   properties: {
     result: { type: 'string', enum: ['tell', 'silent', 'failed'] },
-    message: { type: 'string', description: 'At most two sentences for the user. Empty with silent.' },
-    report: { type: 'string', description: 'The full text in Markdown, or empty.' },
-    question: { type: 'string', description: 'One question the user has to decide, or empty.' },
-    act_by: { type: 'string', description: 'A day word or YYYY-MM-DD, then the time, or empty.' },
-    sources: { type: 'array', items: { type: 'string' }, description: 'Page addresses you used.' },
-    stop: { type: 'boolean' },
-    reason: { type: 'string', description: 'One short line for the log.' },
+    message: { type: TEXT, description: 'At most two sentences for the user. Empty with silent.' },
+    report: { type: TEXT, description: 'The full text in Markdown, or empty.' },
+    question: { type: TEXT, description: 'One question the user has to decide, or empty.' },
+    act_by: { type: TEXT, description: 'A day word or YYYY-MM-DD, then the time, or empty.' },
+    sources: { type: ['array', ...TEXT], description: 'A list of the page addresses you used.' },
+    stop: { type: ['boolean', ...TEXT], description: 'true or false' },
+    reason: { type: TEXT, description: 'One short line for the log.' },
   },
 };
 
 export const BRIEF_SCHEMA: Record<string, unknown> = {
   type: 'object',
-  additionalProperties: false,
-  required: ['points', 'reason'],
+  required: ['points'],
   properties: {
     points: {
       type: 'array',
-      maxItems: 3,
       items: {
         type: 'object',
-        additionalProperties: false,
         required: ['item', 'text'],
         properties: { item: { type: 'integer' }, text: { type: 'string' } },
       },
     },
-    reason: { type: 'string', description: 'One short line for the log.' },
+    reason: { type: TEXT, description: 'One short line for the log.' },
   },
 };
 

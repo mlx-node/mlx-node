@@ -28,7 +28,8 @@ const GROUPS: ReadonlyArray<[JobState, string]> = [
   ['draft', 'Drafts, off until the user turns them on:'],
 ];
 
-export function jobsList(ctx: ToolContext): string {
+/** `isPaused`: the user paused Personal. */
+export function jobsList(ctx: ToolContext & { isPaused: boolean }): string {
   const jobs = ctx.store.jobs({ states: LIVE_STATES });
   const lines: string[] = [];
   for (const [state, title] of GROUPS) {
@@ -45,6 +46,7 @@ export function jobsList(ctx: ToolContext): string {
   return answer(
     { kind: 'jobs', count: jobs.length },
     // First: a long list may be cut at its end.
+    ctx.isPaused ? 'Routines, monitors and the brief are paused. Reminders and tasks still come.' : null,
     `Morning brief, id brief: ${brief.on ? `on, ${days} at ${brief.time}` : 'off'}.`,
     ...(jobs.length === 0 ? ['No reminder, routine, monitor or task is set.'] : []),
     ...lines,

@@ -148,8 +148,17 @@ describe('outcomes', () => {
     expect(liveOutcome('refused', 'personal')?.text).toBe('Personal could not be started safely.');
   });
 
-  it('stored ends: end_turn is quiet, an error becomes a danger detail', () => {
+  it('stored ends: end_turn is quiet unless the agent stopped Personal, an error becomes a danger detail', () => {
     expect(storedOutcome({ kind: 'turn-end', ts: 0, stopReason: 'end_turn' })).toBeNull();
+    const stopped = { kind: 'turn-end', ts: 0, stopReason: 'end_turn', agentStopped: true } as const;
+    expect(storedOutcome(stopped, 'chat')).toBeNull();
+    expect(storedOutcome(stopped, 'work')).toBeNull();
+    expect(storedOutcome(stopped, 'personal')).toEqual({
+      tone: 'warning',
+      glyph: 'alert',
+      text: CHAT.outcomes['tool-loop'],
+      action: 'send-again',
+    });
     expect(storedOutcome({ kind: 'turn-end', ts: 0, stopReason: 'cancelled', error: 'boom' })).toMatchObject({
       tone: 'danger',
       detail: 'boom',

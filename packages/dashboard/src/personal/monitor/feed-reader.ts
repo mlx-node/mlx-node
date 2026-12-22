@@ -7,6 +7,7 @@
 import { decodeHtmlEntities, htmlText } from '../../chat/web/html-text.js';
 import { capChars, oneLineField } from '../../chat/web/normalize.js';
 import { fetchAllowed } from '../../chat/web/url-policy.js';
+import { tagLimit } from './text.js';
 
 export interface FeedEntry {
   /** The feed's own id of the entry; null when it gives none. */
@@ -47,7 +48,7 @@ function firstChar(text: string): string {
 
 /** Markup and white space gone, one line. */
 export function entryText(body: string, max: number): string {
-  const text = body.includes('<') || body.includes('&') ? htmlText(body).text : body;
+  const text = body.includes('<') || body.includes('&') ? htmlText(body, undefined, tagLimit(body)).text : body;
   return capChars(oneLineField(text).trim(), max);
 }
 

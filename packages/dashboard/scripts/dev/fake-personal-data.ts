@@ -7,7 +7,7 @@ import type { RunOutput } from '../../src/personal/output.js';
 import { firstTime, nextTime } from '../../src/personal/plan.js';
 import type { NewJob, NewMessage, NewNote, PersonalStore } from '../../src/personal/ports.js';
 import type { JobInput, NoteAuthor, PersonalSource, RunResult } from '../../src/personal/types.js';
-import { addDays, dateIn, localOf, momentAt, weekdayOf } from '../../src/personal/zone-time.js';
+import { addDays, dateIn, localOf, momentAt, storedMoment, weekdayOf } from '../../src/personal/zone-time.js';
 
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
@@ -218,6 +218,7 @@ export function seedPersonal(context: SeedContext): void {
   const now = clock.now;
   const today = dateIn(now, zone);
   const on = (daysAgo: number, time: string): number => momentAt(addDays(today, -daysAgo), time, zone);
+  const due = (at: number): string => `Reminder for ${storedMoment(at, now, zone)}.`;
   const steps: Array<{ at: number; make: () => void }> = [];
   const step = (at: number, make: () => void): void => void steps.push({ at, make });
   const jobs: Record<string, string> = {};
@@ -580,7 +581,7 @@ export function seedPersonal(context: SeedContext): void {
     title: 'Take out the bins',
     result: 'told',
     why: 'You asked for it.',
-    message: message({ kind: 'reminder', title: 'Take out the bins', text: 'It is time.', jobId: jobs.bins! }),
+    message: message({ kind: 'reminder', title: 'Take out the bins', text: due(on(1, '19:00')), jobId: jobs.bins! }),
   }));
 
   // Yesterday.
@@ -691,7 +692,7 @@ export function seedPersonal(context: SeedContext): void {
     message: message({
       kind: 'reminder',
       title: 'Call the school',
-      text: 'You wanted to do this at 17:00.',
+      text: due(on(1, '17:00')),
       jobId: jobs.school!,
     }),
   }));
@@ -833,7 +834,12 @@ export function seedPersonal(context: SeedContext): void {
       title: 'Morning brief',
       text: 'Three things for today.',
       points: [
-        { text: 'The dentist is today. Bring the card.', actBy: now + 26 * MINUTE, jobId: jobs.dentist!, source: null },
+        {
+          text: `${localOf(now + 26 * MINUTE, zone).time} Dentist, bring the card`,
+          actBy: null,
+          jobId: jobs.dentist!,
+          source: null,
+        },
         {
           text: 'A new post says a 9B model now fits in 6 GB. That fits your talk.',
           actBy: null,
@@ -863,7 +869,12 @@ export function seedPersonal(context: SeedContext): void {
     title: 'Water the plants',
     result: 'told',
     why: 'It was time.',
-    message: message({ kind: 'reminder', title: 'Water the plants', text: 'It is time.', jobId: jobs.plants! }),
+    message: message({
+      kind: 'reminder',
+      title: 'Water the plants',
+      text: due(now - 160 * MINUTE),
+      jobId: jobs.plants!,
+    }),
   }));
   step(now - 158 * MINUTE, () => {
     store.patchJob(jobs.plants!, { state: 'ended', nextAt: null });

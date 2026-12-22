@@ -193,7 +193,7 @@ export function endOfDay(date: string, zone: string): number {
 
 /**
  * For the user: `today`, `yesterday`, `tomorrow`, `Friday` for the six days on each side, else {@link shortDay}. A text
- * that is read again on another day needs a date instead.
+ * that is kept is read again on another day: it takes {@link storedMoment}.
  */
 export function dayWords(at: number, now: number, zone: string): string {
   const date = dateIn(at, zone);
@@ -207,6 +207,12 @@ export function dayWords(at: number, now: number, zone: string): string {
 /** For the user: `today at 17:00`, `Friday at 08:00`, `Fri, Dec 25 at 08:00`. */
 export function momentWords(at: number, now: number, zone: string): string {
   return `${dayWords(at, now, zone)} at ${localOf(at, zone).time}`;
+}
+
+/** For the user, in a text that is kept: `Tue, Dec 22 at 23:55`, which stays true on each day. */
+export function storedMoment(at: number, now: number, zone: string): string {
+  const { date, time } = localOf(at, zone);
+  return `${shortDay(date, partsOf(dateIn(now, zone)).year)} at ${time}`;
 }
 
 /** `Tuesday 2026-12-22 14:20`. */

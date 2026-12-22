@@ -22,6 +22,11 @@
   min-width: 0;
 }
 
+/* The row scrolls when it is narrow, which would cut a ring around a tab. */
+.bar .tab:focus-visible {
+  --focus-outline-offset: 0px;
+}
+
 .actions {
   display: flex;
   min-width: 0;

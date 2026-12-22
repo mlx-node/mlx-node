@@ -23,8 +23,10 @@ export function aimOf(hit: ThreadHit): Aim {
 
 /** The mark of the place, as in Chat. */
 const FLASH_MS = 1_200;
-/** A message that the host has and the page does not show is on its way at most this long. */
+/** A message that the host has and the page does not show is on its way at most this long, once its part is open. */
 const WAIT_MS = 10_000;
+/** What the user does to stay where they are. */
+const STAYS = ['wheel', 'touchmove', 'input', 'keydown'] as const;
 
 const quoted = (value: string): string => `"${CSS.escape(value)}"`;
 
@@ -81,6 +83,8 @@ function show(
 
 export interface Aiming {
   goTo: (aim: Aim) => void;
+  /** The parts down to the place open now. */
+  isOnTheWay: boolean;
   /** The place that got the focus last. */
   shown: { current: HTMLElement | null };
 }
@@ -104,15 +108,23 @@ export function useAim({
   still: boolean;
   say: (sentence: string) => void;
 }): Aiming {
-  const [aim, setAim] = useState<{ aim: Aim; isAsked: boolean; since: number } | null>(null);
+  const [aim, setAim] = useState<{ aim: Aim; isAsked: boolean } | null>(null);
+  const wanted = useRef<Aim | null>(null);
   const shown = useRef<HTMLElement | null>(null);
-  const goTo = useCallback((next: Aim) => {
-    shown.current = null;
-    setAim({ aim: next, isAsked: false, since: Date.now() });
-  }, []);
+  const { openTo, stop, isGone, openError, isLoading } = earlier;
+  const goTo = useCallback(
+    (next: Aim) => {
+      shown.current = null;
+      // The parts down to the place before it are not wanted any more.
+      stop();
+      setAim({ aim: next, isAsked: false });
+    },
+    [stop],
+  );
 
   // After every render: the place may have come with it.
   useLayoutEffect(() => {
+    wanted.current = aim?.aim ?? null;
     if (aim === null || !isReady || root === null || column.current === null) return;
     const element = find(column.current, aim.aim, parts);
     if (element === null) return;
@@ -120,7 +132,6 @@ export function useAim({
     shown.current = show(root, element, { isStart: aim.aim.type === 'part', still });
   });
 
-  const { openTo, isGone, openError } = earlier;
   /** Ends this way only: the user may be on another one by now. */
   const end = useCallback(
     (of: Aim, words: string): void => {
@@ -136,7 +147,9 @@ export function useAim({
     if (sessionId !== null) openTo(sessionId);
     else if (aim.aim.type === 'message') {
       getMessage(aim.aim.id).then(
-        ({ message }) => openTo(message.at),
+        ({ message }) => {
+          if (wanted.current === aim.aim) openTo(message.at);
+        },
         (reason: unknown) =>
           end(aim.aim, personalProblem(reason) === 'gone' ? THREAD.search.messageGone : problemWords(reason)),
       );
@@ -149,12 +162,27 @@ export function useAim({
     if (openError !== null) end(of, problemWords(openError));
     else if (of.type !== 'message') {
       if (isGone) end(of, THREAD.search.gone);
-    } else {
-      const wait = Math.max(0, aim.since + WAIT_MS - Date.now());
-      const timer = setTimeout(() => end(of, THREAD.search.messageGone), wait);
+    } else if (!isLoading) {
+      const timer = setTimeout(() => end(of, THREAD.search.messageGone), WAIT_MS);
       return () => clearTimeout(timer);
     }
-  }, [aim, isGone, openError, end]);
+  }, [aim, isGone, openError, isLoading, end]);
 
-  return { goTo, shown };
+  // Many parts take a while. Who scrolls, writes or presses Escape meanwhile does not want to be moved any more.
+  const isOnTheWay = aim?.isAsked === true;
+  useEffect(() => {
+    if (!isOnTheWay) return;
+    const leave = (event: Event): void => {
+      if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
+      setAim(null);
+      stop();
+    };
+    // Not in the capture phase: drawn before a field has its new letter, the page would take the letter away.
+    for (const type of STAYS) window.addEventListener(type, leave, { passive: true });
+    return () => {
+      for (const type of STAYS) window.removeEventListener(type, leave);
+    };
+  }, [isOnTheWay, stop]);
+
+  return { goTo, isOnTheWay, shown };
 }

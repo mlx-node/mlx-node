@@ -246,7 +246,7 @@ export function isPersonalTool(name: string): name is PersonalToolName {
 const LEFT_OUT = ['none', 'null', 'n/a', 'undefined', '-'];
 
 /** A `<day word>` copied from the instructions. */
-function isPlaceholder(value: string): boolean {
+export function isPlaceholder(value: string): boolean {
   return value.startsWith('<') && value.endsWith('>') && value.indexOf('>') === value.length - 1;
 }
 

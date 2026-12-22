@@ -146,7 +146,7 @@ struct PersonalThreadView: View {
         } else {
           EndScroll(
             rows: lines.last?.id.hashValue ?? 0, isRunning: thread.live?.state.turn != nil,
-            isGrowing: lines.last?.isLive ?? false, growsUp: isGrowing, atEnd: { isAtEnd = $0 }
+            isGrowing: lines.last?.isLive ?? false, growsUp: isGrowing, atEnd: { isAtEnd = $0 }, toEnd: store.sends
           ) {
             content(lines)
           }

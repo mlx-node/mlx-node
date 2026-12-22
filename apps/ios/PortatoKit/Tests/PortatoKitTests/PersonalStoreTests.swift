@@ -370,6 +370,23 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(outbox.waiting(for: Self.host).isEmpty)
   }
 
+  /// The card names the moment by the clock of the computer, so without a link it is that moment too.
+  @Test(arguments: [("Asia/Tokyo", 5.56), ("Pacific/Kiritimati", 2.0)])
+  func thisEveningIsThatOfTheComputer(zone: String, hours: Double) async throws {
+    // It is 13:26 in Tokyo and 18:26 on Kiritimati.
+    let list: JSON = ["messages": [message("m", 1)]]
+    let host = PersonalHost { _, _ in .success(list) }, store = store(host)
+    store.take(state([:], ["zone": .string(zone)]))
+    store.reload(.messages)
+    await rest()
+    #expect(store.times(at: clock.now).isEveningOver == (hours == 2))
+    host.failure.withLock { $0 = .disconnected }
+    #expect(try await store.answer("m", .later(.evening)) == .waits)
+    let until = try #require(store.message("m")?.laterUntil)
+    #expect(abs(until.timeIntervalSince(clock.now) - hours * 3600) < 60)
+    #expect(outbox.waiting(for: Self.host).first?.answer == .later(.at(until)))
+  }
+
   /// The link stays up, so no new one sends the answer.
   @Test func anAnswerThatTookTooLongGoesWithTheNextState() async throws {
     let host = PersonalHost { _, _ in .failure(.unknownOutcome) }, store = store(host)
@@ -478,6 +495,11 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(host.body(of: "POST prompt") == sent)
     try await store.send(again: "From the desktop")
     #expect(host.body(of: "POST prompt") == ["text": "From the desktop"])
+    // The page goes to the end with each one, also when it did not go.
+    #expect(store.sends == 4)
+    host.failure.withLock { $0 = .disconnected }
+    await #expect(throws: RemoteError.self) { try await store.send("Hello?", pasted: []) }
+    #expect(store.sends == 5)
   }
 
   /// "Nothing was set" stays away once the person did it here, and comes for the next message.
@@ -877,6 +899,28 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     page.cancel()
   }
 
+  /// The pause holds the routines and the monitors. Their next time in the list passes meanwhile.
+  @Test func whatThePauseHoldsIsNotDue() throws {
+    func job(_ kind: String, _ state: String = "on") throws -> PersonalJob {
+      try #require(
+        PersonalJob([
+          "id": "j", "kind": .string(kind), "state": .string(state), "title": "T",
+          "nextAt": (clock.now - 600).milliseconds, "plan": ["type": "every", "minutes": 60],
+        ]))
+    }
+    let store = store(PersonalHost()), until = clock.now + 3600
+    let kinds = ["routine", "monitor", "reminder", "task"]
+    func lines() throws -> [String?] { try kinds.map { store.next(try job($0), at: clock.now) } }
+    store.take(state())
+    #expect(try lines() == ["Due now", "Due now", "Due now", "Due now"])
+    store.take(state([:], ["isPaused": true]))
+    #expect(try lines() == ["Paused", "Paused", "Due now", "Due now"])
+    #expect(store.next(try job("routine", "ended"), at: clock.now) == nil)
+    store.take(state([:], ["isPaused": true, "pausedUntil": until.milliseconds]))
+    let line = "Paused until \(store.times(at: clock.now).planned(until))"
+    #expect(try lines() == [line, line, "Due now", "Due now"])
+  }
+
   /// A look that found nothing moves no number of the state.
   @Test func aMonitorThatLookedIsReadAgain() async {
     let next = Mutex(clock.now + 60)
@@ -918,14 +962,32 @@ private func note(_ id: String, _ text: String = "") -> JSON {
     #expect(try await store(host).open(run: "r_1").output == nil)
   }
 
+  /// The form goes to the computer by itself, without a message that a model has to answer.
+  @Test func aNewReminderFromTheForm() async throws {
+    let host = PersonalHost { _, _ in .success(["job": Self.job("on", ["kind": "reminder"])]) }, store = store(host)
+    store.take(state())
+    var edit = PlanEdit(reminder: "", now: clock.now)
+    #expect(edit.gap != nil)
+    edit.title = " Buy bread "
+    #expect(edit.gap == nil)
+    try await store.add(JobInput(reminder: edit.cleanTitle, plan: edit.plan))
+    let body = host.body(of: "POST jobs")
+    #expect(host.routes == ["POST jobs"] && body?.kind == "reminder" && body?.title == "Buy bread")
+    #expect(body?.plan.at == edit.at.milliseconds)
+  }
+
   @Test func whatWasTypedInTheEditorStays() async throws {
     let store = store(PersonalHost()), version = clock.now
-    var edit = PlanEdit(reminder: "Bins")
+    var edit = PlanEdit(reminder: "Bins", now: clock.now)
     edit.title = "Paper bins"
     store.keep(edit, of: "j_1", version: version)
     #expect(store.keptEdit(of: "j_1", version: version) == edit && store.keptEdit(of: "j_2", version: version) == nil)
     // The job is another one now.
     #expect(store.keptEdit(of: "j_1", version: version + 1) == nil)
+    // The computer takes no time that passed while the form was away.
+    clock.now += 2 * 3600
+    let kept = try #require(store.keptEdit(of: "j_1", version: version))
+    #expect(kept.title == "Paper bins" && kept.at > clock.now && kept.at <= clock.now + 3600)
     store.keep(nil, of: "j_1", version: version)
     #expect(store.keptEdit(of: "j_1", version: version) == nil)
   }

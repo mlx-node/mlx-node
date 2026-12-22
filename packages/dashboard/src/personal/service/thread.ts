@@ -5,6 +5,7 @@
 
 import { ApiError } from '../../api/errors.js';
 import { typedWords } from '../../chat/typed-words.js';
+import type { TurnOutcome } from '../../chat/types.js';
 import { capChars } from '../../chat/web/normalize.js';
 import { repeatsNote } from '../evidence.js';
 import { noteAfter } from '../handover.js';
@@ -31,12 +32,18 @@ const CHANGES_MAX = 1_000;
 const LATER_MAX = 10_000;
 const FILES_KEY = 'thread.files';
 const GOT_KEY = 'thread.got';
+/** The sessions that hold text of somebody else, the newest last. */
+const READ_KEY = 'thread.read';
+const READ_MAX = 1_000;
 /** The last session that ended without a note of the user in it. */
 const NO_NOTES_KEY = 'thread.no-notes';
 /** The session that began with words of a part that the user deleted since. */
 const PART_GONE_KEY = 'thread.part-gone';
 const FILES_MAX = 10;
 const NOT_SET_CHARS = 2_000;
+
+/** The user or the app stopped the answer: that nothing was set is no news. */
+const STOPS: ReadonlySet<TurnOutcome> = new Set<TurnOutcome>(['cancelled', 'interrupted']);
 
 type Why = ThreadPart['why'];
 
@@ -122,6 +129,40 @@ export class ThreadDesk {
     const isAway = this.core.notesStay();
     for (const note of ids) talk.got.set(note, { change, isAway: isAway && (talk.got.get(note)?.isAway ?? true) });
     store.setMeta(GOT_KEY, JSON.stringify([talk.sessionId, [...talk.got]]));
+  }
+
+  /**
+   * The session holds text of somebody else: a page, a file, a pasted part, or words of the app that quote one. It stays
+   * before the model, so this is true until the session ends, also after a restart. The next session begins with the
+   * last answers of this one, which can quote it, so it is true there too, and not in the one after that.
+   */
+  hasRead(sessionId: string): boolean {
+    if (this.didRead(sessionId)) return true;
+    const store = this.core.store();
+    const before = store.sessions(1, sessionId)[0];
+    if (before === undefined) return false;
+    const note = noteAfter(store, before, this.core.now());
+    return this.didRead(before.sessionId) || (note !== null && this.didRead(note.sessionId));
+  }
+
+  /** Such a text came in this session itself. */
+  didRead(sessionId: string): boolean {
+    return this.readSessions().includes(sessionId) || this.core.deps.thread.hasRead(sessionId);
+  }
+
+  markRead(sessionId: string): void {
+    const read = this.readSessions();
+    if (read.includes(sessionId)) return;
+    this.core.store().setMeta(READ_KEY, JSON.stringify([...read, sessionId].slice(-READ_MAX)));
+  }
+
+  /** What the host saw in the session is known after it has gone too: an earlier talk can be found years later. */
+  private keepRead(sessionId: string): void {
+    if (this.core.deps.thread.hasRead(sessionId)) this.markRead(sessionId);
+  }
+
+  private readSessions(): string[] {
+    return JSON.parse(this.core.store().meta(READ_KEY) ?? '[]') as string[];
   }
 
   /** A tool of the thread made or changed a record. */
@@ -390,6 +431,7 @@ export class ThreadDesk {
       about: subject === null ? null : subjectWords(subject),
     });
     this.keepFiles(conversationId, prompt);
+    this.keepRead(conversationId);
     if (subject?.type === 'message') this.onReply(subject, typed, prompt, at);
     this.core.moved();
   }
@@ -400,10 +442,11 @@ export class ThreadDesk {
     this.endedAt = this.core.now();
     const store = this.core.store();
     store.touchSession(conversationId, at);
+    this.keepRead(conversationId);
     if (text.trim() !== '') store.addSaid({ sessionId: conversationId, who: 'agent', at, text, about: null });
     const { asked, made } = talk;
     talk.asked = null;
-    if (outcome === 'completed' && !made && asked !== null && asksForRecord(asked)) {
+    if (!STOPS.has(outcome) && !made && asked !== null && asksForRecord(asked)) {
       this.notSet = { sessionId: conversationId, text: capChars(asked, NOT_SET_CHARS), at };
     }
     this.core.moved();

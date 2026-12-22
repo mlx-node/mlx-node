@@ -80,6 +80,22 @@ struct PersonalWordsTests {
     #expect(away.next(try job("routine", week, nextAt: away.now - 30)) == "Due now")
   }
 
+  @Test func untilWhenSomethingCounts() throws {
+    let here = try times("Europe/Ljubljana")
+    #expect(here.by(try Self.date("2026-12-22T17:00:00-05:00")) == "By 17:00")
+    #expect(here.by(try Self.date("2026-12-23T10:00:00-05:00")) == "By tomorrow 10:00")
+  }
+
+  /// The computer takes 19:00 for the evening before 18:00 on its clock, and two hours from then on.
+  @Test func theEveningIsThatOfTheComputer() throws {
+    #expect(try !times(nil, now: "2026-12-22T17:59:59-05:00").isEveningOver)
+    #expect(try times(nil, now: "2026-12-22T18:00:00-05:00").isEveningOver)
+    // Noon here is 18:00 there, and 18:00 here is midnight there.
+    #expect(try times("Europe/Ljubljana").isEveningOver)
+    #expect(try !times("Europe/Ljubljana", now: "2026-12-22T11:59:00-05:00").isEveningOver)
+    #expect(try !times("Europe/Ljubljana", now: "2026-12-22T18:00:00-05:00").isEveningOver)
+  }
+
   // MARK: Sentences
 
   @Test(arguments: [

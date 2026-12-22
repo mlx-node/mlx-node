@@ -186,8 +186,9 @@ interface NewNote<Quote = string | null> {
 
 /**
  * Whether the user's typed words carry a note that the agent wants to save. `typed`: what the user typed in this
- * session, oldest first, the message of this turn last. `hasRead`: the agent has read a page, a file or a pasted text
- * in this answer, and its words may be in the note. Null: not the user's words.
+ * session, oldest first, the message of this turn last. `hasRead`: the session has text of a page, a file or a pasted
+ * part, and its words may be in the note: then a note with a word that the user did not type is kept as their own
+ * sentence. Null: not the user's words.
  */
 export function noteEvidence(note: NewNote, typed: readonly string[], hasRead = false): Evidence | null {
   const sources = wordsBehind(note.quote, typed);
@@ -198,8 +199,15 @@ export function noteEvidence(note: NewNote, typed: readonly string[], hasRead = 
   if (noteDoubt(note, typed) !== null) return null;
   const found = note.quote === null ? null : findWords(best, note.quote);
   if (note.kind === 'rule') return asRule(ownSentence(best, found, note.text));
-  if (hasRead && !isMostlyFrom(note.text, withoutAddresses(all))) {
-    return asksToRemember(best) ? asRule(ownSentence(best, found, note.text)) : null;
+  const typedWords = withoutAddresses(all);
+  if (hasRead && sharedWords(note.text, typedWords) < realWords(note.text).size) {
+    const last = typed.at(-1) ?? '';
+    // "I sit at the window when I fly", and after a question of the agent "yes, save that".
+    const isAsked = asksToRemember(best) || (isShort(last) && saysYes(last));
+    const own = ownSentence(best, found, note.text);
+    // "I'm 42" for "The user is 42 years old".
+    const isTheirs = isAsked || isMostlyFrom(note.text, typedWords) || isMostlyFrom(own, note.text);
+    return isTheirs ? asRule(own) : null;
   }
   const quotes = [ownSentence(best, found, note.text), best];
   if (found !== null) quotes.unshift(best.slice(found.start, found.end));
@@ -251,7 +259,7 @@ function bestOf(sources: readonly string[], text: string): string {
 }
 
 /** At least half of the real words of `text` are in `words`. */
-function isMostlyFrom(text: string, words: string): boolean {
+export function isMostlyFrom(text: string, words: string): boolean {
   return sharedWords(text, words) * 2 >= realWords(text).size;
 }
 
@@ -289,14 +297,15 @@ function doubtOf(sentence: string, note: NewNote): Doubt | null {
 
 const YES = new Set(
   (
-    'yes yep yeah ja jep jo klar genau stimmt oui ouais si sí claro sim certo exactly correct right save keep sure course ' +
+    'yes yep yeah ja jep jo klar genau stimmt oui ouais si sí sì claro sim certo exactly correct right save keep sure course ' +
     'indeed absolutely definitely natürlich sicher absolut jawohl freilich absolument sûr exact exactement évidemment ' +
     'supuesto exacto cierto certamente esatto natuurlijk tuurlijk zeker inderdaad klopt'
   ).split(' '),
 );
 const YES_CJK = /^(?:是|对|對|嗯|好|当然|當然|没错|沒錯|はい|うん|そう|もちろん|네|응|예|맞|그럼|당연)/u;
 
-function saysYes(text: string): boolean {
+/** The user agrees, or asks to remember it. */
+export function saysYes(text: string): boolean {
   if (/[?？]\s*$/.test(text)) return asksToRemember(text);
   const words = wordsOf(text).map((word) => word.text);
   const yes = words.findIndex((word) => YES.has(word));
@@ -320,7 +329,8 @@ export function typedNow(typed: readonly string[]): string[] {
   return isShort(last) ? [typed.at(-2) ?? '', last] : [last];
 }
 
-function isShort(message: string): boolean {
+/** Too short to say all by itself. */
+export function isShort(message: string): boolean {
   return wordCount(wordsOf(message)) < SHORT_MESSAGE;
 }
 

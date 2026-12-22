@@ -1146,7 +1146,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       await Promise.all([
         downloads.shutdown(),
         codingAgents.close(),
-        closePersonal(personal).then(() => chat.close()),
+        chat.close(closePersonal(personal)),
         systemone.close(),
         images.close(),
         userSkills.dispose(),

@@ -98,8 +98,6 @@ export const MEMORY = {
   added: 'Added',
   addedTo: (label: string) => `Added to ${label}`,
 
-  pill: { add: 'Memory updated', edit: 'Memory updated', forget: 'Note deleted' },
-  pillOpen: (text: string) => `Open in Memory: ${text}`,
   undo: 'Undo',
   undoOf: (text: string) => `Undo: ${text}`,
   undone: 'Undone',

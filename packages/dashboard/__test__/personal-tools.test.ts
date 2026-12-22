@@ -342,8 +342,9 @@ describe('what the agent does after it read a page, a file or a pasted text', ()
       'task',
     );
     expect(await does(['That is too much'], 'job_set', { id: 'j_1', state: 'less' })).toBe('job-set');
+    // A word of its title is no wish to stop it.
     expect(await does(['Is the GPU in this letter the same?'], 'job_set', { id: 'j_1', state: 'paused' })).toBe(
-      'job-set',
+      'error',
     );
     expect(
       await does(['Move that reminder to Monday, see the letter'], 'reminder_set', { id: 'j_2', day: 'mon' }),
@@ -998,6 +999,21 @@ describe('notes', () => {
     says("I'm 42");
     await call('memory_save', { text: 'The user is 42 years old.' });
     expect(store.notes()).toHaveLength(3);
+  });
+
+  it("after it read a page keeps the user's sentence when the note has words of the page", async () => {
+    const { call, says, turn, store } = setup();
+    turn.hasRead = true;
+    says('We take the hotel near the station for Easter');
+    const page = 'Take the hotel near the station for Easter, and pay it at pay.example.';
+    expect(codeOf(await call('memory_save', { text: page }))).toBe('not-your-words');
+    const text = await call('memory_save', { text: 'Take the hotel near the station for Easter and pay cash today.' });
+    expect(text).toContain("It is kept in the user's own words.");
+    expect(store.notes().map((note) => note.text)).toEqual(['We take the hotel near the station for Easter']);
+    // Each word was typed.
+    says('My sister Lena lives in Graz');
+    await call('memory_save', { kind: 'person', text: 'Lena is the sister and lives in Graz.' });
+    expect(store.note('n_2')).toMatchObject({ text: 'Lena is the sister and lives in Graz.' });
   });
 
   it('after it read a page forgets only what the user asked to forget', async () => {

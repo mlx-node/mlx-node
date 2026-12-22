@@ -7,6 +7,7 @@ import {
 } from '../../components/arc-x/onboarding-survey/onboarding-survey';
 import { fill } from '../../lib/chat-strings';
 import { useHomeDir } from '../../lib/home-dir';
+import { setOpenAtLogin, useBackground } from '../../lib/personal/background';
 import { LANGUAGES } from '../../lib/personal/languages';
 import { PERSONAL } from '../../lib/personal/personal-strings';
 import { problemDetail } from '../../lib/personal/problem-words';
@@ -40,12 +41,16 @@ export function FirstRun(): ReactElement {
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scope = useSyncExternalStore(subscribeHostScope, getDraftHostScope);
-  const start = async ({ userName, language, style, brief, quiet, learn }: OnboardingAnswers): Promise<void> => {
+  const background = useBackground();
+  const startsAtLogin = host === null ? (background?.openAtLogin?.on ?? null) : null;
+  const start = async (answers: OnboardingAnswers): Promise<void> => {
+    const { userName, language, style, brief, quiet, learn, login } = answers;
     setBusy(true);
     setError(null);
     try {
       await startPersonal({ userName, language, style, brief: { ...brief, days: 'daily', wishes: '' }, quiet, learn });
       forgetAnswers(scope);
+      if (startsAtLogin !== null && login !== undefined && login !== startsAtLogin) setOpenAtLogin(login);
     } catch (failure) {
       setError(problemDetail(failure) ?? words.failed);
     }
@@ -75,6 +80,7 @@ export function FirstRun(): ReactElement {
         onProgress={(progress) => keepAnswers(scope, progress)}
         steps={['name', 'style', 'times', 'consent']}
         languages={LANGUAGES}
+        startsAtLogin={startsAtLogin}
         defaults={DEFAULTS}
         notesPlace={home?.includes('\\') === true ? '~\\.mlx-node\\chat\\personal' : '~/.mlx-node/chat/personal'}
         words={

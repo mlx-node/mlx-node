@@ -15,11 +15,7 @@ import { accessibleName, allByRole, byLabel, byRole, press, waitFor } from './re
 afterEach(unmountAll);
 
 const value = { quiet: { on: true, from: '22:00', to: '07:10' }, perDay: 8, showWords: false };
-const base: NotificationPreferencesProps = {
-  value,
-  onChange: () => {},
-  preview: { app: 'Portato', mark: null, title: 'Ada', text: 'The price went down.', fixed: 'Something changed' },
-};
+const base: NotificationPreferencesProps = { value, onChange: () => {} };
 const rows = (over: Partial<NotificationPreferencesProps> = {}) =>
   createElement(NotificationPreferences, { ...base, ...over });
 const spoken = (view: HTMLElement): string | null => view.querySelector('[role="status"]')!.textContent;
@@ -59,23 +55,14 @@ describe('NotificationPreferences', () => {
     await flush();
   });
 
-  it('previews the fixed words, or the message when that is on', async () => {
+  it('has a switch for the words only when the page has them', async () => {
     const onChange = vi.fn();
     const view = mount(rows({ onChange }));
-    expect(view.textContent).toContain('Something changed');
-    expect(view.textContent).not.toContain('The price went down.');
     await press(toggle(view, 'Show the message in a notification'));
     expect(onChange).toHaveBeenLastCalledWith({ showWords: true });
-    rerender(rows({ onChange, value: { ...value, showWords: true } }));
-    await waitFor(() => !view.textContent!.includes('Something changed'));
-    expect(view.textContent).toContain('The price went down.');
-  });
-
-  it('has no row for the words when the page has none', () => {
     const { quiet, perDay } = value;
-    const view = mount(rows({ value: { quiet, perDay } }));
+    rerender(rows({ value: { quiet, perDay } }));
     expect(allByRole(view, 'switch').length).toBe(1);
-    expect(view.textContent).not.toContain('Something changed');
   });
 
   it('says that a change is saved, and is quiet on load', async () => {

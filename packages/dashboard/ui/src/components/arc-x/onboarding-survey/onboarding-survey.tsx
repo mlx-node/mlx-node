@@ -56,6 +56,8 @@ export interface OnboardingAnswers {
   /** 24-hour `HH:MM` in the user's zone. */
   brief: { on: boolean; time: string };
   quiet: { on: boolean; from: string; to: string };
+  /** The app starts at login. Left out: nobody chose, so it stays as it is. */
+  login?: boolean;
   learn: boolean;
 }
 
@@ -102,6 +104,8 @@ export interface OnboardingSurveyWords {
     quietNote: string;
     from: string;
     to: string;
+    login: string;
+    loginNote: string;
   };
   consent: {
     title: string;
@@ -165,6 +169,8 @@ export const ONBOARDING_SURVEY_WORDS: OnboardingSurveyWords = {
     quietNote: 'Notifications wait. Reminders still come at their time.',
     from: 'From',
     to: 'to',
+    login: 'Start Portato at login',
+    loginNote: 'I work only while Portato runs. With this it is back after a restart.',
   },
   consent: {
     title: 'May I keep notes from what you type?',
@@ -187,6 +193,8 @@ export interface OnboardingSurveyProps {
   steps?: readonly OnboardingStep[];
   /** Adds the language of messages to the first question. */
   languages?: ReadonlyArray<{ value: string; label: string }>;
+  /** Asks beside the times for the start at login, and says how it is now. Null: it cannot be set from here. */
+  startsAtLogin?: boolean | null;
   /** The answers are on their way. */
   busy?: boolean;
   /** A full sentence when the answers did not arrive. */
@@ -387,6 +395,7 @@ export function OnboardingSurvey({
   notesPlace,
   steps = ONBOARDING_STEPS,
   languages,
+  startsAtLogin = null,
   busy = false,
   error = null,
   start = null,
@@ -462,7 +471,7 @@ export function OnboardingSurvey({
           : step === 'style'
             ? { ...answers, style: defaults.style }
             : step === 'times'
-              ? { ...answers, brief: defaults.brief, quiet: defaults.quiet }
+              ? { ...answers, brief: defaults.brief, quiet: defaults.quiet, login: defaults.login }
               : { ...answers, learn: false };
     setAnswers(kept);
     if (last) finish(kept);
@@ -615,6 +624,14 @@ export function OnboardingSurvey({
               onChange={(to) => patch({ quiet: { ...answers.quiet, to } })}
             />
           </SwitchRow>
+          {startsAtLogin === null ? null : (
+            <SwitchRow
+              title={words.times.login}
+              note={words.times.loginNote}
+              isOn={answers.login ?? startsAtLogin}
+              onChange={(login) => patch({ login })}
+            />
+          )}
         </div>
       </>
     ),

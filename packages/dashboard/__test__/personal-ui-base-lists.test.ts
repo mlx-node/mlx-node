@@ -360,7 +360,7 @@ describe('the looks of a monitor', () => {
 });
 
 describe('today', () => {
-  it('is read at most once in 5 seconds, and the last move is not lost', async () => {
+  it('is read at most once a second, and the last move is not lost', async () => {
     const today = { brief: null, needs: [], comingUp: [], watching: { count: 0, checkedAt: null, changedAt: null } };
     serve({ '/personal/state': { state: personalState() }, '/personal/today': today });
     function Today(): ReactElement {

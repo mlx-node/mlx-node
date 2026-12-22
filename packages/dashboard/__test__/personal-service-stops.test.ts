@@ -79,11 +79,13 @@ describe('switches in the middle of a stop', () => {
     await expect(test.service.reset('all')).rejects.toMatchObject({
       message: 'Some files of Personal could not be deleted. Try again.',
     });
-    expect(test.service.state()).toMatchObject({ on: false, isSetUp: false });
+    // The page and the settings show the button only to who has set Personal up.
+    expect(test.service.state()).toMatchObject({ on: false, isSetUp: true });
     expect(test.service.notes({}).total).toBe(0);
     test.thread.wipe = wipe;
     await test.service.reset('all');
     expect(test.thread.sessions.size).toBe(0);
+    expect(test.service.state()).toMatchObject({ on: false, isSetUp: false });
   });
 
   it('goes on with the stop when the agent does not end well', async () => {

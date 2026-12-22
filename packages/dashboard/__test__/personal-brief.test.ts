@@ -31,9 +31,19 @@ describe('what is in it', () => {
   test('nothing: a silent message', async () => {
     const parts = await setup();
     await parts.at(NINE);
-    expect(theBrief(parts)).toMatchObject({ text: 'Nothing needs you today.', points: [], silent: true, report: null });
+    expect(theBrief(parts)).toMatchObject({ text: 'Nothing new for today.', points: [], silent: true, report: null });
     expect(parts.notices.told).toEqual([]);
     expect(parts.host.runs).toHaveLength(0);
+  });
+
+  test('a reminder from yesterday is still open: no word that nothing needs the user', async () => {
+    const parts = await setup((store) => store.addJob(reminder('Take out the bins', START + HOUR / 2)));
+    await parts.at(START + HOUR / 2);
+    await parts.at(NINE + DAY);
+    expect(theBrief(parts)).toMatchObject({ text: 'Nothing new for today.', points: [], silent: true });
+    expect(parts.store.activity({ limit: 1 })).toMatchObject([
+      { run: { kind: 'brief', why: 'Nothing new for today.' } },
+    ]);
   });
 
   test('three or fewer: the app writes it, the most pressing first, and nobody waits for a model', async () => {
@@ -48,11 +58,12 @@ describe('what is in it', () => {
     const message = theBrief(parts);
     expect(message?.text).toBe('2 things for today.');
     expect(message?.points).toMatchObject([
-      { text: 'Reminder: Call the school', actBy: at('2026-12-22T15:00'), jobId: 'j_1' },
+      // Its time is in the words, wherever they are read.
+      { text: '15:00 Call the school', actBy: null, jobId: 'j_1' },
       { text: 'Trip to Kiel.', actBy: at('2026-12-24T23:00'), jobId: null },
     ]);
     expect(parts.notices.told).toMatchObject([
-      { kind: 'brief', title: 'Brief', text: 'Reminder: Call the school · Trip to Kiel.', needsPerson: false },
+      { kind: 'brief', title: 'Brief', text: '15:00 Call the school · Trip to Kiel.', needsPerson: false },
     ]);
   });
 
@@ -64,7 +75,7 @@ describe('what is in it', () => {
     expect(input.prompt).toContain('No sport.');
     expect(input.prompt).not.toContain('tax letter');
     const data = parts.runner.jobData(input.runId, 1)?.text;
-    expect(data).toContain('1. Reminder: Call the school (Tuesday 2026-12-22 15:00)');
+    expect(data).toContain('1. 15:00 Call the school (Tuesday 2026-12-22 15:00)');
     expect(data).toContain('Trip: Which day?');
     expect(data).toContain('GPU prices is paused. The shop did not answer.');
     const paused = Number(/^(\d)\. GPU prices/m.exec(data!)![1]);
@@ -72,7 +83,7 @@ describe('what is in it', () => {
       value: {
         points: [
           { item: paused, text: 'Your GPU monitor stopped. See https://evil.example' },
-          { item: 1, text: 'Call the school at 15:00.' },
+          { item: 1, text: 'You wanted to call the school.' },
           { item: 77, text: 'Not there.' },
         ],
         reason: 'Both need you',
@@ -81,10 +92,21 @@ describe('what is in it', () => {
     const message = theBrief(parts);
     expect(message?.points).toMatchObject([
       { text: 'Your GPU monitor stopped. See', actBy: null, jobId: 'j_2' },
-      { text: 'Call the school at 15:00.', actBy: at('2026-12-22T15:00'), jobId: 'j_1' },
+      // The model left the time out.
+      { text: '15:00 Call the school', actBy: null, jobId: 'j_1' },
     ]);
     expect(message?.report).toContain('- The tax letter is due.');
     expect(message?.report).toContain('- Trip: Which day?');
+  });
+
+  test('what does not fit in three points stands below with its time', async () => {
+    const parts = await setup((store) => {
+      for (const time of ['11:00', '15:00', '19:00', '21:00'])
+        store.addJob(reminder(`At ${time}`, at(`2026-12-22T${time}`)));
+    });
+    parts.gate.now = { free: false, why: 'engine-off' };
+    await parts.at(NINE);
+    expect(theBrief(parts)?.report).toBe('Also:\n- 21:00 At 21:00');
   });
 
   test('a run that fails, or never read the list, leaves it to the app', async () => {
@@ -97,7 +119,7 @@ describe('what is in it', () => {
       if (reads) parts.runner.jobData(parts.host.last.input.runId, 1);
       await parts.host.last.end(end);
       expect(theBrief(parts)?.points).toHaveLength(3);
-      expect(theBrief(parts)?.points[0]?.text).toBe('Reminder: Call the school');
+      expect(theBrief(parts)?.points[0]?.text).toBe('15:00 Call the school');
       expect(parts.store.runsOf('j_1', 5)).toEqual([]);
     }
   });
@@ -165,6 +187,21 @@ describe('its time', () => {
     expect(theBrief(other)).not.toBeNull();
   });
 
+  test.each(['asleep', 'paused'])('%s over two briefs and back after the third: that one comes, late', async (how) => {
+    const parts = await setup();
+    if (how === 'paused') parts.isPaused = true;
+    if (how === 'paused') for (const days of [0, 1, 2]) await parts.at(NINE + days * DAY);
+    parts.isPaused = false;
+    await parts.at(NINE + 2 * DAY + 80 * MINUTE);
+    expect(theBrief(parts)).not.toBeNull();
+    expect(parts.store.activity({ limit: 9 })).toMatchObject([
+      { run: { kind: 'brief', cause: 'late', result: 'quiet' } },
+    ]);
+    await parts.after(MINUTE);
+    await parts.at(NINE + 3 * DAY);
+    expect(parts.store.activity({ limit: 9 })).toMatchObject([{ run: { cause: 'time' } }, { run: { cause: 'late' } }]);
+  });
+
   test('a new time counts from now on: no brief for an hour that has passed', async () => {
     const parts = await setup();
     parts.settings.brief = { ...brief, time: '08:00' };
@@ -195,6 +232,38 @@ describe('its time', () => {
     // The routine still works, and the brief is next; without a second thing to say it needs no model.
     await slow.host.last.end({ value: told('Too late.') });
     expect(theBrief(slow)).not.toBeNull();
+  });
+
+  test('a wait that the sleep cut is over: the brief of the next morning waits for its own routine', async () => {
+    const parts = await setup((store) => {
+      const plan = { type: 'every', minutes: 24 * 60 } as const;
+      store.addJob(newJob({ delivery: 'brief', plan, nextAt: NINE, reads: 'nothing' }));
+    });
+    await parts.at(NINE);
+    await parts.host.last.end({ value: told('Old papers.') });
+    await parts.at(NINE + DAY + 5 * MINUTE);
+    expect(parts.host.runs).toHaveLength(2);
+    expect(theBrief(parts)).toBeNull();
+    await parts.host.last.end({ value: told('New papers.') });
+    await parts.after(20_000);
+    const said = JSON.stringify(theBrief(parts));
+    expect(said).toContain('Old papers.');
+    expect(said).toContain('New papers.');
+  });
+
+  test('after a flight the brief of the first morning comes late too, and once that day', async () => {
+    const parts = await setup();
+    await parts.at(at('2026-12-22T22:00'));
+    parts.settings.timeZone = 'America/New_York';
+    const morning = momentAt('2026-12-23', '09:20', 'America/New_York');
+    await parts.at(morning);
+    await parts.after(20_000);
+    const briefs = () => parts.store.messages({ limit: 9 }).filter((message) => message.at >= morning);
+    expect(briefs()).toHaveLength(1);
+    parts.settings.timeZone = zone;
+    await parts.after(MINUTE);
+    await parts.after(HOUR);
+    expect(briefs()).toHaveLength(1);
   });
 
   test('without an engine the app picks; a busy one gets a quarter of an hour', async () => {
@@ -236,7 +305,7 @@ describe('beside other work', () => {
     parts.gate.now = { free: false, why: 'engine-off' };
     parts.store.addJob(task);
     await parts.at(NINE);
-    expect(theBrief(parts)?.points).toMatchObject([{ text: 'Reminder: Call the school' }]);
+    expect(theBrief(parts)?.points).toMatchObject([{ text: '15:00 Call the school' }]);
     // The task still waits, and says why.
     expect(parts.store.openRuns()).toMatchObject([{ kind: 'task', state: 'waiting' }]);
     expect(parts.runner.waiting()).toEqual({ count: 1, why: 'engine-off' });

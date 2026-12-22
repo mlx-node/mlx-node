@@ -128,6 +128,27 @@ describe('the value of a run', () => {
     expect(sources('https://news.example/a?b=1')).toEqual([{ title: 'Evil news', url: 'https://news.example/a?b=1' }]);
   });
 
+  test('what small models write for "nothing here" is nothing, and one address is a list of one', () => {
+    const blank = { message: 'It is back.', report: null, question: '', act_by: null, sources: null, stop: null };
+    expect(readRunOutput({ result: 'tell', ...blank }, context)).toEqual({
+      result: 'tell',
+      message: 'It is back.',
+      report: null,
+      question: null,
+      actBy: null,
+      sources: [],
+      stop: false,
+      reason: '',
+    });
+    const sources = (text: string): unknown =>
+      readRunOutput(value({ sources: text }), context)?.sources.map((source) => source.url);
+    expect(sources('https://shop.example/5090')).toEqual(['https://shop.example/5090']);
+    expect(sources('https://shop.example/5090, https://news.example/a?b=1\nhttps://evil.example')).toEqual([
+      'https://shop.example/5090',
+      'https://news.example/a?b=1',
+    ]);
+  });
+
   test('a value that is not the form, or tells nothing, is none', () => {
     for (const bad of [
       null,
@@ -156,14 +177,16 @@ describe('the value of a run', () => {
   });
 
   test('lengths hold, and a stop is only a true one', () => {
-    const output = readRunOutput(
-      value({ message: 'word '.repeat(500), report: 'x '.repeat(20_000), stop: 'true' }),
-      context,
-    )!;
+    const output = readRunOutput(value({ message: 'word '.repeat(500), report: 'x '.repeat(20_000) }), context)!;
     expect(output.message.length).toBeLessThanOrEqual(600);
     expect(output.message.endsWith('word…')).toBe(true);
     expect(output.report!.length).toBeLessThanOrEqual(12_000);
-    expect(output.stop).toBe(false);
+    const stops = [true, 'true', ' True', false, 'false', 'never', '', 1, null, undefined, { toString: 1 }].map(
+      (stop) => readRunOutput(value({ stop }), context)?.stop,
+    );
+    expect(stops).toEqual([true, true, true, false, false, false, false, false, false, false, false]);
+    const deep: unknown = JSON.parse('['.repeat(20_000) + ']'.repeat(20_000));
+    expect(readRunOutput(value({ stop: deep }), context)?.stop).toBe(false);
   });
 
   test('a key of the app never leaves', () => {

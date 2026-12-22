@@ -32,7 +32,6 @@ import { CatchUp } from '../../../ui/src/components/arc-x/catch-up/catch-up';
 import { MemoryAddRow } from '../../../ui/src/components/arc-x/memory-notes/memory-add';
 import { type MemoryArrival, MemoryGroups } from '../../../ui/src/components/arc-x/memory-notes/memory-groups';
 import { type MemoryChange, MemoryLearned } from '../../../ui/src/components/arc-x/memory-notes/memory-learned';
-import { MemoryPill } from '../../../ui/src/components/arc-x/memory-notes/memory-pill';
 import type { MemoryNote } from '../../../ui/src/components/arc-x/memory-notes/memory-row';
 import { MemoryLearn, MemoryToolbar } from '../../../ui/src/components/arc-x/memory-notes/memory-toolbar';
 import { MEMORY_KINDS } from '../../../ui/src/components/arc-x/memory-notes/memory-words';
@@ -496,43 +495,9 @@ function LearnedDemo({ changes: initial }: { changes: readonly MemoryChange[] })
   );
 }
 
-function PillDemo({ text, op }: { text: string; op?: 'add' | 'forget' }): ReactElement {
-  const [undone, setUndone] = useState(false);
-  return (
-    <MemoryPill
-      text={text}
-      op={op}
-      fresh
-      undone={undone}
-      onUndo={async () => {
-        await soon();
-        setUndone(true);
-      }}
-      onOpen={nothing}
-    />
-  );
-}
-
 export function MemoryLearnedSection(): ReactElement {
   return (
     <div className="gallery-stage">
-      <div className="gallery-row" style={TOP}>
-        <Cell label="saved from a message">
-          <PillDemo text="Likes short answers" />
-        </Cell>
-        <Cell label="deleted">
-          <PillDemo text="Lives in Graz" op="forget" />
-        </Cell>
-        <Cell label="taken back">
-          <MemoryPill text="Lives in Graz" undone />
-        </Cell>
-        <Cell label="Undo fails">
-          <MemoryPill text="Has a cat" onUndo={fails('')} />
-        </Cell>
-        <Cell label="long, narrow" width={NARROW}>
-          <PillDemo text={LONG_TITLE} />
-        </Cell>
-      </div>
       <div className="gallery-row" style={TOP}>
         <Cell label="lately; the tidy cannot be undone" width={480}>
           <LearnedDemo changes={CHANGES} />
@@ -932,7 +897,7 @@ export function OnboardingSurveySection(): ReactElement {
           <OnboardingSurvey {...shared} steps={['style', 'consent']} />
         </Cell>
         <Cell label="narrow, times" width={NARROW}>
-          <OnboardingSurvey {...shared} steps={['times', 'consent']} />
+          <OnboardingSurvey {...shared} steps={['times', 'consent']} startsAtLogin={false} />
         </Cell>
         <Cell label="narrow, consent, a long folder, the answers did not arrive" width={NARROW}>
           <OnboardingSurvey
@@ -955,15 +920,8 @@ const PREFERENCES: NotificationPreferencesValue = {
   perDay: 8,
   showWords: false,
 };
-const NOTIFICATION = {
-  app: 'Portato',
-  mark: <Bell size={20} strokeWidth={1.75} aria-hidden="true" />,
-  title: 'Ada',
-  text: 'The price went from 949 to 899.',
-  fixed: 'Something for you',
-};
 
-function PreferencesDemo({ save, long = false }: { save?: 'failed'; long?: boolean }): ReactElement {
+function PreferencesDemo({ save }: { save?: 'failed' }): ReactElement {
   const [value, setValue] = useState(PREFERENCES);
   const [state, setState] = useState<NotificationPreferencesSave>(save ?? 'idle');
   return (
@@ -976,7 +934,6 @@ function PreferencesDemo({ save, long = false }: { save?: 'failed'; long?: boole
       }}
       save={state}
       onRetry={() => setState('saving')}
-      preview={long ? { ...NOTIFICATION, text: `${LONG_TITLE}. ${LONG_WORD}` } : NOTIFICATION}
     />
   );
 }
@@ -988,8 +945,8 @@ export function NotificationPreferencesSection(): ReactElement {
         <PreferencesDemo />
       </Cell>
       <div className="gallery-row" style={TOP}>
-        <Cell label="narrow, not saved; long words once they show" width={NARROW}>
-          <PreferencesDemo save="failed" long />
+        <Cell label="narrow, not saved" width={NARROW}>
+          <PreferencesDemo save="failed" />
         </Cell>
         <Cell label="two rows, not known yet" width={NARROW}>
           <NotificationPreferences value={null} onChange={nothing} />

@@ -6,6 +6,7 @@ import {
   CHAT_PERMISSIONS_PER_TURN_MAX,
   decideChatPermission,
   decidePersonalPermission,
+  personalToolsNote,
   decideWorkWebPermission,
   planAnswer,
   pdfLaunchRow,
@@ -22,7 +23,12 @@ import {
   type PersonalPermissionContext,
   type WorkWebPermissionContext,
 } from '../src/chat/agent/permissions.js';
-import { workGuardHookName, workGuardName, workWebGuardHookName } from '../src/chat/agent/profiles.js';
+import {
+  personalToolKeys,
+  workGuardHookName,
+  workGuardName,
+  workWebGuardHookName,
+} from '../src/chat/agent/profiles.js';
 
 const OPTIONS = [
   { optionId: 'always-allow', name: 'always allow', kind: 'allow_always' },
@@ -265,13 +271,41 @@ describe('Personal permission ladder', () => {
     expect(answer).not.toMatchObject({ note: expect.stringContaining('milk') });
   });
 
-  it('allows neither a direct call, a shell, a helper, nor an offer to allow everything', () => {
+  it('takes a direct call by the full name of a tool of the session, checked like the other shape', () => {
+    const seen: string[] = [];
+    const refuseWeb = (_tool: string, value: string) => (seen.push(value), null);
+    const calls = [
+      direct('mlx_personal__reminder_set', { title: 'milk' }),
+      direct('mlx_web__web_search', { query: 'q' }),
+      direct('mlx_web__web_fetch', { url: 'https://a.example/' }),
+    ];
+    for (const req of calls) {
+      expect(decidePersonalPermission(req, personal({ refuseWeb }))).toEqual({ kind: 'approve', answer: allow });
+    }
+    expect(seen).toEqual(['q', 'https://a.example/']);
+    const cut = direct('mlx_personal__reminder_set', '{"title": "mi' as never);
+    expect(decidePersonalPermission(cut, personal())).toMatchObject(wrong);
+    for (const name of ['mlx_personal__job_data', 'reminder_set', 'mlx_gmail__gmail_search', 'write_file']) {
+      expect(decidePersonalPermission(direct(name, {}), personal()), name).toMatchObject(wrong);
+    }
+  });
+
+  it('says in the note of a wrong call who refused it, and to a run how it gives its value', () => {
+    const run = personalToolKeys('personal-run', false);
+    for (const tools of [run, personalToolKeys('personal', true)]) {
+      expect(personalToolsNote(tools)).toContain('The user did not refuse it.');
+      expect(personalToolsNote(tools)).toContain(tools.join(', '));
+      expect(personalToolsNote(tools).includes('StructuredOutput')).toBe(tools === run);
+    }
+  });
+
+  it('allows neither a shell, a helper, nor an offer to allow everything', () => {
     const helper = { ...useTool('mlx_personal__reminder_set', {}), requester: { id: 'child' } } as never;
     const always = {
       ...useTool('mlx_personal__reminder_set', {}),
       options: [...OPTIONS, { optionId: 'enable-always-approve', name: 'x', kind: 'allow_once' }],
     };
-    for (const req of [direct('mlx_web__web_search', { query: 'q' }), bash('ls'), helper, always]) {
+    for (const req of [bash('ls'), helper, always]) {
       expect(decidePersonalPermission(req, personal())).toMatchObject(wrong);
       expect(decidePersonalPermission(req, personal({ refusals: 2 }))).toMatchObject({
         kind: 'cancel',
@@ -473,6 +507,14 @@ describe('turn outcomes', () => {
     );
     expect(turnOutcome({ mode: 'work', result: cancelled('PermissionRejected'), recorded: 'app-closed' })).toBe(
       'denied',
+    );
+  });
+
+  it('Personal: the agent stopped a model that made one call again and again', () => {
+    const result = { stopReason: 'end_turn', cancellationCategory: 'action_stationarity' };
+    expect(turnOutcome({ mode: 'personal', result, recorded: null })).toBe('tool-loop');
+    expect(turnOutcome({ mode: 'personal', result: { ...result, cancellationCategory: null }, recorded: null })).toBe(
+      'completed',
     );
   });
 

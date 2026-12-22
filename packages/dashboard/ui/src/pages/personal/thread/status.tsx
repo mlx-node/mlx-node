@@ -31,16 +31,17 @@ export function statusOf(state: Shown, times: TimeWords): AgentStatusLine | null
     const { step, startedAt } = running;
     return { state: 'running', text: runningWords(running), step: step === '' ? null : step, startedAt };
   }
+  // Also in a pause: only what the user asked for waits then, and Resume does not start it.
+  if (waiting !== null) {
+    const why = PERSONAL.waiting[waiting.why];
+    return { state: 'waiting', text: waiting.count > 1 ? fill(WORDS.waiting, { why, n: waiting.count }) : why };
+  }
   if (state.isPaused) {
     const until = state.pausedUntil;
     return {
       state: 'paused',
       text: until === null ? WORDS.paused : fill(WORDS.pausedUntil, { when: shortMoment(until, times) }),
     };
-  }
-  if (waiting !== null) {
-    const why = PERSONAL.waiting[waiting.why];
-    return { state: 'waiting', text: waiting.count > 1 ? fill(WORDS.waiting, { why, n: waiting.count }) : why };
   }
   if (state.engineElsewhere?.allowed === false) return { state: 'waiting', text: WORDS.elsewhere };
   return null;

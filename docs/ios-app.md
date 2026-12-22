@@ -144,7 +144,7 @@ Sidebar (drag right, or the menu button)     Page
 | Web search ("+" menu or Settings)         | The search provider, Firecrawl on or off, a new API key for Exa, DeepSeek, Brave, Firecrawl  |
 | A card in Personal                        | Answer, Done, Later, Less of this, read the report. Turn on, Change or Not now a proposal    |
 | Today in Personal                         | Mark all done. Read messages, switch, run, change, delete a routine, notes with Undo, Pause  |
-| The "…" menu in Personal                  | Pause, Export, Turn off                                                                      |
+| The "…" menu in Personal                  | New reminder, Pause, Export, Turn off                                                        |
 
 - Max output tokens is the computer's own setting (`GET` and `PUT /api/chat/work/settings`, `maxAnswerTokens`), so the
   desktop app shows the same number. The menu has five numbers, and the computer's own one when it is another. A computer
@@ -213,18 +213,22 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   does not look at what an agent wrote and nobody turned on yet.
 - A look of a monitor that found nothing moves no number of `rev`. While a page shows a monitor whose next look is over,
   or Today counts one, the phone reads that list again once a minute (`PersonalStore.lookAgain`).
+- While Personal is paused, a routine and a monitor say so in place of their next time (`PersonalStore.next`). Reminders
+  and tasks still come and keep theirs.
 - A message that did not go comes back to the box. When the next one is in the box already, it stays above it with Try
   again and Discard, until it goes or the person throws it away.
+- Each message that the person sends moves the thread to its end (`PersonalStore.sends`), also from an old card far up.
 - What the person typed in the small editor stays when a notification closes it, until they save, cancel, or the job
-  changes.
+  changes. A time that passed meanwhile becomes the next full hour.
 - A new time turns a job on that ended.
-- Done and Later work without a link. `TellOutbox` keeps 50 answers for a day, the newest one for each message, and "in an
-  hour" counts from the press. They go with the next link or the next state of the computer, and the card shows them
+- Done and Later work without a link. `TellOutbox` keeps 50 answers for a day, the newest one for each message, and "in
+  an hour" counts from the press. "This evening" and "tomorrow" are those of the computer's clock
+  (`PersonalTimes.hostCalendar`). They go with the next link or the next state of the computer, and the card shows them
   until then. An answer that the computer can never take, because the message is gone, is dropped.
-- The copy has the state and the first page of each list, and no transcript. It is closed while the phone is locked and in
-  no backup. Every page says from when it is, the thread says that the conversation comes with the link, and the search
-  in Memory looks at the saved notes. A note that the person deletes leaves the copy at once. Forget deletes the copy and
-  the file of the last export.
+- The copy has the state and the first page of each list, no transcript and no report of a message: its page says that
+  the report comes with the link. It is closed while the phone is locked and in no backup. Every page says from when it
+  is, the thread says that the conversation comes with the link, and the search in Memory looks at the saved notes. A
+  note that the person deletes leaves the copy at once. Forget deletes the copy and the file of the last export.
 - An answer that comes after a delete, a new start or a change of the search counts for nothing (`round` and `filter` in
   the stores), so it brings nothing back.
 - A card counts as read after one second on the screen, not under a sheet, the sidebar or a kept page, and not after two
@@ -238,8 +242,9 @@ PersonalStore ──► /api/personal/*  and the event `personal` of the compute
   Copy keeps.
 - The computer can have trouble with the data of Personal. The page then says it, and Turn off still works.
 - `GET /api/personal/state` answers 404 on an older computer, and the page says to update Portato there.
-- What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines without
-  words, and Delete everything, which the computer refuses to every paired device.
+- What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines,
+  monitors and tasks without words, and Delete everything, which the computer refuses to every paired device. A new
+  reminder has a form, in the menu of the thread: it needs no model, so it works when none can answer.
 
 ## Files that go to the computer
 
@@ -348,8 +353,9 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
   `PortatoPush`.
 - While the app is on the screen, the open conversation shows nothing, a request of another one shows a banner with
   sound, and an end goes only to the list. The computer sends every message of Personal, also while the phone shows its
-  thread, and `PushNotice.showing` decides: nothing when the end of the thread of that computer is on the screen and
-  nothing covers it, else a banner with sound. A reminder, a problem or a question has its sound also there.
+  thread, and `PushNotice.showing` decides: nothing when the end of the thread of that computer is on the screen,
+  nothing covers it and somebody is there (`Presence`), else a banner with sound. A reminder, a problem or a question
+  has its sound also there.
 - A tap opens the computer and the page, also over Settings or the pairing sheet. A finished download opens the Engine
   page. A computer that was forgotten meanwhile opens nothing.
 - The app removes a notification when its conversation is open, when the computer says that it no longer waits, when its

@@ -920,7 +920,7 @@ async function bootstrap(): Promise<void> {
   const powerWatch = createPowerWatch({
     idleSeconds: () => powerMonitor.getSystemIdleTime(),
     onBattery: () => powerMonitor.isOnBatteryPower(),
-    listens: () => broker?.running() === true,
+    listens: () => settings.personalOn && broker?.running() === true,
     send: (presence) => broker?.sendPresence(presence),
     delay,
   });

@@ -13,6 +13,8 @@ import { keptSubjects } from './sending';
 export const FIRST_ROWS = 20;
 /** It opens at most this many. */
 export const FIRST_PARTS = 3;
+/** With more open entries and messages than this the next visit begins with the first parts again. */
+const KEPT_ROWS = 300;
 
 type Conversation = ReturnType<typeof useConversation>;
 type Body = Shown<ThreadPartBody>;
@@ -32,8 +34,10 @@ export interface Earlier {
   error: Error | null;
   /** Opens the next older part once it is loaded; after a failure it asks again. */
   open: () => void;
-  /** Opens every part down to this one, or to the one that has this moment. */
+  /** Opens every part down to this one, or to the one that has this moment, one after the other. */
   openTo: (place: string | number) => void;
+  /** Opens no more parts than there are. */
+  stop: () => void;
   /** Why the last {@link openTo} did not get there. */
   openError: Error | null;
   /** The part of the last {@link openTo} is not there any more. */
@@ -43,6 +47,8 @@ export interface Earlier {
 export interface ThreadParts {
   /** Oldest first. */
   parts: ShownPart[];
+  /** The name of the scroll place that goes with these parts. */
+  place: string;
   /** The first parts are not there yet. */
   isLoading: boolean;
   /** Why there is nothing to show. */
@@ -52,14 +58,19 @@ export interface ThreadParts {
   conversation: Conversation;
 }
 
-/** The oldest open part of the last visit, for the way back to this tab. */
-let kept: { scope: string; oldest: string } | null = null;
+interface Visit {
+  /** Null: the first parts. */
+  oldest: string | null;
+  place: string;
+}
+
+const FIRST_VISIT: Visit = { oldest: null, place: 'personal' };
+/** The open parts of the last visit, for the way back to this tab. */
+let kept: (Visit & { scope: string }) | null = null;
 
 onForget(() => {
   kept = null;
 });
-
-const keptOldest = (): string | null => (kept?.scope === getDraftHostScope() ? kept.oldest : null);
 
 /** The bodies of several parts at once, in the order of `ids`. */
 function useBodies(ids: readonly string[]): readonly Body[] {
@@ -84,6 +95,9 @@ function useBodies(ids: readonly string[]): readonly Body[] {
   });
 }
 
+const linesOf = (body: ThreadPartBody | null): number =>
+  body === null ? 0 : body.entries.length + body.messages.length;
+
 /** How many of the newest parts are open: down to `oldest`, else until there is enough to read. */
 function openCount(rows: readonly ThreadPart[], oldest: string | null): { count: number; isEnough: boolean } {
   const at = rows.findIndex(({ sessionId }) => sessionId === oldest);
@@ -93,7 +107,7 @@ function openCount(rows: readonly ThreadPart[], oldest: string | null): { count:
     const { data, error } = partList.of(sessionId).getSnapshot();
     // One that does not load holds nothing back; it says so in its place.
     if (data === null && error === null) return { count: index + 1, isEnough: false };
-    lines += data === null ? 0 : data.entries.length + data.messages.length;
+    lines += linesOf(data);
     if (lines >= FIRST_ROWS || index + 1 === FIRST_PARTS) return { count: index + 1, isEnough: true };
   }
   return { count: rows.length, isEnough: true };
@@ -116,7 +130,8 @@ export function useThreadOpen(liveId: string | null): ThreadParts {
   // Personal draws no views (docs/personal-agent.md).
   const conversation = useConversation(liveId, { views: false });
   const rows = useMemo(() => list.data?.rows ?? [], [list.data]);
-  const [oldest, setOldest] = useState(keptOldest);
+  const [visit] = useState<Visit>(() => (kept?.scope === getDraftHostScope() ? kept : FIRST_VISIT));
+  const [oldest, setOldest] = useState(visit.oldest);
   const [asked, setAsked] = useState<{ wish: Wish; before: ReadonlySet<Error> } | null>(null);
   const [isGone, setIsGone] = useState(false);
 
@@ -130,12 +145,19 @@ export function useThreadOpen(liveId: string | null): ThreadParts {
   const bodies = useBodies(loaded.map(({ sessionId }) => sessionId));
 
   const isFirst = list.data === null || !isEnough;
+  /** The page had its first parts. A first message then brings a part that loads under it: the page does not go away. */
+  const wasReady = useRef(false);
+  wasReady.current = list.data !== null && (isEnough || wasReady.current);
   const last = rows[count - 1]?.sessionId ?? null;
+  const isKept =
+    count <= FIRST_PARTS || bodies.slice(0, count).reduce((sum, { data }) => sum + linesOf(data), 0) <= KEPT_ROWS;
   useLayoutEffect(() => {
     if (isFirst || last === null) return;
     setOldest(last);
-    kept = { scope: getDraftHostScope(), oldest: last };
-  }, [isFirst, last]);
+    // Many parts would come back at once, and the place means nothing without them.
+    const next = isKept ? { oldest: last, place: visit.place } : { oldest: null, place: `personal ${Date.now()}` };
+    kept = { scope: getDraftHostScope(), ...next };
+  }, [isFirst, last, isKept, visit]);
 
   const { loadMore, reload, isLoadingMore, error: listError } = list;
   /** A failure from before the wish is not its own: what failed is asked for again with it. */
@@ -149,6 +171,11 @@ export function useThreadOpen(liveId: string | null): ThreadParts {
   const isWishReady = isWishKnown && waited.every(({ data }) => data !== null);
   useLayoutEffect(() => {
     if (wish === null || isFirst) return;
+    if (isWishReady && wish !== 'next' && wishAt >= count) {
+      // One part at a time: many at once would stop the whole window.
+      const timer = setTimeout(() => setOldest(rows[count]!.sessionId), 0);
+      return () => clearTimeout(timer);
+    }
     if (isWishReady) {
       setOldest(rows[Math.max(wishAt, count - 1)]!.sessionId);
       setAsked(null);
@@ -184,7 +211,7 @@ export function useThreadOpen(liveId: string | null): ThreadParts {
       entries,
       turns,
       messages: body?.messages ?? NOTHING.messages,
-      about: aboutOf(entries, { ...kept, ...body?.about }),
+      about: sameLines(old?.part.about, aboutOf(entries, { ...kept, ...body?.about })),
       transcriptError: isStream ? (state?.transcriptError ?? null) : (body?.transcriptError ?? null),
       isLive,
     };
@@ -221,10 +248,12 @@ export function useThreadOpen(liveId: string | null): ThreadParts {
     setIsGone(false);
     setAsked({ wish: next, before: again.current() });
   }, []);
+  const stop = useCallback(() => setAsked(null), []);
   const hasFailed = wishError !== null || failed !== undefined;
   return {
     parts,
-    isLoading: isFirst && listError === null,
+    place: visit.place,
+    isLoading: isFirst && !wasReady.current && listError === null,
     error: list.data === null ? listError : null,
     reload,
     earlier: {
@@ -235,11 +264,20 @@ export function useThreadOpen(liveId: string | null): ThreadParts {
       error: wishError ?? failed?.error ?? null,
       open: () => (hasFailed ? void retry() : ask('next')),
       openTo: ask,
+      stop,
       openError: wishError,
       isGone,
     },
     conversation,
   };
+}
+
+/** The old lines while they say the same: with new ones every message of the user is drawn again at each word. */
+function sameLines(
+  old: ReadonlyMap<number, string> | undefined,
+  next: ReadonlyMap<number, string>,
+): ReadonlyMap<number, string> {
+  return old?.size === next.size && [...next].every(([index, words]) => old.get(index) === words) ? old : next;
 }
 
 const NOTHING: Pick<ThreadPartBody, 'entries' | 'turns' | 'messages'> = { entries: [], turns: [], messages: [] };

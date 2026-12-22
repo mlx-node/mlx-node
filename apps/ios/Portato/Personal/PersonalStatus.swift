@@ -71,7 +71,7 @@ struct PersonalStatusLine: View {
       let why = PersonalWords.why(why, host: session.host.name)
       return count > 1 ? "\(why) · \(count) things wait" : why
     case .paused(let until):
-      return until.map { "Paused until \(store.times().planned($0)). Reminders still come." } ?? "Paused. Reminders still come."
+      return "\(store.times().paused(until: until)). Reminders still come."
     }
   }
 

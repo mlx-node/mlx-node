@@ -593,8 +593,8 @@ public enum MessageAnswer: Sendable, Equatable {
   }
 
   /// The same answer for a computer that gets it later.
-  func fixed(now: Date) -> MessageAnswer {
-    if case .later(let until) = self { .later(until.fixed(now: now)) } else { self }
+  func fixed(now: Date, calendar: Calendar = .current) -> MessageAnswer {
+    if case .later(let until) = self { .later(until.fixed(now: now, calendar: calendar)) } else { self }
   }
 }
 

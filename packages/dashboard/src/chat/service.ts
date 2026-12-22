@@ -4225,9 +4225,12 @@ export class ChatService {
     this.scheduleState();
   }
 
-  /** Control Panel exit: open requests are answered, every turn is cancelled, then the stop ladder. */
-  async close(): Promise<void> {
-    if (this.closed) return;
+  /**
+   * Control Panel exit: open requests are answered, every turn is cancelled, then the stop ladder. The agent of Personal
+   * stops once `personalEnded`: its run ends first, and the other agents do not wait for that.
+   */
+  async close(personalEnded: Promise<void> = Promise.resolve()): Promise<void> {
+    if (this.closed) return personalEnded;
     this.closed = true;
     if (this.stateTimer !== null) clearTimeout(this.stateTimer);
     this.stateTimer = null;
@@ -4236,7 +4239,10 @@ export class ChatService {
     this.liveOff?.();
     this.liveOff = null;
     this.draft.clear();
-    await Promise.all(CHAT_MODES.map((mode) => this.hosts[mode].close()));
+    await Promise.all([
+      ...LISTED_MODES.map((mode) => this.hosts[mode].close()),
+      personalEnded.then(() => this.hosts.personal.close()),
+    ]);
     for (const conversation of this.conversations.values()) conversation.flush();
     this.livePictures.clear();
     this.shotSizes.clear();

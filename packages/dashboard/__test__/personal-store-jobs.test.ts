@@ -312,6 +312,17 @@ describe('a run', () => {
 
   const sourcesOf = (sources: unknown): { sources: unknown } => ({ sources });
 
+  it('keeps no text of a page or a folder once it is over', () => {
+    const { store } = testStore();
+    const { id } = store.addJob(monitor());
+    const given = { input: 'The words of the page', sources: [{ title: 'Shop', url: 'https://shop.example/5090' }] };
+    const [done, stopped] = ['k1', 'k2'].map((slot) => store.claimRun(newRun(id, slot, given))!.id);
+    store.finishRun(done!, TOLD);
+    store.finishRun(stopped!, { at: START, state: 'cancelled', result: 'cancelled', why: 'You stopped it.' });
+    expect(store.runInput(done!)).toEqual({ input: null, sources: [], slot: 'k1' });
+    expect(store.runInput(stopped!)).toEqual({ input: null, sources: [], slot: 'k2' });
+  });
+
   it('of a job that was changed meanwhile tells, and leaves the job as the user set it', () => {
     const { store } = testStore();
     const { job, run } = claimed(store);

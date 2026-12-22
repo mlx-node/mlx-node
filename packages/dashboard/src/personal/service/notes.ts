@@ -2,7 +2,7 @@
 
 import { ApiError } from '../../api/errors.js';
 import { planLabel } from '../plan.js';
-import type { PersonalApi, PersonalStore } from '../ports.js';
+import type { JobRow, PersonalApi, PersonalStore } from '../ports.js';
 import {
   type JobInput,
   JOB_KINDS,
@@ -14,7 +14,7 @@ import {
   PERSONAL_LIMITS,
   type PersonalNote,
 } from '../types.js';
-import { dateIn } from '../zone-time.js';
+import { dateIn, momentLabel } from '../zone-time.js';
 import type { PersonalCore } from './core.js';
 
 const PAGE = 100;
@@ -117,10 +117,17 @@ export class NoteDesk {
     return JOB_KINDS.flatMap((kind) => {
       const rows = jobs
         .filter((job) => job.kind === kind)
-        .map((job) => jobText(job, `${planLabel(job.plan, now, zone)}, ${STATES[job.state]}`));
+        .map((job) => jobText(job, `${planLabel(job.plan, now, zone)}, ${stateWords(job, zone)}`));
       return rows.length === 0 ? [] : [`## ${JOB_HEADS[kind]}`, rows.join('\n')];
     });
   }
+}
+
+/** With the day that a plan for every second week cannot say by itself. */
+function stateWords({ state, plan, nextAt, pausedUntil }: JobRow, zone: string): string {
+  if (state === 'paused' && pausedUntil !== null) return `paused until ${momentLabel(pausedUntil, zone)}`;
+  const hasDays = plan.type !== 'once' && plan.type !== 'every';
+  return state === 'on' && hasDays && nextAt !== null ? `on, next ${momentLabel(nextAt, zone)}` : STATES[state];
 }
 
 function noteText({ text, quote, updatedAt, expiresAt }: PersonalNote, zone: string): string {

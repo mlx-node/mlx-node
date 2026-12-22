@@ -149,7 +149,7 @@ export class FakeThread implements ThreadHost {
     return this.sessions.get(id)?.turn ?? null;
   }
 
-  /** The running answer got a page or a search result. */
+  /** The sessions got a page, a search result or a pasted part. */
   isReading = false;
 
   hasRead(): boolean {

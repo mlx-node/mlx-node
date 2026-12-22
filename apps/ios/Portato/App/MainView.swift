@@ -61,6 +61,8 @@ struct MainView: View {
       if isOpen { Keyboard.hide() }
       settle(isOpen)
     }
+    // The sidebar beside the page covers nothing.
+    .onChange(of: isWide, initial: true) { if isWide { navigator.isSidebarOpen = false } }
     .sensoryFeedback(.impact(weight: .light), trigger: navigator.isSidebarOpen)
     .environment(navigator)
     .environment(\.pageSpace, pageSpace)

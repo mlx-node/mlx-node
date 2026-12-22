@@ -12,6 +12,7 @@ import { useMessages } from '../../../lib/personal/lists';
 import { PERSONAL } from '../../../lib/personal/personal-strings';
 import type { PersonalMessage } from '../../../lib/personal/types';
 import { BlockedPanel } from '../../chat/new-screen';
+import { useChatHost } from '../../chat/use-chat-host';
 import { LoadProblem, ShowMore } from '../live-list';
 import { useBlockAction, useBlocker } from './box';
 import { useDraftText } from './draft';
@@ -29,6 +30,12 @@ const GROUPS: readonly StarterPromptGroup[] = (Object.keys(WORDS.groups) as Arra
   (id) => ({ id, label: WORDS.groups[id], icon: ICONS[id] }),
 );
 
+/** Without a search provider these come behind the others: what the first page offers has to work. */
+const WITHOUT_WEB: readonly StarterPrompt[] = [
+  ...WORDS.prompts.filter((prompt) => !('web' in prompt)),
+  ...WORDS.prompts.filter((prompt) => 'web' in prompt),
+];
+
 /** Before the first message of the user: what Personal said alone, and what to begin with. */
 export function EmptyThread({
   name,
@@ -43,6 +50,7 @@ export function EmptyThread({
   const live = useMessages();
   const blocker = useBlocker();
   const act = useBlockAction();
+  const hasWeb = useChatHost().state?.providers.search !== null;
   const text = useDraftText();
   const rows = live.data?.rows;
   useEffect(() => {
@@ -61,7 +69,7 @@ export function EmptyThread({
         title={fill(WORDS.title, { name })}
         description={WORDS.description}
         groups={GROUPS}
-        prompts={WORDS.prompts}
+        prompts={hasWeb ? WORDS.prompts : WITHOUT_WEB}
         pickedId={picked}
         onPick={({ prompt }: StarterPrompt) => onStart(prompt)}
       />

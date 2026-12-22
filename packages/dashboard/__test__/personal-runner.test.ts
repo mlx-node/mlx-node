@@ -129,10 +129,10 @@ describe('the end of a run', () => {
     expect(parts.runner.running()).toBeNull();
   });
 
-  test('a task without a value tells its last text; any other run has failed', async () => {
+  test('a task without a value tells its last text; a run with something to decide has failed', async () => {
     const parts = await personalParts({}, (store) => {
       store.addJob(task());
-      store.addJob(newJob({ nextAt: START }));
+      store.addJob(newJob({ nextAt: START, tellWhen: 'a paper is out' }));
     });
     await parts.host.last.end({ value: null, text: 'I compared them. Take the first.' });
     expect(lastMessage(parts)).toMatchObject({ text: 'I compared them. Take the first.', report: null });
@@ -147,6 +147,53 @@ describe('the end of a run', () => {
       problem: 'The model gave no clear answer.',
     });
     expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
+  });
+
+  test('a routine that tells each time tells its last text too', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(newJob({ nextAt: START }));
+      put(store, monitor({ tellWhen: '' }), { seen: 'old' });
+    });
+    await parts.host.last.end({ value: null, text: 'The papers of the week are A and B.' });
+    expect(lastMessage(parts)).toMatchObject({ kind: 'routine', text: 'The papers of the week are A and B.' });
+    expect(parts.store.job('j_1')).toMatchObject({ fails: 0, problem: null });
+    // A monitor has to say whether the change matters.
+    await parts.checker.looks[0]!.answer({ type: 'news', seen: 'new', news: news('a') });
+    parts.runner.jobData(parts.host.last.input.runId, 1);
+    await parts.host.last.end({ value: null, text: 'I looked at the page.' });
+    expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({ result: 'failed' });
+  });
+
+  test('a value that stands in the last text counts, also in a code fence', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(task());
+      store.addJob(newJob({ nextAt: START, tellWhen: 'a paper is out' }));
+    });
+    const inText = (value: object): string => `Here is the result:\n\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+    await parts.host.last.end({ value: null, text: inText(told('Take the first.', { report: '# Routers' })) });
+    expect(lastMessage(parts)).toMatchObject({ text: 'Take the first.', report: '# Routers' });
+    await parts.host.last.end({ value: null, text: inText({ result: 'silent' }) });
+    expect(parts.store.runsOf('j_2', 1)[0]).toMatchObject({ result: 'quiet', why: 'There was nothing to tell.' });
+    expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
+  });
+
+  test('the picks of a brief that stand in the last text count too', async () => {
+    const nine = at('2026-12-22 09:00');
+    const parts = await personalParts({ brief: { on: true, time: '09:00', days: 'daily', wishes: '' } }, (store) => {
+      for (const [title, hour] of [
+        ['Call the school', 10],
+        ['Buy bread', 11],
+        ['Pack', 12],
+        ['Read', 13],
+      ] as const) {
+        const nextAt = at(`2026-12-22 ${hour}:00`);
+        store.addJob(newJob({ kind: 'reminder', title, nextAt, plan: { type: 'once', at: nextAt }, reads: 'nothing' }));
+      }
+    });
+    await parts.at(nine);
+    parts.runner.jobData(parts.host.last.input.runId, 1);
+    await parts.host.last.end({ value: null, text: '```json\n{"points": [{"item": 3, "text": "Pack"}]}\n```' });
+    expect(lastMessage(parts)?.points).toMatchObject([{ text: '12:00 Pack' }]);
   });
 
   test('half a text of a run whose engine died is no result', async () => {
@@ -386,6 +433,30 @@ describe('who is next', () => {
     expect(lastMessage(parts)?.text).toBe('Done.');
   });
 
+  test('a run that the user stops while it gives way does not come back', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(newJob()));
+    const { runId } = parts.host.last.input;
+    parts.runner.giveWay();
+    parts.runner.stopRun(runId);
+    await parts.after(20_000);
+    expect(parts.host.runs).toHaveLength(1);
+    expect(parts.store.run(runId)).toMatchObject({ state: 'cancelled', why: 'You stopped it.' });
+  });
+
+  test('a run that waits is over when its job is paused', async () => {
+    const parts = await personalParts();
+    parts.gate.now = { free: false, why: 'busy' };
+    parts.store.addJob(newJob());
+    await parts.after(20_000);
+    const [run] = parts.store.openRuns();
+    parts.store.patchJob('j_1', { state: 'paused' });
+    parts.runner.dropJob('j_1');
+    parts.gate.now = { free: true, modelId: 'model-1' };
+    await parts.after(20_000);
+    expect(parts.host.runs).toHaveLength(0);
+    expect(parts.store.run(run!.id)).toMatchObject({ result: 'cancelled', why: 'It was stopped.' });
+  });
+
   test('while Personal is paused only tasks and Run now go on', async () => {
     const parts = await personalParts({}, (store) => store.addJob(newJob()));
     parts.isPaused = true;
@@ -397,9 +468,12 @@ describe('who is next', () => {
     parts.store.addJob(task());
     await parts.after(20_000);
     expect(parts.runner.running()?.kind).toBe('task');
+    const { length } = parts.host.runs;
     parts.runner.pause();
     await settle();
     expect(parts.runner.running()?.kind).toBe('task');
+    // It is still the same run: its work is not lost.
+    expect(parts.host.runs).toHaveLength(length);
     await parts.host.last.end({ value: told('Done.') });
     expect(parts.runner.running()).toBeNull();
     parts.isPaused = false;
@@ -444,6 +518,8 @@ describe('quit, crash and off', () => {
     expect(parts.host.runs).toHaveLength(0);
     expect(parts.store.openRuns()).toEqual([]);
     expect(lastMessage(parts)?.text).toBe('This did not work. Portato closed two times while it ran.');
+    // Activity gives the same reason.
+    expect(parts.store.runsOf('j_1', 1)[0]?.why).toBe('Portato closed two times while it ran.');
     expect(parts.store.job('j_1')?.state).toBe('ended');
     await parts.restart();
     expect(parts.store.messages({ limit: 9 })).toHaveLength(1);
@@ -761,6 +837,11 @@ describe('monitors', () => {
     await parts.checker.looks[0]!.answer({ type: 'same', seen: 'old' });
     expect(lastMessage(parts)?.text).toBe('There is nothing new since the first look.');
     expect(parts.host.runs).toHaveLength(0);
+    parts.clock.now += 1;
+    parts.store.patchJob('j_1', { changedAt: START });
+    parts.runner.runNow('j_1');
+    await parts.checker.looks.at(-1)!.answer({ type: 'same', seen: 'old' });
+    expect(lastMessage(parts)?.text).toBe('There is nothing new since Tue, Dec 22 at 08:14.');
     for (const [state, next] of [
       ['on', 'The next look tells you.'],
       ['paused', 'Look again in a moment.'],

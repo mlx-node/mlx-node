@@ -100,3 +100,29 @@ it('tells the result of a run', async () => {
     message: { jobId: id },
   });
 });
+
+it('lets the agent of Chat go at once when the app quits, and the one of Personal after its run', async () => {
+  const { fake, test } = await rig({ prompts: [{ steps: [{ text: 'Yes.' }, ...DONE] }] });
+  await test.say('Hello');
+  await idle(test);
+  await fake.service.create({ mode: 'chat', text: 'Hello' });
+  const pids = fake.records().flatMap((record) => (record.kind === 'start' ? [record.pid as number] : []));
+  expect(pids).toHaveLength(2);
+  const [personal, chat] = pids;
+
+  let runEnds = (): void => {};
+  const closed = fake.service.close(new Promise((resolve) => (runEnds = resolve)));
+  await until(() => !isAlive(chat));
+  expect(isAlive(personal)).toBe(true);
+  runEnds();
+  await closed;
+  expect(isAlive(personal)).toBe(false);
+});
+
+function isAlive(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}

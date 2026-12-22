@@ -5,13 +5,13 @@ import SwiftUI
 struct PlanEditor: View {
   enum Subject {
     case job(PersonalJob)
-    /// A new reminder with the words of the person, from the message of `at`.
-    case reminder(String, at: Date)
+    /// A new reminder: with the words of the person from the message of `at`, or an empty one.
+    case reminder(String, at: Date?)
 
     fileprivate var key: String {
       switch self {
       case .job(let job): job.id
-      case .reminder(_, let at): "new:\(at.timeIntervalSince1970)"
+      case .reminder(_, let at): "new:\(at?.timeIntervalSince1970 ?? 0)"
       }
     }
     /// Another one is another plan, and what was typed for the last one does not fit it.
@@ -54,6 +54,12 @@ struct PlanEditor: View {
     return input
   }
 
+  /// Why Save is off. An empty form says nothing before the person wrote in it.
+  private var gap: String? {
+    if session.tellsLinkIsDown { return "\(session.host.name) is not connected." }
+    return edit == first ? nil : edit.gap
+  }
+
   var body: some View {
     NavigationStack {
       ScrollView {
@@ -90,7 +96,7 @@ struct PlanEditor: View {
             Text("It comes while Portato runs on \(session.host.name).").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
             SilentLine(session: session)
           }
-          if let line = problem ?? edit.gap { ProblemLine(text: line, tone: problem == nil ? .warning : .danger) }
+          if let line = problem ?? gap { ProblemLine(text: line, tone: problem == nil ? .warning : .danger) }
         }
         .padding(20)
         .readableWidth()

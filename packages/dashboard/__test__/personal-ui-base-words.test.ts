@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vite-plus/test';
 
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
-import { headLine } from '../src/chat/personal/result-text.js';
+import { headLine, refusalText } from '../src/chat/personal/result-text.js';
 import { DashboardApiError } from '../ui/src/lib/api.js';
 import { personalProblem } from '../ui/src/lib/personal/api.js';
 import { placeCards } from '../ui/src/lib/personal/place-cards.js';
@@ -67,6 +67,14 @@ describe('times in words', () => {
     expect(words.dayLine(NOW - 10 * DAY)).toBe('Sat, Dec 12');
     expect(words.local('2026-12-25T17:00')).toBe('Friday at 17:00');
   });
+
+  it('names the date of a set time that is over, so that nobody takes it for the coming week', () => {
+    expect(words.local('2026-12-23T09:00')).toBe('tomorrow at 09:00');
+    expect(words.local('2026-12-22T07:00')).toBe('today at 07:00');
+    expect(words.local('2026-12-21T09:00')).toBe('Mon, Dec 21 at 09:00');
+    expect(words.local('2026-12-16T09:00')).toBe('Wed, Dec 16 at 09:00');
+    expect(timeWords(NOW + 14 * DAY, ZONE).local('2026-12-30T09:00')).toBe('Wed, Dec 30, 2026 at 09:00');
+  });
 });
 
 describe('a tool row', () => {
@@ -93,6 +101,12 @@ describe('a tool row', () => {
       wanted,
     );
     expect(row({ name: tool_name, input: '{"time":"17:00"}', output: reminder })).toBe(wanted);
+  });
+
+  it('says that Web search is off, and nothing more of another refusal', () => {
+    const input = JSON.stringify({ tool_name: 'mlx_personal__routine_draft', tool_input: {} });
+    expect(row({ input, output: refusalText('no-web', 'Web search is off, so …') })).toBe('Web search is off');
+    expect(row({ input, output: refusalText('bad-time', 'There is no such time.') })).toBe('That did not work');
   });
 
   it('claims nothing for a tool of another server or a result it cannot read', () => {

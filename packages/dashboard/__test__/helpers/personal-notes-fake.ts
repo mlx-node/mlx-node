@@ -137,11 +137,11 @@ export class NotesFake implements Used {
     return { note: { ...note }, change: this.changed(note, 'edit', by, before, batch) };
   }
 
-  endNote(id: string, by: PersonalNote['by'], batch?: string): NoteChange | null {
+  endNote(id: string, by: PersonalNote['by'], batch?: string, op: 'end' | 'merge' = 'end'): NoteChange | null {
     const at = this.live.findIndex((row) => row.id === id);
     if (at === -1) return null;
     const [note] = this.live.splice(at, 1);
-    return this.changed(note, 'end', by, null, batch);
+    return this.changed(note, op, by, null, batch);
   }
 
   /** Takes the note away. The rows that hold its words are for the test to hide. */

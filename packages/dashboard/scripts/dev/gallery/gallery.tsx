@@ -699,10 +699,7 @@ function Gallery(): ReactElement {
       >
         <MemoryNotesSection />
       </Section>
-      <Section
-        title="MemoryPill and MemoryLearned"
-        note="Undo works on each line; the nightly tidy refuses on purpose."
-      >
+      <Section title="MemoryLearned" note="Undo works on each line; the nightly tidy refuses on purpose.">
         <MemoryLearnedSection />
       </Section>
       <Section title="UndoToast" note="Several removals share one toast, and the ring starts again with each.">

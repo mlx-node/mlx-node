@@ -95,7 +95,7 @@ describe('OnboardingSurvey', () => {
 
   it('goes on with the starting answer after Skip, and never says yes to notes', async () => {
     const onFinish = vi.fn();
-    const view = mount(survey({ onFinish }));
+    const view = mount(survey({ onFinish, startsAtLogin: true }));
     type(byLabel(view, 'Your name')!, 'Sam');
     await click(view, 'Skip');
     await press(byRole(view, 'checkbox', 'Plan')!);
@@ -103,6 +103,7 @@ describe('OnboardingSurvey', () => {
     await press(byRole(view, 'radio', 'Warm')!);
     await click(view, 'Skip');
     await press(byRole(view, 'switch', 'Quiet hours')!);
+    await press(byRole(view, 'switch', 'Start Portato at login')!);
     await click(view, 'Skip');
     // Its switch stands on, so the button says what it does instead.
     expect(byRole(view, 'button', 'Skip')).toBeNull();

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { pageChanges, pageSide, siftNoise, type Streaks } from '../src/personal/monitor/page-diff.js';
 import { isAgo, isClock, lookForTerms, pageUnits, shapeOf, unitsAround } from '../src/personal/monitor/page-units.js';
+import { as, checkerOf, scripted, signal, START } from './helpers/monitor-checker.js';
 
 /** The changes between two pages as short lines. */
 function changes(old: string[], now: string[]): string[] {
@@ -48,6 +49,34 @@ describe('the paragraphs of a page', () => {
     expect(['2:1', '1.599.000', '1,599', '12'].some(isClock)).toBe(false);
     expect(['3 hours ago', 'vor 3 Stunden', '3時間前', 'il y a 3 heures'].every(isAgo)).toBe(true);
     expect(isAgo('Price 300')).toBe(false);
+  });
+});
+
+describe('the markup of a page', () => {
+  const look = (text: string) => {
+    const url = 'https://shop.example.com/';
+    const checker = checkerOf({ now: START }, { request: scripted({ [url]: { text } }) });
+    return checker.look({ type: 'page', url, lookFor: null }, null, signal());
+  };
+
+  it('costs no more than its length, also when no tag of it ends', async () => {
+    const hostile = [
+      '<a b='.repeat(400_000),
+      `${'<main>'.repeat(480)}<a b="${'x'.repeat(1_900_000)}">x</a>`,
+      `${'<nav><form>'.repeat(1_500)}${'</ '.repeat(650_000)}`,
+    ];
+    for (const part of hostile) {
+      const started = performance.now();
+      await look(`<title>Shop</title><p>${LONG}</p>${part}`);
+      expect([part.slice(0, 12), performance.now() - started < 5_000]).toEqual([part.slice(0, 12), true]);
+    }
+  });
+
+  it('is read to its end when it is only large', async () => {
+    const replies = `${'<article><div class="reply"><p>Reply</p>'.repeat(12)}${'</div></article>'.repeat(12)}`;
+    const picture = `<img alt="" src="data:image/png;base64,${'iVBORw0K'.repeat(25_000)}">`;
+    const page = `<main><h1>Shop</h1>${picture}${replies.repeat(60)}<p>${LONG}</p></main>`;
+    expect(as('first', await look(page)).seen).toContain(LONG);
   });
 });
 

@@ -104,7 +104,16 @@ function Hits({
 }
 
 /** The search of the thread: a button of the tab row with the field and the matches under it. */
-export function ThreadSearch({ name, onOpen }: { name: string; onOpen: (hit: ThreadHit) => void }): ReactElement {
+export function ThreadSearch({
+  name,
+  isBusy,
+  onOpen,
+}: {
+  name: string;
+  /** The thread is on its way to a place. */
+  isBusy: boolean;
+  onOpen: (hit: ThreadHit) => void;
+}): ReactElement {
   const [isOpen, setOpen] = useState(false);
   const [typed, setTyped] = useState('');
   const [query, setQuery] = useState('');
@@ -153,7 +162,7 @@ export function ThreadSearch({ name, onOpen }: { name: string; onOpen: (hit: Thr
   return (
     <Popover open={isOpen} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <IconButton label={WORDS.open} tooltip icon={<Search size={16} strokeWidth={1.75} />} />
+        <IconButton label={WORDS.open} tooltip icon={<Search size={16} strokeWidth={1.75} />} loading={isBusy} />
       </PopoverTrigger>
       <PopoverContent
         ref={panel}
@@ -168,8 +177,8 @@ export function ThreadSearch({ name, onOpen }: { name: string; onOpen: (hit: Thr
           field.current?.select();
         }}
         onCloseAutoFocus={(event) => {
-          // The place in the thread has the focus now.
-          if (hasPicked.current) event.preventDefault();
+          // The place in the thread has the focus now; on a long way there the button keeps it until then.
+          if (hasPicked.current && document.activeElement !== document.body) event.preventDefault();
         }}
       >
         <CompactField>

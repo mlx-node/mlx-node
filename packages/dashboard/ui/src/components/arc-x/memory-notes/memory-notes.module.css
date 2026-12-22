@@ -584,99 +584,6 @@
   }
 }
 
-/* The pill in the thread */
-.pill {
-  display: inline-flex;
-  overflow: hidden;
-  max-width: 100%;
-  min-height: 34px;
-  align-items: center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
-}
-
-.pillBody {
-  --focus-outline-offset: -3px;
-
-  display: block;
-  min-width: 0;
-  padding: 6px 12px 6px 10px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  letter-spacing: inherit;
-  line-height: 20px;
-  text-align: start;
-  transition: background-color var(--duration-fast) var(--ease-standard);
-}
-
-button.pillBody {
-  cursor: pointer;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  button.pillBody:hover {
-    background: var(--row-hover);
-  }
-}
-
-.pillFace > * {
-  gap: 7px;
-}
-
-.pillFace svg {
-  flex: none;
-  color: var(--text-secondary);
-}
-
-.pill[data-face='error'] .pillFace {
-  color: var(--danger);
-}
-
-.pill[data-face='error'] .pillFace svg {
-  color: inherit;
-}
-
-.pillTitle {
-  flex: none;
-  font-weight: 500;
-}
-
-.pill[data-face='error'] .pillTitle {
-  min-width: 0;
-  flex: 0 1 auto;
-}
-
-.pillNote {
-  overflow: hidden;
-  min-width: 0;
-  color: var(--text-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pill[data-face='undone'] .pillNote {
-  color: var(--text-muted);
-  text-decoration: line-through;
-}
-
-.pillUndo {
-  --focus-outline-offset: -2px;
-
-  display: flex;
-  overflow: hidden;
-  flex: none;
-  justify-content: flex-end;
-}
-
-.pillUndo > button {
-  margin: 2px 3px 2px 0;
-  border-radius: var(--radius-pill);
-}
-
 /* Lately learned */
 .learned {
   padding: 4px calc(var(--inset) - var(--row-x)) 10px;
@@ -805,7 +712,6 @@ button.pillBody {
   .editorField,
   .add,
   .addIcon,
-  .pillBody,
   .learnedOpen,
   .chevron {
     transition: none;

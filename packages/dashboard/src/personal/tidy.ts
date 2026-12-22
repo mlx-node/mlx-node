@@ -34,10 +34,7 @@ const CHANGES_PER_NIGHT = 30;
 const NEAR_MAX = 5;
 
 export interface TidyDeps {
-  store: Pick<
-    PersonalStore,
-    'notes' | 'note' | 'editNote' | 'endNote' | 'meta' | 'setMeta' | 'claimRun' | 'startRun' | 'finishRun'
-  >;
+  store: Pick<PersonalStore, 'notes' | 'note' | 'endNote' | 'meta' | 'setMeta' | 'claimRun' | 'startRun' | 'finishRun'>;
   asker: Asker;
   zone: () => string;
   now: () => number;
@@ -187,7 +184,7 @@ export class Tidy {
       { stays: older, goes: newer },
     ];
     const pair = pairs.find(({ stays, goes }) => !isTheirs(goes) && makesNeedless(stays, goes));
-    return pair !== undefined && this.deps.store.endNote(pair.goes.id, 'tidy', batch) !== null;
+    return pair !== undefined && this.deps.store.endNote(pair.goes.id, 'tidy', batch, 'merge') !== null;
   }
 
   /** The note, if it was shown and is still as it was. */

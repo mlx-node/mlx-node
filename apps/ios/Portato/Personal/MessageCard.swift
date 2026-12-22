@@ -7,6 +7,8 @@ struct MessageCard: View {
   let actions: PersonalActions
   /// The page of the message shows its report too.
   var isWhole = false
+  /// The report did not load.
+  var hasFailed = false
 
   @Environment(\.dynamicTypeSize) private var type
   /// The person turned its job on again from this card.
@@ -26,7 +28,7 @@ struct MessageCard: View {
         Text(PlainText.words(question)).font(.ui(.body, .medium)).fixedSize(horizontal: false, vertical: true)
       }
       if let actBy = message.actBy {
-        Label("Until \(PersonalWords.time(actBy))", systemImage: "calendar")
+        Label(PersonalWords.by(actBy), systemImage: "calendar")
           .font(.ui(.footnote)).foregroundStyle(actBy > .now ? Theme.warning : Theme.tertiary)
       }
       if !message.sources.isEmpty { SourceChips(sources: message.sources) }
@@ -97,7 +99,7 @@ struct MessageCard: View {
       VStack(alignment: .leading, spacing: 4) {
         Text(PlainText.words(point.text)).fixedSize(horizontal: false, vertical: true)
         if let actBy = point.actBy {
-          Text("Until \(PersonalWords.time(actBy))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+          Text(PersonalWords.by(actBy)).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
         }
       }
       .multilineTextAlignment(.leading)
@@ -120,6 +122,10 @@ struct MessageCard: View {
       Divider().overlay(Theme.border)
       if let report = message.report {
         MessageText(text: report)
+      } else if hasFailed {
+        // The page says why.
+      } else if !actions.session.link.isOnline {
+        MissingLine(host: actions.session.host.name, name: "The report")
       } else {
         ProgressView().frame(maxWidth: .infinity).padding(12).accessibilityLabel("Loading the report")
       }
@@ -167,21 +173,26 @@ struct MessageCard: View {
         Button("Answer") { actions.ask(PersonalSubject(message)) }.buttonStyle(.portato(.primary, wide: false))
       }
       AsyncButton("Done") { await actions.answer(message, .done) }.buttonStyle(.portato(.secondary, wide: false))
-      Menu {
-        Button("In an hour") { answer(.later(.hour)) }
-        Button("This evening") { answer(.later(.evening)) }
-        Button("Tomorrow") { answer(.later(.tomorrow)) }
-      } label: {
-        Text("Later")
-      }
-      .menuStyle(.button)
-      .buttonStyle(.portato(.secondary, wide: false))
+      later
       if isRepeating, message.hasEndedJob, let job {
         AsyncButton("Turn on again") { isOnAgain = await actions.turnOn(job, "It is on again") }
           .buttonStyle(.portato(.secondary, wide: false))
           .disabled(!actions.session.link.isOnline)
       }
       if job != nil { more }
+    }
+  }
+
+  /// A card can stay on the screen for the whole day.
+  private var later: some View {
+    TimelineView(.everyMinute) { context in
+      Menu("Later") {
+        Button("In an hour") { answer(.later(.hour)) }
+        Button(store.times(at: context.date).isEveningOver ? "In 2 hours" : "This evening") { answer(.later(.evening)) }
+        Button("Tomorrow") { answer(.later(.tomorrow)) }
+      }
+      .menuStyle(.button)
+      .buttonStyle(.portato(.secondary, wide: false))
     }
   }
 

@@ -704,7 +704,7 @@ export function ActivityFeed(props: ActivityFeedProps): ReactElement {
           const words = dayTitle(group.day, now);
           const id = `${headingId}-${String(group.day)}`;
           return (
-            <section key={group.day} className={styles.group} aria-labelledby={id}>
+            <section key={group.day} aria-labelledby={id}>
               <h2 id={id} className={styles.day}>
                 {words.title}
                 {words.date === null ? null : <span className={styles.dayDate}> {words.date}</span>}

@@ -94,6 +94,13 @@ public struct PlanEdit: Sendable, Equatable {
     intervals = Set([1, 5, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, interval]).filter { $0 >= shortest }.sorted()
   }
 
+  /// The same for a form that opens again. A time that passed meanwhile is of no use.
+  func again(now: Date, calendar: Calendar = .current) -> PlanEdit {
+    var edit = self
+    if at <= now { edit.at = Self.nextHour(now, calendar) }
+    return edit
+  }
+
   /// `REMINDER_MIN_MINUTES`, `ROUTINE_MIN_MINUTES` and `MONITOR_MIN_MINUTES`.
   private static func shortest(_ kind: JobKind, _ target: MonitorTarget?) -> Int {
     switch kind {

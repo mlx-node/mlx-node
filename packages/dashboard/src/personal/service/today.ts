@@ -1,10 +1,12 @@
 /** Today: what needs the user, what comes, and what is watched. */
 
 import { nextBriefAt } from '../brief.js';
+import type { DayClock } from '../day-words.js';
 import { planWords } from '../plan.js';
 import type { JobRow, MessageRow, PersonalStore } from '../ports.js';
 import { oneLine } from '../prompts.js';
 import type { ComingItem, NeedItem, PersonalToday } from '../types.js';
+import { dayWords } from '../zone-time.js';
 import type { PersonalCore } from './core.js';
 import { wireMessage } from './rows.js';
 
@@ -12,6 +14,8 @@ const COMING_MS = 48 * 3_600_000;
 const COMING_MAX = 8;
 const OPEN_MAX = 500;
 const DETAIL_CHARS = 200;
+/** After it a reminder that the user has seen needs nobody. Its card stays open. */
+const REMINDER_MS = 7 * 86_400_000;
 const PROPOSED = 'A change waits for your yes.';
 
 export class TodayDesk {
@@ -34,12 +38,13 @@ export class TodayDesk {
   needs(): NeedItem[] {
     const { room, saved } = this.core;
     if (room === null || !saved.on) return [];
-    const { now, zone } = this.core.clock();
+    const clock = this.core.clock();
+    const { now, zone } = clock;
     const jobs = room.store
       .jobs({ states: ['draft', 'on', 'paused'] })
       .flatMap((job) => jobNeeds(job, planWords(job.plan, now, zone)));
     const messages = room.store.messages({ limit: OPEN_MAX, open: true }).filter((message) => needsUser(message, now));
-    return [...jobs, ...messages.map(messageNeed)].sort((a, b) => b.at - a.at);
+    return [...jobs, ...messages.map((message) => messageNeed(message, clock))].sort((a, b) => b.at - a.at);
   }
 
   /** What comes in the next two days, also the messages that the user put off. */
@@ -100,16 +105,21 @@ export function jobNeeds(job: JobRow, when: string): NeedItem[] {
 }
 
 /** Open, and a due reminder, a question, or something with a day to act by that has not passed. */
-export function needsUser({ kind, question, actBy }: MessageRow, now: number): boolean {
-  return kind === 'reminder' || question !== null || (actBy !== null && actBy > now);
+export function needsUser({ kind, question, actBy, read, at }: MessageRow, now: number): boolean {
+  const isDue = kind === 'reminder' && (!read || now - at < REMINDER_MS);
+  return isDue || question !== null || (actBy !== null && actBy > now);
 }
 
-export function messageNeed(message: MessageRow): NeedItem {
+export function messageNeed(message: MessageRow, { now, zone }: DayClock): NeedItem {
+  const words = message.question ?? oneLine(message.text, DETAIL_CHARS);
+  const day = dayWords(message.at, now, zone);
+  // "Tomorrow" in a text of Tuesday is Wednesday. A reminder names its own day.
+  const hasDay = day === 'today' || message.kind === 'reminder';
   return {
     id: `message:${message.id}`,
     kind: 'message',
     title: message.title,
-    detail: message.question ?? oneLine(message.text, DETAIL_CHARS),
+    detail: hasDay ? words : `${day[0]!.toUpperCase()}${day.slice(1)}: ${words}`,
     at: message.at,
     jobId: message.jobId,
     messageId: message.id,

@@ -46,7 +46,7 @@
 .jobLink {
   border-radius: var(--radius-chip);
   color: inherit;
-  text-decoration: underline transparent;
+  text-decoration: underline var(--border-strong);
   text-underline-offset: 3px;
   transition: text-decoration-color var(--duration-fast) var(--ease-standard);
 }

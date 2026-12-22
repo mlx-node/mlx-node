@@ -225,6 +225,26 @@ describe('what may stand in it', () => {
     expect(Math.max(...lines.map((line) => line.length))).toBeLessThanOrEqual(202);
   });
 
+  it('leaves out a line that the model copied from the form', async () => {
+    const form = '<what the user asked and is not finished, with the day>';
+    const t = setup([lists([form, 'Pick a router', 'Is 3 < 4 and 5 > 4?'], [' <names, amounts> '])]);
+    t.store.say('agent', LONG);
+    t.quiet();
+    await t.handover.run();
+    expect(t.store.open?.handover).toBe('Open:\n- Pick a router\n- Is 3 < 4 and 5 > 4?');
+  });
+
+  it('keeps the note before it when the model gave back nothing but the form', async () => {
+    const t = setup([lists(['Pick a router']), lists(['<what is not finished>'], [], ['<what is finished>'])]);
+    t.store.say('agent', LONG);
+    t.quiet();
+    await t.handover.run();
+    t.store.say('agent', LONG);
+    t.quiet();
+    expect(await t.handover.run()).toBe('later');
+    expect(t.store.open).toMatchObject({ handover: 'Open:\n- Pick a router', handoverSeq: 1 });
+  });
+
   it('is not written from a sentence that was forgotten meanwhile', async () => {
     const t = setup();
     const secret = t.store.say('user', 'I am allergic to nuts');

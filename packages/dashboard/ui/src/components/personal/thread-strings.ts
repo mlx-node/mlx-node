@@ -91,7 +91,7 @@ export const THREAD = {
   brief: {
     title: 'Brief',
     report: 'Full brief',
-    quiet: 'Nothing needs you today.',
+    quiet: 'Nothing new for today.',
   },
 
   plan: {
@@ -151,6 +151,15 @@ export const THREAD = {
     elsewhere: 'Your notes stay out of the engine of another computer',
   },
 
+  /** The words of the menu bar. */
+  menu: {
+    label: 'Pause and settings',
+    hour: 'Pause for an hour',
+    tomorrow: 'Pause until tomorrow',
+    pause: 'Pause',
+    resume: 'Resume',
+  },
+
   search: {
     open: 'Search the conversation',
     label: 'Search the conversation',
@@ -171,12 +180,13 @@ export const THREAD = {
     title: 'What should {name} do for you?',
     description: 'Pick an idea or write your own.',
     groups: { remind: 'Remind', watch: 'Watch', prepare: 'Prepare', remember: 'Remember' },
+    /** `web`: it needs a web search. */
     prompts: [
       {
         id: 'stretch',
         group: 'remind',
         title: 'Remind me in 2 minutes to stretch',
-        description: 'See if notifications come through',
+        description: 'Go to another app to see the notification',
         prompt: 'Remind me in 2 minutes to stretch',
       },
       {
@@ -203,6 +213,7 @@ export const THREAD = {
       {
         id: 'topic',
         group: 'watch',
+        web: true,
         title: 'Watch a topic',
         description: 'Only when something new comes up',
         prompt: 'Watch the news about the next launch of a Mac Studio. Tell me only when there is a date.',
@@ -217,6 +228,7 @@ export const THREAD = {
       {
         id: 'reading',
         group: 'prepare',
+        web: true,
         title: 'Something to read each morning',
         description: 'Three articles with a sentence for each',
         prompt:
@@ -225,6 +237,7 @@ export const THREAD = {
       {
         id: 'compare',
         group: 'prepare',
+        web: true,
         title: 'Compare things in the background',
         description: 'A message comes when it is done',
         prompt: 'Compare three quiet mechanical keyboards in the background and tell me which one to buy',
@@ -267,6 +280,8 @@ export const THREAD = {
   },
 
   rows: {
+    /** Of a reminder or a task that was just set. */
+    change: 'Change',
     undo: 'Undo',
     undone: 'Undone',
     /** Undo was pressed too late. */

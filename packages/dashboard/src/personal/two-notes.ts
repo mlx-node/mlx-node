@@ -259,9 +259,9 @@ function isIn(word: string, words: Iterable<string>): boolean {
   return [...words].some((other) => sameStart(word, other));
 }
 
-/** The real words of `old`, without the person it is about. */
+/** The real words of `old`, without the person it is about. "Lives in Vienna" is about nobody called Lives. */
 function matterOf(old: string): string[] {
-  const subject = subjectOf(old);
+  const subject = AFTER_VERB.has(wordsOf(old)[1]?.text) ? null : subjectOf(old);
   const who = [subject?.name, subject?.family].filter((name) => name !== null && name !== undefined);
   const about = who
     .filter((name) => HAS_CJK.test(name))

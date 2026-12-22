@@ -85,7 +85,7 @@ export function readRunOutput(value: unknown, context: OutputContext): RunOutput
     question: question === '' ? null : question,
     actBy: typeof raw.act_by === 'string' ? readDeadline(raw.act_by.slice(0, 80), context.clock) : null,
     sources: keptSources(raw.sources, context.pages),
-    stop: raw.stop === true,
+    stop: raw.stop === true || (typeof raw.stop === 'string' && raw.stop.trim().toLowerCase() === 'true'),
     reason: shownLine(raw.reason, REASON_CHARS, context),
   };
 }
@@ -124,9 +124,11 @@ export function readBriefOutput(value: unknown, items: number, context: OutputCo
 }
 
 function keptSources(value: unknown, pages: readonly PersonalSource[]): PersonalSource[] {
-  if (!Array.isArray(value)) return [];
+  // Some models write the list as one text.
+  const given: unknown = typeof value === 'string' ? value.split(/,?\s+/) : value;
+  if (!Array.isArray(given)) return [];
   const kept: PersonalSource[] = [];
-  for (const address of value.slice(0, 50)) {
+  for (const address of given.slice(0, 50)) {
     if (typeof address !== 'string' || kept.some((source) => source.url === address)) continue;
     const page = pages.find((known) => known.url === address);
     if (page !== undefined) kept.push(cleanSource(page));

@@ -115,8 +115,8 @@ export function runStore(
     }>,
   ): void {
     db.run(
-      `UPDATE runs SET state = ?, result = ?, why = ?, ended_at = ?, sources = coalesce(?, sources), tokens = ?, output = ?
-        WHERE n = ?`,
+      `UPDATE runs SET state = ?, result = ?, why = ?, ended_at = ?, sources = coalesce(?, sources), tokens = ?, output = ?,
+        input = NULL, input_sources = '[]' WHERE n = ?`,
       how.state,
       how.result,
       how.why,
@@ -233,7 +233,7 @@ export function runStore(
           run.n,
         )!;
         if (cut && cuts > 0) {
-          const why = 'Portato closed twice while this was running.';
+          const why = 'Portato closed two times while it ran.';
           end(run.n, { at: db.now(), state: 'failed', result: 'failed', why });
           return null;
         }

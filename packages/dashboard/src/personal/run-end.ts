@@ -3,7 +3,7 @@
  * for the brief. A run that needs no model (a reminder, a short brief) begins and ends here.
  */
 
-import { briefMessage, collectBrief, keptMessage, type BriefLine } from './brief.js';
+import { briefMessage, collectBrief, keptMessage, NOTHING_TODAY, type BriefLine } from './brief.js';
 import type { DayClock } from './day-words.js';
 import { judge, quietEnd, sentence, type GateInput, type Verdict } from './gate.js';
 import { namesOf } from './monitor/text.js';
@@ -11,7 +11,7 @@ import { shownLine, type BriefOutput } from './output.js';
 import type { JobPatch, JobRow, MessageRow, NewMessage, PersonalNotices, PersonalStore, RunEnd } from './ports.js';
 import { sendDue } from './tell.js';
 import type { PersonalRun, PersonalSettings, PersonalSource, RunResult } from './types.js';
-import { dateIn, localOf, momentWords, startOfDay, zoneOf } from './zone-time.js';
+import { dateIn, startOfDay, storedMoment, zoneOf } from './zone-time.js';
 
 export interface RunEndsDeps {
   store: PersonalStore;
@@ -247,7 +247,7 @@ export class RunEnds {
     const { store } = this.deps;
     const message = this.briefFor(run, lines, picked);
     const isEmpty = message.points.length === 0;
-    const why = sentence(use.why ?? '') || (isEmpty ? 'Nothing needs you today.' : 'It is the brief of the day.');
+    const why = sentence(use.why ?? '') || (isEmpty ? NOTHING_TODAY : 'It is the brief of the day.');
     const done = store.finishRun(
       run.id,
       {
@@ -296,7 +296,8 @@ export class RunEnds {
     }
     const job = run.jobId === null ? null : store.job(run.jobId);
     if (job === null) return;
-    const outcome = { ok: false, why: 'Portato closed two times while it ran.' } as const;
+    // The run has the reason that the store closed it with.
+    const outcome = { ok: false, why: store.run(run.id)?.why ?? run.why } as const;
     const verdict = this.judged(job, run, outcome);
     if (verdict.to === 'message') store.addMessage(messageFor(job, run, verdict, outcome), now);
     // As at any other end: a job that the user changed meanwhile goes on as it is now.
@@ -370,9 +371,9 @@ export function plainMessage(kind: NewMessage['kind'], title: string, text: stri
 }
 
 function reminderText(run: PersonalRun, planned: number | null, now: number, zone: string): string {
-  if (planned === null) return 'You asked for this reminder now.';
-  if (run.cause !== 'late') return `Reminder for ${localOf(planned, zone).time}.`;
-  return `It was for ${momentWords(planned, now, zone)}. It comes late.`;
+  if (planned === null) return 'You asked for this reminder.';
+  const when = storedMoment(planned, now, zone);
+  return run.cause === 'late' ? `It was for ${when}. It comes late.` : `Reminder for ${when}.`;
 }
 
 function dropLines(store: PersonalStore, lines: readonly BriefLine[]): void {

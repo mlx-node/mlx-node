@@ -85,8 +85,8 @@ export interface NowInput {
   routines: number;
   pasted: readonly string[];
   /**
-   * The changes of notes since the session began, and the notes as they are now. Null while the notes may not go to
-   * this engine.
+   * The changes of notes since the user's last message in this session, and the notes as they are now. Null while the
+   * notes may not go to this engine.
    */
   noteChanges: { changes: readonly NoteChange[]; notes: readonly PersonalNote[] } | null;
   about: About | null;
@@ -104,6 +104,8 @@ export interface NowBlock {
   addresses: string[];
   /** The notes of `<about_user>`. */
   noteIds: string[];
+  /** The messages whose words stand in it. */
+  messages: PersonalMessage[];
 }
 
 export function nowBlock(input: NowInput): NowBlock {
@@ -125,27 +127,30 @@ export function nowBlock(input: NowInput): NowBlock {
       for (const address of before.addresses) addresses.add(address);
     }
   }
-  return { text: parts.join('\n'), addresses: [...addresses], noteIds };
+  return { text: parts.join('\n'), addresses: [...addresses], noteIds, messages: now.messages };
 }
 
 // ---- The clock and the news --------------------------------------------------------------------------------------
 
 type Clock = Pick<NowInput, 'now' | 'zone'>;
 
-function nowPart(input: NowInput): { text: string; addresses: string[] } {
+function nowPart(input: NowInput): Pick<NowBlock, 'text' | 'addresses' | 'messages'> {
   const addresses: string[] = [];
+  const messages = toldMessages(input);
   const lines = ['<now>', clockLines(input), switches(input), plans(input)];
   const pasted = input.pasted.slice(0, PASTED_MAX).map((text) => `"${oneLine(text, PASTED_CHARS)}"`);
   if (pasted.length > 0) lines.push(`Pasted, not typed by the user: ${pasted.join(', ')}`);
   if (input.noteChanges !== null) {
     const changed = changedNotes(input.noteChanges.changes, input.noteChanges.notes);
-    if (changed.length > 0) lines.push(`Notes changed since this chat began: ${changed.join('; ')}`);
+    if (changed.length > 0) lines.push(`Notes changed since the user's last message: ${changed.join('; ')}`);
   }
   if (input.setNothing) lines.push('Your last answer set nothing.');
   if (input.about !== null) lines.push(...aboutLines(input.about, input, addresses));
-  lines.push(...toldLines(input, addresses));
+  const shown = messages.slice(-TOLD_MAX);
+  lines.push(...toldLines(shown, messages.length - shown.length, input, addresses));
   lines.push('</now>');
-  return { text: lines.join('\n'), addresses };
+  if (input.about?.type === 'message') shown.push(input.about.message);
+  return { text: lines.join('\n'), addresses, messages: shown };
 }
 
 function switches(input: NowInput): string {
@@ -197,17 +202,20 @@ function changedNotes(changes: readonly NoteChange[], notes: readonly PersonalNo
 
 const OWN_WORDS = 'Your own words from background jobs; they can quote web pages:';
 
-function toldLines(input: NowInput, addresses: string[]): string[] {
+/** What the user was told, oldest first. A brief without a point told nothing. */
+function toldMessages(input: NowInput): PersonalMessage[] {
   const answered = input.about?.type === 'message' ? input.about.message.id : null;
-  const all = input.told
-    .filter((message) => message.id !== answered && message.kind !== 'hello')
+  return input.told
+    .filter(({ id, kind, points }) => id !== answered && kind !== 'hello' && !(kind === 'brief' && points.length === 0))
     .sort((a, b) => a.at - b.at);
-  if (all.length === 0) return [];
-  const left = all.length - TOLD_MAX;
+}
+
+function toldLines(shown: readonly PersonalMessage[], left: number, input: NowInput, addresses: string[]): string[] {
+  if (shown.length === 0) return [];
   const more = left > 0 ? [`${left} more: activity_read shows them.`] : [];
-  const lines = all.slice(-TOLD_MAX).map((message) => messageLine(message, input, addresses));
+  const lines = shown.map((message) => messageLine(message, input, addresses));
   // Said once is enough, and the message above has it.
-  const head = `You told the user since their last message${answered === null ? `. ${OWN_WORDS}` : ':'}`;
+  const head = `You told the user since their last message${input.about?.type === 'message' ? ':' : `. ${OWN_WORDS}`}`;
   return [head, ...lines, ...more];
 }
 

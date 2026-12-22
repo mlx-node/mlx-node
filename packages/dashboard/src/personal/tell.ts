@@ -9,7 +9,7 @@ const SINGLE_MAX = 2;
 const idsOf = (messages: readonly MessageRow[]): string[] => messages.map((message) => message.id);
 
 /** What a notification says under its title. */
-function bodyOf(message: MessageRow): string {
+export function bodyOf(message: MessageRow): string {
   const points = message.points.map((point) => point.text).join(' · ');
   return withoutMarkdown([points || message.text, message.question ?? ''].filter((part) => part !== '').join('\n'));
 }

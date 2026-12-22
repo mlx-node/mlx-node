@@ -63,6 +63,8 @@ public final class PersonalStore {
   }
   /// Oldest first. Each one stays until it goes or the person throws it away.
   public private(set) var unsent: [Unsent] = []
+  /// Goes up with each message that the person sends here, also when it fails. The page then shows its end.
+  public private(set) var sends = 0
   private struct KeptEdit {
     var edit: PlanEdit
     var version: Date?
@@ -470,7 +472,9 @@ public final class PersonalStore {
   @discardableResult
   public func answer(_ id: String, _ answer: MessageAnswer) async throws(RemoteError) -> Delivery {
     let before = known[id]
-    show(answer, on: id)
+    // "This evening" is that of the computer, also when it hears of it later.
+    let fixed = answer.fixed(now: now(), calendar: times().hostCalendar)
+    show(fixed, on: id)
     outbox.drop(message: id, host: host)
     do throws(RemoteError) {
       let result = try await call("POST", "/api/personal/messages/\(id)/answer", answer.json)
@@ -480,7 +484,7 @@ public final class PersonalStore {
     } catch {
       switch error {
       case .disconnected, .unknownOutcome, .timeout:
-        outbox.add(answer, to: id, host: host)
+        outbox.add(fixed, to: id, host: host)
         // The link can still be there, and then no new one sends it.
         if error != .disconnected { sendLater() }
         return .waits
@@ -507,7 +511,7 @@ public final class PersonalStore {
     case .later(let until):
       guard message.state != .done else { return }
       message.state = .later
-      if case .at(let date) = until.fixed(now: now()) { message.laterUntil = date }
+      if case .at(let date) = until { message.laterUntil = date }
     }
   }
 
@@ -561,6 +565,7 @@ public final class PersonalStore {
   public func send(
     _ text: String, attachments: [Attachment] = [], pasted: [String]?, about: PersonalSubject? = nil
   ) async throws(RemoteError) {
+    sends += 1
     lastSent = Sent(text: text, attachments: attachments, pasted: pasted, about: about)
     var body: [String: JSON] = ["text": .string(text)]
     if let pasted { body["pasted"] = .array(pasted.map(JSON.string)) }
@@ -606,6 +611,13 @@ public final class PersonalStore {
   // MARK: Jobs
 
   public func job(_ id: String?) -> PersonalJob? { id.flatMap { id in jobs?.first { $0.id == id } } }
+
+  /// When a job that is on comes next. The pause of Personal holds routines and monitors, but no reminder and no task.
+  public func next(_ job: PersonalJob, at now: Date) -> String? {
+    let times = times(at: now), isHeld = job.kind == .routine || job.kind == .monitor
+    guard let state, state.isPaused, isHeld, job.state == .on else { return times.next(job) }
+    return times.paused(until: state.pausedUntil)
+  }
 
   private func take(job json: JSON) throws(RemoteError) {
     guard let job = PersonalJob(json) else { throw .unknownOutcome }
@@ -673,7 +685,7 @@ public final class PersonalStore {
 
   /// What the person typed in the editor of `job` and did not save. Nil when the job changed since then.
   public func keptEdit(of job: String, version: Date?) -> PlanEdit? {
-    edits[job].flatMap { $0.version == version ? $0.edit : nil }
+    edits[job].flatMap { $0.version == version ? $0.edit.again(now: now()) : nil }
   }
 
   /// Nil: the person saved it or cancelled.

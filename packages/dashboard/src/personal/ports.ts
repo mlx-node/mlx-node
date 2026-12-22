@@ -236,8 +236,8 @@ export interface PersonalStore {
    * `asked`: the rows in which the user asked for it, which go with it.
    */
   forgetNote(id: string, by: NoteAuthor, batch?: string, asked?: readonly number[]): NoteChange | null;
-  /** The note's day passed, or a newer one says something else. */
-  endNote(id: string, by: NoteAuthor, batch?: string): NoteChange | null;
+  /** The note's day passed, or a newer one says something else. `merge`: another note says all of it. */
+  endNote(id: string, by: NoteAuthor, batch?: string, op?: 'end' | 'merge'): NoteChange | null;
   /** Best match first. Marks nothing. */
   searchNotes(query: string, max: number): PersonalNote[];
   usedNotes(ids: readonly string[], at: number): void;

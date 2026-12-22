@@ -418,6 +418,22 @@ describe('notes', () => {
     expect(() => service.forgetNote('n_99')).toThrow('This note is gone.');
   });
 
+  it('come with the jobs in the export: when each is next, and how long it is paused', async () => {
+    const { service } = await testService();
+    const plan: JobInput['plan'] = { type: 'week', days: ['tue'], time: '18:00', every: 2, from: '2026-12-29' };
+    await service.addJob(quietRoutine({ title: 'Bins', plan }));
+    await service.addJob(quietRoutine({ title: 'Shops', plan: { type: 'every', minutes: 60 } }));
+    const later = await service.addJob(quietRoutine({ title: 'Papers', plan }));
+    service.setJobState(later.id, 'paused', at(8, 0, 2));
+    const gone = await service.addJob(quietRoutine({ title: 'Prices', plan }));
+    service.setJobState(gone.id, 'paused');
+    const { text } = service.exportNotes();
+    expect(text).toContain('- Bins (Every second Tuesday at 18:00, on, next Tuesday 2026-12-29 18:00)');
+    expect(text).toContain('- Shops (Every hour, on)');
+    expect(text).toContain('- Papers (Every second Tuesday at 18:00, paused until Thursday 2026-12-24 08:00)');
+    expect(text).toContain('- Prices (Every second Tuesday at 18:00, paused)');
+  });
+
   it('refuse an undo that would undo a later change too', async () => {
     const { service } = await testService();
     const note = service.addNote({ kind: 'fact', text: 'Lives in Berlin.' });

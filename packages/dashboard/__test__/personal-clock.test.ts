@@ -33,7 +33,7 @@ describe('reminders', () => {
     expect(texts(parts)).toEqual([]);
     await parts.after(1);
     await parts.after(20_000);
-    expect(texts(parts)).toEqual(['Reminder for 09:14.']);
+    expect(texts(parts)).toEqual(['Reminder for Tue, Dec 22 at 09:14.']);
     expect(parts.store.job('j_1')?.state).toBe('ended');
     expect(parts.notices.told).toMatchObject([{ kind: 'reminder', title: 'Call Lena', needsPerson: true }]);
     // No model was asked.
@@ -47,10 +47,19 @@ describe('reminders', () => {
     });
     await parts.at(at('2026-12-25T11:00'));
     expect(texts(parts).sort()).toEqual([
-      'It was for Tuesday at 09:14. It comes late.',
-      'It was for today at 09:00. It comes late.',
+      'It was for Fri, Dec 25 at 09:00. It comes late.',
+      'It was for Tue, Dec 22 at 09:14. It comes late.',
     ]);
     expect(next(parts, 'j_2')).toBe('Saturday 2026-12-26 09:00');
+  });
+
+  test('told late and put off to another day, it still names the right day', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(reminder('Bins', at('2026-12-22T23:55'))));
+    await parts.at(at('2026-12-23T00:05'));
+    parts.store.answerMessage('m_1', 'later', parts.clock.now, { until: at('2026-12-24T08:00') });
+    await parts.at(at('2026-12-24T08:00'));
+    const text = 'It was for Tue, Dec 22 at 23:55. It comes late.';
+    expect(parts.notices.told.map((message) => message.text)).toEqual([text, text]);
   });
 
   test('more than two late ones are one notification, each with its own card', async () => {
@@ -91,9 +100,108 @@ describe('reminders', () => {
       { nextAt: null },
     );
     await parts.restart(true);
-    expect(texts(parts)).toEqual(['Reminder for 08:14.']);
+    expect(texts(parts)).toEqual(['Reminder for Tue, Dec 22 at 08:14.']);
     await parts.restart(true);
     expect(texts(parts)).toHaveLength(1);
+  });
+});
+
+describe('a disk that is full', () => {
+  type Write = 'claimRun' | 'finishRun' | 'returnMessages' | 'notified';
+  /** While `isFull` the store reads, and `write` throws. */
+  const onFullDisk = async (job: NewJob, write: Write = 'claimRun') => {
+    const parts = await personalParts({}, (store) => store.addJob(job));
+    const disk = { isFull: false };
+    const real = parts.store[write] as (...args: unknown[]) => never;
+    vi.spyOn(parts.store, write).mockImplementation((...args: unknown[]) => {
+      if (disk.isFull) throw new Error('database or disk is full');
+      return real(...args);
+    });
+    return { parts, disk };
+  };
+  const ticks = async (parts: Parts, count: number): Promise<void> => {
+    for (let i = 0; i < count; i++) await parts.after(20_000);
+  };
+  const FULL = 'Reminder for Tue, Dec 22 at 09:14. Personal cannot save now: the disk may be full.';
+
+  test.each(['claimRun', 'finishRun'] as const)(
+    'a due reminder is told all the same, once (%s fails)',
+    async (write) => {
+      const { parts, disk } = await onFullDisk(reminder('Pills', START + HOUR), write);
+      disk.isFull = true;
+      await parts.after(HOUR);
+      await ticks(parts, 9);
+      expect(parts.notices.told).toMatchObject([{ kind: 'reminder', title: 'Pills', text: FULL, needsPerson: true }]);
+      expect(texts(parts)).toEqual([]);
+      disk.isFull = false;
+      await ticks(parts, 2);
+      // Its card comes with the first write, and its notification takes the place of the first one.
+      expect(texts(parts)).toHaveLength(1);
+      expect(parts.notices.told).toHaveLength(2);
+      expect(parts.notices.gone).toEqual([parts.notices.told[0]!.id]);
+    },
+  );
+
+  test.each(['returnMessages', 'notified'] as const)(
+    'one that the user put off is told too (%s fails)',
+    async (write) => {
+      const { parts, disk } = await onFullDisk(reminder('Pills', START), write);
+      parts.store.answerMessage('m_1', 'later', START, { until: START + HOUR });
+      parts.notices.told = [];
+      disk.isFull = true;
+      await parts.after(HOUR);
+      await ticks(parts, 9);
+      expect(parts.notices.told).toMatchObject([
+        { kind: 'reminder', title: 'Pills', text: FULL.replace('09:14', '08:14') },
+      ]);
+    },
+  );
+
+  test('it is told once from memory, also when the disk takes one write and not the next one', async () => {
+    const { parts, disk } = await onFullDisk(reminder('Pills', START + HOUR));
+    const free = new Map<Write, () => void>();
+    for (const write of ['finishRun', 'notified'] as const) {
+      const spy = vi.spyOn(parts.store, write).mockImplementation(() => {
+        throw new Error('database or disk is full');
+      });
+      free.set(write, () => spy.mockRestore());
+    }
+    disk.isFull = true;
+    await parts.after(HOUR);
+    await ticks(parts, 5);
+    disk.isFull = false;
+    await ticks(parts, 5);
+    free.get('finishRun')!();
+    await ticks(parts, 5);
+    expect(parts.notices.told.map((message) => message.text)).toEqual([FULL]);
+    expect(parts.notices.gone).toEqual([]);
+    free.get('notified')!();
+    await ticks(parts, 5);
+    expect(parts.notices.told).toHaveLength(2);
+    expect(parts.notices.gone).toEqual([parts.notices.told[0]!.id]);
+  });
+
+  test('one write that fails is no full disk: the reminder comes with the next tick', async () => {
+    const { parts, disk } = await onFullDisk(reminder('Pills', START + HOUR));
+    disk.isFull = true;
+    await parts.after(HOUR);
+    disk.isFull = false;
+    await ticks(parts, 9);
+    expect(parts.notices.told.map((message) => message.text)).toEqual(['Reminder for Tue, Dec 22 at 09:14.']);
+  });
+
+  test('one that comes each day is told each day', async () => {
+    const job = reminder('Pills', at('2026-12-22T09:00'), { plan: daily('09:00') });
+    const { parts, disk } = await onFullDisk(job);
+    disk.isFull = true;
+    for (const day of ['22', '23']) {
+      await parts.at(at(`2026-12-${day}T09:00`));
+      await ticks(parts, 9);
+    }
+    expect(parts.notices.told.map((message) => message.text)).toEqual([
+      expect.stringContaining('Tue, Dec 22 at 09:00'),
+      expect.stringContaining('Wed, Dec 23 at 09:00'),
+    ]);
   });
 });
 
@@ -109,7 +217,7 @@ describe('routines', () => {
     expect(parts.host.runs).toHaveLength(1);
     expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({
       result: 'missed',
-      why: 'Its time was today at 09:00, more than 12 hours ago.',
+      why: 'Its time was Fri, Dec 25 at 09:00, more than 12 hours ago.',
     });
     expect(next(parts)).toBe('Saturday 2026-12-26 09:00');
   });
@@ -173,7 +281,7 @@ describe('pause', () => {
     expect(texts(parts)).toEqual([]);
     await parts.after(HOUR);
     // Its only time passed in the pause: better late than never.
-    expect(texts(parts)).toEqual([expect.stringContaining('It was for today at 09:14.')]);
+    expect(texts(parts)).toEqual([expect.stringContaining('It was for Tue, Dec 22 at 09:14.')]);
     await parts.after(2 * DAY);
     expect(parts.host.runs).toHaveLength(0);
     expect(parts.store.job('j_1')).toMatchObject({ state: 'on', pausedUntil: null });
@@ -213,7 +321,7 @@ test('on again after off: no catch-up, and the times that passed are in one mess
   parts.runner.open();
   parts.ticker.start();
   await settle();
-  expect(texts(parts)).toEqual(['This did not happen while Personal was off:\n- Call Lena (Tuesday at 09:14)']);
+  expect(texts(parts)).toEqual(['This did not happen while Personal was off:\n- Call Lena (Tue, Dec 22 at 09:14)']);
   expect(parts.notices.told).toEqual([]);
   expect(parts.host.runs).toHaveLength(0);
   expect(parts.checker.looks).toHaveLength(1);
@@ -222,6 +330,25 @@ test('on again after off: no catch-up, and the times that passed are in one mess
   await parts.at(at('2026-12-25T09:00'));
   expect(parts.store.messages({ limit: 9 })[0]?.kind).toBe('brief');
 });
+
+test.each(['addMessage', 'patchJob', 'setMeta'] as const)(
+  'on again after off, and %s fails: no reminder is lost',
+  async (write) => {
+    const parts = await personalParts({}, (store) => store.addJob(reminder('Pills', START + HOUR)));
+    await parts.ticker.stop();
+    await parts.runner.off();
+    parts.clock.now += DAY;
+    const spy = vi.spyOn(parts.store, write).mockImplementationOnce(() => {
+      throw new Error('database or disk is full');
+    });
+    expect(() => parts.ticker.turnOn()).toThrow('full');
+    spy.mockRestore();
+    parts.runner.open();
+    parts.ticker.start();
+    await settle();
+    expect(texts(parts).join('\n')).toMatch(/Pills \(Tue, Dec 22 at 09:14\)|It was for Tue, Dec 22 at 09:14\./);
+  },
+);
 
 test('on again after off: the tasks that the switch stopped are in the message, once', async () => {
   const task = (title: string): NewJob =>

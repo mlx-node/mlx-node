@@ -102,6 +102,6 @@ export function personalCallWords(call: PersonalCall, moment: TimeWords['local']
     case 'job-data':
       return words.jobData;
     case 'error':
-      return words.failed;
+      return head.code === 'no-web' ? words.noWeb : words.failed;
   }
 }

@@ -16,7 +16,7 @@ import {
 } from './page-diff.js';
 import { lookForTerms, pageUnits, plainUnit, unitsAround } from './page-units.js';
 import { readValidators, type SiteReader, type SiteText, writeValidators } from './site-reader.js';
-import { changeData, firstData, line, namesOf, quoted, readSeen, shortHash, strings } from './text.js';
+import { changeData, firstData, line, namesOf, quoted, readSeen, shortHash, strings, tagLimit } from './text.js';
 
 const SEEN_VERSION = 1;
 /** Text kept for "Before". Past it a paragraph is known by its key: a change still shows, its old text does not. */
@@ -48,7 +48,7 @@ export async function lookAtPage(
     // Nothing changed at this look, so no place has changed in each of the last ones.
     return { type: 'same', seen: JSON.stringify({ ...known, streaks: {} }) };
   }
-  const page = readableText(reply.text, reply.contentType);
+  const page = readableText(reply.text, reply.contentType, undefined, tagLimit(reply.text));
   const all = pageUnits(page?.text ?? '');
   if (page === null || all.length === 0) return siteFailure('no-text');
   const units = unitsAround(all, terms);

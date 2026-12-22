@@ -508,6 +508,16 @@ const REPLACES: Change[] = [
   ['Der Nutzer wohnt in Wien.', 'Ich bin nach Graz gezogen', 'Der Nutzer wohnt in Graz.'],
   ['El usuario trabaja en Seat.', 'Tengo un trabajo nuevo en Ford', 'El usuario trabaja en Ford.'],
   ['用户在西门子工作', '我换工作了，在博世工作', '用户在博世工作'],
+  // Without "the user", a note begins with its verb.
+  ['Lives in Vienna.', 'I moved to Graz last week', 'Lives in Graz.'],
+  ['Lives in Vienna.', 'I moved to Graz last week', 'The user lives in Graz.'],
+  ['The user lives in Vienna.', 'I moved to Graz last week', 'Lives in Graz.'],
+  ['Works at Siemens.', 'I changed jobs, I work at SAP now', 'Works at SAP.'],
+  ['Goes to the gym on Mondays.', 'I go to the gym on Thursdays now', 'Goes to the gym on Thursdays.'],
+  ['Wohnt in Wien.', 'Ich bin nach Graz gezogen', 'Wohnt in Graz.'],
+  ['Habite à Lille.', "J'habite maintenant à Nantes", 'Habite à Nantes.'],
+  ['Vive en Madrid.', 'Ahora vivo en Sevilla', 'Vive en Sevilla.'],
+  ['Luis vive en Madrid.', 'Luis vive ahora en Sevilla', 'Luis vive en Sevilla.'],
 ];
 
 /** The old note stays, and the new one stands beside it. */
@@ -547,6 +557,13 @@ const BESIDE: Change[] = [
   ['Lena spricht Deutsch.', 'Lena spricht jetzt Spanisch', 'Lena spricht Spanisch.'],
   ["L'utilisateur parle allemand.", 'Maintenant je parle espagnol', "L'utilisateur parle espagnol."],
   ['用户会说德语', '我现在会说西班牙语', '用户会说西班牙语'],
+  ['Lena lives in Vienna.', 'I moved to Graz last week', 'Lives in Graz.'],
+  ['Lives in Vienna.', 'Lena moved to Graz', 'Lena lives in Graz.'],
+  ['Thomas works at Siemens.', 'I work at SAP now', 'Works at SAP.'],
+  ['Luis vive en Madrid.', 'Ahora vivo en Sevilla', 'Vive en Sevilla.'],
+  ['Louis habite à Lille.', "J'habite maintenant à Nantes", 'Habite à Nantes.'],
+  ['The user is allergic to nuts.', "I'm not allergic to eggs, I can eat eggs", 'The user can eat eggs.'],
+  ['The user works at Siemens.', "I don't work on Fridays", 'The user is free on Fridays.'],
 ];
 
 describe('a note with the id of an old one', () => {
@@ -587,6 +604,9 @@ describe('the end of a note', () => {
     ['用户有一只狗叫波波', '波波去世了'],
     ['Works at Siemens.', 'I left Siemens'],
     ['The user is a teacher.', "I'm no longer a teacher"],
+    ['The user drinks two cups of coffee a day.', "I don't drink coffee"],
+    ['The user is allergic to nuts.', "I'm not allergic to nuts after all"],
+    ['The user goes to the gym on Mondays.', "I don't go to the gym any more"],
   ])('comes for "%s" with "%s"', (old, said) => {
     expect(mayEnd(old, said)).toBe(true);
   });
@@ -615,6 +635,15 @@ describe('the end of a note', () => {
     ['莉娜对坚果过敏', '莉娜搬到上海了'],
     ['The user speaks German.', 'I speak Spanish now'],
     ['Thomas likes tea.', 'I stopped drinking tea'],
+    ['The user is allergic to nuts.', "I'm not allergic to eggs"],
+    ['Mia is allergic to cats.', 'Mia is not allergic to dogs'],
+    ['The user works at Siemens.', "I don't work on Fridays"],
+    ['The user lives in Vienna.', "I don't live alone"],
+    ['The user speaks Polish.', "I don't speak Czech"],
+    ['The user takes the train to work.', "I won't take the train on Friday"],
+    ['Der Nutzer isst gern Pizza.', 'Ich esse keine Pilze'],
+    ["L'utilisateur travaille à Lille.", 'Je ne travaille pas le mercredi'],
+    ['El usuario vive en Madrid.', 'No vivo solo'],
   ])('does not come for "%s" with "%s"', (old, said) => {
     expect(mayEnd(old, said)).toBe(false);
   });

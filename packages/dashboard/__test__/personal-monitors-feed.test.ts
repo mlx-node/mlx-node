@@ -139,6 +139,16 @@ describe('the entries of a feed', () => {
     expect(readFeed(rss(fill(item(1))), BASE)?.entries).toHaveLength(MAX_ENTRIES);
   });
 
+  it('takes no longer than the length of the file for markup inside an entry', () => {
+    for (const part of ['<a b='.repeat(3_900), `${'<nav><form>'.repeat(400)}${'</ '.repeat(5_000)}`]) {
+      const markup = `<title><![CDATA[${part}]]></title><description><![CDATA[<p>Hi</p>${part}]]></description>`;
+      const started = performance.now();
+      const feed = readFeed(rss(`<item>${markup}</item>`.repeat(50)), BASE)!;
+      expect(feed.entries.map((entry) => entryText(entry.body, 200))).toHaveLength(50);
+      expect([part.slice(0, 12), performance.now() - started < 5_000]).toEqual([part.slice(0, 12), true]);
+    }
+  });
+
   it('finds the feed a page names in its head', () => {
     const page = (link: string): string =>
       `<!doctype html><html><head><title>1 < 2</title><script>if (a<b && c=="x) y()</script>${link}</head><body></body>`;

@@ -172,7 +172,9 @@ describe('AgentRoutines', () => {
     expect(words({ state: 'paused', problem: 'The search did not answer.' })).toContain('The search did not answer.');
     expect(words({ state: 'paused', pausedUntil: atOf(NOW, '18:00') })).toContain('Paused until 18:00');
     expect(words({}, { pause: { until: atOf(NOW, '18:00') } })).toContain('Paused until 18:00');
-    expect(words({ kind: 'reminder' }, { pause: { until: null } })).toContain('Next: tomorrow at 08:00');
+    for (const kind of ['reminder', 'task'] as const) {
+      expect(words({ kind }, { pause: { until: null } })).toContain('Next: tomorrow at 08:00');
+    }
     const live = run('r', { state: 'running', endedAt: null, result: null });
     expect(words({ live }, { current: { runId: 'r', step: 'Reads two pages' } })).toContain('Reads two pages');
     expect(words({ live }, { current: { runId: 'other', step: 'Reads two pages' } })).not.toContain('Reads two pages');

@@ -16,6 +16,7 @@ enum PersonalWords {
   static func clock(_ date: Date) -> String { PersonalTimes().clock(date) }
   static func day(_ date: Date) -> String { PersonalTimes().day(date) }
   static func time(_ date: Date) -> String { PersonalTimes().time(date) }
+  static func by(_ date: Date) -> String { PersonalTimes().by(date) }
 
   /// What stands on this phone is from `since`.
   static func away(_ host: String, since: Date?) -> String {

@@ -15,11 +15,6 @@ export function partAddress(sessionId: string): string {
   return `/personal?part=${encodeURIComponent(sessionId)}`;
 }
 
-/** A note on the Memory page. */
-export function noteAddress(id: string): string {
-  return `/personal/memory?n=${encodeURIComponent(id)}`;
-}
-
 export const PERSONAL_SETTINGS = '/settings?section=personal';
 
 export const MONITORS = '/personal/routines?show=monitor';

@@ -10,7 +10,12 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
-import { LINKS_OF_PAGE_MAX, LINKS_USED_NOTE, OTHER_SITE_NOTE } from '../src/chat/agent/page-links.js';
+import {
+  LINKS_OF_PAGE_MAX,
+  LINKS_USED_NOTE,
+  OTHER_SITE_NOTE,
+  RUN_LINKS_USED_NOTE,
+} from '../src/chat/agent/page-links.js';
 import { personalToolsNote } from '../src/chat/agent/permissions.js';
 import { personalToolKeys } from '../src/chat/agent/profiles.js';
 import { personalAgentDirs, personalPaths } from '../src/chat/paths.js';
@@ -539,9 +544,9 @@ describe('what a message lets the agent open', () => {
     expect(notesOf(fake)).toHaveLength(1);
   });
 
-  it('says whether the running answer has text of somebody else', async () => {
+  it('says whether the chat has text of somebody else, from the page on until it ends', async () => {
     const slow = { sleepMs: 120 };
-    const { fake } = rig(
+    const { fake, personal } = rig(
       {
         prompts: [
           { match: 'plain', steps: [slow, { text: 'Yes.' }, ...DONE] },
@@ -551,7 +556,7 @@ describe('what a message lets the agent open', () => {
       },
       WEB,
     );
-    const id = await thread(fake);
+    let id = await thread(fake);
     const { threadHost } = fake.service;
     /** What the host says while it answers this message, each value once. */
     const during = async (text: string, more: Partial<ThreadPrompt> = {}): Promise<boolean[]> => {
@@ -565,11 +570,41 @@ describe('what a message lets the agent open', () => {
       return seen;
     };
     expect(await during('plain')).toEqual([false]);
-    expect(await during('open https://news.example/')).toEqual([false, true]);
-    expect(await during('sum up LETTER', { pasted: ['LETTER'] })).toEqual([true]);
     expect(await during('sum up https://a.example', { pasted: ['https://a.example'] })).toEqual([false]);
+    expect(await during('open https://news.example/')).toEqual([false, true]);
+    expect(await during('plain')).toEqual([true]);
+    expect(threadHost.hasRead(id)).toBe(true);
+    const read = id;
+    id = await thread(fake);
+    expect(await during('sum up LETTER', { pasted: ['LETTER'] })).toEqual([true]);
+    expect(await during('plain')).toEqual([true]);
+    id = await thread(fake);
     expect(await during('sum up', { attachments: [{ kind: 'file', name: 'a.txt', text: 'Hi' }] })).toEqual([true]);
-    expect(threadHost.hasRead(id)).toBe(false);
+
+    await fake.service.close();
+    personal.current = personalState({ conversationId: read });
+    const service = fake.restart();
+    await say(fake, read, 'plain');
+    expect(service.threadHost.hasRead(read)).toBe(true);
+  });
+
+  it('opens five links of all the pages of a run, and each address of its job', async () => {
+    const links = Array.from({ length: 7 }, (_, n) => `https://site-${n}.example/`);
+    const [feed, other] = ['https://feed.example/', 'https://other.example/'];
+    const steps = [
+      opens(feed, links.slice(0, 4).join(' ')),
+      ...links.slice(0, 3).map((link) => opens(link)),
+      opens(links[3]!, links.slice(4).join(' ')),
+      opens(links[4]!),
+      opens(links[5]!),
+      opens(links[4]!),
+      opens(other),
+      { end: { stopReason: 'end_turn', meta: { structuredOutput: { result: 'silent' } } } },
+    ];
+    const { fake } = rig({ runs: [{ steps }] }, WEB);
+    const input = { prompt: `Job: read ${feed} and ${other}`, addresses: [feed, other], web: true };
+    await fake.service.runHost.run(runInput({ ...input, maxTurns: 20 }));
+    expect(notesOf(fake)).toEqual([RUN_LINKS_USED_NOTE]);
   });
 
   it('takes no file that reads like the hidden block, and keeps the name of the block for it', async () => {

@@ -3,14 +3,14 @@
  * are in the store, so after sleep or a restart the first tick finds all that was missed, and each job catches up once.
  */
 
-import { BRIEF_LATE_MAX_MS, nextBriefAt } from './brief.js';
+import { BRIEF_LATE_MAX_MS, briefPlan, nextBriefAt } from './brief.js';
 import { firstTime, lastMissed, nextTime, ROUTINE_LATE_MAX_MS, timeAfter } from './plan.js';
-import type { JobRow, PersonalNotices, PersonalStore } from './ports.js';
-import { plainMessage } from './run-end.js';
+import type { JobRow, MessageRow, PersonalNotices, PersonalStore } from './ports.js';
+import { plainMessage, plannedAt } from './run-end.js';
 import type { Runner } from './runner.js';
-import { sendDue, sendReturned } from './tell.js';
+import { bodyOf, sendDue, sendReturned } from './tell.js';
 import type { PersonalRun, PersonalSettings } from './types.js';
-import { dateIn, momentWords, startOfDay, zoneOf } from './zone-time.js';
+import { dateIn, startOfDay, storedMoment, zoneOf } from './zone-time.js';
 
 export const TICK_MS = 20_000;
 const MINUTE_MS = 60_000;
@@ -18,10 +18,13 @@ const MINUTE_MS = 60_000;
 const LATE_MS = 3 * MINUTE_MS;
 /** The clock of the computer was put back when it is this far behind the last tick. */
 const BACK_MS = 5 * MINUTE_MS;
+/** A reminder that is still not told after so many ticks: the store takes no write. */
+const UNTOLD_TICKS = 3;
 /** The brief waits this long for the jobs that write into it. */
 const BRIEF_WAIT_MS = 15 * MINUTE_MS;
 const ROUTINE_RUNS_A_DAY = 24;
 const LIST_ROWS = 8;
+const LATER_MAX = 500;
 
 const TIME_KEY = 'clock.time';
 const ZONE_KEY = 'clock.zone';
@@ -62,6 +65,8 @@ export class Clock {
   /** When the brief first found jobs still at work. */
   private briefWaits: number | null = null;
   private chore: { stop: AbortController; done: Promise<void> } | null = null;
+  /** Reminders that were due and not told at the end of a tick: at how many ticks in a row. */
+  private untold = new Map<string, number>();
 
   constructor(private readonly options: ClockOptions) {}
 
@@ -110,6 +115,7 @@ export class Clock {
       ['notices', () => sendDue(store, notices, now())],
       ['mend', () => runner.mend()],
       ['runs', () => runner.pump()],
+      ['untold', () => this.tellUntold()],
       ['chores', () => this.startChore()],
     ];
   }
@@ -210,7 +216,7 @@ export class Clock {
       return;
     }
     if (now - planned > ROUTINE_LATE_MAX_MS) {
-      return this.miss(job, `Its time was ${momentWords(planned, now, this.zone())}, more than 12 hours ago.`);
+      return this.miss(job, `Its time was ${storedMoment(planned, now, this.zone())}, more than 12 hours ago.`);
     }
     const since = startOfDay(dateIn(now, this.zone()), this.zone());
     if (store.countRuns({ since, jobId: job.id }) >= ROUTINE_RUNS_A_DAY) {
@@ -259,6 +265,54 @@ export class Clock {
   }
 
   /**
+   * On a full disk the store takes no write, and a reminder is told all the same: once, from memory. Its card comes
+   * with the first write, and the notification of the card takes the place of this one.
+   */
+  private tellUntold(): void {
+    const { notices } = this.options;
+    const now = this.options.now();
+    const before = this.untold;
+    const due = this.dueReminders(now);
+    this.untold = new Map(due.map(({ id }) => [id, (before.get(id) ?? 0) + 1]));
+    for (const { id, title, text } of due) {
+      if (this.untold.get(id) !== UNTOLD_TICKS) continue;
+      const words = `${text} Personal cannot save now: the disk may be full.`;
+      notices.tell({ id, kind: 'reminder', title, text: words, needsPerson: true, at: now });
+    }
+    const over = [...before].filter(([id, ticks]) => ticks >= UNTOLD_TICKS && !this.untold.has(id));
+    if (over.length > 0) notices.over(over.map(([id]) => id));
+  }
+
+  /**
+   * Also what the user put off. A tick leaves one here only when a write failed: the claim of its run, the end of it,
+   * the return of its message, or the mark that it is told. Its id is the same in each of them, so a disk that takes
+   * one write and not the next one brings no second notification.
+   */
+  private dueReminders(now: number): Array<{ id: string; title: string; text: string }> {
+    const { store } = this.options;
+    const jobs = store.dueJobs(now).filter((job) => job.kind === 'reminder');
+    const runs = store.openRuns().filter((run) => run.kind === 'reminder');
+    const back = store.messages({ limit: LATER_MAX, later: true }).filter((message) => message.laterUntil! <= now);
+    const slotOf = (runId: string | null) => (runId === null ? undefined : store.runInput(runId)?.slot);
+    const cardOf = (message: MessageRow) => ({
+      id: `${message.jobId}:${slotOf(message.runId) ?? message.id}`,
+      title: message.title,
+      text: bodyOf(message),
+    });
+    // Another message that the user put off is told from here only when its return failed too.
+    const isOurs = (message: MessageRow) => message.kind === 'reminder' || this.untold.has(cardOf(message).id);
+    const words = (jobId: string | null, slot: string, title: string, madeAt: number) => {
+      const text = `Reminder for ${storedMoment(plannedAt(slot) ?? madeAt, now, this.zone())}.`;
+      return { id: `${jobId}:${slot}`, title, text };
+    };
+    return [
+      ...jobs.map((job) => words(job.id, `at:${this.timesOf(job).planned}`, job.title, now)),
+      ...runs.map((run) => words(run.jobId, slotOf(run.id) ?? '', run.title, run.createdAt)),
+      ...[...back, ...store.dueNotices(now).filter(isOurs)].map(cardOf),
+    ];
+  }
+
+  /**
    * Personal is on again after it was off: no catch-up. What repeats moves to its next time, and one message lists the
    * single times that passed and the tasks that ended with the switch. Call it before {@link start}.
    */
@@ -267,26 +321,28 @@ export class Clock {
     const { ends } = this.options.runner;
     const now = this.options.now();
     const zone = this.zone();
-    const passed: JobRow[] = [];
-    for (const job of store.jobs({ states: ['on'] })) {
-      if (job.nextAt === null || job.nextAt > now) continue;
-      if (job.plan.type === 'once') {
-        passed.push(job);
-        store.patchJob(job.id, { state: 'ended', nextAt: null });
-      } else {
-        store.patchJob(job.id, { nextAt: job.kind === 'monitor' ? now : timeAfter(job.plan, job.nextAt, now, zone) });
+    const due = store.dueJobs(now);
+    const rows = [
+      ...due
+        .filter((job) => job.plan.type === 'once')
+        .map((job) => `- ${job.title} (${storedMoment(job.nextAt!, now, zone)})`),
+      ...ends.dropped().map((title) => `- ${title} (stopped)`),
+    ];
+    // The list first: when a write fails, what is not in it comes late like any other, and nothing is lost.
+    if (rows.length > 0) {
+      const text = ['This did not happen while Personal was off:', ...rows.slice(0, LIST_ROWS)].join('\n');
+      const report = rows.length > LIST_ROWS ? rows.join('\n') : null;
+      store.addMessage({ ...plainMessage('reminder', 'While Personal was off', text), report }, now);
+      ends.forgetDropped();
+    }
+    for (const job of due) {
+      if (job.plan.type === 'once') store.patchJob(job.id, { state: 'ended', nextAt: null });
+      else {
+        const nextAt = job.kind === 'monitor' ? now : timeAfter(job.plan, job.nextAt!, now, zone);
+        store.patchJob(job.id, { nextAt });
       }
     }
     store.setMeta(BRIEF_KEY, null);
-    const rows = [
-      ...passed.map((job) => `- ${job.title} (${momentWords(job.nextAt!, now, zone)})`),
-      ...ends.dropped().map((title) => `- ${title} (stopped)`),
-    ];
-    if (rows.length === 0) return;
-    const text = ['This did not happen while Personal was off:', ...rows.slice(0, LIST_ROWS)].join('\n');
-    const report = rows.length > LIST_ROWS ? rows.join('\n') : null;
-    store.addMessage({ ...plainMessage('reminder', 'While Personal was off', text), report }, now);
-    ends.forgetDropped();
   }
 
   // ---- The brief -------------------------------------------------------------------------------------------------
@@ -296,19 +352,26 @@ export class Clock {
     const now = this.options.now();
     const zone = this.zone();
     const { brief } = this.options.settings();
-    // A new time counts from now on: a brief for this morning is not made up for in the afternoon.
-    const plan = JSON.stringify([brief.on, brief.time, brief.days, zone]);
-    const [kept, at] = JSON.parse(store.meta(BRIEF_KEY) ?? '[null, null]') as [string | null, number | null];
-    const setNext = (): void => store.setMeta(BRIEF_KEY, JSON.stringify([plan, nextBriefAt(brief, now, zone)]));
+    const plan = JSON.stringify([brief.on, brief.time, brief.days]);
+    const [kept, first, there]: [string | null, number | null, string | null] = JSON.parse(
+      store.meta(BRIEF_KEY) ?? '[null, null, null]',
+    );
+    const setNext = (after = now): void =>
+      store.setMeta(BRIEF_KEY, JSON.stringify([plan, nextBriefAt(brief, after, zone), zone]));
     if (!brief.on && !store.openRuns().some((run) => run.kind === 'brief')) runner.ends.tellKept();
+    // A new time counts from now on: a brief for this morning is not made up for in the afternoon.
     if (kept !== plan) return setNext();
-    if (at === null || at > now || isPaused()) return;
+    // After a flight the brief of the first morning comes late too.
+    if (there !== zone) return setNext(Math.min(first ?? now, now));
+    if (first === null || first > now || isPaused()) return;
+    // After days asleep the brief is for this morning, not for the first one that was missed.
+    const at = lastMissed(briefPlan(brief), first, now, zone);
     if (now - at > BRIEF_LATE_MAX_MS) {
       const run = store.claimRun({ ...this.briefRun(at, now), slot: `missed:${at}` });
       if (run !== null) runner.ends.cancel(run, 'Its time was more than 4 hours ago.', 'missed');
       return setNext();
     }
-    if (this.waitsForJobs(now)) return;
+    if (this.waitsForJobs(at, now)) return;
     this.briefWaits = null;
     if (!store.openRuns().some((run) => run.kind === 'brief')) store.claimRun(this.briefRun(at, now));
     setNext();
@@ -328,9 +391,10 @@ export class Clock {
   }
 
   /** Routines and monitors that write into the brief end first, for a quarter of an hour at most. */
-  private waitsForJobs(now: number): boolean {
+  private waitsForJobs(at: number, now: number): boolean {
     const { store, runner } = this.options;
-    if (this.briefWaits === null) {
+    // One that began before `at` was for the brief of another day.
+    if (this.briefWaits === null || this.briefWaits < at) {
       this.briefWaits = now;
       runner.looks.releaseHeld();
     }

@@ -589,7 +589,7 @@ extension DemoPersonal {
         "m_3", "brief", "Your day", "One thing needs you today.", ago: 10_800,
         [
           "points": [
-            ["text": "Call the school.", "actBy": time(at: 17, 30), "jobId": "j_school", "source": nil],
+            ["text": "17:00 Call the school", "actBy": nil, "jobId": "j_school", "source": nil],
             ["text": "The graphics card has 12 new reviews.", "actBy": nil, "jobId": "j_gpu", "source": nil, "runId": "r_2"],
             [
               "text": "One new paper about solid state batteries has measured results.", "actBy": nil, "jobId": nil,

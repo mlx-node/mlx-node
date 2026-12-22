@@ -7,8 +7,9 @@
 import { awakeTimer } from './awake-timer.js';
 import { BRIEF_LATE_MAX_MS, briefData, collectBrief, type BriefLine } from './brief.js';
 import { clockLines } from './day-words.js';
-import type { GateInput } from './gate.js';
+import { tellsAlways, type GateInput } from './gate.js';
 import { inParts, NO_DATA, toldLastTime } from './job-data.js';
+import { firstJsonObject } from './json-text.js';
 import { Looks } from './looks.js';
 import { NO_PROVIDER } from './monitor/search.js';
 import {
@@ -166,7 +167,8 @@ export class Runner implements RunDataSource {
 
   private goAgain(run: PersonalRun): void {
     if (run.state === 'running') {
-      const isCut = this.cut?.has(run.id) === true;
+      // A reminder has no agent that could end the app: when its end was not written, it is told again.
+      const isCut = run.kind !== 'reminder' && this.cut?.has(run.id) === true;
       const waits = this.store.requeueRun(run.id, isCut);
       this.cut?.delete(run.id);
       if (waits === null) return this.ends.lost(run);
@@ -382,7 +384,8 @@ export class Runner implements RunDataSource {
         this.fault('reminder');
       }
     }
-    if (due.length > 0) this.ends.send();
+    // The end of a run or of a look comes here too, and has nobody to take an error.
+    if (due.length > 0) this.attempt('reminder', () => this.ends.send());
   }
 
   private isAsked(run: PersonalRun): boolean {
@@ -400,11 +403,13 @@ export class Runner implements RunDataSource {
     return ready.find((run) => !this.needsLook(run)) ?? null;
   }
 
+  /** Not a reminder, which needs no model, and not a run whose end the store could not take yet. */
   private readyRuns(): PersonalRun[] {
     return this.store
       .openRuns()
-      .filter((run) => run.state === 'waiting' && run.kind !== 'tidy' && !this.over.has(run.id) && this.isAllowed(run))
-      .filter((run) => !this.isHeldBack(run.id));
+      .filter((run) => run.state === 'waiting' && run.kind !== 'tidy' && run.kind !== 'reminder')
+      .filter((run) => !this.over.has(run.id) && !this.owed.has(run.id))
+      .filter((run) => this.isAllowed(run) && !this.isHeldBack(run.id));
   }
 
   /** It could not start and tries again later. A time further ahead than that is from before the clock was put right. */
@@ -471,8 +476,12 @@ export class Runner implements RunDataSource {
 
   /** It waited for the engine, or for the app to start again, longer than its result is worth. */
   private isTooLate(run: PersonalRun): boolean {
-    const planned = plannedAt(this.store.runInput(run.id)?.slot ?? '');
-    if (planned === null || this.isAsked(run)) return false;
+    const slot = this.store.runInput(run.id)?.slot ?? '';
+    if (this.isAsked(run)) return false;
+    // The clock left it out, and the store did not take its end.
+    if (slot.startsWith('missed:')) return true;
+    const planned = plannedAt(slot);
+    if (planned === null) return false;
     return this.options.now() - planned > (run.kind === 'brief' ? BRIEF_LATE_MAX_MS : ROUTINE_LATE_MAX_MS);
   }
 
@@ -676,7 +685,7 @@ export class Runner implements RunDataSource {
   }
 
   private briefEnded(live: LiveRun, end: HostRunEnd): void {
-    const read = live.asked ? readBriefOutput(end.value, live.lines.length, this.contextOf(live, end)) : null;
+    const read = live.asked ? readBriefOutput(valueOf(end), live.lines.length, this.contextOf(live, end)) : null;
     this.ends.brief(live.run, live.lines, read?.points ?? null, {
       tokens: end.tokens,
       why: read === null ? 'The model gave no list, so the app made it.' : read.reason,
@@ -689,8 +698,8 @@ export class Runner implements RunDataSource {
 
   private outcomeOf(live: LiveRun, job: JobRow, end: HostRunEnd): GateInput['outcome'] {
     const context = this.contextOf(live, end);
-    const output =
-      readRunOutput(end.value, context) ?? (hasLastWords(job, end) ? readRunText(end.text!, context) : null);
+    const words = tellsLastWords(job) ? lastWords(end) : null;
+    const output = readRunOutput(valueOf(end), context) ?? (words === null ? null : readRunText(words, context));
     if (output === null)
       return { ok: false, why: failWords(end, job.kind === 'task' ? TASK_LIMITS.ms : RUN_LIMITS.ms) };
     if (job.kind !== 'monitor') return { ok: true, output };
@@ -727,10 +736,20 @@ export class Runner implements RunDataSource {
   }
 }
 
-/** A task that ended without a value still tells what it wrote; the user waits for it. */
-function hasLastWords(job: JobRow, end: HostRunEnd): boolean {
-  if (job.kind !== 'task' || end.text === null || end.error !== null) return false;
-  return end.outcome === 'completed' || end.outcome === 'output-limit' || end.cut !== null;
+/** The text of a run that gave no value; null when it is only the half of one. */
+function lastWords(end: HostRunEnd): string | null {
+  if (end.error !== null) return null;
+  return end.outcome === 'completed' || end.outcome === 'output-limit' || end.cut !== null ? end.text : null;
+}
+
+/** The value of a run, also one that the model wrote as text, such as in a code fence. */
+function valueOf(end: HostRunEnd): unknown {
+  return end.value ?? firstJsonObject(lastWords(end) ?? '');
+}
+
+/** The user waits for each result of these, so without a value they tell what they wrote. */
+function tellsLastWords(job: JobRow): boolean {
+  return job.kind === 'task' || (job.kind === 'routine' && tellsAlways(job.tellWhen));
 }
 
 function failWords(end: HostRunEnd, maxMs: number): string {

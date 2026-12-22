@@ -5,11 +5,11 @@ import { pastedTexts } from '../../chat/typed-words.js';
 import { PersonalBroker } from '../broker.js';
 import { privateForWeb, privateRefusal } from '../evidence.js';
 import { nowBlock } from '../now-block.js';
-import type { KeyKind, PersonalAgentSource, PersonalStore, PersonalTools, ThreadPrompt } from '../ports.js';
+import type { KeyKind, PersonalAgentSource, PersonalStore, PersonalTools, SaidRow, ThreadPrompt } from '../ports.js';
 import { threadSystem } from '../prompts.js';
 import { type PersonalSkill, readPersonalSkills, skillLines } from '../skills.js';
 import { PersonalToolbox } from '../tools.js';
-import type { ComingItem, NoteChange, PersonalNote } from '../types.js';
+import type { ComingItem, NoteChange, PersonalMessage, PersonalNote } from '../types.js';
 import { withoutNotes } from './away-store.js';
 import type { PersonalCore } from './core.js';
 import type { EngineDesk } from './engine.js';
@@ -83,6 +83,10 @@ export class AgentSide implements PersonalAgentSource {
         const head = readHead(answer);
         if (RECORDS.has(head?.kind ?? '')) parts.thread.madeRecord();
         if (head?.kind === 'saved' || head?.kind === 'known') parts.thread.gotNotes([head.id]);
+        // What runs said can quote the pages they read.
+        if (head?.kind === 'detail' || (head?.kind === 'activity' && head.count > 0)) {
+          parts.thread.markRead(call.sessionId);
+        }
         return answer;
       },
     };
@@ -99,13 +103,13 @@ export class AgentSide implements PersonalAgentSource {
       skills,
       isOn: () => this.serves(),
       settings: () => core.settings(),
+      isPaused: () => core.isPaused(),
       webOn: () => core.deps.webRules() !== null,
       notesStay: () => core.notesStay(),
       turn: (sessionId) => {
         const typed = thread.typed(sessionId);
         if (typed === null) return null;
-        const host = core.deps.thread;
-        return { typed, addresses: host.addresses(sessionId), hasRead: host.hasRead(sessionId) };
+        return { typed, addresses: core.deps.thread.addresses(sessionId), hasRead: thread.hasRead(sessionId) };
       },
       reads: (runId) => engine.readsOf(runId),
       runs: { jobData: (runId, part) => core.room?.runner.jobData(runId, part) ?? null },
@@ -124,13 +128,28 @@ export class AgentSide implements PersonalAgentSource {
     return this.core.notesStay() ? withoutNotes(store) : store;
   }
 
-  /** The store of the thread's tools: a note that a search found is one that this session knows from now on. */
+  /**
+   * The store of the thread's tools. A note that a search found is one that this session knows from now on, and an
+   * earlier answer that stood beside a page brings its words along.
+   */
   private readingStore(store: PersonalStore): PersonalStore {
     return Object.create(store, {
       usedNotes: {
         value: (ids: readonly string[], at: number): void => {
           this.parts.thread.gotNotes(ids);
           store.usedNotes(ids, at);
+        },
+      },
+      searchSaid: {
+        value: (query: string, max: number): SaidRow[] => {
+          const { thread } = this.parts;
+          const rows = store.searchSaid(query, max);
+          const live = thread.liveId();
+          const isRead = rows.some(
+            (row) => (row.who === 'agent' || row.about !== null) && thread.didRead(row.sessionId),
+          );
+          if (live !== null && isRead) thread.markRead(live);
+          return rows;
         },
       },
     }) as PersonalStore;
@@ -199,11 +218,16 @@ export class AgentSide implements PersonalAgentSource {
     const session = this.serves() ? core.store().session(sessionId) : null;
     if (session === null) return null;
     const store = this.shownStore();
+    const lastTyped = this.lastTyped(store);
     const isOn = store.jobs({ kinds: ['monitor', 'routine'], states: ['on'] });
     const monitors = isOn.filter((job) => job.kind === 'monitor').length;
     const noteChanges = core.notesStay()
       ? null
-      : { changes: store.noteChanges({ limit: CHANGES_MAX, since: session.startedAt }), notes: store.notes() };
+      : {
+          // An older change stands in the message before this one.
+          changes: store.noteChanges({ limit: CHANGES_MAX, since: Math.max(session.startedAt, lastTyped) }),
+          notes: store.notes(),
+        };
     const block = nowBlock({
       ...core.clock(),
       web: core.deps.webRules() !== null,
@@ -214,10 +238,11 @@ export class AgentSide implements PersonalAgentSource {
       pasted: pastedTexts(prompt.pasted),
       noteChanges,
       about: subjectOf(store, prompt.about),
-      told: store.messages({ limit: TOLD_ROWS, since: this.lastTyped(store) }),
+      told: store.messages({ limit: TOLD_ROWS, since: lastTyped }),
       setNothing: parts.thread.notSet !== null,
       first: first ? { user: parts.thread.aboutUser(), earlier: parts.thread.earlierOf(session) } : null,
     });
+    if (block.messages.some((message) => quotesPages(store, message))) parts.thread.markRead(sessionId);
     if (noteChanges !== null) parts.thread.gotNotes([...block.noteIds, ...shownNotes(noteChanges)]);
     return { text: block.text, addresses: block.addresses };
   }
@@ -266,4 +291,16 @@ export class AgentSide implements PersonalAgentSource {
 function shownNotes({ changes, notes }: { changes: readonly NoteChange[]; notes: readonly PersonalNote[] }): string[] {
   const live = new Set(notes.map((note) => note.id));
   return changes.filter(({ by, noteId }) => by !== 'agent' && live.has(noteId)).map(({ noteId }) => noteId);
+}
+
+/**
+ * Its words can be from somebody else: a job wrote them that reads the web, the names of files, or what other jobs
+ * said, or one that is gone and nobody knows.
+ */
+function quotesPages(store: PersonalStore, message: PersonalMessage): boolean {
+  if (message.kind === 'reminder' || message.kind === 'hello') return false;
+  if (message.kind === 'monitor' || message.sources.some((source) => source.url !== null)) return true;
+  // A brief takes its lines from the results of jobs, and those without a point stand in its report.
+  const jobs = [message, ...message.points].flatMap(({ jobId }) => jobId ?? []);
+  return jobs.some((id) => store.job(id)?.reads !== 'nothing') || (message.kind === 'brief' && message.hasReport);
 }

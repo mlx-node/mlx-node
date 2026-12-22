@@ -55,7 +55,7 @@ const REMEMBER: Phrases[] = [
   // English
   {
     say:
-      '^remember that|^remember this|^remember i|^remember im|^remember ill|^remember my|^remember our|^remember to|^remember$|' +
+      '^remember that|^remember this|^remember it|^remember i|^remember im|^remember ill|^remember my|^remember our|^remember to|^remember$|' +
       '^remember not|^remember never|^remember … is|^remember … has|^remember … hates|^remember … likes|^remember … loves|' +
       '^remember … lives|^remember … works|^remember … needs|^remember … wants|^remember … cant|^remember … doesnt|' +
       '^always remember|you remember that|you remember this|you remember my|you remember i|you remember im|from now on',
@@ -64,7 +64,7 @@ const REMEMBER: Phrases[] = [
   {
     say:
       'keep in mind|keep this in mind|keep that in mind|bear in mind|make a note|take a note|make a mental note|save a note|' +
-      'add a note|^note that|note this down|write this down|write that down|memorize|memorise|^save this|^save that|' +
+      'add a note|^note that|note this down|note it down|note it$|write this down|write that down|write it down|^write down that|memorize|memorise|^save this|^save that|' +
       'you save that i|you save that my|you note that|dont forget that|^dont forget$|dont forget i|dont forget im|' +
       'dont forget my',
     notAfter: 'ill i will we you they to',

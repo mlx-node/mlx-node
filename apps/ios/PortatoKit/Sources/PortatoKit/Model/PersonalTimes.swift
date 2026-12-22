@@ -38,6 +38,19 @@ public struct PersonalTimes: Sendable {
 
   public func time(_ date: Date) -> String { "\(day(date)) \(clock(date))" }
 
+  /// When something has to be done: `By 17:00` for today, else with its day.
+  public func by(_ date: Date) -> String { "By \(calendar.isDate(date, inSameDayAs: now) ? clock(date) : time(date))" }
+
+  /// This phone's calendar with the clock of the computer.
+  var hostCalendar: Calendar {
+    var host = calendar
+    if let zone { host.timeZone = zone }
+    return host
+  }
+
+  /// From 18:00 on the clock of the computer ``When/evening`` is in two hours.
+  public var isEveningOver: Bool { hostCalendar.component(.hour, from: now) >= 18 }
+
   /// The clock of the computer, when it shows another time than this phone's.
   private func there(_ date: Date) -> PersonalTimes? {
     guard let zone, zone.secondsFromGMT(for: date) != calendar.timeZone.secondsFromGMT(for: date) else { return nil }
@@ -61,11 +74,10 @@ public struct PersonalTimes: Sendable {
   }
 
   /// A time that the computer wrote on its own clock.
-  public func planned(_ time: LocalTime) -> String {
-    var clock = calendar
-    if let zone { clock.timeZone = zone }
-    return time.date(in: clock).map(planned) ?? ""
-  }
+  public func planned(_ time: LocalTime) -> String { time.date(in: hostCalendar).map(planned) ?? "" }
+
+  /// `Paused until Friday 16:00 (10:00 here)`. Nil: until the person resumes it.
+  public func paused(until date: Date?) -> String { date.map { "Paused until \(planned($0))" } ?? "Paused" }
 
   /// When a job that is on comes next. The plan of one that comes once says its time already, on the clock of the
   /// computer. A look takes a moment, and the list has its end within a minute.

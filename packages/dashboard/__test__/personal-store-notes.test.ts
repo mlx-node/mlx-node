@@ -430,13 +430,24 @@ describe('undo', () => {
     ]);
   });
 
+  it('brings back a double that a tidy merged away, and takes that back too', () => {
+    const { store } = testStore();
+    const { id } = store.addNote(newNote('Likes tea.'), 'writer').note;
+    const merged = store.endNote(id, 'tidy', 'night', 'merge')!;
+    expect(merged).toMatchObject({ op: 'merge', text: 'Likes tea.', before: null, canUndo: true });
+    expect(store.undoChange(merged.id)).toMatchObject({ id, text: 'Likes tea.' });
+    const [back] = store.noteChanges({ limit: 1 });
+    expect(store.undoChange(back!.id)).toBe('gone');
+    expect(texts(store)).toEqual([]);
+  });
+
   it('of one night takes back what nobody touched since, in one write', () => {
     const { store, moves } = testStore();
     const ids = ['Likes tea.', 'Likes green tea.', 'Has a cat.', 'The cat is Mia.'].map(
       (text) => store.addNote(newNote(text), 'writer').note.id,
     );
     store.editNote(ids[1], { text: 'Likes tea, green above all.' }, 'tidy', 'night');
-    store.endNote(ids[0], 'tidy', 'night');
+    store.endNote(ids[0], 'tidy', 'night', 'merge');
     store.editNote(ids[2], { text: 'Has a cat, Mia.' }, 'tidy', 'night');
     store.endNote(ids[3], 'tidy', 'night');
     store.editNote(ids[2], { text: 'Has two cats.' }, 'person');
@@ -445,7 +456,7 @@ describe('undo', () => {
         .noteChanges({ limit: 9 })
         .map((change) => change.op)
         .slice(0, 5),
-    ).toEqual(['edit', 'end', 'merge', 'end', 'merge']);
+    ).toEqual(['edit', 'end', 'edit', 'merge', 'edit']);
     moves();
     expect(store.undoBatch('night')).toBe(3);
     expect(moves()).toEqual(['activity notes']);

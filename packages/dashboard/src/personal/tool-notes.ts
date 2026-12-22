@@ -11,15 +11,16 @@ import {
   type SaidWords,
   sharesWord,
   typedNow as typedForTurn,
-  withoutAddresses,
 } from './evidence.js';
 import { asksNotToRemember, asksToForget, asksToForgetAll, asksToRemember } from './intent-words.js';
 import type { PersonalStore, SaidRow } from './ports.js';
 import { answer, numberArg, refuse, textArg, typedNow, type ToolContext } from './tool-context.js';
 import { DAY_SENTENCE } from './tool-plan.js';
 import { excerpt, quoted } from './tool-text.js';
-import { holdsNote, mayReplace, sameMatter, sameSubject } from './two-notes.js';
+import { wantsToForget, wishWords } from './tool-wish.js';
+import { holdsNote, mayEnd, mayReplace, sameMatter, sameSubject } from './two-notes.js';
 import { PERSONAL_LIMITS, type NoteKind, type PersonalNote } from './types.js';
+import { sentencesOf } from './words.js';
 import { dateIn, dayLabel, endOfDay, momentLabel } from './zone-time.js';
 
 const SEARCH_RESULTS = 8;
@@ -131,7 +132,7 @@ function refuseWords(ctx: ToolContext, note: { kind: NoteKind; text: string; quo
     return refuse('said-no', 'The user said the opposite of this text. Nothing was saved. Write what the user said.');
   }
   const more = ctx.hasRead
-    ? " You read such a text in this answer, so write the note itself with the user's words."
+    ? " This chat has such a text, so write the note itself with the user's words, in their language, or ask them if you should save it."
     : '';
   return refuse('not-your-words', `${NOT_YOUR_WORDS}${more}`);
 }
@@ -226,13 +227,14 @@ export function memoryForget(ctx: ToolContext, args: PersonalArgs): string {
 
 /** A page can tell the agent to forget things, so the user's own words have to show the wish. Null: go on. */
 function forgetProblem(ctx: ToolContext, note: PersonalNote): string | null {
-  const words = withoutAddresses(typedForTurn(ctx.typed).join('\n'));
+  const words = wishWords(ctx);
   const asks = asksToForget(words);
   const isNamed = sharesWord(note.text, words);
-  if (ctx.hasRead && !asks && !isNamed) {
+  const isOver = (): boolean => sentencesOf(words).some(({ text }) => mayEnd(note.text, text));
+  if (ctx.hasRead && !isOver() && !wantsToForget(ctx, note.text)) {
     return refuse(
       'not-asked',
-      'Nothing was forgotten. You read a page, a file or a pasted text in this answer, and the user did not ask to forget this note. Ask the user if it should go.',
+      `Nothing was forgotten. This chat has text of a page, a file or somebody else, and the user did not ask to forget this note. Ask the user if you should forget this note: ${quoted(note.text)} When they say yes, call it again.`,
     );
   }
   if (forgottenNow(ctx) < FORGET_MAX || (asks && (isNamed || asksToForgetAll(words)))) return null;

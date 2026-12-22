@@ -89,9 +89,10 @@ struct MessagesPage: View {
 /// A page of something that this phone does not keep, while the computer is away.
 struct MissingLine: View {
   let host: String
+  var name = "It"
 
   var body: some View {
-    Text("It shows when \(host) is connected again.").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+    Text("\(name) shows when \(host) is connected again.").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
       .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 40)
   }
 }
@@ -111,11 +112,13 @@ struct MessagePage: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 16) {
         if let message {
-          MessageCard(message: message, actions: actions, isWhole: true)
-        } else if isGone {
-          Text("It is not there any more.").foregroundStyle(Theme.secondary).frame(maxWidth: .infinity).padding(40)
-        } else if problem == nil, isOnline {
+          let hasFailed = isGone || (problem != nil && isOnline)
+          MessageCard(message: message, actions: actions, isWhole: true, hasFailed: hasFailed)
+        } else if problem == nil, !isGone, isOnline {
           ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading the message")
+        }
+        if isGone {
+          Text("It is not there any more.").foregroundStyle(Theme.secondary).frame(maxWidth: .infinity).padding(40)
         }
         if let problem { LoadProblem(title: "The message did not load", text: problem) { Task { await load() } } }
         if message == nil, !isGone, !isOnline { MissingLine(host: actions.session.host.name) }
@@ -131,7 +134,7 @@ struct MessagePage: View {
 
   private func load() async {
     guard isOnline else { return }
-    if let known = store.message(id), !known.hasReport || known.report != nil { return }
+    if let known = store.message(id), !known.hasReport || known.report != nil { return problem = nil }
     do throws(RemoteError) {
       try await store.open(message: id)
       problem = nil

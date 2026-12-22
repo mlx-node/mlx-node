@@ -367,6 +367,7 @@ describe('what reaches the store', () => {
       ["Lena can't come on Friday", 'Lena does not come on Friday.'],
       ["Lena can't eat eggs, she is allergic", 'Lena is allergic to eggs.'],
       ['Lena darf keine Eier essen, sie ist allergisch', 'Lena ist gegen Eier allergisch.'],
+      ["Lena isn't allergic to eggs, she can eat eggs", 'Lena can eat eggs.'],
     ]) {
       const row = { id: 'n_1', kind: 'person' as const, text, quote: said };
       for (const op of ['replace', 'end'] as const) {

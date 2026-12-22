@@ -66,7 +66,7 @@ struct PersonalView: View {
   /// sees that end.
   private var followed: String? { if case .today = sheet { nil } else { thread.live?.id } }
   /// See ``Navigator/seesPersonal``.
-  private var seesEnd: Bool { look == .thread && isOnTop && isAtEnd }
+  private var seesEnd: Bool { look == .thread && isSeen && isAtEnd }
 
   var body: some View {
     let look = look
@@ -267,7 +267,18 @@ struct PersonalView: View {
   }
 
   private var menu: some View {
-    Menu("More", systemImage: "ellipsis") {
+    let isOnline = session.link.isOnline
+    return Menu("More", systemImage: "ellipsis") {
+      Section {
+        // It needs no model, so it is here for the time when none can answer.
+        Button {
+          sheet = .edit(.reminder("", at: nil))
+        } label: {
+          Label("New reminder", systemImage: "bell")
+          if !isOnline { Text("\(session.host.name) is not connected.") }
+        }
+      }
+      .disabled(!isOnline)
       Section {
         PauseMenu(actions: page.actions) { isPaused in
           Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play" : "pause")
@@ -278,7 +289,7 @@ struct PersonalView: View {
         Button("Export", systemImage: "square.and.arrow.up") { export() }
         Button("Turn off", systemImage: "power", role: .destructive) { isTurningOff = true }
       }
-      .disabled(!session.link.isOnline)
+      .disabled(!isOnline)
     }
   }
 
@@ -291,7 +302,7 @@ struct PersonalView: View {
     case .edit(let subject):
       PlanEditor(session: session, subject: subject) {
         if case .reminder(_, let at) = subject {
-          store.settle(at)
+          if let at { store.settle(at) }
           notice.say("The reminder is set.", .success)
         }
       }

@@ -14,7 +14,7 @@ const routine = (more: Partial<NewJob> = {}): NewJob =>
 const texts = (parts: Parts): string[] => parts.store.messages({ limit: 99 }).map((message) => message.text);
 
 /** Each write of this kind fails until the answer is called. */
-function noRoom(parts: Parts, name: 'finishRun' | 'requeueRun' | 'startRun'): () => void {
+function noRoom(parts: Parts, name: 'finishRun' | 'notified' | 'requeueRun' | 'startRun'): () => void {
   const spy = vi.spyOn(parts.store, name).mockImplementation(() => {
     throw new Error('disk full');
   });
@@ -60,6 +60,91 @@ describe('the disk is full', () => {
     await parts.restart();
     expect(texts(parts)).toEqual(['Take the first one.']);
     expect(parts.host.runs).toHaveLength(0);
+  });
+
+  test('at a reminder: it needs no model, and comes in its own words when there is room', async () => {
+    const parts = await personalParts();
+    parts.store.addJob(newJob({ kind: 'reminder', title: 'Pills', plan: { type: 'once', at: START } }));
+    const free = noRoom(parts, 'startRun');
+    await parts.after(20_000);
+    await parts.after(20_000);
+    expect(parts.faults).toContain('reminder');
+    expect(parts.host.runs).toHaveLength(0);
+    free();
+    await parts.after(20_000);
+    expect(texts(parts)).toEqual([expect.stringMatching(/^Reminder for .*08:14\.$/)]);
+    expect(parts.host.runs).toHaveLength(0);
+  });
+
+  test('at the end of a reminder, over two restarts: it still comes in its own words', async () => {
+    const parts = await personalParts();
+    parts.store.addJob(newJob({ kind: 'reminder', title: 'Pills', plan: { type: 'once', at: START } }));
+    const free = noRoom(parts, 'finishRun');
+    await parts.after(20_000);
+    for (const _ of [1, 2]) {
+      await parts.ticker.stop();
+      await parts.runner.close();
+      parts.runner.open();
+      parts.ticker.start();
+      await settle();
+    }
+    free();
+    await parts.after(20_000);
+    expect(texts(parts)).toEqual([expect.stringMatching(/^Reminder for .*08:14\.$/)]);
+  });
+
+  test('at the mark that a reminder is told: the end of a look throws nothing, and it is told with the next tick', async () => {
+    const parts = await personalParts({}, (store) => put(store, monitor(), { seen: 'old' }));
+    parts.store.addJob(newJob({ kind: 'reminder', title: 'Pills', plan: { type: 'once', at: START + HOUR } }));
+    const job = parts.store.job('j_2')!;
+    parts.store.claimRun({
+      jobId: job.id,
+      kind: 'reminder',
+      title: job.title,
+      cause: 'time',
+      slot: `at:${START}`,
+      at: START,
+      input: null,
+      sources: [],
+    });
+    const free = noRoom(parts, 'notified');
+    const thrown = vi.fn();
+    process.on('unhandledRejection', thrown);
+    await parts.checker.looks[0]!.answer({ type: 'same', seen: 'old' });
+    await settle();
+    process.off('unhandledRejection', thrown);
+    expect(thrown).not.toHaveBeenCalled();
+    expect(parts.faults).toContain('reminder');
+    free();
+    await parts.after(20_000);
+    expect(parts.notices.told).toMatchObject([{ title: 'Pills' }]);
+  });
+
+  test.each(['brief', 'routine'] as const)('at the end of a %s that is too late: it is not made', async (kind) => {
+    const parts = await personalParts({}, (store) => store.addJob(routine({ nextAt: START + HOUR })));
+    const jobId = kind === 'routine' ? 'j_1' : null;
+    const slot = `missed:${START - 14 * HOUR}`;
+    parts.store.claimRun({ jobId, kind, title: 'Old', cause: 'late', slot, at: START, input: null, sources: [] });
+    await parts.after(20_000);
+    expect(parts.host.runs).toHaveLength(0);
+    expect(texts(parts)).toEqual([]);
+    expect(parts.store.openRuns()).toEqual([]);
+    expect(parts.store.activity({ limit: 9 })).toMatchObject([{ run: { title: 'Old', result: 'missed' } }]);
+  });
+
+  test('from the start of a routine to its end: the agent is asked once, not again and again', async () => {
+    let asks = 0;
+    const parts = await personalParts({}, undefined, {
+      // An end, so that a run without one fails this test and does not hang it.
+      mayRun: () => Promise.resolve(++asks > 9 ? { free: false, why: 'busy' } : { free: true, modelId: 'model-1' }),
+    });
+    const frees = [noRoom(parts, 'startRun'), noRoom(parts, 'finishRun')];
+    parts.store.addJob(routine());
+    await parts.after(20_000);
+    expect(parts.host.runs).toHaveLength(1);
+    for (const free of frees) free();
+    await parts.after(20_000);
+    expect(parts.store.openRuns()).toEqual([]);
   });
 
   test('at the start: the clock goes on, and the run that the quit cut starts when there is room', async () => {

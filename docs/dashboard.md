@@ -381,7 +381,7 @@ Nineteen routes. Twelve sit in the sidebar (`⌘1`…`⌘9` jump to the first ni
 | `/cache`                  | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                                                                                                                                                     | `/cache`, `/cache/prefix`                                                                                                                                                    |
 | `/models`                 | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                                                                                                                                                      | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                                                           |
 | `/coding-agents`          | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                                                                                                                                                  | `/coding-agents`                                                                                                                                                             |
-| `/providers`              | Web Search     | "Now" summary of what Chat and Work share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                                                                                                                                                        | `/providers`                                                                                                                                                                 |
+| `/providers`              | Web Search     | "Now" summary of what Chat, Work and Personal share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                                                                                                                                              | `/providers`                                                                                                                                                                 |
 | `/settings`               | Settings       | Seven tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Notifications (what this computer tells you, and its sound), Coding (the answer length, Claude Code in Work), Integrations (Gmail, the GitHub CLI sign-in state with Recheck, and 1Password), Remote (sharing and paired devices), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,` | `localStorage`, `queryLocalFonts()`, `/chat/work/settings`, `/gmail`, the Chat host state's `gmail`, `/github/auth`, `/onepassword`, `/health`, `/third-party-licenses.json` |
 | `/settings/password-book` | Password book  | The 1Password logins and API keys Portato may ask for, by reference (see [1Password](#1password)): one row each with Remove from book, and Add from 1Password, a right panel that lists the logins of every saved account, or the key items and one item's fields. Opened from the 1Password row; no sidebar item                                                                                                                                                | `/onepassword/book`, `/onepassword/book/candidates`, `/onepassword/book/usernames`, `/onepassword/book/fields`, `/onepassword/book/keys`                                     |
 | `/welcome`                | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                                                                                                                                                      | `/models`, `/catalog`, `/downloads`                                                                                                                                          |
@@ -4143,7 +4143,8 @@ routes, the prompts and the limits. Here is only how it sits in the Control Pane
   and logs the name of the step, never a text.
 - It gives way to the user. A turn in any mode, a view being built for an answer, a picture and typing in any message box
   go before a run in the background.
-- At quit Personal stops first (at most 3 s), then the Chat service, so a run that the quit cuts waits for the next start.
+- At quit the agents of Chat and Work stop at once. Beside them the run of Personal ends (at most 3 s), and then its
+  agent stops, so a run that the quit cuts waits for the next start.
 - Its sessions are in no list. `/api/chat/conversations/:id…` answers 409 `personal-session` for all but the stream,
   Stop, the queue and the cards of the live one, and so do rename, delete and export of `/api/sessions/:id`. The database
   worker reads their transcripts for the main thread by a route of its own, which no page can call.
@@ -5155,13 +5156,13 @@ All under `/api/personal/`, on the transport thread, with the same rules for bod
 
 ## Web search providers
 
-Chat and Work share the same `mlx_web` MCP server (`web_search` and `web_fetch`) with one search provider (DuckDuckGo
-with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl. DuckDuckGo's unofficial
-`POST https://html.duckduckgo.com/html/` endpoint returns HTML; a bot challenge, 403 or 429 is `rate-limited`, and no
-challenge is bypassed. When Firecrawl is on it does every `web_fetch`; otherwise a keyed search provider does.
-DuckDuckGo with Firecrawl off uses the built-in `direct` reader for an approved result page in both Chat and Work. A
-saved Firecrawl choice whose key is unavailable keeps page fetching off until the Keychain answers or the user
-explicitly turns the crawler off.
+Chat, Work and Personal share the same `mlx_web` MCP server (`web_search` and `web_fetch`) with one search provider
+(DuckDuckGo with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl. DuckDuckGo's
+unofficial `POST https://html.duckduckgo.com/html/` endpoint returns HTML; a bot challenge, 403 or 429 is
+`rate-limited`, and no challenge is bypassed. When Firecrawl is on it does every `web_fetch`; otherwise a keyed search
+provider does. DuckDuckGo with Firecrawl off uses the built-in `direct` reader for an approved result page in both Chat
+and Work. A saved Firecrawl choice whose key is unavailable keeps page fetching off until the Keychain answers or the
+user explicitly turns the crawler off.
 
 - **Keys** live in the macOS Keychain, service `mlx-node`, accounts `search-exa-api-key`, `search-deepseek-api-key`,
   `search-brave-api-key`, `crawl-firecrawl-api-key` (`@napi-rs/keyring`). The providers service reads each once into
@@ -5243,13 +5244,13 @@ explicitly turns the crawler off.
   absolute destination as Markdown, so a follow-on address from the returned page can enter the session ledger; unsafe
   and private destinations remain plain text. The web row shows "A–B of N". A transcript stored before `offset` holds
   `note: cut at 12000 characters`; it still reads as a cut page with no part.
-- **The Web Search page**: the "Now" summary shows the single configuration shared by Chat and Work; the Web access
-  section offers DuckDuckGo without a key, plus each configured keyed provider and Off. Its Crawler list shows
+- **The Web Search page**: the "Now" summary shows the single configuration shared by Chat, Work and Personal; the Web
+  access section offers DuckDuckGo without a key, plus each configured keyed provider and Off. Its Crawler list shows
   Firecrawl only with a key, and Off (its note says who reads pages then); with no key "Add a Firecrawl key below."
   stands in place of the list. Keyed controls are locked while the Keychain is down; DuckDuckGo and Off remain usable. A
   DuckDuckGo Check runs a real search, with no Keychain read.
-- **A change** (key, selection, a late Keychain answer) marks both agent hosts stale: each restarts when no turn is in
-  flight (`applyPending` while one is). The selection is also changed from the composer's `+` menu: the Web search
+- **A change** (key, selection, a late Keychain answer) marks the three agent hosts stale: each restarts when no turn is
+  in flight (`applyPending` while one is). The selection is also changed from the composer's `+` menu: the Web search
   panel sends `search` only, the Crawler panel `firecrawl` only.
 
 | Route                         | Method | Body                                      | Reply                                       |

@@ -1,7 +1,8 @@
 import PortatoKit
 import SwiftUI
 
-/// The routines, monitors, reminders and tasks, with their switches. New ones are made in words.
+/// The routines, monitors, reminders and tasks, with their switches. New ones are made in words, a reminder also in the
+/// menu of the thread.
 struct JobsPage: View {
   let actions: PersonalActions
   private var store: PersonalStore { actions.store }
@@ -131,11 +132,10 @@ private struct JobLine: View {
     if let live = job.live {
       return live.state == .running ? "Running" : PersonalWords.why(job.waiting, host: actions.session.host.name)
     }
-    let times = actions.store.times(at: date)
     return switch job.state {
     case .draft: ""
-    case .on: times.next(job) ?? ""
-    case .paused: job.pausedUntil.map { "Paused until \(times.planned($0))" } ?? "Paused"
+    case .on: actions.store.next(job, at: date) ?? ""
+    case .paused: actions.store.times(at: date).paused(until: job.pausedUntil)
     case .ended: job.wasNeverOn ? "Not turned on" : "Ended"
     }
   }

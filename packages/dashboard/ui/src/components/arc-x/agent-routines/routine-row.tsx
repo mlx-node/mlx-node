@@ -68,7 +68,7 @@ const EVENING_ENDS = 18;
 
 export type RowMove = -1 | 1 | 'first' | 'last';
 
-/** Everything of Personal waits, reminders do not. `until` null: until the user resumes. */
+/** Everything of Personal waits, reminders and tasks do not. `until` null: until the user resumes. */
 export interface RoutinesPause {
   until: number | null;
 }
@@ -114,7 +114,8 @@ function statusOf(item: RoutineItem, now: number, pause: RoutinesPause | null): 
   if (item.state === 'ended') return { key: 'ended', text: item.neverOn === true ? ROUTINES.notOn : ROUTINES.ended };
   if (item.problem !== null) return { key: 'fault', text: item.problem, tone: 'fault' };
   if (item.state === 'paused') return { key: 'paused', text: pausedText(item.pausedUntil, now) };
-  if (pause !== null && item.kind !== 'reminder') return { key: 'pause', text: pausedText(pause.until, now) };
+  const isHeld = pause !== null && item.kind !== 'reminder' && item.kind !== 'task';
+  if (isHeld) return { key: 'pause', text: pausedText(pause.until, now) };
   if (item.nextAt === null) return null;
   const isLooking = item.kind === 'monitor' && item.nextAt <= now && now - item.nextAt < LOOK_ENDS;
   if (isLooking) return { key: 'next', text: nextText(now + MINUTE, now) };

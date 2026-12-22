@@ -1,11 +1,14 @@
 import { type ReactElement, useLayoutEffect, useRef, useState } from 'react';
 
-import { useChanges } from '../../lib/personal/lists';
+import { CHAT } from '../../lib/chat-strings';
+import { useChanges, useJobs } from '../../lib/personal/lists';
 import { problemWords } from '../../lib/personal/problem-words';
 import { useTimes } from '../../lib/personal/times';
 import { type PersonalCall, personalCallWords } from '../../lib/personal/tools';
 import { undoChange } from '../../lib/personal/writes';
 import { toast } from '../../lib/toast';
+import { jobAddress } from '../../pages/personal/addresses';
+import { ButtonLink } from '../arc-x/button-link/button-link';
 import { ToolCall, type ToolStatus } from '../arc-x/tool-call/tool-call';
 import { Button } from '../arc/button/button';
 import { durationOf, type ToolEntry, toolStatus } from '../tool-rows';
@@ -54,6 +57,44 @@ function UndoNote({ change }: { change: number }): ReactElement | null {
   );
 }
 
+/** To the form of a reminder or a task that was just set, while it is still to come. */
+function ChangeJob({ id }: { id: string }): ReactElement | null {
+  // The list keeps what has ended for a while.
+  const job = useJobs().data?.find((item) => item.id === id && item.state !== 'ended');
+  if (job === undefined) return null;
+  return (
+    <ButtonLink
+      to={jobAddress(id, { edit: true })}
+      size="sm"
+      variant="ghost"
+      label={`${THREAD.rows.change}: ${job.title}`}
+    >
+      {THREAD.rows.change}
+    </ButtonLink>
+  );
+}
+
+/** What the user can do about it, at the end of the row. */
+function asideOf(head: PersonalCall['head']): ReactElement | undefined {
+  switch (head?.kind) {
+    case 'saved':
+    case 'forgotten':
+      return <UndoNote change={head.change} />;
+    case 'reminder':
+      return <ChangeJob id={head.id} />;
+    case 'task':
+      return head.at === null ? undefined : <ChangeJob id={head.id} />;
+    case 'error':
+      return head.code !== 'no-web' ? undefined : (
+        <ButtonLink to="/providers" size="sm" variant="ghost" label={CHAT.webSettings}>
+          {THREAD.status.settings}
+        </ButtonLink>
+      );
+    default:
+      return undefined;
+  }
+}
+
 function textOf(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -97,7 +138,6 @@ export function PersonalRow({
   const isOpen = said === 'running' || said === 'pending';
   const isUnfinished = isOpen && !live;
   const status: ToolStatus = isUnfinished ? 'other' : head?.kind === 'error' ? 'failed' : said;
-  const change = head?.kind === 'saved' || head?.kind === 'forgotten' ? head.change : null;
   return (
     <ToolCall
       name={personalCallWords(call, times.local)}
@@ -110,7 +150,7 @@ export function PersonalRow({
       ts={entry.ts}
       defaultOpen={false}
       live={live && isOpen}
-      aside={change === null ? undefined : <UndoNote change={change} />}
+      aside={asideOf(head)}
     />
   );
 }

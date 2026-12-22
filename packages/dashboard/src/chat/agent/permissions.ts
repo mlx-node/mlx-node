@@ -184,7 +184,7 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
-/** The tools a direct call may name: the two web, three Gmail, two sign-in and nine browser tools. */
+/** The tools a direct call of Chat and Work may name: the two web, three Gmail, two sign-in and nine browser tools. */
 const DIRECT_TOOL_KEYS: readonly string[] = [
   ...WEB_TOOL_KEYS,
   ...GMAIL_TOOL_KEYS,
@@ -195,9 +195,12 @@ const DIRECT_TOOL_KEYS: readonly string[] = [
 /**
  * Call shape A (through `use_tool`) or B (a direct `mlx_web__…`, `mlx_gmail__…`, `mlx_logins__…` or `mlx_browser__…`
  * call) with what its tool receives, or null for anything else: a shell or edit request, any non-MCP tool, the
- * `tool_input_file` / `file` forms, any extra key.
+ * `tool_input_file` / `file` forms, any extra key. `directKeys`: the tools a direct call may name.
  */
-export function webCallShape(req: PermissionRequest): WebCallShape | null {
+export function webCallShape(
+  req: PermissionRequest,
+  directKeys: readonly string[] = DIRECT_TOOL_KEYS,
+): WebCallShape | null {
   const raw = req.rawInput;
   if (req.tool === null || !isPlainObject(raw) || !hasExactKeys(raw, CALL_KEYS)) return null;
   if (typeof raw.tool_name !== 'string') return null;
@@ -211,7 +214,7 @@ export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const direct = req.tool.name;
   if (
     direct !== null &&
-    DIRECT_TOOL_KEYS.includes(direct) &&
+    directKeys.includes(direct) &&
     req.tool.namespace === 'mcp' &&
     raw.variant === 'MCPTool' &&
     raw.tool_name === direct
@@ -684,7 +687,7 @@ export interface PersonalPermissionContext {
   callsMax: number | null;
   /** Calls of this turn that reached no tool of the session. */
   refusals: number;
-  /** The thread's check of a web call: a sentence for the model refuses it. Null: no check (a run has no notes). */
+  /** The check of a web call: a sentence for the model refuses it. Null: no check. */
   refuseWeb: ((tool: 'web_search' | 'web_fetch', value: string) => string | null) | null;
 }
 
@@ -698,8 +701,14 @@ export type PersonalPermissionDecision =
 /** What the model reads after a call that reached no tool: the real names, and nothing of the call. */
 export function personalToolsNote(tools: readonly string[]): string {
   return [
-    'The app did not run this call. Call use_tool with "tool_name" and "tool_input", and give "tool_input" as one JSON',
-    `object. These are all the tool names: ${tools.join(', ')}.`,
+    // The agent's own line before it says that the user refused.
+    'The app did not run this call. The user did not refuse it.',
+    'Call use_tool with "tool_name" and "tool_input", and give "tool_input" as one JSON object.',
+    `These are all the tool names: ${tools.join(', ')}.`,
+    // A run gives its value with a tool that is not one of the app.
+    ...(tools.includes('mlx_personal__job_data')
+      ? ['StructuredOutput is none of them: call it directly, as a tool of its own.']
+      : []),
   ].join(' ');
 }
 
@@ -710,7 +719,7 @@ function webValue(tool: 'web_search' | 'web_fetch', input: Record<string, unknow
 }
 
 /**
- * Whether a `use_tool` call carries arguments: an object, a text that is one, or nothing. The agent gives the tool of any
+ * Whether a call carries arguments: an object, a text that is one, or nothing. The agent gives the tool of any
  * other text no arguments, and the tool would then answer to a call the model did not make.
  */
 function hasReadableInput(req: PermissionRequest): boolean {
@@ -743,8 +752,8 @@ export function decidePersonalPermission(
   // Personal has no helpers: a request of one is no call of its session.
   if (req.requester !== null) return wrong();
   if (ids.includes(ENABLE_ALWAYS_APPROVE_OPTION_ID) || !ids.includes(ALLOW_ONCE_OPTION_ID)) return wrong();
-  const call = webCallShape(req);
-  if (call === null || call.shape !== 'use_tool' || !ctx.tools.includes(call.toolName)) return wrong();
+  const call = webCallShape(req, ctx.tools);
+  if (call === null || !ctx.tools.includes(call.toolName)) return wrong();
   if (!hasReadableInput(req)) return wrong();
   const web =
     call.toolName === 'mlx_web__web_search'
@@ -1129,6 +1138,8 @@ export function noteAnswer(optionId: string, note: string): Record<string, unkno
 
 /** The agent's category of a turn that `agentProfile.maxTurns` ended. */
 export const MAX_TURNS_CATEGORY = 'max_turns_reached';
+/** The agent's category of an `end_turn` that stopped a model which made one call again and again. */
+const SAME_CALL_CATEGORY = 'action_stationarity';
 
 export interface TurnEnd {
   mode: ChatMode;
@@ -1168,5 +1179,6 @@ export function turnOutcome(end: TurnEnd): TurnOutcome {
   if (stop === 'max_tokens') return 'output-limit';
   if (stop === 'refusal') return 'refused';
   if (stop === 'max_turn_requests') return 'tool-loop';
+  if (end.mode === 'personal' && end.result?.cancellationCategory === SAME_CALL_CATEGORY) return 'tool-loop';
   return 'completed';
 }

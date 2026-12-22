@@ -28,7 +28,8 @@ import { zoneOf } from './zone-time.js';
 
 export type { ToolDeps, ToolTurn } from './tool-context.js';
 
-type Tool = (ctx: ToolContext, args: PersonalArgs) => string | Promise<string>;
+type Context = ToolContext & { isPaused: boolean };
+type Tool = (ctx: Context, args: PersonalArgs) => string | Promise<string>;
 
 /** Every tool but `job_data`, which belongs to one run. */
 const TOOLS: Readonly<Record<Exclude<PersonalToolName, 'job_data'>, Tool>> = {
@@ -53,7 +54,8 @@ const RUN_TOOLS: Readonly<Record<JobReads, readonly PersonalToolName[]>> = {
 };
 
 export class PersonalToolbox implements PersonalTools {
-  constructor(private readonly deps: ToolDeps) {}
+  /** `isPaused`: the user paused Personal, so routines, monitors and the brief wait. */
+  constructor(private readonly deps: ToolDeps & { isPaused?(): boolean }) {}
 
   async call(call: ToolCall, signal: AbortSignal): Promise<string> {
     try {
@@ -90,7 +92,7 @@ export class PersonalToolbox implements PersonalTools {
     return wishProblem(ctx, tool, args) ?? TOOLS[tool](ctx, args);
   }
 
-  private context(call: ToolCall, turn: ToolTurn, signal: AbortSignal): ToolContext {
+  private context(call: ToolCall, turn: ToolTurn, signal: AbortSignal): Context {
     const { deps } = this;
     const settings = deps.settings();
     return {
@@ -102,6 +104,7 @@ export class PersonalToolbox implements PersonalTools {
       typed: turn.typed,
       addresses: turn.addresses,
       hasRead: turn.hasRead ?? false,
+      isPaused: deps.isPaused?.() ?? false,
       clock: { now: deps.now?.() ?? Date.now(), zone: zoneOf(settings.timeZone) },
     };
   }

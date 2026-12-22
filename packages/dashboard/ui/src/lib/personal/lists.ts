@@ -34,7 +34,7 @@ import type {
   ThreadPartBody,
 } from './types';
 
-export const TODAY_GAP_MS = 5_000;
+export const TODAY_GAP_MS = 1_000;
 
 /** A monitor looked since. A look that found nothing moves no `rev`, so that it wakes no phone. */
 const hasLooked = (jobs: readonly PersonalJob[], now: number): boolean =>
@@ -152,7 +152,7 @@ export const activityList = new Family<ActivityFilter, Paged<ActivityItem>>((fil
   }),
 );
 
-/** Read again at most once in 5 seconds. */
+/** Read again at most once a second. */
 export const useToday = (): Live<PersonalToday> => useResource(todayList.of(null));
 export const useSettings = (): Live<PersonalSettings> => useResource(settingsList.of(null));
 /** Newest first. The first one without `endedAt` is live. */

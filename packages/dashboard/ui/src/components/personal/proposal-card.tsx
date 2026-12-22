@@ -26,6 +26,7 @@ import { THREAD } from './thread-strings';
 
 /** After the form closed no click counts on the card for this long. */
 const NOT_TWICE_MS = 500;
+const MINUTE_MS = 60_000;
 
 /** The next times of a plan that waits, and what cannot work in it. Null until the host has said it. */
 function usePreview(jobId: string, input: JobInput | null, version: string): JobPreview | null {
@@ -166,7 +167,9 @@ export function ProposalCard({ jobId }: { jobId: string }): ReactElement {
     );
   }
 
-  const next = state === 'waiting' ? (preview?.next ?? []) : job.nextAt === null ? [] : [job.nextAt];
+  // A monitor that was just turned on looks at once: a time that is now is no next one.
+  const isAhead = job.nextAt !== null && job.nextAt - times.now >= MINUTE_MS;
+  const next = state === 'waiting' ? (preview?.next ?? []) : isAhead ? [job.nextAt!] : [];
   return (
     <div
       ref={rootRef}

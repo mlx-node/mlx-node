@@ -59,7 +59,7 @@ import type {
   WaitReason,
   When,
 } from '../../src/personal/types.js';
-import { dateIn, momentAt, addDays, startOfDay, zoneOf } from '../../src/personal/zone-time.js';
+import { dateIn, momentAt, addDays, startOfDay, storedMoment, zoneOf } from '../../src/personal/zone-time.js';
 import type { RpcRuntime } from '../../src/rpc/host.js';
 import type { ChatScope } from '../../src/rpc/protocol.js';
 import type { ApiCall } from '../../src/runtime.js';
@@ -334,7 +334,9 @@ export class FakePersonal implements PersonalApi {
       .jobs({ states: ['draft', 'on', 'paused'] })
       .flatMap((job) => jobNeeds(job, planWords(job.plan, now, this.zone())));
     const messages = this.store.messages({ limit: 200, open: true }).filter((message) => needsUser(message, now));
-    return [...jobs, ...messages.map(messageNeed)].sort((a, b) => b.at - a.at);
+    return [...jobs, ...messages.map((message) => messageNeed(message, { now, zone: this.zone() }))].sort(
+      (a, b) => b.at - a.at,
+    );
   }
 
   /** `all`: with the messages that the user put off. They are not the next thing that the agent does. */
@@ -682,7 +684,8 @@ export class FakePersonal implements PersonalApi {
 
   private tell(run: PersonalRun): void {
     const now = Date.now();
-    const words = message({ kind: 'reminder', title: run.title, text: 'It is time.', jobId: run.jobId, notifyAt: now });
+    const text = `Reminder for ${storedMoment(now, now, this.zone())}.`;
+    const words = message({ kind: 'reminder', title: run.title, text, jobId: run.jobId, notifyAt: now });
     this.store.startRun(run.id, { at: now, sessionId: null, model: null });
     this.store.finishRun(
       run.id,

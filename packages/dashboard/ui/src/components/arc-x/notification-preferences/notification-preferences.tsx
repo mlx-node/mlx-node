@@ -8,7 +8,6 @@ import { Select } from '../../arc/select/select';
 import { Switch } from '../../arc/switch/switch';
 import { TimePicker } from '../../arc/time-picker/time-picker';
 import { CompactField } from '../compact-field/compact-field';
-import { Swap } from '../connector-list/connector-list';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './notification-preferences.module.css';
@@ -20,18 +19,6 @@ export interface NotificationPreferencesValue {
   perDay: number;
   /** A notification shows the words of its message. Off: fixed words. Left out: no row for it. */
   showWords?: boolean;
-}
-
-export interface NotificationPreferencesPreview {
-  /** The app's name on the notification. */
-  app: string;
-  /** A 32px mark. */
-  mark: ReactNode;
-  title: string;
-  /** The body with the message's own words. */
-  text: string;
-  /** The fixed body: "A reminder is due". */
-  fixed: string;
 }
 
 export interface NotificationPreferencesWords {
@@ -46,9 +33,6 @@ export interface NotificationPreferencesWords {
   noLimit: string;
   showWords: string;
   showWordsNote: string;
-  /** Over the sample notification. */
-  preview: string;
-  now: string;
   saved: string;
   failed: string;
   tryAgain: string;
@@ -65,8 +49,6 @@ export const NOTIFICATION_PREFERENCES_WORDS: NotificationPreferencesWords = {
   noLimit: 'No limit',
   showWords: 'Show the message in a notification',
   showWordsNote: 'Off: only fixed words, so nobody reads it on your lock screen.',
-  preview: 'It looks like this',
-  now: 'now',
   saved: 'Saved',
   failed: "Couldn't save. Your last change is not kept.",
   tryAgain: 'Try again',
@@ -84,7 +66,6 @@ export interface NotificationPreferencesProps {
   onRetry?: () => void;
   /** The choices of "Notifications a day"; 0 is "No limit". A value that is not among them is added. */
   limits?: readonly number[];
-  preview?: NotificationPreferencesPreview;
   words?: Partial<NotificationPreferencesWords>;
 }
 
@@ -180,7 +161,7 @@ function Row({
 
 /**
  * The rows for what may interrupt the user: quiet hours, a limit for a day, and whether a notification shows the
- * message. A sample notification follows the last switch, and a tick rises beside the row that was saved.
+ * message. A tick rises beside the row that was saved.
  */
 export function NotificationPreferences({
   value,
@@ -188,7 +169,6 @@ export function NotificationPreferences({
   save = 'idle',
   onRetry,
   limits = LIMITS,
-  preview,
   words: ownWords,
 }: NotificationPreferencesProps): ReactElement {
   const words = { ...NOTIFICATION_PREFERENCES_WORDS, ...ownWords };
@@ -218,7 +198,6 @@ export function NotificationPreferences({
     noteId: `${id}-${field}-note`,
   });
   const off = value === null;
-  const hasWordsRow = value === null ? preview !== undefined : value.showWords !== undefined;
   const quiet = value?.quiet;
 
   return (
@@ -282,7 +261,7 @@ export function NotificationPreferences({
         }
       />
 
-      {!hasWordsRow ? null : (
+      {value?.showWords === undefined ? null : (
         <Row
           title={words.showWords}
           note={words.showWordsNote}
@@ -292,33 +271,11 @@ export function NotificationPreferences({
             <Switch
               aria-labelledby={ids('showWords').titleId}
               aria-describedby={ids('showWords').noteId}
-              checked={value?.showWords ?? false}
-              disabled={off}
+              checked={value.showWords}
               onCheckedChange={(showWords) => change('showWords', { showWords })}
             />
           }
-        >
-          {preview === undefined ? null : (
-            <figure className={styles.preview}>
-              <figcaption className={styles.previewLabel}>{words.preview}</figcaption>
-              <div className={styles.push}>
-                <span className={styles.mark} aria-hidden="true">
-                  {preview.mark}
-                </span>
-                <div className={styles.pushCopy}>
-                  <div className={styles.pushTop}>
-                    <span>{preview.app}</span>
-                    <span className={styles.now}>{words.now}</span>
-                  </div>
-                  <span className={styles.pushTitle}>{preview.title}</span>
-                  <Swap swapKey={value?.showWords === true ? 'text' : 'fixed'} className={styles.pushBody}>
-                    {value?.showWords === true ? preview.text : preview.fixed}
-                  </Swap>
-                </div>
-              </div>
-            </figure>
-          )}
-        </Row>
+        />
       )}
 
       <AnimatePresence initial={false}>

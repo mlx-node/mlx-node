@@ -192,7 +192,7 @@ export class Power {
     if (store.messages({ limit: 1 }).length > 0) return;
     const { agentName, learn } = this.core.saved.settings;
     const notes = learn ? 'keep notes of what you tell me' : 'keep the notes you ask me for';
-    const text = `I am ${agentName}. I can remind you, watch a page for you, look things up at a time you choose, and ${notes}. Your notes stay on this computer.`;
+    const text = `I am ${agentName}. I can remind you, watch a page for you, look things up at a time you choose, and ${notes}. I work only while Portato runs. Your notes stay on this computer.`;
     const now = this.core.now();
     store.readMessages([store.addMessage(plainMessage('hello', 'Hello', text), now).id], now);
   }
@@ -323,7 +323,8 @@ export class Power {
         core.attempt('files', () => emptyFolder(core.deps.dir)),
       ];
       parts.thread.forget();
-      core.save(defaultPersonalSaved());
+      // After a failed step it still counts as set up: only then is there a button to try again.
+      core.save({ ...defaultPersonalSaved(), isSetUp: steps.includes(false) });
       parts.board.allMoved();
       if (steps.includes(false)) throw ApiError.internal('Some files of Personal could not be deleted. Try again.');
     });

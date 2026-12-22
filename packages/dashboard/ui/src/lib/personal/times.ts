@@ -2,7 +2,7 @@
 
 import { useMemo } from 'react';
 
-import { dateIn, localOf, momentAt, zoneOf } from '../../../../src/personal/zone-time.js';
+import { dateIn, localOf, momentAt, storedMoment, zoneOf } from '../../../../src/personal/zone-time.js';
 import { useMinute } from './minute';
 import { dayWords, momentWords } from './moment-words';
 import { usePersonalValue } from './state';
@@ -53,11 +53,15 @@ export interface TimeWords {
   moment: (at: number) => string;
   ahead: (at: number) => string;
   ago: (at: number) => string;
-  /** The words of a clock time in the user's zone, `2026-12-25T17:00`, as a tool's result has it. */
+  /**
+   * The words of a clock time in the user's zone, `2026-12-25T17:00`, as a tool's result has it. A day that is over has
+   * its date: "Reminder set for Friday" would be the coming one.
+   */
   local: (text: string) => string;
 }
 
 export function timeWords(now: number, zone: string): TimeWords {
+  const today = dateIn(now, zone);
   return {
     now,
     zone,
@@ -68,7 +72,10 @@ export function timeWords(now: number, zone: string): TimeWords {
     moment: (at) => momentWords(at, now, zone),
     ahead: (at) => aheadWords(at, now, zone),
     ago: (at) => agoWords(at, now, zone),
-    local: (text) => momentWords(momentAt(text.slice(0, 10), text.slice(11), zone), now, zone),
+    local: (text) => {
+      const at = momentAt(text.slice(0, 10), text.slice(11), zone);
+      return text.slice(0, 10) < today ? storedMoment(at, now, zone) : momentWords(at, now, zone);
+    },
   };
 }
 

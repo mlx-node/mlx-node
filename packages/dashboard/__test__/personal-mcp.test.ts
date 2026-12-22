@@ -114,6 +114,11 @@ describe('how a call is read', () => {
     expect(system).not.toContain('search_tool');
   });
 
+  it('says without web search what still works', () => {
+    const system = threadSystem({ agentName: 'Ada', skills: [], web: null });
+    expect(system).toContain('You cannot open a page here. Watching a page, a feed or a folder still works.');
+  });
+
   it('accepts every example of the refusals, and every call the prompts show', () => {
     const prompts = [
       threadSystem({ agentName: 'Ada', skills: [], web: null }),

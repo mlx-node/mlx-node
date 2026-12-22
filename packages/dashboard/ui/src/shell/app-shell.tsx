@@ -255,7 +255,8 @@ function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void 
   }
   const { in: enter, out } = motionX.page;
   return (
-    <AnimatePresence mode="wait" initial={false} onExitComplete={onSwap}>
+    // One page stands here at a time, so no beat of the engine has to draw every moving part of it again.
+    <AnimatePresence mode="wait" initial={false} presenceAffectsLayout={false} onExitComplete={onSwap}>
       <TimedExit key={frame} seconds={out.duration}>
         <motion.div
           className={styles.pageFrame}
