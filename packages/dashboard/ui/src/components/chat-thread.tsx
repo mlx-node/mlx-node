@@ -594,7 +594,7 @@ function isDrawn(entry: TranscriptEntry, at: number, mode: ChatMode, places: Run
   // The note of a web or browser call the user did not allow: its row says so.
   if (entry.kind === 'user' && entry.note === true && (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text)))
     return false;
-  return !(mode === 'chat' && entry.kind === 'tool' && entry.name === 'search_tool');
+  return !(mode !== 'work' && entry.kind === 'tool' && entry.name === 'search_tool');
 }
 
 interface TaskRowView {
@@ -2279,7 +2279,7 @@ function hasWork(turn: ThreadTurn | undefined): boolean {
 /** Something of a running turn moves on screen: a drawn tool row runs, or text or a thought got an event in 3 s. */
 function moving(turn: ThreadTurn, mode: ChatMode, quiet: boolean): boolean {
   for (const entry of turn.entries) {
-    if (entry.kind !== 'tool' || (mode === 'chat' && entry.name === 'search_tool')) continue;
+    if (entry.kind !== 'tool' || (mode !== 'work' && entry.name === 'search_tool')) continue;
     const status = toolStatus(entry.status).status;
     if (status === 'running' || status === 'pending') return true;
   }
@@ -2381,7 +2381,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   }, [shapeTurns, entries, changed]);
   // The rule keeps its identity while the hosts stay the same, so finished turns do not re-render on each event.
   const hostsKey = useMemo(
-    () => (mode === 'chat' ? [...conversationHosts(shape)].sort().join('\n') : null),
+    () => (mode !== 'work' ? [...conversationHosts(shape)].sort().join('\n') : null),
     [shape, mode],
   );
   const links = useMemo<LinkRule>(

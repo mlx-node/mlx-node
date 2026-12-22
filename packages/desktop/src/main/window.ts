@@ -58,12 +58,15 @@ import {
   agentPopup,
   applyAttachPlan,
   attachPlan,
+  type BackgroundState,
   type BrowserInfo,
   browserShortName,
+  CONTROL_PANEL_BACKGROUND_GET_CHANNEL,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
   CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
+  CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PREVIEW_OPEN_CHANNEL,
   CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
@@ -77,11 +80,13 @@ import {
   classifyNavigation,
   classifyPreviewNavigation,
   closeWindowAction,
+  createBackgroundGet,
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
   createNotificationsGet,
   createNotificationsSet,
+  createOpenAtLoginSet,
   createPreviewAnswer,
   createPreviewOpener,
   createStatusIconGet,
@@ -598,6 +603,11 @@ export interface ControlPanelWindowOptions {
     get(): NotificationSettings;
     set(next: NotificationSettings): void;
   };
+  /** How the app goes on without its window, and the system's login item. */
+  background: {
+    get(): BackgroundState;
+    setOpenAtLogin(on: boolean): void;
+  };
   /** The window got or lost the focus, or went to another page. */
   onWindowChange?(): void;
   /** Called with the window's normal bounds, already debounced. */
@@ -717,6 +727,13 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   };
   const onNotificationsGet = createNotificationsGet<WebContents>(notificationsDeps);
   const onNotificationsSet = createNotificationsSet<WebContents>(notificationsDeps);
+  const backgroundDeps = {
+    contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
+    get: () => options.background.get(),
+    setOpenAtLogin: (on: boolean) => options.background.setOpenAtLogin(on),
+  };
+  const onBackgroundGet = createBackgroundGet<WebContents>(backgroundDeps);
+  const onOpenAtLoginSet = createOpenAtLoginSet<WebContents>(backgroundDeps);
   const targets = createTargetLink<WebContents>({
     contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
   });
@@ -757,6 +774,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   ipcMain.on(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
   ipcMain.on(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, onNotificationsGet);
   ipcMain.on(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, onNotificationsSet);
+  ipcMain.on(CONTROL_PANEL_BACKGROUND_GET_CHANNEL, onBackgroundGet);
+  ipcMain.on(CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL, onOpenAtLoginSet);
   ipcMain.on(OPEN_TARGET_READY_CHANNEL, targets.onReady);
   ipcMain.on(OPEN_TARGET_TAKEN_CHANNEL, targets.onTaken);
   ipcMain.on(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, closeQuery.onAnswer);
@@ -1012,6 +1031,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
       ipcMain.removeListener(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, onNotificationsGet);
       ipcMain.removeListener(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, onNotificationsSet);
+      ipcMain.removeListener(CONTROL_PANEL_BACKGROUND_GET_CHANNEL, onBackgroundGet);
+      ipcMain.removeListener(CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL, onOpenAtLoginSet);
       ipcMain.removeListener(OPEN_TARGET_READY_CHANNEL, targets.onReady);
       ipcMain.removeListener(OPEN_TARGET_TAKEN_CHANNEL, targets.onTaken);
       ipcMain.removeListener(CONTROL_PANEL_CLOSE_ANSWER_CHANNEL, closeQuery.onAnswer);

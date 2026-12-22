@@ -846,6 +846,7 @@ export class GmailService implements GmailSource {
   private isOn(entry: GmailAccountSettings, mode: ChatMode): boolean {
     if (this.opts.client === null || this.accountStatus(entry) !== 'connected') return false;
     if ((this.live.get(entry.email)?.refreshToken ?? null) === null || !grants(entry.scopes).canRead) return false;
+    if (mode === 'personal') return false;
     return mode === 'chat' ? entry.useInChat : entry.useInWork;
   }
 

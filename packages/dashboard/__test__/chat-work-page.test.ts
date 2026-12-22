@@ -1888,7 +1888,7 @@ describe('Work in the docs', () => {
   const readme = flat('../README.md');
 
   it('the route count is the route table plus the onboarding route', () => {
-    const words = ['Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen'];
+    const words = 'Nine Ten Eleven Twelve Thirteen Fourteen Fifteen Sixteen Seventeen Eighteen Nineteen'.split(' ');
     expect(doc).toContain(
       `${words[APP_ROUTES.length + 1 - 9]} routes. ${words[NAV_ROUTES.length - 9]} sit in the sidebar`,
     );

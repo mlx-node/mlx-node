@@ -49,9 +49,16 @@ public final class ThreadStore: Identifiable {
   var isInUse: Bool { followers > 0 || endingEdits > 0 || !openEdits.isEmpty }
   private var base: String { "/api/chat/conversations/\(id)" }
 
-  init(id: String, channel: any HostChannel) {
+  /// `stored` shows until ``follow()`` has the live state.
+  init(id: String, channel: any HostChannel, stored: ThreadState = ThreadState()) {
     self.id = id
     self.channel = channel
+    state = stored
+  }
+
+  /// The rows of a conversation that nobody follows, as its file has them now.
+  func show(_ stored: ThreadState) {
+    if followers == 0 { state = stored }
   }
 
   /// Follows the conversation until the calling task ends.

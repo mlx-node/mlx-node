@@ -2104,6 +2104,20 @@ describe('the model note in the transcript', () => {
     expect(reducer.snapshot().entries).toEqual([{ kind: 'user', ts: 5, text: 'two', promptIndex: null }]);
   });
 
+  it('the now block of Personal adds no chip and no text either; a file of that name stays', () => {
+    const block = `Portato now note 1\n<now>\nThe user is called Mara.\n</now>`;
+    const sent = (files: AttachmentInput[]) =>
+      (promptParams('sid', 'hi', files, undefined, undefined, { nowNote: block }).prompt as object[]).map((part, at) =>
+        chunk(part, { modelId: 'a', promptIndex: 0 }, at + 1),
+      );
+    const users = (files: AttachmentInput[]) =>
+      parseUpdates(text([...sent(files), agent('ok')])).transcript.filter((e) => e.kind === 'user');
+    expect(users([])).toEqual([{ kind: 'user', ts: expect.any(Number), text: 'hi', promptIndex: 0 }]);
+    expect(users([{ kind: 'file', name: 'now', text: 'my list' }])).toMatchObject([
+      { text: 'hi', attachments: [{ kind: 'file', name: 'now' }] },
+    ]);
+  });
+
   it('the models: the first and last typed prompt, wakes and Send now aside', () => {
     expect(promptModels('')).toEqual({ start: null, heard: null });
     const wake = chunk({ type: 'text', text: 'woke' }, { modelId: 'w', promptIndex: 2, hideFromScrollback: true }, 50);

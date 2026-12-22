@@ -6,6 +6,7 @@ struct DemoScene: Sendable {
   var isEngineOn = true
   var isOffline = false
   var images = DemoImages.Start.gallery
+  var personal = DemoPersonal.Start.ready
   var gmail: JSON = ["sendsEnded": 0, "accounts": []]
   /// Answers that the engine reads now.
   var requests: JSON = []

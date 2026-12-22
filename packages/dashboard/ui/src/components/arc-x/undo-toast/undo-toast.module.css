@@ -1,0 +1,215 @@
+/* Adapted from the Arc Pro component undo-toast (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md. */
+
+.layer {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  bottom: 12px;
+  left: 0;
+  display: flex;
+  justify-content: center;
+  container-type: inline-size;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-body);
+  line-height: var(--leading-body);
+  padding-inline: 12px;
+  pointer-events: none;
+}
+
+/* On the plane of the app's own toasts, over dialogs. */
+.layer[data-placement='window'] {
+  position: fixed;
+  z-index: 60;
+  bottom: max(20px, env(safe-area-inset-bottom));
+}
+
+.shell {
+  width: min(100%, 372px);
+  pointer-events: auto;
+  transform-origin: 50% 100%;
+}
+
+.toast {
+  position: relative;
+  display: flex;
+  /* Border, padding and the 36px Undo button, so the toast keeps its height when the button leaves. */
+  min-height: 54px;
+  box-sizing: border-box;
+  align-items: center;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  color: var(--foreground);
+  gap: 12px;
+  transform-origin: 50% 100%;
+}
+
+.lead {
+  position: relative;
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  place-items: center;
+}
+
+.leadFace {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  grid-area: 1 / 1;
+  place-items: center;
+}
+
+.leadFace[data-face='restored'] {
+  color: var(--success);
+}
+
+.countDown {
+  position: relative;
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+}
+
+.ring {
+  position: absolute;
+  overflow: visible;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  rotate: -90deg;
+}
+
+.ringTrack {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 2;
+}
+
+.ringFill {
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-width: 2;
+}
+
+.seconds {
+  position: relative;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+}
+
+.spinner {
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  border: 2px solid var(--border);
+  border-radius: 50%;
+  border-top-color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .spinner {
+    animation: undo-toast-spin var(--duration-spin) linear infinite;
+  }
+}
+
+@keyframes undo-toast-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+.message {
+  position: relative;
+  display: grid;
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+}
+
+.messageFace {
+  overflow: hidden;
+  min-width: 0;
+  font-weight: 500;
+  grid-area: 1 / 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.undo {
+  display: inline-flex;
+  height: 36px;
+  flex: none;
+  align-items: center;
+  padding: 0 12px 0 14px;
+  border: 0;
+  /* Concentric with the toast: its 20px corner minus the 8px inset. */
+  border-radius: 12px;
+  background: var(--surface-muted);
+  color: var(--foreground);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 500;
+  gap: 8px;
+  letter-spacing: inherit;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.undo:hover {
+  background: color-mix(in oklab, var(--foreground) 9%, var(--surface-muted));
+}
+
+.undo:active {
+  background: color-mix(in oklab, var(--foreground) 14%, var(--surface-muted));
+}
+
+.undo[aria-disabled] {
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.kbd {
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+@media (hover: none) {
+  .kbd {
+    display: none;
+  }
+}
+
+/* On a narrow toast the message needs the room more than the keys. */
+@container (max-width: 360px) {
+  .kbd {
+    display: none;
+  }
+}
+
+.srOnly {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .undo {
+    transition: none;
+  }
+}

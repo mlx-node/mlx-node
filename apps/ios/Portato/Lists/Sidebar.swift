@@ -1,7 +1,7 @@
 import PortatoKit
 import SwiftUI
 
-/// Chat, Work, Images and Engine, the conversations of the picked mode, and the way to a new one.
+/// Personal, Chat, Work, Images and Engine, the conversations of the picked mode, and the way to a new one.
 struct Sidebar: View {
   let session: HostSession
   @Environment(Navigator.self) private var navigator
@@ -62,6 +62,7 @@ struct Sidebar: View {
 
   private var areas: some View {
     VStack(spacing: 4) {
+      area(.personal, "Personal", "sparkles", count: session.personal.needs, isNew: session.personal.hasNews)
       area(.mode(.chat), "Chat", "bubble.left", count: session.waitingCount(.chat))
       area(.mode(.work), "Work", "hammer", count: session.waitingCount(.work))
       area(.images, "Images", "photo.on.rectangle", count: 0, isLive: isDrawing)
@@ -75,12 +76,13 @@ struct Sidebar: View {
   private var isDrawing: Bool { session.link.isOnline && session.images.state?.jobs.isEmpty == false }
 
   private func area(
-    _ area: Navigator.Area, _ title: String, _ icon: String, count: Int, isLive: Bool = false
+    _ area: Navigator.Area, _ title: String, _ icon: String, count: Int, isLive: Bool = false,
+    isNew: Bool = false
   ) -> some View {
     let isPicked = navigator.area == area
     return Button {
       // The list of the other mode comes in the open sidebar. A second tap goes to the page.
-      if isPicked || area == .engine || area == .images { navigator.isSidebarOpen = false }
+      if isPicked || ![.mode(.chat), .mode(.work)].contains(area) { navigator.isSidebarOpen = false }
       if isPicked, area == .images { session.images.open(nil) }
       navigator.pick(area)
     } label: {
@@ -93,6 +95,8 @@ struct Sidebar: View {
             .padding(.horizontal, 6).frame(minWidth: 20, minHeight: 20)
             .background(Theme.warning, in: .capsule)
             .accessibilityLabel("\(count) \(count == 1 ? "needs" : "need") you")
+        } else if isNew {
+          Circle().fill(Theme.accentStrong).frame(width: 8, height: 8).accessibilityLabel("New message")
         }
         if isLive {
           Circle().fill(Theme.info).frame(width: 8, height: 8).pulse(true).accessibilityLabel("Drawing")
@@ -239,7 +243,7 @@ struct Sidebar: View {
 
   /// Over both modes, as on the desktop.
   private var matches: [Conversation] {
-    let all = ChatMode.allCases.flatMap { session.conversations($0) ?? [] }.sorted { $0.updatedAt > $1.updatedAt }
+    let all = ChatMode.listed.flatMap { session.conversations($0) ?? [] }.sorted { $0.updatedAt > $1.updatedAt }
     let words = query.trimmingCharacters(in: .whitespaces)
     guard !words.isEmpty else { return Array(all.prefix(20)) }
     return all.filter {

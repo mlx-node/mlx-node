@@ -1,0 +1,371 @@
+import { describe, expect, test, vi } from 'vite-plus/test';
+
+import type { NewJob } from '../src/personal/ports.js';
+import type { Plan } from '../src/personal/types.js';
+import { momentAt, momentLabel } from '../src/personal/zone-time.js';
+import { news, personalParts, put, settle, told, type Parts } from './helpers/personal-fakes.js';
+import { DAY, HOUR, MINUTE, monitor, newJob, newMessage, START } from './helpers/personal-store.js';
+
+const zone = 'Europe/Berlin';
+const at = (text: string): number => momentAt(text.slice(0, 10), text.slice(11), zone);
+const daily = (time: string): Plan => ({
+  type: 'week',
+  days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+  time,
+  every: 1,
+  from: '2026-12-01',
+});
+const reminder = (title: string, nextAt: number, more: Partial<NewJob> = {}): NewJob =>
+  newJob({ kind: 'reminder', title, nextAt, plan: { type: 'once', at: nextAt }, reads: 'nothing', ...more });
+const routine = (time: string, more: Partial<NewJob> = {}): NewJob =>
+  newJob({ plan: daily(time), nextAt: at(`2026-12-22T${time}`), reads: 'nothing', ...more });
+const texts = (parts: Parts): string[] => parts.store.messages({ limit: 99 }).map((message) => message.text);
+const next = (parts: Parts, id = 'j_1'): string | null => {
+  const job = parts.store.job(id);
+  return job?.nextAt == null ? null : momentLabel(job.nextAt, zone);
+};
+const quietEnd = { value: { result: 'silent', reason: 'Nothing' } };
+
+describe('reminders', () => {
+  test('comes at its time, once, and is over', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(reminder('Call Lena', START + HOUR)));
+    await parts.after(HOUR - 1);
+    expect(texts(parts)).toEqual([]);
+    await parts.after(1);
+    await parts.after(20_000);
+    expect(texts(parts)).toEqual(['Reminder for 09:14.']);
+    expect(parts.store.job('j_1')?.state).toBe('ended');
+    expect(parts.notices.told).toMatchObject([{ kind: 'reminder', title: 'Call Lena', needsPerson: true }]);
+    // No model was asked.
+    expect(parts.gate.asked).toEqual([]);
+  });
+
+  test('after a sleep it says for when it was, and a daily one comes once, not for each day', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(reminder('Call Lena', START + HOUR));
+      store.addJob(reminder('Pills', at('2026-12-22T09:00'), { plan: daily('09:00') }));
+    });
+    await parts.at(at('2026-12-25T11:00'));
+    expect(texts(parts).sort()).toEqual([
+      'It was for Friday 25 December at 09:00. This computer was off or asleep then.',
+      'It was for Tuesday 22 December at 09:14. This computer was off or asleep then.',
+    ]);
+    expect(next(parts, 'j_2')).toBe('Saturday 2026-12-26 09:00');
+  });
+
+  test('more than two late ones are one notification, each with its own card', async () => {
+    const parts = await personalParts({}, (store) => {
+      for (let i = 1; i <= 3; i++) store.addJob(reminder(`R${i}`, START + i * MINUTE));
+    });
+    await parts.after(HOUR);
+    expect(parts.store.messages({ limit: 9 })).toHaveLength(3);
+    expect(parts.notices.told).toEqual([]);
+    expect(parts.notices.many).toEqual([expect.arrayContaining(['m_1', 'm_2', 'm_3'])]);
+  });
+
+  test('comes in the quiet hours, past the limit of the day and while Personal is paused', async () => {
+    const parts = await personalParts({ quiet: { on: true, from: '00:00', to: '23:59' }, perDay: 1 }, (store) => {
+      store.addJob(reminder('One', START + MINUTE));
+      store.addJob(reminder('Two', START + 2 * MINUTE));
+    });
+    parts.isPaused = true;
+    await parts.after(MINUTE);
+    await parts.after(MINUTE);
+    expect(parts.notices.told.map((message) => message.title)).toEqual(['One', 'Two']);
+  });
+
+  test('a reminder claimed just before a crash is told after it, once', async () => {
+    const parts = await personalParts();
+    parts.store.addJob(reminder('Call Lena', START));
+    parts.store.claimRun(
+      {
+        jobId: 'j_1',
+        kind: 'reminder',
+        title: 'Call Lena',
+        cause: 'time',
+        slot: `at:${START}`,
+        at: START,
+        input: null,
+        sources: [],
+      },
+      { nextAt: null },
+    );
+    await parts.restart(true);
+    expect(texts(parts)).toEqual(['Reminder for 08:14.']);
+    await parts.restart(true);
+    expect(texts(parts)).toHaveLength(1);
+  });
+});
+
+describe('routines', () => {
+  test('one missed time is made up for once, when it is less than 12 hours ago', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(routine('09:00')));
+    await parts.at(at('2026-12-24T20:59'));
+    expect(parts.host.runs).toHaveLength(1);
+    expect(parts.host.last.input.prompt).toContain('Planned for Thursday 2026-12-24 09:00.');
+    expect(next(parts)).toBe('Friday 2026-12-25 09:00');
+    await parts.host.last.end(quietEnd);
+    await parts.at(at('2026-12-25T21:01'));
+    expect(parts.host.runs).toHaveLength(1);
+    expect(parts.store.runsOf('j_1', 1)[0]).toMatchObject({
+      result: 'missed',
+      why: 'Its time was Friday 25 December at 09:00, more than 12 hours ago.',
+    });
+    expect(next(parts)).toBe('Saturday 2026-12-26 09:00');
+  });
+
+  test('a run that waited half a day for the engine is not wanted any more', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(routine('09:00')));
+    parts.gate.now = { free: false, why: 'engine-off' };
+    await parts.at(at('2026-12-22T09:00'));
+    expect(parts.store.openRuns()).toHaveLength(1);
+    parts.gate.now = { free: true, modelId: 'model-1' };
+    await parts.at(at('2026-12-22T21:30'));
+    expect(parts.host.runs).toHaveLength(0);
+    expect(parts.store.runsOf('j_1', 1)[0]?.result).toBe('missed');
+  });
+
+  test('one that repeats fast has one run that waits, not a queue of them', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(newJob({ plan: { type: 'every', minutes: 60 } })));
+    for (let i = 0; i < 5; i++) await parts.after(HOUR);
+    expect(parts.store.runsOf('j_1', 99)).toHaveLength(1);
+    await parts.host.last.end(quietEnd);
+    expect(parts.host.runs).toHaveLength(1);
+    await parts.after(HOUR);
+    expect(parts.host.runs).toHaveLength(2);
+  });
+
+  test('a time that ran does not run again when the user sets the plan to it once more', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(routine('09:00')));
+    await parts.at(at('2026-12-22T09:00'));
+    await parts.host.last.end(quietEnd);
+    parts.store.patchJob('j_1', { nextAt: at('2026-12-22T09:00') });
+    await parts.after(20_000);
+    await parts.after(20_000);
+    expect(parts.host.runs).toHaveLength(1);
+    expect(next(parts)).toBe('Wednesday 2026-12-23 09:00');
+  });
+
+  test('09:00 stays 09:00 over the change of the clock and in another zone', async () => {
+    const parts = await personalParts({}, (store) =>
+      store.addJob(routine('09:00', { nextAt: at('2027-03-27T09:00') })),
+    );
+    await parts.at(at('2027-03-27T09:00'));
+    await parts.host.last.end(quietEnd);
+    expect(parts.store.job('j_1')!.nextAt! - parts.clock.now).toBe(23 * HOUR);
+    parts.store.addJob(reminder('Call Lena', at('2027-03-30T12:00')));
+    parts.settings.timeZone = 'Asia/Tokyo';
+    await parts.after(MINUTE);
+    expect(momentLabel(parts.store.job('j_1')!.nextAt!, 'Asia/Tokyo')).toBe('Sunday 2027-03-28 09:00');
+    // A single time is a moment, wherever the user is.
+    expect(parts.store.job('j_2')!.nextAt).toBe(at('2027-03-30T12:00'));
+  });
+});
+
+describe('pause', () => {
+  test('until a time: the job goes on by itself, without a catch-up', async () => {
+    const parts = await personalParts({}, (store) => {
+      put(store, routine('09:00'), { state: 'paused', pausedUntil: START + 2 * DAY });
+      put(store, routine('10:00'), { state: 'paused', pausedUntil: null });
+      put(store, reminder('Call Lena', START + HOUR), { state: 'paused', pausedUntil: START + 3 * HOUR });
+    });
+    await parts.after(2 * HOUR);
+    expect(texts(parts)).toEqual([]);
+    await parts.after(HOUR);
+    // Its only time passed in the pause: better late than never.
+    expect(texts(parts)).toEqual([expect.stringContaining('It was for Tuesday 22 December at 09:14.')]);
+    await parts.after(2 * DAY);
+    expect(parts.host.runs).toHaveLength(0);
+    expect(parts.store.job('j_1')).toMatchObject({ state: 'on', pausedUntil: null });
+    expect(next(parts)).toBe('Friday 2026-12-25 09:00');
+    expect(parts.store.job('j_2')?.state).toBe('paused');
+  });
+
+  test('of Personal: what repeats waits and is made up for once', async () => {
+    const parts = await personalParts({}, (store) => {
+      store.addJob(routine('09:00'));
+      put(store, monitor({ nextAt: START + HOUR }), { seen: 'old' });
+    });
+    parts.isPaused = true;
+    await parts.at(at('2026-12-22T12:00'));
+    expect(parts.host.runs).toHaveLength(0);
+    expect(parts.checker.looks).toHaveLength(0);
+    parts.isPaused = false;
+    await parts.after(MINUTE);
+    expect(parts.host.runs).toHaveLength(1);
+    expect(parts.checker.looks).toHaveLength(1);
+  });
+});
+
+test('on again after off: no catch-up, and the times that passed are in one message', async () => {
+  const parts = await personalParts({ brief: { on: true, time: '09:00', days: 'daily', wishes: '' } }, (store) => {
+    store.addJob(reminder('Call Lena', START + HOUR));
+    store.addJob(routine('09:00'));
+    put(store, monitor({ nextAt: START + HOUR }), { seen: 'old' });
+    store.addJob(reminder('Later', START + 9 * DAY));
+  });
+  await parts.ticker.stop();
+  await parts.runner.off();
+  parts.clock.now = at('2026-12-24T11:00');
+  parts.ticker.tick();
+  expect(texts(parts)).toEqual([]);
+  parts.ticker.turnOn();
+  parts.runner.open();
+  parts.ticker.start();
+  await settle();
+  expect(texts(parts)).toEqual([
+    'These times passed while Personal was off:\n- Call Lena (Tuesday 22 December at 09:14)',
+  ]);
+  expect(parts.notices.told).toEqual([]);
+  expect(parts.host.runs).toHaveLength(0);
+  expect(parts.checker.looks).toHaveLength(1);
+  expect(next(parts, 'j_2')).toBe('Friday 2026-12-25 09:00');
+  expect(parts.store.job('j_4')?.state).toBe('on');
+  await parts.at(at('2026-12-25T09:00'));
+  expect(parts.store.messages({ limit: 9 })[0]?.kind).toBe('brief');
+});
+
+describe('notifications', () => {
+  test('what came in the quiet hours is one notification at their end; read ones are not in it', async () => {
+    const quiet = { on: true, from: '22:00', to: '07:00' };
+    const parts = await personalParts({ quiet }, (store) => {
+      for (const time of ['01:00', '02:00', '03:00', '04:00']) {
+        store.addJob(routine(time, { title: time, nextAt: at(`2026-12-23T${time}`), atNight: time === '04:00' }));
+      }
+    });
+    for (const hour of [1, 2, 3, 4]) {
+      await parts.at(at(`2026-12-23T0${hour}:00`));
+      await parts.host.last.end({ value: told(`News ${hour}`) });
+    }
+    expect(texts(parts)).toHaveLength(4);
+    expect(parts.notices.told.map((message) => message.title)).toEqual(['04:00']);
+    parts.store.readMessages(['m_1'], parts.clock.now);
+    await parts.at(at('2026-12-23T06:59'));
+    expect(parts.notices.many).toEqual([]);
+    await parts.restart();
+    await parts.at(at('2026-12-23T07:00'));
+    await parts.after(20_000);
+    expect(parts.notices.many).toEqual([['m_2', 'm_3']]);
+    expect(parts.notices.told).toHaveLength(1);
+  });
+
+  test('a message for later comes back at its time and is told again, also in the quiet hours', async () => {
+    const parts = await personalParts({ quiet: { on: true, from: '00:00', to: '23:59' }, perDay: 1 }, (store) => {
+      store.addMessage(newMessage({ question: 'Which one?' }), START);
+    });
+    parts.notices.told = [];
+    parts.store.answerMessage('m_1', 'later', START, { until: START + HOUR });
+    await parts.after(HOUR - 1);
+    expect(parts.notices.told).toEqual([]);
+    await parts.after(1);
+    await parts.after(20_000);
+    expect(parts.notices.told).toMatchObject([{ id: 'm_1', needsPerson: true, text: 'Three new papers. Which one?' }]);
+    expect(parts.store.message('m_1')).toMatchObject({ state: 'open', read: false });
+  });
+
+  test('a notice that cannot go out is lost once and does not come with each tick', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(reminder('Call Lena', START + HOUR)));
+    const tell = vi.spyOn(parts.notices, 'tell').mockImplementation(() => {
+      throw new Error('no panel');
+    });
+    await parts.after(HOUR);
+    await parts.after(20_000);
+    await parts.after(20_000);
+    expect(tell).toHaveBeenCalledTimes(1);
+    expect(texts(parts)).toHaveLength(1);
+  });
+});
+
+describe('once a day', () => {
+  test('old things go, on the day of the user and also when the computer was off at midnight', async () => {
+    const parts = await personalParts({ learn: false });
+    const trim = vi.spyOn(parts.store, 'trim').mockReturnValue({ sessions: ['old-run'] });
+    expect(parts.ended).toBe(1);
+    await parts.at(at('2026-12-22T23:59'));
+    expect(trim).not.toHaveBeenCalled();
+    await parts.at(at('2026-12-24T10:00'));
+    await parts.after(MINUTE);
+    expect(trim).toHaveBeenCalledTimes(1);
+    expect(trim).toHaveBeenCalledWith(parts.clock.now - MINUTE, { saidDays: 30 });
+    expect(parts.removed).toEqual(['old-run']);
+    expect(parts.ended).toBe(2);
+  });
+});
+
+describe('chores', () => {
+  const chore = (isDue: () => boolean) => {
+    const signals: AbortSignal[] = [];
+    let end = (): void => undefined;
+    return {
+      signals,
+      end: async () => {
+        end();
+        await settle();
+      },
+      due: isDue,
+      run: (signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise<void>((resolve) => {
+          end = resolve;
+          signal.addEventListener('abort', () => resolve());
+        });
+      },
+    };
+  };
+
+  test('one at a time, in their order, and not beside a run', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(routine('08:14')));
+    const first = chore(() => first.signals.length === 0);
+    const second = chore(() => second.signals.length === 0);
+    parts.chores.push(first, second);
+    await parts.after(20_000);
+    expect(first.signals).toHaveLength(0);
+    await parts.host.last.end(quietEnd);
+    await parts.after(20_000);
+    await parts.after(20_000);
+    expect([first.signals.length, second.signals.length]).toEqual([1, 0]);
+    await first.end();
+    await parts.after(20_000);
+    expect(second.signals).toHaveLength(1);
+    // Off waits for the question at work.
+    await parts.ticker.stop();
+    expect(second.signals[0]?.aborted).toBe(true);
+  });
+
+  test('one that fails does not stop the clock', async () => {
+    const parts = await personalParts({}, (store) => store.addJob(reminder('Call Lena', START + HOUR)));
+    parts.chores.push({ due: () => true, run: () => Promise.reject(new Error('x')) });
+    await parts.after(MINUTE);
+    await parts.after(HOUR);
+    expect(parts.faults).toContain('chore');
+    expect(texts(parts)).toHaveLength(1);
+  });
+});
+
+test('a job that breaks a step does not hold up the others', async () => {
+  const parts = await personalParts({}, (store) => {
+    store.addJob(reminder('Broken', START + HOUR));
+    store.addJob(reminder('Fine', START + HOUR));
+  });
+  const claim = parts.store.claimRun.bind(parts.store);
+  vi.spyOn(parts.store, 'claimRun').mockImplementation((run, job) => {
+    if (run.title === 'Broken') throw new Error('disk');
+    return claim(run, job);
+  });
+  await parts.after(HOUR);
+  expect(parts.notices.told.map((message) => message.title)).toEqual(['Fine']);
+  expect(parts.faults).toEqual(['job']);
+});
+
+test('the look of a monitor keeps to its own beat, whatever happens around it', async () => {
+  const parts = await personalParts({}, (store) => put(store, monitor(), { seen: 'old' }));
+  await parts.checker.looks[0]!.answer({ type: 'same', seen: 'old' });
+  await parts.after(HOUR - MINUTE);
+  expect(parts.checker.looks).toHaveLength(1);
+  // A sleep of a day is one look, not 24.
+  await parts.after(DAY);
+  await parts.after(20_000);
+  expect(parts.checker.looks).toHaveLength(2);
+  await parts.checker.looks[1]!.answer({ type: 'news', seen: 'new', news: news('a') });
+  expect(parts.store.job('j_1')?.nextAt).toBe(parts.clock.now + HOUR);
+});

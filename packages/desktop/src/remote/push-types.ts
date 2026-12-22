@@ -2,11 +2,13 @@
 
 import type { Notice } from '@mlx-node/dashboard';
 
-/** A paired phone that a push reaches, with the two switches of its own Settings. */
+/** A paired phone that a push reaches, with the switches of its own Settings. */
 export interface PushTarget {
   deviceId: string;
   needsPerson: boolean;
   finished: boolean;
+  /** Messages of Personal. The two switches above do not count for them. */
+  tells: 'words' | 'fixed' | 'off';
 }
 
 export interface PushSender {
@@ -16,4 +18,14 @@ export interface PushSender {
   send(deviceId: string, notice: Notice): void;
   /** Takes a sent notice off the phone, as far as iOS allows it. Never throws. */
   withdraw(deviceId: string, notice: Pick<Notice, 'id' | 'subject'>): void;
+}
+
+export function wantsPush(target: Omit<PushTarget, 'deviceId'>, notice: Notice): boolean {
+  if (notice.kind === 'tell') return target.tells !== 'off';
+  return notice.needsPerson ? target.needsPerson : target.finished;
+}
+
+/** A message of Personal on a device that shows none of its words. Its title can name a job. */
+export function fixedWords(notice: Notice): { title: string; body: string } {
+  return { title: 'Personal', body: notice.fixed ?? 'Something for you' };
 }

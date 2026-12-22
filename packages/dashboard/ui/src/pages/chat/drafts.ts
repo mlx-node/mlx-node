@@ -8,7 +8,7 @@ import { ATTACH_MAX } from '../../../../src/chat/attachment-rule.js';
 import { isThinkingLevel } from '../../../../src/chat/thinking-levels.js';
 import { attachQueue, type DraftAttachment, type PdfDrawing } from '../../lib/chat-attachments';
 import { CHAT } from '../../lib/chat-strings';
-import type { ChatMode, ThinkingLevel } from '../../lib/chat-types';
+import { CHAT_MODES, LISTED_MODES, type ChatMode, type ListedMode, type ThinkingLevel } from '../../lib/chat-types';
 import type { StripNotice } from './blockers';
 
 /** The New screen of both modes shares one draft: it is one composer. */
@@ -77,7 +77,7 @@ function createHostDraftBucket(): HostDraftBucket {
     attachments: new Map(),
     pending: new Map(),
     forgets: new Map(),
-    lastPlace: { chat: null, work: null },
+    lastPlace: { chat: null, work: null, personal: null },
     failures: new Map(),
     plans: new Map(),
     planNoticed: new Set(),
@@ -400,8 +400,7 @@ export function rememberPlace(mode: ChatMode, id: string): void {
 /** A conversation that was deleted or is gone is nobody's place any more, scoped to `scope`'s host bucket. */
 export function forgetPlaceInScope(scope: string, id: string): void {
   const b = bucketFor(scope);
-  if (b.lastPlace.chat === id) b.lastPlace.chat = null;
-  if (b.lastPlace.work === id) b.lastPlace.work = null;
+  for (const mode of CHAT_MODES) if (b.lastPlace[mode] === id) b.lastPlace[mode] = null;
   const hadDraft = b.drafts.delete(id);
   b.attachments.delete(id);
   for (const item of b.pending.get(id) ?? NO_PENDING) item.stop.abort();
@@ -644,11 +643,12 @@ const THINKING_KEY = 'mlx-node:chat-thinking:v1';
 /** The last model picked per base, in both modes: `{ [base in lower case]: id }`. */
 const VARIANT_KEY = 'mlx-node:chat-variant:v1';
 
-export function isChatMode(value: string | null | undefined): value is ChatMode {
-  return value === 'chat' || value === 'work';
+/** The modes the Chat page switches between. */
+export function isChatMode(value: string | null | undefined): value is ListedMode {
+  return LISTED_MODES.some((mode) => mode === value);
 }
 
-export function storedMode(): ChatMode {
+export function storedMode(): ListedMode {
   try {
     const value = globalThis.localStorage?.getItem(MODE_KEY);
     return isChatMode(value) ? value : 'chat';

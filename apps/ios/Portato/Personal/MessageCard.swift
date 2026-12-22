@@ -1,0 +1,215 @@
+import PortatoKit
+import SwiftUI
+
+/// Something Personal said by itself, with what the person can do about it.
+struct MessageCard: View {
+  let message: PersonalMessage
+  let actions: PersonalActions
+  /// The page of the message shows its report too.
+  var isWhole = false
+
+  private var store: PersonalStore { actions.store }
+  private var isOpen: Bool { message.state != .done }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      heading
+      if !message.text.isEmpty { MessageText(text: message.text) }
+      if !message.points.isEmpty { points }
+      if let question = message.question {
+        Text(PlainText.visible(question)).font(.ui(.body, .medium)).fixedSize(horizontal: false, vertical: true)
+      }
+      if let actBy = message.actBy {
+        Label("Until \(PersonalWords.time(actBy))", systemImage: "calendar")
+          .font(.ui(.footnote)).foregroundStyle(actBy > .now ? Theme.warning : Theme.tertiary)
+      }
+      if !message.sources.isEmpty { SourceChips(sources: message.sources) }
+      if message.hasReport { report }
+      if message.kind != .hello { end }
+    }
+    .padding(14)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .card(radius: Theme.panelRadius)
+    .accessibilityElement(children: .contain)
+    .motion(Motion.smooth, value: message.state)
+  }
+
+  private var heading: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Image(systemName: PersonalWords.icon(message.kind))
+        .foregroundStyle(message.kind == .problem ? Theme.warning : Theme.secondary).accessibilityHidden(true)
+      Text(title).font(.ui(.subheadline, .medium)).fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+      Spacer(minLength: 8)
+      if store.isUnread(message.id) {
+        Circle().fill(Theme.accentStrong).frame(width: 8, height: 8).accessibilityLabel("New")
+      }
+      Text(isWhole ? PersonalWords.time(message.at) : PersonalWords.clock(message.at))
+        .font(.ui(.caption)).foregroundStyle(Theme.tertiary).monospacedDigit().fixedSize()
+    }
+  }
+
+  private var title: String {
+    let name = PersonalWords.name(message.kind), title = PlainText.oneLine(message.title)
+    if message.kind == .hello { return title.isEmpty ? PersonalWords.name(store.state) : title }
+    return title.isEmpty || title == name ? name : "\(name) · \(title)"
+  }
+
+  private var points: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ForEach(Array(message.points.enumerated()), id: \.offset) { index, point in
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text("\(index + 1)").foregroundStyle(Theme.tertiary).monospacedDigit().accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(PlainText.visible(point.text)).fixedSize(horizontal: false, vertical: true)
+            if let actBy = point.actBy {
+              Text("Until \(PersonalWords.time(actBy))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+            }
+            if let source = point.source { SourceChips(sources: [source]) }
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: Report
+
+  @ViewBuilder private var report: some View {
+    if isWhole {
+      Divider().overlay(Theme.border)
+      if let report = message.report {
+        MessageText(text: report)
+      } else {
+        ProgressView().frame(maxWidth: .infinity).padding(12).accessibilityLabel("Loading the report")
+      }
+    } else {
+      Button {
+        actions.openMessage(message.id)
+      } label: {
+        HStack(spacing: 6) {
+          Text("Read the report")
+          Image(systemName: "chevron.right").font(.ui(.caption)).accessibilityHidden(true)
+        }
+        .font(.ui(.subheadline, .medium)).frame(minHeight: 44).contentShape(.rect)
+      }
+      .buttonStyle(.row)
+    }
+  }
+
+  // MARK: Answers
+
+  @ViewBuilder private var end: some View {
+    if let reply = message.reply, !reply.isEmpty {
+      Text("You: \(PlainText.visible(reply))").font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+    }
+    if isOpen {
+      if message.state == .later, let until = message.laterUntil {
+        Label("Comes back \(PersonalWords.time(until))", systemImage: "clock")
+          .font(.ui(.footnote)).foregroundStyle(Theme.secondary)
+      }
+      buttons
+    } else {
+      Label("Done", systemImage: "checkmark").font(.ui(.footnote)).foregroundStyle(Theme.tertiary)
+    }
+  }
+
+  private var buttons: some View {
+    FlowLayout(spacing: 8) {
+      if message.question != nil {
+        Button("Answer") { actions.ask(PersonalSubject(message)) }.buttonStyle(.portato(.primary, wide: false))
+      }
+      AsyncButton("Done") { await actions.answer(message, .done) }.buttonStyle(.portato(.secondary, wide: false))
+      Menu {
+        Button("In an hour") { answer(.later(.hour)) }
+        Button("This evening") { answer(.later(.evening)) }
+        Button("Tomorrow") { answer(.later(.tomorrow)) }
+      } label: {
+        Text("Later")
+      }
+      .menuStyle(.button)
+      .buttonStyle(.portato(.secondary, wide: false))
+      if message.jobId != nil { more }
+    }
+  }
+
+  private var more: some View {
+    Menu {
+      if let job = message.jobId {
+        Button("Open its \(PersonalWords.name(store.job(job)?.kind ?? .routine).lowercased())", systemImage: "arrow.forward") {
+          actions.openJob(job)
+        }
+      }
+      if message.kind == .routine || message.kind == .monitor {
+        Button {
+          answer(.quieter)
+        } label: {
+          Label("Less of this", systemImage: "speaker.slash")
+          Text("Its news comes in the brief from now on")
+        }
+      }
+    } label: {
+      Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(.rect)
+    }
+    .buttonStyle(.row)
+    .foregroundStyle(Theme.secondary)
+    .accessibilityLabel("More")
+  }
+
+  private func answer(_ answer: MessageAnswer) { Task { await actions.answer(message, answer) } }
+}
+
+/// Markdown of a message. The computer takes every link out of it, and nothing in it opens a page here either.
+struct MessageText: View {
+  let text: String
+
+  var body: some View {
+    MarkdownView(blocks: blocks)
+      .environment(\.openURL, OpenURLAction { _ in .discarded })
+      .contextMenu {
+        Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = text }
+        ShareLink(item: text)
+      }
+  }
+
+  private var blocks: [MarkdownBlock] {
+    var document = MarkdownDocument()
+    document.update(text, isStreaming: false)
+    return document.blocks
+  }
+}
+
+/// The pages behind a message. Each shows its host, so that the person sees where a tap goes.
+struct SourceChips: View {
+  let sources: [PersonalSource]
+
+  var body: some View {
+    FlowLayout(spacing: 8) {
+      ForEach(Array(sources.enumerated()), id: \.offset) { _, source in
+        if let url = source.url {
+          Link(destination: url) { chip("safari", name(source, url)) }.buttonStyle(.row)
+            .accessibilityHint("Opens the page in the browser")
+        } else {
+          chip("doc.text", PlainText.oneLine(source.title))
+        }
+      }
+    }
+  }
+
+  private func name(_ source: PersonalSource, _ url: URL) -> String {
+    let host = PlainText.oneLine(url.host() ?? url.absoluteString)
+    let title = PlainText.oneLine(source.title)
+    return title.isEmpty || title == host ? host : "\(host) · \(PlainText.cutMiddle(title, to: 40))"
+  }
+
+  private func chip(_ icon: String, _ text: String) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: icon).foregroundStyle(Theme.secondary).accessibilityHidden(true)
+      Text(text).lineLimit(1)
+    }
+    .font(.ui(.footnote))
+    .padding(.horizontal, 12)
+    .frame(minHeight: 44)
+    .background(Theme.muted, in: .capsule)
+    .contentShape(.capsule)
+  }
+}

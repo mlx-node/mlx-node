@@ -16,7 +16,10 @@
  * distinction has to be carried by text.
  */
 
+import type { PersonalCommand } from '@mlx-node/dashboard';
+
 import { APP_NAME } from '../app-name.js';
+import type { PersonalView } from './personal.js';
 import type { SupervisorSnapshot } from './supervisor/types.js';
 
 /**
@@ -82,6 +85,48 @@ export function presentTray(snapshot: SupervisorSnapshot): TrayPresentation {
     canOpenControlPanel: true,
     canCopyConnect: snapshot.state === 'running' && snapshot.url !== null,
     tooltip: detail === null ? `${APP_NAME} — ${statusLabel}` : `${APP_NAME} — ${statusLabel}\n${detail}`,
+  };
+}
+
+export interface PersonalPresentation {
+  /** Disabled rows. */
+  lines: string[];
+  /** Empty without a Control Panel to press them for. */
+  items: Array<{ label: string; command: PersonalCommand }>;
+}
+
+const PAUSE_ITEMS: PersonalPresentation['items'] = [
+  { label: 'Pause for an hour', command: { action: 'pause', until: 'hour' } },
+  { label: 'Pause until tomorrow', command: { action: 'pause', until: 'tomorrow' } },
+  { label: 'Pause', command: { action: 'pause', until: null } },
+];
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** `14:00`, `tomorrow 08:00` or `Fri 08:00`, in the computer's zone. */
+function clockOf(at: number, now: number): string {
+  const when = new Date(at);
+  const clock = `${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
+  const today = new Date(now);
+  const dayAfter = (days: number): string =>
+    new Date(today.getFullYear(), today.getMonth(), today.getDate() + days).toDateString();
+  if (when.toDateString() === dayAfter(0)) return clock;
+  return `${when.toDateString() === dayAfter(1) ? 'tomorrow' : WEEKDAYS[when.getDay()]} ${clock}`;
+}
+
+/** The rows of Personal, or null while it is off. */
+export function presentPersonal(view: PersonalView | null, now: number): PersonalPresentation | null {
+  if (view === null) return null;
+  if (view.phase === 'starting') return { lines: ['Personal is starting'], items: [] };
+  if (view.phase === 'stopped') return { lines: ['Personal has stopped'], items: [] };
+  const lines: string[] = [];
+  // A menu takes a single `&` for the mark of a shortcut and does not draw it.
+  if (view.running !== null) lines.push(`Personal: ${clip(view.running).replaceAll('&', '&&')}`);
+  if (view.needs > 0) lines.push(`Personal: ${view.needs} ${view.needs === 1 ? 'needs' : 'need'} you`);
+  if (view.paused) lines.push(`Personal: paused${view.until === null ? '' : ` until ${clockOf(view.until, now)}`}`);
+  return {
+    lines: lines.length === 0 ? ['Personal is on'] : lines,
+    items: view.paused ? [{ label: 'Resume', command: { action: 'resume' } }] : PAUSE_ITEMS,
   };
 }
 

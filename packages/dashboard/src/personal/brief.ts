@@ -1,0 +1,165 @@
+/**
+ * The morning brief: at most three points from the app's own records and from what routines and monitors kept for it.
+ * The app writes a short one itself. With more to choose from a run picks by number, and what it did not pick stands
+ * in the brief's long form, so nothing is lost.
+ */
+
+import type { DayClock } from './day-words.js';
+import { BRIEF_POINTS, POINT_CHARS, shownLine, type BriefOutput } from './output.js';
+import { nextTime } from './plan.js';
+import type { NewMessage, PersonalStore } from './ports.js';
+import type { MessagePoint, PersonalSettings, PersonalSource } from './types.js';
+import { addDays, dateIn, endOfDay, isClock, momentLabel } from './zone-time.js';
+
+const LINES_MAX = 40;
+const DAY_MS = 86_400_000;
+/** An older question or kept line is no news: the brief was off, or the computer. */
+const FRESH_MS = 14 * DAY_MS;
+/** A brief later than this is not made up for. */
+export const BRIEF_LATE_MAX_MS = DAY_MS / 6;
+
+export const NOTHING_TODAY = 'Nothing needs you today.';
+
+/** One thing a brief can be about. Its place in the list, from 1, is its number. */
+export interface BriefLine {
+  text: string;
+  /** What a reader must not miss: the time of a reminder, the last day of a plan, a date to act by. */
+  actBy: number | null;
+  jobId: string | null;
+  source: PersonalSource | null;
+  /** The kept line it comes from. */
+  itemId: number | null;
+}
+
+/** The next time of the brief after `after`; null when it is off. */
+export function nextBriefAt(brief: PersonalSettings['brief'], after: number, zone: string): number | null {
+  if (!brief.on || !isClock(brief.time)) return null;
+  const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
+  return nextTime(
+    {
+      type: 'week',
+      days: brief.days === 'weekdays' ? days.slice(0, 5) : [...days],
+      time: brief.time,
+      every: 1,
+      from: '1970-01-01',
+    },
+    after,
+    zone,
+  );
+}
+
+/** Everything the brief can be about now, the most pressing first. */
+export function collectBrief(store: PersonalStore, clock: DayClock): BriefLine[] {
+  const { now, zone } = clock;
+  const today = dateIn(now, zone);
+  const soon = endOfDay(addDays(today, 1), zone);
+  const lines = [
+    ...openMessages(store, now, soon),
+    ...remindersUntil(store, now, endOfDay(today, zone)),
+    ...plansUntil(store, now, endOfDay(addDays(today, 2), zone)),
+    ...pausedJobs(store),
+    ...keptLines(store, now),
+  ];
+  const presses = (line: BriefLine): number => (line.actBy !== null && line.actBy <= soon ? line.actBy : Infinity);
+  // A stable sort: without a near date the order above stays.
+  return lines.sort((a, b) => compare(presses(a), presses(b))).slice(0, LINES_MAX);
+}
+
+function compare(a: number, b: number): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+function line(text: string, rest: Partial<BriefLine>): BriefLine {
+  return { text: shownLine(text, POINT_CHARS), actBy: null, jobId: null, source: null, itemId: null, ...rest };
+}
+
+function openMessages(store: PersonalStore, now: number, soon: number): BriefLine[] {
+  return store
+    .messages({ limit: 100, since: now - FRESH_MS, open: true })
+    .filter((message) => message.kind !== 'brief')
+    .filter(
+      (message) =>
+        message.question !== null || (message.actBy !== null && message.actBy > now && message.actBy <= soon),
+    )
+    .map((message) =>
+      line(`${message.title}: ${message.question ?? message.text}`, {
+        actBy: message.actBy !== null && message.actBy > now ? message.actBy : null,
+        jobId: message.jobId,
+        source: message.sources[0] ?? null,
+      }),
+    );
+}
+
+function remindersUntil(store: PersonalStore, now: number, until: number): BriefLine[] {
+  return store
+    .jobs({ kinds: ['reminder'], states: ['on'] })
+    .filter((job) => job.plan.type !== 'every' && job.nextAt !== null && job.nextAt > now && job.nextAt <= until)
+    .sort((a, b) => a.nextAt! - b.nextAt!)
+    .map((job) => line(`Reminder: ${job.title}`, { actBy: job.nextAt, jobId: job.id }));
+}
+
+function plansUntil(store: PersonalStore, now: number, until: number): BriefLine[] {
+  return store
+    .notes({ kind: 'plan' })
+    .filter((note) => note.expiresAt !== null && note.expiresAt > now && note.expiresAt <= until)
+    .sort((a, b) => a.expiresAt! - b.expiresAt!)
+    .map((note) => line(note.text, { actBy: note.expiresAt }));
+}
+
+function pausedJobs(store: PersonalStore): BriefLine[] {
+  return store
+    .jobs({ states: ['paused'] })
+    .filter((job) => job.problem !== null)
+    .map((job) => line(`${job.title} is paused. ${job.problem}`, { jobId: job.id }));
+}
+
+function keptLines(store: PersonalStore, now: number): BriefLine[] {
+  const fresh = store.briefItems().filter((item) => item.at > now - FRESH_MS);
+  return fresh.map((item) => {
+    const title = item.jobId === null ? null : (store.job(item.jobId)?.title ?? null);
+    return line(title === null ? item.text : `${title}: ${item.text}`, {
+      actBy: item.actBy !== null && item.actBy > now ? item.actBy : null,
+      jobId: item.jobId,
+      source: item.sources[0] ?? null,
+      itemId: item.id,
+    });
+  });
+}
+
+/** The numbered lines, for the run that picks. */
+export function briefData(lines: readonly BriefLine[], zone: string): string {
+  const rows = lines.map((item, i) => {
+    const by = item.actBy === null ? '' : ` (${momentLabel(item.actBy, zone)})`;
+    return `${i + 1}. ${item.text}${by}`;
+  });
+  return ['Items:', ...rows].join('\n');
+}
+
+/**
+ * The brief as a message. Without `picked` the app takes the first three. Dates, jobs and sources come from the
+ * records, never from the model.
+ */
+export function briefMessage(
+  lines: readonly BriefLine[],
+  picked: BriefOutput['points'] | null,
+): Pick<NewMessage, 'text' | 'report' | 'points' | 'sources'> {
+  const chosen = (picked ?? lines.slice(0, BRIEF_POINTS).map((item, i) => ({ item: i + 1, text: item.text })))
+    .filter((point) => lines[point.item - 1] !== undefined)
+    .slice(0, BRIEF_POINTS);
+  const points: MessagePoint[] = chosen.map(({ item, text }) => {
+    const { actBy, jobId, source } = lines[item - 1]!;
+    return { text, actBy, jobId, source };
+  });
+  const rest = lines.filter((_line, i) => !chosen.some((point) => point.item === i + 1));
+  return {
+    text:
+      points.length === 0
+        ? NOTHING_TODAY
+        : points.length === 1
+          ? 'One thing for today.'
+          : `${points.length} things for today.`,
+    report: rest.length === 0 ? null : ['Also:', ...rest.map((item) => `- ${item.text}`)].join('\n'),
+    points,
+    sources: points.flatMap((point) => (point.source === null ? [] : [point.source])),
+  };
+}

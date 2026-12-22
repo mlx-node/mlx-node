@@ -34,6 +34,7 @@ import type {
   TurnState,
 } from './chat-types';
 import { getConnectionGeneration, getTransportUp, subscribeConnection } from './connection';
+import type { PersonalState } from './personal/types';
 import type { TranscriptEntry, TurnMetric } from './types';
 
 export interface ConversationState {
@@ -509,6 +510,11 @@ function keepEqual<T>(prev: T, next: T): T {
 export interface ChatHostStore extends ChatStore<ChatHostSnapshot> {
   /** When the last `state` came (epoch ms, 0 before one), equal or not. Reading it opens no stream. */
   clock: ChatStore<number>;
+  /**
+   * The last `personal` event of this connection, null before one. A store of its own, so it re-renders no Chat page.
+   * Reading it opens no stream.
+   */
+  personal: ChatStore<PersonalState | null>;
 }
 
 /**
@@ -533,11 +539,34 @@ export function createChatHostStore(): ChatHostStore {
     getSnapshot: () => received,
   };
 
+  let ownState: PersonalState | null = null;
+  const ownListeners = new Set<() => void>();
+  const setPersonal = (next: PersonalState | null): void => {
+    const kept = keepEqual(ownState, next);
+    if (kept === ownState) return;
+    ownState = kept;
+    for (const listener of ownListeners) listener();
+  };
+  const personal: ChatStore<PersonalState | null> = {
+    subscribe(listener: () => void): () => void {
+      ownListeners.add(listener);
+      return () => {
+        ownListeners.delete(listener);
+      };
+    },
+    getSnapshot: () => ownState,
+  };
+
   const notify = (): void => {
     for (const listener of listeners) listener();
   };
 
   const onEvent = (event: ChatHostEvent): void => {
+    // Personal has its own store, and none of its sessions is in a list here.
+    if (event.type === 'personal') {
+      setPersonal(event.state);
+      return;
+    }
     if (event.type === 'state') {
       received = Date.now();
       const state = snapshot.state === null ? event.state : keepEqual(snapshot.state, event.state);
@@ -563,6 +592,7 @@ export function createChatHostStore(): ChatHostStore {
       snapshot = { ...snapshot, state: null };
       notify();
     }
+    if (generation !== boundGeneration) setPersonal(null);
     boundGeneration = generation;
     if (subscription === null && wanted) {
       try {
@@ -592,5 +622,6 @@ export function createChatHostStore(): ChatHostStore {
     },
     getSnapshot: () => snapshot,
     clock,
+    personal,
   };
 }

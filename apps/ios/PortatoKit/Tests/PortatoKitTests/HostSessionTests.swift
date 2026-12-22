@@ -122,6 +122,23 @@ private final class FakeChannel: HostChannel {
     await session.stop()
   }
 
+  /// The state of Personal comes in the events of the computer, so no page has to ask for it.
+  @Test func theComputerSaysWhatPersonalDoes() async throws {
+    let channel = FakeChannel(["/personal/jobs": ["jobs": []]])
+    let session = HostSession(host: Self.host, channel: channel)
+    session.start()
+    channel.hostEvents.yield([
+      "type": "personal", "state": ["on": true, "isSetUp": true, "needs": 2, "rev": ["jobs": 4], "agentName": "Ada"],
+    ])
+    try await eventually("the count") { await session.personal.needs == 2 }
+    let page = Task { await session.personal.use(.jobs) }
+    try await eventually("the jobs") { await session.personal.jobs != nil }
+    #expect(session.personal.state?.agentName == "Ada" && session.state == nil)
+    #expect(!channel.calls.contains { $0.path == "/api/personal/state" })
+    page.cancel()
+    await session.stop()
+  }
+
   @Test func aChatHasNoPermissionMode() async throws {
     let calls = try await create(NewConversation(place: .chat, text: "Hi"), start: .auto)
     #expect(calls.count == 1)

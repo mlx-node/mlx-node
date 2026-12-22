@@ -292,6 +292,7 @@ async function main(): Promise<void> {
   const { listLocalLanAddresses, MdnsAdvertiser } = await import('../src/remote/mdns.js');
   const { loadOrCreateHostIdentity, normalizeFingerprint } = await import('../src/remote/pq-tls.js');
   const { createPushSender } = await import('../src/remote/push.js');
+  const { wantsPush } = await import('../src/remote/push-types.js');
   const { createRelayHostConnector } = await import('../src/remote/relay/host-connector.js');
   const { createPlainSecretBox, openRemoteStore } = await import('../src/remote/store.js');
 
@@ -421,8 +422,8 @@ async function main(): Promise<void> {
       } else if (event.op === 'withdraw') {
         for (const { deviceId } of sender.targets()) sender.withdraw(deviceId, event);
       } else if (!onPhones.includes(event.notice.subject)) {
-        for (const { deviceId, needsPerson, finished } of sender.targets()) {
-          if (event.notice.needsPerson ? needsPerson : finished) sender.send(deviceId, event.notice);
+        for (const target of sender.targets()) {
+          if (wantsPush(target, event.notice)) sender.send(target.deviceId, event.notice);
         }
       }
     };
@@ -518,9 +519,10 @@ async function main(): Promise<void> {
         break;
       case 'push': {
         const registered = store.listDevicePushes();
-        for (const { deviceId, needsPerson, finished } of registered) {
+        for (const { deviceId, needsPerson, finished, tells } of registered) {
           const name = store.listDevices().find((device) => device.id === deviceId)?.name ?? deviceId;
-          say(`push to ${name}: needs you ${needsPerson ? 'on' : 'off'}, finished ${finished ? 'on' : 'off'}`);
+          const switches = `needs you ${needsPerson ? 'on' : 'off'}, finished ${finished ? 'on' : 'off'}`;
+          say(`push to ${name}: ${switches}, Personal ${tells}`);
         }
         say(`phones with pushes: ${String(registered.length)}`);
         break;

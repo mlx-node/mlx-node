@@ -1,0 +1,683 @@
+import Foundation
+import Observation
+
+/// Personal of one computer: its state, the lists that a page shows, and the actions on them. The computer has the
+/// records. This store keeps the last known ones, so that a page has something to show without a link.
+@MainActor @Observable
+public final class PersonalStore {
+  /// What a page can show. A list is loaded again only while a page uses it and its number in the state moved.
+  public enum List: Sendable, Hashable, CaseIterable { case thread, today, messages, jobs, notes, changes }
+
+  public enum Problem: Sendable, Equatable {
+    /// The host has no Personal.
+    case tooOld
+    case failed(String)
+  }
+
+  /// Which notes the Memory page shows.
+  public struct NoteFilter: Sendable, Equatable {
+    public var query = ""
+    public var kind: NoteKind?
+    public init(query: String = "", kind: NoteKind? = nil) { (self.query, self.kind) = (query, kind) }
+  }
+
+  /// Nil until the first answer, or the copy of an earlier one.
+  public private(set) var state: PersonalState?
+  public private(set) var problem: Problem?
+  /// When the computer last said its state; nil for a state from the copy.
+  public private(set) var stateAt: Date?
+  /// When the computer last said something. Without a link the lists are from then.
+  public private(set) var heardAt: Date?
+  public private(set) var today: PersonalToday?
+  public private(set) var jobs: [PersonalJob]?
+  public private(set) var notes: [PersonalNote]?
+  public private(set) var noteCount = 0
+  public private(set) var hasMoreNotes = false
+  public private(set) var filter = NoteFilter()
+  /// By their number.
+  public private(set) var changes: [Int: NoteChange] = [:]
+  /// Newest first: the ids of ``messages``.
+  private var newest: [String]?
+  public private(set) var hasMoreMessages = false
+  /// Every message that the app read since it opened the computer.
+  private var known: [String: PersonalMessage] = [:]
+  /// Why a list could not load.
+  public private(set) var failures: [List: String] = [:]
+  public let thread = PersonalThread()
+  /// What the next message is about.
+  public var subject: PersonalSubject?
+
+  private struct Load {
+    var users = 0
+    var isRunning = false
+    var isStale = false
+    /// The numbers of the state that the list is from.
+    var seen: [Int]?
+  }
+  @ObservationIgnored private var loads: [List: Load] = [:]
+  @ObservationIgnored private var todayAt: Date?
+  @ObservationIgnored private var laterToday: Task<Void, Never>?
+  static let todayPause: TimeInterval = 5
+  private var settled: Date?
+  @ObservationIgnored private var typedAt: Date?
+  private struct Sent {
+    var text: String
+    var attachments: [Attachment]
+    var pasted: [String]?
+    var about: PersonalSubject?
+  }
+  @ObservationIgnored private var lastSent: Sent?
+  @ObservationIgnored private var isAsking = false
+  @ObservationIgnored private var channel: (any HostChannel)?
+  @ObservationIgnored private var host = ""
+  @ObservationIgnored private let outbox: TellOutbox
+  @ObservationIgnored private let copyFolder: URL?
+  @ObservationIgnored private var copy: PersonalCopy?
+  /// The answers behind the lists, as the copy keeps them.
+  @ObservationIgnored private var raw: [String: JSON] = [:]
+  @ObservationIgnored private var writing: Task<Void, Never>?
+  @ObservationIgnored private var isCopyOld = false
+  @ObservationIgnored private let now: () -> Date
+
+  /// `copies`: the folder of the copies; nil keeps none.
+  public init(
+    outbox: TellOutbox = TellOutbox(), copies: URL? = nil, now: @escaping () -> Date = { .now }
+  ) {
+    self.outbox = outbox
+    copyFolder = copies
+    self.now = now
+  }
+
+  /// The folder of the app's own copies.
+  public nonisolated static var copies: URL? { PersonalCopy.folder }
+
+  /// How many things wait for the person.
+  public var needs: Int { state?.isRunning == true ? state?.needs ?? 0 : 0 }
+  /// A message that nobody opened.
+  public var hasNews: Bool { state?.isRunning == true && state?.unread.isEmpty == false }
+
+  // MARK: The host
+
+  func connect(_ channel: any HostChannel, host: String) {
+    self.channel = channel
+    self.host = host
+    loads = loads.mapValues { Load(users: $0.users) }
+    thread.connect(channel)
+    guard copy == nil, let copyFolder else { return }
+    copy = PersonalCopy(host: host, folder: copyFolder)
+    if state == nil, let saved = copy?.read() { restore(saved) }
+  }
+
+  /// After a new link: the answers that waited, and the state for a page that still has none.
+  func linked() {
+    Task { await sendWaiting() }
+    if let live = thread.live { Task { await live.releaseEdits() } }
+    if isInUse, state == nil || problem != nil { ask() }
+  }
+
+  private var isInUse: Bool { loads.values.contains { $0.users > 0 } }
+
+  /// The page opened: asks a computer that did not say its state by itself. An older one never does.
+  public func ask() {
+    guard !isAsking else { return }
+    isAsking = true
+    Task {
+      defer { isAsking = false }
+      do throws(RemoteError) {
+        take(try await call("GET", "/api/personal/state").state)
+      } catch {
+        switch error {
+        case .refused(_, _, _, 404): (problem, state) = (.tooOld, nil)
+        case .disconnected: break
+        default: if state == nil { problem = .failed(error.message) }
+        }
+      }
+    }
+  }
+
+  /// The state as the event `personal` or an answer has it.
+  func take(_ json: JSON) {
+    guard json.object != nil else { return }
+    let next = PersonalState(json)
+    problem = nil
+    (stateAt, heardAt) = (now(), now())
+    if next != state { state = next }
+    raw["state"] = json
+    if !next.isSetUp {
+      forgetLists()
+    } else {
+      thread.follow(next.conversationId)
+    }
+    save()
+    for list in List.allCases { check(list) }
+  }
+
+  private func forgetLists() {
+    (today, jobs, notes, noteCount, hasMoreNotes) = (nil, nil, nil, 0, false)
+    (newest, hasMoreMessages, known, changes, failures) = (nil, false, [:], [:], [:])
+    subject = nil
+    thread.clear()
+    raw = raw.filter { $0.key == "state" }
+    loads = loads.mapValues { Load(users: $0.users) }
+  }
+
+  /// The pairing ended: nothing of the computer stays on this phone.
+  func forget() {
+    writing?.cancel()
+    Task { [writing, copy] in
+      await writing?.value
+      copy?.remove()
+    }
+    copy = nil
+    forgetLists()
+    (state, stateAt, heardAt) = (nil, nil, nil)
+  }
+
+  private func call(_ method: String, _ path: String, _ body: JSON? = nil) async throws(RemoteError) -> JSON {
+    guard let channel else { throw .disconnected }
+    return try await channel.call(method, path, body)
+  }
+
+  private func path(_ route: String, _ query: [String: String?]) -> String {
+    var parts = URLComponents()
+    parts.path = "/api/personal/" + route
+    let items = query.compactMap { name, value in value.map { URLQueryItem(name: name, value: $0) } }
+    if !items.isEmpty { parts.queryItems = items.sorted { $0.name < $1.name } }
+    return parts.portatoPath
+  }
+
+  // MARK: Lists
+
+  /// Keeps a list current until the calling task ends.
+  public func use(_ list: List) async {
+    loads[list, default: Load()].users += 1
+    defer { loads[list, default: Load(users: 1)].users -= 1 }
+    if state == nil || problem != nil { ask() }
+    check(list)
+    while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+  }
+
+  /// The numbers of the state that say whether a list is old.
+  private func numbers(_ list: List) -> [Int]? {
+    guard let rev = state?.rev else { return nil }
+    return switch list {
+    case .thread: [rev.thread]
+    case .messages: [rev.messages]
+    case .jobs: [rev.jobs]
+    case .notes, .changes: [rev.notes]
+    case .today: [rev.messages, rev.jobs, rev.notes, rev.settings]
+    }
+  }
+
+  private func check(_ list: List) {
+    guard let load = loads[list], load.users > 0, let state, state.problem == nil, state.isSetUp,
+      state.isOn || list == .notes || list == .changes, load.seen != numbers(list)
+    else { return }
+    if list == .today, let last = todayAt, case let wait = Self.todayPause - now().timeIntervalSince(last), wait > 0 {
+      guard laterToday == nil else { return }
+      laterToday = Task { [weak self] in
+        try? await Task.sleep(for: .seconds(wait))
+        self?.laterToday = nil
+        self?.check(.today)
+      }
+      return
+    }
+    reload(list)
+  }
+
+  public func reload(_ list: List) {
+    guard let channel else { return }
+    if loads[list, default: Load()].isRunning { return loads[list, default: Load()].isStale = true }
+    loads[list, default: Load()].isRunning = true
+    if list == .today { todayAt = now() }
+    Task {
+      var isAgain = true, isCut = false
+      while isAgain {
+        loads[list, default: Load()].isStale = false
+        let numbers = numbers(list)
+        do throws(RemoteError) {
+          try await load(list)
+          guard self.channel === channel else { return }
+          failures[list] = nil
+          heardAt = now()
+          loads[list, default: Load()].seen = numbers
+          save()
+        } catch {
+          guard self.channel === channel else { return }
+          isCut = error == .disconnected
+          if !isCut {
+            // Not again before the number moves or the person asks.
+            failures[list] = error.message
+            loads[list, default: Load()].seen = numbers
+          }
+        }
+        isAgain = loads[list, default: Load()].isStale
+      }
+      loads[list, default: Load()].isRunning = false
+      // The next link brings a new state, and that asks again.
+      if !isCut { check(list) }
+    }
+  }
+
+  private func load(_ list: List) async throws(RemoteError) {
+    switch list {
+    case .thread: try await thread.load { [weak self] in self?.keep($0) }
+    case .today: showToday(try await call("GET", "/api/personal/today"))
+    case .messages: try await loadMessages()
+    case .jobs: showJobs(try await call("GET", "/api/personal/jobs"))
+    case .notes: try await loadNotes()
+    case .changes:
+      let answer = try await call("GET", "/api/personal/changes")
+      for change in answer.changes.array.compactMap(NoteChange.init) { changes[change.id] = change }
+    }
+  }
+
+  private func showToday(_ json: JSON) {
+    let next = PersonalToday(json)
+    raw["today"] = json
+    if next != today { today = next }
+    if let brief = next.brief { keep([brief]) }
+  }
+
+  private func showJobs(_ json: JSON) {
+    raw["jobs"] = json
+    let next = json.jobs.array.compactMap(PersonalJob.init)
+    if next != jobs { jobs = next }
+  }
+
+  // MARK: Messages
+
+  /// Newest first.
+  public var messages: [PersonalMessage]? { newest.map { $0.compactMap { known[$0] } } }
+  public func message(_ id: String) -> PersonalMessage? { known[id] }
+
+  private func keep(_ messages: [PersonalMessage]) {
+    for var message in messages {
+      let old = known[message.id]
+      // Lists come without the report.
+      if message.report == nil, message.hasReport { message.report = old?.report }
+      if message != old { known[message.id] = message }
+    }
+  }
+
+  private func loadMessages() async throws(RemoteError) {
+    var answer = try await call("GET", "/api/personal/messages")
+    var list = answer.messages.array.compactMap(PersonalMessage.init)
+    // An open card further up can have an answer from another device by now.
+    if answer.hasMore.bool == true, let last = list.last?.at,
+      known.values.contains(where: { $0.state != .done && $0.at < last })
+    {
+      answer = try await call("GET", path("messages", ["limit": "100"]))
+      list = answer.messages.array.compactMap(PersonalMessage.init)
+    }
+    raw["messages"] = answer
+    showMessages(list, hasMore: answer.hasMore.bool ?? false)
+  }
+
+  private func showMessages(_ list: [PersonalMessage], hasMore: Bool) {
+    keep(list)
+    let ids = Set(list.map(\.id)), last = list.last?.at ?? .distantPast
+    let older = (messages ?? []).filter { !ids.contains($0.id) && $0.at < last }
+    // The end of the new page touches the older ones only when nothing is between them.
+    let isWhole = !older.isEmpty && newest.map { !ids.isDisjoint(with: $0) } == true
+    let next = list.map(\.id) + (isWhole ? older.map(\.id) : [])
+    if next != newest { newest = next }
+    if !isWhole { hasMoreMessages = hasMore }
+  }
+
+  public func loadMoreMessages() async throws(RemoteError) {
+    guard hasMoreMessages, let last = newest?.last else { return }
+    let answer = try await call("GET", path("messages", ["before": last]))
+    guard newest?.last == last else { return }
+    let list = answer.messages.array.compactMap(PersonalMessage.init)
+    keep(list)
+    let ids = Set(newest ?? [])
+    newest = (newest ?? []) + list.map(\.id).filter { !ids.contains($0) }
+    hasMoreMessages = !list.isEmpty && answer.hasMore.bool ?? false
+  }
+
+  /// The message with its long form.
+  @discardableResult
+  public func open(message id: String) async throws(RemoteError) -> PersonalMessage {
+    let answer = try await call("GET", "/api/personal/messages/\(id)")
+    guard let message = PersonalMessage(answer.message) else { throw .unknownOutcome }
+    keep([message])
+    return known[id] ?? message
+  }
+
+  public func isUnread(_ id: String) -> Bool { state?.unread.contains(id) ?? false }
+
+  /// The cards that were on the screen.
+  public func markRead(_ ids: [String]) {
+    let unread = ids.filter(isUnread)
+    guard !unread.isEmpty, channel != nil else { return }
+    state?.unread.removeAll { unread.contains($0) }
+    for id in unread { known[id]?.isRead = true }
+    Task { _ = try? await call("POST", "/api/personal/messages/read", ["ids": .array(unread.map(JSON.string))]) }
+  }
+
+  public enum Delivery: Sendable, Equatable {
+    case sent
+    /// The computer gets it with the next link.
+    case waits
+  }
+
+  /// Answers a message. Without a link the answer waits on this phone for a day.
+  @discardableResult
+  public func answer(_ id: String, _ answer: MessageAnswer) async throws(RemoteError) -> Delivery {
+    let before = known[id]
+    show(answer, on: id)
+    outbox.drop(message: id, host: host)
+    do throws(RemoteError) {
+      let result = try await call("POST", "/api/personal/messages/\(id)/answer", answer.json)
+      if let message = PersonalMessage(result.message) { keep([message]) }
+      return .sent
+    } catch {
+      switch error {
+      case .disconnected, .unknownOutcome, .timeout:
+        outbox.add(answer, to: id, host: host)
+        return .waits
+      case .refused(_, _, _, 404): return .sent
+      case .refused:
+        if let before { known[id] = before }
+        throw error
+      }
+    }
+  }
+
+  /// What the answer does, before the computer says so.
+  private func show(_ answer: MessageAnswer, on id: String) {
+    state?.unread.removeAll { $0 == id }
+    guard var message = known[id] else { return }
+    message.isRead = true
+    switch answer {
+    case .done, .quieter: message.state = .done
+    case .later(let until):
+      guard message.state != .done else { return }
+      message.state = .later
+      if case .at(let date) = until.fixed(now: now()) { message.laterUntil = date }
+    }
+    known[id] = message
+  }
+
+  /// Done for all.
+  public func finish(_ ids: [String]) async throws(RemoteError) {
+    _ = try await call("POST", "/api/personal/messages/done", ["ids": .array(ids.map(JSON.string))])
+    for id in ids { show(.done, on: id) }
+  }
+
+  func sendWaiting() async {
+    guard let channel, !outbox.waiting(for: host).isEmpty else { return }
+    await outbox.flush(host: host, over: channel)
+  }
+
+  // MARK: Thread
+
+  /// The message for which nothing was set, until the person takes care of it here.
+  public var notSet: PersonalState.NotSet? { state?.notSet.flatMap { $0.at == settled ? nil : $0 } }
+
+  /// The person set the reminder or saved the note of the message of `at`.
+  public func settle(_ at: Date) { settled = at }
+
+  /// The rows of the page, oldest first. Before the first session these are the messages alone.
+  public func rows(now: Date = .now) -> [PersonalRow] {
+    if thread.isEmpty {
+      let part = ThreadPart(new: "", startedAt: .distantPast)
+      let piece = ThreadPiece(part: part, entries: [], messages: messages ?? [])
+      return PersonalRow.make([piece], news: thread.news, now: now)
+    }
+    return PersonalRow.make(thread.pieces(known.values), news: thread.news, now: now)
+  }
+
+  public var hasEarlier: Bool { thread.isEmpty ? hasMoreMessages : thread.hasEarlier }
+
+  public func showEarlier() async throws(RemoteError) {
+    if thread.isEmpty { return try await loadMoreMessages() }
+    try await thread.earlier { [weak self] in self?.keep($0) }
+  }
+
+  /// Sends a message of the person. The computer picks the session. `pasted` are the parts that were not typed; without
+  /// the list the computer takes every long text as pasted.
+  public func send(
+    _ text: String, attachments: [Attachment] = [], pasted: [String]?, about: PersonalSubject? = nil
+  ) async throws(RemoteError) {
+    lastSent = Sent(text: text, attachments: attachments, pasted: pasted, about: about)
+    var body: [String: JSON] = ["text": .string(text)]
+    if let pasted { body["pasted"] = .array(pasted.map(JSON.string)) }
+    if !attachments.isEmpty { body["attachments"] = .array(attachments.map(\.json)) }
+    if let about { body["about"] = .string(about.about) }
+    let sent = ThreadStore.Sent(text: text, attachments: attachments, plan: nil)
+    thread.live?.remember(sent)
+    let answer = try await call("POST", "/api/personal/prompt", .object(body))
+    guard let session = answer.conversationId.string else { throw .unknownOutcome }
+    if thread.live?.id != session {
+      thread.follow(session)
+      thread.live?.remember(sent)
+    }
+    guard let about else { return }
+    if about.kind == .message { show(.done, on: about.id) }
+    await thread.readSubjects()
+  }
+
+  /// Sends a message of the thread once more, as this phone sent it when it was the last one from here.
+  public func send(again text: String) async throws(RemoteError) {
+    guard let sent = lastSent, sent.text == text else { return try await send(text, pasted: nil) }
+    try await send(text, attachments: sent.attachments, pasted: sent.pasted, about: sent.about)
+  }
+
+  /// Tells the computer that the person writes, so that no background run starts now.
+  public func typing() {
+    guard state?.isRunning == true, typedAt.map({ now().timeIntervalSince($0) > 10 }) ?? true else { return }
+    typedAt = now()
+    Task { _ = try? await call("POST", "/api/personal/typing") }
+  }
+
+  // MARK: Jobs
+
+  public func job(_ id: String?) -> PersonalJob? { id.flatMap { id in jobs?.first { $0.id == id } } }
+
+  private func take(job json: JSON) throws(RemoteError) {
+    guard let job = PersonalJob(json) else { throw .unknownOutcome }
+    guard var list = jobs else { return }
+    if let index = list.firstIndex(where: { $0.id == job.id }) { list[index] = job } else { list.insert(job, at: 0) }
+    jobs = list
+  }
+
+  /// Turn on and Not now, for a draft and for a change of a job that is on. The computer refuses with 409 when the job
+  /// is not the one that the person saw.
+  public func answer(proposal job: PersonalJob, accept: Bool) async throws(RemoteError) {
+    let body: JSON = ["accept": .bool(accept), "seen": job.updatedAt.milliseconds]
+    do throws(RemoteError) {
+      try take(job: try await call("POST", "/api/personal/jobs/\(job.id)/proposal", body).job)
+    } catch {
+      if case .refused(_, _, _, 404 ... 409) = error { reload(.jobs) }
+      throw error
+    }
+  }
+
+  public func setJob(_ id: String, _ state: JobState, until: When? = nil) async throws(RemoteError) {
+    var body: [String: JSON] = ["state": .string(state.rawValue)]
+    if let until { body["until"] = until.json }
+    try take(job: try await call("POST", "/api/personal/jobs/\(id)/state", .object(body)).job)
+  }
+
+  /// Changes the title and the plan. What stays the same is not sent.
+  public func change(_ job: PersonalJob, title: String, plan: JobPlan) async throws(RemoteError) {
+    var body: [String: JSON] = [:]
+    if title != job.title { body["title"] = .string(title) }
+    if plan != job.input.plan { body["plan"] = plan.json }
+    guard !body.isEmpty else { return }
+    try take(job: try await call("PATCH", "/api/personal/jobs/\(job.id)", .object(body)).job)
+  }
+
+  /// Undo of Less of this: the job tells with messages again.
+  public func tellAgain(_ jobId: String) async throws(RemoteError) {
+    try take(job: try await call("PATCH", "/api/personal/jobs/\(jobId)", ["delivery": "message"]).job)
+  }
+
+  public func add(_ input: JobInput) async throws(RemoteError) {
+    try take(job: try await call("POST", "/api/personal/jobs", input.json).job)
+  }
+
+  public func preview(_ input: JobInput) async throws(RemoteError) -> JobPreview {
+    JobPreview(try await call("POST", "/api/personal/jobs/preview", input.json))
+  }
+
+  /// A job with its last runs, newest first. One that ended long ago is in no list.
+  public func open(job id: String) async throws(RemoteError) -> (job: PersonalJob, runs: [PersonalRun]) {
+    let answer = try await call("GET", "/api/personal/jobs/\(id)")
+    guard let job = PersonalJob(answer.job) else { throw .unknownOutcome }
+    if self.job(id) != nil { try take(job: answer.job) }
+    return (job, answer.runs.array.compactMap(PersonalRun.init))
+  }
+
+  public func run(_ jobId: String) async throws(RemoteError) {
+    _ = try await call("POST", "/api/personal/jobs/\(jobId)/run")
+  }
+
+  public func stop(run id: String) async throws(RemoteError) {
+    _ = try await call("POST", "/api/personal/runs/\(id)/stop")
+  }
+
+  /// Undo is ``restore(job:)``, for a day.
+  public func delete(job id: String) async throws(RemoteError) {
+    do throws(RemoteError) {
+      _ = try await call("DELETE", "/api/personal/jobs/\(id)")
+    } catch {
+      guard case .refused(_, _, _, 404) = error else { throw error }
+    }
+    jobs?.removeAll { $0.id == id }
+  }
+
+  public func restore(job id: String) async throws(RemoteError) {
+    try take(job: try await call("POST", "/api/personal/jobs/\(id)/restore").job)
+  }
+
+  // MARK: Notes
+
+  public func find(_ filter: NoteFilter) {
+    guard filter != self.filter else { return }
+    self.filter = filter
+    reload(.notes)
+  }
+
+  private func query(before: String? = nil) -> String {
+    let words = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return path(
+      "notes", ["query": words.isEmpty ? nil : words, "kind": filter.kind?.rawValue, "before": before])
+  }
+
+  private func loadNotes() async throws(RemoteError) {
+    let asked = filter
+    let answer = try await call("GET", query())
+    guard asked == filter else { return }
+    if asked == NoteFilter() { raw["notes"] = answer }
+    showNotes(answer)
+  }
+
+  private func showNotes(_ json: JSON) {
+    let next = json.notes.array.compactMap(PersonalNote.init)
+    if next != notes { notes = next }
+    noteCount = json.total.int ?? next.count
+    hasMoreNotes = json.hasMore.bool ?? false
+  }
+
+  public func loadMoreNotes() async throws(RemoteError) {
+    guard hasMoreNotes, let last = notes?.last?.id else { return }
+    let asked = filter
+    let answer = try await call("GET", query(before: last))
+    guard asked == filter, notes?.last?.id == last else { return }
+    let more = answer.notes.array.compactMap(PersonalNote.init), ids = Set((notes ?? []).map(\.id))
+    notes = (notes ?? []) + more.filter { !ids.contains($0.id) }
+    hasMoreNotes = !more.isEmpty && answer.hasMore.bool ?? false
+  }
+
+  public func add(note text: String, _ kind: NoteKind) async throws(RemoteError) {
+    _ = try await call("POST", "/api/personal/notes", ["kind": .string(kind.rawValue), "text": .string(text)])
+    if loads[.notes]?.users ?? 0 > 0 { reload(.notes) }
+  }
+
+  public func change(note id: String, text: String) async throws(RemoteError) {
+    let answer = try await call("PATCH", "/api/personal/notes/\(id)", ["text": .string(text)])
+    guard let note = PersonalNote(answer.note) else { throw .unknownOutcome }
+    if let index = notes?.firstIndex(where: { $0.id == note.id }) { notes?[index] = note }
+  }
+
+  /// The result is the change that Undo takes back; nil when the note was gone.
+  public func delete(note id: String) async throws(RemoteError) -> Int? {
+    var change: NoteChange?
+    do throws(RemoteError) {
+      change = NoteChange(try await call("DELETE", "/api/personal/notes/\(id)").change)
+    } catch {
+      guard case .refused(_, _, _, 404) = error else { throw error }
+    }
+    if notes?.contains(where: { $0.id == id }) == true { noteCount = max(0, noteCount - 1) }
+    notes?.removeAll { $0.id == id }
+    return change?.id
+  }
+
+  public func undo(change id: Int) async throws(RemoteError) {
+    _ = try await call("POST", "/api/personal/changes/\(id)/undo")
+    changes[id]?.isUndone = true
+    for list in [List.notes, .changes] where loads[list]?.users ?? 0 > 0 { reload(list) }
+  }
+
+  // MARK: Personal itself
+
+  public func start(_ answers: PersonalStart) async throws(RemoteError) {
+    take(try await call("POST", "/api/personal/start", answers.json).state)
+  }
+
+  public func turn(on isOn: Bool) async throws(RemoteError) {
+    take(try await call("POST", "/api/personal/power", ["on": .bool(isOn)]).state)
+  }
+
+  /// Nil: until the person resumes it.
+  public func pause(until: When?) async throws(RemoteError) {
+    take(try await call("POST", "/api/personal/pause", ["until": until?.json ?? .null]).state)
+  }
+
+  public func resume() async throws(RemoteError) {
+    take(try await call("POST", "/api/personal/resume").state)
+  }
+
+  /// The notes and jobs as a Markdown file.
+  public func export() async throws(RemoteError) -> (name: String, text: String) {
+    let answer = try await call("GET", "/api/personal/export")
+    guard let text = answer.text.string else { throw .unknownOutcome }
+    return (answer.name.string ?? "Personal.md", text)
+  }
+
+  // MARK: The copy on this phone
+
+  private func restore(_ saved: JSON) {
+    raw = (saved.lists.object ?? [:])
+    guard let state = raw["state"] else { return }
+    self.state = PersonalState(state)
+    heardAt = saved.at.date
+    if let today = raw["today"] { showToday(today) }
+    if let jobs = raw["jobs"] { showJobs(jobs) }
+    if let notes = raw["notes"] { showNotes(notes) }
+    if let messages = raw["messages"] {
+      showMessages(messages.messages.array.compactMap(PersonalMessage.init), hasMore: messages.hasMore.bool ?? false)
+    }
+  }
+
+  /// Writes a moment later: the lists of one change come one after another.
+  private func save() {
+    isCopyOld = true
+    guard let copy, writing == nil else { return }
+    writing = Task { [weak self] in
+      while let self, isCopyOld {
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled else { return }
+        isCopyOld = false
+        await Self.write(["at": (heardAt ?? now()).milliseconds, "lists": .object(raw)], to: copy)
+      }
+      self?.writing = nil
+    }
+  }
+
+  @concurrent
+  private static func write(_ json: JSON, to copy: PersonalCopy) async { copy.write(json) }
+}

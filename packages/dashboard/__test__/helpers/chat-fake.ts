@@ -31,12 +31,13 @@ import {
 } from '../../src/chat/agent/agent-host.js';
 import type { InferenceEndpoint } from '../../src/chat/agent/endpoint.js';
 import { ANSWER_TOKENS_DEFAULT } from '../../src/chat/answer-tokens.js';
+import { NOW_NOTE_MARKER } from '../../src/chat/attachment-rule.js';
 import { readWorkIndexSync, workIds } from '../../src/chat/index-file.js';
-import { chatPaths, type ChatPaths } from '../../src/chat/paths.js';
+import { chatPaths, personalPaths, type ChatPaths } from '../../src/chat/paths.js';
 import { MemorySecretStore, type SecretStore } from '../../src/chat/providers/secrets.js';
 import { ProvidersService } from '../../src/chat/providers/service.js';
 import type { ProviderSource } from '../../src/chat/providers/source.js';
-import { ChatService, type ChatServiceOptions } from '../../src/chat/service.js';
+import { ChatService, type ChatServiceOptions, type PersonalSide } from '../../src/chat/service.js';
 import type {
   AgentModeState,
   ChatMode,
@@ -55,6 +56,8 @@ import type {
   TurnState,
 } from '../../src/chat/types.js';
 import type { WebResult } from '../../src/chat/web/result-text.js';
+import type { KeyKind, PersonalAgentSource, ThreadEvents, ThreadPrompt } from '../../src/personal/ports.js';
+import type { PersonalState } from '../../src/personal/types.js';
 import { startFakeEngine, type EngineScript, type FakeEngine } from './fake-engine.js';
 
 export const FAKE_AGENT = fileURLToPath(new URL('./fake-agent.mjs', import.meta.url));
@@ -114,8 +117,96 @@ export function endpointModel(name: string, path: string): InferenceEndpoint['mo
   return { name, path, base: name, variant: 'MLX', format: 'mlx' };
 }
 
+/** Personal as its page sees it, before anything happened. */
+export function personalState(more: Partial<PersonalState> = {}): PersonalState {
+  return {
+    on: true,
+    isSetUp: true,
+    problem: null,
+    agentName: 'Ada',
+    isPaused: false,
+    pausedUntil: null,
+    conversationId: null,
+    now: { turn: null, running: null, waiting: null, next: null },
+    needs: 0,
+    unread: [],
+    notSet: null,
+    engineElsewhere: null,
+    rev: { thread: 0, messages: 0, jobs: 0, notes: 0, activity: 0, settings: 0 },
+    ...more,
+  };
+}
+
+/** The hidden block of a message as Personal writes it. */
+export function nowBlock(words: string): string {
+  return `${NOW_NOTE_MARKER}\n<now>\n${words}\n</now>`;
+}
+
+/** The rest of Personal, as the chat service and its agent host meet it: keys with no socket, and every event kept. */
+export class FakePersonal implements PersonalSide {
+  serves = true;
+  /** The hidden block of the next messages; null sends none. */
+  block: { text: string; addresses: string[] } | null = { text: nowBlock('The clock says 08:14.'), addresses: [] };
+  /** The sentence that refuses a web call, or null. */
+  refusal: (value: string) => string | null = () => null;
+  needles: string[] = [];
+  current = personalState();
+  readonly keys: Array<{ key: string; kind: KeyKind; runId: string | null; sessionId: string | null }> = [];
+  readonly revoked: string[] = [];
+  readonly notes: Array<{ sessionId: string; first: boolean; prompt: ThreadPrompt }> = [];
+  readonly sent: Array<Parameters<ThreadEvents['sent']>[0]> = [];
+  readonly answered: Array<Parameters<ThreadEvents['answered']>[0]> = [];
+  readonly moved: string[] = [];
+  readonly events: ThreadEvents = {
+    sent: (input) => void this.sent.push(input),
+    answered: (input) => void this.answered.push(input),
+    moved: (id) => void this.moved.push(id),
+  };
+  readonly agent: PersonalAgentSource;
+
+  constructor(more: Partial<PersonalAgentSource> = {}) {
+    this.agent = {
+      serves: () => this.serves,
+      endpoint: '/tmp/fake-personal.sock',
+      issueKey: (kind, runId = null) => {
+        const key = `personal-key-${this.keys.length}`;
+        this.keys.push({ key, kind, runId, sessionId: null });
+        return key;
+      },
+      bindKey: (key, sessionId) => {
+        for (const entry of this.keys) if (entry.key === key) entry.sessionId = sessionId;
+      },
+      revokeKey: (key) => {
+        if (key !== null) this.revoked.push(key);
+      },
+      fresh: () => Promise.resolve(),
+      threadSystem: ({ web }) => `PERSONAL THREAD SYSTEM${web === null ? '' : `\n${web}`}`,
+      note: (input) => {
+        this.notes.push(input);
+        return this.block;
+      },
+      refuseWeb: ({ value }) => this.refusal(value),
+      secretNeedles: () => this.needles,
+      ...more,
+    };
+  }
+
+  state(): PersonalState {
+    return this.current;
+  }
+
+  /** The keys that still open something. */
+  liveKeys(): string[] {
+    return this.keys.map((entry) => entry.key).filter((key) => !this.revoked.includes(key));
+  }
+}
+
 export interface FakeHostOptions {
   mode?: ChatMode;
+  /** Personal: what its host asks for prompts, keys and the hidden block. */
+  personal?: PersonalAgentSource;
+  /** Personal: the server the agent starts (default: a script that does not exist, which the fake agent never starts). */
+  personalServer?: AgentHostOptions['personalServer'];
   /** Work: the folder of a session, as the sessions reader finds it. */
   sessionDir?: (sessionId: string) => string | null;
   timings?: Partial<HostTimings>;
@@ -288,6 +379,8 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     maxAnswerTokens: () => ANSWER_TOKENS_DEFAULT,
     chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
     webServer: options.webServer ?? { command: process.execPath, script: join(root, 'no-server.js') },
+    personal: () => options.personal,
+    personalServer: options.personalServer ?? { command: process.execPath, script: join(root, 'no-personal.js') },
     baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome, ...options.env },
     agentHome,
     homeDir: userHome,
@@ -546,6 +639,15 @@ export interface FakeServiceOptions {
   modelSize?: ChatServiceOptions['modelSize'];
   /** The agent to start instead of the fake one. */
   launch?: AgentLaunch;
+  /** Starts the engine the endpoint names instead of the fake engine (`engine` is then unused). */
+  startEngine?: () => Promise<FakeEngine>;
+  /** The rest of Personal, attached to each service (default: none, so no session of Personal starts). */
+  personal?: PersonalSide;
+  /** The `mlx_personal` and `mlx_web` servers (default: scripts that do not exist). */
+  personalServer?: ChatServiceOptions['personalServer'];
+  webServer?: ChatServiceOptions['webServer'];
+  /** Added to the environment the agents start from. */
+  env?: Record<string, string>;
 }
 
 export interface FakeService {
@@ -557,6 +659,8 @@ export interface FakeService {
   engine(): Promise<FakeEngine>;
   /** The Chat agent home's reader, as the database worker has it. */
   reader: AgentSessionsReader;
+  /** The reader of the agent home of Personal. */
+  personalReader: AgentSessionsReader;
   sent(): Json[];
   records(): Json[];
   /** A new service over the same folders: a Control Panel restart. The old one must be closed first. */
@@ -588,15 +692,16 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ],
     },
   };
-  const engine = startFakeEngine(options.engine).then((started) => {
+  const engine = (options.startEngine?.() ?? startFakeEngine(options.engine)).then((started) => {
     if (endpoint.current?.url === unbound) endpoint.current = { ...endpoint.current, url: started.url };
     return started;
   });
   const reader = new AgentSessionsReader({ agentHome: paths.chatAgent, origin: 'chat' });
   const workReader = new AgentSessionsReader({ agentHome: join(root, 'agent-home') });
+  const personalReader = new AgentSessionsReader({ agentHome: personalPaths(paths).chatAgent, origin: 'personal' });
   const providersOf = options.providers ?? ((p: ChatPaths) => memoryProviders(p, { skillsDir: options.skillsDir }));
-  const make = (): ChatService =>
-    new ChatService({
+  const make = (): ChatService => {
+    const service = new ChatService({
       paths,
       readEndpoint: async () => {
         await engine;
@@ -626,11 +731,13 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
         if (work === null || !workIds(readWorkIndexSync(paths.conversations)).has(id)) return null;
         return { ...work, session: { ...work.session, origin: 'work' } };
       },
+      readPersonalSession: async (id) => personalReader.detail(id),
       providers: providersOf(paths),
       clientVersion: '0.0.0-test',
-      webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+      webServer: options.webServer ?? { command: process.execPath, script: join(root, 'no-server.js') },
+      personalServer: options.personalServer ?? { command: process.execPath, script: join(root, 'no-personal.js') },
       skillsDir: options.skillsDir,
-      baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome },
+      baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome, ...options.env },
       workAgentHome: join(root, 'agent-home'),
       homeDir: userHome,
       ...(options.tempRoots === 'default' ? {} : { tempRoots: options.tempRoots ?? [] }),
@@ -661,6 +768,9 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
           }),
       ...(options.logins === undefined ? {} : { logins: options.logins }),
     });
+    if (options.personal !== undefined) service.attachPersonal(options.personal);
+    return service;
+  };
   const records = (): Json[] => readRecords(recordTo);
   const fake: FakeService = {
     service: make(),
@@ -669,6 +779,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
     endpoint,
     engine: () => engine,
     reader,
+    personalReader,
     records,
     sent: () =>
       records()

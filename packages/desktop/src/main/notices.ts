@@ -6,12 +6,15 @@
  * page or the viewers change, the screen locks or unlocks, and every {@link POLL_MS} while it waits for a phone or for
  * the person. This computer is asked once for each notice, and a phone gets each notice once.
  *
+ * A `tell`, a message of Personal, follows the same table with its own setting on each device. It waits on Personal's
+ * page and not in the Control Panel process, so it outlives that process, and only its end takes it back.
+ *
  * Electron-free: the window, the notification, the idle time and the phones arrive through {@link NoticeRouterDeps}.
  */
 
 import type { Notice, NoticeEvent, NoticeViewers } from '@mlx-node/dashboard';
 
-import type { PushSender, PushTarget } from '../remote/push-types.js';
+import { fixedWords, type PushSender, type PushTarget, wantsPush } from '../remote/push-types.js';
 import type { NotificationSettings } from './settings.js';
 import type { OpenTarget } from './window-policy.js';
 
@@ -32,6 +35,19 @@ const IMAGES_PAGE = '/images';
 /** `download:<job id>`: no conversation, and every page shows the downloads. */
 const DOWNLOAD_PREFIX = 'download:';
 
+/** Kept equal to the names in `packages/dashboard/src/notices/types.ts`. */
+export const PERSONAL_SUBJECT = 'personal';
+export const TELL_PREFIX = 'tell:';
+export const TELLS_HELD_SUBJECT = 'tell:held';
+/** The route of Personal. */
+const PERSONAL_PAGE = '/personal';
+
+/** A button of a notification, where the system has them. */
+export interface SystemNoticeButton {
+  label: string;
+  onPress(): void;
+}
+
 export interface SystemNotice {
   /** The notice's id. */
   id: string;
@@ -40,6 +56,7 @@ export interface SystemNotice {
   silent: boolean;
   /** Stays on the screen until the person acts, where the system can do that. */
   sticky: boolean;
+  buttons: readonly SystemNoticeButton[];
   onClick(): void;
 }
 
@@ -62,6 +79,8 @@ export interface NoticeRouterDeps {
   show(): void;
   /** Bring the window to the front and open the target in it. */
   open(target: OpenTarget): void;
+  /** Done or Later on the message of a notification. False: nobody took it. */
+  answer(messageId: string, answer: 'done' | 'later'): Promise<boolean>;
   /** The paired phones. Absent: no phone is told. */
   push?: PushSender;
   now(): number;
@@ -77,7 +96,7 @@ export interface NoticeRouter {
   windowChanged(): void;
   locked(): void;
   unlocked(): void;
-  /** The Control Panel child ended, and its requests with it. */
+  /** The Control Panel child ended, and its requests with it. The messages of Personal still wait. */
   childGone(): void;
   /** The app quits. */
   dispose(): void;
@@ -124,12 +143,19 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     if (!deps.ownApp() || !deps.running() || !deps.windowFocused()) return false;
     // No viewer tells of the pictures: their stream is open on every page, for the sidebar.
     if (subject === IMAGES_SUBJECT) return deps.windowPage() === IMAGES_PAGE;
+    if (isPersonal(subject)) return deps.windowPage() === PERSONAL_PAGE;
     return subject.startsWith(DOWNLOAD_PREFIX) || viewers.local.includes(subject);
+  }
+
+  /** A paired device shows the subject. Its page of Personal shows every message. */
+  function openOnPeer(subject: string): boolean {
+    return viewers.peer.includes(isPersonal(subject) ? PERSONAL_SUBJECT : subject);
   }
 
   /** Whether this computer's switches and the table let it show the notice. */
   function tellsHere(notice: Notice, away: boolean): boolean {
-    const { needs, finished } = deps.settings();
+    const { needs, finished, tells } = deps.settings();
+    if (notice.kind === 'tell') return tells !== 'off';
     if (notice.needsPerson) return needs;
     if (!finished || notice.fromPeer) return false;
     if (away || notice.kind === 'failed' || notice.kind === 'download') return true;
@@ -137,15 +163,44 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
   }
 
   function showHere(notice: Notice): Entry['shown'] {
-    const { sound } = deps.settings();
+    const { sound, tells } = deps.settings();
+    const { title, body } = notice.kind === 'tell' && tells === 'fixed' ? fixedWords(notice) : notice;
     return deps.notify({
       id: notice.id,
-      title: notice.title,
-      body: notice.body,
+      title,
+      body,
       silent: sound === 'off' || (sound === 'needs' && !notice.needsPerson),
       sticky: notice.needsPerson,
+      buttons: buttonsOf(notice),
       onClick: () => attempt(() => clicked(notice), undefined),
     });
+  }
+
+  function buttonsOf(notice: Notice): SystemNoticeButton[] {
+    const messageId = messageOf(notice.subject);
+    if (messageId === null) return [];
+    const button = (label: string, answer: 'done' | 'later'): SystemNoticeButton => ({
+      label,
+      onPress: () => void press(notice, messageId, answer),
+    });
+    return [button('Done', 'done'), button('Later', 'later')];
+  }
+
+  /** The message ends with the withdraw of the Control Panel. Without one the person sees that it still waits. */
+  async function press(notice: Notice, messageId: string, answer: 'done' | 'later'): Promise<void> {
+    if (disposed) return;
+    const entry = live.get(notice.subject);
+    if (entry?.notice !== notice) return;
+    hideHere(entry);
+    let taken = false;
+    try {
+      taken = await deps.answer(messageId, answer);
+    } catch (error) {
+      deps.report(error);
+    }
+    if (taken || disposed || live.get(notice.subject) !== entry || entry.shown !== null) return;
+    if (inFront(notice.subject)) return;
+    entry.shown = attempt(() => showHere(notice), null);
   }
 
   function hideHere(entry: Entry): void {
@@ -168,24 +223,24 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     const { notice } = entry;
     const age = deps.now() - notice.at;
     if (!notice.needsPerson && age > END_FRESH_MS) return 'never';
-    if (away || notice.fromPeer) return 'now';
+    if (notice.fromPeer) return 'now';
+    if (!notice.needsPerson && entry.seen) return 'never';
+    if (away) return 'now';
     return notice.needsPerson && !entry.seen && age >= PHONE_AFTER_MS ? 'now' : 'later';
   }
 
   /** The phones that want the notice and did not get it. */
   function missing(entry: Entry, targets: readonly PushTarget[]): PushTarget[] {
     const { notice, pushed } = entry;
-    return targets.filter(
-      (target) => (notice.needsPerson ? target.needsPerson : target.finished) && !pushed.has(target.deviceId),
-    );
+    return targets.filter((target) => wantsPush(target, notice) && !pushed.has(target.deviceId));
   }
 
   function weigh(entry: Entry, away: boolean, targets: readonly PushTarget[]): void {
     const { notice } = entry;
-    if (viewers.peer.includes(notice.subject)) {
+    if (openOnPeer(notice.subject)) {
       hideHere(entry);
       // A request still waits once the person leaves it there.
-      if (!notice.needsPerson) live.delete(notice.subject);
+      if (!staysOpen(notice)) live.delete(notice.subject);
       return;
     }
     const looks = !away && inFront(notice.subject);
@@ -202,7 +257,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
         attempt(() => deps.push?.send(deviceId, notice), undefined);
       }
     }
-    if (looks && !notice.needsPerson) live.delete(notice.subject);
+    if (looks && !staysOpen(notice)) live.delete(notice.subject);
   }
 
   function pass(entries: Iterable<Entry>): void {
@@ -211,7 +266,7 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     for (const entry of entries) weigh(entry, away, targets);
     const waits = [...live.values()].some(
       (entry) =>
-        !viewers.peer.includes(entry.notice.subject) &&
+        !openOnPeer(entry.notice.subject) &&
         // The person comes back to a window that already shows the subject: no event tells that.
         ((entry.shown !== null && inFront(entry.notice.subject)) ||
           (phoneDue(entry, away) === 'later' && missing(entry, targets).length > 0)),
@@ -232,14 +287,14 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
   }
 
   /**
-   * The notice is over. A phone's push is taken back only for a request: what `clear` says on the phone is wrong for an
-   * end. `keep`: the phones where the next notice of the subject already took its place.
+   * The notice is over. A phone's push is taken back for a request and a message: what `clear` says on the phone is
+   * wrong for an end. `keep`: the phones where the next notice of the subject already took its place.
    */
   function end(entry: Entry, keep?: ReadonlySet<string>): void {
     const { notice } = entry;
     if (live.get(notice.subject) === entry) live.delete(notice.subject);
     hideHere(entry);
-    if (!notice.needsPerson) return;
+    if (!staysOpen(notice)) return;
     for (const deviceId of entry.pushed) {
       if (keep?.has(deviceId) === true) continue;
       attempt(() => deps.push?.withdraw(deviceId, { id: notice.id, subject: notice.subject }), undefined);
@@ -256,10 +311,12 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
     if (before !== undefined) end(before, entry.pushed);
   }
 
-  function clear(): void {
+  /** The process of the requests is gone. A message still waits, so no phone loses it. */
+  function endRequests(): void {
     viewers = { local: [], peer: [] };
-    for (const entry of live.values()) end(entry);
-    stopPoll();
+    for (const entry of live.values()) {
+      if (entry.notice.kind !== 'tell') end(entry);
+    }
   }
 
   function run(fn: () => void): void {
@@ -275,7 +332,8 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
             return;
           case 'withdraw': {
             const entry = live.get(event.subject);
-            if (entry?.notice.id !== event.id) return;
+            // A Control Panel does not know the notices of the one before it, only that the message is over.
+            if (entry === undefined || (entry.notice.id !== event.id && entry.notice.kind !== 'tell')) return;
             end(entry);
             pass([]);
             return;
@@ -296,16 +354,42 @@ export function createNoticeRouter(deps: NoticeRouterDeps): NoticeRouter {
         screenLocked = false;
         pass(live.values());
       }),
-    childGone: () => run(clear),
+    childGone: () =>
+      run(() => {
+        endRequests();
+        pass(live.values());
+      }),
     dispose: () => {
-      run(clear);
+      run(() => {
+        endRequests();
+        // Nobody is left to hear a click on them.
+        for (const entry of live.values()) hideHere(entry);
+        stopPoll();
+      });
       disposed = true;
     },
   };
 }
 
+/** Waits for the person after they looked at it, or until something ends it. */
+function staysOpen(notice: Notice): boolean {
+  return notice.needsPerson || notice.kind === 'tell';
+}
+
+function isPersonal(subject: string): boolean {
+  return subject === PERSONAL_SUBJECT || subject.startsWith(TELL_PREFIX);
+}
+
+/** The message a notice is about; null for the messages of a night, and for every other notice. */
+function messageOf(subject: string): string | null {
+  return subject.startsWith(TELL_PREFIX) && subject !== TELLS_HELD_SUBJECT ? subject.slice(TELL_PREFIX.length) : null;
+}
+
 function targetOf(notice: Notice): OpenTarget | null {
   if (notice.subject === IMAGES_SUBJECT) return { kind: 'images' };
   if (notice.subject.startsWith(DOWNLOAD_PREFIX)) return { kind: 'models' };
+  const message = messageOf(notice.subject);
+  if (message !== null) return { kind: 'personal', message };
+  if (isPersonal(notice.subject)) return { kind: 'personal' };
   return notice.mode === null ? null : { kind: 'conversation', id: notice.subject, mode: notice.mode };
 }

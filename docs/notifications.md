@@ -1,12 +1,12 @@
 # Notifications
 
-Portato tells the person two things: the agent needs them, or the work ended. The desktop app shows a system
-notification. The iPhone app gets a push.
+Portato tells the person three things: the agent needs them, the work ended, or [Personal](personal-agent.md) has a
+message for them. The desktop app shows a system notification. The iPhone app gets a push.
 
 ```
 CONTROL PANEL process                      MAIN
-ChatService, images, downloads             notices.ts (the router)
-  └─ notices/tracker.ts                      ├─ system notification (Electron)
+ChatService, images, downloads, Personal   notices.ts (the router)
+  └─ notices/tracker.ts, personal.ts         ├─ system notification (Electron)
        show · withdraw · viewers             └─ remote/push.ts ──► push service ──► APNs ──► iPhone
        └──── `mlx-notice` message ──────────►     encrypted for one phone       cannot read it
 ```
@@ -21,6 +21,8 @@ ChatService, images, downloads             notices.ts (the router)
 | It ended with a problem                                        | failed                                                | no               |
 | The last picture of the line is ready                          | picture, or failed when one of them failed            | no               |
 | A model download ended or failed                               | download                                              | no               |
+| Personal has a message                                         | tell                                                  | see below        |
+| A turn of Personal's thread ended                              | done, failed                                          | no               |
 
 Never: the person's own Stop or Deny, a subagent, a background command, a monitor event, a round of a goal, a schedule
 that goes on, a title, a recap, a compaction, tips and news.
@@ -40,6 +42,25 @@ person may not have seen it yet.
   it a failure. With one part cancelled, or with a file of a picture model still missing, the model tells nothing.
 
 A subject has one notice at most. A later one takes its place, and the same thing is never told twice.
+
+### Personal
+
+Personal decides itself when a message is told: its quiet hours and its limit for a day are not of this page.
+
+| Subject             | What                            | Needs the person                          | Buttons     | A click opens |
+| ------------------- | ------------------------------- | ----------------------------------------- | ----------- | ------------- |
+| `tell:<message id>` | one message                     | a reminder, a problem and a question: yes | Done, Later | its card      |
+| `tell:held`         | the messages of a night, as one | no                                        | none        | the page      |
+| `personal`          | the end of a turn in the thread | no                                        | none        | the page      |
+
+- A tell follows the table of the next section, with its own setting in place of the two switches. `MIN_WORK_MS` does not
+  count for it.
+- It waits until it is over: read, Done, Later or answered, on any device. Then it leaves every device, the phones too,
+  also when it needs nobody. `tell:held` ends with the first of its messages.
+- It waits on Personal's page, so it stays when the Control Panel process ends, and the next process can still end it. When
+  the app quits, it leaves this computer and stays on the phones.
+- Done and Later are there on macOS and Windows. A press takes the notification away and goes to the Control Panel, which
+  starts for it when it does not run. When none took it within 60 s, the notification comes back.
 
 ## Where
 
@@ -67,7 +88,8 @@ that fits counts, but a conversation that a paired device leads is told to the p
 
 A conversation is open where a screen reads its stream, on the phone also under the sidebar or the Settings: they
 are short, and the person goes back to it. The pictures are open on the Images page: their stream is there on
-every page, for the sidebar, so MAIN reads the route of the window. Every page shows the downloads.
+every page, for the sidebar, so MAIN reads the route of the window. Every page shows the downloads. The messages of
+Personal are open on its page, `/personal`, and on a phone that shows the thread.
 
 A notice goes away when the request is answered or cancelled, when the person goes on with the conversation, and when they
 open the subject on any device. A request that the person only looked at still waits: its notification here goes
@@ -80,16 +102,23 @@ The title is the conversation's title. The body is fixed words, at most with the
 has a command, a path, an email address or words of the answer. Besides the title, the lock screen shows nothing
 private, and an approval always needs a look at the card.
 
+A tell is the one exception: its title is the message's title, and its body is the text without Markdown. Each device can
+show fixed words in place of both. The title is then "Personal", because a message's title can name a job. The body is "A
+reminder is due", "A question for you" or "Something for you". Both travel in the notice, and the router and the sender
+pick one for each device. A notice of several messages at once, such as those of a night, always has fixed words: "4 new messages".
+
 ## Settings
 
 | Setting (desktop: Settings › Notifications) | Default                     |
 | ------------------------------------------- | --------------------------- |
 | When Portato needs you                      | on                          |
 | When work is finished                       | on                          |
+| Messages of Personal                        | with their words            |
 | Sound                                       | Only when Portato needs you |
 
-They are for this computer: MAIN keeps them in `settings.json`, and a paired device cannot change them. Each phone has
-its own two switches, which it sends with its push registration.
+They are for this computer: MAIN keeps them in `settings.json`, and a paired device cannot change them. Messages of
+Personal come with their words, with fixed words or not at all (`tells`: `words`, `fixed`, `off`). Each phone has its own
+switches, which it sends with its push registration.
 
 ## The phone
 
@@ -196,14 +225,17 @@ after a restart, the generic words stay.
 
 - `GET /remote/ping` has `push`: whether the computer has a registration of this phone. No field: the computer's Portato
   is older and cannot send pushes.
-- `PUT /remote/push` with `{v: 1, address, key, needsPerson, finished}` and the phone's token: Full control only. It can
-  answer 403 `sharing_disabled`, `control_required` or `mobile_only`, and 503 `keychain_unavailable`: the computer keeps
-  the registration sealed in the device's record, and never in plain text.
+- The ping also has `tells: true`: the computer takes `tells` in a registration. A phone sends it only to such a computer,
+  because an older one refuses a field that it does not know.
+- `PUT /remote/push` with `{v: 1, address, key, needsPerson, finished, tells}` and the phone's token: Full control only.
+  `tells` is `words`, `fixed` or `off`; without it, as from an older phone, it is `off`. The call can answer 403
+  `sharing_disabled`, `control_required` or `mobile_only`, and 503 `keychain_unavailable`: the computer keeps the
+  registration sealed in the device's record, and never in plain text.
 - `DELETE /remote/push` ends it. Forget, Revoke, a new pairing of the same phone and the answer `gone` end it too.
 - While the computer shares nothing, it sends nothing, not even a `clear`.
 - The switches count at each try, so a notice that waits does not leave after its switch went off.
 - The phone's Settings name a computer that answered `keychain_unavailable`, and one that is away and still has the
-  earlier switches. Both switches off end its address at the service at once.
+  earlier switches. With both switches off and no messages of Personal its address at the service ends at once.
 - The phone compares its own switches with `push` at each connection and corrects the computer. `push` does not tell the
   switches themselves, so the phone remembers which ones the computer took. When the computer is
   away, the phone ends the address at the service, so a forgotten computer reaches it no more.
@@ -214,7 +246,8 @@ A request that was answered elsewhere gets a `clear`: the notification becomes a
 and iOS wakes the app to remove it. iOS allows only a few such wakes an hour, and none after the person closed the app in
 the app switcher or turned off Background App Refresh, so the app also cleans up when it opens. It removes what no key
 opens, what its computer no longer waits for, and the notification of the subject that the person opens there.
-An end is not taken back.
+An end is not taken back. A message of Personal is, once it is over, also when it needs nobody. The phone keeps one for as
+long as its id is in the computer's list of unread messages.
 
 When the app quits, its open requests end too. The computer sends those last `clear` calls once each, for at most
 `PUSH_QUIT_LIMIT_MS` (3 s).

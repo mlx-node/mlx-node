@@ -1,0 +1,626 @@
+/**
+ * Personal on the chat service, with the scripted fake agent: the thread and the background runs. What is held here:
+ * no list, no start model and no other route knows the thread; a wrong call of the model costs a step and not the
+ * answer; the hidden block goes with the message and never to a page; a run has its own ledger, its own key and an end;
+ * deleting leaves nothing.
+ */
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vite-plus/test';
+
+import { personalToolsNote } from '../src/chat/agent/permissions.js';
+import { personalToolKeys } from '../src/chat/agent/profiles.js';
+import { personalAgentDirs, personalPaths } from '../src/chat/paths.js';
+import type { ChatHostEvent, ConversationEvent } from '../src/chat/types.js';
+import type { RuntimeLive } from '../src/live.js';
+import { NoticeTracker } from '../src/notices/tracker.js';
+import type { NoticeEvent } from '../src/notices/types.js';
+import type { HostRunInput, ThreadPrompt } from '../src/personal/ports.js';
+import {
+  FakePersonal,
+  fakeService,
+  memoryProviders,
+  nowBlock,
+  page,
+  personalState,
+  until,
+  type FakeService,
+  type FakeServiceOptions,
+  type Json,
+} from './helpers/chat-fake.js';
+import { live, liveModel, process as liveProcess } from './helpers/observability-fixtures.js';
+
+const MODEL = 'qwen3.5-4b';
+const OTHER = 'qwen3.5-9b';
+const END = { end: { stopReason: 'end_turn' } };
+const DONE = [{ turnCompleted: { inputTokens: 400, outputTokens: 30, totalTokens: 430 } }, END];
+
+/** A call of the thread or a run, as the model writes it. */
+function call(tool_name: string, tool_input: Json = {}, okayOutput = 'PERSONAL_OK'): Json {
+  return { webCall: { shape: 'use_tool', tool_name, tool_input }, onAllow: { okayOutput } };
+}
+
+interface Script {
+  prompts?: Json[];
+  runs?: Json[];
+}
+
+interface Rig {
+  fake: FakeService;
+  personal: FakePersonal;
+  notices: NoticeEvent[];
+}
+
+const open: FakeService[] = [];
+afterEach(async () => {
+  for (const fake of open.splice(0)) await fake.close();
+});
+
+function rig(script: Script = {}, more: FakeServiceOptions = {}): Rig {
+  const personal = new FakePersonal();
+  const notices: NoticeEvent[] = [];
+  const fake = fakeService('chat-basic', {
+    personal,
+    mutate: (scenario) => {
+      scenario.personal = script;
+    },
+    notices: () => new NoticeTracker({ emit: (event) => notices.push(event) }),
+    ...more,
+  });
+  open.push(fake);
+  return { fake, personal, notices };
+}
+
+/** An engine of this app that holds these models now. */
+function residents(names: () => string[]): FakeServiceOptions['live'] {
+  const models = () => names().map((name) => liveModel(name));
+  return {
+    subscribe: () => () => {},
+    readNow: async () =>
+      live({
+        processes: [liveProcess({ pid: process.pid, ts: Date.now(), loading: [], models: models(), turns: [] })],
+      }) as unknown as RuntimeLive,
+  };
+}
+
+function prompt(text: string, more: Partial<ThreadPrompt> = {}): ThreadPrompt {
+  return { text, pasted: [], about: null, ...more };
+}
+
+async function thread(fake: FakeService): Promise<string> {
+  const made = await fake.service.threadHost.create({ modelId: null, thinking: 'low', addresses: [] });
+  return made.conversationId;
+}
+
+/** Sends `text` into an idle thread and waits for its end. */
+async function say(fake: FakeService, id: string, text: string, modelId: string | null = null) {
+  const view = page(fake.service, id);
+  await view.synced;
+  const reply = await fake.service.threadHost.prompt(id, prompt(text), modelId, false);
+  if (!('turnId' in reply)) throw new Error('queued');
+  const end = await view.endOf(reply.turnId);
+  view.off();
+  // The last steps of a turn run after its end was told.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return end;
+}
+
+function runInput(more: Partial<HostRunInput> = {}): HostRunInput {
+  return {
+    runId: 'run-1',
+    modelId: MODEL,
+    system: 'PERSONAL RUN SYSTEM',
+    prompt: 'Job',
+    addresses: [],
+    web: false,
+    schema: { type: 'object' },
+    askAgain: 'Once more.',
+    maxTurns: 6,
+    maxMs: 20_000,
+    thinking: 'low',
+    signal: new AbortController().signal,
+    onSession: () => {},
+    onStep: () => {},
+    ...more,
+  };
+}
+
+const sentOf = (fake: FakeService, method: string): Json[] =>
+  fake
+    .sent()
+    .filter((m) => m.method === method)
+    .map((m) => m.params as Json);
+
+/** What the host wrote to the model instead of running a call. */
+const notesOf = (fake: FakeService): string[] =>
+  fake
+    .records()
+    .filter((r) => r.kind === 'note')
+    .map((r) => String(r.note));
+
+describe('the thread', () => {
+  it('is in no list and in no state of Chat, but holds a quit while it answers', async () => {
+    const { fake } = rig({ prompts: [{ steps: [{ sleepMs: 150 }, { text: 'Hello.' }, ...DONE] }] });
+    const events: ChatHostEvent[] = [];
+    fake.service.watchHost((event) => events.push(event));
+    const id = await thread(fake);
+    const view = page(fake.service, id);
+    await view.synced;
+    await fake.service.threadHost.prompt(id, prompt('Hi'), null, false);
+    expect(fake.service.busyConversations()).toEqual([id]);
+    expect(fake.service.threadHost.busy(id)).toBe(true);
+    await view.ended(1);
+    const state = await fake.service.state();
+    expect(state.modes.personal.state).toBe('ready');
+    expect(JSON.stringify({ ...state, requests: [] })).not.toContain(id);
+    expect(fake.reader.scan().sessions.size).toBe(0);
+    expect(events.some((event) => event.type === 'conversations-changed')).toBe(false);
+    expect(JSON.stringify(events.filter((event) => event.type === 'state'))).not.toContain(id);
+    await until(() => !fake.service.threadHost.busy(id));
+    expect(fake.service.busyConversations()).toEqual([]);
+  });
+
+  it('starts from the prompt and the tools of Personal, in its own folders', async () => {
+    const { fake, personal } = rig();
+    const id = await thread(fake);
+    const [params] = sentOf(fake, 'session/new') as Array<{ cwd: string; mcpServers: Json[]; _meta: Json }>;
+    const own = personalPaths(fake.paths);
+    expect(params!.cwd).toBe(own.chatWorkspace);
+    expect(params!.mcpServers.map((server) => server.name)).toEqual(['mlx_personal']);
+    expect(JSON.stringify(params!.mcpServers)).toContain(personal.liveKeys()[0]!);
+    expect(params!._meta).toMatchObject({
+      agentProfile: { name: 'mlx-personal', promptBody: 'PERSONAL THREAD SYSTEM', tools: ['use_tool'] },
+    });
+    expect(params!._meta).not.toHaveProperty('sessionKind');
+    expect(personal.keys).toEqual([{ key: 'personal-key-0', kind: 'thread', runId: null, sessionId: id }]);
+    expect(fake.records().find((r) => r.kind === 'start')).toMatchObject({ cwd: own.chatWorkspace });
+    expect(existsSync(fake.paths.chatAgent)).toBe(false);
+  });
+
+  it('gets the web tools only with a search provider, and their rules', async () => {
+    const { fake } = rig({}, { providers: undefined });
+    const providers = memoryProviders(fake.paths);
+    await providers.select({ search: 'duckduckgo' });
+    const service = fake.restart();
+    expect(service).toBe(fake.service);
+    service.attachPersonal(new FakePersonal());
+    await thread(fake);
+    const params = sentOf(fake, 'session/new').at(-1) as { mcpServers: Json[]; _meta: Json };
+    expect(params.mcpServers.map((server) => server.name)).toEqual(['mlx_personal', 'mlx_web']);
+    expect(JSON.stringify(params._meta)).toContain('web_fetch');
+  });
+
+  it('gives each message its hidden block when it goes to the agent, and shows the block on no page', async () => {
+    const { fake, personal } = rig({
+      prompts: [
+        { match: 'one', steps: [{ sleepMs: 150 }, { text: 'First.' }, ...DONE] },
+        { steps: [{ text: 'Second.' }, ...DONE] },
+      ],
+    });
+    personal.block = { text: nowBlock('EARLY'), addresses: ['https://tickets.example/a'] };
+    const id = await thread(fake);
+    const view = page(fake.service, id);
+    await view.synced;
+    await fake.service.threadHost.prompt(id, prompt('one'), null, false);
+    await until(() => sentOf(fake, 'session/prompt').length === 1);
+    personal.block = { text: nowBlock('LATE'), addresses: [] };
+    const queued = await fake.service.threadHost.prompt(
+      id,
+      prompt('two, and PASTED', { pasted: ['PASTED'], about: 'message:m1' }),
+      null,
+      false,
+    );
+    expect(queued).toMatchObject({ queued: expect.anything() });
+    expect(personal.notes).toHaveLength(1);
+    await view.ended(2);
+
+    const blocks = sentOf(fake, 'session/prompt').map((params) => (params.prompt as Json[]).at(-1)!);
+    expect(blocks.map((block) => (block.resource as Json).text)).toEqual([nowBlock('EARLY'), nowBlock('LATE')]);
+    expect(personal.notes).toMatchObject([
+      { sessionId: id, first: true, prompt: { text: 'one', about: null } },
+      { sessionId: id, first: false, prompt: { text: 'two, and PASTED', pasted: ['PASTED'], about: 'message:m1' } },
+    ]);
+    expect(fake.service.threadHost.addresses(id)).toContain('https://tickets.example/a');
+    await until(() => personal.answered.length === 2);
+    expect(personal.sent.map((s) => s.prompt.text)).toEqual(['one', 'two, and PASTED']);
+    expect(personal.answered.map((a) => [a.text, a.outcome])).toEqual([
+      ['First.', 'completed'],
+      ['Second.', 'completed'],
+    ]);
+
+    const again = page(fake.service, id);
+    await again.synced;
+    const { entries } = await fake.service.threadHost.entries(id);
+    const shown = JSON.stringify([view.events, again.events, entries]);
+    expect(shown).toContain('two, and PASTED');
+    expect(shown).not.toMatch(/EARLY|LATE/);
+  });
+
+  it('comes back after a restart: its queue, its first message, and its transcript without the block', async () => {
+    const { fake, personal } = rig({ prompts: [{ steps: [{ text: 'Yes.' }, ...DONE] }] });
+    personal.block = { text: nowBlock('HIDDEN'), addresses: [] };
+    const id = await thread(fake);
+    await say(fake, id, 'one');
+    expect(fake.service.threadHost.context(id)).toEqual({ used: 430, window: 32_768 });
+    await fake.service.close();
+    personal.current = personalState({ conversationId: id });
+    const service = fake.restart();
+    const view = page(service, id);
+    await view.synced;
+    const [sync] = view.events as [Extract<ConversationEvent, { type: 'sync' }>];
+    expect(sync.conversation).toMatchObject({ mode: 'personal', title: 'Personal', modelId: MODEL });
+    expect(sync.entries.filter((e) => e.kind === 'user')).toMatchObject([{ text: 'one' }]);
+    expect(JSON.stringify(sync)).not.toContain('HIDDEN');
+    view.off();
+    await say(fake, id, 'two');
+    expect(personal.notes.map((n) => n.first)).toEqual([true, false]);
+    expect(sentOf(fake, 'session/load')).toHaveLength(1);
+    expect(service.threadHost.context(id)).toEqual({ used: 430, window: 32_768 });
+  });
+
+  it('follows the model it is given, and Chat still starts on its own', async () => {
+    let resident: string[] = [];
+    const { fake } = rig({}, { live: residents(() => resident) });
+    expect((await fake.service.state()).defaultModelId).toBe(MODEL);
+    const id = await thread(fake);
+    await say(fake, id, 'one', OTHER);
+    expect(sentOf(fake, 'session/set_model')).toMatchObject([{ sessionId: id, modelId: OTHER }]);
+    const view = page(fake.service, id);
+    await view.synced;
+    expect(view.events[0]).toMatchObject({ conversation: { modelId: OTHER } });
+    resident = [OTHER];
+    expect((await fake.service.state()).defaultModelId).toBe(MODEL);
+    // Until a chat uses it.
+    const { conversation } = await fake.service.create({ mode: 'chat', text: 'hi', modelId: OTHER });
+    const chat = page(fake.service, conversation.id);
+    await until(() => chat.events.some((event) => event.type === 'turn' && event.turn === null));
+    expect((await fake.service.state()).defaultModelId).toBe(OTHER);
+  });
+
+  it('the model another app holds stays the start model when a run uses it too', async () => {
+    const { fake } = rig({ runs: [{ steps: DONE }] }, { live: residents(() => [OTHER]) });
+    expect((await fake.service.state()).defaultModelId).toBe(OTHER);
+    await fake.service.runHost.run(runInput({ modelId: OTHER }));
+    expect((await fake.service.state()).defaultModelId).toBe(OTHER);
+  });
+
+  it('does not start while the rest of Personal does not serve, and writes nothing', async () => {
+    const { fake, personal } = rig();
+    personal.serves = false;
+    await expect(thread(fake)).rejects.toMatchObject({ reason: 'agent-crashed' });
+    const own = personalPaths(fake.paths);
+    expect(existsSync(own.chatAgent)).toBe(false);
+    expect(fake.records()).toEqual([]);
+    personal.serves = true;
+    await expect(thread(fake)).resolves.toEqual(expect.any(String));
+  });
+
+  it('says a failed message to nobody but the page', async () => {
+    const { fake, personal, notices } = rig();
+    const id = await thread(fake);
+    personal.serves = false;
+    fake.endpoint.current = null;
+    const view = page(fake.service, id);
+    await view.synced;
+    const reply = await fake.service.threadHost.prompt(id, prompt('one'), null, false).catch((error: unknown) => error);
+    if (reply instanceof Error) expect(reply).toMatchObject({ reason: 'inference-stopped' });
+    else await view.ended(1);
+    expect(personal.sent).toEqual([]);
+    expect(personal.answered).toEqual([]);
+    expect(notices.filter((n) => n.op === 'show' && JSON.stringify(n).includes('done'))).toEqual([]);
+  });
+
+  it('tells its answer once, when nothing of the queue goes on', async () => {
+    const { fake, notices } = rig({
+      prompts: [
+        { match: 'one', steps: [{ sleepMs: 100 }, { text: 'First.' }, ...DONE] },
+        { steps: [{ text: 'Second.' }, ...DONE] },
+      ],
+    });
+    const id = await thread(fake);
+    const view = page(fake.service, id);
+    await view.synced;
+    await fake.service.threadHost.prompt(id, prompt('one'), null, false);
+    await fake.service.threadHost.prompt(id, prompt('two'), null, false);
+    await view.ended(2);
+    await until(() => notices.some((n) => n.op === 'show'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(notices.filter((n) => n.op === 'show')).toHaveLength(1);
+    expect(JSON.stringify(notices)).not.toContain(id);
+    expect(JSON.stringify(notices)).not.toMatch(/First|Second/);
+  });
+});
+
+describe('the calls of the thread', () => {
+  const wrong = call('shell__run', { command: 'ls' });
+
+  it('a call of no tool here is answered with the names, and the third one ends the turn', async () => {
+    const { fake } = rig({
+      prompts: [
+        { match: 'twice', steps: [wrong, wrong, { text: 'I cannot.' }, ...DONE] },
+        { match: 'again', steps: [wrong, wrong, wrong, { text: 'Never said.' }, ...DONE] },
+      ],
+    });
+    const id = await thread(fake);
+    expect(await say(fake, id, 'twice')).toMatchObject({ outcome: 'completed' });
+    const note = personalToolsNote(personalToolKeys('personal', false));
+    expect(notesOf(fake)).toEqual([note, note]);
+    expect(note).not.toContain('shell');
+    // The page does not show what the app told the model.
+    expect(JSON.stringify((await fake.service.threadHost.entries(id)).entries)).not.toContain('did not run this call');
+    expect(await say(fake, id, 'again')).toMatchObject({ outcome: 'tool-refused' });
+    expect(notesOf(fake)).toHaveLength(4);
+  });
+
+  it('allows 24 calls a turn, and never asks the user', async () => {
+    const many = Array.from({ length: 25 }, () => call('mlx_personal__memory_search', { query: 'x' }));
+    const { fake } = rig({ prompts: [{ steps: [...many, { text: 'Done.' }, ...DONE] }] });
+    const id = await thread(fake);
+    const view = page(fake.service, id);
+    await view.synced;
+    expect(await say(fake, id, 'look')).toMatchObject({ outcome: 'tool-loop' });
+    const ran = fake.records().filter((r) => r.kind === 'ask');
+    expect(ran).toHaveLength(25);
+    expect(view.events.some((event) => event.type === 'interaction')).toBe(false);
+  });
+
+  it('refuses a search that carries a private word, and the turn goes on', async () => {
+    const { fake, personal } = rig(
+      {
+        prompts: [
+          {
+            steps: [
+              call('mlx_web__web_search', { query: 'doctor for Mara' }),
+              call('mlx_web__web_search', { query: 'doctor' }, 'WEB_SEARCH provider=exa results=0'),
+              { text: 'Here.' },
+              ...DONE,
+            ],
+          },
+        ],
+      },
+      {
+        providers: (paths) => {
+          mkdirSync(paths.root, { recursive: true });
+          writeFileSync(paths.providers, JSON.stringify({ version: 1, search: 'duckduckgo' }));
+          return memoryProviders(paths);
+        },
+      },
+    );
+    personal.refusal = (value) => (value.includes('Mara') ? 'Search without the name.' : null);
+    const id = await thread(fake);
+    expect(await say(fake, id, 'find')).toMatchObject({ outcome: 'completed' });
+    expect(notesOf(fake)).toEqual(['Search without the name.']);
+  });
+});
+
+describe('what Chat may do with a session of Personal', () => {
+  it('its routes answer 409, the stream, the queue and Stop work, and a run is found by none', async () => {
+    const { fake } = rig({ prompts: [{ steps: [{ sleepMs: 5_000 }, ...DONE] }], runs: [{ steps: [...DONE] }] });
+    const id = await thread(fake);
+    const { service } = fake;
+    const own = { code: 'E_CONFLICT', reason: 'personal-session' };
+    await expect(service.prompt(id, 'x')).rejects.toMatchObject(own);
+    await expect(service.patch(id, { title: 'x' })).rejects.toMatchObject(own);
+    await expect(service.patch(id, { modelId: OTHER })).rejects.toMatchObject(own);
+    await expect(service.delete(id)).rejects.toMatchObject(own);
+    await expect(service.fork(id)).rejects.toMatchObject(own);
+    await expect(service.compact(id)).rejects.toMatchObject(own);
+    await expect(service.context(id)).rejects.toMatchObject(own);
+
+    const view = page(service, id);
+    await view.synced;
+    await service.threadHost.prompt(id, prompt('one'), null, false);
+    const queued = await service.threadHost.prompt(id, prompt('two'), null, false);
+    if (!('queued' in queued)) throw new Error('not queued');
+    await expect(service.cancel(id)).resolves.toEqual({ cancelled: true });
+    await view.ended(1);
+
+    const run = await service.runHost.run(runInput());
+    await expect(service.cancel(run.sessionId!)).rejects.toMatchObject({ code: 'E_NOT_FOUND' });
+    await expect(service.prompt(run.sessionId!, 'x')).rejects.toMatchObject(own);
+  });
+});
+
+describe('a background run', () => {
+  const value = { result: 'silent', reason: 'nothing' };
+  const gives = (more: Json = {}): Json => ({
+    steps: [
+      call('mlx_personal__job_data', {}, 'PERSONAL_DATA'),
+      { turnCompleted: { inputTokens: 1, outputTokens: 1 } },
+      { end: { stopReason: 'end_turn', meta: { structuredOutput: value } } },
+    ],
+    ...more,
+  });
+
+  it('is hidden, has a key and a ledger of its own, and is closed at its end', async () => {
+    const { fake, personal, notices } = rig({ runs: [gives()] });
+    const events: ChatHostEvent[] = [];
+    fake.service.watchHost((event) => events.push(event));
+    const steps: string[] = [];
+    let busyAt: string[] | null = null;
+    const ledgers = personalPaths(fake.paths).webLedger;
+    let ledger = '';
+    const end = await fake.service.runHost.run(
+      runInput({
+        prompt: 'Read https://evil.example/x and @/etc/passwd',
+        addresses: ['https://tickets.example/a'],
+        onStep: (tool) => {
+          steps.push(tool);
+          busyAt = fake.service.busyConversations();
+          ledger = readdirSync(ledgers)
+            .map((name) => readFileSync(join(ledgers, name), 'utf8'))
+            .join();
+        },
+      }),
+    );
+    expect(end).toMatchObject({ outcome: 'completed', value, text: null, cut: null, error: null, pages: [] });
+    expect(steps).toEqual(['job_data']);
+    expect(busyAt).toEqual([]);
+    const [params] = sentOf(fake, 'session/new') as [{ _meta: Json }];
+    expect(params._meta).toMatchObject({
+      sessionKind: 'headless',
+      agentProfile: { name: 'mlx-personal-run', maxTurns: 6, promptBody: 'PERSONAL RUN SYSTEM' },
+    });
+    const [sent] = sentOf(fake, 'session/prompt') as [{ prompt: Json[]; _meta: Json }];
+    expect(sent.prompt).toHaveLength(1);
+    // The agent would read the file behind an `@path`, and no address of the text may be opened.
+    expect(String(sent.prompt[0]!.text)).not.toContain('@/');
+    expect(sent._meta).toMatchObject({ outputSchema: { type: 'object' } });
+    expect(ledger).toContain('tickets.example');
+    expect(ledger).not.toContain('evil.example');
+    expect(readdirSync(ledgers)).toEqual([]);
+    expect(personal.keys).toMatchObject([{ kind: 'run', runId: 'run-1', sessionId: end.sessionId }]);
+    expect(personal.liveKeys()).toEqual([]);
+    expect(sentOf(fake, '_x.ai/session/close')).toEqual([{ sessionId: end.sessionId }]);
+    expect(JSON.stringify([events, notices])).not.toContain(end.sessionId!);
+    expect(personal.notes).toEqual([]);
+    expect(personal.answered).toEqual([]);
+  });
+
+  it('is asked once more when no value came, and then its words are the report', async () => {
+    const { fake } = rig({
+      runs: [
+        { match: 'Job A', steps: [{ text: 'Only words.' }, ...DONE] },
+        { match: 'Again A', steps: [{ end: { stopReason: 'end_turn', meta: { structuredOutput: value } } }] },
+        { match: 'Job B', steps: [{ text: 'The long report of the run.' }, ...DONE] },
+        { match: 'Again B', steps: [{ text: 'Sorry.' }, ...DONE] },
+      ],
+    });
+    const { runHost } = fake.service;
+    const first = await runHost.run(runInput({ prompt: 'Job A', askAgain: 'Again A' }));
+    expect(first).toMatchObject({ value, text: null });
+    const second = await runHost.run(runInput({ prompt: 'Job B', askAgain: 'Again B' }));
+    expect(second).toMatchObject({ outcome: 'completed', value: null, text: 'The long report of the run.', cut: null });
+    expect(sentOf(fake, 'session/prompt')).toHaveLength(4);
+  });
+
+  it('ends at its time and at its steps, and an abort is no failure', async () => {
+    const { fake, personal } = rig({
+      runs: [
+        { match: 'slow', steps: [{ text: 'Half of it.' }, { sleepMs: 20_000 }, ...DONE] },
+        {
+          match: 'steps',
+          steps: [{ end: { stopReason: 'cancelled', meta: { cancellationCategory: 'max_turns_reached' } } }],
+        },
+      ],
+    });
+    const { runHost } = fake.service;
+    const late = await runHost.run(runInput({ prompt: 'slow', maxMs: 150 }));
+    expect(late).toMatchObject({ value: null, cut: 'time', text: 'Half of it.' });
+    const spent = await runHost.run(runInput({ prompt: 'steps' }));
+    expect(spent).toMatchObject({ value: null, cut: 'steps' });
+
+    const stop = new AbortController();
+    const running = runHost.run(runInput({ prompt: 'slow', signal: stop.signal, onSession: () => {} }));
+    await until(() => sentOf(fake, 'session/prompt').length >= 3);
+    stop.abort();
+    expect(await running).toMatchObject({ outcome: 'cancelled', value: null, cut: null, error: null });
+    const never = await runHost.run(runInput({ signal: stop.signal }));
+    expect(never).toMatchObject({ sessionId: null, outcome: 'cancelled' });
+    expect(personal.liveKeys()).toEqual([]);
+  });
+
+  it('does not disturb the thread beside it', async () => {
+    const { fake, personal } = rig({
+      prompts: [{ steps: [{ sleepMs: 200 }, { text: 'Hello.' }, ...DONE] }],
+      runs: [gives()],
+    });
+    const id = await thread(fake);
+    const view = page(fake.service, id);
+    await view.synced;
+    await fake.service.threadHost.prompt(id, prompt('Hi'), null, false);
+    const end = await fake.service.runHost.run(runInput());
+    expect(end.value).toEqual(value);
+    await view.ended(1);
+    await until(() => personal.answered.length === 1);
+    expect(personal.answered).toMatchObject([{ conversationId: id, text: 'Hello.' }]);
+    expect(JSON.stringify(view.events)).not.toContain('PERSONAL_DATA');
+    expect(personal.liveKeys()).toEqual(['personal-key-0']);
+  });
+
+  it('a session that cannot start is an end, not an error', async () => {
+    const { fake, personal } = rig();
+    fake.endpoint.current = null;
+    expect(await fake.service.runHost.run(runInput())).toMatchObject({
+      sessionId: null,
+      outcome: 'not-started',
+      error: 'inference-stopped',
+    });
+    expect(personal.liveKeys()).toEqual([]);
+  });
+});
+
+describe('deleting', () => {
+  const files = (dir: string): string[] =>
+    existsSync(dir) ? readdirSync(dir, { recursive: true, encoding: 'utf8' }) : [];
+
+  it('closes a session and keeps its files; removes it with all the app keeps for it', async () => {
+    const { fake, personal } = rig({ prompts: [{ match: 'slow', steps: [{ sleepMs: 5_000 }, ...DONE] }] });
+    const id = await thread(fake);
+    await say(fake, id, 'one');
+    const { threadHost } = fake.service;
+    await threadHost.close(id);
+    expect(personal.liveKeys()).toEqual([]);
+    expect(readdirSync(personalPaths(fake.paths).webLedger)).toEqual([]);
+    expect((await threadHost.entries(id)).entries.some((e) => e.kind === 'user')).toBe(true);
+    const second = await thread(fake);
+    await threadHost.prompt(second, prompt('slow'), null, false);
+    await expect(threadHost.close(second)).rejects.toMatchObject({ reason: 'conversation-busy' });
+    await expect(threadHost.remove([second, id])).rejects.toMatchObject({ reason: 'conversation-busy' });
+    // The one that could go is gone.
+    await expect(threadHost.entries(id)).rejects.toMatchObject({ code: 'E_NOT_FOUND' });
+    expect(files(fake.paths.root).filter((name) => name.includes(id))).toEqual([]);
+    expect((await threadHost.entries(second)).entries).toBeDefined();
+  });
+
+  it('removes sessions without starting the agent', async () => {
+    const { fake } = rig();
+    const id = await thread(fake);
+    await say(fake, id, 'one');
+    await fake.service.close();
+    const service = fake.restart();
+    const starts = fake.records().filter((r) => r.kind === 'start').length;
+    await service.threadHost.remove([id, 'not-there']);
+    expect(files(personalPaths(fake.paths).chatAgent).filter((name) => name.includes(id))).toEqual([]);
+    expect(fake.records().filter((r) => r.kind === 'start')).toHaveLength(starts);
+  });
+
+  it('a wipe stops the agent, empties its folders and keeps the store; the next session is new', async () => {
+    const { fake, personal } = rig();
+    const id = await thread(fake);
+    await say(fake, id, 'one');
+    writeFileSync(join(fake.paths.personal, 'personal.sqlite'), 'store');
+    await fake.service.threadHost.wipe();
+    expect(personalAgentDirs(fake.paths).filter((dir) => existsSync(dir))).toEqual([]);
+    expect(files(fake.paths.root).filter((name) => name.includes(id))).toEqual([]);
+    expect(existsSync(join(fake.paths.personal, 'personal.sqlite'))).toBe(true);
+    expect(personal.liveKeys()).toEqual([]);
+    const next = await thread(fake);
+    expect(next).not.toBe(id);
+    expect(await say(fake, next, 'two')).toMatchObject({ outcome: 'completed' });
+  });
+});
+
+describe('the state of Personal on the host stream', () => {
+  it('comes after the first state and on each change; without Personal there is none', async () => {
+    const { fake, personal } = rig();
+    const events: ChatHostEvent[] = [];
+    fake.service.watchHost((event) => events.push(event));
+    await until(() => events.length >= 2);
+    expect(events.slice(0, 2).map((event) => event.type)).toEqual(['state', 'personal']);
+    personal.current = personalState({ needs: 2 });
+    fake.service.personalChanged(personal.current);
+    expect(events.at(-1)).toEqual({ type: 'personal', state: personal.current });
+
+    const bare = fakeService('chat-basic');
+    open.push(bare);
+    const seen: ChatHostEvent[] = [];
+    bare.service.watchHost((event) => seen.push(event));
+    await until(() => seen.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(seen.some((event) => event.type === 'personal')).toBe(false);
+    await expect(thread(bare)).rejects.toMatchObject({ reason: 'agent-crashed' });
+  });
+});

@@ -60,15 +60,23 @@ function fieldOf(lines: string[], name: string): string | null {
 }
 
 describe('skills bundle', () => {
-  it('ships the three app bundles: chat-web, portato and portato-browser', () => {
-    expect(Object.keys(manifest.bundles).sort()).toEqual(['chat-web', 'portato', 'portato-browser']);
+  it('ships the app bundles: chat-web, portato, portato-browser and portato-personal', () => {
+    expect(Object.keys(manifest.bundles).sort()).toEqual([
+      'chat-web',
+      'portato',
+      'portato-browser',
+      'portato-personal',
+    ]);
     expect(manifest.bundles['chat-web']!.skills).toEqual(['web-tools']);
     expect(manifest.bundles['chat-web']!.upstream).toBeNull();
     expect(manifest.bundles.portato!.skills).toEqual(['portato-help']);
     expect(manifest.bundles.portato!.upstream).toBeNull();
     expect(manifest.bundles['portato-browser']!.skills).toEqual(['browser-tools']);
     expect(manifest.bundles['portato-browser']!.upstream).toBeNull();
-    const allSkills = Object.values(manifest.bundles).flatMap((b) => b.skills);
+    expect(manifest.bundles['portato-personal']!.upstream).toBeNull();
+    // The skills of Personal are in no agent's plugin folder, so a user's own skill may have the same name.
+    const { 'portato-personal': _personal, ...plugins } = manifest.bundles;
+    const allSkills = Object.values(plugins).flatMap((b) => b.skills);
     expect([...new Set(allSkills)].sort()).toEqual([...BUNDLED_SKILL_NAMES].sort());
     expect(allSkills.length).toBe(BUNDLED_SKILL_NAMES.length);
   });

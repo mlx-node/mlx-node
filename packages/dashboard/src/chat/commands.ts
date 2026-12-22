@@ -125,6 +125,7 @@ export const HIDDEN: ReadonlySet<string> = new Set(['session-info', 'status', 'i
 export const ALLOWED_BUILTINS: Readonly<Record<ChatMode, readonly string[]>> = {
   chat: [],
   work: ['goal', 'loop', 'deep-research', 'workflow'],
+  personal: [],
 };
 
 /** The app command a typed name runs, or null. */
@@ -215,11 +216,11 @@ function plainName(name: string): boolean {
 }
 
 /**
- * The rows a mode may list and send: none in Chat; in Work the allowed built-ins the agent offers, then the user's
- * skills and workflows. A row named like a refused name never shows.
+ * The rows a mode may list and send: none in Chat or Personal; in Work the allowed built-ins the agent offers, then the
+ * user's skills and workflows. A row named like a refused name never shows.
  */
 export function allowedCommands(mode: ChatMode, rows: readonly AgentCommand[]): CommandView[] {
-  if (mode === 'chat') return [];
+  if (mode !== 'work') return [];
   const out: CommandView[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
@@ -254,7 +255,7 @@ export function checkCommand(
   const slash = parseSlash(text);
   if (slash === null || refusedName(slash.name)) return 'refused';
   const builtin = ALLOWED_BUILTINS[mode].includes(slash.name);
-  if (!builtin && (mode === 'chat' || BUILTIN_NAMES.has(slash.name))) return 'refused';
+  if (!builtin && (mode !== 'work' || BUILTIN_NAMES.has(slash.name))) return 'refused';
   if (rows === null) return 'needs-list';
   const listed = rows.some((row) =>
     builtin

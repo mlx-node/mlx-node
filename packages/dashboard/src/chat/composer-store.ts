@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import { writeFileAtomic } from './paths.js';
 import { safeId } from './permission-log.js';
-import type { QueueRow } from './queue.js';
+import type { QueueRow, ThreadExtras } from './queue.js';
 import { checkAttachments, checkText } from './route-input.js';
 import { isThinkingLevel } from './thinking-levels.js';
 import { QUEUE_MAX, type ThinkingLevel } from './types.js';
@@ -25,6 +25,15 @@ export interface ComposerRecord {
   perfMetrics?: boolean;
 }
 
+function threadOf(value: unknown): ThreadExtras | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { pasted, about, modelId } = value as Record<string, unknown>;
+  if (!Array.isArray(pasted) || !pasted.every((part): part is string => typeof part === 'string')) return null;
+  if (about !== null && typeof about !== 'string') return null;
+  if (modelId !== null && typeof modelId !== 'string') return null;
+  return { pasted, about, modelId };
+}
+
 function rowOf(value: unknown): QueueRow | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const r = value as Record<string, unknown>;
@@ -33,6 +42,8 @@ function rowOf(value: unknown): QueueRow | null {
   if (!Array.isArray(r.attachments)) return null;
   if (r.plan !== undefined && typeof r.plan !== 'boolean') return null;
   if (r.unlinkedOnly !== undefined && r.unlinkedOnly !== true) return null;
+  const thread = r.thread === undefined ? undefined : threadOf(r.thread);
+  if (thread === null) return null;
   try {
     const text = checkText(r.text);
     const attachments = checkAttachments(r.attachments, text) ?? [];
@@ -43,6 +54,7 @@ function rowOf(value: unknown): QueueRow | null {
       ...(r.plan === undefined ? {} : { plan: r.plan }),
       queuedAt: r.queuedAt,
       ...(r.unlinkedOnly === true ? { unlinkedOnly: true as const } : {}),
+      ...(thread === undefined ? {} : { thread }),
     };
   } catch {
     return null;

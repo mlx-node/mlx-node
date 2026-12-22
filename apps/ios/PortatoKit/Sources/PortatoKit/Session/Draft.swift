@@ -3,7 +3,9 @@ import Observation
 /// Text and files that are not sent yet.
 @MainActor @Observable
 public final class Draft {
-  public var text = ""
+  public var text = "" {
+    didSet { if tracksPaste, !isGivingBack { pasted.change(from: oldValue, to: text) } }
+  }
   public var attachments: [Attachment] = []
   /// Nil keeps the mode that the conversation has.
   public var plan: Bool?
@@ -17,35 +19,53 @@ public final class Draft {
   public var isEmpty: Bool { !hasText && attachments.isEmpty }
   public var isFull: Bool { attachments.count >= Attachment.maxPerMessage }
   public var uploads: [Upload] { attachments.compactMap(\.upload) }
-  /// What Chat says about files that only Work takes.
-  public var chatProblem: String? {
-    let held = uploads.filter { $0.state == .held }
-    return held.count > 1 ? "Chat cannot take \(held.count) of these files, but Work can." : held.first?.chatProblem
+  /// What Chat and Personal say about files that only Work takes.
+  public var chatProblem: String? { problem(in: .chat) }
+  public func problem(in mode: ChatMode) -> String? {
+    let held = uploads.filter { $0.state == .held }, place = mode == .personal ? "Personal" : "Chat"
+    return held.count > 1
+      ? "\(place) cannot take \(held.count) of these files, but Work can." : held.first?.problem(in: place)
   }
 
-  public init() {}
+  /// Goes up when the page wants the cursor in the message box.
+  public private(set) var focusAsks = 0
+  /// Personal hears which parts of a message came by paste or drop.
+  private let tracksPaste: Bool
+  private var pasted = PastedParts()
+  private var isGivingBack = false
+
+  public init(tracksPaste: Bool = false) { self.tracksPaste = tracksPaste }
+
+  public func focus() { focusAsks += 1 }
 
   /// A message that is on its way. What the person writes meanwhile is the next draft.
   public struct Sent {
     public let text: String
     public let attachments: [Attachment]
     public let plan: Bool?
+    /// The parts of ``text`` that were not typed. Empty where nobody asks.
+    public let pasted: [String]
 
-    public init(text: String, attachments: [Attachment], plan: Bool?) {
+    public init(text: String, attachments: [Attachment], plan: Bool?, pasted: [String] = []) {
       self.text = text
       self.attachments = attachments
       self.plan = plan
+      self.pasted = pasted
     }
   }
 
   public func take() -> Sent {
     defer { (text, attachments, plan) = ("", [], nil) }
-    return Sent(text: text, attachments: attachments, plan: plan)
+    return Sent(text: text, attachments: attachments, plan: plan, pasted: pasted.parts(of: text))
   }
 
   /// Puts back a message that did not go, before the text that came after it.
   public func giveBack(_ sent: Sent) {
+    let parts = sent.pasted + pasted.parts(of: text)
+    isGivingBack = true
     text = text.isEmpty ? sent.text : sent.text + "\n" + text
+    isGivingBack = false
+    if tracksPaste { pasted.find(parts, in: text) }
     attachments = sent.attachments + attachments
     if plan == nil { plan = sent.plan }
   }

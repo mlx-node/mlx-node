@@ -15,6 +15,7 @@ actor DemoChannel: HostChannel {
   private var engine: DemoEngine?
   var isEngineOn: Bool { engine != nil }
   var shelf: DemoImages
+  private var personal: DemoPersonal
   /// The picture that is drawn now.
   var painting: Task<Void, Never>?
   /// The start that runs now. Stop ends it.
@@ -28,6 +29,8 @@ actor DemoChannel: HostChannel {
   private var modes: [String: PermissionMode] = [:]
   /// The bytes that came of each upload. The demo keeps no file.
   private var uploads: [String: Int] = [:]
+  /// Only the first answer of Personal sets a reminder.
+  private var hasReminded = false
   /// Base64 by key and block.
   private(set) var pictures: [String: String]
 
@@ -37,6 +40,10 @@ actor DemoChannel: HostChannel {
     threads = Dictionary(scene.threads.map { ($0.id, $0) }) { $1 }
     engine = scene.isEngineOn ? DemoEngine() : nil
     shelf = DemoImages(scene.images)
+    personal = DemoPersonal(scene.personal)
+    if [.ready, .off, .paused, .draft, .unset].contains(scene.personal) {
+      threads[DemoPersonal.live] = DemoPersonal.liveThread
+    }
     pictures = ["\(DemoData.pictureRef).0": picture.base64EncodedString()]
   }
 
@@ -73,7 +80,9 @@ actor DemoChannel: HostChannel {
     readers[id] = (topic, out)
     var clock: Task<Void, Never>?
     switch topic {
-    case .host: out.yield(hostState)
+    case .host:
+      out.yield(hostState)
+      if scene.personal != .old { out.yield(personalState) }
     case .conversation(let id):
       guard let thread = threads[id] else {
         out.yield(["type": "gone", "reason": "unknown"])
@@ -102,7 +111,7 @@ actor DemoChannel: HostChannel {
   // MARK: The host
 
   private var hostState: JSON {
-    let active = threads.values.filter(\.isBusy).map { thread -> JSON in
+    let active = threads.values.filter { $0.isBusy && $0.mode != .personal }.map { thread -> JSON in
       [
         "conversationId": .string(thread.id), "mode": .string(thread.mode.rawValue), "busy": true,
         "waiting": .bool(!thread.cards.isEmpty), "asks": .number(Double(thread.cards.count)),
@@ -122,6 +131,10 @@ actor DemoChannel: HostChannel {
   }
 
   private func sendHost() { send(.host, hostState) }
+  private var personalState: JSON {
+    ["type": "personal", "state": personal.state(isAnswering: threads[DemoPersonal.live]?.isBusy == true)]
+  }
+  private func sendPersonal() { send(.host, personalState) }
   private func sendLists() { send(.host, ["type": "conversations-changed"]) }
 
   // MARK: The engine
@@ -213,6 +226,7 @@ actor DemoChannel: HostChannel {
         guard let data = pictures[query("keys") ?? ""] else { throw Self.refuse(status: 404) }
         return ["pictures": [["data": .string(data)]]]
       case ("images", _): return try images(method, route, body)
+      case ("personal", _): return try answerPersonal(method, Array(route.dropFirst(2)), query, body)
       case ("providers", let id?) where method == "PUT" && route.count == 4 && route[3] == "key":
         return try await saveKey(id, body)
       case ("chat", "drafts") where route.last == "permission-mode":
@@ -273,6 +287,39 @@ actor DemoChannel: HostChannel {
       "received": .number(Double(received)),
       "file": isWhole ? ["path": .string(path), "name": body.name, "bytes": body.bytes] : nil,
     ]
+  }
+
+  private func answerPersonal(
+    _ method: String, _ route: [String], _ query: (String) -> String?, _ body: JSON
+  ) throws(RemoteError) -> JSON {
+    guard scene.personal != .old else { throw Self.refuse(status: 404) }
+    let live = DemoPersonal.live
+    switch (method, route.first, route.count) {
+    case ("GET", "thread", 1): return personal.parts
+    case ("GET", "thread", 2): return try personal.body(of: route[1], entries: threads[live]?.entries ?? [])
+    case ("POST", "prompt", 1):
+      guard engine != nil else { throw Self.refuse("The engine is off. Start it first.") }
+      if threads[live] == nil { threads[live] = DemoThread(live, .personal, "Personal") }
+      let isBusy = threads[live]?.isBusy == true
+      try prompt(live, body)
+      personal.prompt(about: body.about.string)
+      sendPersonal()
+      return ["conversationId": .string(live), "reply": isBusy ? ["queued": true] : ["turnId": "t"]]
+    default:
+      let answer = try personal.answer(method, route, query, body)
+      sendPersonal()
+      if route.last == "run" { tell(route[1], after: 3) }
+      return answer
+    }
+  }
+
+  private func tell(_ job: String, after seconds: Double) {
+    Task {
+      await wait(seconds)
+      guard !isOver else { return }
+      personal.tell(job)
+      sendPersonal()
+    }
   }
 
   private func git(_ folder: String) -> JSON {
@@ -415,7 +462,14 @@ actor DemoChannel: HostChannel {
   private func begin(_ id: String, _ message: [String: JSON], plan: Bool) {
     push(id, "user", message)
     guard var thread = threads[id] else { return }
-    thread.steps = DemoScript.steps(for: thread, plan: plan)
+    if thread.mode == .personal {
+      let job = hasReminded ? nil : personal.addReminder()
+      thread.steps = DemoPersonal.steps(reminder: job)
+      if let job { tell(job, after: DemoPersonal.wait) }
+      hasReminded = true
+    } else {
+      thread.steps = DemoScript.steps(for: thread, plan: plan)
+    }
     thread.turn = DemoData.turn()
     thread.lastEnd = nil
     thread.updatedAt = .now
@@ -526,6 +580,7 @@ actor DemoChannel: HostChannel {
     send(id, ["type": "turn", "turn": nil, "outcome": .string(outcome)])
     sendConversation(id)
     sendHost()
+    if thread.mode == .personal { sendPersonal() }
     sendNext(id)
   }
 

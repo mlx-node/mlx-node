@@ -51,6 +51,7 @@ function newRegistration(deviceId: string): DevicePush {
     key: randomBytes(32).toString('base64url'),
     needsPerson: true,
     finished: true,
+    tells: 'words',
   };
 }
 
@@ -72,6 +73,18 @@ function notice(id: string, over: Partial<Notice> = {}): Notice {
 
 const ended = (id: string, over: Partial<Notice> = {}): Notice =>
   notice(id, { kind: 'done', needsPerson: false, body: 'Finished.', tookMs: 30_000, ...over });
+
+/** A reminder of Personal. */
+const told = (id: string, over: Partial<Notice> = {}): Notice =>
+  notice(id, {
+    subject: `tell:${id}`,
+    kind: 'tell',
+    mode: null,
+    title: 'Reminder',
+    body: 'Call the dentist',
+    fixed: 'A reminder is due',
+    ...over,
+  });
 
 interface Sent {
   url: string;
@@ -358,7 +371,7 @@ describe('a phone that ended', () => {
     await h.advance(60_000);
     expect(h.cleared).toEqual([{ deviceId: PHONE, address }]);
     expect(h.sent).toHaveLength(2);
-    expect(h.sender.targets()).toEqual([{ deviceId: TABLET, needsPerson: true, finished: true }]);
+    expect(h.sender.targets()).toEqual([{ deviceId: TABLET, needsPerson: true, finished: true, tells: 'words' }]);
     h.sender.send(PHONE, notice('c'));
     expect(h.sent).toHaveLength(2);
   });
@@ -388,8 +401,8 @@ describe('a phone that ended', () => {
   });
 
   it('has no phone while sharing is off, and drops what waited', async () => {
-    const h = harness({ registrations: [{ ...newRegistration(PHONE), finished: false }] });
-    expect(h.sender.targets()).toEqual([{ deviceId: PHONE, needsPerson: true, finished: false }]);
+    const h = harness({ registrations: [{ ...newRegistration(PHONE), finished: false, tells: 'off' }] });
+    expect(h.sender.targets()).toEqual([{ deviceId: PHONE, needsPerson: true, finished: false, tells: 'off' }]);
     h.sender.send(PHONE, notice('a'));
     h.sender.send(PHONE, notice('b'));
     h.setSharing(false);
@@ -423,6 +436,59 @@ describe('a phone that ended', () => {
     h.sender.withdraw(PHONE, notice('a'));
     await h.advance(2_000);
     expect(h.told()).toEqual(['phone-1 show a', 'phone-1 show c', 'phone-1 clear a']);
+  });
+});
+
+describe('a message of Personal', () => {
+  const wordsOf = (h: ReturnType<typeof harness>, at: number) =>
+    openSealed(h.registrations[0]!, h.sent[at]!.body.sealed).words;
+
+  it('goes sealed with its words, and with fixed ones to a phone that asked for those', async () => {
+    const h = harness();
+    h.sender.send(PHONE, told('m1'));
+    expect(wordsOf(h, 0)).toEqual({
+      v: 1,
+      op: 'show',
+      id: 'm1',
+      subject: 'tell:m1',
+      kind: 'tell',
+      mode: null,
+      needsPerson: true,
+      title: 'Reminder',
+      body: 'Call the dentist',
+      host: 'Studio',
+      at: 1_797_480_000_000,
+    });
+    expect(h.sent[0]!.body.urgent).toBe(true);
+    await h.sent[0]!.answer(200);
+
+    h.registrations[0] = { ...h.registrations[0]!, tells: 'fixed' };
+    h.sender.send(PHONE, told('m2', { title: 'Lab results', needsPerson: false, fixed: 'Something for you' }));
+    expect(wordsOf(h, 1)).toMatchObject({ title: 'Personal', body: 'Something for you', kind: 'tell' });
+    expect(h.sent[1]!.body.urgent).toBe(false);
+    await h.sent[1]!.answer(200);
+
+    // The setting is for the words of Personal alone.
+    h.sender.send(PHONE, notice('ask'));
+    expect(wordsOf(h, 2)).toMatchObject({ title: 'Fix the menu', body: 'Wants to run a command.' });
+  });
+
+  it('asks its own switch at each try, and none of the other two', async () => {
+    const h = harness();
+    h.registrations[0] = { ...h.registrations[0]!, needsPerson: false, finished: false };
+    h.sender.send(PHONE, told('m1'));
+    await h.sent[0]!.answer(503);
+    h.registrations[0] = { ...h.registrations[0]!, needsPerson: true, finished: true, tells: 'off' };
+    await h.advance(2_000);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it('is taken back once it is over, also when it needs nobody', async () => {
+    const h = harness();
+    h.sender.send(PHONE, told('m1', { needsPerson: false }));
+    await h.sent[0]!.answer(200);
+    h.sender.withdraw(PHONE, { id: 'm1', subject: 'tell:m1' });
+    expect(h.told()).toEqual(['phone-1 show m1', 'phone-1 clear m1']);
   });
 });
 
@@ -606,10 +672,17 @@ describe('the end of the sender', () => {
 });
 
 describe('parsePushRegistration', () => {
-  it('takes exactly the five fields, with an address of the service and a key of 32 bytes', () => {
+  it('takes the five fields of an app from before Personal, which gets no message of it', () => {
+    const { deviceId: _left, tells: _tells, ...registration } = newRegistration(PHONE);
+    expect(parsePushRegistration({ v: 1, ...registration })).toEqual({ ...registration, tells: 'off' });
+  });
+
+  it('takes exactly the six fields, with an address of the service and a key of 32 bytes', () => {
     const { deviceId: _left, ...registration } = newRegistration(PHONE);
     const good = { v: 1, ...registration };
-    expect(parsePushRegistration(good)).toEqual(registration);
+    for (const tells of ['words', 'fixed', 'off'] as const) {
+      expect(parsePushRegistration({ ...good, tells })).toEqual({ ...registration, tells });
+    }
     const longest = `p1.${'A'.repeat(1024)}`;
     expect(parsePushRegistration({ ...good, address: longest })?.address).toBe(longest);
     const { finished: _finished, ...short } = good;
@@ -622,6 +695,9 @@ describe('parsePushRegistration', () => {
       { ...good, v: 2 },
       { ...good, needsPerson: 1 },
       { ...good, finished: 'true' },
+      { ...good, tells: true },
+      { ...good, tells: 'all' },
+      { ...good, tells: null },
       { ...good, address: 'p1.' },
       { ...good, address: 'p2.abc' },
       { ...good, address: 'p1.ab+c' },

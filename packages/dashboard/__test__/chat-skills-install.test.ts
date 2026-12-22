@@ -42,6 +42,7 @@ import {
   readChatSkill,
   readHelpSkill,
 } from '../src/chat/skills/manifest.js';
+import { PERSONAL_SKILL_BUNDLE } from '../src/personal/skills.js';
 
 let base: string;
 let skillsDir: string;
@@ -101,7 +102,7 @@ describe('the shipped bundle', () => {
       }
     }
     expect(Object.keys(manifest.bundles).sort()).toEqual(
-      [BROWSER_SKILL_BUNDLE, CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE].sort(),
+      [BROWSER_SKILL_BUNDLE, CHAT_SKILL_BUNDLE, HELP_SKILL_BUNDLE, PERSONAL_SKILL_BUNDLE].sort(),
     );
     expect(manifest.bundles[CHAT_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(CHAT_SKILL_FILE);
     expect(manifest.bundles[HELP_SKILL_BUNDLE]!.files.map((f) => f.path)).toContain(HELP_SKILL_FILE);

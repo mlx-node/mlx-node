@@ -27,6 +27,10 @@ actor ControlChannel: LinkHolder {
   static let callLimit = Duration.seconds(30)
   /// A picture has some megabytes, and the host saves the given ones before it answers a run.
   static let pictureLimit = Duration.seconds(120)
+  /// The first message of a session of Personal waits until its agent runs.
+  static let agentLimit = Duration.seconds(180)
+  /// The host looks at the page of a monitor before it answers.
+  static let lookLimit = Duration.seconds(60)
   static let withdrawLimit = Duration.seconds(5)
   static let pingEvery = Duration.seconds(15)
   static let pongLimit = Duration.seconds(10)
@@ -82,7 +86,9 @@ actor ControlChannel: LinkHolder {
   }
 
   private static func limit(_ path: String) -> Duration {
-    path == "/api/images/run" || path.hasSuffix("/file?variant=full") ? pictureLimit : callLimit
+    if path == "/api/images/run" || path.hasSuffix("/file?variant=full") { return pictureLimit }
+    if path == "/api/personal/prompt" { return agentLimit }
+    return path.hasPrefix("/api/personal/jobs") ? lookLimit : callLimit
   }
 
   private static var cancelled: RemoteError {

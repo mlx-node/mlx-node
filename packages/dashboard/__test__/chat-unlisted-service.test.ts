@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { ChatService } from '../src/chat/service.js';
 import { promptTitle } from '../src/chat/titles.js';
-import type { ChatHostState, ChatMode, ConversationEvent } from '../src/chat/types.js';
+import type { ChatHostState, ConversationEvent, ListedMode } from '../src/chat/types.js';
 import { fakeService, until, type FakeService, type Json } from './helpers/chat-fake.js';
 import { gate, SELECT_PATH, type EngineAnswer } from './helpers/fake-engine.js';
 
@@ -42,7 +42,7 @@ const HOOK_THEN_ANSWER = (scenario: Json): void => {
 const SELECTED: EngineAnswer = { json: { input_tokens: 1 } };
 const TEXT = 'Plan the trip to Kyoto';
 
-const MODES = ['chat', 'work'] as const satisfies readonly ChatMode[];
+const MODES = ['chat', 'work'] as const satisfies readonly ListedMode[];
 
 describe('the host state lists a conversation until its first turn ends', () => {
   for (const mode of MODES) {
@@ -102,7 +102,7 @@ describe('the host state lists a conversation until its first turn ends', () => 
 interface Rig {
   fake: FakeService;
   svc: ChatService;
-  mode: ChatMode;
+  mode: ListedMode;
   pushed: ChatHostState[];
   /** How the next select calls answer. */
   answer: (next: EngineAnswer) => void;
@@ -116,7 +116,7 @@ interface Rig {
   close: () => Promise<void>;
 }
 
-async function rig(mode: ChatMode, mutate: (scenario: Json) => void): Promise<Rig> {
+async function rig(mode: ListedMode, mutate: (scenario: Json) => void): Promise<Rig> {
   let next: EngineAnswer = SELECTED;
   const fake = fakeService(mode === 'work' ? 'work-permission' : 'chat-basic', {
     mutate,

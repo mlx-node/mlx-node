@@ -124,12 +124,12 @@ public final class Upload: Identifiable {
   public var isRunning: Bool { [.loading, .sending, .waiting].contains(state) }
   public var failure: String? { if case .failed(let message) = state { message } else { nil } }
 
-  /// What Chat says about the file.
-  public var chatProblem: String {
+  /// What Chat or Personal says about the file.
+  func problem(in place: String) -> String {
     switch reason {
-    case .kind: "Chat cannot read \(name), but Work can."
-    case .long: "\(name) is too long for Chat, but Work can open it."
-    case .large: "\(name) is too large for Chat, but Work can open it."
+    case .kind: "\(place) cannot read \(name), but Work can."
+    case .long: "\(name) is too long for \(place), but Work can open it."
+    case .large: "\(name) is too large for \(place), but Work can open it."
     }
   }
 

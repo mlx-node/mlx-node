@@ -202,6 +202,150 @@ export function licenseSources(): LicenseSources {
       },
       {
         group: 'adapted',
+        name: 'Arc Pro agent routines',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The routine list and form in Personal are adapted from the Arc Pro block agent-routines. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro agent memory',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The memory notes in Personal are adapted from the Arc Pro block agent-memory. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro undo toast',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The Undo message in Personal is adapted from the Arc Pro component undo-toast. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro catch up',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The brief card in Personal is adapted from the Arc Pro block catch-up. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro activity feed',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The activity list in Personal is adapted from the Arc Pro block activity-feed. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro agent status',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The status line in Personal is adapted from the Arc Pro component agent-status. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro starter prompts',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The first ideas in Personal are adapted from the Arc Pro component starter-prompts. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro onboarding survey',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The first questions in Personal are adapted from the Arc Pro block onboarding-survey. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro source cards',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The source cards in Personal are adapted from the Arc Pro component source-cards. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro agent plan',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The plan card in Personal is adapted from the Arc Pro component agent-plan. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro notification preferences',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The notification settings of Personal are adapted from the Arc Pro block notification-preferences. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
+        name: 'Arc Pro response feedback',
+        license: 'Arc Pro license',
+        licenseReviewed: true,
+        homepage: 'https://uiarc.dev',
+        terms: 'https://uiarc.dev/license',
+        note:
+          'The answers under a message in Personal are adapted from the Arc Pro component response-feedback. It is Arc Pro source, ' +
+          "not covered by Portato's MIT license, and may not be redistributed apart from this project.",
+        files: [],
+      },
+      {
+        group: 'adapted',
         name: 'thinking-orbs',
         version: '0.3.2',
         license: 'MIT',

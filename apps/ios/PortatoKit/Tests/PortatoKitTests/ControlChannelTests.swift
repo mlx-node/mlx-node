@@ -272,6 +272,18 @@ final class Dials<Link: Sendable>: Sendable {
     _ = try await link.message("unsubscribe")
   }
 
+  /// The computer drops a message whose call ends too early.
+  @Test(arguments: [("prompt", ControlChannel.agentLimit), ("jobs/preview", ControlChannel.lookLimit)])
+  func slowCallsOfPersonalHaveMoreTime(route: String, limit: Duration) async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    try await online(bench)
+    let call = bench.start("POST", "/api/personal/\(route)", [:])
+    _ = try await link.message("call")
+    try await eventually("the longer limit") { bench.clock.waits.contains(limit) }
+    call.cancel()
+  }
+
   @Test func backoff() async throws {
     let link = FakeLink()
     let bench = await Bench(Array(repeating: Self.fails(.unreachable), count: 6) + [.success(link)])

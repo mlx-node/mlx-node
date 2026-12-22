@@ -15,10 +15,21 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
   var tapped: PushNotice?
   /// What the person sees now.
   @ObservationIgnored var shown: Subject?
+  /// The app, once it has a window.
+  @ObservationIgnored var portato: () -> Portato? = { nil }
   @ObservationIgnored private let center = UNUserNotificationCenter.current()
   @ObservationIgnored private let keys = PushKeychain()
 
   // MARK: iOS
+
+  /// Before the first tap: takes the answers of iOS, and gives the messages of Personal their buttons.
+  func begin() {
+    center.delegate = self
+    let buttons = TellButton.allCases.map { UNNotificationAction(identifier: $0.rawValue, title: $0.name) }
+    center.setNotificationCategories([
+      UNNotificationCategory(identifier: PushNotice.Role.tell.rawValue, actions: buttons, intentIdentifiers: [])
+    ])
+  }
 
   func permission() async -> PushPermission {
     switch await center.notificationSettings().authorizationStatus {
@@ -35,6 +46,11 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
 
   func requestToken() { UIApplication.shared.registerForRemoteNotifications() }
 
+  /// The page on the screen has what the notification says. The page of Personal has all of its messages.
+  private func isShown(_ notice: PushNotice) -> Bool {
+    shown == Subject(host: notice.host, id: notice.isPersonal ? PushNotice.personal : notice.subject)
+  }
+
   // MARK: One notification
 
   private func notice(_ notification: UNNotification) -> PushNotice? {
@@ -50,16 +66,24 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
     if notice?.role == .clear { return [] }
     // In the app switcher and on the way out, nobody reads the page.
     guard UIApplication.shared.applicationState == .active else { return [.banner, .list, .sound] }
-    if let notice, shown == Subject(host: notice.host, id: notice.subject) { return [] }
+    if let notice, isShown(notice) { return [] }
     // Generic words still tell a request by its level.
     let isUrgent = notification.request.content.interruptionLevel == .timeSensitive
-    let isRequest = notice.map { $0.role == .request } ?? isUrgent
-    return isRequest ? [.banner, .list, .sound] : .list
+    // A reminder, a problem and a question of Personal are as urgent as a request.
+    let needsPerson = notice.map { $0.role == .request || $0.role == .tell && isUrgent } ?? isUrgent
+    return needsPerson ? [.banner, .list, .sound] : .list
   }
 
   func userNotificationCenter(
     _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
-  ) async { tapped = notice(response.notification) }
+  ) async {
+    let notice = notice(response.notification)
+    guard let button = TellButton(rawValue: response.actionIdentifier) else { return tapped = notice }
+    // Without the key the phone was not unlocked since its start, or it forgot the computer. A vault that opens
+    // before the first unlock finds nothing and starts again.
+    guard let notice, keys.all().contains(where: { $0.host == notice.host }) else { return }
+    await TellOutbox().press(button, on: notice, vault: portato()?.vault ?? HostVault())
+  }
 
   // MARK: The list
 
@@ -70,8 +94,9 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
     for wait in [0, 2] {
       try? await Task.sleep(for: .seconds(wait))
       await remove { notice, _ in
+        // The computer can take back a message of Personal without the id of its notification.
         notice?.host == gone.host && notice?.subject == gone.subject
-          && (notice?.role == .clear || notice?.id == gone.id)
+          && (notice?.role == .clear || notice?.id == gone.id || gone.isPersonal)
       }
     }
     return true
@@ -79,13 +104,16 @@ final class Notifications: NSObject, PushSystem, UNUserNotificationCenterDelegat
 
   /// Removes what is out of date for `hosts`, the paired computers, and for the open one.
   func clean(hosts: [String], session: HostSession?) async {
-    let (shown, state, stateAt) = (shown, session?.state, session?.stateAt ?? .distantPast)
+    let (state, stateAt) = (session?.state, session?.stateAt ?? .distantPast)
+    let (personal, personalAt) = (session?.personal.state, session?.personal.stateAt ?? .distantPast)
     await remove { notice, date in
       // No key opens it: its computer was forgotten or paired again.
       guard let notice, hosts.contains(notice.host), notice.role != .clear else { return true }
-      if shown == Subject(host: notice.host, id: notice.subject) { return true }
-      guard let state, notice.host == session?.id, date < stateAt else { return false }
-      return notice.isOver(in: state)
+      // A message counts as read only when its card was on the screen.
+      if notice.messageId == nil, isShown(notice) { return true }
+      guard notice.host == session?.id else { return false }
+      if notice.isPersonal { return personal.map { date < personalAt && notice.isOver(in: $0) } ?? false }
+      return state.map { date < stateAt && notice.isOver(in: $0) } ?? false
     }
   }
 
@@ -106,6 +134,7 @@ struct NotificationCare: ViewModifier {
     var hosts: [String]
     var shown: Notifications.Subject?
     var stateAt: Date?
+    var personalAt: Date?
     var isActive: Bool
   }
 
@@ -116,7 +145,7 @@ struct NotificationCare: ViewModifier {
       shown: session.flatMap { session in
         navigators.of(session).subject.map { Notifications.Subject(host: session.id, id: $0) }
       },
-      stateAt: session?.stateAt, isActive: phase == .active)
+      stateAt: session?.stateAt, personalAt: session?.personal.stateAt, isActive: phase == .active)
   }
 
   func body(content: Content) -> some View {

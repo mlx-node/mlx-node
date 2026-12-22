@@ -1,9 +1,9 @@
 /** The notice router: the "Where" table of docs/notifications.md, row by row, and what makes a notice go away. */
 
 import type { Notice, NoticeViewers } from '@mlx-node/dashboard';
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, it, vi } from 'vite-plus/test';
 
-import { IMAGES_SUBJECT as DASHBOARD_IMAGES_SUBJECT } from '../../dashboard/src/notices/types.js';
+import * as dashboard from '../../dashboard/src/notices/types.js';
 import {
   AWAY_IDLE_MS,
   createNoticeRouter,
@@ -11,16 +11,19 @@ import {
   IMAGES_SUBJECT,
   MIN_WORK_MS,
   type NoticeRouterDeps,
+  PERSONAL_SUBJECT,
   PHONE_AFTER_MS,
   POLL_MS,
   type SystemNotice,
+  TELL_PREFIX,
+  TELLS_HELD_SUBJECT,
 } from '../src/main/notices.js';
 import type { NotificationSettings } from '../src/main/settings.js';
 import type { OpenTarget } from '../src/main/window-policy.js';
 import type { PushTarget } from '../src/remote/push-types.js';
 
 const CONV = 'conv-1';
-const PHONE: PushTarget = { deviceId: 'phone', needsPerson: true, finished: true };
+const PHONE: PushTarget = { deviceId: 'phone', needsPerson: true, finished: true, tells: 'words' };
 
 interface Shown {
   notice: SystemNotice;
@@ -38,11 +41,14 @@ function harness(overrides: Partial<NoticeRouterDeps> = {}) {
     page: '/' as string | null,
     ownApp: true,
     running: true,
-    settings: { needs: true, finished: true, sound: 'needs' } as NotificationSettings,
+    settings: { needs: true, finished: true, tells: 'words', sound: 'needs' } as NotificationSettings,
     phones: [PHONE],
     shown: [] as Shown[],
     windows: 0,
     opened: [] as OpenTarget[],
+    answers: [] as string[],
+    /** Whether a Control Panel takes an answer; a test can hold it back. */
+    takes: () => Promise.resolve(true),
     sent: [] as string[],
     withdrawn: [] as string[],
     errors: [] as unknown[],
@@ -68,6 +74,10 @@ function harness(overrides: Partial<NoticeRouterDeps> = {}) {
       fake.windows += 1;
     },
     open: (target) => fake.opened.push(target),
+    answer: (messageId, answer) => {
+      fake.answers.push(`${answer} ${messageId}`);
+      return fake.takes();
+    },
     push: {
       targets: () => fake.phones,
       send: (deviceId, notice) => fake.sent.push(`${deviceId} ${notice.id}`),
@@ -113,6 +123,17 @@ function harness(overrides: Partial<NoticeRouterDeps> = {}) {
     router,
     request: (fields: Partial<Notice> = {}) => show(fields),
     end: (fields: Partial<Notice> = {}) => show({ kind: 'done', needsPerson: false, tookMs: 60_000, ...fields }),
+    /** A reminder of Personal. */
+    tell: (fields: Partial<Notice> = {}) =>
+      show({
+        subject: 'tell:m1',
+        kind: 'tell',
+        mode: null,
+        title: 'Reminder',
+        body: 'Call the dentist',
+        fixed: 'A reminder is due',
+        ...fields,
+      }),
     viewers: (viewers: Partial<NoticeViewers>) =>
       router.event({ op: 'viewers', viewers: { local: [], peer: [], ...viewers } }),
     withdraw: ({ subject, id }: Notice) => router.event({ op: 'withdraw', subject, id }),
@@ -379,7 +400,7 @@ describe('a subject on a paired device', () => {
 describe('a notice that is over', () => {
   it('takes a request back from this computer and from the phones that got it', () => {
     const h = harness();
-    h.fake.phones = [PHONE, { deviceId: 'quiet', needsPerson: false, finished: true }];
+    h.fake.phones = [PHONE, { deviceId: 'quiet', needsPerson: false, finished: true, tells: 'off' }];
     h.leave();
     const asked = h.request();
     h.withdraw(asked);
@@ -418,7 +439,7 @@ describe('a notice that is over', () => {
 
   it('gives its place to the next one of the subject, and a phone keeps the next one only', () => {
     const h = harness();
-    h.fake.phones = [PHONE, { deviceId: 'requests', needsPerson: true, finished: false }];
+    h.fake.phones = [PHONE, { deviceId: 'requests', needsPerson: true, finished: false, tells: 'off' }];
     h.leave();
     const asked = h.request();
     const done = h.end();
@@ -444,7 +465,7 @@ describe('a notice that is over', () => {
     ['the app quits', (h) => h.router.dispose()],
   ])('when %s: every notice goes, and the poll with it', (_name, over) => {
     const h = harness();
-    h.fake.phones = [PHONE, { deviceId: 'late', needsPerson: true, finished: true }];
+    h.fake.phones = [PHONE, { deviceId: 'late', needsPerson: true, finished: true, tells: 'off' }];
     h.leave();
     const asked = h.request();
     h.fake.touched = h.fake.now;
@@ -520,7 +541,7 @@ describe('the poll', () => {
 
   it.each<[string, PushTarget[]]>([
     ['there is no phone', []],
-    ['no phone wants it', [{ deviceId: 'phone', needsPerson: false, finished: true }]],
+    ['no phone wants it', [{ deviceId: 'phone', needsPerson: false, finished: true, tells: 'words' }]],
   ])('does not run when %s', (_name, phones) => {
     const h = harness();
     h.fake.phones = phones;
@@ -544,11 +565,11 @@ describe('switches', () => {
   it('of this computer hold back what they name, and change nothing for a phone', () => {
     const h = harness();
     h.leave();
-    h.fake.settings = { needs: false, finished: true, sound: 'needs' };
+    h.fake.settings = { needs: false, finished: true, tells: 'off', sound: 'needs' };
     h.request({ subject: 'a' });
     const done = h.end({ subject: 'b' });
     expect(h.up()).toEqual([done.id]);
-    h.fake.settings = { needs: true, finished: false, sound: 'needs' };
+    h.fake.settings = { needs: true, finished: false, tells: 'off', sound: 'needs' };
     const asked = h.request({ subject: 'c' });
     h.end({ subject: 'd', kind: 'failed' });
     expect(h.up()).toEqual([done.id, asked.id]);
@@ -569,8 +590,8 @@ describe('switches', () => {
   it('of two phones are their own', () => {
     const h = harness();
     h.fake.phones = [
-      { deviceId: 'requests', needsPerson: true, finished: false },
-      { deviceId: 'ends', needsPerson: false, finished: true },
+      { deviceId: 'requests', needsPerson: true, finished: false, tells: 'off' },
+      { deviceId: 'ends', needsPerson: false, finished: true, tells: 'off' },
     ];
     h.leave();
     const asked = h.request({ subject: 'a' });
@@ -584,7 +605,7 @@ describe('switches', () => {
     ['off', true, true],
   ])('sound %s: a request is silent %s, an end is silent %s', (sound, request, end) => {
     const h = harness();
-    h.fake.settings = { needs: true, finished: true, sound };
+    h.fake.settings = { needs: true, finished: true, tells: 'words', sound };
     h.request({ subject: 'a' });
     h.end({ subject: 'b' });
     expect(h.fake.shown.map((shown) => shown.notice.silent)).toEqual([request, end]);
@@ -603,6 +624,12 @@ describe('a click', () => {
     [{ mode: 'chat' }, { kind: 'conversation', id: CONV, mode: 'chat' }],
     [{ subject: 'images', mode: null }, { kind: 'images' }],
     [{ subject: 'download:7', mode: null }, { kind: 'models' }],
+    [{ subject: 'personal', mode: null }, { kind: 'personal' }],
+    [{ subject: 'tell:held', mode: null }, { kind: 'personal' }],
+    [
+      { subject: 'tell:m1', mode: null },
+      { kind: 'personal', message: 'm1' },
+    ],
   ])('on %o opens its subject and takes the notification away', (fields, target) => {
     const h = harness();
     h.request(fields);
@@ -648,6 +675,216 @@ it('reports a failure of the system or of the sender, and goes on', () => {
   expect(focus.fake.errors).toHaveLength(2);
 });
 
-it('keeps the subject of the Images page equal to the dashboard', () => {
-  expect(IMAGES_SUBJECT).toBe(DASHBOARD_IMAGES_SUBJECT);
+it('keeps the subjects equal to the dashboard', () => {
+  expect(IMAGES_SUBJECT).toBe(dashboard.IMAGES_SUBJECT);
+  expect(PERSONAL_SUBJECT).toBe(dashboard.PERSONAL_SUBJECT);
+  expect(TELL_PREFIX).toBe(dashboard.TELL_PREFIX);
+  expect(TELLS_HELD_SUBJECT).toBe(dashboard.TELLS_HELD_SUBJECT);
+});
+
+describe('a message of Personal', () => {
+  const REPORT: Partial<Notice> = { needsPerson: false, title: 'Router prices', fixed: 'Something for you' };
+  const last = (h: ReturnType<typeof harness>): SystemNotice => {
+    const shown = h.fake.shown.at(-1);
+    if (shown === undefined) throw new Error('nothing was shown');
+    return shown.notice;
+  };
+  const press = (h: ReturnType<typeof harness>, label: string): void => {
+    const button = last(h).buttons.find((candidate) => candidate.label === label);
+    if (button === undefined) throw new Error(`no button ${label}`);
+    button.onPress();
+  };
+
+  it('is told with the switches for work off, and not with its own off', () => {
+    const h = harness();
+    h.fake.settings = { needs: false, finished: false, tells: 'words', sound: 'needs' };
+    const reminder = h.tell();
+    const report = h.tell({ ...REPORT, subject: 'tell:m2' });
+    expect(h.up()).toEqual([reminder.id, report.id]);
+    h.fake.settings = { needs: true, finished: true, tells: 'off', sound: 'needs' };
+    h.tell({ subject: 'tell:m3' });
+    h.tell({ ...REPORT, subject: 'tell:held' });
+    expect(h.fake.shown).toHaveLength(2);
+  });
+
+  it('keeps the words and the name of a job off this screen when the setting says so', () => {
+    const h = harness();
+    h.fake.settings = { ...h.fake.settings, tells: 'fixed' };
+    h.tell();
+    expect(last(h)).toMatchObject({ title: 'Personal', body: 'A reminder is due' });
+    expect(JSON.stringify(last(h))).not.toContain('dentist');
+    h.fake.settings = { ...h.fake.settings, tells: 'words' };
+    h.tell({ subject: 'tell:m2' });
+    expect(last(h)).toMatchObject({ title: 'Reminder', body: 'Call the dentist' });
+  });
+
+  it('makes a sound and stays on the screen only when it needs the person', () => {
+    const h = harness();
+    h.tell();
+    h.tell({ ...REPORT, subject: 'tell:m2' });
+    expect(h.fake.shown.map(({ notice: { silent, sticky } }) => [silent, sticky])).toEqual([
+      [false, true],
+      [true, false],
+    ]);
+  });
+
+  it('has Done and Later, and the messages of a night have no button', () => {
+    const h = harness();
+    h.tell();
+    expect(last(h).buttons.map(({ label }) => label)).toEqual(['Done', 'Later']);
+    h.tell({ ...REPORT, subject: 'tell:held' });
+    expect(last(h).buttons).toEqual([]);
+    h.request();
+    expect(last(h).buttons).toEqual([]);
+  });
+
+  it('hands a press on, and counts a second one no more once the message is over', async () => {
+    const h = harness();
+    const told = h.tell();
+    press(h, 'Later');
+    expect(h.fake.answers).toEqual(['later m1']);
+    expect(h.up()).toEqual([]);
+    await Promise.resolve();
+    h.withdraw(told);
+    press(h, 'Done');
+    expect(h.fake.answers).toHaveLength(1);
+  });
+
+  it.each<[string, () => Promise<boolean>]>([
+    ['nobody took', () => Promise.resolve(false)],
+    ['failed', () => Promise.reject(new Error('gone'))],
+  ])('comes back after a press that %s', async (_name, takes) => {
+    const h = harness();
+    const told = h.tell();
+    h.fake.takes = takes;
+    press(h, 'Done');
+    expect(h.up()).toEqual([]);
+    await vi.waitFor(() => expect(h.up()).toEqual([told.id]));
+    expect(h.fake.shown).toHaveLength(2);
+  });
+
+  it('does not come back when it ended, or the person came to its page, while a press waited', async () => {
+    const h = harness();
+    const told = h.tell();
+    h.fake.takes = () => {
+      h.withdraw(told);
+      return Promise.resolve(false);
+    };
+    press(h, 'Done');
+    await new Promise(setImmediate);
+    expect(h.fake.shown).toHaveLength(1);
+
+    h.tell({ subject: 'tell:m2' });
+    h.fake.takes = () => {
+      h.fake.page = '/personal';
+      h.focus(true);
+      return Promise.resolve(false);
+    };
+    press(h, 'Done');
+    await new Promise(setImmediate);
+    expect(h.fake.shown).toHaveLength(2);
+  });
+
+  it('is not shown while the person looks at the page of Personal, and is while they are on another one', () => {
+    const h = harness();
+    h.fake.page = '/personal';
+    h.focus(true);
+    h.tell();
+    h.tell({ ...REPORT, subject: 'tell:m2' });
+    expect(h.fake.shown).toEqual([]);
+    h.fake.page = '/personal/memory';
+    h.router.windowChanged();
+    const next = h.tell({ subject: 'tell:m3' });
+    expect(h.up()).toEqual([next.id]);
+  });
+
+  it('is told nowhere else while a phone has Personal open, and once it is closed the phone gets what still waits', () => {
+    const h = harness();
+    h.viewers({ peer: ['personal'] });
+    h.leave();
+    const told = h.tell();
+    expect(h.fake.shown).toEqual([]);
+    expect(h.fake.sent).toEqual([]);
+    h.viewers({});
+    expect(h.fake.sent).toEqual([`phone ${told.id}`]);
+  });
+
+  it('goes only to the phones that asked for it, whatever their other switches say', () => {
+    const h = harness();
+    h.fake.phones = [
+      { deviceId: 'old', needsPerson: true, finished: true, tells: 'off' },
+      { deviceId: 'words', needsPerson: false, finished: false, tells: 'words' },
+      { deviceId: 'fixed', needsPerson: false, finished: false, tells: 'fixed' },
+    ];
+    h.leave();
+    const reminder = h.tell();
+    const report = h.tell({ ...REPORT, subject: 'tell:m2' });
+    expect(h.fake.sent).toEqual([
+      `words ${reminder.id}`,
+      `fixed ${reminder.id}`,
+      `words ${report.id}`,
+      `fixed ${report.id}`,
+    ]);
+  });
+
+  it('is taken back from this screen and from each phone that got it, a report too', () => {
+    const h = harness();
+    h.leave();
+    const report = h.tell(REPORT);
+    expect(h.fake.sent).toEqual([`phone ${report.id}`]);
+    h.withdraw(report);
+    expect(h.up()).toEqual([]);
+    expect(h.fake.withdrawn).toEqual([`phone ${report.id}`]);
+  });
+
+  it('is taken back from a phone after the person looked at it here first', () => {
+    const h = harness();
+    h.leave();
+    const report = h.tell(REPORT);
+    h.fake.touched = h.fake.now;
+    h.router.unlocked();
+    h.fake.page = '/personal';
+    h.focus(true);
+    expect(h.fake.withdrawn).toEqual([]);
+    h.withdraw(report);
+    expect(h.fake.withdrawn).toEqual([`phone ${report.id}`]);
+  });
+
+  it('outlives the Control Panel that told it, and ends when the next one says that it is over', () => {
+    const h = harness();
+    h.leave();
+    const told = h.tell();
+    const asked = h.request();
+    h.router.childGone();
+    expect(h.up()).toEqual([told.id]);
+    expect(h.fake.withdrawn).toEqual([`phone ${asked.id}`]);
+    h.withdraw({ ...told, id: 'of-another-process' });
+    expect(h.up()).toEqual([]);
+    expect(h.fake.withdrawn).toEqual([`phone ${asked.id}`, `phone ${told.id}`]);
+  });
+
+  it('stays on the phones when the app quits, and leaves this screen, where nobody hears a click', () => {
+    const h = harness();
+    h.leave();
+    h.tell();
+    h.router.dispose();
+    expect(h.up()).toEqual([]);
+    expect(h.fake.withdrawn).toEqual([]);
+    press(h, 'Done');
+    expect(h.fake.answers).toEqual([]);
+  });
+});
+
+describe('a turn of the thread of Personal', () => {
+  it('is told like the end of any work, and not on its open page', () => {
+    const h = harness();
+    const done = h.end({ subject: 'personal', mode: null, title: 'Personal' });
+    expect(h.up()).toEqual([done.id]);
+    expect(h.fake.shown[0].notice.buttons).toEqual([]);
+    h.fake.page = '/personal';
+    h.focus(true);
+    expect(h.up()).toEqual([]);
+    h.end({ subject: 'personal', mode: null, title: 'Personal' });
+    expect(h.fake.shown).toHaveLength(1);
+  });
 });

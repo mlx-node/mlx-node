@@ -1,0 +1,86 @@
+import { CloudOff } from 'lucide-react';
+import type { ReactElement, ReactNode } from 'react';
+
+import { NoticeLine } from '../../components/arc-x/notice-line/notice-line';
+import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
+import { Button } from '../../components/arc/button/button';
+import { EmptyState } from '../../components/arc/empty-state/empty-state';
+import { PERSONAL } from '../../lib/personal/personal-strings';
+import { problemWords } from '../../lib/personal/problem-words';
+import type { Live } from '../../lib/personal/resource';
+import styles from './live-list.module.css';
+
+export interface LiveListProps<T> {
+  live: Live<T>;
+  isEmpty: (data: T) => boolean;
+  empty: { title: string; description: string; icon?: ReactNode; action?: ReactNode };
+  /** What stands there while nothing is loaded. Default: four rows. */
+  placeholder?: ReactNode;
+  children: (data: T) => ReactNode;
+}
+
+function Again({ live }: { live: Live<unknown> }): ReactElement {
+  return (
+    <Button size="sm" variant="secondary" loading={live.isRefreshing} onClick={live.reload}>
+      {PERSONAL.load.again}
+    </Button>
+  );
+}
+
+const ROWS = (
+  <div className={styles.rows}>
+    <Placeholder height="3rem" radius="control" />
+    <Placeholder height="3rem" radius="control" />
+    <Placeholder height="3rem" radius="control" />
+    <Placeholder height="3rem" radius="control" />
+  </div>
+);
+
+/** A list in each of its states: loading, failed, empty, and shown, with a line above old rows that did not load again. */
+export function LiveList<T>({ live, isEmpty, empty, placeholder = ROWS, children }: LiveListProps<T>): ReactElement {
+  const { data, error } = live;
+  if (data === null) {
+    if (error !== null) {
+      return (
+        <EmptyState
+          icon={<CloudOff size={20} strokeWidth={1.75} />}
+          title={PERSONAL.load.title}
+          description={problemWords(error)}
+          action={<Again live={live} />}
+        />
+      );
+    }
+    return (
+      <div aria-busy="true">
+        <span className="sr-only">{PERSONAL.loading}</span>
+        {placeholder}
+      </div>
+    );
+  }
+  return (
+    <div className={styles.root}>
+      {error === null ? null : (
+        <NoticeLine tone="warning" text={problemWords(error)} action={<Again live={live} />} wrap />
+      )}
+      {isEmpty(data) ? <EmptyState {...empty} /> : children(data)}
+    </div>
+  );
+}
+
+/** Loads the next page of a list, while there is one. */
+export function ShowMore({
+  live,
+  label = PERSONAL.more,
+}: {
+  live: Live<{ hasMore: boolean }>;
+  label?: string;
+}): ReactNode {
+  if (live.data?.hasMore !== true) return null;
+  return (
+    <div className={styles.more}>
+      <Button size="sm" variant="secondary" loading={live.isLoadingMore} onClick={live.loadMore}>
+        {live.isLoadingMore ? PERSONAL.loadingMore : label}
+      </Button>
+    </div>
+  );
+}

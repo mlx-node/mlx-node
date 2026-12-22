@@ -1,0 +1,233 @@
+/** What the agent host of Personal gets: the tools with their keys, the prompts, and the check of each web call. */
+
+import { readHead } from '../../chat/personal/result-text.js';
+import { PersonalBroker } from '../broker.js';
+import { privateForWeb, privateRefusal } from '../evidence.js';
+import { nowBlock } from '../now-block.js';
+import type { KeyKind, PersonalAgentSource, PersonalStore, PersonalTools, ThreadPrompt } from '../ports.js';
+import { threadSystem } from '../prompts.js';
+import { type PersonalSkill, readPersonalSkills, skillLines } from '../skills.js';
+import { PersonalToolbox } from '../tools.js';
+import type { ComingItem, NoteChange, PersonalNote } from '../types.js';
+import type { PersonalCore } from './core.js';
+import type { EngineDesk } from './engine.js';
+import type { JobDesk } from './jobs.js';
+import { subjectOf } from './subject.js';
+import type { ThreadDesk } from './thread.js';
+
+const TOLD_ROWS = 50;
+const CHANGES_MAX = 200;
+const NOT_NOW = 'The web is not there for this chat now. Answer without it.';
+
+/** A call with one of these made or changed something, so the answer did not only promise. */
+const RECORDS: ReadonlySet<string> = new Set([
+  'saved',
+  'known',
+  'forgotten',
+  'reminder',
+  'task',
+  'draft',
+  'changed',
+  'job-set',
+]);
+
+export interface AgentParts {
+  engine: EngineDesk;
+  thread: ThreadDesk;
+  jobs: JobDesk;
+  next(): ComingItem | null;
+  /** The switches as the tools use them. */
+  settings: Pick<ConstructorParameters<typeof PersonalToolbox>[0], 'setSettings' | 'pause' | 'resume'>;
+}
+
+export class AgentSide implements PersonalAgentSource {
+  private readonly broker: PersonalBroker;
+  private readonly skills: readonly PersonalSkill[];
+
+  constructor(
+    private readonly core: PersonalCore,
+    private readonly parts: AgentParts,
+  ) {
+    this.skills = this.readSkills();
+    this.broker = new PersonalBroker({ dir: core.deps.dir, tools: this.tools() });
+  }
+
+  /** Without its skills the agent still remembers and reminds. */
+  private readSkills(): PersonalSkill[] {
+    try {
+      return readPersonalSkills(this.core.deps.skillsDir);
+    } catch {
+      this.core.deps.onFault?.('skills');
+      return [];
+    }
+  }
+
+  // ---- The tools -------------------------------------------------------------------------------------------------
+
+  private tools(): PersonalTools {
+    const { core, parts } = this;
+    const run = this.toolbox(() => core.store());
+    const thread = this.toolbox(() => this.readingStore(core.store()));
+    return {
+      call: async (call, signal) => {
+        if (call.kind !== 'thread') return run.call(call, signal);
+        const answer = await thread.call(call, signal);
+        if (RECORDS.has(readHead(answer)?.kind ?? '')) parts.thread.madeRecord();
+        return answer;
+      },
+    };
+  }
+
+  private toolbox(store: () => PersonalStore): PersonalToolbox {
+    const { core, skills } = this;
+    const { engine, thread, jobs, settings } = this.parts;
+    return new PersonalToolbox({
+      ...settings,
+      get store() {
+        return store();
+      },
+      skills,
+      isOn: () => this.serves(),
+      settings: () => core.settings(),
+      webOn: () => core.deps.webRules() !== null,
+      turn: (sessionId) => {
+        const typed = thread.typed(sessionId);
+        return typed === null ? null : { typed, addresses: core.deps.thread.addresses(sessionId) };
+      },
+      reads: (runId) => engine.readsOf(runId),
+      runs: { jobData: (runId, part) => core.room?.runner.jobData(runId, part) ?? null },
+      preview: (input) => jobs.preview(input, 'agent'),
+      startRun: (jobId) => core.live().runner.runNow(jobId),
+      setJobState: (jobId, state, until) => void jobs.changeState(jobId, state, until),
+      now: () => core.now(),
+      homeDir: core.deps.homeDir,
+      onFault: (tool) => core.deps.onFault?.(tool),
+    });
+  }
+
+  /** The store of the thread's tools: a note that a search found is one that this session knows from now on. */
+  private readingStore(store: PersonalStore): PersonalStore {
+    return Object.create(store, {
+      usedNotes: {
+        value: (ids: readonly string[], at: number): void => {
+          this.parts.thread.gotNotes(ids);
+          store.usedNotes(ids, at);
+        },
+      },
+    }) as PersonalStore;
+  }
+
+  // ---- The keys --------------------------------------------------------------------------------------------------
+
+  serves(): boolean {
+    const { isAtWork, room, saved } = this.core;
+    return isAtWork && room !== null && saved.on;
+  }
+
+  get endpoint(): string {
+    return this.broker.endpoint;
+  }
+
+  issueKey(kind: KeyKind, runId: string | null = null): string | null {
+    return this.serves() ? this.broker.issue(kind, runId) : null;
+  }
+
+  bindKey(key: string, sessionId: string): void {
+    this.broker.bind(key, sessionId);
+  }
+
+  revokeKey(key: string | null): void {
+    this.broker.revoke(key);
+  }
+
+  revokeAll(): void {
+    this.broker.revokeAll();
+  }
+
+  /** The socket is made in the folder of Personal, so only while Personal works. */
+  async fresh(): Promise<void> {
+    if (this.serves()) await this.core.attemptWait('broker', () => this.broker.listen());
+  }
+
+  secretNeedles(): string[] {
+    return this.broker.liveKeys();
+  }
+
+  close(): Promise<void> {
+    return this.broker.close();
+  }
+
+  // ---- The words -------------------------------------------------------------------------------------------------
+
+  threadSystem({ web }: { web: string | null }): string {
+    return threadSystem({ agentName: this.core.saved.settings.agentName, skills: skillLines(this.skills), web });
+  }
+
+  note({
+    sessionId,
+    first,
+    prompt,
+  }: {
+    sessionId: string;
+    first: boolean;
+    prompt: ThreadPrompt;
+  }): { text: string; addresses: string[] } | null {
+    const { core, parts } = this;
+    const session = this.serves() ? core.store().session(sessionId) : null;
+    if (session === null) return null;
+    const store = core.store();
+    const isOn = store.jobs({ kinds: ['monitor', 'routine'], states: ['on'] });
+    const monitors = isOn.filter((job) => job.kind === 'monitor').length;
+    const noteChanges = core.notesStay()
+      ? null
+      : { changes: store.noteChanges({ limit: CHANGES_MAX, since: session.startedAt }), notes: store.notes() };
+    const block = nowBlock({
+      ...core.clock(),
+      web: core.deps.webRules() !== null,
+      paused: core.isPaused() ? { until: core.saved.pausedUntil } : null,
+      next: parts.next(),
+      monitors,
+      routines: isOn.length - monitors,
+      pasted: prompt.pasted,
+      noteChanges,
+      about: subjectOf(store, prompt.about),
+      told: store.messages({ limit: TOLD_ROWS, since: this.lastTyped(store) }),
+      setNothing: parts.thread.notSet !== null,
+      first: first ? { user: parts.thread.aboutUser(), earlier: parts.thread.earlierOf(session) } : null,
+    });
+    if (noteChanges !== null) parts.thread.gotNotes([...block.noteIds, ...shownNotes(noteChanges)]);
+    return { text: block.text, addresses: block.addresses };
+  }
+
+  /** When the user wrote last, in this session or one before it. */
+  private lastTyped(store: PersonalStore): number {
+    const rows = store.said({ limit: 40, last: true, hidden: true });
+    return rows.findLast((row) => row.who === 'user')?.at ?? 0;
+  }
+
+  refuseWeb({
+    sessionId,
+    tool,
+    value,
+  }: {
+    sessionId: string;
+    tool: 'web_search' | 'web_fetch';
+    value: string;
+  }): string | null {
+    const typed = this.serves() ? this.parts.thread.typed(sessionId) : null;
+    if (typed === null) return NOT_NOW;
+    const why = privateForWeb({
+      text: value,
+      typed,
+      notes: this.core.store().notes(),
+      ...(tool === 'web_fetch' ? { known: this.core.deps.thread.addresses(sessionId) } : {}),
+    });
+    return why === null ? null : privateRefusal(why);
+  }
+}
+
+/** The notes that the block names with their words. What the agent saved itself comes from this very chat. */
+function shownNotes({ changes, notes }: { changes: readonly NoteChange[]; notes: readonly PersonalNote[] }): string[] {
+  const live = new Set(notes.map((note) => note.id));
+  return changes.filter(({ by, noteId }) => by !== 'agent' && live.has(noteId)).map(({ noteId }) => noteId);
+}

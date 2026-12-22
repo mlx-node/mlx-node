@@ -261,7 +261,11 @@ export {
   type NoticeEvent,
   type NoticeKind,
   type NoticeViewers,
+  PERSONAL_SUBJECT,
+  TELL_PREFIX,
+  TELLS_HELD_SUBJECT,
 } from './notices/types.js';
+export type { PersonalCommand, PersonalControl, PersonalMainPort, Presence } from './personal/ports.js';
 export { listRemoteDirectory } from './remote/fs.js';
 export { createRemoteScopedRuntime, type PeerRuntime } from './remote/scope.js';
 export {

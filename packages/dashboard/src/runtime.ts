@@ -92,6 +92,7 @@ import {
   metricsTraceDir,
   systemOneHistoryPath,
 } from './paths.js';
+import type { PersonalMainPort } from './personal/ports.js';
 import { createRemoteFeed } from './remote/feed.js';
 import type { ManagedHostInfo, RemoteState } from './remote/types.js';
 import type { ChatScope } from './rpc/protocol.js';
@@ -331,6 +332,8 @@ export interface DashboardRuntimeOptions {
   engineControl?: (action: EngineAction) => void;
   /** What the person should know while they look elsewhere, for MAIN's notifications (docs/notifications.md). */
   noticeControl?: (event: NoticeEvent) => void;
+  /** MAIN's side of Personal: the menu bar, the buttons of a notification, sleep and power. */
+  personal?: PersonalMainPort;
   /** The window's app update actions, for MAIN. Without it `POST /api/app/update` answers 503. */
   appUpdateControl?: (action: AppUpdateAction) => void;
   /**

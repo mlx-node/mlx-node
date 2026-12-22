@@ -1,0 +1,258 @@
+/* Adapted from the Arc Pro component notification-preferences (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
+   One card of rows: the words on the left, the control on the right, and what belongs to a row under both. */
+.root {
+  container-type: inline-size;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-body);
+  line-height: var(--leading-body);
+}
+
+.root p {
+  margin: 0;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+}
+
+.row + .row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.text {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-0-5);
+}
+
+.titleLine {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.title {
+  min-width: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.note {
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.control {
+  display: flex;
+  min-height: var(--control-height-sm);
+  align-items: center;
+}
+
+.limit {
+  width: 7.5rem;
+}
+
+/* Rises beside the row that was saved, holds, then fades. */
+.tick {
+  display: grid;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--success);
+  color: var(--surface);
+  animation: saved-tick var(--duration-ping) var(--ease-enter) both;
+}
+
+@keyframes saved-tick {
+  0% {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+
+  14%,
+  72% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  100% {
+    opacity: 0;
+  }
+}
+
+.unfold {
+  min-width: 0;
+  grid-column: 1 / -1;
+}
+
+.unfold[data-moving] {
+  overflow: clip;
+}
+
+.times {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  color: var(--text-secondary);
+}
+
+/* A word and its field wrap as one. */
+.pair {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.time.time {
+  width: 7.5rem;
+  gap: 0;
+}
+
+/* The word beside the field says the same as its own label. */
+.time.time > span:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The sample notification. */
+.preview {
+  display: grid;
+  min-width: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-panel);
+  background: color-mix(in oklab, var(--surface-muted) 60%, var(--surface));
+  gap: var(--space-2);
+  grid-column: 1 / -1;
+}
+
+.root .preview {
+  margin: var(--space-3) 0 0;
+}
+
+.previewLabel {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.push {
+  display: flex;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 24rem;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+}
+
+.mark {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  place-items: center;
+}
+
+.pushCopy {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.pushTop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.now {
+  flex: none;
+}
+
+.pushTitle {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pushBody {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.error {
+  display: inline-flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.error svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@container (max-width: 420px) {
+  .row {
+    padding-inline: var(--space-4);
+  }
+
+  .failed {
+    padding-inline: var(--space-4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tick {
+    animation: none;
+  }
+}

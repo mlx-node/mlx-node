@@ -105,6 +105,13 @@
  * child and only with exactly that shape; any other `mlx-notice` message is reported and dropped. A child that exits
  * leaves no notice behind: {@link BrokerDeps.noticesGone}.
  *
+ * ## Personal
+ *
+ * The panel's `{type: 'mlx-personal', control}` goes to {@link BrokerDeps.personal}, only from the live child and only
+ * with exactly that shape; anything else is reported and dropped. MAIN posts `mlx-personal-command` for a press in the
+ * menu bar or on a notification, and `mlx-power` on each change, on a slow beat and right after each fork. Personal works
+ * without a window, so {@link ControlPanelBroker.start} forks the child with no renderer to serve.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
@@ -113,7 +120,16 @@
 
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 
-import type { AgentTabAnswer, AgentTabEvent, AgentTabRequest, NoticeEvent, RemoteTokenLink } from '@mlx-node/dashboard';
+import type {
+  AgentTabAnswer,
+  AgentTabEvent,
+  AgentTabRequest,
+  NoticeEvent,
+  PersonalCommand,
+  PersonalControl,
+  Presence,
+  RemoteTokenLink,
+} from '@mlx-node/dashboard';
 
 import { readBrowserAbortMessage, readBrowserCallMessage } from '../control-panel/browser-messages.js';
 import {
@@ -142,6 +158,7 @@ import {
   type SlowCall,
 } from '../control-panel/liveness.js';
 import { readNoticeMessage } from '../control-panel/notice-messages.js';
+import { readPersonalMessage } from '../control-panel/personal-messages.js';
 import { CONTROL_PANEL_BROKER_KILL_GRACE_MS } from '../control-panel/shutdown-timings.js';
 import { EXIT_STARTUP_FAILED } from '../inference/exit-codes.js';
 import type { PeekReply, PeekRequest } from '../onepassword/peek-protocol.js';
@@ -256,6 +273,10 @@ export interface ControlPanelChild {
   sendPeekReply?(id: string, reply: unknown): void;
   /** Post `{type: 'mlx-peek-saves', saves}` on the parent port. Throws if the channel is gone. */
   sendPeekSaves?(saves: unknown[]): void;
+  /** Post `{type: 'mlx-power', presence}` on the parent port. Throws if the channel is gone. */
+  sendPresence?(presence: Presence): void;
+  /** Post `{type: 'mlx-personal-command', command}` on the parent port. Throws if the channel is gone. */
+  sendPersonalCommand?(command: PersonalCommand): void;
   /** The OS pid once the process started, else null. */
   pid(): number | null;
 }
@@ -287,7 +308,9 @@ export type BrokerEvent =
   /** An `mlx-peek` message whose shape or request is not known. Nothing reached the Peek sign-in coordinator. */
   | { type: 'peek-message-ignored' }
   /** An `mlx-notice` message of another shape, or with no router to take it. No one is told. */
-  | { type: 'notice-message-ignored' };
+  | { type: 'notice-message-ignored' }
+  /** An `mlx-personal` message of another shape, or with nobody to take it. Nothing changed. */
+  | { type: 'personal-message-ignored' };
 
 /** MAIN's agent tabs, as the broker hands them the Control Panel's ops. */
 export interface BrokerAgentTabs {
@@ -345,6 +368,12 @@ export interface BrokerDeps<Target> {
   notice?: (event: NoticeEvent) => void;
   /** The Control Panel exited: its notices and its viewers are gone. Never throws. */
   noticesGone?: () => void;
+  /** What Personal says of itself (`personal.ts`). Never throws. Absent: every `mlx-personal` message is dropped. */
+  personal?: (control: PersonalControl) => void;
+  /** The Control Panel exited: what it said of Personal no longer holds. Never throws. */
+  personalGone?: () => void;
+  /** Sleep, lock, idle time and battery as they are now, for a new child. Never throws. */
+  presence?: () => Presence;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -362,6 +391,12 @@ export interface ControlPanelBroker<Target> {
    * an unhandled rejection in MAIN.
    */
   attach(target: Target): void;
+  /** Spawns CONTROL PANEL if it is not up, with no renderer. Never throws. */
+  start(): void;
+  /** Post the computer's state to the live child; dropped when none is up. Never throws. */
+  sendPresence(presence: Presence): void;
+  /** Post a press to the live child. False when none is up to take it. Never throws. */
+  sendPersonalCommand(command: PersonalCommand): boolean;
   /** How many channels have been minted. 1 after the first successful attach. */
   generation(): number;
   /** Whether a CONTROL PANEL child is currently up. */
@@ -543,6 +578,15 @@ export function createControlPanelBroker<Target>(
       for (const event of deps.agentTabs?.snapshot() ?? []) target.sendBrowserEvent?.(event);
     } catch {
       // The tabs' own failure, or a channel that is gone (an exit is on its way); the fork goes on.
+    }
+  }
+
+  function pushPresence(target: ControlPanelChild, presence: Presence | undefined): void {
+    if (presence === undefined) return;
+    try {
+      target.sendPresence?.(presence);
+    } catch {
+      // A channel that is gone means an exit is on its way; the next child gets it after its fork.
     }
   }
 
@@ -801,6 +845,12 @@ export function createControlPanelBroker<Target>(
       else deps.notice(notice.event);
       return;
     }
+    const personal = readPersonalMessage(value);
+    if (personal !== null) {
+      if (personal === 'invalid' || deps.personal === undefined) deps.report({ type: 'personal-message-ignored' });
+      else deps.personal(personal);
+      return;
+    }
     const remotePortReady = readRemotePortReadyMessage(value);
     if (remotePortReady !== null) {
       if (remotePortReady === 'invalid') {
@@ -1026,6 +1076,7 @@ export function createControlPanelBroker<Target>(
     pushRemoteState(child);
     pushBrowserGens(child);
     sendLateSaves(child);
+    pushPresence(child, deps.presence?.());
     return child;
   }
 
@@ -1040,6 +1091,7 @@ export function createControlPanelBroker<Target>(
       // The tabs' own failure; the restart below must still run.
     }
     deps.noticesGone?.();
+    deps.personalGone?.();
     const exitedWatch = watch !== null && watch.child === exited ? watch : null;
     if (exitedWatch !== null) {
       watch = null;
@@ -1403,6 +1455,24 @@ export function createControlPanelBroker<Target>(
 
   return {
     attach,
+    start(): void {
+      ensureChild();
+    },
+    sendPresence(presence: Presence): void {
+      if (child !== null && !disposed) pushPresence(child, presence);
+    },
+    sendPersonalCommand(command: PersonalCommand): boolean {
+      if (child?.sendPersonalCommand === undefined || disposed) return false;
+      // One that is on its way out would drop it.
+      if (watch === null || watch.intent !== null || closing(watch)) return false;
+      try {
+        child.sendPersonalCommand(command);
+        return true;
+      } catch {
+        // A channel that is gone means an exit is on its way.
+        return false;
+      }
+    },
     generation: () => generation,
     running: () => child !== null,
     openTurns: () => watch?.open ?? 0,

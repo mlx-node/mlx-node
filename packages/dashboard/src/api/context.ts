@@ -34,6 +34,7 @@ import type { LiveWatcher } from '../live.js';
 import type { PasswordBookService } from '../onepassword/book-service.js';
 import type { PeekService } from '../onepassword/peek-service.js';
 import type { OnePasswordService } from '../onepassword/service.js';
+import type { PersonalApi } from '../personal/ports.js';
 import type { RemoteFeed } from '../remote/feed.js';
 import type { SystemOneService } from '../systemone.js';
 import type { WhatsNewStore } from '../whats-new.js';
@@ -118,6 +119,8 @@ export interface MainApiContext extends ApiPaths {
   providers?: ProvidersService;
   /** Gmail: the sign-in, the switches, Send. */
   gmail?: GmailService;
+  /** Personal: the thread, its messages, jobs and notes. Absent: its routes answer 404. */
+  personal?: PersonalApi;
   /** System One (Clairic + CLEF) async job runner and history. */
   systemone?: SystemOneService;
   /** The Images page: the saved pictures and the line of runs. */

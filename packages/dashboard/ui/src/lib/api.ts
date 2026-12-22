@@ -166,6 +166,8 @@ export interface MutateOptions {
   timeoutMs?: number;
   /** Cancels this call via RPC cancellation when aborted. */
   signal?: AbortSignal;
+  /** The call changes nothing that a page shows: cached GET bodies and shared GETs stay. */
+  keepsCache?: boolean;
 }
 
 /**
@@ -209,9 +211,12 @@ export async function mutate<T>(
   body?: unknown,
   options: MutateOptions = {},
 ): Promise<T> {
+  const call = (): Promise<T> =>
+    callApi<T>(method, path, body, { timeoutMs: options.timeoutMs, signal: options.signal });
+  if (options.keepsCache === true) return call();
   endSharedGets();
   try {
-    return await callApi<T>(method, path, body, { timeoutMs: options.timeoutMs, signal: options.signal });
+    return await call();
   } finally {
     clearCache();
   }

@@ -18,6 +18,8 @@ struct TranscriptRow: Identifiable, Equatable {
     case subagent(AgentRow)
     case workflow(RunBlock)
     case mail(MailAsk)
+    /// A tool of Personal that made or changed a record.
+    case record(PersonalCall)
     case quiet(QuietText)
     case outcome(Outcome)
   }
@@ -55,11 +57,12 @@ struct Outcome: Equatable {
 }
 
 extension TranscriptRow {
-  static func make(_ state: ThreadState) -> [TranscriptRow] {
+  /// `canAct` is false for a conversation that nobody can write to any more.
+  static func make(_ state: ThreadState, canAct: Bool = true) -> [TranscriptRow] {
     var rows = make(
       state.entries, isBusy: state.isBusy, marks: state.permissionMarks, work: WorkBlocks(state),
-      hasLiveEnd: state.lastEnd?.outcome != nil, canAct: true)
-    if !state.isBusy, let outcome = lastOutcome(state) {
+      hasLiveEnd: state.lastEnd?.outcome != nil, canAct: canAct)
+    if canAct, !state.isBusy, let outcome = lastOutcome(state) {
       rows.append(TranscriptRow(id: Key(index: state.entries.count), kind: .outcome(outcome)))
     }
     return rows
@@ -106,6 +109,11 @@ extension TranscriptRow {
         if call.run?.kind == .launch, let id = call.run?.id, work.ids.contains(id) { continue }
         if let mail = MailAsk(call) {
           row.kind = .mail(mail)
+          rows.append(row)
+          continue
+        }
+        if let personal = PersonalCall(call), personal.hasRecord {
+          row.kind = .record(personal)
           rows.append(row)
           continue
         }
@@ -193,14 +201,6 @@ extension TranscriptEntry {
   var isFromAgent: Bool {
     switch body {
     case .assistant, .thinking, .tool, .plan, .planMode, .subagent, .workflow: true
-    default: false
-    }
-  }
-
-  var startsTurn: Bool {
-    switch body {
-    case .user(let message): !message.isInterjection && !message.isNote
-    case .wake: true
     default: false
     }
   }

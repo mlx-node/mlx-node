@@ -29,12 +29,22 @@ const faults = scenario.faults ?? {};
 const prompts = scenario.prompts ?? [];
 const grokHome = process.env.GROK_HOME ?? '';
 const models = listedModels();
-// Work sessions (no `agentProfile` in `_meta`) take the scenario's `work` section when it has one.
+// Work sessions (no `agentProfile` in `_meta`) take the scenario's `work` section when it has one, sessions of Personal
+// (the profile `mlx-personal…`) its `personal` section, and a background run there `personal.runs`.
 const workSection = scenario.work ?? null;
+const personalSection = scenario.personal ?? null;
+const PERSONAL_PROFILE = /^mlx-personal(-run)?$/;
 function profile(session) {
+  if (session?.profileName !== undefined) {
+    // As measured on the real agent: the one tool `use_tool`, no skill, and the servers of the session.
+    const own = { agentName: session.profileName, toolDefinitionsCount: 1, skills: 0, mcpServers: session.servers };
+    return { ...sess, ...own, ...personalSection?.session };
+  }
   return session?.work && workSection?.session ? { ...sess, ...workSection.session } : sess;
 }
 function scriptsOf(session) {
+  if (session?.headless) return personalSection?.runs ?? [];
+  if (session?.profileName !== undefined) return personalSection?.prompts ?? prompts;
   return session?.work && workSection?.prompts ? workSection.prompts : prompts;
 }
 // Saved "always" grants, as the agent keeps them in its home: the exact command, per folder, and the request that gave it.
@@ -131,6 +141,7 @@ function storedFork(dir) {
   } catch {
     return {};
   }
+  if (stored?.session_kind === 'headless') return { session_kind: 'headless' };
   if (stored?.session_kind !== 'fork') return {};
   return { parent_session_id: stored.parent_session_id, forked_at: stored.forked_at, session_kind: 'fork' };
 }
@@ -162,6 +173,7 @@ function persistSummary(session) {
       generated_title: session.title,
       title_is_manual: session.titleIsManual === true,
       ...fork,
+      ...(session.headless ? { session_kind: 'headless' } : {}),
       ...(session.parentId !== undefined ? { parent_session_id: session.parentId, session_kind: 'subagent' } : {}),
     }),
   );
@@ -803,7 +815,7 @@ function setConfigOption(id, params) {
   return reply(id, { configOptions: configOptions(session) });
 }
 
-const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_logins'];
+const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_logins', 'mlx_personal'];
 
 function scheduleReady(session, mcpServers) {
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
@@ -991,6 +1003,12 @@ function newSession(id, params, loaded) {
     turn: null,
   };
   session.work = !(params?._meta && typeof params._meta.agentProfile === 'object');
+  const profileName = params?._meta?.agentProfile?.name;
+  if (PERSONAL_PROFILE.test(profileName)) {
+    session.profileName = profileName;
+    session.headless = params._meta.sessionKind === 'headless';
+    session.servers = Array.isArray(params.mcpServers) ? params.mcpServers.length : 0;
+  }
   if (profile(session).currentModelId) session.model = profile(session).currentModelId;
   session.mcpReady = false;
   session.noReplay = params?._meta?.noReplay === true;
@@ -1215,6 +1233,13 @@ async function handle(message) {
         rmSync(persistDir(session), { recursive: true, force: true });
       sessions.delete(params?.sessionId);
       return reply(id, { success: true });
+    }
+    // The session leaves memory with its servers; its files stay.
+    case '_x.ai/session/close': {
+      const session = sessions.get(params?.sessionId);
+      if (session?.turn) endCancelled(session.turn.rpcId, session, 'MidTurnAbort');
+      const outcome = sessions.delete(params?.sessionId) ? 'closed' : 'not_found';
+      return reply(id, { success: true, outcome });
     }
     case 'session/prompt':
       return runPrompt(id, params);
@@ -3111,11 +3136,12 @@ async function runPrompt(id, params) {
     },
     _meta: { eventId: `${session.id}-${++seq}`, agentTimestampMs: Date.now() },
   });
-  // The note of a PDF for the PDF tool and the app's model note, each its own stored chunk, as the agent stores each
-  // block of a prompt.
+  // The note of a PDF for the PDF tool, the app's model note and the hidden block of Personal, each its own stored
+  // chunk, as the agent stores each block of a prompt.
   for (const block of Array.isArray(params.prompt) ? params.prompt : []) {
-    const modelNote = block?.type === 'resource' && block.resource?.text?.startsWith('Portato model note 1\n') === true;
-    if (promptPdf([block]) === null && !modelNote) continue;
+    const words = block?.type === 'resource' ? block.resource?.text : undefined;
+    const ownNote = typeof words === 'string' && /^Portato (model|now) note 1\n/.test(words);
+    if (promptPdf([block]) === null && !ownNote) continue;
     persistLine(session, 'session/update', {
       sessionId: session.id,
       update: {
@@ -3332,13 +3358,16 @@ async function runPrompt(id, params) {
         ? 'mlx_gmail'
         : call.tool_name.startsWith('mlx_browser__')
           ? 'mlx_browser'
-          : 'mlx_web';
+          : call.tool_name.startsWith('mlx_personal__')
+            ? 'mlx_personal'
+            : 'mlx_web';
       const webTool =
         call.tool_name === 'mlx_web__web_search' ||
         call.tool_name === 'mlx_web__web_fetch' ||
         call.tool_name === 'mlx_gmail__gmail_search' ||
         call.tool_name === 'mlx_gmail__gmail_read' ||
         call.tool_name === 'mlx_gmail__gmail_draft' ||
+        call.tool_name.startsWith('mlx_personal__') ||
         call.tool_name.startsWith('mlx_browser__browser_');
       const failed = (text, message) =>
         update(session, 'tool_call_update', {

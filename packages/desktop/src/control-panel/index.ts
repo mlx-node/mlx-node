@@ -78,6 +78,7 @@ import {
   WINDOWS_STORE_ENV,
 } from './lifecycle.js';
 import { NOTICE_MESSAGE } from './notice-messages.js';
+import { createPersonalPort, readPersonalCommandMessage, readPowerMessage } from './personal-messages.js';
 import { createControlPanelSession, type ControlPanelSession } from './session.js';
 import { CONTROL_PANEL_PROCESS_EXIT_CAP_MS, CONTROL_PANEL_WORKER_SHUTDOWN_STEP_MS } from './shutdown-timings.js';
 
@@ -133,6 +134,9 @@ const earlyBrowserEvents: AgentTabEvent[] = [];
 
 /** MAIN's agent tabs in Peek: one call per op, answered by MAIN or by the call's own timer. */
 const browser = createPanelBrowser((message) => toMain.postMessage(message));
+
+/** Personal's way to MAIN and back: the menu bar, the buttons of a notification, sleep and power. */
+const personal = createPersonalPort(post);
 
 const REMOTE_CALL_TIMEOUT_MS = 30_000;
 /** A connect to a server whose token comes from 1Password may wait for Touch ID first. */
@@ -476,6 +480,24 @@ toMain.on('message', (event) => {
     }
     return;
   }
+  const presence = readPowerMessage(event.data);
+  if (presence === 'invalid') {
+    logError('[mlx] dropped a power message of unknown shape');
+    return;
+  }
+  if (presence !== null) {
+    if (!shuttingDown) personal.presence(presence);
+    return;
+  }
+  const command = readPersonalCommandMessage(event.data);
+  if (command === 'invalid') {
+    logError('[mlx] dropped a personal command message of unknown shape');
+    return;
+  }
+  if (command !== null) {
+    if (!shuttingDown) personal.command(command);
+    return;
+  }
   const remotePortMsg = readRemotePortMessage(event.data);
   if (remotePortMsg === 'invalid') {
     logError('[mlx] dropped a remote port message of unknown shape');
@@ -561,6 +583,8 @@ runtime = createDashboardRuntime({
   engineControl: (action) => post({ type: 'mlx-engine', action }),
   // What the person should know while they look elsewhere; MAIN decides which device tells them.
   noticeControl: (event) => post({ type: NOTICE_MESSAGE, event }),
+  // Personal tells the menu bar its state and hears a press there or on a notification.
+  personal: personal.port,
   // The window's Restart, Check, Download and seen; MAIN's broker checks the message and asks the updater.
   appUpdateControl: (action) => post({ type: 'mlx-app-update', action }),
   // The export sheet's Show in Finder; MAIN's broker checks the path and the file before Finder opens.

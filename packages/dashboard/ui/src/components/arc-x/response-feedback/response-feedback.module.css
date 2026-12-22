@@ -1,0 +1,236 @@
+/* Adapted from the Arc Pro component response-feedback (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
+   A row of small buttons and the panel that opens 8px under it. */
+.root {
+  container-type: inline-size;
+  min-width: 0;
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-body);
+  line-height: 20px;
+}
+
+.row {
+  display: flex;
+  min-height: var(--control-height-sm);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.slot {
+  position: relative;
+  min-width: 0;
+}
+
+.done {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+}
+
+.doneLabel {
+  display: inline-flex;
+  min-width: 0;
+  min-height: var(--control-height-sm);
+  align-items: center;
+  gap: 6px;
+  padding-inline: var(--space-2);
+  color: var(--text-secondary);
+}
+
+.doneLabel svg {
+  flex: none;
+  color: var(--success);
+}
+
+/* The clip opens from nothing; the pad carries the gap, so the gap folds with it. */
+.panelClip {
+  overflow: hidden;
+}
+
+.panelPad {
+  padding-top: 8px;
+}
+
+.panel {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: color-mix(in oklab, var(--surface-muted) 40%, var(--surface));
+}
+
+.panelInner {
+  position: relative;
+  padding: 12px;
+}
+
+.form {
+  display: grid;
+  gap: 12px;
+}
+
+.head {
+  display: flex;
+  min-height: 20px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.question {
+  font-weight: 500;
+}
+
+.close {
+  --focus-outline-offset: -2px;
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  margin: -4px -6px -4px 0;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-inset);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.close:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  display: inline-flex;
+  min-height: 28px;
+  max-width: 100%;
+  align-items: center;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font: inherit;
+  line-height: 18px;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-spring) var(--ease-spring);
+}
+
+.chip:active:not([aria-disabled]) {
+  transform: scale(0.96);
+}
+
+.chip[aria-disabled] {
+  cursor: default;
+}
+
+.chip[data-picked] {
+  border-color: var(--foreground);
+  background: var(--foreground);
+  color: var(--background);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .close:hover:not(:disabled) {
+    background: var(--surface-muted);
+    color: var(--foreground);
+  }
+
+  .chip:hover:not([data-picked], [aria-disabled]) {
+    border-color: var(--border-strong);
+    background: var(--surface-muted);
+    color: var(--foreground);
+  }
+}
+
+@media (pointer: coarse) {
+  .chip {
+    min-height: 32px;
+  }
+}
+
+.failed {
+  display: flex;
+  min-height: var(--control-height-sm);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.error {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.error svg {
+  flex: none;
+}
+
+.thanks {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding-left: 24px;
+}
+
+.thanksIcon {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  color: var(--success);
+}
+
+.thanksTitle {
+  font-weight: 500;
+}
+
+.outcome {
+  min-width: 0;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .close,
+  .chip {
+    transition: none;
+  }
+
+  .chip:active:not([aria-disabled]) {
+    transform: none;
+  }
+}

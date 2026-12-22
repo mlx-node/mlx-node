@@ -12,6 +12,7 @@ import {
   base64Bytes,
   diskPicturesRef,
   isModelNoteText,
+  isNowNoteText,
   nameOfUri,
   readFileNote,
   readFolderNote,
@@ -260,7 +261,7 @@ function summarizeDropped(
     }
     if (!n.xai) {
       if (tag === 'user_message_chunk') {
-        if (isModelNoteBlock(n.update.content)) continue;
+        if (isHiddenNoteBlock(n.update.content)) continue;
         const meta = isRecord(n.update._meta) ? n.update._meta : {};
         if (meta.hideFromScrollback === true) {
           hasOpenDroppedTurn = true;
@@ -2280,7 +2281,7 @@ export class TranscriptReducer {
     if (!n.xai) {
       switch (tag) {
         case 'user_message_chunk': {
-          if (isModelNoteBlock(update.content)) break;
+          if (isHiddenNoteBlock(update.content)) break;
           const meta = isRecord(update._meta) ? update._meta : {};
           if (str(meta.modelId) !== null) this.model = meta.modelId as string;
           const wasOpen = this.openTurn;
@@ -3036,11 +3037,20 @@ export function promptPictureBlocks(
   return found;
 }
 
-/** A resource block that holds the app's model note: the model reads it, the user never sees it. */
+function resourceText(block: unknown): string | null {
+  if (!isRecord(block) || block.type !== 'resource' || !isRecord(block.resource)) return null;
+  return str(block.resource.text);
+}
+
 function isModelNoteBlock(block: unknown): boolean {
-  if (!isRecord(block) || block.type !== 'resource' || !isRecord(block.resource)) return false;
-  const text = str(block.resource.text);
+  const text = resourceText(block);
   return text !== null && isModelNoteText(text);
+}
+
+/** A resource block with the app's model note or now block: the model reads it, the user never sees it. */
+function isHiddenNoteBlock(block: unknown): boolean {
+  const text = resourceText(block);
+  return text !== null && (isModelNoteText(text) || isNowNoteText(text));
 }
 
 /**

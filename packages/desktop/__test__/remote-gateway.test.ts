@@ -4326,9 +4326,10 @@ describe('push registration of a phone', () => {
     finished: false,
   });
 
+  /** What the store holds after a body without `tells`. */
   const registered = (body: ReturnType<typeof newBody>) => {
     const { v: _v, ...registration } = body;
-    return registration;
+    return { ...registration, tells: 'off' };
   };
 
   async function pairPhone(host: HostFixture, scope: RemoteScope = 'control') {
@@ -4414,25 +4415,25 @@ describe('push registration of a phone', () => {
       engineRunning: false,
       relay: null,
     };
-    expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false });
+    expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false, tells: true });
     expect(await ping(host, computer.deviceToken)).toEqual(answer);
 
     const body = newBody();
     expect(await call(host, phone.deviceToken, 'PUT', body)).toMatchObject({ status: 200, rest: { ok: true } });
     expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(body) }]);
-    expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: true });
+    expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: true, tells: true });
     expect(await ping(host, computer.deviceToken)).toEqual(answer);
 
-    const next = { ...newBody(), needsPerson: false, finished: true };
+    const next = { ...newBody(), needsPerson: false, finished: true, tells: 'words' };
     expect((await call(host, phone.deviceToken, 'PUT', next)).status).toBe(200);
-    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(next) }]);
+    expect(host.store.listDevicePushes()).toEqual([{ deviceId: phone.deviceId, ...registered(next), tells: 'words' }]);
 
     // A computer has nothing to end, and ends nothing of the phone.
     expect((await call(host, computer.deviceToken, 'DELETE')).status).toBe(200);
     expect(host.store.hasDevicePush(phone.deviceId)).toBe(true);
     for (let round = 0; round < 2; round += 1) {
       expect(await call(host, phone.deviceToken, 'DELETE')).toMatchObject({ status: 200, rest: { ok: true } });
-      expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false });
+      expect(await ping(host, phone.deviceToken)).toEqual({ ...answer, push: false, tells: true });
     }
   });
 
@@ -4489,6 +4490,7 @@ describe('push registration of a phone', () => {
       { ...good, address: `p1.${'A'.repeat(1025)}` },
       { ...good, key: good.key.slice(1) },
       { ...good, finished: null },
+      { ...good, tells: 'all' },
     ];
     for (const body of bad) {
       const refused = await call(host, deviceToken, 'PUT', body);

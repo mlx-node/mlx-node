@@ -131,6 +131,16 @@ export const READY_CHAT_HOST: ChatHostState = {
       tasks: 0,
       engineLost: false,
     },
+    personal: {
+      state: 'stopped',
+      stale: false,
+      failure: null,
+      agentVersion: null,
+      turnsInFlight: 0,
+      background: 0,
+      tasks: 0,
+      engineLost: false,
+    },
   },
   providers: { search: null, searchCheck: null, firecrawl: false, fetch: null, applyPending: false },
   gmail: {

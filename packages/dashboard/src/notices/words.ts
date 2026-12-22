@@ -1,11 +1,14 @@
 /**
  * Every title and body of a notice. The bodies are fixed words: at most the name of a site or a server goes in, never a
- * command, a path, an address, an email or text of the model. A lock screen shows them.
+ * command, a path, an address, an email or text of the model. A lock screen shows them. A message of Personal is the one
+ * exception: it is there to be read, and each device has a setting for its words.
  */
 
 import { agentTitle } from '../chat/titles.js';
 import type { Interaction, PermissionInteraction } from '../chat/types.js';
-import { NOTICE_TITLE_MAX, type NoticeKind } from './types.js';
+import { plainExcerpt } from '../github/excerpt.js';
+import type { MessageKind } from '../personal/types.js';
+import { NOTICE_BODY_MAX, NOTICE_TITLE_MAX, type NoticeKind } from './types.js';
 
 /** The kinds that wait in a request card. */
 export type RequestKind = Extract<
@@ -100,4 +103,44 @@ export const DOWNLOAD_FAILED = 'The download stopped because of a problem.';
 
 export function downloadTitle(models: readonly string[]): string {
   return cut(models.join(' and '), NOTICE_TITLE_MAX);
+}
+
+export const PERSONAL_TITLE = 'Personal';
+
+export interface TellWords {
+  title: string;
+  body: string;
+  fixed: string;
+}
+
+function fixedTell(kind: MessageKind, needsPerson: boolean): string {
+  if (kind === 'reminder') return 'A reminder is due';
+  return needsPerson && kind !== 'problem' ? 'A question for you' : 'Something for you';
+}
+
+/** Escaped, the number at the start of a line stays: "5. December" is as often a date as a list. */
+function withNumbers(text: string): string {
+  return text.replace(/^(\s*\d{1,9})([.)])(?=\s)/gm, '$1\\$2');
+}
+
+/** `text` is Markdown. */
+export function tellWords(message: {
+  kind: MessageKind;
+  title: string;
+  text: string;
+  needsPerson: boolean;
+}): TellWords {
+  const fixed = fixedTell(message.kind, message.needsPerson);
+  const title = agentTitle(message.title).trim();
+  const body = agentTitle(plainExcerpt(withNumbers(message.text), NOTICE_BODY_MAX) ?? '').trim();
+  return {
+    title: title === '' ? PERSONAL_TITLE : cut(title, NOTICE_TITLE_MAX),
+    body: body === '' ? fixed : body,
+    fixed,
+  };
+}
+
+export function heldWords(count: number): TellWords {
+  const fixed = count === 1 ? '1 new message' : `${count} new messages`;
+  return { title: PERSONAL_TITLE, body: fixed, fixed };
 }

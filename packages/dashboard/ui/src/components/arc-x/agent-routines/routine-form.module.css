@@ -1,0 +1,282 @@
+/* Adapted from the Arc Pro component agent-routines (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md. */
+.form {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+}
+
+.kinds {
+  justify-self: start;
+  max-width: 100%;
+}
+
+/* Running text, so a comma sits right after its chip and a long sentence breaks between words. */
+.sentence {
+  margin: 0;
+  color: var(--text-secondary);
+  line-height: 38px;
+  text-wrap: pretty;
+}
+
+.chip {
+  display: inline-flex;
+  max-width: 100%;
+  height: 30px;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 0 8px 0 11px;
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  vertical-align: baseline;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chip:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-muted);
+  }
+}
+
+.chip[data-state='open'] {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+}
+
+/* The width of the words is measured, so their limit is one of the container, not of the chip. */
+.chipValue {
+  display: block;
+  max-width: min(20rem, calc(100cqw - 5.5rem));
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+}
+
+.chipChevron {
+  flex: none;
+  color: var(--text-muted);
+}
+
+/* The time picker with the look of a chip. Its label stays for screen readers. */
+.time {
+  display: inline-grid;
+  line-height: var(--leading-body);
+  vertical-align: baseline;
+}
+
+.time > div {
+  position: relative;
+  gap: 0;
+}
+
+.time > div > span:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.time [role='combobox'] {
+  height: 30px;
+  min-height: 30px;
+  gap: 4px;
+  border-radius: var(--radius-pill);
+  padding: 0 8px 0 11px;
+}
+
+.time [role='combobox'] > svg:first-child {
+  display: none;
+}
+
+.time [role='combobox'] > svg:last-child {
+  width: 12px;
+  height: 12px;
+  stroke-width: 1.75;
+}
+
+.time [role='listbox'] {
+  right: auto;
+  min-width: 7rem;
+}
+
+.panel.panel {
+  box-sizing: border-box;
+  min-width: 15rem;
+  max-height: var(--radix-popover-content-available-height, 100vh);
+  overflow-y: auto;
+  padding: var(--space-2);
+}
+
+.panel:has(.days),
+.panel:not(:has(.choices)) {
+  padding: var(--space-3);
+}
+
+.days {
+  flex-wrap: wrap;
+}
+
+.choices {
+  display: grid;
+  gap: 2px;
+}
+
+.choice {
+  display: flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 10px;
+  border-radius: calc(var(--radius-panel) - var(--space-2));
+  padding: 6px 10px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .choice:hover {
+    background: var(--surface-muted);
+    color: var(--foreground);
+  }
+}
+
+.choice:focus-visible {
+  background: var(--surface-muted);
+  color: var(--foreground);
+  outline: none;
+}
+
+.choice[aria-selected='true'] {
+  color: var(--foreground);
+}
+
+.choiceText {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.choiceNote {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.choiceCheck {
+  flex: none;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.choice[aria-selected='true'] .choiceCheck {
+  opacity: 1;
+}
+
+.own {
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-3) 10px var(--space-1);
+}
+
+.target {
+  display: grid;
+  min-width: 0;
+  align-items: end;
+  gap: var(--space-2);
+}
+
+.target:has(> button) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.task.task {
+  min-height: 4.25rem;
+  max-height: 40vh;
+  field-sizing: content;
+  resize: none;
+}
+
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+}
+
+.note {
+  display: flex;
+  min-width: 0;
+  min-height: 20px;
+  flex: 1 1 240px;
+  align-items: center;
+}
+
+.next,
+.problem {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.next > svg,
+.problem > svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.next > svg {
+  color: var(--text-muted);
+}
+
+.nextSlot {
+  position: relative;
+  min-width: 0;
+}
+
+.nextTimes {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+
+.problem {
+  color: color-mix(in oklab, var(--danger) 84%, var(--foreground));
+}
+
+.actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chip,
+  .choice,
+  .choiceCheck {
+    transition: none;
+  }
+}

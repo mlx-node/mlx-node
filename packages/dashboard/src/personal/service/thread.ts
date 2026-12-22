@@ -1,0 +1,375 @@
+/**
+ * The one conversation as a chain of agent sessions: which session a message goes to, when a new one starts and what it
+ * takes over, what was said in it, and which words of it the user typed.
+ */
+
+import { ApiError } from '../../api/errors.js';
+import { capChars } from '../../chat/web/normalize.js';
+import { asksForReminder, asksToRemember } from '../intent-words.js';
+import { type AboutUserInput, aboutPart, type EarlierInput, earlierPart } from '../now-block.js';
+import type { PersonalApi, SessionRow, ThreadEvents, ThreadPrompt } from '../ports.js';
+import type { NoteChange, PersonalNote, PersonalState, ThreadPart } from '../types.js';
+import { addDays, dateIn, momentAt } from '../zone-time.js';
+import type { PersonalCore, Room } from './core.js';
+import type { EngineDesk } from './engine.js';
+import { type Subject, subjectOf, subjectWords, typedWords } from './subject.js';
+
+const MINUTE_MS = 60_000;
+const DAY_BEGINS = '04:00';
+const DAY_PAUSE_MS = 60 * MINUTE_MS;
+const FULL_PAUSE_MS = 10 * MINUTE_MS;
+const FULL_TOKENS = 48_000;
+/** As many messages as a session is asked for: the now block takes the last dozen rows, the tools look at them all. */
+const TYPED_ROWS = 400;
+const EARLIER_ROWS = 12;
+const CHANGES_MAX = 1_000;
+const FILES_KEY = 'thread.files';
+const FILES_MAX = 10;
+const NOT_SET_CHARS = 2_000;
+
+type Why = ThreadPart['why'];
+
+/** What the app knows of the live session beside its rows. */
+interface Talk {
+  sessionId: string;
+  /** The typed words of each message, oldest first. */
+  typed: string[];
+  /** Notes the agent read after its start, in a search or the now block, with the newest change of any note then. */
+  got: Map<string, number>;
+  /** The typed words of the message that is answered now. */
+  asked: string | null;
+  /** The answer made or changed a record. */
+  made: boolean;
+}
+
+export class ThreadDesk {
+  readonly events: ThreadEvents = {
+    sent: (input) => this.sent(input),
+    answered: (input) => this.answered(input),
+    moved: () => {
+      this.core.moved();
+      this.engine.freed();
+    },
+  };
+  /** The last answer set nothing, though the user asked for it. */
+  notSet: PersonalState['notSet'] = null;
+  /** The message was answered with a message of the user. */
+  onReply: (subject: Extract<Subject, { type: 'message' }>, typed: string, prompt: ThreadPrompt, at: number) => void =
+    () => undefined;
+  private talk: Talk | null = null;
+  /** One send at a time picks the session. */
+  private tail: Promise<unknown> = Promise.resolve();
+  private waiting = 0;
+
+  constructor(
+    private readonly core: PersonalCore,
+    private readonly engine: EngineDesk,
+  ) {}
+
+  // ---- What is live ----------------------------------------------------------------------------------------------
+
+  liveId(): string | null {
+    return this.core.room?.store.currentSession()?.sessionId ?? null;
+  }
+
+  isBusy(): boolean {
+    if (this.waiting > 0) return true;
+    const id = this.liveId();
+    return id !== null && this.core.deps.thread.busy(id);
+  }
+
+  turn(): PersonalState['now']['turn'] {
+    const id = this.liveId();
+    const turn = id === null ? null : this.core.deps.thread.turn(id);
+    return id === null || turn === null ? null : { conversationId: id, startedAt: turn.startedAt };
+  }
+
+  /** The user's typed words of the live session, the newest message last; null for any other session. */
+  typed(sessionId: string): readonly string[] | null {
+    return this.talkOf(sessionId)?.typed ?? null;
+  }
+
+  /** The agent of the thread reads these notes now. */
+  gotNotes(ids: readonly string[]): void {
+    const id = this.liveId();
+    const talk = id === null ? null : this.talkOf(id);
+    if (talk === null || ids.length === 0) return;
+    const newest = this.core.store().noteChanges({ limit: 1 })[0]?.id ?? 0;
+    for (const note of ids) talk.got.set(note, newest);
+  }
+
+  /** A tool of the thread made or changed a record. */
+  madeRecord(): void {
+    if (this.talk !== null) this.talk.made = true;
+    this.clearNotSet();
+  }
+
+  clearNotSet(): void {
+    if (this.notSet === null) return;
+    this.notSet = null;
+    this.core.moved();
+  }
+
+  /** The notes and what was said are deleted. */
+  forget(): void {
+    this.talk = null;
+    this.notSet = null;
+  }
+
+  /** From memory, and after a restart from the rows. */
+  private talkOf(sessionId: string): Talk | null {
+    if (this.talk?.sessionId === sessionId) return this.talk;
+    const store = this.core.room?.store;
+    if (store?.currentSession()?.sessionId !== sessionId) return null;
+    const rows = store.said({ sessionId, limit: TYPED_ROWS, last: true, hidden: true });
+    const typed = rows.filter((row) => row.who === 'user').map((row) => row.text);
+    this.talk = { sessionId, typed, got: new Map(), asked: null, made: false };
+    return this.talk;
+  }
+
+  // ---- Sending ---------------------------------------------------------------------------------------------------
+
+  async prompt(input: ThreadPrompt, peer: boolean): ReturnType<PersonalApi['prompt']> {
+    this.core.live();
+    this.engine.sends();
+    return this.alone(() => this.send(input, peer));
+  }
+
+  /** After the sends before it. */
+  private alone<T>(work: () => Promise<T>): Promise<T> {
+    this.waiting += 1;
+    const done = this.tail.then(work).finally(() => {
+      this.waiting -= 1;
+      this.core.moved();
+      this.engine.freed();
+    });
+    this.tail = done.catch(() => undefined);
+    return done;
+  }
+
+  /** The sends under way have ended. */
+  async settled(): Promise<void> {
+    await this.tail;
+  }
+
+  private async send(input: ThreadPrompt, peer: boolean): ReturnType<PersonalApi['prompt']> {
+    const { store } = this.atWork();
+    const { thread } = this.core.deps;
+    const live = store.currentSession();
+    const why = this.whyNew(live);
+    const id = live === null || why !== null ? await this.open(why ?? 'first', peer) : live.sessionId;
+    const ask = async (to: string): ReturnType<PersonalApi['prompt']> => ({
+      conversationId: to,
+      reply: await thread.prompt(to, input, this.core.modelId(), peer),
+    });
+    try {
+      return await ask(id);
+    } catch (error) {
+      if (!(await this.isGone(id, error))) throw error;
+    }
+    return ask(await this.replace(id, peer));
+  }
+
+  private atWork(): Room {
+    const room = this.core.live();
+    if (!this.core.isAtWork) throw ApiError.unavailable('Personal is starting again. Send your message once more.');
+    return room;
+  }
+
+  /** The files of the session are not there, and not only a part of the message. */
+  private async isGone(sessionId: string, error: unknown): Promise<boolean> {
+    if (!isNotFound(error)) return false;
+    return this.core.deps.thread.entries(sessionId).then(() => false, isNotFound);
+  }
+
+  private replace(sessionId: string, peer: boolean): Promise<string> {
+    const { store } = this.atWork();
+    const session = store.session(sessionId);
+    const isEmpty = store.said({ sessionId, limit: 1, hidden: true }).length === 0;
+    // The agent keeps no session before its first message: after a restart it is gone, and nobody saw it.
+    if (isEmpty) store.dropSession(sessionId);
+    return this.open(isEmpty && session !== null ? session.why : 'full', peer);
+  }
+
+  // ---- A new session ---------------------------------------------------------------------------------------------
+
+  private whyNew(live: SessionRow | null): Why | null {
+    if (live === null) return this.core.store().sessions(1).length === 0 ? 'first' : 'forgot';
+    if (this.core.deps.thread.busy(live.sessionId)) return null;
+    if (this.isOtherDay(live.lastAt)) return 'day';
+    if (this.hasForgotten(live)) return 'forgot';
+    if ((this.core.deps.webRules() !== null) !== live.web) return 'web';
+    return this.isFull(live) ? 'full' : null;
+  }
+
+  private isOtherDay(lastAt: number): boolean {
+    const { now, zone } = this.core.clock();
+    const date = dateIn(now, zone);
+    const today = momentAt(date, DAY_BEGINS, zone);
+    const began = today <= now ? today : momentAt(addDays(date, -1), DAY_BEGINS, zone);
+    return lastAt < began && now - lastAt > DAY_PAUSE_MS;
+  }
+
+  private isFull({ sessionId, lastAt }: SessionRow): boolean {
+    const held = this.core.deps.thread.context(sessionId);
+    if (held === null) return false;
+    const { used, window } = held;
+    if (used >= window * 0.75) return true;
+    return (used > window / 2 || used > FULL_TOKENS) && this.core.now() - lastAt > FULL_PAUSE_MS;
+  }
+
+  /** The person forgot or changed a note after the agent read it here. */
+  private hasForgotten({ sessionId, startedAt, noteIds }: SessionRow): boolean {
+    const store = this.core.store();
+    const read = new Map([...noteIds.map((id) => [id, 0] as const), ...(this.talkOf(sessionId)?.got ?? [])]);
+    const byNote = new Map<string, NoteChange[]>();
+    // Newest first, so each note's list ends with its oldest change.
+    for (const change of store.noteChanges({ limit: CHANGES_MAX, since: startedAt })) {
+      const after = read.get(change.noteId);
+      if (after === undefined || change.id <= after) continue;
+      byNote.set(change.noteId, [...(byNote.get(change.noteId) ?? []), change]);
+    }
+    return [...byNote].some(([id, changes]) => isForgotten(changes, store.note(id)));
+  }
+
+  /** The one before it ends only when the new one is there, so a failure leaves the thread as it was. */
+  private async open(why: Why, peer: boolean): Promise<string> {
+    const room = this.atWork();
+    const { store } = room;
+    const { deps } = this.core;
+    const before = store.sessions(1)[0] ?? null;
+    const web = deps.webRules() !== null;
+    const files = before === null ? [] : this.filesOf(before.sessionId);
+    const earlier = before === null ? null : earlierPart(this.earlier(before, files), this.core.zone());
+    const { conversationId } = await deps.thread.create({
+      modelId: this.core.modelId(),
+      thinking: 'low',
+      addresses: earlier?.addresses ?? [],
+      ...(peer ? { peer: true } : {}),
+    });
+    if (!this.core.isAtWork || this.core.room !== room) {
+      void this.core.attemptWait('session', () => deps.thread.remove([conversationId]));
+      this.atWork();
+    }
+    store.openSession({
+      sessionId: conversationId,
+      startedAt: this.core.now(),
+      why,
+      closedFiles: files,
+      noteIds: aboutPart(this.aboutUser(), this.core.clock()).noteIds,
+      web,
+    });
+    this.talk = null;
+    if (before?.endedAt === null) void this.core.attemptWait('session', () => deps.thread.close(before.sessionId));
+    return conversationId;
+  }
+
+  aboutUser(): AboutUserInput {
+    return { settings: this.core.settings(), notes: this.core.notesStay() ? [] : this.core.store().notes() };
+  }
+
+  /** What a session takes over from the one before it. */
+  earlierOf(session: SessionRow): EarlierInput | null {
+    const before = this.core.store().sessions(1, session.sessionId)[0];
+    return before === undefined ? null : this.earlier(before, session.closedFiles);
+  }
+
+  private earlier({ sessionId, handover, lastAt }: SessionRow, closedFiles: readonly string[]): EarlierInput {
+    return {
+      handover,
+      said: this.core.store().said({ sessionId, limit: EARLIER_ROWS, last: true }),
+      endedAt: lastAt,
+      closedFiles,
+      addresses: this.core.deps.thread.addresses(sessionId),
+    };
+  }
+
+  private filesOf(sessionId: string): string[] {
+    const kept = JSON.parse(this.core.store().meta(FILES_KEY) ?? '[]') as [string?, string[]?];
+    return kept[0] === sessionId ? (kept[1] ?? []) : [];
+  }
+
+  private keepFiles(sessionId: string, { attachments = [] }: ThreadPrompt): void {
+    if (attachments.length === 0) return;
+    const names = attachments.map((file) => ('name' in file ? file.name : 'A picture'));
+    const files = [...new Set([...this.filesOf(sessionId), ...names])].slice(-FILES_MAX);
+    this.core.store().setMeta(FILES_KEY, JSON.stringify([sessionId, files]));
+  }
+
+  // ---- What the chat service tells -------------------------------------------------------------------------------
+
+  private liveTalk(sessionId: string): Talk | null {
+    return this.core.room === null ? null : this.talkOf(sessionId);
+  }
+
+  private sent({ conversationId, prompt, at }: Parameters<ThreadEvents['sent']>[0]): void {
+    const talk = this.liveTalk(conversationId);
+    if (talk === null) return;
+    const store = this.core.store();
+    const typed = typedWords(prompt);
+    talk.typed.push(typed);
+    talk.asked = typed;
+    talk.made = false;
+    this.notSet = null;
+    const subject = subjectOf(store, prompt.about);
+    store.touchSession(conversationId, at);
+    store.addSaid({
+      sessionId: conversationId,
+      who: 'user',
+      at,
+      text: typed,
+      about: subject === null ? null : subjectWords(subject),
+    });
+    this.keepFiles(conversationId, prompt);
+    if (subject?.type === 'message') this.onReply(subject, typed, prompt, at);
+    this.core.moved();
+  }
+
+  private answered({ conversationId, text, outcome, at }: Parameters<ThreadEvents['answered']>[0]): void {
+    const talk = this.liveTalk(conversationId);
+    if (talk === null) return;
+    const store = this.core.store();
+    store.touchSession(conversationId, at);
+    if (text.trim() !== '') store.addSaid({ sessionId: conversationId, who: 'agent', at, text, about: null });
+    const { asked, made } = talk;
+    talk.asked = null;
+    if (outcome === 'completed' && !made && asked !== null && asksForRecord(asked)) {
+      this.notSet = { sessionId: conversationId, text: capChars(asked, NOT_SET_CHARS), at };
+    }
+    this.core.moved();
+  }
+
+  // ---- Deleting --------------------------------------------------------------------------------------------------
+
+  async deletePart(id: string): Promise<void> {
+    await this.alone(async () => {
+      const store = this.core.live().store;
+      const session = store.session(id);
+      if (session === null) throw ApiError.notFound('This part of the conversation is gone.');
+      const { thread } = this.core.deps;
+      if (session.endedAt === null) {
+        await thread.close(id);
+        this.forget();
+      }
+      store.dropSession(id);
+      // The row is gone; files that stay now go with the daily work of the clock.
+      await this.core.attemptWait('session', () => thread.remove([id]));
+    });
+  }
+}
+
+function asksForRecord(typed: string): boolean {
+  return asksForReminder(typed) || asksToRemember(typed);
+}
+
+/** `changes` of one note after the agent read it, newest first. An edit that was taken back is none. */
+function isForgotten(changes: readonly NoteChange[], note: PersonalNote | null): boolean {
+  if (!changes.some((change) => change.by === 'person')) return false;
+  if (note === null) return changes.some((change) => change.op === 'forget' && !change.undone);
+  const first = changes.at(-1)!;
+  return note.text !== (first.before ?? first.text);
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'E_NOT_FOUND';
+}

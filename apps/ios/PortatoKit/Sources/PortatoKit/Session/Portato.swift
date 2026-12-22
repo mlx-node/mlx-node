@@ -13,15 +13,18 @@ public final class Portato {
   /// By host, so that a change of computer loses no words, no run and no upload.
   @ObservationIgnored private var images: [String: ImagesStore] = [:]
   @ObservationIgnored private var uploads: [String: Uploads] = [:]
+  @ObservationIgnored private var personal: [String: PersonalStore] = [:]
+  @ObservationIgnored private let copies: URL?
   private static let openKey = "openHost"
 
-  /// Without a `system` there are no notifications.
+  /// Without a `system` there are no notifications. `copies` is the folder of the last known lists of Personal.
   public init(
     vault: HostVault = HostVault(), defaults: UserDefaults = .standard, system: (any PushSystem)? = nil,
-    service: PushServiceClient = PushServiceClient()
+    service: PushServiceClient = PushServiceClient(), copies: URL? = PersonalStore.copies
   ) {
     self.vault = vault
     self.defaults = defaults
+    self.copies = copies
     push = PushRegistration(
       defaults: defaults, keys: PushKeychain(), service: service, system: system, environment: .current(),
       hosts: { vault.hosts }, computer: { vault.client(for: $0) })
@@ -35,6 +38,7 @@ public final class Portato {
     public init(demo session: HostSession, defaults: UserDefaults = .standard) {
       vault = HostVault()
       self.defaults = defaults
+      copies = nil
       push = PushRegistration(
         defaults: defaults, keys: PushKeychain(), service: PushServiceClient(), system: nil, environment: .sandbox,
         hosts: { [] }, computer: { [vault] in vault.client(for: $0) })
@@ -52,7 +56,10 @@ public final class Portato {
     self.images[host.id] = images
     let uploads = uploads[host.id] ?? Uploads()
     self.uploads[host.id] = uploads
-    let session = HostSession(host: host, channel: channel, vault: vault, images: images, uploads: uploads)
+    let personal = personal[host.id] ?? PersonalStore(outbox: TellOutbox(defaults: defaults), copies: copies)
+    self.personal[host.id] = personal
+    let session = HostSession(
+      host: host, channel: channel, vault: vault, images: images, uploads: uploads, personal: personal)
     self.session = session
     session.start()
   }
@@ -78,6 +85,10 @@ public final class Portato {
     push.forget(host.id)
     images[host.id] = nil
     uploads[host.id] = nil
+    // Stops a copy that is on its way to the disk.
+    personal.removeValue(forKey: host.id)?.forget()
+    PersonalCopy(host: host.id, folder: copies)?.remove()
+    TellOutbox(defaults: defaults).forget(host: host.id)
     Task { await client.unpair() }
     if session == nil, let next = vault.hosts.first { open(next) }
   }

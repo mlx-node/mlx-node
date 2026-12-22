@@ -41,10 +41,10 @@ public enum Slash {
     let name = String(word).lowercased()
     let rest = String(scalars[word.endIndex...].drop(while: isSpace))
     if let command = AppCommand(rawValue: name) ?? aliases[name] {
-      return command == .plan && mode == .chat ? .refused(name) : .app(command, rest: rest)
+      return command == .plan && mode != .work ? .refused(name) : .app(command, rest: rest)
     }
     let isWrong = name.isEmpty || name.contains("/") || name.contains("\\")
-    if isWrong || mode == .chat || blocked.contains(name) || desktopOnly.contains(name) { return .refused(name) }
+    if isWrong || mode != .work || blocked.contains(name) || desktopOnly.contains(name) { return .refused(name) }
     // The host takes `user:commit` for the skill `commit`, but lists the short name only.
     if let names, !name.contains(":"), !names.contains(where: { $0.lowercased() == name }) { return .refused(name) }
     return .agent(name)

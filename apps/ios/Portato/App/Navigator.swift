@@ -27,7 +27,7 @@ final class Navigators {
 @Observable
 final class Navigator {
   enum Area: Hashable {
-    case mode(ChatMode), images, engine
+    case personal, mode(ChatMode), images, engine
   }
 
   /// The mode of the sidebar's list. The app opens in the last one.
@@ -47,12 +47,15 @@ final class Navigator {
   @ObservationIgnored private(set) var beginnings: [ChatMode: Int] = [:]
   /// By conversation: the text of the message that a started rewind removes.
   @ObservationIgnored var rewinding: [String: String] = [:]
+  /// The message of Personal whose notification the person opened. Its page takes it.
+  var openedMessage: String?
 
   init(host: String?) {
     self.host = host
     let last = host == nil ? nil : UserDefaults.standard.string(forKey: Self.modeKey)
-    let mode = last.flatMap(ChatMode.init) ?? .chat
-    (self.mode, area, place) = (mode, .mode(mode), host.map(WorkPlace.last) ?? .none)
+    let mode = ChatMode.listed.first { $0.rawValue == last } ?? .chat
+    area = last == ChatMode.personal.rawValue ? .personal : .mode(mode)
+    (self.mode, place) = (mode, host.map(WorkPlace.last) ?? .none)
   }
 
   private static let modeKey = "lastMode"
@@ -73,7 +76,10 @@ final class Navigator {
   /// Goes to what a notification is about, also from a sheet that is open.
   func go(to notice: PushNotice) {
     (isPairing, isSettingsOpen, isSidebarOpen) = (false, false, false)
-    if notice.subject == PushNotice.images {
+    if notice.isPersonal {
+      openedMessage = notice.messageId
+      pick(.personal)
+    } else if notice.subject == PushNotice.images {
       pick(.images)
     } else if notice.isDownload {
       pick(.engine)
@@ -89,6 +95,7 @@ final class Navigator {
   var subject: String? {
     guard !isPairing, !isSettingsOpen, !isSidebarOpen else { return nil }
     switch area {
+    case .personal: return PushNotice.personal
     case .images: return PushNotice.images
     case .engine: return nil
     case .mode(let mode): if case .conversation(let id) = page(mode) { return id } else { return nil }
@@ -97,9 +104,13 @@ final class Navigator {
 
   func pick(_ area: Area) {
     self.area = area
-    guard case .mode(let mode) = area else { return }
-    self.mode = mode
-    if host != nil { UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey) }
+    let last: ChatMode
+    switch area {
+    case .personal: last = .personal
+    case .mode(let mode): (self.mode, last) = (mode, mode)
+    case .images, .engine: return
+    }
+    if host != nil { UserDefaults.standard.set(last.rawValue, forKey: Self.modeKey) }
   }
 
   func choose(_ place: WorkPlace) {
@@ -117,12 +128,16 @@ final class Navigator {
 
   func draft(_ key: String) -> Draft {
     if let draft = drafts[key] { return draft }
-    let draft = Draft()
+    let draft = Draft(tracksPaste: key == Self.personalKey)
     drafts[key] = draft
     return draft
   }
 
-  func newDraft(_ mode: ChatMode) -> Draft { draft(mode == .chat ? "new-chat" : "new-work") }
+  func newDraft(_ mode: ChatMode) -> Draft { draft("new-\(mode.rawValue)") }
+
+  private static let personalKey = "personal"
+  /// The message to Personal. It belongs to no session, because the computer picks one.
+  var personalDraft: Draft { draft(Self.personalKey) }
 
   /// Forgets the draft of a deleted conversation and returns its uploads.
   func dropDraft(_ conversation: String) -> [Upload] { drafts.removeValue(forKey: conversation)?.uploads ?? [] }

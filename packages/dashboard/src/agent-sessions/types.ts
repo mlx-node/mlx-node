@@ -8,8 +8,8 @@ export interface SessionTokens {
   cached: number;
 }
 
-/** Who started a session: a terminal `mlx agent`, or the app in Chat or Work mode. */
-export type SessionOrigin = 'agent' | 'chat' | 'work';
+/** Who started a session: a terminal `mlx agent`, or the app in Chat, Work or Personal. */
+export type SessionOrigin = 'agent' | 'chat' | 'work' | 'personal';
 
 export interface SessionRow {
   id: string;

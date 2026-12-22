@@ -38,6 +38,7 @@ export const APP_ENTRIES: Readonly<Record<string, WorkspaceFile>> = {
   'chat/gmail/server': { package: '@mlx-node/dashboard', file: 'dist/chat/gmail/server.js' },
   'chat/browser/server': { package: '@mlx-node/dashboard', file: 'dist/chat/browser/server.js' },
   'chat/logins/server': { package: '@mlx-node/dashboard', file: 'dist/chat/logins/server.js' },
+  'chat/personal/server': { package: '@mlx-node/dashboard', file: 'dist/chat/personal/server.js' },
   // Imported by path by the packaged runtime probe (verify-cli.ts) to render a PDF with the shipped pdfjs and canvas.
   'clairic-pdf': { package: '@mlx-node/lm', file: 'dist/clairic-pdf.js' },
 };
@@ -46,8 +47,8 @@ export const APP_ENTRIES: Readonly<Record<string, WorkspaceFile>> = {
  * Modules that find files next to themselves with `new URL(…, import.meta.url)`. Each one gets a chunk of its own at
  * the path it has in its package, so `app/` stands where the package root stands: `runtime.js` reads
  * `../package.json` (the app manifest) and starts `./worker/db-worker.js`, `chat/service.js` hands the agent
- * `./web/server.js`, `./gmail/server.js`, `./browser/server.js` and `./logins/server.js`, and `chat/skills/manifest.js`
- * reads `../../../skills/`.
+ * `./web/server.js`, `./gmail/server.js`, `./browser/server.js`, `./logins/server.js` and `./personal/server.js`, and
+ * `chat/skills/manifest.js` reads `../../../skills/`.
  */
 export const APP_PINNED_MODULES: Readonly<Record<string, WorkspaceFile>> = {
   runtime: { package: '@mlx-node/dashboard', file: 'dist/runtime.js' },

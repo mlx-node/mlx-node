@@ -23,6 +23,7 @@
       isOffline = screen == "offline"
       isEngineOn = screen != "engine-stopped" && screen != "new-stopped" && screen != "images-stopped"
       if screen.hasPrefix("images-") { images = .init(rawValue: String(screen.dropFirst(7))) ?? .gallery }
+      if screen.hasPrefix("personal-") { personal = .init(rawValue: String(screen.dropFirst(9))) ?? .ready }
       gmail = DemoData.gmail
       requests = [["session": "work-reading", "phase": "prefill", "prefillDone": 12_400, "prefillTotal": 48_000]]
       let isOne = (screen.hasPrefix("work-") || screen.hasPrefix("chat-")) && Self.titles[screen] == nil

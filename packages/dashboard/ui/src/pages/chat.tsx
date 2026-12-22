@@ -804,7 +804,7 @@ export default function Chat(): ReactElement {
   const seesImages = modelRow?.images === true;
   const windowTokens = modelRow?.contextTokens ?? null;
   const family = modelRow?.family ?? null;
-  const pdfTool = host?.pdfTool[mode] ?? false;
+  const pdfTool = host?.pdfTool[mode === 'work' ? 'work' : 'chat'] ?? false;
   const bases = useMemo(
     () => (host === null ? [] : modelBases(host, resident, mode, modelValue, picked, { level: levelPicked, busy })),
     [host, resident, mode, modelValue, picked, levelPicked, busy],

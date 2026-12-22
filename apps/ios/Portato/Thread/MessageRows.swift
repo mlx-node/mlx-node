@@ -29,7 +29,7 @@ struct UserRow: View {
           .contextMenu {
             Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = message.text }
             Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
-            if context.agent == nil, !message.isInterjection, !message.isNote {
+            if context.canBranch, !message.isInterjection, !message.isNote {
               Divider()
               Button("Rewind to here…", systemImage: "arrow.uturn.backward") { context.rewind(index) }
               Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
@@ -174,7 +174,7 @@ struct AssistantRow: View {
         Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = text }
         Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(text) }
         ShareLink(item: text)
-        if context.agent == nil {
+        if context.canBranch {
           Divider()
           Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
         }

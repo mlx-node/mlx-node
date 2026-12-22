@@ -65,11 +65,16 @@ import {
   agentPartition,
   applyAttachPlan,
   attachPlan,
+  BACKGROUND_GET_MESSAGE,
+  BACKGROUND_MESSAGE,
+  type BackgroundState,
   BROWSER_FALLBACK_NAME,
   BROWSER_MESSAGE,
   BROWSER_REQUEST_MESSAGE,
   browserShortName,
   CLOSE_QUERY_TIMEOUT_MS,
+  CONTROL_PANEL_BACKGROUND_CHANNEL,
+  CONTROL_PANEL_BACKGROUND_GET_CHANNEL,
   CONTROL_PANEL_BROWSER_CHANNEL,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
   CONTROL_PANEL_CLOSE_ANSWER_CHANNEL,
@@ -78,6 +83,7 @@ import {
   CONTROL_PANEL_NOTIFICATIONS_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
   CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
+  CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL,
   CONTROL_PANEL_PICK_FOLDER_CHANNEL,
   CONTROL_PANEL_PORT_CHANNEL,
   CONTROL_PANEL_PREVIEW_CHANNEL,
@@ -92,6 +98,7 @@ import {
   NOTIFICATIONS_GET_MESSAGE,
   NOTIFICATIONS_MESSAGE,
   NOTIFICATIONS_SET_MESSAGE,
+  OPEN_AT_LOGIN_SET_MESSAGE,
   OPEN_TARGET_CHANNEL,
   OPEN_TARGET_MESSAGE,
   OPEN_TARGET_READY_CHANNEL,
@@ -116,11 +123,13 @@ import {
   classifyNavigation,
   classifyPreviewNavigation,
   closeWindowAction,
+  createBackgroundGet,
   createBrowserAnswer,
   createCloseQuery,
   createFolderPicker,
   createNotificationsGet,
   createNotificationsSet,
+  createOpenAtLoginSet,
   createPreviewAnswer,
   createPreviewOpener,
   createStatusIconGet,
@@ -880,11 +889,13 @@ const BAD_NOTIFICATIONS: unknown[] = [
   undefined,
   'all',
   {},
-  { needs: true, finished: true },
-  { needs: 1, finished: true, sound: 'all' },
-  { needs: true, finished: 'yes', sound: 'all' },
-  { needs: true, finished: true, sound: 'loud' },
-  { needs: true, finished: true, sound: 'all', volume: 1 },
+  { needs: true, finished: true, tells: 'words' },
+  { needs: true, finished: true, sound: 'all' },
+  { needs: 1, finished: true, tells: 'words', sound: 'all' },
+  { needs: true, finished: 'yes', tells: 'words', sound: 'all' },
+  { needs: true, finished: true, tells: true, sound: 'all' },
+  { needs: true, finished: true, tells: 'words', sound: 'loud' },
+  { needs: true, finished: true, tells: 'words', sound: 'all', volume: 1 },
 ];
 
 describe('the notification settings handlers', () => {
@@ -910,7 +921,7 @@ describe('the notification settings handlers', () => {
 
   it('reads and updates the settings for our window and replies with the resulting ones', () => {
     const t = setup();
-    const next = { needs: false, finished: true, sound: 'off' };
+    const next = { needs: false, finished: true, tells: 'fixed', sound: 'off' };
     t.get({ sender: t.contents }, 'req-1');
     t.set({ sender: t.contents }, 'req-2', next);
     expect(t.sent).toEqual([
@@ -922,7 +933,7 @@ describe('the notification settings handlers', () => {
 
   it('ignores another sender, a bad request id and settings of another shape', () => {
     const t = setup();
-    const next = { needs: false, finished: false, sound: 'off' };
+    const next = { needs: false, finished: false, tells: 'off', sound: 'off' };
     const stranger = { send: (...args: unknown[]) => t.sent.push(args) };
     t.get({ sender: stranger }, 'x');
     t.set({ sender: stranger }, 'x', next);
@@ -931,6 +942,75 @@ describe('the notification settings handlers', () => {
     for (const value of BAD_NOTIFICATIONS) t.set({ sender: t.contents }, 'req-bad', value);
     expect(t.sent).toEqual([]);
     expect(t.current()).toBe(DEFAULT_SETTINGS.notifications);
+  });
+});
+
+describe('the background handlers', () => {
+  function setup() {
+    const sent: unknown[][] = [];
+    const contents = { send: (...args: unknown[]) => sent.push(args) };
+    const asked: boolean[] = [];
+    let login: BackgroundState['openAtLogin'] = { on: false, needsApproval: false };
+    const deps = {
+      contents: () => contents,
+      get: (): BackgroundState => ({ openAtLogin: login, closingQuits: true }),
+      setOpenAtLogin: (on: boolean) => {
+        asked.push(on);
+        // macOS takes the switch and waits for the person.
+        login = { on, needsApproval: on };
+      },
+    };
+    return {
+      sent,
+      contents,
+      asked,
+      get: createBackgroundGet<typeof contents>(deps),
+      set: createOpenAtLoginSet<typeof contents>(deps),
+    };
+  }
+
+  it('answers with what the system says after the switch, not with what the page asked for', () => {
+    const t = setup();
+    t.get({ sender: t.contents }, 'req-1');
+    t.set({ sender: t.contents }, 'req-2', true);
+    expect(t.sent).toEqual([
+      [
+        CONTROL_PANEL_BACKGROUND_CHANNEL,
+        'req-1',
+        { openAtLogin: { on: false, needsApproval: false }, closingQuits: true },
+      ],
+      [
+        CONTROL_PANEL_BACKGROUND_CHANNEL,
+        'req-2',
+        { openAtLogin: { on: true, needsApproval: true }, closingQuits: true },
+      ],
+    ]);
+  });
+
+  it('changes nothing for another sender, a bad request id or a value that is no switch', () => {
+    const t = setup();
+    const stranger = { send: (...args: unknown[]) => t.sent.push(args) };
+    t.get({ sender: stranger }, 'x');
+    t.set({ sender: stranger }, 'x', true);
+    t.get({ sender: t.contents }, '');
+    t.set({ sender: t.contents }, 'x'.repeat(65), true);
+    for (const on of ['true', 1, null, undefined, {}]) t.set({ sender: t.contents }, 'req', on);
+    expect(t.asked).toEqual([]);
+    expect(t.sent).toEqual([]);
+  });
+
+  it('survives a window that goes away in the middle', () => {
+    const contents = {
+      send: () => {
+        throw new Error('Object has been destroyed');
+      },
+    };
+    const get = createBackgroundGet<typeof contents>({
+      contents: () => contents,
+      get: () => ({ openAtLogin: null, closingQuits: false }),
+      setOpenAtLogin: () => undefined,
+    });
+    expect(() => get({ sender: contents }, 'req')).not.toThrow();
   });
 });
 
@@ -1261,7 +1341,7 @@ describe('the preload contract', () => {
     expect(UI_STATUS_ICON_MESSAGE).toBe(STATUS_ICON_MESSAGE);
   });
 
-  it('hard-codes the notification settings and open target channels and page messages', () => {
+  it('hard-codes the notification settings, background and open target channels and page messages', () => {
     for (const [name, value] of Object.entries({
       CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL,
       CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL,
@@ -1269,6 +1349,12 @@ describe('the preload contract', () => {
       NOTIFICATIONS_GET_MESSAGE,
       NOTIFICATIONS_SET_MESSAGE,
       NOTIFICATIONS_MESSAGE,
+      CONTROL_PANEL_BACKGROUND_GET_CHANNEL,
+      CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL,
+      CONTROL_PANEL_BACKGROUND_CHANNEL,
+      BACKGROUND_GET_MESSAGE,
+      OPEN_AT_LOGIN_SET_MESSAGE,
+      BACKGROUND_MESSAGE,
       OPEN_TARGET_CHANNEL,
       OPEN_TARGET_MESSAGE,
       OPEN_TARGET_READY_CHANNEL,
@@ -1287,7 +1373,7 @@ describe('the preload contract', () => {
   });
 
   describe('the preload, run', () => {
-    const GOOD: NotificationSettings = { needs: false, finished: true, sound: 'all' };
+    const GOOD: NotificationSettings = { needs: false, finished: true, tells: 'fixed', sound: 'all' };
 
     function run() {
       const { electron, sent, listeners } = fakeElectron();
@@ -1333,6 +1419,41 @@ describe('the preload contract', () => {
       expect(t.posted).toHaveLength(1);
     });
 
+    it('asks MAIN about the background and passes its answer, and only with every field right', () => {
+      const t = run();
+      const background = { openAtLogin: { on: true, needsApproval: false }, closingQuits: false };
+      t.fromPage({ type: BACKGROUND_GET_MESSAGE, requestId: 'a' });
+      t.fromPage({ type: OPEN_AT_LOGIN_SET_MESSAGE, requestId: 'b', on: true });
+      const asked = [
+        { channel: CONTROL_PANEL_BACKGROUND_GET_CHANNEL, args: ['a'] },
+        { channel: CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL, args: ['b', true] },
+      ];
+      expect(t.sent).toEqual(asked);
+      t.fromPage({ type: BACKGROUND_GET_MESSAGE, requestId: '' });
+      t.fromPage({ type: OPEN_AT_LOGIN_SET_MESSAGE, requestId: 'c', on: 'true' });
+      t.fromPage({ type: OPEN_AT_LOGIN_SET_MESSAGE, on: true });
+      expect(t.sent).toEqual(asked);
+
+      t.fromMain(CONTROL_PANEL_BACKGROUND_CHANNEL, 'b', background);
+      t.fromMain(CONTROL_PANEL_BACKGROUND_CHANNEL, 'd', { openAtLogin: null, closingQuits: true });
+      const answers = [
+        { type: BACKGROUND_MESSAGE, requestId: 'b', background },
+        { type: BACKGROUND_MESSAGE, requestId: 'd', background: { openAtLogin: null, closingQuits: true } },
+      ];
+      expect(t.posted).toEqual(answers);
+      for (const bad of [
+        null,
+        { openAtLogin: null },
+        { closingQuits: true },
+        { openAtLogin: true, closingQuits: true },
+        { openAtLogin: { on: true }, closingQuits: true },
+        { openAtLogin: null, closingQuits: true, path: '/Applications' },
+      ]) {
+        t.fromMain(CONTROL_PANEL_BACKGROUND_CHANNEL, 'e', bad);
+      }
+      expect(t.posted).toEqual(answers);
+    });
+
     it('posts each open target with exactly its keys, and tells MAIN that the page listens and that it took one', () => {
       const t = run();
       const targets: OpenTarget[] = [
@@ -1340,6 +1461,8 @@ describe('the preload contract', () => {
         { kind: 'conversation', id: 'x'.repeat(200), mode: 'work' },
         { kind: 'images' },
         { kind: 'models' },
+        { kind: 'personal' },
+        { kind: 'personal', message: 'm1' },
       ];
       for (const target of targets) t.fromMain(OPEN_TARGET_CHANNEL, target);
       expect(t.posted).toEqual(targets.map((target) => ({ type: OPEN_TARGET_MESSAGE, target })));
@@ -1348,6 +1471,10 @@ describe('the preload contract', () => {
         'images',
         { kind: 'settings' },
         { kind: 'images', id: 'x' },
+        { kind: 'personal', id: 'm1' },
+        { kind: 'personal', message: '' },
+        { kind: 'personal', message: 'x'.repeat(201) },
+        { kind: 'personal', message: 'm1', url: 'https://example.com' },
         { kind: 'conversation', id: 'conv-1' },
         { kind: 'conversation', id: '', mode: 'chat' },
         { kind: 'conversation', id: 'x'.repeat(201), mode: 'chat' },
@@ -1388,7 +1515,7 @@ describe('the preload contract', () => {
    * judges whether it is alive. The preload forwards only the pinned page
    * requests below, and none carries that power.
    */
-  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon, two notification settings, two open target and close-query answer messages to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview, four agent tab, two status icon, two notification settings, two background, two open target and close-query answer messages to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -1412,6 +1539,8 @@ describe('the preload contract', () => {
       'CONTROL_PANEL_STATUS_ICON_SET_CHANNEL',
       'CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL',
       'CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL',
+      'CONTROL_PANEL_BACKGROUND_GET_CHANNEL',
+      'CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL',
       'OPEN_TARGET_READY_CHANNEL',
       'OPEN_TARGET_TAKEN_CHANNEL',
       'CONTROL_PANEL_CLOSE_ANSWER_CHANNEL',

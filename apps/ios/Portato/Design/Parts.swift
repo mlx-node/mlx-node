@@ -277,3 +277,19 @@ struct FlowLayout: Layout {
     return (CGSize(width: widest, height: y + line), frames)
   }
 }
+
+/// A number on a bar button, drawn and not a text: a folded iPhone Duo keeps only buttons without text in its side bar.
+/// A button that gets a text later does not find its new place and covers the page.
+struct CountBadge: View {
+  let count: Int
+
+  var body: some View {
+    Canvas { context, size in
+      context.fill(Capsule().path(in: CGRect(origin: .zero, size: size)), with: .color(Theme.accentStrong))
+      let number = Text("\(count)").font(.ui(.caption2, .medium)).monospacedDigit().foregroundStyle(Theme.background)
+      context.draw(number, at: CGPoint(x: size.width / 2, y: size.height / 2))
+    }
+    .frame(width: count > 9 ? 22 : 16, height: 16)
+    .dynamicTypeSize(.large)
+  }
+}

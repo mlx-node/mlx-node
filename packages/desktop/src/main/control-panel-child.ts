@@ -7,7 +7,7 @@
  * Same split as `child-utility.ts` vs `supervisor/state.ts`.
  */
 
-import type { AgentTabAnswer, AgentTabEvent } from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent, PersonalCommand, Presence } from '@mlx-node/dashboard';
 import { MessageChannelMain, utilityProcess, type WebContents } from 'electron';
 
 import { BROWSER_EVENT_MESSAGE, BROWSER_REPLY_MESSAGE } from '../control-panel/browser-messages.js';
@@ -19,6 +19,7 @@ import {
   REMOTE_REPLY_MESSAGE,
   REMOTE_STATE_MESSAGE,
 } from '../control-panel/liveness.js';
+import { PERSONAL_COMMAND_MESSAGE, POWER_MESSAGE } from '../control-panel/personal-messages.js';
 import type { ControlPanelChild, BrokerDeps, BrokerPort } from './broker.js';
 import { CONTROL_PANEL_PORT_CHANNEL } from './window-policy.js';
 
@@ -92,6 +93,12 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
         },
         sendPeekSaves(saves: unknown[]): void {
           child.postMessage({ type: PEEK_SAVES_MESSAGE, saves });
+        },
+        sendPresence(presence: Presence): void {
+          child.postMessage({ type: POWER_MESSAGE, presence });
+        },
+        sendPersonalCommand(command: PersonalCommand): void {
+          child.postMessage({ type: PERSONAL_COMMAND_MESSAGE, command });
         },
         sendRemotePort(port: BrokerPort, portId: string): void {
           child.postMessage({ type: REMOTE_PORT_MESSAGE, portId }, [port as unknown as Electron.MessagePortMain]);

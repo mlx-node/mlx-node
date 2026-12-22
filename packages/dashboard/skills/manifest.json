@@ -77,6 +77,38 @@
           "bytes": 8787
         }
       ]
+    },
+    "portato-personal": {
+      "root": "own/portato-personal",
+      "upstream": null,
+      "skills": [
+        "background-task",
+        "make-a-routine",
+        "watch-something",
+        "plan-my-day"
+      ],
+      "files": [
+        {
+          "path": "skills/background-task/SKILL.md",
+          "sha256": "ff880dd37118b6bcb68fdb97410a6715014b29f99ad8c17111b11367834abd42",
+          "bytes": 1421
+        },
+        {
+          "path": "skills/make-a-routine/SKILL.md",
+          "sha256": "5aa88dd4b2cf13678db14d4c9f8c7088737ec257788cbec660a5d87e0d744909",
+          "bytes": 1748
+        },
+        {
+          "path": "skills/plan-my-day/SKILL.md",
+          "sha256": "3191392bf5bfeb0225fb8471b4ff562e95ff530bfbc9e7448cb9e7d223347aba",
+          "bytes": 1138
+        },
+        {
+          "path": "skills/watch-something/SKILL.md",
+          "sha256": "5ab90934ff1de8fed338459f1908fad2c759463745af1205cd23352b5ca77c40",
+          "bytes": 1780
+        }
+      ]
     }
   }
 }

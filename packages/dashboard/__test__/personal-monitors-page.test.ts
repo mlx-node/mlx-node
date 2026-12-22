@@ -1,0 +1,187 @@
+import { describe, expect, it } from 'vite-plus/test';
+
+import { pageChanges, pageSide, siftNoise, type Streaks } from '../src/personal/monitor/page-diff.js';
+import { isAgo, isClock, lookForTerms, pageUnits, shapeOf, unitsAround } from '../src/personal/monitor/page-units.js';
+
+/** The changes between two pages as short lines. */
+function changes(old: string[], now: string[]): string[] {
+  return pageChanges(pageSide(old), pageSide(now)).map((change) => {
+    if (change.type === 'gone') return `gone ${old[change.old]}`;
+    if (change.type === 'new') return `new ${now[change.now]}`;
+    if (change.type === 'other') return `${old[change.old]} -> ${now[change.now]}`;
+    return change.numbers.map(({ from, to }) => `${from} => ${to}`).join(', ');
+  });
+}
+
+const LONG = 'A paragraph that is long enough to say by itself what it is about.';
+const LONG_2 = 'Another paragraph that is long enough to stand on its own feet here.';
+
+describe('the paragraphs of a page', () => {
+  it('splits a long paragraph into sentences, so an edit in it is one small change', () => {
+    const text = (price: string): string =>
+      `${LONG} ${LONG_2} The card costs ${price} in our shop from today on, while stocks last. ${LONG_2} ${LONG} ${LONG_2} ${LONG}`;
+    const old = pageUnits(text('1,599.00 €'));
+    const now = pageUnits(text('1,499.00 €'));
+    expect(old.length).toBeGreaterThan(4);
+    expect(changes(old, now)).toEqual(['1,599.00 => 1,499.00']);
+  });
+
+  it('cuts text without an end, and never inside a character', () => {
+    const units = pageUnits('😀'.repeat(1_200));
+    expect(units.every((unit) => unit.length <= 1_000 && !unit.includes('\ufffd'))).toBe(true);
+    expect(units.join('')).toBe('😀'.repeat(1_200));
+  });
+
+  it('splits sentences of a language that writes no spaces', () => {
+    expect(pageUnits('チケットは本日の午後六時まで販売しています。'.repeat(30)).length).toBeGreaterThan(5);
+  });
+
+  it('reads one number with its marks, and thousands with a space', () => {
+    expect(shapeOf('Price: 1,599.00 €').numbers).toEqual(['1,599.00']);
+    expect(shapeOf('1 599 € statt 1 799 €')).toEqual({ mask: '# € statt # €', numbers: ['1 599', '1 799'] });
+    expect(shapeOf('Room 12, 2026 100 people').numbers).toEqual(['12', '2026', '100']);
+    expect(shapeOf('Updated 2026-12-22 at 12:31.').numbers).toEqual(['2026-12-22', '12:31']);
+  });
+
+  it('knows a clock, a date and an age, and takes no score or price for one', () => {
+    expect(['12:31', '08:00:05', '2026-12-22', '22.12.26'].every(isClock)).toBe(true);
+    expect(['2:1', '1.599.000', '1,599', '12'].some(isClock)).toBe(false);
+    expect(['3 hours ago', 'vor 3 Stunden', '3時間前', 'il y a 3 heures'].every(isAgo)).toBe(true);
+    expect(isAgo('Price 300')).toBe(false);
+  });
+});
+
+describe('the words to look for', () => {
+  const units = ['Header', 'Tickets', 'On sale', 'Footer', 'Inside', 'Größe L'];
+
+  it('picks each paragraph with the words, and its neighbours', () => {
+    expect(unitsAround(units, lookForTerms('tickets'))).toEqual(['Header', 'Tickets', 'On sale']);
+    expect(unitsAround(units, lookForTerms('grösse, GRÖßE'))).toEqual(['Inside', 'Größe L']);
+    expect(unitsAround(units, lookForTerms('nothing here'))).toEqual([]);
+    expect(unitsAround(units, lookForTerms(null))).toEqual(units);
+    expect(unitsAround(units, lookForTerms(' , ;'))).toEqual(units);
+  });
+
+  it('takes a short word only when it stands alone', () => {
+    expect(unitsAround(['Inside', 'x', 'y', 'In stock'], lookForTerms('"in stock"'))).toEqual(['y', 'In stock']);
+  });
+
+  it('keeps the comma of a number', () => {
+    expect(lookForTerms('1,599 €, sold out')).toEqual([
+      ['1,599', '€'],
+      ['sold', 'out'],
+    ]);
+  });
+});
+
+describe('what changed', () => {
+  it('sees two short words that change places under their labels', () => {
+    const old = ['Small', 'In stock', 'Large', 'Sold out'];
+    expect(changes(old, ['Small', 'Sold out', 'Large', 'In stock'])).toEqual([
+      'In stock -> Sold out',
+      'Sold out -> In stock',
+    ]);
+    expect(changes(old, ['Small', 'In stock', 'Large', 'In stock'])).toEqual(['Sold out -> In stock']);
+  });
+
+  it('says nothing about a paragraph that only moved', () => {
+    expect(changes([LONG, 'Buy', LONG_2, 'Sold'], [LONG_2, 'Sold', LONG, 'Buy'])).toEqual([]);
+    expect(changes(['Top', 'Menu', LONG], ['Top', LONG, 'Menu'])).toEqual([]);
+  });
+
+  it('says only what is new when something goes in before short paragraphs', () => {
+    expect(changes(['News', 'A', 'B', 'C'], ['News', 'X', 'A', 'B', 'C'])).toEqual(['new X']);
+    expect(changes(['News', 'X', 'A', 'B', 'C'], ['News', 'A', 'B', 'C'])).toEqual(['gone X']);
+    expect(changes(['Buy', 'Buy', 'Buy'], ['Buy', 'Buy'])).toEqual(['gone Buy']);
+  });
+
+  it('pairs a number that changed while the paragraph moved', () => {
+    const price = (value: string): string => `The graphics card costs ${value} € with the cooler in the box.`;
+    expect(changes([price('1599'), LONG, LONG_2], [LONG, LONG_2, price('1499')])).toEqual(['1599 => 1499']);
+  });
+
+  it('takes a list that is replaced as a whole for new text', () => {
+    const list = (word: string): string[] => [
+      'News',
+      ...Array.from({ length: 12 }, (_, i) => `${word} ${'abcdefghijkl'[i]}`),
+    ];
+    const result = changes(list('Old'), list('Fresh'));
+    expect(result.filter((change) => change.startsWith('new '))).toHaveLength(12);
+    expect(result.filter((change) => change.startsWith('gone '))).toHaveLength(12);
+    // The same button under each headline does not make each headline a changed one.
+    const withButtons = (word: string): string[] => list(word).flatMap((text) => [text, 'Read more']);
+    expect(changes(withButtons('Old'), withButtons('Fresh')).filter((change) => change.includes('->'))).toEqual([]);
+  });
+
+  it('is fast for two large pages with nothing in common, and for thousands of equal lines', () => {
+    const page = (word: string): string[] => Array.from({ length: 4_000 }, (_, i) => `${word} line ${i} of the page`);
+    const started = performance.now();
+    expect(changes(page('old'), page('new'))).toHaveLength(8_000);
+    expect(changes(Array(4_000).fill('Buy'), Array(3_999).fill('Buy'))).toEqual(['gone Buy']);
+    expect(performance.now() - started).toBeLessThan(3_000);
+  });
+});
+
+describe('noise', () => {
+  /** Follows a page through its looks: the changes that count at each one. */
+  function follow(pages: string[][]): Array<{ told: number; ignored: string[] }> {
+    let streaks: Streaks = {};
+    return pages.slice(1).map((page, i) => {
+      const old = pageSide(pages[i]!);
+      const now = pageSide(page);
+      const sifted = siftNoise(pageChanges(old, now), old, now, streaks);
+      streaks = sifted.streaks;
+      return { told: sifted.changes.length, ignored: sifted.ignored.map((item) => item.value ?? 'text') };
+    });
+  }
+  const rest = Array.from({ length: 14 }, (_, i) => `${LONG} Part ${'abcdefghijklmn'[i]}.`);
+
+  it('leaves out what changed in each of the last three looks, and hears it again after a quiet one', () => {
+    const page = (visitors: string): string[] => [...rest, `Visitors today: ${visitors}`];
+    const looks = follow([page('10'), page('12'), page('15'), page('19'), page('23'), page('23'), page('30')]);
+    expect(looks.map((look) => look.told)).toEqual([1, 1, 0, 0, 0, 1]);
+    expect(looks[2]!.ignored).toEqual(['19']);
+  });
+
+  it('leaves out one number of a paragraph and still tells the other one', () => {
+    const page = (price: string, at: string): string[] => [...rest, `Price ${price} €, last checked by us at ${at}`];
+    const looks = follow([
+      page('1599', '08:00'),
+      page('1599', '09:00'),
+      page('1599', '10:00'),
+      page('1599', '11:00'),
+      page('1499', '12:00'),
+    ]);
+    expect(looks.map((look) => look.told)).toEqual([1, 1, 0, 1]);
+    expect(looks[3]!.ignored).toEqual(['12:00']);
+  });
+
+  it('leaves out an ad that is another one each time', () => {
+    const page = (ad: string): string[] => [rest[0]!, ad, ...rest.slice(1)];
+    expect(follow([page('Shoes'), page('Cars'), page('Tea'), page('Beds')]).map((look) => look.told)).toEqual([
+      1, 1, 0,
+    ]);
+  });
+
+  it('never takes a growing list for noise', () => {
+    const page = (count: number): string[] => [
+      'News',
+      ...Array.from({ length: count }, (_, i) => `Order ${count - i} has left our house`),
+      ...rest,
+    ];
+    expect(follow([page(1), page(2), page(3), page(4), page(5)]).map((look) => look.told)).toEqual([1, 1, 1, 1]);
+  });
+
+  it('goes on telling the one thing the person watches, but not its clock', () => {
+    const page = (price: string, at: string): string[] => ['Bitcoin', `${price} €`, `Updated ${at}`];
+    const looks = follow([
+      page('61000', '08:00'),
+      page('62000', '09:00'),
+      page('60500', '10:00'),
+      page('60400', '11:00'),
+      page('49000', '12:00'),
+    ]);
+    expect(looks.map((look) => look.told)).toEqual([2, 2, 1, 1]);
+    expect(looks[3]!.ignored).toEqual(['12:00']);
+  });
+});

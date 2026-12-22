@@ -61,7 +61,7 @@ import Testing
     try await eventually("the lists and the state") { @MainActor in
       session.conversations(.chat) != nil && session.conversations(.work) != nil && session.state != nil
     }
-    let all = ChatMode.allCases.flatMap { session.conversations($0) ?? [] }
+    let all = ChatMode.listed.flatMap { session.conversations($0) ?? [] }
     #expect(all.count == 9 && session.state?.waitingCount(.work) == 3)
     #expect(session.state?.model(session.state?.defaultModelId) != nil)
     for item in all {
@@ -262,5 +262,85 @@ import Testing
     #expect(history.steps.count == seconds.count - 1, "\(history.steps.map(\.total)) \(seconds)")
     #expect(history.steps.allSatisfy { $0.total <= 3 && $0.total.rounded() == $0.total })
     #expect(engine.seconds(from: seconds[seconds.count - 1] + 100).isEmpty)
+  }
+
+  // MARK: Personal
+
+  /// Opens Personal of `start` with every list, as its page and the sheet do.
+  private func personal(_ start: DemoPersonal.Start) async throws -> PersonalStore {
+    var scene = DemoScene()
+    scene.personal = start
+    let session = HostSession(host: .demo, channel: DemoChannel(scene, picture: Data(), pace: 0), isDemo: true)
+    session.start()
+    for list in PersonalStore.List.allCases { Task { await session.personal.use(list) } }
+    try await eventually("Personal") { @MainActor in
+      let store = session.personal
+      let isReady = store.state?.isRunning != true || (store.jobs != nil && store.messages != nil && store.thread.isLoaded)
+      return store.problem != nil || (store.state != nil && isReady)
+    }
+    return session.personal
+  }
+
+  @Test func everyStartOfPersonalOpens() async throws {
+    #expect(try await personal(.old).problem == .tooOld)
+    #expect(try await personal(.first).state?.isSetUp == false)
+    #expect(try await personal(.off).state?.isRunning == false)
+    #expect(try await personal(.paused).state?.isPaused == true)
+    #expect(try await personal(.unset).state?.notSet != nil)
+    let empty = try await personal(.empty)
+    #expect(empty.rows().count { if case .card = $0.body { true } else { false } } == 1 && empty.thread.isEmpty)
+    let change = try await personal(.draft)
+    #expect(change.jobs?.contains { $0.state == .on && $0.proposal != nil } == true)
+    let ready = try await personal(.ready)
+    let calls = ready.rows().flatMap { row -> [PersonalCall] in
+      guard case .turn(let part, let range) = row.body, let entries = ready.thread.store(of: part)?.state.entries
+      else { return [] }
+      return entries[range].compactMap(\.personalCall)
+    }
+    // Each record of the thread is in the lists, so that its row has words and buttons.
+    #expect(calls.count == 3 && calls.allSatisfy(\.hasRecord))
+    #expect(ready.thread.newestProposals == ["j_papers": "p3"] && ready.job("j_papers")?.isProposed == true)
+    try await eventually("the change") { @MainActor in ready.changes[5]?.isUndone == false }
+    #expect(ready.needs == 2 && ready.hasNews)
+  }
+
+  @Test func theFirstMessageSetsAReminderThatComes() async throws {
+    let store = try await personal(.empty)
+    try await store.send("Remind me in 2 minutes to stretch", pasted: [])
+    let thread = try #require(store.thread.live)
+    Task { await thread.follow() }
+    try await eventually("the message") { @MainActor in store.messages?.first?.kind == .reminder }
+    try await eventually("the answer") { @MainActor in thread.state.isLoaded && !thread.state.isBusy }
+    let set = thread.state.entries.compactMap(\.personalCall).first
+    guard case .reminder(let id, _)? = set?.head else { return #expect(Bool(false), "no reminder") }
+    #expect(store.messages?.first?.jobId == id && store.isUnread(store.messages?.first?.id ?? ""))
+    try await store.send("And now?", pasted: [])
+    try await eventually("the second answer") { @MainActor in !thread.state.isBusy && answers(thread).count == 2 }
+    #expect(store.thread.live === thread && thread.state.entries.compactMap(\.personalCall).count == 1)
+  }
+
+  @Test func theButtonsOfPersonalWork() async throws {
+    let store = try await personal(.ready)
+    let draft = try #require(store.job("j_papers"))
+    try await store.answer(proposal: draft, accept: true)
+    #expect(store.job("j_papers")?.state == .on && store.job("j_papers")?.nextAt != nil)
+    // The card of before does not turn on what it does not show.
+    await #expect(throws: RemoteError.self) { try await store.answer(proposal: draft, accept: true) }
+    #expect(try await store.answer("m_4", .later(.hour)) == .sent)
+    #expect(store.message("m_4")?.state == .later && store.message("m_4")?.laterUntil != nil)
+    // A state from before the answer can still be on its way.
+    try await eventually("the state") { @MainActor in !store.isUnread("m_4") && store.needs == 0 }
+    let change = try #require(try await store.delete(note: "n_1"))
+    #expect(store.notes?.contains { $0.id == "n_1" } == false)
+    try await store.undo(change: change)
+    try await eventually("the note") { @MainActor in store.notes?.contains { $0.id == "n_1" } == true }
+    try await store.delete(job: "j_bins")
+    #expect(store.job("j_bins") == nil)
+    try await store.restore(job: "j_bins")
+    #expect(store.job("j_bins") != nil)
+    try await store.pause(until: .tomorrow)
+    #expect(store.state?.isPaused == true && store.state?.pausedUntil != nil)
+    try await store.turn(on: false)
+    #expect(store.state?.isRunning == false && store.needs == 0)
   }
 }

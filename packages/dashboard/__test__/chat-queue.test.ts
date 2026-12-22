@@ -214,6 +214,48 @@ describe('ConversationQueue', () => {
   });
 });
 
+describe('a message to Personal in the queue', () => {
+  const PASTE = 'Dear tenant, we inform you that the water is off on Monday from 9 to 12 in the whole house.';
+  const thread = { pasted: [PASTE], about: 'job:j1', modelId: 'qwen3.5-9b' };
+  const pastedAfter = (from: string, to: string, pasted: string[] = [PASTE]): string[] | undefined => {
+    const queue = new ConversationQueue();
+    const { id } = queue.add(row(from, { thread: { ...thread, pasted } }))!;
+    queue.edit(id, to);
+    return queue.next()?.thread?.pasted;
+  };
+
+  it('an edit never turns pasted words into typed ones', () => {
+    expect(pastedAfter(`note this: ${PASTE}`, `remember this: ${PASTE}`)).toEqual([PASTE]);
+    expect(pastedAfter(`note this: ${PASTE}`, 'note this')).toEqual([]);
+    const changed = `note this: ${PASTE.replace('Monday', 'Tuesday')}`;
+    expect(pastedAfter(`note this: ${PASTE}`, changed)).toEqual([changed]);
+    const end = `note this: ${PASTE.slice(40)}`;
+    expect(pastedAfter(`note this: ${PASTE}`, end)).toEqual([end]);
+  });
+
+  it('a long text that an edit makes longer counts as pasted; a small change to one does not', () => {
+    const long = 'I typed this. '.repeat(80);
+    expect(pastedAfter(long, `${long}Yes.`, [])).toEqual([]);
+    expect(pastedAfter('see:', `see: ${long}`, [])).toEqual([`see: ${long}`]);
+    expect(pastedAfter('see:', 'see: the letter of my landlord', [])).toEqual([]);
+  });
+
+  it('keeps its extras over a restart, and a row with a bad one is dropped', () => {
+    const stored = { id: 'a1', ...row('hi', { thread }) };
+    expect(readComposerRecord(JSON.stringify({ queue: [stored] })).queue).toEqual([stored]);
+    for (const bad of [
+      null,
+      'x',
+      {},
+      { ...thread, pasted: [1] },
+      { ...thread, about: 3 },
+      { pasted: [], about: null },
+    ]) {
+      expect(readComposerRecord(JSON.stringify({ queue: [{ ...stored, thread: bad }] }))).toEqual({ queue: [] });
+    }
+  });
+});
+
 describe('the composer store', () => {
   let root: string;
   let store: ComposerStore;

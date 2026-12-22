@@ -1,0 +1,275 @@
+import PortatoKit
+import SwiftUI
+
+/// What matters now, and the ways to the lists of Personal.
+struct TodaySheet: View {
+  enum Place: Hashable { case messages, message(String), jobs, job(String), memory }
+
+  let session: HostSession
+  /// Goes to the message box of the page below.
+  let ask: (PersonalSubject) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var path: [Place]
+  @State private var actions: PersonalActions
+  @State private var editing: PersonalJob?
+  @State private var detent: PresentationDetent
+
+  init(session: HostSession, path: [Place], ask: @escaping (PersonalSubject) -> Void) {
+    self.session = session
+    self.ask = ask
+    _path = State(initialValue: path)
+    _actions = State(initialValue: PersonalActions(session: session))
+    _detent = State(initialValue: path.isEmpty ? .medium : .large)
+  }
+
+  private var store: PersonalStore { session.personal }
+  private var notice: Notice { actions.notice }
+
+  var body: some View {
+    NavigationStack(path: $path) {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 24) {
+          if let today = store.today { content(today) } else if let failure = store.failures[.today] {
+            ProblemLine(text: failure)
+          } else if session.link.isOnline {
+            ProgressView().frame(maxWidth: .infinity).padding(40).accessibilityLabel("Loading today")
+          }
+          lists
+        }
+        .padding(20)
+        .readableWidth()
+      }
+      .background(Theme.background)
+      .motion(Motion.smooth, value: store.today)
+      .navigationTitle("Today")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar { close }
+      .navigationDestination(for: Place.self) { place in
+        destination(place).background(Theme.background).toolbar { close }
+      }
+    }
+    .safeAreaInset(edge: .bottom, spacing: 0) {
+      if notice.line != nil {
+        NoticeRow(notice: notice).padding(.vertical, 10).padding(.horizontal, 8).background(Theme.background)
+      }
+    }
+    .motion(Motion.smooth, value: notice.line)
+    .foregroundStyle(Theme.foreground)
+    .tint(Theme.foreground)
+    .presentationDetents([.medium, .large], selection: $detent)
+    .presentationDragIndicator(.visible)
+    .sheet(item: $editing) { job in PlanEditor(session: session, subject: .job(job)) {} }
+    .task { await store.use(.today) }
+    .onChange(of: path) { if !path.isEmpty { detent = .large } }
+    .onAppear {
+      actions.ask = ask
+      actions.edit = { editing = $0 }
+      actions.openMessage = { path.append(.message($0)) }
+      actions.openJob = { path.append(.job($0)) }
+    }
+    .onDisappear { actions.disconnect() }
+  }
+
+  private var close: some ToolbarContent {
+    ToolbarItem(placement: .topBarTrailing) { Button("Close", systemImage: "xmark") { dismiss() } }
+  }
+
+  @ViewBuilder private func destination(_ place: Place) -> some View {
+    switch place {
+    case .messages: MessagesPage(actions: actions)
+    case .message(let id): MessagePage(id: id, actions: actions)
+    case .jobs: JobsPage(actions: actions)
+    case .job(let id): JobPage(id: id, actions: actions)
+    case .memory: MemoryPage(actions: actions)
+    }
+  }
+
+  // MARK: Today
+
+  @ViewBuilder private func content(_ today: PersonalToday) -> some View {
+    if let brief = today.brief {
+      section("Brief") {
+        row { path.append(.message(brief.id)) } label: {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(briefLines(brief).enumerated()), id: \.offset) { _, line in
+              Text(line).lineLimit(3)
+            }
+          }
+          Spacer(minLength: 8)
+          time(PersonalWords.clock(brief.at))
+        }
+      }
+    }
+    if !today.needs.isEmpty { needs(today.needs) }
+    if !today.comingUp.isEmpty {
+      section("Coming up") {
+        ForEach(Array(today.comingUp.enumerated()), id: \.offset) { index, item in
+          if index > 0 { line }
+          coming(item)
+        }
+      }
+    }
+    if today.watching > 0 {
+      section("Watching") {
+        row { path.append(.jobs) } label: {
+          Text(Formats.counted(today.watching, "monitor", "monitors"))
+          Spacer(minLength: 8)
+          if let at = today.checkedAt { time("looked \(PersonalWords.time(at))") }
+        }
+      }
+    }
+    if today.brief == nil, today.needs.isEmpty, today.comingUp.isEmpty, today.watching == 0 {
+      Text("Nothing needs you today.").font(.ui(.subheadline)).foregroundStyle(Theme.secondary)
+        .frame(maxWidth: .infinity).padding(.vertical, 24)
+    }
+  }
+
+  private func briefLines(_ brief: PersonalMessage) -> [String] {
+    let points = brief.points.map { PlainText.visible($0.text) }
+    return points.isEmpty ? [PlainText.visible(brief.text)] : points
+  }
+
+  private func needs(_ items: [NeedItem]) -> some View {
+    let messages = items.compactMap(\.messageId)
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .firstTextBaseline) {
+        GroupLabel(title: "Needs you · \(items.count)")
+        Spacer(minLength: 8)
+        if messages.count > 1 {
+          AsyncButton { await actions.finish(messages) } label: {
+            Text("Done for all").font(.ui(.footnote, .medium)).frame(minWidth: 44, minHeight: 32).contentShape(.rect)
+          }
+          .buttonStyle(.row)
+          .disabled(!session.link.isOnline)
+        }
+      }
+      VStack(spacing: 0) {
+        ForEach(items) { item in
+          if item.id != items.first?.id { line }
+          row { open(item) } label: {
+            Image(systemName: icon(item)).iconColumn(22)
+              .foregroundStyle(item.kind == .problem ? Theme.warning : Theme.secondary).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(title(item)).lineLimit(3)
+              if !item.detail.isEmpty {
+                Text(PlainText.visible(item.detail)).font(.ui(.footnote)).foregroundStyle(Theme.secondary).lineLimit(3)
+              }
+            }
+            Spacer(minLength: 8)
+            chevron
+          }
+        }
+      }
+      .card(radius: Theme.panelRadius)
+    }
+  }
+
+  private func title(_ item: NeedItem) -> String {
+    let title = PlainText.oneLine(item.title)
+    return switch item.kind {
+    case .draft: "Turn on “\(title)”"
+    case .change: "Change “\(title)”"
+    case .message, .problem: title
+    }
+  }
+
+  private func icon(_ item: NeedItem) -> String {
+    switch item.kind {
+    case .draft, .change: PersonalWords.icon(store.job(item.jobId)?.kind ?? .routine)
+    case .message: "bubble.left"
+    case .problem: "exclamationmark.triangle"
+    }
+  }
+
+  private func open(_ item: NeedItem) {
+    if let message = item.messageId { path.append(.message(message)) } else if let job = item.jobId {
+      path.append(.job(job))
+    }
+  }
+
+  private func coming(_ item: ComingItem) -> some View {
+    let label = HStack(alignment: .firstTextBaseline, spacing: 10) {
+      Image(systemName: item.kind.map(PersonalWords.icon) ?? PersonalWords.icon(MessageKind.brief)).iconColumn(22)
+        .foregroundStyle(Theme.secondary).accessibilityHidden(true)
+      Text(PlainText.oneLine(item.title)).lineLimit(2)
+      Spacer(minLength: 8)
+      time(PersonalWords.time(item.at))
+    }
+    return Group {
+      if let job = item.jobId {
+        row { path.append(.job(job)) } label: { label }
+      } else {
+        label.font(.ui(.subheadline)).padding(.horizontal, 12).padding(.vertical, 11).frame(minHeight: 48)
+      }
+    }
+  }
+
+  // MARK: Lists
+
+  private var lists: some View {
+    VStack(spacing: 0) {
+      link("Messages", "tray", .messages)
+      line
+      link("Routines and monitors", "repeat", .jobs)
+      line
+      link("Memory", "note.text", .memory)
+      line
+      PauseMenu(actions: actions) { isPaused in
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          Image(systemName: isPaused ? "play" : "pause").iconColumn(22).foregroundStyle(Theme.secondary)
+            .accessibilityHidden(true)
+          Text(isPaused ? "Resume" : "Pause")
+          Spacer(minLength: 8)
+          time(pausedWords)
+        }
+        .font(.ui(.subheadline)).padding(.horizontal, 12).frame(minHeight: 48).contentShape(.rect)
+      }
+      .buttonStyle(.row)
+    }
+    .card(radius: Theme.panelRadius)
+  }
+
+  private var pausedWords: String {
+    guard let state = store.state, state.isPaused else { return "" }
+    return state.pausedUntil.map { "until \(PersonalWords.time($0))" } ?? "paused"
+  }
+
+  private func link(_ title: String, _ icon: String, _ place: Place) -> some View {
+    row { path.append(place) } label: {
+      Image(systemName: icon).iconColumn(22).foregroundStyle(Theme.secondary).accessibilityHidden(true)
+      Text(title)
+      Spacer(minLength: 8)
+      chevron
+    }
+  }
+
+  // MARK: Parts
+
+  private var line: some View { Theme.borderSubtle.frame(height: 1).padding(.leading, 44) }
+  private var chevron: some View {
+    Image(systemName: "chevron.right").font(.ui(.caption)).foregroundStyle(Theme.tertiary).accessibilityHidden(true)
+  }
+  private func time(_ text: String) -> some View {
+    Text(text).font(.ui(.footnote)).foregroundStyle(Theme.tertiary).monospacedDigit().multilineTextAlignment(.trailing)
+  }
+
+  private func section(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      GroupLabel(title: title)
+      VStack(spacing: 0, content: content).card(radius: Theme.panelRadius)
+    }
+  }
+
+  private func row(_ press: @escaping () -> Void, @ViewBuilder label: () -> some View) -> some View {
+    Button(action: press) {
+      HStack(alignment: .firstTextBaseline, spacing: 10, content: label)
+        .font(.ui(.subheadline))
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .contentShape(.rect)
+    }
+    .buttonStyle(.row)
+  }
+}

@@ -13,13 +13,8 @@ struct ConversationView: View {
   @State private var edit = ConversationEdit()
   @State private var sheet: Sheet?
   @State private var isModelOpen = false
-  @State private var heights = Heights(screen: 874, free: 700)
+  @State private var room = CardRoom()
 
-  private nonisolated struct Heights: Equatable {
-    let screen: CGFloat
-    /// Between the title bar and the home indicator or the keyboard.
-    let free: CGFloat
-  }
   private enum Sheet: Identifiable {
     case tool(Int), text(String), agent(String), rewind(Int)
     case activity, context
@@ -52,12 +47,7 @@ struct ConversationView: View {
   var body: some View {
     content
       .background(Theme.background)
-      .onGeometryChange(for: Heights.self) { geometry in
-        let insets = geometry.safeAreaInsets
-        return Heights(screen: insets.top + geometry.size.height + insets.bottom, free: geometry.size.height)
-      } action: {
-        heights = $0
-      }
+      .measuresCards(into: $room)
       .linkBanner(session)
       .navigationTitle(title)
       .navigationSubtitle(subtitle)
@@ -205,7 +195,7 @@ struct ConversationView: View {
       TranscriptView(session: session, context: context) { navigator.open(.conversation($0), in: mode) }
         // Outside the bar: the blur of a bar grows with the text that scrolls inside a card.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-          AskStack(session: session, store: store, room: room)
+          AskStack(session: session, store: store, room: room.most(isLarge: type.isAccessibilitySize))
             .padding(.horizontal, 12)
             .readableWidth()
         }
@@ -232,12 +222,6 @@ struct ConversationView: View {
       .accessibilityElement(children: .ignore)
       .accessibilityLabel("Loading the conversation")
     }
-  }
-
-  /// The most height a card may take: more with large text, less while the keyboard is open.
-  private var room: CGFloat {
-    let isLarge = type.isAccessibilitySize
-    return min(heights.screen * (isLarge ? 0.75 : 0.55), heights.free - (isLarge ? 160 : 130))
   }
 
   private var title: String {
@@ -337,21 +321,5 @@ struct ConversationView: View {
       return withNewest ? store.words(of: index) ?? text : text
     }
     return texts.isEmpty ? nil : texts.joined(separator: "\n\n")
-  }
-}
-
-/// A number on a bar button, drawn and not a text: a folded iPhone Duo keeps only buttons without text in its side bar.
-/// A button that gets a text later does not find its new place and covers the page.
-private struct CountBadge: View {
-  let count: Int
-
-  var body: some View {
-    Canvas { context, size in
-      context.fill(Capsule().path(in: CGRect(origin: .zero, size: size)), with: .color(Theme.accentStrong))
-      let number = Text("\(count)").font(.ui(.caption2, .medium)).monospacedDigit().foregroundStyle(Theme.background)
-      context.draw(number, at: CGPoint(x: size.width / 2, y: size.height / 2))
-    }
-    .frame(width: count > 9 ? 22 : 16, height: 16)
-    .dynamicTypeSize(.large)
   }
 }

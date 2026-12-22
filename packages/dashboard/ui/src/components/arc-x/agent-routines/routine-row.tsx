@@ -1,0 +1,444 @@
+// Adapted from the Arc Pro component agent-routines (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
+import {
+  ArrowRight,
+  ChevronDown,
+  Ellipsis,
+  Folder,
+  Globe,
+  MessageCircle,
+  NotebookText,
+  Pencil,
+  Play,
+  Rss,
+  ScrollText,
+  Search,
+  Square,
+  Sunrise,
+  Trash2,
+  TriangleAlert,
+  type LucideIcon,
+} from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  forwardRef,
+  useId,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+
+import { cn } from '../../../lib/cn';
+import { formatClock } from '../../../lib/format';
+import { pathParts, tildePath } from '../../../lib/paths';
+import { hostLabel } from '../../../lib/web-address';
+import { Button } from '../../arc/button/button';
+import { motionTokens } from '../../arc/motion-tokens';
+import { Switch } from '../../arc/switch/switch';
+import { Tooltip } from '../../arc/tooltip/tooltip';
+import { IconButton } from '../icon-button/icon-button';
+import { LiveLabel } from '../live-label/live-label';
+import { Menu, MenuItem, MenuSeparator } from '../menu/menu';
+import { useStaticMotion } from '../motion/use-static-motion';
+import styles from './agent-routines.module.css';
+import { Collapse, cutTitle, Fade } from './routine-parts';
+import { RESULT_ICONS, RunTicks } from './routine-ticks';
+import type { RoutineDelivery, RoutineItem, RoutineTarget } from './routine-types';
+import { capital, clockText, dayStart, nextText, pastText, ROUTINES, targetText } from './routine-words';
+
+const HOUR = 3_600_000;
+
+export type RowMove = -1 | 1 | 'first' | 'last';
+
+/** Everything of Personal waits, reminders do not. `until` null: until the user resumes. */
+export interface RoutinesPause {
+  until: number | null;
+}
+
+const TARGET_ICONS: Record<RoutineTarget['type'], LucideIcon> = {
+  page: Globe,
+  search: Search,
+  feed: Rss,
+  folder: Folder,
+};
+
+const GOES_ICONS: Record<RoutineDelivery, LucideIcon> = { message: MessageCircle, brief: Sunrise, log: ScrollText };
+
+function targetShort(target: RoutineTarget): string {
+  if (target.type === 'search') return target.query;
+  if (target.type === 'folder') return pathParts(target.path).at(-1) ?? target.path;
+  return hostLabel(target.url);
+}
+
+interface Status {
+  key: string;
+  text: string;
+  tone?: 'fault' | 'wait' | 'live';
+}
+
+function pausedText(until: number | null, now: number): string {
+  if (until === null) return ROUTINES.paused;
+  return ROUTINES.pausedUntil(dayStart(until) === dayStart(now) ? formatClock(until) : clockText(until, now));
+}
+
+/** One line for where it stands: it runs, why it waits, what went wrong, or when it comes next. */
+function statusOf(item: RoutineItem, now: number, pause: RoutinesPause | null): Status | null {
+  const { live } = item;
+  if (live?.state === 'running') return { key: 'live', text: ROUTINES.running, tone: 'live' };
+  if (item.waiting !== null) return { key: item.waiting, text: ROUTINES.waits[item.waiting], tone: 'wait' };
+  if (live !== null) return { key: 'turn', text: ROUTINES.waitsTurn, tone: 'wait' };
+  if (item.state === 'draft') return { key: 'draft', text: ROUTINES.draft, tone: 'wait' };
+  if (item.state === 'ended') return { key: 'ended', text: ROUTINES.ended };
+  if (item.problem !== null) return { key: 'fault', text: item.problem, tone: 'fault' };
+  if (item.state === 'paused') return { key: 'paused', text: pausedText(item.pausedUntil, now) };
+  if (pause !== null && item.kind !== 'reminder') return { key: 'pause', text: pausedText(pause.until, now) };
+  if (item.nextAt === null) return null;
+  if (item.nextAt <= now) return { key: 'due', text: capital(nextText(item.nextAt, now)) };
+  if (item.plan.type !== 'once') return { key: 'next', text: nextText(item.nextAt, now) };
+  // The plan of a one-time job already says its time.
+  return item.nextAt - now < HOUR ? { key: 'soon', text: capital(nextText(item.nextAt, now)) } : null;
+}
+
+/** Run now and Stop share one button and one width: both labels sit in the same cell and crossfade. */
+function RunLabel({ running }: { running: boolean }): ReactElement {
+  const still = useStaticMotion();
+  const fade = { duration: still ? 0 : motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } as const;
+  return (
+    <span className={styles.runStack}>
+      <motion.span className={styles.runLayer} initial={false} animate={{ opacity: running ? 0 : 1 }} transition={fade}>
+        <Play size={14} strokeWidth={1.75} className={styles.playIcon} aria-hidden="true" />
+        <span className={styles.runLabel}>{ROUTINES.run}</span>
+      </motion.span>
+      <motion.span className={styles.runLayer} initial={false} animate={{ opacity: running ? 1 : 0 }} transition={fade}>
+        <Square size={12} strokeWidth={2} aria-hidden="true" />
+        <span className={styles.runLabel}>{ROUTINES.stop}</span>
+      </motion.span>
+    </span>
+  );
+}
+
+/** What it looks at and where a result goes, as small marks. A screen reader gets one sentence. */
+function Marks({ item, home }: { item: RoutineItem; home: string | null }): ReactElement {
+  const { target } = item;
+  const GoesIcon = GOES_ICONS[item.delivery];
+  const full = target === null ? null : target.type === 'folder' ? tildePath(target.path, home) : targetText(target);
+  const said = [
+    full === null ? ROUTINES.readsLine[item.reads] : ROUTINES.watches(full),
+    ROUTINES.goesLine[item.delivery],
+  ].filter((part) => part !== '');
+  const TargetIcon = target === null ? null : TARGET_ICONS[target.type];
+  const ReadIcon = item.reads === 'web' ? Globe : NotebookText;
+  return (
+    <div className={styles.meta}>
+      <span className={styles.srOnly}>{`${said.join('. ')}.`}</span>
+      {target !== null && TargetIcon !== null && full !== null ? (
+        <Tooltip content={full}>
+          <span className={styles.target} aria-hidden="true">
+            <TargetIcon size={14} strokeWidth={1.75} />
+            <span className={styles.targetText}>{targetShort(target)}</span>
+          </span>
+        </Tooltip>
+      ) : item.reads !== 'nothing' ? (
+        <Tooltip content={ROUTINES.readsLine[item.reads]}>
+          <span className={styles.mark} aria-hidden="true">
+            <ReadIcon size={14} strokeWidth={1.75} />
+          </span>
+        </Tooltip>
+      ) : null}
+      {target !== null || item.reads !== 'nothing' ? (
+        <ArrowRight size={12} strokeWidth={1.75} className={styles.metaArrow} aria-hidden="true" />
+      ) : null}
+      <Tooltip content={ROUTINES.goesLine[item.delivery]}>
+        <span className={styles.goes} aria-hidden="true">
+          <GoesIcon size={14} strokeWidth={1.75} />
+          {ROUTINES.goesShort[item.delivery]}
+        </span>
+      </Tooltip>
+    </div>
+  );
+}
+
+export interface RoutineRowProps {
+  item: RoutineItem;
+  now: number;
+  home: string | null;
+  pause: RoutinesPause | null;
+  /** The step of the run in progress. */
+  step: string | null;
+  open: boolean;
+  /** The open row's content: the details or the form. */
+  body: ReactNode;
+  whyOf: (id: string) => string;
+  onOpenChange: (open: boolean) => void;
+  onMove: (move: RowMove) => void;
+  onToggle: (on: boolean) => void;
+  onRun?: () => void;
+  onStop?: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
+}
+
+/**
+ * One job. Line one: the title and the switch, with Run now in a slot of its own that shows on hover or focus. Line two: the
+ * plan in words and where it stands, with the last run on the right. Line three: what it looks at, where a result goes, and the
+ * run history. A press anywhere on the head opens the row in place.
+ */
+export const RoutineRow = forwardRef<HTMLButtonElement, RoutineRowProps>(function RoutineRow(props, ref) {
+  const { item, now, open, step } = props;
+  const bodyId = useId();
+  const [menu, setMenu] = useState(false);
+  const status = statusOf(item, now, props.pause);
+  const running = item.live !== null;
+  const canRun = item.kind !== 'reminder' && item.state !== 'draft' && props.onRun !== undefined;
+  const canStop = running && props.onStop !== undefined;
+  const last = item.last;
+  const lastResult = last === null ? null : (last.result ?? (last.state === 'done' ? 'quiet' : 'failed'));
+  const LastIcon = lastResult === null ? null : RESULT_ICONS[lastResult];
+  const isReminder = item.kind === 'reminder';
+  const looked = item.kind === 'monitor' ? item.checkedAt : undefined;
+  const ticks = (
+    <RunTicks
+      title={item.title}
+      ticks={item.ticks}
+      now={now}
+      unit={item.kind === 'monitor' ? 'day' : 'run'}
+      whyOf={props.whyOf}
+    />
+  );
+
+  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
+    const move: RowMove | null =
+      event.key === 'ArrowDown'
+        ? 1
+        : event.key === 'ArrowUp'
+          ? -1
+          : event.key === 'Home'
+            ? 'first'
+            : event.key === 'End'
+              ? 'last'
+              : null;
+    if (move === null) return;
+    event.preventDefault();
+    props.onMove(move);
+  };
+
+  // The title button has the semantics; the rest of the head only makes the target larger.
+  const onHeadClick = (event: MouseEvent<HTMLDivElement>): void => {
+    const target = event.target as Element;
+    if (!event.currentTarget.contains(target) || target.closest('button, [data-row-control]') !== null) return;
+    if ((window.getSelection()?.toString() ?? '') !== '') return;
+    props.onOpenChange(!open);
+  };
+
+  return (
+    <div
+      className={styles.row}
+      data-open={open ? '' : undefined}
+      data-off={item.state === 'on' ? undefined : ''}
+      data-running={item.live?.state === 'running' ? '' : undefined}
+    >
+      <div className={styles.head} onClick={onHeadClick}>
+        <div className={styles.line}>
+          <h3 className={styles.name}>
+            <button
+              ref={ref}
+              type="button"
+              className={styles.nameButton}
+              aria-expanded={open}
+              aria-controls={open ? bodyId : undefined}
+              onClick={() => props.onOpenChange(!open)}
+              onKeyDown={onKeyDown}
+            >
+              <span className={styles.nameText} onPointerEnter={cutTitle}>
+                {item.title}
+              </span>
+              <ChevronDown size={14} strokeWidth={1.75} className={styles.chevron} aria-hidden="true" />
+            </button>
+          </h3>
+          <div className={styles.controls} data-row-control="">
+            {canRun || canStop ? (
+              <span className={styles.runSlot} data-stop={canStop ? '' : undefined}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className={styles.runButton}
+                  aria-label={canStop ? ROUTINES.stopName(item.title) : ROUTINES.runName(item.title)}
+                  disabled={running && !canStop}
+                  onClick={canStop ? props.onStop : props.onRun}
+                >
+                  <RunLabel running={canStop} />
+                </Button>
+              </span>
+            ) : null}
+            <Menu
+              label={ROUTINES.more(item.title)}
+              open={menu}
+              onOpenChange={setMenu}
+              side="bottom"
+              align="end"
+              trigger={
+                <IconButton
+                  label={ROUTINES.more(item.title)}
+                  tooltip={false}
+                  className={styles.moreButton}
+                  icon={<Ellipsis size={16} strokeWidth={1.75} />}
+                />
+              }
+            >
+              {canStop ? (
+                <MenuItem
+                  icon={<Square size={14} strokeWidth={1.75} />}
+                  label={ROUTINES.stop}
+                  onSelect={props.onStop!}
+                />
+              ) : canRun ? (
+                <MenuItem
+                  icon={<Play size={14} strokeWidth={1.75} />}
+                  label={ROUTINES.run}
+                  disabled={running}
+                  onSelect={props.onRun!}
+                />
+              ) : null}
+              {props.onEdit !== undefined ? (
+                <MenuItem
+                  icon={<Pencil size={14} strokeWidth={1.75} />}
+                  label={ROUTINES.change}
+                  onSelect={props.onEdit}
+                />
+              ) : null}
+              {props.onDelete !== undefined ? (
+                <>
+                  <MenuSeparator />
+                  <MenuItem
+                    icon={<Trash2 size={14} strokeWidth={1.75} />}
+                    label={ROUTINES.remove}
+                    onSelect={props.onDelete}
+                  />
+                </>
+              ) : null}
+            </Menu>
+            {item.state === 'ended' ? null : (
+              <Switch
+                className={styles.switch}
+                checked={item.state === 'on'}
+                onCheckedChange={props.onToggle}
+                aria-label={ROUTINES.switchName(item.title)}
+              />
+            )}
+          </div>
+        </div>
+
+        <div className={styles.line} data-ticks={isReminder && item.ticks.length > 0 ? '' : undefined}>
+          <p className={styles.when} data-tone={status?.tone}>
+            <span className={cn(styles.plan, styles.planPart)} onPointerEnter={cutTitle}>
+              {item.when}
+            </span>
+            {status !== null ? (
+              <>
+                <span className={cn(styles.dot, styles.planPart)} aria-hidden="true">
+                  ·
+                </span>
+                <span className={styles.statusSlot}>
+                  <Fade swapKey={status.key} className={styles.status}>
+                    {status.tone === 'live' ? (
+                      <>
+                        <LiveLabel active className={styles.live}>
+                          {status.text}
+                        </LiveLabel>
+                        {step !== null && step !== '' ? (
+                          <>
+                            <span className={styles.dot} aria-hidden="true">
+                              ·
+                            </span>
+                            <span className={styles.statusSlot}>
+                              <Fade swapKey={step} className={styles.statusText}>
+                                {step}
+                              </Fade>
+                            </span>
+                          </>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        {status.tone === 'fault' ? (
+                          <TriangleAlert size={14} strokeWidth={1.75} className={styles.faultIcon} aria-hidden="true" />
+                        ) : null}
+                        <span className={styles.statusText} data-tone={status.tone} onPointerEnter={cutTitle}>
+                          {status.key === 'next' ? (
+                            <span className={styles.nextWord}>{`${ROUTINES.next} `}</span>
+                          ) : null}
+                          {status.text}
+                        </span>
+                      </>
+                    )}
+                  </Fade>
+                </span>
+              </>
+            ) : null}
+          </p>
+          {isReminder ? (
+            <div className={styles.ticksSlot} data-row-control="">
+              {ticks}
+            </div>
+          ) : (
+            <p className={styles.last}>
+              <Fade
+                swapKey={looked === undefined ? (last?.id ?? 'none') : looked === null ? 'none' : 'looked'}
+                className={styles.lastPhase}
+              >
+                {looked !== undefined ? (
+                  <span>{looked === null ? ROUTINES.noLooks : ROUTINES.lastLook(pastText(looked, now))}</span>
+                ) : last !== null && LastIcon !== null && lastResult !== null ? (
+                  <>
+                    <LastIcon
+                      size={14}
+                      strokeWidth={1.75}
+                      className={styles.resultIcon}
+                      data-result={lastResult}
+                      aria-hidden="true"
+                    />
+                    <span className={styles.srOnly}>{`${ROUTINES.results[lastResult]}, `}</span>
+                    <span>{ROUTINES.lastRun(pastText(last.startedAt ?? last.createdAt, now))}</span>
+                  </>
+                ) : (
+                  <span>{ROUTINES.noRuns}</span>
+                )}
+              </Fade>
+            </p>
+          )}
+        </div>
+
+        {isReminder ? null : (
+          <div className={styles.line}>
+            <Marks item={item} home={props.home} />
+            <div className={styles.ticksSlot} data-row-control="">
+              {ticks}
+            </div>
+          </div>
+        )}
+
+        <AnimatePresence initial={false}>
+          {item.live?.state === 'running' ? (
+            <motion.span
+              key="progress"
+              className={styles.progress}
+              aria-hidden="true"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: motionTokens.duration.standard }}
+            >
+              <span className={styles.progressFill} />
+            </motion.span>
+          ) : null}
+        </AnimatePresence>
+      </div>
+
+      <Collapse open={open} id={bodyId}>
+        {props.body}
+      </Collapse>
+    </div>
+  );
+});

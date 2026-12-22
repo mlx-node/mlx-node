@@ -7,7 +7,8 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
-import type { ChatMode } from '../chat/types.js';
+import type { ListedMode } from '../chat/types.js';
+import { createPersonalNotices, type PersonalNoticeSource } from './personal.js';
 import {
   IMAGES_SUBJECT,
   type Notice,
@@ -38,7 +39,7 @@ export const SETTLE_MS = 500;
 
 /** What a conversation is now. */
 export interface ConversationFacts {
-  mode: ChatMode;
+  mode: ListedMode;
   /** Redacted; '' when it has none. */
   title: string;
   /** A paired device leads it. */
@@ -138,12 +139,20 @@ export class NoticeTracker {
   /** The last lists MAIN got; it starts with none. */
   private viewers: NoticeViewers = { local: [], peer: [] };
   private closed = false;
+  /** The messages and the thread of Personal. */
+  readonly personal: PersonalNoticeSource;
 
   constructor(deps: NoticeTrackerDeps) {
     this.emitTo = deps.emit;
     this.now = deps.now ?? Date.now;
     this.newId = deps.newId ?? randomUUID;
     this.after = deps.after ?? realAfter;
+    this.personal = createPersonalNotices({
+      show: (notice) => this.show(notice),
+      withdraw: (subject) => this.withdraw(subject),
+      emit: (event) => this.emit(event),
+      now: this.now,
+    });
   }
 
   follow(source: NoticeSource): void {
@@ -479,11 +488,12 @@ export class NoticeTracker {
     this.emit({ op: 'show', notice: { id, at: this.now(), ...notice } });
   }
 
-  private withdraw(subject: string): void {
+  private withdraw(subject: string): boolean {
     const notice = this.live.get(subject);
-    if (notice === undefined) return;
+    if (notice === undefined) return false;
     this.live.delete(subject);
     this.emit({ op: 'withdraw', subject, id: notice.id });
+    return true;
   }
 
   private emit(event: NoticeEvent): void {

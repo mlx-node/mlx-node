@@ -5,6 +5,7 @@ import { readPermissionRequest } from '../src/chat/acp/messages.js';
 import {
   CHAT_PERMISSIONS_PER_TURN_MAX,
   decideChatPermission,
+  decidePersonalPermission,
   decideWorkWebPermission,
   planAnswer,
   pdfLaunchRow,
@@ -18,6 +19,7 @@ import {
   webCallShape,
   workInteraction,
   type ChatPermissionContext,
+  type PersonalPermissionContext,
   type WorkWebPermissionContext,
 } from '../src/chat/agent/permissions.js';
 import { workGuardHookName, workGuardName, workWebGuardHookName } from '../src/chat/agent/profiles.js';
@@ -234,6 +236,71 @@ describe('Chat permission ladder', () => {
       answer: allow,
       row: 7,
     });
+  });
+});
+
+describe('Personal permission ladder', () => {
+  const personal = (over: Partial<PersonalPermissionContext> = {}): PersonalPermissionContext => ({
+    sessionGuarded: true,
+    tools: ['mlx_personal__reminder_set', 'mlx_web__web_search', 'mlx_web__web_fetch'],
+    calls: 0,
+    callsMax: 24,
+    refusals: 0,
+    refuseWeb: null,
+    ...over,
+  });
+  const decide = (tool: string, input: unknown, over: Partial<PersonalPermissionContext> = {}) =>
+    decidePersonalPermission(useTool(tool, input as Record<string, unknown>), personal(over));
+  const wrong = { kind: 'note', wrong: true };
+
+  it('takes the arguments as an object, as a JSON text of one, and none; refuses any other text with the names', () => {
+    const good = [{ title: 'milk' }, '{"title":"milk","days":["mon"]}', null, ''];
+    for (const input of good)
+      expect(decide('mlx_personal__reminder_set', input)).toEqual({ kind: 'approve', answer: allow });
+    for (const input of ['milk at 8', '{"title":"milk"', '[1]', ['milk'], 3]) {
+      expect(decide('mlx_personal__reminder_set', input)).toMatchObject(wrong);
+    }
+    const answer = decide('mlx_personal__reminder_set', 'milk at 8');
+    expect(answer).toMatchObject({ note: expect.stringContaining('mlx_personal__reminder_set') });
+    expect(answer).not.toMatchObject({ note: expect.stringContaining('milk') });
+  });
+
+  it('allows neither a direct call, a shell, a helper, nor an offer to allow everything', () => {
+    const helper = { ...useTool('mlx_personal__reminder_set', {}), requester: { id: 'child' } } as never;
+    const always = {
+      ...useTool('mlx_personal__reminder_set', {}),
+      options: [...OPTIONS, { optionId: 'enable-always-approve', name: 'x', kind: 'allow_once' }],
+    };
+    for (const req of [direct('mlx_web__web_search', { query: 'q' }), bash('ls'), helper, always]) {
+      expect(decidePersonalPermission(req, personal())).toMatchObject(wrong);
+      expect(decidePersonalPermission(req, personal({ refusals: 2 }))).toMatchObject({
+        kind: 'cancel',
+        cause: 'tool-refused',
+      });
+    }
+  });
+
+  it('gives the check of a web call the whole value, and allows none that the check cannot read', () => {
+    const seen: string[] = [];
+    const refuseWeb = (_tool: string, value: string) => {
+      seen.push(value);
+      return 'Search without the name.';
+    };
+    const refused = { kind: 'note', note: 'Search without the name.', wrong: false };
+    expect(decide('mlx_web__web_search', { query: 'doctor' }, { refuseWeb })).toEqual(refused);
+    expect(decide('mlx_web__web_fetch', '{"url":"https://a.example/"}', { refuseWeb })).toEqual(refused);
+    expect(decide('mlx_web__web_search', { query: ['doctor'] }, { refuseWeb })).toEqual(refused);
+    expect(seen).toEqual(['doctor', 'https://a.example/', '{"query":["doctor"]}']);
+    // A key twice: the app and the tool may read another one.
+    expect(decide('mlx_web__web_search', '{"query":"a","query":"b"}', { refuseWeb })).toMatchObject(wrong);
+  });
+
+  it('the turn ends at its limit of calls; a run has none here', () => {
+    expect(decide('mlx_personal__reminder_set', {}, { calls: 24 })).toMatchObject({
+      kind: 'cancel',
+      cause: 'tool-loop',
+    });
+    expect(decide('mlx_personal__reminder_set', {}, { calls: 90, callsMax: null })).toMatchObject({ kind: 'approve' });
   });
 });
 

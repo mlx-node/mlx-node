@@ -18,6 +18,29 @@ describe('launch visibility', () => {
     expect(show).toHaveBeenCalledOnce();
   });
 
+  it('opens no window for a start at login, until somebody opens the app', () => {
+    const visibility = createLaunchVisibility();
+    const show = vi.fn();
+    visibility.quietLaunch();
+    visibility.ready({ show });
+    expect(show).not.toHaveBeenCalled();
+    visibility.activate();
+    expect(show).toHaveBeenCalledOnce();
+  });
+
+  it('opens it when somebody opened the app while a start at login still ran, whichever came first', () => {
+    for (const steps of [
+      ['activate', 'quietLaunch'],
+      ['quietLaunch', 'activate'],
+    ] as const) {
+      const visibility = createLaunchVisibility();
+      const show = vi.fn();
+      for (const step of steps) visibility[step]();
+      visibility.ready({ show });
+      expect(show, steps.join(' then ')).toHaveBeenCalledOnce();
+    }
+  });
+
   it('surfaces every activation after bootstrap', () => {
     const visibility = createLaunchVisibility();
     const show = vi.fn();

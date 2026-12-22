@@ -363,7 +363,13 @@ project website (its /panel-frame page). The feature tour in
 packages/dashboard/ui/src/components/arc-x/feature-tour/ is adapted from
 the Arc Pro block ai-feature-launch and ships in the Portato app's What's
 new window and, as client script, on the project website's home page and
-changelog.
+changelog. These folders in packages/dashboard/ui/src/components/arc-x/ are
+adapted from Arc Pro too and ship in the Portato app: update-card,
+step-sheet, redaction-review, connector-list, agent-timeline, tool-call,
+reasoning-block, event-row (its flush look) and, for Personal,
+agent-routines, memory-notes, undo-toast, catch-up, activity-feed,
+agent-status, starter-prompts, onboarding-survey, source-cards, agent-plan,
+notification-preferences and response-feedback.
 These files are not covered by this repository's MIT license and may not
 be redistributed apart from this project. Each website file keeps its Arc
 Pro notice. The files are listed in website/src/components/arc/PROVENANCE.md

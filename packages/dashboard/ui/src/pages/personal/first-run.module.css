@@ -1,0 +1,29 @@
+.root {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-6);
+}
+
+.head {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-1);
+  text-align: center;
+}
+
+.title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  letter-spacing: var(--tracking-display);
+  line-height: 1.25;
+}
+
+.description {
+  max-width: 46ch;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-wrap: balance;
+}

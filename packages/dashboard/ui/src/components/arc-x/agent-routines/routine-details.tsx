@@ -1,0 +1,218 @@
+// Adapted from the Arc Pro component agent-routines (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
+import { CircleAlert } from 'lucide-react';
+import { useId, useState, type ReactElement, type ReactNode } from 'react';
+
+import { formatDuration } from '../../../lib/format';
+import { tildePath } from '../../../lib/paths';
+import { Button } from '../../arc/button/button';
+import { ExpandableText } from '../../arc/expandable-text/expandable-text';
+import { LiveLabel } from '../live-label/live-label';
+import { Placeholder } from '../placeholder/placeholder';
+import styles from './agent-routines.module.css';
+import { RESULT_ICONS } from './routine-ticks';
+import type { RoutineItem, RoutineRun } from './routine-types';
+import { capital, pastText, ROUTINES, targetText } from './routine-words';
+
+/** Runs shown before "Show more runs". */
+const RUNS_SHOWN = 5;
+
+function factsOf(
+  item: RoutineItem,
+  now: number,
+  home: string | null,
+): Array<{ key: string; label: string; text: string }> {
+  const { facts } = ROUTINES;
+  const rows: Array<{ key: string; label: string; text: string }> = [];
+  const add = (key: keyof typeof facts, text: string): void => void rows.push({ key, label: facts[key], text });
+  if (item.quote !== null && item.quote !== '') add('quote', `“${item.quote}”`);
+  const { target } = item;
+  if (target !== null) {
+    add('target', target.type === 'folder' ? tildePath(target.path, home) : targetText(target));
+    if (target.type === 'page') add('lookFor', target.lookFor ?? ROUTINES.allPage);
+  }
+  if (item.kind !== 'reminder') {
+    add('reads', ROUTINES.reads[item.reads]);
+    const usual =
+      item.kind === 'task' ? ROUTINES.tellsDone : target === null ? ROUTINES.tellsAlways : ROUTINES.tellsChange;
+    add('tells', item.tellWhen === '' ? usual : capital(item.tellWhen));
+    add('goes', ROUTINES.goes[item.delivery]);
+    if (item.atNight && item.delivery === 'message') add('night', ROUTINES.nightAlso);
+  }
+  if (item.changedAt !== undefined && item.kind === 'monitor') {
+    add('changed', item.changedAt === null ? ROUTINES.noChangeYet : capital(pastText(item.changedAt, now)));
+  }
+  if (item.plan.type !== 'once') add('stops', item.stopWhen === '' ? ROUTINES.stopsNever : capital(item.stopWhen));
+  return rows;
+}
+
+function RunRow(props: {
+  run: RoutineRun;
+  isMonitor: boolean;
+  now: number;
+  onOpen?: (run: RoutineRun) => void;
+}): ReactElement {
+  const { run, now, onOpen } = props;
+  const isLive = run.state === 'waiting' || run.state === 'running';
+  const result = run.result ?? (isLive ? 'live' : run.state === 'cancelled' ? 'cancelled' : 'failed');
+  const Icon = RESULT_ICONS[result];
+  const word =
+    result === 'live'
+      ? run.state === 'running'
+        ? ROUTINES.live
+        : ROUTINES.liveWaits
+      : result === 'quiet' && props.isMonitor
+        ? ROUTINES.noChange
+        : ROUTINES.results[result];
+  const time = pastText(run.startedAt ?? run.createdAt, now);
+  const meta = [time];
+  if (run.startedAt !== null && run.endedAt !== null) meta.push(formatDuration(run.endedAt - run.startedAt));
+  if (run.cause !== 'time' && !(run.cause === 'change' && props.isMonitor)) meta.push(ROUTINES.causes[run.cause]);
+  return (
+    <li className={styles.run}>
+      <Icon size={14} strokeWidth={1.75} className={styles.resultIcon} data-result={result} aria-hidden="true" />
+      <div className={styles.runText}>
+        <p className={styles.runLine}>
+          <LiveLabel active={run.state === 'running'} className={styles.runWord}>
+            {word}
+          </LiveLabel>
+          <span className={styles.runMeta}>{meta.join(' · ')}</span>
+        </p>
+        {run.why !== '' ? <p className={styles.runWhy}>{run.why}</p> : null}
+      </div>
+      {onOpen !== undefined && run.sessionId !== null ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className={styles.runOpen}
+          aria-label={ROUTINES.runOpenName(time)}
+          onClick={() => onOpen(run)}
+        >
+          {ROUTINES.runOpen}
+        </Button>
+      ) : null}
+    </li>
+  );
+}
+
+export interface RoutineDetailsProps {
+  item: RoutineItem;
+  now: number;
+  home: string | null;
+  /** Newest first; undefined while they load. */
+  runs: readonly RoutineRun[] | undefined;
+  report?: ReactNode;
+  notice?: ReactNode;
+  onEdit?: () => void;
+  onOpenRun?: (run: RoutineRun) => void;
+}
+
+/** The open row: a fault, the last report, what it does and by which rules, and the last runs with their reasons. */
+export function RoutineDetails(props: RoutineDetailsProps): ReactElement {
+  const { item, now, runs, report } = props;
+  const id = useId();
+  const [isAll, setAll] = useState(false);
+  const live = item.live;
+  const all = runs === undefined ? [] : runs.filter((run) => run.id !== live?.id);
+  const listed = live === null ? all : [live, ...all];
+  const shown = isAll ? listed : listed.slice(0, RUNS_SHOWN);
+  const more = listed.length - RUNS_SHOWN;
+
+  return (
+    <div className={styles.details}>
+      {props.notice}
+      {item.problem !== null ? (
+        <p className={styles.fault}>
+          <CircleAlert
+            size={14}
+            strokeWidth={1.75}
+            className={styles.resultIcon}
+            data-result="failed"
+            aria-hidden="true"
+          />
+          <span>{item.problem}</span>
+        </p>
+      ) : null}
+
+      {report !== undefined && report !== null ? (
+        <section className={styles.section} aria-labelledby={`${id}-result`}>
+          <h4 id={`${id}-result`} className={styles.sectionTitle}>
+            {ROUTINES.result}
+          </h4>
+          <div className={styles.report}>{report}</div>
+        </section>
+      ) : null}
+
+      <section className={styles.section} aria-labelledby={`${id}-task`}>
+        <div className={styles.sectionHead}>
+          <h4 id={`${id}-task`} className={styles.sectionTitle}>
+            {ROUTINES.task}
+          </h4>
+          {props.onEdit !== undefined ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className={styles.quietButton}
+              aria-label={ROUTINES.changeName(item.title)}
+              onClick={props.onEdit}
+            >
+              {ROUTINES.change}
+            </Button>
+          ) : null}
+        </div>
+        {item.task === '' ? (
+          <p className={styles.text}>{item.kind === 'reminder' ? ROUTINES.reminds(item.title) : capital(item.when)}</p>
+        ) : (
+          <div className={styles.text}>
+            <ExpandableText lines={4} moreLabel={ROUTINES.readMore} lessLabel={ROUTINES.readLess}>
+              {item.task}
+            </ExpandableText>
+          </div>
+        )}
+        <dl className={styles.facts}>
+          {factsOf(item, now, props.home).map((fact) => (
+            <div key={fact.key} className={styles.fact}>
+              <dt>{fact.label}</dt>
+              <dd>{fact.text}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+
+      <section className={styles.section} aria-labelledby={`${id}-runs`}>
+        <h4 id={`${id}-runs`} className={styles.sectionTitle}>
+          {ROUTINES.runs}
+        </h4>
+        {shown.length > 0 ? (
+          <ol className={styles.runs}>
+            {shown.map((run) => (
+              <RunRow key={run.id} run={run} isMonitor={item.kind === 'monitor'} now={now} onOpen={props.onOpenRun} />
+            ))}
+          </ol>
+        ) : null}
+        {runs === undefined ? (
+          <div className={styles.runsLoading} role="status" aria-label={ROUTINES.runsLoading}>
+            <Placeholder width="62%" />
+            <Placeholder width="48%" />
+            <Placeholder width="55%" />
+          </div>
+        ) : listed.length === 0 ? (
+          <p className={styles.none}>{ROUTINES.runsNone}</p>
+        ) : null}
+        {runs !== undefined && more > 0 ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className={styles.quietButton}
+            aria-expanded={isAll}
+            onClick={() => setAll(!isAll)}
+          >
+            {isAll ? ROUTINES.runsLess : ROUTINES.runsMore(more)}
+          </Button>
+        ) : null}
+      </section>
+    </div>
+  );
+}

@@ -281,6 +281,7 @@ describe('CONTROL PANEL never links the native addon', () => {
       './browser-messages.js',
       './lifecycle.js',
       './notice-messages.js',
+      './personal-messages.js',
       './session.js',
       './shutdown-timings.js',
       '@mlx-node/dashboard',

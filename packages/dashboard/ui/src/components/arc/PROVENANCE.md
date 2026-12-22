@@ -23,7 +23,11 @@ and springs); those were not taken, the copies here stay as fetched on 2026-11-1
 without the comment line the registry file starts with, and again wrote the newer motion tokens, which were not taken:
 the item reads only keys the copies here already have.
 
-## Vendored items (29)
+`chip-group`, `status-dot`, `textarea`, `time-picker` and `toggle-group` were added on 2026-12-22 from the registry's
+version 1, `https://uiarc.dev/r/v1/<item>.json`. The address without `v1` serves version 2 of Arc now, whose tokens and
+packages this app does not have.
+
+## Vendored items (34)
 
 | Item | Files |
 |---|---|
@@ -56,6 +60,11 @@ the item reads only keys the copies here already have.
 | number-field | `number-field/number-field.tsx`, `number-field/number-field.module.css` |
 | hover-card | `hover-card/hover-card.tsx`, `hover-card/hover-card.module.css` (dependency `@radix-ui/react-popover` 1.3.1), fetched 2026-11-30 |
 | expanding-button-group | `expanding-button-group/expanding-button-group.tsx`, `expanding-button-group/expanding-button-group.module.css`, fetched 2026-12-06 |
+| chip-group | `chip-group/chip-group.tsx`, `chip-group/chip-group.module.css`, fetched 2026-12-22 |
+| status-dot | `status-dot/status-dot.tsx`, `status-dot/status-dot.module.css`, fetched 2026-12-22 |
+| textarea | `textarea/textarea.tsx`, `textarea/textarea.module.css`, fetched 2026-12-22 |
+| time-picker | `time-picker/time-picker.tsx`, `time-picker/time-picker.module.css`, fetched 2026-12-22 |
+| toggle-group | `toggle-group/toggle-group.tsx`, `toggle-group/toggle-group.module.css`, fetched 2026-12-22 |
 
 ## Local changes
 
@@ -65,8 +74,8 @@ except `arc-foundation` and `arc-motion-tokens`. No other file changed except th
 (this app commits no regex; the replacements are hand-written scanners in `ui/src/lib/text-scan.ts`, or a plain
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
 `number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
-`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop and the
-`toast-stack` layout for a long action label in the last rows of the table.
+`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop, the
+`toast-stack` layout for a long action label and the `time-picker/time-picker.tsx` fixes in the last rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -114,6 +123,17 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `hover-card/hover-card.tsx` | 164 | `<Surface instant={state.instant} reduced={reduced} className={className}>` | the same with `exitNow={exitNow}` |
 | `toast-stack/toast-stack.tsx` | 367 | `<motion.div ref={contentRef} className={styles.content} style=…>` | the same with `data-wide-action` after `className`, set when the action's label is longer than 14 characters |
 | `toast-stack/toast-stack.module.css` | 54–56 | — | a comment line and the two rules of the narrow-toast container query again, for `.content[data-wide-action]` |
+| `textarea/textarea.tsx` | 5 | — | `import { isNumericWord, stripCommas } from "../../../lib/text-scan";` |
+| `textarea/textarea.tsx` | 14 | `const isNumber = (word: string) => /^\d[\d.,/:]*%?$/.test(word);` | `const isNumber = (word: string) => isNumericWord(word);` |
+| `textarea/textarea.tsx` | 20 | `parseFloat(word.replace(/,/g, "")) < parseFloat(shown.word.replace(/,/g, ""))` | `parseFloat(stripCommas(word)) < parseFloat(stripCommas(shown.word))` |
+| `status-dot/status-dot.tsx` | 82–92 | — | `spaced`, a function that writes each run of dashes and underscores as one space |
+| `status-dot/status-dot.tsx` | 94 | `value.slice(1).replace(/[-_]+/g, " ")` | `spaced(value.slice(1))` |
+| `time-picker/time-picker.tsx` | 69–70 | `setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);` | a comment line, then the same with the step nearest to the value instead of `0` |
+| `time-picker/time-picker.tsx` | 86–90 | — | in `onKeyDown`: with the menu open, Page Down and Page Up move the highlight by one hour |
+| `time-picker/time-picker.tsx` | 93 | `<div ref={rootRef} className=…>` | the same with `onBlur` that closes the menu when focus moves outside the field |
+| `time-picker/time-picker.tsx` | 96 | `<button type="button" className={styles.trigger} …>` | the same with `role="combobox"` and `aria-activedescendant` (the highlighted option while the menu is open) |
+| `time-picker/time-picker.tsx` | 102 | — | `onMouseDown={event => event.preventDefault()}` on the menu |
+| `time-picker/time-picker.tsx` | 106 | `<button … role="option" aria-selected=…>` | the same with `tabIndex={-1}` |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
@@ -147,6 +167,12 @@ The select menu width: upstream makes the menu exactly as wide as its trigger, s
 trigger wraps to two lines inside the fixed 36 px item. `menuWidth="content"` (Settings, Licenses: SPDX ids such as
 `GPL-2.0-only WITH Font-exception-2.0`) lets the menu grow to its longest option, still at least the trigger's width
 and at most `max-width`. Without the prop the menu and its markup are as upstream.
+
+The time picker fixes: upstream opens at midnight when the value lies between two steps (a time from a conversation,
+such as 07:05), and now it opens at the nearest one. Focus stays on the trigger while the arrow keys move the highlight,
+so a screen reader heard nothing: the trigger is now a combobox that names the highlighted option, as `combobox` does.
+The options were tab stops too, 96 of them, and Tab left the open list over the next control; now Tab goes to the next
+control and the menu closes. Page Up and Page Down move by an hour, because a day is 96 steps long.
 
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 
@@ -350,3 +376,207 @@ modules, tokens, springs from `arc-x/motion/motion.ts`).
 | `agent-run.module.css` | the three row modules | Kept: 36px flush step rows on one mark column, muted marks, body indented to the label column. |
 | `run-steps.tsx` | `reasoning-block.tsx` | Kept: `Sparkle` as the thinking mark. |
 | all other files | none | Not taken. |
+
+`components/arc-x/agent-routines/` is adapted from the Arc Pro block `agent-routines`, version 1. Like `update-card` it
+is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules
+(CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `agent-routines` (https://uiarc.dev/components/blocks/agent-routines?version=1): `agent-routines.tsx`, `routine-item.tsx`, `routine-details.tsx`, `routine-ticks.tsx`, `routine-composer.tsx`, `routine-schedule.tsx`, `routine-report.tsx`, `routine-ui.tsx`, `agent-routines-data.ts`, `agent-routines-marks.tsx`, `agent-routines.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `agent-routines.tsx` | `agent-routines.tsx` | Kept: the card of rows that spring open in place, one open at a time. Gone: the simulated runs, the clock and all state; every list, run and change comes from the caller. Added: a card per kind (routines, monitors, reminders, tasks), one polite line when a run ends, the empty state. |
+| `routine-item.tsx` | `routine-row.tsx` | Kept: the row grid with its switch, arrow keys, Home and End between rows, the label that swaps while it runs, the result marks at the end. Changed: the light under a running row has no measured end, so it moves without one. Gone: brand and model marks. Added: words for the plan, the next time, a pause, a wait and a fault; Run now or Stop; a menu with Change and Delete. |
+| `routine-ticks.tsx` | `routine-ticks.tsx` | Kept: the row of small bars. Changed: the last 14 results, each told by shape as well as color, still one tab stop that the arrow keys walk. |
+| `routine-details.tsx` | `routine-details.tsx` | Kept: the task, the facts and the last runs. Added: a fault with its way out, "What it did" per run, a loading state. |
+| `routine-composer.tsx`, `routine-schedule.tsx` | `routine-form.tsx`, `routine-chips.tsx`, `routine-plan.ts` | Kept: the plan as a sentence of chips that open a small choice. Gone: the field that reads a sentence with a simulated parser, and cron. Added: four kinds, what a monitor looks at, what it reads, when it tells and stops, the next three times from the caller, the missing field. |
+| `routine-ui.tsx` | `routine-parts.tsx` | Kept: `Fade`, `AutoWidth`, `AutoHeight` and `Collapse`, on `motionX` and `useStaticMotion`. |
+| none | `routine-types.ts`, `routine-words.ts` | The types and all copy. |
+| `agent-routines.module.css` | `agent-routines.module.css`, `routine-form.module.css` | Split in two; tokens and `var()` durations; narrow rules as container queries. |
+| `routine-report.tsx`, `agent-routines-data.ts`, `agent-routines-marks.tsx` | none | Not taken. |
+
+`components/arc-x/memory-notes/` is adapted from the Arc Pro block `agent-memory`, version 1. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `agent-memory` (https://uiarc.dev/components/blocks/agent-memory?version=1): `agent-memory.tsx`, `memory-toolbar.tsx`, `memory-add.tsx`, `memory-row.tsx`, `memory-parts.tsx`, `agent-memory-data.ts`, `media.ts`, `agent-memory.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `agent-memory.tsx` | `memory-groups.tsx`, `memory-pill.tsx` | Kept: groups by kind that fold when they empty, a new note that flies from the field to its row, the "Memory updated" pill with Undo. Gone: the card header, the storage meter, the list with its own scroll, the undo bars in the list (`arc-x/undo-toast` does it), the sample notes and all state. The setting rows are one switch, for learning from what the person types (`MemoryLearn` in `memory-toolbar.tsx`). |
+| `memory-toolbar.tsx` | `memory-toolbar.tsx` | Kept: the filter, and the search that widens from a button over it. In a wide place the search field is always there. |
+| `memory-add.tsx` | `memory-add.tsx` | Kept: the field in the list. Gone: the guess of the kind from keywords; the person picks it. |
+| `memory-row.tsx` | `memory-row.tsx` | Kept: the row that turns into its editor, pin and delete. Gone: portraits. Added: the words it came from, who wrote it, how long it holds, "In the current chat". |
+| `memory-parts.tsx` | `memory-parts.tsx` | Kept: `AutoHeight`, the search marks. Gone: `CountdownRing`, `StorageMeter`. The search is a scanner over words, without a regex. |
+| none | `memory-learned.tsx`, `memory-words.ts` | The changes of the last days, each with Undo, and one Undo for a whole tidy; all copy. |
+| `agent-memory.module.css` | `memory-notes.module.css` | Tokens and `var()` durations; no header, meter or portrait rules. |
+| `agent-memory-data.ts`, `media.ts` | none | Not taken. |
+
+`components/arc-x/undo-toast/` is adapted from the Arc Pro component `undo-toast`, version 1. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `undo-toast` (https://uiarc.dev/components/undo-toast?version=1): `undo-toast.tsx`, `undo-toast.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `undo-toast.tsx` | `undo-toast.tsx` | Kept: one toast for all removals, words that merge their count, the ring with the seconds left, the faces for undoing and undone, the pause while the pointer or the focus is on it, Cmd+Z or Ctrl+Z, Escape. Gone: the list and its rows, archive, the commit step (the caller deletes at once and Undo restores), the state of its own and the imperative handle. Added: entries of several kinds in one toast. |
+| `undo-toast.module.css` | `undo-toast.module.css` | The toast rules only, fixed at the foot of the window or in the flow of its place; tokens and `var()` durations. |
+
+`components/arc-x/catch-up/` is adapted from the Arc Pro block `catch-up`, version 1. Like `update-card` it is Arc Pro
+source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS modules,
+tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `catch-up` (https://uiarc.dev/components/blocks/catch-up?version=1): `catch-up.tsx`, `catch-up-data.ts`, `catch-up-marks.tsx`, `catch-up.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `catch-up.tsx` | `catch-up.tsx` | Kept: the card, the numbered points, gray bars while it is written, the words that come in one after another, the foot with its actions. Gone: the range select, the counts, the apps read, the simulated generation with its phases, people and "mark as read". Added: a lead sentence, three points with "N more", the full text that opens in place, sources through `arc-x/source-cards`, the state with nothing to say. |
+| `catch-up.module.css` | `catch-up.module.css` | Card, points, bars and foot only; tokens and `var()` durations. |
+| `catch-up-data.ts`, `catch-up-marks.tsx` | none | Not taken. |
+
+`components/arc-x/activity-feed/` is adapted from the Arc Pro block `activity-feed`, version 1. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `activity-feed` (https://uiarc.dev/components/blocks/activity-feed?version=1): `activity-feed.tsx`, `activity-feed-data.ts`, `media.ts`, `activity-feed.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `activity-feed.tsx` | `activity-feed.tsx` | Kept: the card with its filter row, day headings, the rail with a mark and a badge per row, rows that spring open, the before and after of a text, the "N new" pill, the empty state. Gone: people, photos, comments, unread dots, "mark all read", the simulated arrivals and the list with its own scroll. Added: runs with why, how long, model and tokens, their sources and their steps from the caller; changes to notes with Undo; many quiet looks as one row; "Show earlier"; gray bars while it loads. |
+| `activity-feed.module.css` | `activity-feed.module.css` | Rail, row, badge, diff and filter rules; tokens and `var()` durations; a container query for a narrow place. |
+| `activity-feed-data.ts`, `media.ts` | none | Not taken. |
+
+`components/arc-x/agent-status/` is adapted from the Arc Pro component `agent-status`, version 1. Like `update-card` it
+is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules
+(CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `agent-status` (https://uiarc.dev/components/agent-status?version=1): `agent-status.tsx`, `agent-status-parts.tsx`, `agent-status-clock.ts`, `agent-status-types.ts`, `agent-status-sim.tsx`, `agent-status-marks.tsx`, `agent-status.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `agent-status.tsx`, `agent-status-parts.tsx` | `agent-status.tsx` | Kept: the pill that springs to the width of its words, the ring, the text that rolls to the next, the shimmer, the clock, the round button. Gone: the panel with the list of steps, approvals and the done state. Changed: four states (running, waiting, paused, problem) with one button each; a failed press shows beside or under the words. |
+| `agent-status-clock.ts` | none | The app's `WaitClock`. |
+| `agent-status.module.css` | `agent-status.module.css` | Pill, ring and roll rules only; tokens and `var()` durations. |
+| `agent-status-types.ts`, `agent-status-sim.tsx`, `agent-status-marks.tsx` | none | Not taken. |
+
+`components/arc-x/starter-prompts/` is adapted from the Arc Pro component `starter-prompts`, version 1. Like
+`update-card` it is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows
+the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `starter-prompts` (https://uiarc.dev/components/starter-prompts?version=1): `starter-prompts.tsx`, `starter-prompts-data.ts`, `starter-prompts-marks.tsx`, `starter-prompts.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `starter-prompts.tsx` | `starter-prompts.tsx` | Kept: the greeting, the tabs, the grid of cards that deal in, Shuffle, the mix of groups. Changed: controlled, the tabs are the app's `SegmentedControl`, Shuffle goes through the prompts in order so none comes twice before all were seen. Gone: the composer with its simulated answer, app and model marks, the skeleton and the sample prompts. |
+| `starter-prompts.module.css` | `starter-prompts.module.css` | Greeting, tabs and card rules only, icons in one quiet color; tokens and `var()` durations. |
+| `starter-prompts-data.ts`, `starter-prompts-marks.tsx` | none | Not taken. |
+
+`components/arc-x/onboarding-survey/` is adapted from the Arc Pro block `onboarding-survey`, version 1. Like
+`update-card` it is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows
+the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `onboarding-survey` (https://uiarc.dev/components/blocks/onboarding-survey?version=1): `onboarding-survey.tsx`, `onboarding-survey-data.tsx`, `onboarding-survey-marks.tsx`, `onboarding-survey.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `onboarding-survey.tsx` | `onboarding-survey.tsx` | Kept: the progress line, one question at a time that crossfades while the card springs to its height, option cards picked with number keys, Enter to go on, Skip. Changed: five fixed questions of the app (name and language, wishes, style, times, consent), of which the caller picks the set and the order; the caller holds the first answers and saves the last. Gone: the sample questions, the marks, the setup checklist, the summary and the autoplay. |
+| `onboarding-survey.module.css` | `onboarding-survey.module.css` | Progress, question, option and foot rules, new rules for the switch rows; tokens and `var()` durations. |
+| `onboarding-survey-data.tsx`, `onboarding-survey-marks.tsx` | none | Not taken. |
+
+`components/arc-x/source-cards/` is adapted from the Arc Pro component `source-cards`, version 1. Like `update-card` it
+is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules
+(CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `source-cards` (https://uiarc.dev/components/source-cards?version=1): `source-cards.tsx`, `source-cards-view.tsx`, `source-cards-data.ts`, `source-cards-marks.tsx`, `source-cards-simulation.tsx`, `source-cards-simulation.module.css`, `source-cards.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `source-cards.tsx`, `source-cards-view.tsx` | `source-cards.tsx` | Kept: the 84 px card, the grid, the last card with stacked marks and a count that opens the others. Changed: the host is always shown, cut at its start so the real domain stays; the mark is `arc-x/site-mark` and no picture is loaded. Gone: citations in a text, the hover preview, the status, search and error states. |
+| `source-cards.module.css` | `source-cards.module.css` | Card, stack and grid rules only; tokens and `var()` durations. |
+| `source-cards-data.ts`, `source-cards-marks.tsx`, `source-cards-simulation.tsx`, `source-cards-simulation.module.css` | none | Not taken. |
+
+`components/arc-x/agent-plan/` is adapted from the Arc Pro component `agent-plan`, version 1. Like `update-card` it is
+Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
+modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `agent-plan` (https://uiarc.dev/components/agent-plan?version=1): `agent-plan.tsx`, `agent-plan-parts.tsx`, `agent-plan-data.ts`, `agent-plan-marks.tsx`, `agent-plan.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `agent-plan.tsx` | `agent-plan.tsx` | Kept: the card with a status glyph, the foot that swaps between a question and its answer, the body that folds. Changed: from a list of steps with progress to one proposal, with its task, times, what it reads, when it tells and when it stops, in four states (waiting, on, not turned on, replaced). Gone: the steps with their drag, edit and retry, substeps, streamed text, the rolling count, the simulated run. |
+| `agent-plan-parts.tsx` | `agent-plan.tsx`, `auto-height.tsx` | Kept: `StatusGlyph`, in the app's tones, and `AutoHeight`. |
+| `agent-plan.module.css` | `agent-plan.module.css` | Card, glyph and foot rules, new rules for the facts; tokens and `var()` durations. |
+| `agent-plan-data.ts`, `agent-plan-marks.tsx` | none | Not taken. |
+
+`components/arc-x/notification-preferences/` is adapted from the Arc Pro block `notification-preferences`, version 1.
+Like `update-card` it is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it
+follows the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro block `notification-preferences` (https://uiarc.dev/components/blocks/notification-preferences?version=1): `notification-preferences.tsx`, `notification-preferences-data.ts`, `notification-preferences.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `notification-preferences.tsx` | `notification-preferences.tsx` | Kept: rows with a note, the tick that rises beside a saved row, the failed save with "Try again", the sample notification. Changed: from a matrix of channels to three rows (quiet hours, notifications a day, the words of a notification), controlled, with one callback for each change. Gone: channels, projects and their overrides, the simulated save. |
+| `notification-preferences.module.css` | `notification-preferences.module.css` | Row, tick and sample rules only; tokens and `var()` durations. |
+| `notification-preferences-data.ts` | none | Not taken. |
+
+`components/arc-x/response-feedback/` is adapted from the Arc Pro component `response-feedback`, version 1. Like
+`update-card` it is Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows
+the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`).
+
+| | |
+|---|---|
+| Source | Arc Pro component `response-feedback` (https://uiarc.dev/components/response-feedback?version=1): `response-feedback.tsx`, `response-feedback-marks.tsx`, `response-feedback.module.css` |
+| Taken | 2026-12-22 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `response-feedback.tsx` | `response-feedback.tsx` | Kept: the row of actions, the panel that springs open under it with its answers as chips, the drawn check, the thanks that fold into the row, "Try again". Changed: the two thumbs became one "Less of this"; one possible answer is sent at once with no panel. Gone: the comment field, copy, regenerate, the sample answer and the simulated delay. Added: Undo. |
+| `response-feedback.module.css` | `response-feedback.module.css` | Row, panel and chip rules only; tokens and `var()` durations. |
+| `response-feedback-marks.tsx` | none | Not taken. |

@@ -735,7 +735,9 @@ export const WEB_PEEK_MESSAGE = 'mlx:web-peek';
 export type OpenTarget =
   | { kind: 'conversation'; id: string; mode: 'chat' | 'work' }
   | { kind: 'images' }
-  | { kind: 'models' };
+  | { kind: 'models' }
+  /** The page of Personal, at the card of `message` when there is one. */
+  | { kind: 'personal'; message?: string };
 
 /**
  * MAIN → renderer: an {@link OpenTarget}. The preload checks it and posts `{ type: OPEN_TARGET_MESSAGE, target }`.
@@ -1107,6 +1109,78 @@ export function createNotificationsSet<Sender extends { send(channel: string, ..
     } catch {
       // The window went away.
     }
+  };
+}
+
+/**
+ * Renderer → MAIN: how Portato goes on without its window, and whether it opens at login. MAIN answers on
+ * {@link CONTROL_PANEL_BACKGROUND_CHANNEL} with `(requestId, background)`. Duplicated as literals in the preload, pinned
+ * by `window-policy.test.ts`.
+ */
+export const CONTROL_PANEL_BACKGROUND_GET_CHANNEL = 'mlx:control-panel-background-get';
+export const CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL = 'mlx:control-panel-open-at-login-set';
+export const CONTROL_PANEL_BACKGROUND_CHANNEL = 'mlx:control-panel-background';
+
+/**
+ * The page's requests and MAIN's answer to both, as window messages: `{type: BACKGROUND_GET_MESSAGE, requestId}`,
+ * `{type: OPEN_AT_LOGIN_SET_MESSAGE, requestId, on}` and `{type: BACKGROUND_MESSAGE, requestId, background}`.
+ */
+export const BACKGROUND_GET_MESSAGE = 'mlx:background-get';
+export const OPEN_AT_LOGIN_SET_MESSAGE = 'mlx:open-at-login-set';
+export const BACKGROUND_MESSAGE = 'mlx:background';
+
+/** What the page needs to say about Portato without its window. */
+export interface BackgroundState {
+  /** Null where Portato cannot do it: Linux, the Microsoft Store and a build that is not installed. */
+  openAtLogin: OpenAtLogin | null;
+  /** Closing the window quits the app, and Personal with it: Windows and Linux without the status icon. */
+  closingQuits: boolean;
+}
+
+export interface OpenAtLogin {
+  on: boolean;
+  /** The system waits for the person's yes in its own settings. */
+  needsApproval: boolean;
+}
+
+export interface BackgroundDeps<Sender> {
+  /** Our window's `webContents`, or null while there is none. */
+  contents(): Sender | null;
+  get(): BackgroundState;
+  setOpenAtLogin(on: boolean): void;
+}
+
+type BackgroundSender = { send(channel: string, ...args: unknown[]): void };
+
+/** The `ipcMain` handler for {@link CONTROL_PANEL_BACKGROUND_GET_CHANNEL}: only our window may ask. */
+export function createBackgroundGet<Sender extends BackgroundSender>(
+  deps: BackgroundDeps<Sender>,
+): (event: { sender: Sender }, requestId: unknown) => void {
+  return (event, requestId) => {
+    const contents = deps.contents();
+    if (contents === null || event.sender !== contents || !isFolderRequestId(requestId)) return;
+    try {
+      event.sender.send(CONTROL_PANEL_BACKGROUND_CHANNEL, requestId, deps.get());
+    } catch {
+      // The window went away.
+    }
+  };
+}
+
+/**
+ * The `ipcMain` handler for {@link CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL}: only our window may ask, and the answer
+ * carries what the system says afterwards.
+ */
+export function createOpenAtLoginSet<Sender extends BackgroundSender>(
+  deps: BackgroundDeps<Sender>,
+): (event: { sender: Sender }, requestId: unknown, on: unknown) => void {
+  const answer = createBackgroundGet(deps);
+  return (event, requestId, on) => {
+    const contents = deps.contents();
+    if (contents === null || event.sender !== contents || !isFolderRequestId(requestId)) return;
+    if (typeof on !== 'boolean') return;
+    deps.setOpenAtLogin(on);
+    answer(event, requestId);
   };
 }
 

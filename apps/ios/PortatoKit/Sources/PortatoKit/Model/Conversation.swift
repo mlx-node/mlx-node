@@ -1,6 +1,13 @@
 import Foundation
 
-public enum ChatMode: String, Sendable, CaseIterable { case chat, work }
+public enum ChatMode: String, Sendable, CaseIterable {
+  case chat, work
+  /// One endless conversation with its own page. No list has it.
+  case personal
+
+  /// The modes with a list of conversations.
+  public static let listed: [ChatMode] = [.chat, .work]
+}
 
 /// How a Work conversation answers the agent's requests: every one is a card, the Auto gate decides, or all are allowed.
 public enum PermissionMode: String, Sendable, CaseIterable, Comparable {
