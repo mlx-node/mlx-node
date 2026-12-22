@@ -239,7 +239,7 @@ private struct DayPicker: View {
         .frame(width: 320)
       }
       .scrollBounceBehavior(.basedOnSize)
-      PickerKeys(isSet: day != nil, clear: { set(nil) }, done: { set(shown) })
+      PickerKeys(isSet: day != nil, clear: { set(nil) }, done: { if day == nil { set(shown) } })
     }
     .padding(.horizontal, 8)
   }

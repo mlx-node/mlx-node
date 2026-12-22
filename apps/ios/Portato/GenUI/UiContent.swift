@@ -209,10 +209,17 @@ struct UiDetails: View {
   let part: UiPart
   let scope: UiScope
   @Environment(\.accessibilityReduceMotion) private var reduce
+  /// The `open` of the first look: a value that changes later does not move the row.
+  @State private var startsOpen: Bool
 
-  private var isOpen: Bool { scope.opened.rows[part.id] ?? part.node.flag("open") }
+  init(part: UiPart, scope: UiScope) {
+    (self.part, self.scope) = (part, scope)
+    _startsOpen = State(initialValue: part.node.flag("open"))
+  }
+
+  private var isOpen: Bool { scope.opened.rows[part.id] ?? startsOpen }
   /// The parts are drawn from the first opening on, so that they keep their own state.
-  private var isDrawn: Bool { scope.opened.rows[part.id] != nil || part.node.flag("open") }
+  private var isDrawn: Bool { scope.opened.rows[part.id] != nil || startsOpen }
 
   var body: some View {
     let label = part.node.string("label") ?? ""
