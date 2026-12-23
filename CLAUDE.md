@@ -31,6 +31,7 @@ There are already some wild used inference implementations for your reference:
 - [docs/intelligent-ui-components.md](docs/intelligent-ui-components.md) — Look, interaction and motion of each Intelligent UI tag on the desktop (Arc) and the iPhone (SwiftUI)
 - [docs/ios-app.md](docs/ios-app.md) — Portato for iPhone (`apps/ios`): SwiftUI app + PortatoKit, a client of the desktop app's Remote access; pairing, pinned post-quantum TLS, relay, dev host, TestFlight
 - [docs/notifications.md](docs/notifications.md) — Notifications on the desktop and the iPhone: when, where, words, the push service on portato.si, sealed words, registration
+- [docs/personal-agent.md](docs/personal-agent.md) — Personal, the third agent: thread, notes, jobs and monitors, the engine it shares with the user, routes, prompts, safety
 
 ## Build, test, lint
 

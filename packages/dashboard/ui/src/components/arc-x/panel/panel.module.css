@@ -13,6 +13,10 @@
   padding: 0;
 }
 
+.root[data-overflow='visible'] {
+  overflow: visible;
+}
+
 .header {
   display: flex;
   min-height: var(--control-height-sm);

@@ -6,14 +6,17 @@ struct NotificationRows: View {
   @Bindable var push: PushRegistration
   let hosts: [SavedHost]
   @Environment(\.openURL) private var openURL
+  @Environment(\.dynamicTypeSize) private var type
 
-  private var isOn: Bool { push.needsPerson || push.finished }
+  private var isOn: Bool { push.needsPerson || push.finished || push.tells != .off }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       row("When Portato needs you", "An approval, a question or a plan waits for you.", isOn: $push.needsPerson)
       Divider().overlay(Theme.border)
       row("When work is finished", "An answer or a picture is ready.", isOn: $push.finished)
+      Divider().overlay(Theme.border)
+      tells
       if isOn { problems }
     }
     .motion(Motion.smooth, value: isOn)
@@ -22,13 +25,35 @@ struct NotificationRows: View {
   }
 
   private func row(_ title: String, _ detail: String, isOn: Binding<Bool>) -> some View {
-    Toggle(isOn: isOn) {
-      VStack(alignment: .leading, spacing: 2) {
-        Text(title)
-        Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
-      }
+    Toggle(isOn: isOn) { words(title, detail) }
+      .tint(Theme.success)
+      .settingsRow()
+  }
+
+  private func words(_ title: String, _ detail: String) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Text(title)
+      Text(detail).font(.ui(.footnote)).foregroundStyle(Theme.secondary)
     }
-    .tint(Theme.success)
+  }
+
+  private var tells: some View {
+    let title = "Messages of Personal"
+    // A large type has no room for the choice beside the title.
+    let layout =
+      type.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 12))
+    return layout {
+      words(title, push.tells.detail).frame(maxWidth: .infinity, alignment: .leading)
+      Picker(title, selection: $push.tells) {
+        ForEach(TellWords.allCases, id: \.self) { Text($0.name).tag($0) }
+      }
+      .pickerStyle(.menu)
+      .labelsHidden()
+      // The row keeps its height: the menu button has its own space around the text.
+      .padding(.vertical, -8)
+      .padding(.trailing, type.isAccessibilitySize ? 0 : -12)
+      .padding(.leading, type.isAccessibilitySize ? -12 : 0)
+    }
     .settingsRow()
   }
 
@@ -47,11 +72,14 @@ struct NotificationRows: View {
       ForEach(hosts.filter { push.isTooOld($0.id) }) { host in
         problem("Update Portato on \(host.name) to get its notifications.")
       }
+      ForEach(hosts.filter { push.tells != .off && !push.isTooOld($0.id) && push.knowsTells($0.id) == false }) { host in
+        problem("Update Portato on \(host.name) to get messages of Personal from it.")
+      }
       ForEach(hosts.filter { push.hasNoKeychain($0.id) }) { host in
         problem("\(host.name) cannot send notifications, because it cannot use its system keychain.")
       }
       ForEach(hosts.filter { push.hasOldSwitches($0.id) }) { host in
-        problem("\(host.name) is away and still uses your last choice. To stop its notifications now, turn both off.")
+        problem("\(host.name) is away and still uses your last choice. To stop its notifications now, turn all of them off.")
       }
     }
   }
@@ -64,5 +92,23 @@ struct NotificationRows: View {
     .padding(16)
     .background(Tone.warning.fill, in: .rect)
     .transition(.opacity)
+  }
+}
+
+extension TellWords {
+  fileprivate var name: String {
+    switch self {
+    case .words: "With their words"
+    case .fixed: "Without their words"
+    case .off: "Off"
+    }
+  }
+
+  fileprivate var detail: String {
+    switch self {
+    case .words: "A reminder, a report or a question, as Personal wrote it."
+    case .fixed: "Only what kind came, for example: A reminder is due."
+    case .off: "They wait in Personal."
+    }
   }
 }

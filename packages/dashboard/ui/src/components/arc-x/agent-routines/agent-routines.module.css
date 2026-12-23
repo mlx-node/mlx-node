@@ -1,0 +1,917 @@
+/* Adapted from the Arc Pro component agent-routines (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md. */
+.root {
+  --row-tint: color-mix(in oklab, var(--foreground) 2.5%, var(--surface));
+  --row-open: color-mix(in oklab, var(--foreground) 3%, var(--surface));
+  --inset: var(--space-2);
+  --pad: var(--space-4);
+  --tick-told: color-mix(in oklab, var(--success) 44%, var(--surface));
+  --tick-brief: color-mix(in oklab, var(--success) 24%, var(--surface));
+  --tick-failed: color-mix(in oklab, var(--danger) 56%, var(--surface));
+  --tick-quiet: color-mix(in oklab, var(--foreground) 15%, var(--surface));
+  --tick-empty: color-mix(in oklab, var(--foreground) 6%, var(--surface));
+  /* Matched to the spring that opens a row. */
+  --open-duration: var(--duration-considered);
+  --open-ease: var(--ease-standard);
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  container: routines / inline-size;
+}
+
+.root:focus {
+  outline: none;
+}
+
+.root *,
+.root *::before,
+.root *::after {
+  box-sizing: border-box;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Keeps the margins of the content inside the box whose height is measured. */
+.grow,
+.flow {
+  display: flow-root;
+}
+
+/* Clips only while its height moves, so a focus ring or an open list inside is whole at rest. */
+.grow[data-moving] {
+  overflow: clip;
+}
+
+.autoWidth {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.autoWidthInner {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  white-space: nowrap;
+}
+
+/* One card for the form of a new one and one for each kind. The space between cards is inside the box whose height animates. */
+.composer {
+  padding: var(--space-5);
+}
+
+.composer,
+.group {
+  margin-bottom: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px var(--space-3);
+  padding: var(--space-4) calc(var(--inset) + var(--pad)) var(--space-2);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.count {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.note {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.list {
+  margin: 0;
+  padding: 0 var(--inset) var(--inset);
+  list-style: none;
+}
+
+.item {
+  position: relative;
+  scroll-margin-top: calc(var(--routines-under, 0px) + var(--space-4));
+  list-style: none;
+}
+
+.item + .item::before {
+  position: absolute;
+  top: 0;
+  right: var(--pad);
+  left: var(--pad);
+  height: 1px;
+  background: var(--border-subtle);
+  content: '';
+  transition: opacity var(--open-duration) var(--open-ease);
+}
+
+.item[data-open]::before,
+.item[data-open] + .item::before {
+  opacity: 0;
+}
+
+.row {
+  position: relative;
+  border-radius: var(--radius-panel);
+  background: color-mix(in oklab, var(--row-open) 0%, transparent);
+  transition: background-color var(--open-duration) var(--open-ease);
+}
+
+.row[data-open] {
+  background: var(--row-open);
+}
+
+.head {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  border-radius: var(--radius-panel);
+  padding: 14px var(--pad);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:not([data-open]) .head:hover {
+    background: var(--row-tint);
+  }
+}
+
+.line {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.line:nth-of-type(3) {
+  margin-top: 6px;
+}
+
+/* Line one: the title, Run now, the menu, the switch */
+.name {
+  display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  margin: 0;
+  font: inherit;
+}
+
+.suggested.suggested {
+  flex: none;
+  margin-left: calc(-1 * var(--space-2));
+}
+
+.suggestedShort {
+  display: none;
+}
+
+.nameButton {
+  scroll-margin-top: calc(var(--routines-under, 0px) + var(--space-6));
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-chip);
+  padding: 0;
+  background: none;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  text-align: start;
+  cursor: pointer;
+}
+
+.nameText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--duration-standard) var(--ease-standard);
+}
+
+.row[data-off] .nameText {
+  color: var(--text-secondary);
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--open-duration) var(--open-ease);
+}
+
+.row[data-open] .chevron {
+  transform: rotate(180deg);
+}
+
+.controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: auto;
+  cursor: default;
+}
+
+.switch.switch {
+  min-height: 0;
+  margin-left: var(--space-1);
+}
+
+/* Run now keeps its slot at all times and only fades, so nothing shifts when it appears. */
+.runSlot {
+  display: inline-flex;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.row:hover .runSlot,
+.row:focus-within .runSlot,
+.row[data-open] .runSlot,
+.runSlot[data-stop] {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .runSlot {
+    opacity: 1;
+  }
+}
+
+.runButton.runButton {
+  min-height: 30px;
+  padding-inline: 10px;
+  color: var(--text-secondary);
+}
+
+.moreButton.moreButton {
+  color: var(--text-secondary);
+}
+
+.runStack {
+  display: grid;
+}
+
+.runLayer {
+  display: inline-flex;
+  grid-area: 1 / 1;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.playIcon {
+  color: var(--accent);
+}
+
+/* Line two: the plan and where it stands, the last run on the right */
+.when {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.plan {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.statusSlot {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+/* The shorter of the two keeps its words: the next time beside a long plan, the plan beside a long fault. */
+.when:not([data-tone='live'], [data-tone='fault']) .statusSlot {
+  max-width: 70%;
+  flex-shrink: 0;
+}
+
+.when[data-tone='fault'] .planPart {
+  max-width: 45%;
+  flex-shrink: 0;
+}
+
+.status {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.statusText {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+}
+
+.statusText[data-tone='wait'] {
+  color: var(--foreground);
+}
+
+.statusText[data-tone='fault'] {
+  color: color-mix(in oklab, var(--danger) 84%, var(--foreground));
+}
+
+.faultIcon {
+  flex: none;
+  color: var(--danger);
+}
+
+.live {
+  flex: none;
+}
+
+.last {
+  position: relative;
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The muted grey is too weak on the tint of the open row. */
+.row[data-open] .last {
+  color: var(--text-secondary);
+}
+
+.lastPhase {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.resultIcon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.resultIcon[data-result='told'],
+.resultIcon[data-result='brief'] {
+  color: var(--success);
+}
+
+.resultIcon[data-result='failed'] {
+  color: var(--danger);
+}
+
+.resultIcon[data-result='live'] {
+  color: var(--accent);
+}
+
+/* Line three: the marks in one line that never wraps, then the run history */
+.meta {
+  display: flex;
+  min-width: 0;
+  height: 20px;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+}
+
+.target,
+.goes {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.target {
+  min-width: 0;
+}
+
+.goes,
+.target > svg {
+  flex: none;
+}
+
+.targetText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metaArrow {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.ticksSlot {
+  display: flex;
+  flex: none;
+  margin-left: auto;
+  cursor: default;
+}
+
+.ticks {
+  position: relative;
+  height: 14px;
+  flex: none;
+  transition: opacity var(--duration-standard) var(--ease-standard);
+}
+
+.row[data-off] .ticks {
+  opacity: 0.55;
+}
+
+.tickSlot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 4px;
+  height: 14px;
+}
+
+.tick {
+  position: relative;
+  display: block;
+  width: 4px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--tick-told);
+  cursor: default;
+  transition: filter var(--duration-fast) var(--ease-standard);
+}
+
+/* A larger target than the bar. */
+.tick::before {
+  position: absolute;
+  inset: -5px -1.5px;
+  content: '';
+}
+
+.tick[data-result='brief'] {
+  background: var(--tick-brief);
+}
+
+.tick[data-result='quiet'] {
+  background: var(--tick-quiet);
+}
+
+.tick[data-result='failed'] {
+  background: linear-gradient(var(--tick-failed) 0 5px, transparent 5px 8px, var(--tick-failed) 8px);
+}
+
+.tick[data-result='cancelled'],
+.tick[data-result='missed'] {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.tick[data-result='empty'] {
+  background: var(--tick-empty);
+}
+
+.tick[data-result='live'] {
+  background: var(--accent);
+  animation: tick-live var(--duration-pulse) var(--ease-standard) infinite alternate;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tick:not([data-result='empty']):hover {
+    filter: saturate(1.25) brightness(0.94);
+  }
+
+  :global(:root[data-theme='dark']) .tick:not([data-result='empty']):hover {
+    filter: brightness(1.12);
+  }
+}
+
+@keyframes tick-live {
+  to {
+    opacity: 0.4;
+  }
+}
+
+.runTip {
+  display: grid;
+  max-width: 240px;
+  gap: 2px;
+  text-align: start;
+}
+
+.runTipHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.runTipHead > svg {
+  flex: none;
+}
+
+.runTipTime {
+  font-weight: 400;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.runTipText {
+  opacity: 0.86;
+}
+
+/* A thin light under the row while a run is in progress. How long it takes is not known, so it does not fill. */
+.progress {
+  position: absolute;
+  right: var(--pad);
+  bottom: 0;
+  left: var(--pad);
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: color-mix(in oklab, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+
+.progressFill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 36%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: run-sweep var(--duration-shine) var(--ease-standard) infinite;
+}
+
+@keyframes run-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(280%);
+  }
+}
+
+/* The open row */
+.details,
+.form {
+  padding: var(--space-2) var(--pad) var(--space-5);
+  cursor: auto;
+  animation: body-in var(--duration-standard) var(--ease-standard) both;
+}
+
+.details {
+  display: grid;
+  gap: var(--space-5);
+}
+
+@keyframes body-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.section {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+
+.sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.sectionTitle {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.sectionActions {
+  display: flex;
+  flex: none;
+  gap: var(--space-4);
+}
+
+.quietButton.quietButton {
+  justify-self: start;
+  color: var(--text-secondary);
+}
+
+.sectionHead .quietButton,
+.runOpen.runOpen {
+  margin: -4px calc(var(--space-3) * -1) -4px 0;
+  color: var(--text-secondary);
+}
+
+.section > .quietButton {
+  margin-left: calc(var(--space-3) * -1);
+}
+
+.text {
+  max-width: 72ch;
+  margin: 0;
+  color: var(--text-secondary);
+  line-height: var(--leading-prose);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.report {
+  min-width: 0;
+  max-width: 72ch;
+}
+
+.none {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.fault {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  border: 1px solid color-mix(in oklab, var(--danger) 14%, var(--border));
+  border-radius: var(--radius-control);
+  padding: var(--space-3) 14px;
+  background: color-mix(in oklab, var(--danger) 4%, var(--surface));
+}
+
+.fault > svg {
+  margin-top: 3px;
+}
+
+.facts {
+  display: grid;
+  margin: var(--space-1) 0 0;
+}
+
+.fact {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  padding: 7px 0;
+}
+
+.fact dt {
+  color: var(--text-secondary);
+}
+
+.fact dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.answers {
+  display: grid;
+  max-width: 72ch;
+  margin: 0;
+  gap: var(--space-3);
+}
+
+.answer dt {
+  color: var(--text-secondary);
+}
+
+.answer dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.runs {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 0;
+}
+
+.run > svg {
+  margin-top: 3px;
+}
+
+.runText {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.runLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-2);
+  margin: 0;
+}
+
+.runWord {
+  font-weight: 500;
+}
+
+.runMeta {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.runWhy {
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.runOpen.runOpen {
+  flex: none;
+}
+
+.runsLoading {
+  /* The bars are drawn in this colour, which the tint of the open row would swallow. */
+  --surface-muted: color-mix(in oklab, var(--foreground) 9%, var(--surface));
+  display: grid;
+  gap: var(--space-2);
+}
+
+@container routines (max-width: 540px) {
+  .group {
+    --inset: 4px;
+    --pad: 14px;
+  }
+
+  .composer {
+    padding: var(--space-4);
+  }
+
+  .last {
+    display: none;
+  }
+
+  .fact {
+    grid-template-columns: 5.5rem minmax(0, 1fr);
+  }
+}
+
+/* The menu has Run now too, so the button gives its room to the title. A run in progress keeps its Stop. */
+@container routines (max-width: 420px) {
+  .suggestedLong {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .suggestedShort {
+    display: inline;
+  }
+
+  .runSlot:not([data-stop]),
+  .runLabel {
+    display: none;
+  }
+
+  .runButton.runButton {
+    width: 30px;
+    padding-inline: 0;
+  }
+
+  /* A sentence that breaks between its words: a cut plan would be whole nowhere. */
+  .when {
+    display: block;
+    white-space: normal;
+  }
+
+  .when > .plan {
+    overflow: visible;
+  }
+
+  .when > .dot {
+    margin-inline: 6px;
+  }
+
+  .when .statusSlot.statusSlot {
+    display: inline-flex;
+    max-width: 100%;
+    vertical-align: bottom;
+    white-space: nowrap;
+  }
+
+  /* What runs or what went wrong needs the line. The open row has the plan. */
+  .row:not([data-open]) .when[data-tone='live'] .planPart,
+  .row:not([data-open]) .when[data-tone='fault'] .planPart {
+    display: none;
+  }
+
+  .line[data-ticks] {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .line[data-ticks] .when {
+    flex-basis: 100%;
+  }
+
+  .nextWord {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .item + .item::before,
+  .row,
+  .head,
+  .nameText,
+  .chevron,
+  .runSlot,
+  .ticks,
+  .tick {
+    transition: none;
+  }
+
+  .tick[data-result='live'],
+  .details,
+  .form {
+    animation: none;
+  }
+
+  .progressFill {
+    width: 100%;
+    background: color-mix(in oklab, var(--accent) 36%, transparent);
+    animation: none;
+  }
+}
+
+/* The mark alone says where it goes, so what it looks at keeps its room. */
+@container routines (max-width: 300px) {
+  .goesText {
+    display: none;
+  }
+}

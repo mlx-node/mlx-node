@@ -30,6 +30,7 @@ import {
   isFileSize,
   isFolderNoteText,
   isModelNoteText,
+  isNowNoteText,
   isUiNoteText,
   isFolderPathText,
   isPdfNoteText,
@@ -71,6 +72,7 @@ import {
   THINKING_LEVELS,
   type ChatMode,
   type GoalAction,
+  type ListedMode,
   type PermissionMode,
   type RewindMode,
   type ThinkingLevel,
@@ -137,7 +139,7 @@ export function checkText(text: string): string {
   return text;
 }
 
-function checkMode(value: unknown): ChatMode {
+function checkMode(value: unknown): ListedMode {
   if (value !== 'chat' && value !== 'work') throw bad('Field "mode" must be "chat" or "work".');
   return value;
 }
@@ -164,15 +166,8 @@ function checkAttachment(item: unknown): { attachment: AttachmentInput; textByte
     if (!checkName(name)) throw refused;
     if (typeof text !== 'string' || !wellFormed(text) || text.includes('\0') || text.trim() === '') throw refused;
     // The transcript reader takes a resource that starts with a note's line as that note.
-    if (
-      isPdfNoteText(text) ||
-      isFolderNoteText(text) ||
-      isFileNoteText(text) ||
-      isModelNoteText(text) ||
-      isUiNoteText(text)
-    ) {
-      throw refused;
-    }
+    if (isPdfNoteText(text) || isFolderNoteText(text) || isFileNoteText(text)) throw refused;
+    if (isModelNoteText(text) || isUiNoteText(text) || isNowNoteText(text)) throw refused;
     const textBytes = numberedBytes(text);
     if (textBytes > FILE_NUMBERED_MAX_BYTES) throw refused;
     return { attachment: { kind: 'file', name: safeName(name), text }, textBytes };
@@ -274,7 +269,7 @@ function checkModelId(value: string): string {
 }
 
 export interface CreateConversationInput {
-  mode: ChatMode;
+  mode: ListedMode;
   text: string;
   modelId?: string;
   cwd?: string;
@@ -871,12 +866,12 @@ export function agentActionInput(body: unknown): AgentActionInput {
     throw bad('Field "action" must be "restart" or "install".');
   }
   const input: AgentActionInput = { action: record.action };
-  if (record.mode !== undefined) input.mode = checkMode(record.mode);
+  if (record.mode !== undefined) input.mode = record.mode === 'personal' ? 'personal' : checkMode(record.mode);
   return input;
 }
 
 /** `?mode=chat|work`, required. */
-export function modeQuery(query: URLSearchParams): ChatMode {
+export function modeQuery(query: URLSearchParams): ListedMode {
   return checkMode(query.get('mode'));
 }
 
@@ -922,7 +917,8 @@ export function runParam(value: string | undefined): string {
   return value;
 }
 
-function isIdShape(value: string): boolean {
+/** The form of every id in a route: 1 to 128 of `A-Z a-z 0-9 - _`. */
+export function isIdShape(value: string): boolean {
   if (value === '' || value.length > MAX_ID_CHARS) return false;
   for (let i = 0; i < value.length; i++) {
     const c = value.charCodeAt(i);

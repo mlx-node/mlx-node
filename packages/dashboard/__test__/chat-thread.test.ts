@@ -1162,7 +1162,7 @@ describe('ChatThread: outcomes and actions', () => {
 
   it('a live outcome wins over the stored end', () => {
     const container = mount(threadOf(liveOutcomeSample('tool-refused')));
-    expect(container.textContent).toContain('Stopped: the model asked for a tool that Chat does not have.');
+    expect(container.textContent).toContain('Stopped: the model asked for a tool that it does not have.');
   });
 
   it('an unfinished last turn offers Send again with its prompt; disabled with a reason', () => {

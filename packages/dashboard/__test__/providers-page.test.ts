@@ -209,7 +209,7 @@ describe('the Keychain lock and Check all', () => {
 });
 
 describe('Now sentences', () => {
-  it('reads every row of the Chat and Work table', () => {
+  it('reads every row of the table', () => {
     const line = (setup: Setup): string => chatLines(response(setup))[0]!.text;
     expect(line({ search: 'duckduckgo' })).toBe('Web search via DuckDuckGo. Approved result pages are read directly.');
     expect(line({ search: 'duckduckgo', firecrawl: true })).toBe('Web search via DuckDuckGo, pages via Firecrawl.');
@@ -562,7 +562,7 @@ describe('Web Search page', () => {
     expect(radios()[3]?.textContent).toContain(PROVIDERS.badgeRejected);
   });
 
-  it('Now panel shows a rejected key line under the unified Chat and Work row', async () => {
+  it('Now panel shows a rejected key line under its one row', async () => {
     await open(
       { '/providers': response({ search: 'brave', over: { brave: { check: 'rejected' } } }) },
       PROVIDERS.keySaved,
@@ -705,7 +705,9 @@ describe('Web Search page', () => {
       return document.querySelector<HTMLElement>('[role="dialog"]')!;
     })();
     expect(dialog.textContent).toContain('Remove the Exa key?');
-    expect(dialog.textContent).toContain('The key is deleted from the Keyring. Exa is turned off for Chat and Work.');
+    expect(dialog.textContent).toContain(
+      'The key is deleted from the Keyring. Exa is turned off for Chat, Work and Personal.',
+    );
     await click(button(dialog, PROVIDERS.removeConfirm));
     await waitFor(() => page!.text().includes(PROVIDERS.offStatus));
     await waitFor(() => success.mock.calls.length > 0);

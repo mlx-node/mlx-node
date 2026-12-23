@@ -6,13 +6,23 @@
 
 import { DASHBOARD_PORT_MESSAGE } from '../../src/rpc/protocol.js';
 
+const PERSONAL_KEY = 'mlx-dev-personal';
+
+/** `?personal=<names>` picks the start of the fake Personal; the tab keeps it, so a reload has it too. */
+function personalStart(): string | null {
+  const asked = new URLSearchParams(location.search).get('personal');
+  if (asked === '') sessionStorage.removeItem(PERSONAL_KEY);
+  else if (asked !== null) sessionStorage.setItem(PERSONAL_KEY, asked);
+  return sessionStorage.getItem(PERSONAL_KEY);
+}
+
 const channel = crypto.randomUUID();
 const { port1, port2 } = new MessageChannel();
 port2.onmessage = (event) => import.meta.hot?.send('mlx:dev-rpc', { channel, message: event.data });
 import.meta.hot?.on('mlx:dev-rpc-reply', (data: { channel?: unknown; message?: unknown }) => {
   if (data.channel === channel) port2.postMessage(data.message);
 });
-import.meta.hot?.send('mlx:dev-open', { channel });
+import.meta.hot?.send('mlx:dev-open', { channel, personal: personalStart() });
 addEventListener('pagehide', () => import.meta.hot?.send('mlx:dev-close', { channel }));
 
 // The desktop preload's folder dialog: the harness answers with its throwaway folder for the purpose.

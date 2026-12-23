@@ -8,11 +8,12 @@ import { thoughtDuration } from '../lib/chat-turns';
 import { formatClock, formatDuration } from '../lib/format';
 import { gmailCallOf } from '../lib/gmail-tools';
 import { rowWords } from '../lib/helper-words';
-import type { LinkRule } from '../lib/link-rule';
+import { type LinkRule, visibleText as withoutBidi } from '../lib/link-rule';
 import { type LoginLine, type LoginThread, loginThread } from '../lib/login-tools';
 import { parseModelDisplay } from '../lib/model-display';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
 import { neverNoteWords } from '../lib/permission-text';
+import { personalCallOf } from '../lib/personal/tools';
 import { type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { groupTurns, turnTitle, wakeTitle, type TurnGroup } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
@@ -47,6 +48,7 @@ import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
 import { PdfUnreadRow } from './pdf-unread-row';
+import { PersonalRow } from './personal/personal-row';
 import { PlanModeLine } from './plan-mode-line';
 import { RuleRow } from './rule-row';
 import { RunBlock } from './run-block';
@@ -262,6 +264,10 @@ interface BodyProps {
   pdfNames: ReadonlyMap<string, string>;
   /** The session runs in an agent process now (its body says so), fresh or not. */
   sessionLive: boolean;
+  /** What a link in a text may become. Default: each http(s) link is one. */
+  links?: LinkRule;
+  /** Who wrote the prompts. Default "You". */
+  promptLabel?: string;
   sessionId: string | null;
   onJump: (at: number) => void;
   /** True in AgentView: render Work/Web/Gmail/Login/Generic tool rows as in ChatThread. False in Sessions Detail inspector. */
@@ -287,6 +293,8 @@ function renderFormattedTool(
   login: LoginLine | null,
 ): ReactElement {
   if (login !== null) return <LoginRow key={key} entry={tool} line={login} live={live} />;
+  const personal = personalCallOf(tool);
+  if (personal !== null) return <PersonalRow key={key} entry={tool} call={personal} live={live} />;
   const gmail = gmailCallOf(tool);
   if (gmail !== null)
     return <GmailActivityRow key={key} entry={tool} call={gmail.call} result={gmail.result} live={live} />;
@@ -354,7 +362,7 @@ function drawnHere(entry: TranscriptEntry, at: number, places: RunsAt, formatted
 }
 
 function GroupBody(props: BodyProps): ReactElement {
-  const { group, trailing, live, asOfMs, show } = props;
+  const { group, trailing, live, asOfMs, show, links = WORK_LINKS } = props;
   const open = trailing && group.end === null;
   const places = props.places;
   const visible = group.entries.filter(
@@ -525,16 +533,19 @@ function GroupBody(props: BodyProps): ReactElement {
           <Message
             key={at}
             role="user"
-            label={entry.interjection === true ? 'You · interjection' : 'You'}
+            label={props.promptLabel ?? (entry.interjection === true ? 'You · interjection' : 'You')}
             ts={entry.ts}
           >
             {entry.attachments !== undefined && entry.attachments.length > 0 ? (
               <div className="grid gap-2">
-                {entry.text !== '' ? <ChatMarkdown text={entry.text} links={WORK_LINKS} /> : null}
+                {entry.text !== '' ? <ChatMarkdown text={entry.text} links={links} /> : null}
                 <AttachmentStrip readOnly items={sentChips(entry.attachments, entry.picturesRef, entry.ts)} />
               </div>
+            ) : props.promptLabel !== undefined ? (
+              // A prompt that the app wrote is lines, not Markdown.
+              <p className="m-0 whitespace-pre-wrap">{withoutBidi(entry.text)}</p>
             ) : (
-              <ChatMarkdown text={entry.text} links={WORK_LINKS} />
+              <ChatMarkdown text={entry.text} links={links} />
             )}
           </Message>,
         );
@@ -585,7 +596,7 @@ function GroupBody(props: BodyProps): ReactElement {
             ts={entry.ts}
             streaming={streaming && live}
           >
-            <ChatMarkdown text={entry.text} streaming={streaming && live} links={WORK_LINKS} />
+            <ChatMarkdown text={entry.text} streaming={streaming && live} links={links} />
           </Message>,
         );
         break;
@@ -602,7 +613,7 @@ function GroupBody(props: BodyProps): ReactElement {
             startTs={running ? entry.ts : undefined}
             asOfMs={running ? asOfMs : undefined}
             freshFrom={running && live ? freshOffset(props.shownText.get(at), entry.text) : undefined}
-            links={WORK_LINKS}
+            links={links}
           />,
         );
         break;
@@ -712,6 +723,10 @@ export interface TranscriptStreamProps {
   folder?: string | null;
   /** Tool call ids waiting on an open permission request in this child session. */
   askingCalls?: ReadonlySet<string>;
+  /** What a link in a text may become. Default: each http(s) link is one. */
+  links?: LinkRule;
+  /** Who wrote the prompts. Default "You". */
+  promptLabel?: string;
 }
 
 /**
@@ -766,6 +781,8 @@ export function TranscriptStream(props: TranscriptStreamProps): ReactElement {
           notAllowed={notAllowed}
           askingCalls={props.askingCalls}
           logins={logins}
+          links={props.links}
+          promptLabel={props.promptLabel}
         />
       </TaskLiveContext.Provider>
     </PictureScope>

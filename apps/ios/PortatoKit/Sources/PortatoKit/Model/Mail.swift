@@ -11,7 +11,13 @@ public struct GmailState: Sendable, Equatable {
     public var useInWork: Bool
     public var id: String { email }
 
-    public func isOn(_ mode: ChatMode) -> Bool { mode == .chat ? useInChat : useInWork }
+    public func isOn(_ mode: ChatMode) -> Bool {
+      switch mode {
+      case .chat: useInChat
+      case .work: useInWork
+      case .personal: false
+      }
+    }
   }
   public var accounts: [Account]
   /// How many Sends ended. The drafts of a conversation are read again when it changes.

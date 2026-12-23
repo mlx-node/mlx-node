@@ -68,6 +68,15 @@ public struct TranscriptEntry: Sendable, Equatable {
     }
   }
 
+  /// A typed message or a wake begins a turn. A message into a running answer and the note on a denied call do not.
+  public var startsTurn: Bool {
+    switch body {
+    case .user(let message): !message.isInterjection && !message.isNote
+    case .wake: true
+    default: false
+    }
+  }
+
   /// The text of an answer or a thought.
   public var words: String? {
     switch body {
@@ -207,6 +216,13 @@ public struct ToolCall: Sendable, Equatable {
   public var run: Run?
 
   public var isRunning: Bool { status == "pending" || status == "in_progress" }
+  /// The tool and its fields. A call of a server comes by its own name, or inside `use_tool`.
+  public var inner: (name: String, input: JSON) {
+    let input = input.flatMap { try? JSON(text: $0) } ?? .null
+    guard let inner = input.tool_name.string, name == "use_tool" || inner == name else { return (name, input) }
+    let fields = input.tool_input
+    return (inner, fields.string.flatMap { try? JSON(text: $0) } ?? fields)
+  }
   public var isFailed: Bool { status == "failed" || (exitCode ?? 0) != 0 || signal != nil || timedOut }
 
   init(_ json: JSON) {
@@ -430,6 +446,8 @@ public struct TurnEndMark: Sendable, Equatable {
   public var error: String?
   public var lengthLimit: Bool
   public var hookStopped: Bool
+  /// The agent ended the turn itself: the model made one call again and again.
+  public var agentStopped: Bool
 
   init(_ json: JSON) {
     stopReason = json.stopReason.string ?? ""
@@ -437,6 +455,7 @@ public struct TurnEndMark: Sendable, Equatable {
     error = json.error.string
     lengthLimit = json.lengthLimit.bool ?? false
     hookStopped = json.hookStopped.bool ?? false
+    agentStopped = json.agentStopped.bool ?? false
   }
 }
 

@@ -88,7 +88,8 @@ describe('the ui note in a prompt', () => {
   // Mutation: push the ui note after the model note → red.
   it('goes after the files and before the model note', () => {
     const file = { kind: 'file' as const, name: 'a.md', text: '# a\n' };
-    const blocks = promptParams('s1', 'Show me train times.', [file], undefined, 'MODEL', SEND_NOTE).prompt as Array<{
+    const blocks = promptParams('s1', 'Show me train times.', [file], undefined, 'MODEL', { uiNote: SEND_NOTE })
+      .prompt as Array<{
       type: string;
       resource?: { uri: string; text: string };
     }>;
@@ -99,7 +100,7 @@ describe('the ui note in a prompt', () => {
       text: SEND_NOTE,
     });
     expect(blocks[3]!.resource!.uri).toBe(`file:///attached/${MODEL_NOTE_NAME}`);
-    expect(promptParams('s1', 'hi', [], undefined, undefined, SEND_NOTE).prompt).toHaveLength(2);
+    expect(promptParams('s1', 'hi', [], undefined, undefined, { uiNote: SEND_NOTE }).prompt).toHaveLength(2);
   });
 
   it('an agent with no embedded resources reads its last lines, or a Fix note its errors, after the text', () => {
@@ -129,7 +130,7 @@ describe('the transcript readers and the ui note', () => {
       params: { sessionId: SID, update, _meta: { eventId: `${SID}-${n}`, agentTimestampMs: 1791643279000 + n } },
     });
   const stored = (text: string, note: string, promptIndex: number, modelId: string, from: number) =>
-    (promptParams('sid', text, [], undefined, undefined, note).prompt as object[]).map((content, i) =>
+    (promptParams('sid', text, [], undefined, undefined, { uiNote: note }).prompt as object[]).map((content, i) =>
       acp({ sessionUpdate: 'user_message_chunk', content, _meta: { promptIndex, modelId } }, from + i),
     );
   const lines = [

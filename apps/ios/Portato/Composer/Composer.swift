@@ -58,7 +58,7 @@ struct Composer<Pills: View>: View {
 
   var body: some View {
     VStack(spacing: 8) {
-      if let typed = Slash.typed(draft.text) {
+      if let typed {
         SlashList(typed: typed, app: appCommands, agent: agentCommands, mode: mode) { command in
           draft.text = ""
           if command == .plan { draft.plan = true } else { run(command) }
@@ -71,7 +71,7 @@ struct Composer<Pills: View>: View {
       box
     }
     .keepsKeyboard()
-    .motion(Motion.smooth, value: Slash.typed(draft.text) == nil)
+    .motion(Motion.smooth, value: typed == nil)
     .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
       guard case .success(let urls) = result else { return draft.problem = "The files could not be read." }
       add(urls.map { url in { [takesImages] () throws(AttachRefusal) in try await Attachment.read(url, seesImages: takesImages) } })
@@ -80,7 +80,15 @@ struct Composer<Pills: View>: View {
       FolderBrowser(session: session, start: nil, isAttaching: true, choose: addFolder)
     }
     .sheet(isPresented: $isWebOpen) { WebSheet(session: session) }
+    .covers(isPicking || isImporting || isBrowsing || isWebOpen)
+    // A tap on a notification goes to its card.
+    .onChange(of: navigator.opened) { _, opened in
+      if opened != nil { (isPicking, isImporting, isBrowsing, isWebOpen) = (false, false, false, false) }
+    }
   }
+
+  /// Personal has no commands.
+  private var typed: String? { mode == .personal ? nil : Slash.typed(draft.text) }
 
   private var prompt: String {
     !draft.attachments.isEmpty ? "Add a message for these files" : placeholder
@@ -89,7 +97,7 @@ struct Composer<Pills: View>: View {
   private var box: some View {
     VStack(alignment: .leading, spacing: 8) {
       if let text = draft.problem ?? fileProblem { ProblemLine(text: text).padding(.horizontal, 4) }
-      if let text = draft.chatProblem {
+      if let text = draft.problem(in: mode) {
         ToWorkStrip(text: text, open: openInWork).disabled(isReading || isSending).transition(.opacity)
       }
       if !draft.attachments.isEmpty || isReading { files }
@@ -143,6 +151,7 @@ struct Composer<Pills: View>: View {
     )
     .onChange(of: picked) { _, items in addPhotos(items) }
     .onChange(of: draft.text) { draft.problem = nil }
+    .onChange(of: draft.focusAsks) { isFocused = true }
     .onChange(of: isDimmed) { _, isDimmed in if isDimmed, draft.isEmpty { isFocused = false } }
     .sensoryFeedback(.impact(weight: .light), trigger: sent)
   }
@@ -204,7 +213,7 @@ struct Composer<Pills: View>: View {
   }
 
   private var photos: PHPickerFilter {
-    mode == .chat ? .images : takesImages ? .any(of: [.images, .videos]) : .videos
+    mode != .work ? .images : takesImages ? .any(of: [.images, .videos]) : .videos
   }
 
   private func addPhotos(_ items: [PhotosPickerItem]) {
@@ -253,10 +262,10 @@ struct Composer<Pills: View>: View {
         if draft.isFull {
           Text("Up to 4 per message")
         } else if !takesImages {
-          Text(mode == .chat ? "This model cannot see images" : "Videos only. This model cannot see images.")
+          Text(mode != .work ? "This model cannot see images" : "Videos only. This model cannot see images.")
         }
       }
-      .disabled(draft.isFull || (mode == .chat && !takesImages))
+      .disabled(draft.isFull || (mode != .work && !takesImages))
       Button {
         isImporting = true
       } label: {
@@ -264,7 +273,7 @@ struct Composer<Pills: View>: View {
         if draft.isFull {
           Text("Up to 4 per message")
         } else if !takesImages {
-          Text(mode == .chat ? "Text files only" : "This model cannot see images or PDF pages")
+          Text(mode != .work ? "Text files only" : "This model cannot see images or PDF pages")
         }
       }
       .disabled(draft.isFull)
@@ -287,14 +296,16 @@ struct Composer<Pills: View>: View {
       if session.link.isOnline {
         HostToolsMenu(session: session, mode: mode, openWeb: { isWebOpen = true }) { draft.problem = $0 }
       }
-      Button {
-        draft.text = "/"
-        isFocused = true
-      } label: {
-        Label("Commands", systemImage: "slash.circle")
-        Text("Type / in the message box")
+      if mode != .personal {
+        Button {
+          draft.text = "/"
+          isFocused = true
+        } label: {
+          Label("Commands", systemImage: "slash.circle")
+          Text("Type / in the message box")
+        }
+        .disabled(draft.hasText)
       }
-      .disabled(draft.hasText)
     } label: {
       Image(systemName: "plus").font(.ui(.body, .medium)).frame(width: 34, height: 34)
         .overlay { Circle().strokeBorder(Theme.border, lineWidth: 1) }

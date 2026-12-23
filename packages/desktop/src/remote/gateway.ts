@@ -195,6 +195,8 @@ export interface RemotePingResponse {
   deviceKind?: DeviceKind;
   /** For a phone or a tablet only: whether this host has its push registration. */
   push?: boolean;
+  /** For a phone or a tablet only: a registration here can have `tells`, and Personal's messages go there. */
+  tells?: true;
   /** Whether this host sends view trees (its generated UI engine loads). Absent while the host does not know yet. */
   ui?: boolean;
 }
@@ -1110,7 +1112,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       ...engineReplyField(),
       ...relayReplyField(),
       ...deviceKindReplyField(),
-      ...(authed.device.mobile ? { push: store.hasDevicePush(authed.device.id) } : {}),
+      ...(authed.device.mobile ? { push: store.hasDevicePush(authed.device.id), tells: true } : {}),
       ...uiReplyField(),
     };
     sendJson(res, 200, payload);
@@ -1172,7 +1174,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       refuse(
         400,
         'invalid_request',
-        'The request body must be exactly { "v": 1, "address", "key", "needsPerson", "finished" }.',
+        'The request body must be exactly { "v": 1, "address", "key", "needsPerson", "finished" }, or that with "tells".',
       );
       return;
     }

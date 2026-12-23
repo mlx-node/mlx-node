@@ -24,6 +24,7 @@
     static func route(_ navigator: Navigator, _ session: HostSession) {
       guard isOn else { return }
       switch screen {
+      case let name where name.hasPrefix("personal"): navigator.pick(.personal)
       case "engine", "engine-stopped": navigator.pick(.engine)
       case let name where name.hasPrefix("images"):
         navigator.pick(.images)

@@ -9,9 +9,12 @@ export const OPEN_TARGET_TAKEN_MESSAGE = 'mlx:open-target-taken';
 
 function pathOf(target: unknown): string | null {
   if (typeof target !== 'object' || target === null) return null;
-  const { kind, id } = target as { kind?: unknown; id?: unknown };
+  const { kind, id, message } = target as { kind?: unknown; id?: unknown; message?: unknown };
   if (kind === 'images') return '/images';
   if (kind === 'models') return '/models';
+  if (kind === 'personal') {
+    return typeof message === 'string' ? `/personal?m=${encodeURIComponent(message)}` : '/personal';
+  }
   return kind === 'conversation' && typeof id === 'string' ? `/chat?c=${encodeURIComponent(id)}` : null;
 }
 

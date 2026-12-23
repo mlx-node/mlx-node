@@ -80,6 +80,8 @@ export interface ChatEnvInput {
   username: string;
   /** The Max output tokens setting. */
   maxAnswerTokens: number;
+  /** How often in all a model call is tried that fails or comes back empty. Left out: the agent's own number. */
+  maxRetries?: number;
   platform?: NodeJS.Platform;
   systemRoot?: string;
 }
@@ -149,7 +151,10 @@ export function chatAgentEnv(input: ChatEnvInput): Record<string, string> {
   env.GROK_WORKFLOWS = '0';
   compactionEnv(env);
   env.GROK_CONFIG = JSON.stringify({
-    models: { max_completion_tokens: maxCompletionTokens(input.maxAnswerTokens) },
+    models: {
+      max_completion_tokens: maxCompletionTokens(input.maxAnswerTokens),
+      ...(input.maxRetries === undefined ? {} : { max_retries: input.maxRetries }),
+    },
   });
   return env;
 }

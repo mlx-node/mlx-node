@@ -29,6 +29,8 @@ function dialogTitle(purpose: FolderPurpose, hostName: string): string {
       return `Add folder from ${hostName}`;
     case 'skill':
       return `Choose a skill folder on ${hostName}`;
+    case 'watch':
+      return `Choose a folder to watch on ${hostName}`;
   }
 }
 
@@ -42,6 +44,8 @@ function dialogDescription(purpose: FolderPurpose, hostName: string): string {
       return `Work reads this folder on ${hostName} in place. Nothing is copied.`;
     case 'skill':
       return 'Choose a folder with a SKILL.md file, or a folder containing skills.';
+    case 'watch':
+      return `Personal looks at the names, sizes and times of its files on ${hostName}.`;
   }
 }
 

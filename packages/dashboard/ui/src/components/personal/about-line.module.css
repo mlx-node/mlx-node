@@ -1,0 +1,16 @@
+.root {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.line {
+  max-width: var(--chat-bubble-max);
+  margin: 0;
+  justify-self: end;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

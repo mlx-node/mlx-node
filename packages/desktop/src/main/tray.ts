@@ -8,11 +8,12 @@
  * this file is unprovable.
  */
 
+import type { PersonalCommand } from '@mlx-node/dashboard';
 import { Menu, nativeImage, Tray, type MenuItemConstructorOptions } from 'electron';
 
 import { APP_NAME } from '../app-name.js';
 import type { SupervisorSnapshot } from './supervisor/types.js';
-import { presentTray, type TrayPresentation } from './tray-view.js';
+import { type PersonalPresentation, presentTray, type TrayPresentation } from './tray-view.js';
 import type { UpdatePresentation } from './updates.js';
 
 export interface TrayActions {
@@ -25,6 +26,8 @@ export interface TrayActions {
   updateApp(): void;
   /** Check for / install an MLX Agent binary update (the `mlx agent update` flow). */
   updateAgent(): void;
+  /** Pause or Resume of Personal. */
+  personal(command: PersonalCommand): void;
   quit(): void;
 }
 
@@ -44,6 +47,8 @@ export interface TrayOptions {
   agentUpdate(): UpdatePresentation | null;
   /** Optional read-only remote access status line shown under inference status. */
   remoteStatus?: () => string | null;
+  /** The rows of Personal; null while it is off. */
+  personal(): PersonalPresentation | null;
   actions: TrayActions;
 }
 
@@ -81,6 +86,7 @@ export function createTray(options: TrayOptions): TrayController {
     appUpdate: UpdatePresentation | null,
     agentUpdate: UpdatePresentation | null,
     remoteStatus: string | null,
+    personal: PersonalPresentation | null,
   ): void {
     if (isDarwin) tray.setTitle(presentation.title);
     tray.setToolTip(presentation.tooltip);
@@ -122,6 +128,20 @@ export function createTray(options: TrayOptions): TrayController {
           ]),
     ];
 
+    const personalItems: MenuItemConstructorOptions[] =
+      personal === null
+        ? []
+        : [
+            { type: 'separator' },
+            ...personal.lines.map((label) => ({ label, enabled: false })),
+            ...personal.items.map(({ label, command }) => ({
+              label,
+              click: () => {
+                options.actions.personal(command);
+              },
+            })),
+          ];
+
     // Every `click` is wrapped rather than passed by reference: a method handed
     // straight to Electron is called with the menu item as `this`, and the
     // wrapper is also what keeps `actions` free to be reassigned later.
@@ -129,6 +149,7 @@ export function createTray(options: TrayOptions): TrayController {
       { label: presentation.statusLabel, enabled: false },
       ...(presentation.detail === null ? [] : [{ label: presentation.detail, enabled: false }]),
       ...(remoteStatus === null ? [] : [{ label: remoteStatus, enabled: false }]),
+      ...personalItems,
       { type: 'separator' },
       {
         label: 'Open Control Panel…',
@@ -180,13 +201,14 @@ export function createTray(options: TrayOptions): TrayController {
       const appUpdate = options.appUpdate();
       const agentUpdate = options.agentUpdate();
       const remoteStatus = options.remoteStatus?.() ?? null;
+      const personal = options.personal();
       // The supervisor emits a state event for every health poll and every
       // trace line. Rebuilding the menu closes it if it happens to be open, so
       // an unchanged presentation is not re-rendered.
-      const key = `${JSON.stringify(presentation)}|${String(options.showInDock())}|${JSON.stringify(appUpdate)}|${JSON.stringify(agentUpdate)}|${JSON.stringify(remoteStatus)}`;
+      const key = `${JSON.stringify(presentation)}|${String(options.showInDock())}|${JSON.stringify(appUpdate)}|${JSON.stringify(agentUpdate)}|${JSON.stringify(remoteStatus)}|${JSON.stringify(personal)}`;
       if (key === rendered) return;
       rendered = key;
-      render(presentation, appUpdate, agentUpdate, remoteStatus);
+      render(presentation, appUpdate, agentUpdate, remoteStatus, personal);
     },
     dispose(): void {
       if (!tray.isDestroyed()) tray.destroy();

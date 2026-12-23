@@ -210,7 +210,10 @@ export interface AgentSessionsReaderOptions {
   isPidAlive?: (pid: number) => boolean;
   /** Test seam; defaults to {@link MAX_TIMELINE_CHILD_BYTES}. */
   maxTimelineChildBytes?: number;
-  /** The origin of every row: `chat` for the Chat agent home. Work rows are tagged by the caller from the Work index. */
+  /**
+   * The origin of every row: `chat` or `personal` for the home of that agent. Work rows are tagged by the caller from
+   * the Work index.
+   */
   origin?: Exclude<SessionOrigin, 'work'>;
   /** Sidecar JPEG directory for `use_tool` browser screenshot calls (`ChatPaths.browserShots`). */
   browserShotsDir?: string;
@@ -429,7 +432,7 @@ export class AgentSessionsReader {
       ...(updates.ok ? {} : { transcriptError: updates.error }),
       ...(updates.ok && updates.parsed.contextUsed !== null ? { contextUsed: updates.parsed.contextUsed } : {}),
       ...(updates.ok && updates.parsed.endUsed !== null ? { endUsed: updates.parsed.endUsed } : {}),
-      resumeCommand: this.origin === 'chat' ? null : resumeCommand(s.cwd, id, this.agentHome, this.defaultAgentHome),
+      resumeCommand: this.origin === 'agent' ? resumeCommand(s.cwd, id, this.agentHome, this.defaultAgentHome) : null,
     };
   }
 

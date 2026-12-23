@@ -12,8 +12,9 @@ import { execFileSync } from 'node:child_process';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import type { PersonalView } from '../src/main/personal.js';
 import type { SupervisorSnapshot, SupervisorState } from '../src/main/supervisor/types.js';
-import { claudeConnectCommand, codexConnectCommand, presentTray } from '../src/main/tray-view.js';
+import { claudeConnectCommand, codexConnectCommand, presentPersonal, presentTray } from '../src/main/tray-view.js';
 
 function snapshot(state: SupervisorState, over: Partial<SupervisorSnapshot> = {}): SupervisorSnapshot {
   return {
@@ -282,5 +283,50 @@ describe('connect commands', () => {
       '-c',
       'model_providers.mlx-node.wire_api="responses"',
     ]);
+  });
+});
+
+describe('presentPersonal', () => {
+  const NOW = new Date(2026, 11, 22, 13, 5).getTime();
+  const on = (fields: Partial<Extract<PersonalView, { phase: 'on' }>> = {}): PersonalView => ({
+    phase: 'on',
+    paused: false,
+    until: null,
+    running: null,
+    needs: 0,
+    ...fields,
+  });
+  const lines = (view: PersonalView, now = NOW) => presentPersonal(view, now)?.lines;
+  const labels = (view: PersonalView) => presentPersonal(view, NOW)?.items.map(({ label }) => label);
+
+  it('has no row while Personal is off, and no Pause without a Control Panel to take it', () => {
+    expect(presentPersonal(null, NOW)).toBeNull();
+    expect(presentPersonal({ phase: 'starting' }, NOW)).toEqual({ lines: ['Personal is starting'], items: [] });
+    expect(presentPersonal({ phase: 'stopped' }, NOW)).toEqual({ lines: ['Personal has stopped'], items: [] });
+  });
+
+  it('names the run now, what needs the person and the pause, each in its own row', () => {
+    expect(lines(on())).toEqual(['Personal is on']);
+    expect(lines(on({ running: 'GPU prices' }))).toEqual(['Personal: GPU prices']);
+    expect(lines(on({ needs: 1 }))).toEqual(['Personal: 1 needs you']);
+    expect(lines(on({ running: 'R&D news', needs: 2, paused: true }))).toEqual([
+      'Personal: R&&D news',
+      'Personal: 2 need you',
+      'Personal: paused',
+    ]);
+  });
+
+  it('offers Resume in place of the three pauses', () => {
+    expect(labels(on())).toEqual(['Pause for an hour', 'Pause until tomorrow', 'Pause']);
+    expect(labels(on({ paused: true }))).toEqual(['Resume']);
+  });
+
+  it('says when a pause ends by the clock on the wall, over a night and over the end of a year', () => {
+    const until = (at: Date, now = NOW) => lines(on({ paused: true, until: at.getTime() }), now);
+    expect(until(new Date(2026, 11, 22, 14, 0))).toEqual(['Personal: paused until 14:00']);
+    expect(until(new Date(2026, 11, 23, 8, 0))).toEqual(['Personal: paused until Wed 08:00']);
+    expect(until(new Date(2026, 11, 25, 8, 5))).toEqual(['Personal: paused until Fri 08:05']);
+    const newYear = new Date(2026, 11, 31, 23, 30).getTime();
+    expect(until(new Date(2027, 0, 1, 8, 0), newYear)).toEqual(['Personal: paused until Fri 08:00']);
   });
 });

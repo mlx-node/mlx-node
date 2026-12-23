@@ -2,18 +2,46 @@ import Foundation
 import Observation
 import PortatoPush
 
+/// What a notification says about a message of Personal.
+public enum TellWords: String, Sendable, Codable, CaseIterable {
+  case words
+  /// "A reminder is due", and nothing of the message.
+  case fixed
+  case off
+}
+
 /// What the person wants to hear about.
 public struct PushSwitches: Sendable, Equatable, Codable {
   /// An approval, a question or a plan waits.
   public var needsPerson = false
   /// An answer or a picture is ready.
   public var finished = false
-  public var isOn: Bool { needsPerson || finished }
+  /// Nil until the person chooses. Optional: the switches of an app from before Personal must still read.
+  private var tellWords: TellWords?
+  /// Messages of Personal come with the other notifications until the person chooses.
+  public var tells: TellWords {
+    get { tellWords ?? (needsPerson || finished ? .words : .off) }
+    set { tellWords = newValue }
+  }
+  public var isOn: Bool { needsPerson || finished || tells != .off }
 
   public init(needsPerson: Bool = false, finished: Bool = false) {
     self.needsPerson = needsPerson
     self.finished = finished
   }
+
+  /// What a computer gets. One from before Personal takes no other field.
+  func sent(knowsTells: Bool) -> PushSwitches {
+    var sent = self
+    sent.tellWords = knowsTells ? tells : nil
+    return sent
+  }
+
+  /// Nothing that a computer without tells can send.
+  var isEmpty: Bool { !needsPerson && !finished && (tellWords ?? .off) == .off }
+  /// The field of the registration; nil when the computer does not know it. A computer that knows it reads a missing
+  /// field as an app from before Personal, so `off` goes there too.
+  var tellField: String? { tellWords?.rawValue }
 }
 
 public enum PushPermission: Sendable, Equatable { case unknown, notAsked, allowed, denied }
@@ -67,6 +95,8 @@ public final class PushRegistration {
     case missing, registered
   }
   private var reports: [String: Report] = [:]
+  /// Whether a computer sends messages of Personal, as its last ping said.
+  private var tellers: [String: Bool] = [:]
   /// The computers whose system keychain did not open, so that they keep no registration.
   private var withoutKeychain: Set<String> = []
   /// The computers that did not answer when this phone had something new for them.
@@ -128,6 +158,21 @@ public final class PushRegistration {
     set { change { $0.finished = newValue } }
   }
 
+  /// What a notification says about a message of Personal.
+  public var tells: TellWords {
+    get { saved.switches.tells }
+    set { change { $0.tells = newValue } }
+  }
+
+  /// False for a computer whose Portato has no Personal; nil before its first answer.
+  public func knowsTells(_ host: String) -> Bool? { tellers[host] }
+
+  /// The switches as this computer gets them.
+  private func switches(for id: String) -> PushSwitches {
+    let knew = saved.registrations[id]?.told.map { $0 == $0.sent(knowsTells: true) } ?? false
+    return saved.switches.sent(knowsTells: tellers[id] ?? knew)
+  }
+
   private func change(_ edit: (inout PushSwitches) -> Void) {
     var next = saved.switches
     edit(&next)
@@ -161,7 +206,7 @@ public final class PushRegistration {
   /// A computer that is away keeps the switches that it took last, and still reaches this phone.
   public func hasOldSwitches(_ host: String) -> Bool {
     guard away.contains(host), let told = saved.registrations[host]?.told else { return false }
-    return told != saved.switches
+    return told != switches(for: host)
   }
 
   // MARK: Life
@@ -223,7 +268,7 @@ public final class PushRegistration {
 
   private func isCurrent(_ registration: Registration?, of host: SavedHost) -> Bool {
     guard let registration else { return false }
-    return isGood(registration, of: host) && !isOld(registration) && registration.told == saved.switches
+    return isGood(registration, of: host) && !isOld(registration) && registration.told == switches(for: host.id)
   }
 
   private func isGood(_ registration: Registration, of host: SavedHost) -> Bool {
@@ -241,6 +286,7 @@ public final class PushRegistration {
     heardAt[id] = .now
     if away.contains(id) { away.remove(id) }
     if let last = changedAt[id], ping.askedAt < last { return }
+    tellers[id] = ping.tells
     let report = ping.push.map { $0 ? Report.registered : .missing } ?? .tooOld
     if reports[id] != report { reports[id] = report }
     if report != .tooOld { sync(id) }
@@ -250,6 +296,7 @@ public final class PushRegistration {
   func forget(_ id: String) {
     drop(id)
     reports[id] = nil
+    tellers[id] = nil
     changedAt[id] = nil
     heardAt[id] = nil
     withoutKeychain.remove(id)
@@ -281,7 +328,8 @@ public final class PushRegistration {
     guard permission != .unknown, let report = reports[id], let host = hosts().first(where: { $0.id == id }) else {
       return
     }
-    guard isOn else {
+    guard isOn, !switches(for: id).isEmpty else {
+      if saved.registrations[id] != nil { drop(id) }
       if report == .registered, await computer(host).endPush() { took(id, .missing) }
       return
     }
@@ -302,14 +350,16 @@ public final class PushRegistration {
         return
       }
     }
-    let switches = saved.switches
+    let switches = switches(for: id)
     guard let registration = saved.registrations[id], registration.told != switches || report == .missing else {
       return
     }
-    let answer = await computer(host).setPush([
+    var fields: [String: JSON] = [
       "v": 1, "address": .string(registration.address), "key": .string(key.bytes.base64url),
       "needsPerson": .bool(switches.needsPerson), "finished": .bool(switches.finished),
-    ])
+    ]
+    if let tells = switches.tellField { fields["tells"] = .string(tells) }
+    let answer = await computer(host).setPush(.object(fields))
     guard isPaired(host) else { return }
     if answer == .noKeychain { withoutKeychain.insert(id) }
     guard answer == .taken else { return }
@@ -320,7 +370,7 @@ public final class PushRegistration {
       saved.registrations[id]?.replaced = []
       end(registration.replaced)
     }
-    if !isOn || saved.switches != switches { again.insert(id) }
+    if !isOn || self.switches(for: id) != switches { again.insert(id) }
   }
 
   private func took(_ id: String, _ report: Report) {

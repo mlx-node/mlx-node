@@ -38,14 +38,14 @@ import {
 } from '../browser/broker-wire.js';
 import type { RefSeen } from '../browser/main-wire.js';
 import { formatErrorText, RUN_PAUSED_REASON, type BrowserErrorCode } from '../browser/result-text.js';
-import type { ChatMode } from '../types.js';
+import type { ListedMode } from '../types.js';
 
 /** `sun_path` holds 104 bytes on macOS (108 on Linux) with its trailing NUL: a path stays at or under this. */
 export const SOCKET_PATH_MAX = 103;
 /** Unused grants one key keeps; the oldest goes first. */
 export const GRANTS_MAX = 64;
 /** Calls one owner may make; the next is `step-limit`. The prompts say 20 and 40. */
-export const STEPS_MAX: Readonly<Record<ChatMode, number>> = { chat: 25, work: 50 };
+export const STEPS_MAX: Readonly<Record<ListedMode, number>> = { chat: 25, work: 50 };
 /** Calls of one key running or waiting; one more is refused. */
 export const QUEUE_DEPTH_MAX = 8;
 /** Keys with a call running or waiting; a call of one more key is refused. */
@@ -115,7 +115,7 @@ export interface BrowserGrant {
 /** One call the broker let through, as the service runs it. */
 export interface BrowserJob {
   key: string;
-  mode: ChatMode;
+  mode: ListedMode;
   conv: string;
   owner: string;
   /** The `toolCallId` of the ACP permission request this job's grant answered (always set by {@link BrowserBroker}). */
@@ -179,7 +179,7 @@ interface Granted extends BrowserGrant {
 }
 
 class KeySession {
-  readonly mode: ChatMode;
+  readonly mode: ListedMode;
   /** By tool call id, oldest first: the grants no frame named yet. */
   readonly grants = new Map<string, Granted>();
   readonly steps = new Map<string, number>();
@@ -197,7 +197,7 @@ class KeySession {
   /** The first entry runs once `started`. */
   queue: Queued[] = [];
 
-  constructor(mode: ChatMode) {
+  constructor(mode: ListedMode) {
     this.mode = mode;
   }
 }
@@ -311,7 +311,7 @@ export class BrowserBroker {
   }
 
   /** A new key for a session of `mode`, or null while the endpoint is not up. */
-  issue(mode: ChatMode): string | null {
+  issue(mode: ListedMode): string | null {
     if (this.closed || this.path === null) return null;
     const key = randomBytes(32).toString('hex');
     this.keys.set(keyHash(key), { key, session: new KeySession(mode) });

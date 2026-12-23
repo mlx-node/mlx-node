@@ -26,6 +26,10 @@ const DEFAULT_BASE = 'http://127.0.0.1:5179';
 const DEFAULT_OUT = join(import.meta.dirname, '../.dev-shots');
 const ROUTES = [
   '/',
+  '/personal',
+  '/personal/routines',
+  '/personal/memory',
+  '/personal/activity',
   '/sessions',
   `/sessions/${FIRST_SESSION_ID}`,
   '/metrics',

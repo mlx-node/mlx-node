@@ -1151,6 +1151,33 @@ describe('block reasons', () => {
     expect(radio('bypass').getAttribute('aria-disabled')).toBeNull();
   });
 
+  it('a card that comes while the user reads a little above the end is told of at the message box', async () => {
+    const id = 'pm-mcp-above';
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(1_000);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500);
+    await openIn(id, 'ask', { conversations: { [id]: sync(id) } });
+    const root = [...document.querySelectorAll('*')].find((node) => node.scrollTop > 0)!;
+    act(() => {
+      root.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }));
+      root.scrollTop = 350;
+      root.dispatchEvent(new Event('scroll'));
+    });
+    expect(byRole(document.body, 'button', CHAT.needs.composerGo)).toBeNull();
+    const mcp: McpInteraction = {
+      id: 'm3',
+      kind: 'mcp-input',
+      toolCallId: 'mcp-elicit-3',
+      openedAt: NOW,
+      mode: 'form',
+      server: 'github',
+      message: 'Which repository?',
+      form: { fields: [], leftOut: 0 },
+    };
+    act(() => api!.emitChat(id, { type: 'interaction', seq: 1, interaction: mcp }));
+    await waitFor(() => byRole(document.body, 'button', CHAT.needs.composerGo) !== null);
+    expect(byRole(document.body, 'button', CHAT.jumpNew)).not.toBeNull();
+  });
+
   it('an MCP card that closes with no answer drops what was typed: the same card shown again starts empty', async () => {
     const id = 'pm-mcp-draft';
     const mcp: McpInteraction = {

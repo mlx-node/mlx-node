@@ -76,6 +76,27 @@ describe('ChatFrame', () => {
   });
 });
 
+describe('ChatFrame without a list', () => {
+  it('is the column, the dock and the rail: no bar, no drawer button', async () => {
+    for (const width of [668, 1200]) {
+      restore = observeWidth(width);
+      const container = mount(
+        createElement(ChatFrame, {
+          dock: createElement('textarea', { 'aria-label': 'Message' }),
+          children: createElement('p', null, 'MESSAGE BODY'),
+        }),
+      );
+      await flush();
+      expect(container.querySelector('header')).toBeNull();
+      expect(container.querySelector('button')).toBeNull();
+      expect(byRole(container, 'region', 'Messages')!.textContent).toContain('MESSAGE BODY');
+      expect(byRole(container, 'textbox', 'Message')).not.toBeNull();
+      unmountAll();
+      restore();
+    }
+  });
+});
+
 describe('JumpButton', () => {
   it('names new content and calls back', () => {
     const onJump = vi.fn();

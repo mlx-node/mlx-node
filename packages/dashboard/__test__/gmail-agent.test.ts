@@ -195,7 +195,7 @@ describe('the Chat guard', () => {
     turnIndex: null,
   };
   const input = (mcpServers: number | undefined): GuardInput => ({
-    mode: 'chat',
+    profile: 'chat',
     reply: { sessionId: 's', currentModelId: 'm', cwd: '/w', efforts: null, effort: null },
     info,
     mcpReady: true,

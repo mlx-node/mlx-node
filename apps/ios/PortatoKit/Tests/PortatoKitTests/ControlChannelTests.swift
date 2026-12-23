@@ -199,6 +199,27 @@ final class Bit: Sendable {
     conversation.cancel()
   }
 
+  /// A stream of Personal has no views, also when a later ping says that the host builds them.
+  @Test func asksForNoViewsOfPersonal() async throws {
+    for drawsUi in [true, false] {
+      let link = FakeLink()
+      let bench = await Bench([.success(link)], drawsUi: drawsUi)
+      let personal = Recorder<JSON>().follow(await bench.channel.stream(.conversation("p1", views: false)))
+      let opened = try await link.message("chat")
+      #expect(opened.conversationId == "p1" && opened.object?["ui"] == nil)
+      let chat = Recorder<JSON>().follow(await bench.channel.stream(.conversation("c1")))
+      #expect(try await link.message("chat", 1).ui == (drawsUi ? 1 : nil))
+      if !drawsUi {
+        bench.bit.value = true
+        try await bench.clock.pass(ControlChannel.refreshEvery)
+        #expect(try await link.message("chat", 2).ui == 1)
+      }
+      #expect(link.sent.count { $0.conversationId == "p1" } == 1)
+      personal.cancel()
+      chat.cancel()
+    }
+  }
+
   @Test func leavesTheRelayForTheDirectWay() async throws {
     let relay = FakeLink()
     let direct = FakeLink()
@@ -315,6 +336,18 @@ final class Bit: Sendable {
     run.cancel()
     reading.cancel()
     _ = try await link.message("unsubscribe")
+  }
+
+  /// The computer drops a message whose call ends too early.
+  @Test(arguments: [("prompt", ControlChannel.agentLimit), ("jobs/preview", ControlChannel.lookLimit)])
+  func slowCallsOfPersonalHaveMoreTime(route: String, limit: Duration) async throws {
+    let link = FakeLink()
+    let bench = await Bench([.success(link)])
+    try await online(bench)
+    let call = bench.start("POST", "/api/personal/\(route)", [:])
+    _ = try await link.message("call")
+    try await eventually("the longer limit") { bench.clock.waits.contains(limit) }
+    call.cancel()
   }
 
   @Test func backoff() async throws {

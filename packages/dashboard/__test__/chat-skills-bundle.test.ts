@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { chatPrompt, skillBody } from '../src/chat/agent/profiles.js';
 import { SENT_CODES } from '../src/chat/browser/result-text.js';
+import { PERSONAL_TOOL_NAMES } from '../src/chat/personal/args.js';
 import {
   BUNDLED_SKILL_NAMES,
   bundlePathSegments,
@@ -23,6 +24,7 @@ import {
   readChatSkill,
   readHelpSkill,
 } from '../src/chat/skills/manifest.js';
+import { readPersonalSkills } from '../src/personal/skills.js';
 
 const SKILLS = defaultSkillsDir();
 const manifest = loadManifest(SKILLS);
@@ -60,15 +62,23 @@ function fieldOf(lines: string[], name: string): string | null {
 }
 
 describe('skills bundle', () => {
-  it('ships the three app bundles: chat-web, portato and portato-browser', () => {
-    expect(Object.keys(manifest.bundles).sort()).toEqual(['chat-web', 'portato', 'portato-browser']);
+  it('ships the app bundles: chat-web, portato, portato-browser and portato-personal', () => {
+    expect(Object.keys(manifest.bundles).sort()).toEqual([
+      'chat-web',
+      'portato',
+      'portato-browser',
+      'portato-personal',
+    ]);
     expect(manifest.bundles['chat-web']!.skills).toEqual(['web-tools']);
     expect(manifest.bundles['chat-web']!.upstream).toBeNull();
     expect(manifest.bundles.portato!.skills).toEqual(['portato-help']);
     expect(manifest.bundles.portato!.upstream).toBeNull();
     expect(manifest.bundles['portato-browser']!.skills).toEqual(['browser-tools']);
     expect(manifest.bundles['portato-browser']!.upstream).toBeNull();
-    const allSkills = Object.values(manifest.bundles).flatMap((b) => b.skills);
+    expect(manifest.bundles['portato-personal']!.upstream).toBeNull();
+    // The skills of Personal are in no agent's plugin folder, so a user's own skill may have the same name.
+    const { 'portato-personal': _personal, ...plugins } = manifest.bundles;
+    const allSkills = Object.values(plugins).flatMap((b) => b.skills);
     expect([...new Set(allSkills)].sort()).toEqual([...BUNDLED_SKILL_NAMES].sort());
     expect(allSkills.length).toBe(BUNDLED_SKILL_NAMES.length);
   });
@@ -198,6 +208,25 @@ describe('skills bundle', () => {
     expect(help).toContain(
       "- Browser tab, in Chat and Work (Portato desktop app): you open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first; in Work's Bypass mode it does not ask, except after a mail read with Ask before web search on, when every browser_open and browser_type asks in every mode including Bypass. The bar under the tab's toolbar has Take over (the user uses the page and you wait), Hand back (you go on from that page) and Stop (you stop browsing for this turn).",
     );
+  });
+
+  it('portato-personal: a tool stands there with the full name, the only one that a call finds', () => {
+    const short = new RegExp(`\\b(?:${[...PERSONAL_TOOL_NAMES, 'web_search', 'web_fetch'].join('|')})\\b`, 'g');
+    for (const { name, body } of readPersonalSkills(SKILLS)) expect([name, body.match(short)]).toEqual([name, null]);
+  });
+
+  it('portato-personal: a routine is proposed at once, and its card is the only question', () => {
+    const { body } = readPersonalSkills(SKILLS).find(({ name }) => name === 'make-a-routine')!;
+    const steps = body.split('\n').filter((line) => /^\d\. /.test(line));
+    expect(steps[1]).toMatch(/^2\. Propose it at once/);
+    expect(steps[3]).toMatch(/^4\. .*offer to do it once now/);
+    expect(body).not.toContain('Ask if they want it');
+  });
+
+  it('portato-personal: a page is opened only by a session that can', () => {
+    const { body } = readPersonalSkills(SKILLS).find(({ name }) => name === 'watch-something')!;
+    expect(body).toContain('if you have mlx_web__web_fetch,');
+    expect(body).toContain('If you do not have it, go to step 3');
   });
 
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {

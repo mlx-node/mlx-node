@@ -1,0 +1,37 @@
+/* Under the tab row and over the thread, so Stop is there however far the user scrolled. */
+.status {
+  position: sticky;
+  z-index: 2;
+  top: var(--chat-bar-height);
+}
+
+.status[data-on] {
+  padding: var(--space-2) 0;
+  margin: calc(-1 * var(--space-2)) 0 var(--space-3);
+  background: var(--background);
+}
+
+.status[data-on]::after {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  height: var(--space-4);
+  background: linear-gradient(to bottom, var(--background), transparent);
+  content: '';
+  pointer-events: none;
+}
+
+/* A place that the page goes to stops under the tab row and the status line. */
+.column :is([data-part], [data-message], [data-proposal], [data-role]) {
+  scroll-margin-top: calc(var(--chat-bar-height) + var(--control-height-md) + var(--space-6));
+}
+
+/* Over the message box, and over "Jump to latest" in the same place. */
+.undo {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  bottom: 100%;
+  left: 0;
+}

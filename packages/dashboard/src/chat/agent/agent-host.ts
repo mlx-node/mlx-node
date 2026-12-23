@@ -8,7 +8,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, unlinkSync } from 'node:fs';
-import { realpath, rm } from 'node:fs/promises';
+import { chmod, mkdir, realpath, rm } from 'node:fs/promises';
 import { homedir, totalmem, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -32,6 +32,7 @@ import {
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { RuntimeLive } from '../../live.js';
 import type { LoginsSource } from '../../onepassword/agent-logins.js';
+import type { PersonalAgentSource } from '../../personal/ports.js';
 import {
   ACP_TIMEOUTS,
   AcpRpcError,
@@ -95,6 +96,7 @@ import {
   type AgentCommand,
   type AppWorkflow,
 } from '../commands.js';
+import { withoutFileMarks } from '../file-marks.js';
 import type { GmailSource } from '../gmail-account/source.js';
 import {
   ensureChatDirs,
@@ -108,6 +110,7 @@ import {
   writeWorkWebGuardFlag,
   type ChatPaths,
 } from '../paths.js';
+import { PERSONAL_SERVER_NAME, type PersonalServerInput } from '../personal/profile.js';
 import type { ProviderSource } from '../providers/source.js';
 import type { ProviderId } from '../providers/types.js';
 import { needleList } from '../redact.js';
@@ -212,6 +215,7 @@ import {
   type NeverOffer,
   type NeverRules,
 } from './never-rules.js';
+import { PageLinks } from './page-links.js';
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
   BROWSER_OPEN_DENIED_NOTE,
@@ -224,12 +228,14 @@ import {
   browserRequest,
   decideBrowserPermission,
   decideChatPermission,
+  decidePersonalPermission,
   decideWorkWebPermission,
   entriesReadMail,
   originHost,
   mailReadCall,
   noteAnswer,
   onlyGuardAsked,
+  PERSONAL_CALLS_PER_TURN_MAX,
   pdfLaunchRow,
   planAnswer,
   planInteraction,
@@ -256,6 +262,8 @@ import {
   workGmailAnswer,
   workInteraction,
   workLoginsAnswer,
+  webCallShape,
+  MAX_TURNS_CATEGORY,
   type PdfFacts,
   type TurnEndCause,
 } from './permissions.js';
@@ -280,9 +288,14 @@ import {
   type LoginsServerInput,
   loadSessionParams,
   NO_WEB,
+  personalSessionParams,
+  personalToolKeys,
+  type PromptExtras,
   type PromptMeta,
   promptParams,
   REJECT_ONCE_OPTION_ID,
+  type SessionProfile,
+  skillBody,
   WEB_SERVER_NAME,
   WEB_TOOL_KEYS,
   webFetchReady,
@@ -480,7 +493,7 @@ export const FAILURE_MESSAGES: Readonly<Record<ChatFailureCode, string>> = {
   'agent-busy':
     'This model is new to the running agent. Finish or cancel the other answers, workflows and commands, then try again.',
   'load-slow': 'The agent is slow to open this conversation. Try again.',
-  'profile-mismatch': 'Chat could not be started safely.',
+  'profile-mismatch': 'The agent could not be started safely.',
   'model-unavailable': 'That model is not available.',
   'model-load-failed': 'The model did not load.',
   'cwd-invalid': 'That folder cannot be used.',
@@ -667,6 +680,53 @@ export interface TurnResult {
   outputTokens?: number;
   /** Set for a wake turn only: what started it. */
   wake?: WakeStart;
+  /** Personal, a turn with an `outputSchema`: the value the agent checked against it; unset when it gave none. */
+  value?: unknown;
+  /** Personal, a run: `agentProfile.maxTurns` ended the turn. */
+  stepsSpent?: true;
+}
+
+/**
+ * What a background run of Personal sees of its session; no listener of the host hears of it. All are called in the
+ * order the agent sent them.
+ */
+export interface RunTap {
+  onUpdate(line: UpdateLine): void;
+  onWebResult(result: WebResult): void;
+  /** A call was allowed: the tool's name without its server. */
+  onStep(tool: string): void;
+}
+
+/** What makes a session a background run. It is never loaded again: it ends with its agent process. */
+export interface RunStart {
+  runId: string;
+  /** The whole system prompt. */
+  system: string;
+  /** `mlx_web` is in the session. */
+  web: boolean;
+  maxTurns: number;
+  tap: RunTap;
+}
+
+/** The hidden block of a message of the thread, and the addresses it lets `web_fetch` open. */
+export interface NowNote {
+  text: string;
+  addresses: readonly string[];
+}
+
+export interface TurnOptions {
+  /** Work: the first prompt names plan mode. */
+  plan?: boolean;
+  /** Read in the tick the prompt would go: false ends the turn unsent, with no outcome. */
+  sendable?: () => boolean;
+  /** Chat and Work: the hidden note of a view event, on the turn's first prompt only. */
+  uiNote?: string;
+  /** Personal, the thread: made in the tick the prompt goes. */
+  nowNote?: () => NowNote | null;
+  /** Personal, the thread: what the user typed of the message, and whether text of somebody else was pasted in it. */
+  typed?: { words: string; hasPasted: boolean };
+  /** Personal, a run: what the turn must end with. */
+  outputSchema?: Record<string, unknown>;
 }
 
 /**
@@ -756,7 +816,10 @@ export interface AgentHostOptions {
   readEndpoint: EndpointReader;
   providers: ProviderSource;
   clientVersion: string;
-  /** Chat: the verified help and web skills, assembled per session with the About block (`chatPrompt`). */
+  /**
+   * The verified help and web skills. Chat: assembled per session with the About block (`chatPrompt`). Personal: the
+   * thread's prompt has the web rules, while a provider is set.
+   */
   chatSkills?: ChatPromptSkills;
   /** The machine facts of the About block; read from `node:os` once when absent. */
   machine?: MachineFacts;
@@ -776,6 +839,13 @@ export interface AgentHostOptions {
   logins?: LoginsSource;
   /** How the agent starts `mlx_logins` (the app's Node and the server script). */
   loginsServer?: { command: string; script: string };
+  /**
+   * Personal: its prompts, its hidden block, the check of a web call, and the keys of `mlx_personal`. Undefined until
+   * the rest of Personal is there: no session starts before that.
+   */
+  personal?: () => PersonalAgentSource | undefined;
+  /** How the agent starts `mlx_personal` (the app's Node and the server script). */
+  personalServer?: { command: string; script: string };
   extraCaCerts?: string;
   /** Work: the Control Panel's environment. */
   baseEnv?: NodeJS.ProcessEnv;
@@ -785,7 +855,7 @@ export interface AgentHostOptions {
   claudeCode?: () => boolean;
   /** The Max output tokens setting, read at each start. */
   maxAnswerTokens: () => number;
-  /** `GROK_HOME` of the Work agent: the runtime's agent home. Chat's is `paths.chatAgent`. */
+  /** `GROK_HOME` of the Work agent: the runtime's agent home. Every other mode's is `paths.chatAgent`. */
   agentHome: string;
   /** The folder the agent stores a session in, as the sessions reader finds it; null when it finds none. */
   sessionDir?: (sessionId: string) => string | null;
@@ -932,6 +1002,8 @@ type Loaded = { running: Running } | { refused: ChatFailureCode };
 /** A `createSession` from its start of the process to its guard's end: it holds the process, as a turn does. */
 interface CreateRecord {
   readonly create: true;
+  /** Personal: the session is for a background run. */
+  readonly run: boolean;
 }
 
 /**
@@ -939,6 +1011,11 @@ interface CreateRecord {
  * engine's address and token are the same, so a start after a refresh would miss the new model.
  */
 const AGENT_MODELS_CACHE = 'models_cache.json';
+/**
+ * Personal: how often a model call is tried that fails or comes back empty. With the agent's own 15 the user waits five
+ * minutes for a model that has no answer.
+ */
+const PERSONAL_MODEL_TRIES = 3;
 
 function listsModel(running: Running, modelId: string): boolean {
   return running.models.some((m) => m.modelId === modelId);
@@ -996,9 +1073,12 @@ interface TurnRecord {
   approvals: number;
   /** Chat: `mlx_gmail` calls approved in this turn, apart from `approvals`. */
   gmailApprovals: number;
+  /** Personal: permission requests of this turn, and those that reached no tool of the session. */
+  calls: number;
+  refusals: number;
   /** Goes up at each allow by the user: a count given back after it would be counted twice. */
   approvalEpoch: number;
-  /** Chat only. */
+  /** Chat and the thread of Personal. */
   capTimer: ReturnType<typeof setTimeout> | null;
   /** Chat only: the cap's time left when `capTimer` was armed at `capFrom`, or since a compaction paused it. */
   capLeft: number | null;
@@ -1078,6 +1158,10 @@ interface HostSession {
   id: string;
   cwd: string;
   modelId: string;
+  /** Personal: the session is one background run; null for the thread and in the other modes. */
+  run: RunStart | null;
+  /** The key of this session's `mlx_personal`; revoked when the session goes, loads again, or the agent exits. */
+  personalKey: string | null;
   /** The guard passed in this process. */
   guarded: boolean;
   /** Loaded in the running process. */
@@ -1097,6 +1181,13 @@ interface HostSession {
   ledgerFile: string | null;
   /** The last write of `ledgerFile` failed: the file may miss members, so the next permission request writes it. */
   ledgerDirty: boolean;
+  /** Personal: the addresses of the ledger that came from a page. */
+  links: PageLinks;
+  /**
+   * Personal: the session holds text of somebody else: a page, a search result, a file or a pasted part. It stays before
+   * the model, so this stays true until the session ends.
+   */
+  hasRead: boolean;
   /** Work: per-session fail-closed consent gate file read by `mlx_web` (`MLX_WEB_GATE`). */
   gateFile: string | null;
   /** Work: single-use grants written to `gateFile` while Gmail web consent is active. */
@@ -1274,6 +1365,10 @@ interface Running {
 
 export interface CreateInput {
   modelId: string;
+  /** Personal: what `web_fetch` may open from the start. */
+  addresses?: readonly string[];
+  /** Personal: a hidden background run; without it the session is one of the thread. */
+  run?: RunStart;
   /** Work: the checked folder. Chat always uses its fixed workspace. */
   cwd?: string;
   /** A paired peer started this: a web search key linked from 1Password is used only when already in memory. */
@@ -1295,12 +1390,21 @@ export interface LoadInput {
   unlinkedOnly?: boolean;
 }
 
+/** `mlx_personal` of a session, its system prompt, and the run it is for. */
+interface PersonalParts {
+  server: PersonalServerInput;
+  system: string;
+  run: RunStart | null;
+}
+
 export interface CreatedSession {
   sessionId: string;
   modelId: string;
   cwd: string;
   agentName: string;
   toolCount: number | null;
+  /** The session has `mlx_web`. */
+  web: boolean;
 }
 
 type ExitWaiter = (exit: AgentExit) => void;
@@ -1412,6 +1516,10 @@ export class AgentHost {
   private mismatches = 0;
   /** Monotonic counter for opt-in perf-metrics sync operations; bumped per target session on explicit toggles. */
   private perfMetricsSeq = 0;
+  /** {@link clear} calls so far: a session asked for before one is not made after it. */
+  private clears = 0;
+  /** {@link clear} runs: no process starts. */
+  private clearing = false;
   /** Latest explicit perf-metrics toggle generation per session id. */
   private readonly perfMetricsGen = new Map<string, number>();
   /** Per-session serialization tail for `/v1/debug/perf-metrics` requests. */
@@ -1435,11 +1543,17 @@ export class AgentHost {
         : null;
   }
 
+  private get personal(): PersonalAgentSource | undefined {
+    return this.opts.personal?.();
+  }
+
+  /** A background run of Personal is not in it: it is the app's own work. */
   modeState(): AgentModeState {
     let turnsInFlight = 0;
     let background = 0;
     let tasks = 0;
     for (const s of this.sessions.values()) {
+      if (s.run !== null) continue;
       if (s.turn !== null) turnsInFlight++;
       if (hasBackground(s)) background++;
       tasks += s.tracker.taskCount();
@@ -1802,11 +1916,17 @@ export class AgentHost {
     return this.sessions.get(sessionId)?.ledger ?? null;
   }
 
+  /** Personal: the session holds text of somebody else: a page, a search result, a file or a pasted part. */
+  hasRead(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.hasRead === true;
+  }
+
   /**
    * The host's sessions with their flags. `busy`: a typed turn runs; `stopping`: it ends for a recorded cause;
    * `asks`: open requests; `background`: engine work (a workflow run, a wake turn, a helper) or a history op is live;
    * `helpers`: a subagent of the conversation's own runs; `tasks`: its live commands and monitors; `op`: the history op
-   * or the recap that runs now; `promptedAt`: when the typed turn started (null with none).
+   * or the recap that runs now; `promptedAt`: when the typed turn started (null with none). Without the background runs
+   * of Personal.
    */
   active(): Array<{
     sessionId: string;
@@ -1821,7 +1941,7 @@ export class AgentHost {
     op: HistoryOp | 'recap' | null;
   }> {
     return [...this.sessions.values()]
-      .filter((s) => s.hot || s.turn !== null || hasBackground(s) || s.recap !== null)
+      .filter((s) => s.run === null && (s.hot || s.turn !== null || hasBackground(s) || s.recap !== null))
       .map((s) => ({
         sessionId: s.id,
         busy: s.turn !== null,
@@ -1873,6 +1993,28 @@ export class AgentHost {
     await this.stopProcess();
     this.state = 'stopped';
     this.emitState();
+  }
+
+  /**
+   * Stops the agent, forgets every session with its ledger and its keys, then calls `erase` for the files in the agent's
+   * home. No process starts and no session is made until that ended.
+   */
+  async clear(erase: () => Promise<void>): Promise<void> {
+    this.clears += 1;
+    this.clearing = true;
+    try {
+      for (const s of this.sessions.values()) if (s.turn !== null) this.cancelTurn(s, 'cancelled');
+      await this.restart();
+      for (const id of this.sessions.keys()) this.drop(id);
+      await erase();
+    } finally {
+      this.clearing = false;
+    }
+  }
+
+  /** A turn, a session being made or a background run of Personal is live. */
+  hasTurns(): boolean {
+    return this.creates.size > 0 || [...this.sessions.values()].some((s) => s.turn !== null);
   }
 
   /**
@@ -2294,6 +2436,7 @@ export class AgentHost {
     });
     await Promise.all([this.opts.gmail?.fresh(), this.opts.browser?.fresh()]);
     await this.opts.logins?.fresh();
+    if (this.mode === 'personal') await this.personal?.fresh();
   }
 
   /** Starts the process if needed. Resolves when the self-check passed. */
@@ -2302,8 +2445,10 @@ export class AgentHost {
   }
 
   async createSession(input: CreateInput): Promise<CreatedSession> {
+    const { clears } = this;
     await this.prepared(input);
-    const create: CreateRecord = { create: true };
+    if (this.clears !== clears) throw new AgentHostError('agent-crashed');
+    const create: CreateRecord = { create: true, run: input.run !== undefined };
     this.creates.add(create);
     this.syncMemoryGuardActive();
     try {
@@ -2318,15 +2463,19 @@ export class AgentHost {
     this.clearIdle();
     if (!listsModel(running, input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
-    const web = this.sessionWeb();
+    const run = input.run ?? null;
+    const web = this.sessionWeb(run);
     const images = await this.modelImages(input.modelId);
     const gmail = this.sessionGmail();
     const browser = this.sessionBrowser(images);
     const logins = this.sessionLogins();
+    const personal = this.sessionPersonal(run, web);
     const ledgerFile = this.newLedgerFile();
     const gateFile = this.gateFileFor(ledgerFile);
+    const ledger = new AddressLedger();
+    for (const address of input.addresses ?? []) ledger.addPageUrl(address);
     let reply: ReturnType<typeof readSessionReply>;
-    saveLedgerFile(ledgerFile, []);
+    saveLedgerFile(ledgerFile, ledger.members());
     if (gateFile !== null) saveGateFile(gateFile, { mode: 'open' });
     this.sessionsNew += 1;
     try {
@@ -2341,6 +2490,7 @@ export class AgentHost {
         browser,
         logins,
         images,
+        personal,
       );
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
@@ -2350,6 +2500,7 @@ export class AgentHost {
       this.opts.gmail?.revokeKey(gmail?.key ?? null);
       this.opts.browser?.revokeKey(browser?.key ?? null);
       this.opts.logins?.revokeKey(logins?.key ?? null);
+      this.personal?.revokeKey(personal?.server.key ?? null);
       throw error;
     } finally {
       this.sessionsNew -= 1;
@@ -2357,6 +2508,9 @@ export class AgentHost {
     }
     const session = this.register(reply.sessionId, cwd, input.modelId, false, ledgerFile, gateFile);
     session.models = { start: input.modelId, heard: input.modelId };
+    session.run = run;
+    session.ledger = ledger;
+    this.setPersonalKey(session, personal?.server.key ?? null);
     session.web = web;
     session.gmail = gmail !== null;
     session.gmailKey = gmail?.key ?? null;
@@ -2386,6 +2540,7 @@ export class AgentHost {
       cwd,
       agentName: guard.agentName,
       toolCount: guard.toolCount,
+      web: sessionServers(session, this.mode, this.opts.webServer !== undefined).includes(WEB_SERVER_NAME),
     };
   }
 
@@ -2393,18 +2548,18 @@ export class AgentHost {
    * Starts a turn. Synchronous checks throw (`conversation-busy`); loading a cold session, the guard and the model
    * call run in the background, and `done` resolves when the turn ended. Work: the turn's first prompt names its mode,
    * `plan` when `opts.plan`, else `agent`; an automatic `continue` names none, so the agent keeps the mode it has.
-   * `opts.sendable`, read in the tick the prompt would go: false ends the turn unsent, with no outcome. `opts.uiNote`:
-   * the hidden note of a view event, on the turn's first prompt only.
    */
   startTurn(
     sessionId: string,
     text: string,
     load: LoadInput,
     attachments: readonly AttachmentInput[] = [],
-    opts: { plan?: boolean; sendable?: () => boolean; uiNote?: string } = {},
+    opts: TurnOptions = {},
   ): { turnId: string; done: Promise<TurnResult> } {
     if (this.closed) throw new AgentHostError('agent-crashed');
     const existing = this.sessions.get(sessionId);
+    // A run that lost its agent is over: opened again its session would be one of the thread.
+    if (opts.outputSchema !== undefined && (existing?.run ?? null) === null) throw new AgentHostError('agent-crashed');
     if (this.isBusy(sessionId) || existing?.creating === true) throw new AgentHostError('conversation-busy');
     if (checkCommand(this.mode, text, existing?.commands ?? null) === 'refused') throw new AgentHostError('slash-text');
     const session = existing ?? this.register(sessionId, load.cwd ?? '', load.modelId, false);
@@ -2421,6 +2576,8 @@ export class AgentHost {
       model: null,
       approvals: 0,
       gmailApprovals: 0,
+      calls: 0,
+      refusals: 0,
       approvalEpoch: 0,
       capTimer: null,
       capLeft: null,
@@ -2438,6 +2595,7 @@ export class AgentHost {
       runCommand: this.mode === 'work' ? workflowCommand(text) : null,
     };
     session.turn = turn;
+    if (attachments.length > 0 || opts.typed?.hasPasted === true) session.hasRead = true;
     // The agent drops a recap it is writing when a typed prompt comes.
     if (session.recap !== null) this.endRecap(session, session.recap, 'cancelled');
     this.clearIdle();
@@ -2446,13 +2604,11 @@ export class AgentHost {
     this.emitState();
     const meta: PromptMeta | undefined =
       this.mode === 'work' ? { mode: opts.plan === true ? 'plan' : 'agent' } : undefined;
-    const done = this.runTurn(session, turn, text, load, attachments, meta, opts.sendable, opts.uiNote).then(
-      (ended) => {
-        const result = turn.model === null ? ended : { ...ended, model: turn.model };
-        this.finishTurn(session, turn, result);
-        return result;
-      },
-    );
+    const done = this.runTurn(session, turn, text, load, attachments, meta, opts).then((ended) => {
+      const result = turn.model === null ? ended : { ...ended, model: turn.model };
+      this.finishTurn(session, turn, result);
+      return result;
+    });
     return { turnId: turn.turnId, done };
   }
 
@@ -2486,6 +2642,12 @@ export class AgentHost {
       }
     }
     return true;
+  }
+
+  /** Personal: the time of a background run is over; its turn ends `turn-timeout`. */
+  expireRun(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (session !== undefined && session.run !== null) this.cancelTurn(session, 'turn-timeout');
   }
 
   /**
@@ -3159,15 +3321,38 @@ export class AgentHost {
   }
 
   /**
+   * Ends a session on the agent: its tool servers stop, its files stay, and the host forgets it with its ledger and its
+   * keys. It never starts the agent and never fails: a process that is gone holds nothing, and one that does not answer
+   * in time stops its servers when it exits.
+   */
+  async closeSession(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return;
+    if (this.isBusy(sessionId)) throw new AgentHostError('conversation-busy');
+    const { running } = this;
+    const loaded = session.hot;
+    this.drop(sessionId);
+    if (running !== null && loaded) {
+      try {
+        const ms = ACP_TIMEOUTS['_x.ai/session/close'];
+        await running.process.client.requestSoft('_x.ai/session/close', { sessionId }, ms);
+      } catch (error) {
+        if (error instanceof AcpSoftTimeoutError) error.late.catch(() => {});
+      }
+    }
+    this.scheduleIdle();
+  }
+
+  /**
    * `_x.ai/session/delete`; starts the process when it is stopped (a Work delete always goes through the agent). A
-   * Chat session not loaded in this process is in the fixed Chat workspace.
+   * Chat or Personal session not loaded in this process is in the fixed workspace of its mode.
    */
   async deleteSession(sessionId: string, cwd: string): Promise<void> {
     const session = this.sessions.get(sessionId);
     // A schedule's Delete may be loading the session: a load beside the agent's delete can write it back.
     if (this.isWorking(sessionId) || (session?.deleting.size ?? 0) > 0) throw new AgentHostError('conversation-busy');
     const running = await this.ensureRunning();
-    const sessionCwd = session?.cwd || (this.mode === 'chat' ? await this.sessionCwd(undefined) : cwd);
+    const sessionCwd = session?.cwd || (this.mode === 'work' ? cwd : await this.sessionCwd(undefined));
     const result = await this.call(
       running,
       '_x.ai/session/delete',
@@ -3500,7 +3685,7 @@ export class AgentHost {
     try {
       await this.prepared(load);
       const running = await this.ensureRunning(op);
-      const cwd = session.cwd !== '' ? session.cwd : await this.sessionCwd(this.mode === 'chat' ? undefined : '');
+      const cwd = session.cwd !== '' ? session.cwd : await this.sessionCwd(this.mode === 'work' ? '' : undefined);
       const params = {
         sourceSessionId: sessionId,
         sourceCwd: cwd,
@@ -3850,11 +4035,13 @@ export class AgentHost {
    * user's message asks; with the engine lost, its commands and monitors do not hold the old process. `modelId`: the
    * model asked for. One the engine began to serve after the running process started needs a new process: the old one
    * is stopped when nothing but `caller` works in it and no run waits on the person, which only it can resume; else the
-   * call is refused with `agent-busy`.
+   * call is refused with `agent-busy`. A background run of Personal ends for it first.
    */
   private async ensureRunning(caller?: Caller, sends = false, modelId?: string): Promise<Running> {
     for (;;) {
-      if (this.closed) throw new AgentHostError('agent-crashed');
+      if (this.closed || this.clearing) throw new AgentHostError('agent-crashed');
+      // Off, or its store does not open: nothing in its folder is written.
+      if (this.mode === 'personal' && this.personal?.serves() !== true) throw new AgentHostError('agent-crashed');
       if (this.state === 'failed') throw new AgentHostError('agent-failed');
       if (this.state === 'blocked' && this.failure?.code === 'agent-incompatible') {
         throw new AgentHostError('agent-incompatible');
@@ -3867,6 +4054,7 @@ export class AgentHost {
         const softStale = !this.stale && this.isSoftStale();
         if (!this.stale && !softStale && !newModel) return running;
         const held = this.hasWork(caller, !(sends && this.engineLost));
+        if (newModel && held && (await this.runMadeWay(caller))) continue;
         if (newModel && (held || this.wakeComes() || this.runWaits())) throw new AgentHostError('agent-busy');
         if (held) return running;
         if (softStale && !newModel && (this.wakeComes() || this.softRestartWaits())) return running;
@@ -3884,6 +4072,23 @@ export class AgentHost {
       }
       return this.starting;
     }
+  }
+
+  /** Personal: the user's message ends the background run that is on the agent. False: no run was, or it did not end. */
+  private async runMadeWay(caller?: Caller): Promise<boolean> {
+    if (this.mode !== 'personal' || !this.isRunLive() || this.isOfRun(caller)) return false;
+    await this.personal?.makeWay();
+    return !this.isRunLive();
+  }
+
+  private isRunLive(): boolean {
+    return [...this.creates].some((create) => create.run) || [...this.sessions.values()].some((s) => s.run !== null);
+  }
+
+  private isOfRun(caller?: Caller): boolean {
+    if (caller === undefined) return false;
+    if ('create' in caller) return caller.run;
+    return [...this.sessions.values()].some((s) => s.run !== null && s.turn === caller);
   }
 
   private async launch(): Promise<Running> {
@@ -3931,7 +4136,7 @@ export class AgentHost {
     const endpoint = await this.opts.readEndpoint();
     if (endpoint === null) throw new AgentHostError('inference-stopped');
     const guardName = this.mode === 'work' ? workGuardName() : null;
-    const home = this.mode === 'chat' ? this.opts.paths.chatAgent : this.opts.agentHome;
+    const home = this.mode === 'work' ? this.opts.agentHome : this.opts.paths.chatAgent;
     await rm(join(home, AGENT_MODELS_CACHE), { force: true }).catch(() => {});
     if (guardName === null) await this.prepareChatHome();
     else {
@@ -3946,14 +4151,8 @@ export class AgentHost {
     const localLive = this.mode === 'work' ? await readLocalLiveWithTimeout(this.opts.readLocalLive) : null;
     const nodeMaxOldSpaceMb = this.mode === 'work' ? computeInitialNodeMaxOldSpaceMb(localLive) : undefined;
     const env =
-      this.mode === 'chat'
-        ? chatAgentEnv({
-            paths: this.opts.paths,
-            endpoint,
-            username: this.opts.username ?? userInfo().username,
-            maxAnswerTokens: this.opts.maxAnswerTokens(),
-          })
-        : workAgentEnv({
+      this.mode === 'work'
+        ? workAgentEnv({
             base: this.opts.baseEnv ?? process.env,
             endpoint,
             agentHome: this.opts.agentHome,
@@ -3961,11 +4160,18 @@ export class AgentHost {
             claudeCode: this.opts.claudeCode?.() ?? true,
             maxAnswerTokens: this.opts.maxAnswerTokens(),
             nodeMaxOldSpaceMb,
+          })
+        : chatAgentEnv({
+            paths: this.opts.paths,
+            endpoint,
+            username: this.opts.username ?? userInfo().username,
+            maxAnswerTokens: this.opts.maxAnswerTokens(),
+            ...(this.mode === 'personal' ? { maxRetries: PERSONAL_MODEL_TRIES } : {}),
           });
     if (launch.env !== undefined) Object.assign(env, launch.env);
     // Never `$HOME`: the agent reads its process cwd as a project (its `.mcp.json` and its `.claude`, `.agents` and
     // `.cursor` skills).
-    const cwd = this.mode === 'chat' ? this.opts.paths.chatWorkspace : this.opts.paths.workProcess;
+    const cwd = this.mode === 'work' ? this.opts.paths.workProcess : this.opts.paths.chatWorkspace;
     const fingerprint = endpointFingerprint(endpoint);
     let protocolError = false;
     let initialized = false;
@@ -4026,14 +4232,20 @@ export class AgentHost {
     }
   }
 
+  /** The home of Chat, or of Personal, whose paths are its own. */
   private async prepareChatHome(): Promise<void> {
     const paths = this.opts.paths;
+    if (this.mode === 'personal') {
+      await mkdir(paths.personal, { recursive: true, mode: 0o700 });
+      await chmod(paths.personal, 0o700);
+    }
     await ensureChatDirs(paths);
     await writeFileAtomic(paths.chatConfig, CHAT_CONFIG_TOML);
     await writeFileAtomic(paths.chatRequirements, CHAT_REQUIREMENTS_TOML);
     await removeChatSearchIndex(paths);
     await removeChatPromptHistory(paths);
-    await removeStaleLedgers(paths, (name) => this.knowsLedger(name), 'chat');
+    // Personal has a ledger folder of its own: every file there that no session has is an old one.
+    await removeStaleLedgers(paths, (name) => this.knowsLedger(name), this.mode === 'chat' ? 'chat' : undefined);
   }
 
   /** A ledger or gate file name of a session the host knows. */
@@ -4071,6 +4283,7 @@ export class AgentHost {
       this.setGmailKey(s, null);
       this.setBrowserKey(s, null);
       this.setLoginKey(s, null);
+      this.setPersonalKey(s, null);
       this.endCompaction(s);
       this.endHookRun(s);
       if (s.recap !== null) this.endRecap(s, s.recap, 'failed');
@@ -4385,6 +4598,8 @@ export class AgentHost {
       id,
       cwd,
       modelId,
+      run: null,
+      personalKey: null,
       guarded: false,
       hot,
       creating: false,
@@ -4395,6 +4610,8 @@ export class AgentHost {
       ledgerEpoch: 0,
       ledgerFile,
       ledgerDirty: false,
+      links: new PageLinks(),
+      hasRead: false,
       gateFile,
       gateGrants: [],
       web: NO_WEB,
@@ -4464,6 +4681,7 @@ export class AgentHost {
       session.helperOwners.clear();
       session.stoppingHelpers.clear();
       this.setLoginKey(session, null);
+      this.setPersonalKey(session, null);
     }
     for (const [child, parent] of this.children) if (parent === session) this.children.delete(child);
     this.watches?.dropSession(sessionId);
@@ -4508,7 +4726,11 @@ export class AgentHost {
       if (entry.kind !== 'tool' || entry.output === undefined) continue;
       if (isWebToolName(entry.name)) {
         const result = parseWebResultText(entry.output);
-        if (result !== null) applyWebResult(result, { ledger: session.ledger });
+        if (result !== null) {
+          if (result.kind !== 'error') session.hasRead = true;
+          if (this.mode === 'personal') session.links.learn(result, session.ledger, null);
+          applyWebResult(result, { ledger: session.ledger });
+        }
       }
       if (isBrowserResult(entry) && !toolOutputCut(entry)) {
         for (const add of ledgerAdds(entry.output)) learnBrowser(session.ledger, add);
@@ -4519,6 +4741,13 @@ export class AgentHost {
   private seedLedger(session: HostSession, entries: readonly TranscriptEntry[] | undefined): void {
     if (entries === undefined) return;
     if (entriesReadMail(entries)) this.markMailRead(session);
+    if (this.mode === 'personal') {
+      // The transcript does not say which part of a message was pasted.
+      for (const words of this.personal?.typed(session.id) ?? []) session.ledger.addUserText(words);
+      this.seedResults(session, entries);
+      this.saveLedger(session);
+      return;
+    }
     for (const entry of entries) {
       // The live ledger reads no note: an act deny note names the tab's site, and an agent build that does not mark
       // typed prompts keeps it as a bare user message.
@@ -4593,7 +4822,7 @@ export class AgentHost {
   }
 
   private async sessionCwd(requested: string | undefined): Promise<string> {
-    if (this.mode === 'chat') return realpath(this.opts.paths.chatWorkspace);
+    if (this.mode !== 'work') return realpath(this.opts.paths.chatWorkspace);
     if (requested === undefined || requested === '') throw new AgentHostError('cwd-invalid');
     const check = this.opts.checkCwd;
     if (check !== undefined) {
@@ -4608,14 +4837,44 @@ export class AgentHost {
     }
   }
 
-  private sessionWeb(): ChatWebEnv {
-    return this.opts.providers.chatWeb();
+  /** A run that does not read the web gets no web tools, whatever is set up. */
+  private sessionWeb(run: RunStart | null = null): ChatWebEnv {
+    return run !== null && !run.web ? NO_WEB : this.opts.providers.chatWeb();
+  }
+
+  /**
+   * Personal: `mlx_personal` for a session that starts or loads now, with a new key, and the session's system prompt.
+   * Without its tools a session of Personal is of no use, so it does not start.
+   */
+  private sessionPersonal(run: RunStart | null, web: ChatWebEnv): PersonalParts | null {
+    if (this.mode !== 'personal') return null;
+    const source = this.personal;
+    const { personalServer: server, chatSkills } = this.opts;
+    if (source === undefined || server === undefined || !source.serves() || source.endpoint === '') {
+      throw new AgentHostError('agent-crashed');
+    }
+    const onWeb = this.opts.webServer !== undefined && workWebEnabled(web);
+    if (run === null && onWeb && chatSkills === undefined) throw new AgentHostError('skill-bundle-corrupt');
+    const rules = onWeb && chatSkills !== undefined ? skillBody(chatSkills.web).trimEnd() : null;
+    const system = run?.system ?? source.threadSystem({ web: rules });
+    const key = run === null ? source.issueKey('thread') : source.issueKey('run', run.runId);
+    if (key === null) throw new AgentHostError('agent-crashed');
+    const kind = run === null ? 'thread' : 'run';
+    return { server: { ...server, kind, endpoint: source.endpoint, key }, system, run };
+  }
+
+  /** The session's `mlx_personal` key now, bound to the session's id; the one it had is revoked. */
+  private setPersonalKey(session: HostSession, key: string | null): void {
+    if (session.personalKey !== key) this.personal?.revokeKey(session.personalKey);
+    session.personalKey = key;
+    if (key !== null) this.personal?.bindKey(key, session.id);
   }
 
   /** `mlx_gmail` for a session that starts or loads now, with a new key, or null while Gmail is off for this mode. */
   private sessionGmail(): GmailServerInput | null {
     const gmail = this.opts.gmail;
     const server = this.opts.gmailServer;
+    if (this.mode === 'personal') return null;
     if (gmail === undefined || server === undefined || !gmail.serves(this.mode) || gmail.endpoint === '') return null;
     const accounts = gmail.accounts(this.mode);
     const key = gmail.issueKey(this.mode);
@@ -4665,6 +4924,7 @@ export class AgentHost {
   private sessionBrowser(images: boolean): BrowserServerInput | null {
     const browser = this.opts.browser;
     const server = this.opts.browserServer;
+    if (this.mode === 'personal') return null;
     if (browser === undefined || server === undefined || browser.endpoint === '') return null;
     const key = browser.issueKey(this.mode);
     return key === null ? null : { ...server, endpoint: browser.endpoint, key, images };
@@ -4690,6 +4950,7 @@ export class AgentHost {
   private sessionLogins(): LoginsServerInput | null {
     const logins = this.opts.logins;
     const server = this.opts.loginsServer;
+    if (this.mode === 'personal') return null;
     if (logins === undefined || server === undefined || !logins.serves() || logins.endpoint === '') return null;
     const key = logins.issueKey(this.mode);
     return key === null ? null : { ...server, endpoint: logins.endpoint, key };
@@ -4713,7 +4974,23 @@ export class AgentHost {
     browser: BrowserServerInput | null,
     logins: LoginsServerInput | null,
     images: boolean,
+    personal: PersonalParts | null,
   ): Record<string, unknown> {
+    if (this.mode === 'personal') {
+      if (personal === null) throw new AgentHostError('agent-crashed');
+      const server = this.opts.webServer;
+      return personalSessionParams({
+        cwd,
+        modelId,
+        system: personal.system,
+        personal: personal.server,
+        web:
+          server !== undefined && ledgerFile !== null && workWebEnabled(web)
+            ? { server, config: web, ledgerFile, extraCaCerts: this.opts.extraCaCerts }
+            : null,
+        run: personal.run,
+      });
+    }
     this.machine ??= this.opts.machine ?? machineFacts();
     const about = aboutSession({
       appVersion: this.opts.clientVersion,
@@ -4802,7 +5079,7 @@ export class AgentHost {
       }
     }
     const result = checkSession({
-      mode: this.mode,
+      profile: profileOf(this.mode, session),
       reply,
       info,
       mcpReady,
@@ -4869,6 +5146,8 @@ export class AgentHost {
    * waits on it (`loadHard`): from then on each call is a turn's.
    */
   private async load(running: Running, session: HostSession, load: LoadInput, soft: boolean): Promise<GuardResult> {
+    // A run ends with its agent process: loaded again its session would be one of the thread.
+    if (session.run !== null) throw new AgentHostError('agent-crashed');
     const cwd = await this.sessionCwd(this.mode === 'work' ? load.cwd : undefined);
     session.cwd = cwd;
     session.modelId = load.modelId;
@@ -4889,6 +5168,8 @@ export class AgentHost {
     const logins = this.sessionLogins();
     session.logins = logins !== null;
     this.setLoginKey(session, logins?.key ?? null);
+    const personal = this.sessionPersonal(null, web);
+    this.setPersonalKey(session, personal?.server.key ?? null);
     this.saveLedger(session);
     session.gateGrants = [];
     this.writeGate(session);
@@ -4905,6 +5186,7 @@ export class AgentHost {
         browser,
         logins,
         images,
+        personal,
       ),
       session.id,
     );
@@ -5059,8 +5341,7 @@ export class AgentHost {
     load: LoadInput,
     attachments: readonly AttachmentInput[],
     meta: PromptMeta | undefined,
-    sendable?: () => boolean,
-    uiNote?: string,
+    opts: TurnOptions,
   ): Promise<TurnResult> {
     // The preparation runs on after a Stop wins the race below: it reads no linked key from then.
     const stopped = new AbortController();
@@ -5103,7 +5384,8 @@ export class AgentHost {
           }
           await this.applyEffort(running, session, load.thinking);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
-          session.models = await this.toldModels(session);
+          // Personal has no model note: the now block says what changed.
+          if (this.mode !== 'personal') session.models = await this.toldModels(session);
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
           const endpoint = await this.opts.readEndpoint();
           if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
@@ -5149,19 +5431,28 @@ export class AgentHost {
     const ready = await Promise.race([prepare(), aborted]);
     if (!('process' in ready)) return ready;
     if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
-    if (sendable?.() === false) return unsent({});
+    if (opts.sendable?.() === false) return unsent({});
     const running = ready;
     // An agent that does not take embedded resources would drop the file text and every note.
-    const resources = attachments.some((a) => a.kind !== 'image');
+    const resources = opts.nowNote !== undefined || attachments.some((a) => a.kind !== 'image');
     if (running.embeddedContext !== true && resources) {
       return unsent({ failure: 'agent-incompatible' });
     }
-    session.ledger.addUserText(text);
+    let now: NowNote | null;
+    try {
+      now = opts.nowNote?.() ?? null;
+    } catch {
+      return unsent({ failure: 'agent-crashed' });
+    }
+    for (const address of now?.addresses ?? []) session.ledger.addPageUrl(address);
+    session.links.known(now?.addresses ?? []);
+    // The app writes the message of a run: an address in it is not one the user typed.
+    if (session.run === null) this.addTyped(session, opts.typed?.words ?? text);
     this.saveLedger(session);
     turn.abort = null;
     turn.phase = 'running';
     this.emitTurn(session);
-    if (this.mode === 'chat') this.armCap(session, turn, this.timings.chatTurnMaxMs);
+    if (this.mode !== 'work' && session.run === null) this.armCap(session, turn, this.timings.chatTurnMaxMs);
     let exited = false;
     const onExit: ExitWaiter = () => {
       exited = true;
@@ -5171,23 +5462,28 @@ export class AgentHost {
     try {
       // An agent that takes no embedded resources gets the ui note's lines in the text instead.
       const embedded = running.embeddedContext === true;
-      let prompt = uiNote !== undefined && !embedded ? withUiFallback(text, uiNote) : text;
+      const { uiNote, outputSchema } = opts;
+      const words = uiNote !== undefined && !embedded ? withUiFallback(text, uiNote) : text;
+      let prompt = this.mode === 'personal' ? withoutFileMarks(words) : words;
       let blocks = attachments;
       let promptMeta = meta;
-      const note = this.modelNote(running, session) ?? undefined;
-      const viewNote = embedded ? uiNote : undefined;
+      let note = this.modelNote(running, session) ?? undefined;
+      let extras: PromptExtras = {
+        ...(uiNote === undefined || !embedded ? {} : { uiNote }),
+        ...(now === null ? {} : { nowNote: now.text }),
+        ...(outputSchema === undefined ? {} : { outputSchema }),
+      };
       for (;;) {
         turn.between = false;
         turn.toolSeen = false;
         turn.endSeen = false;
-        const first = turn.continues === 0;
         const sent = running.process.client.start(
           'session/prompt',
-          promptParams(session.id, prompt, blocks, promptMeta, first ? note : undefined, first ? viewNote : undefined),
+          promptParams(session.id, prompt, blocks, promptMeta, note, extras),
           null,
         );
         turn.prompt = { client: running.process.client, id: sent.id };
-        if (note !== undefined && turn.continues === 0) session.noted = session.modelId;
+        if (note !== undefined) session.noted = session.modelId;
         if (turn.continues > 0) this.opts.listener?.onAutoContinue?.(session.id, turn.continues);
         const end = await this.promptEnd(sent.reply, turn, running, () => exited);
         if (end.outcome !== 'output-limit' || this.mode !== 'work') return this.withContinues(turn, end);
@@ -5199,15 +5495,27 @@ export class AgentHost {
         if (block !== null) return this.lengthEnd(turn, end, block, recordedAtReply);
         turn.continues += 1;
         this.emitTurn(session);
+        // An automatic continue carries none of what the turn's first prompt had.
         prompt = CONTINUE_PROMPT;
         blocks = [];
         promptMeta = undefined;
+        note = undefined;
+        extras = {};
       }
     } finally {
       turn.between = false;
       turn.gap = null;
       this.exitWaiters.delete(onExit);
     }
+  }
+
+  /** The addresses the user typed may be opened, also when a page gave them before. */
+  private addTyped(session: HostSession, words: string): void {
+    session.ledger.addUserText(words);
+    if (this.mode !== 'personal') return;
+    const typed = new AddressLedger();
+    typed.addUserText(words);
+    session.links.known(typed.members());
   }
 
   /**
@@ -5233,6 +5541,7 @@ export class AgentHost {
    * and when the agent would drop the note (it takes no embedded resources).
    */
   private modelNote(running: Running, session: HostSession): string | null {
+    if (this.mode === 'personal') return null;
     if (session.models?.heard === session.modelId || running.embeddedContext !== true) return null;
     const modelId = session.modelId;
     return modelSwitchNote({
@@ -5260,6 +5569,8 @@ export class AgentHost {
         ...(counts?.totalTokens == null ? {} : { totalTokens: counts.totalTokens }),
         ...(counts?.inputTokens == null ? {} : { inputTokens: counts.inputTokens }),
         ...(counts?.outputTokens == null ? {} : { outputTokens: counts.outputTokens }),
+        ...(facts.structuredOutput === undefined ? {} : { value: facts.structuredOutput }),
+        ...(facts.cancellationCategory === MAX_TURNS_CATEGORY ? { stepsSpent: true as const } : {}),
       };
     } catch (error) {
       if (error instanceof AcpRpcError) {
@@ -5376,7 +5687,7 @@ export class AgentHost {
 
   /** Chat: a browser wait on the user starts (`on`) or ends; the first pauses the cap, the last lets it run on. */
   private holdCap(session: HostSession, turn: TurnRecord, on: boolean): void {
-    if (this.mode !== 'chat') return;
+    if (this.mode === 'work') return;
     if (on) {
       turn.capHolds += 1;
       if (turn.capHolds === 1) this.pauseCap(turn);
@@ -6317,7 +6628,8 @@ export class AgentHost {
     if (this.mode === 'work') this.trackCall(session, message.update, session.id);
     const title = readTitle(message.update);
     if (title !== null) {
-      this.opts.listener?.onTitle?.(session.id, title);
+      // The thread of Personal is one conversation, and a run is named by its job.
+      if (this.mode !== 'personal') this.opts.listener?.onTitle?.(session.id, title);
       return;
     }
     const line: UpdateLine = { xai: message.xai, update: message.update, meta: message.meta };
@@ -6357,7 +6669,8 @@ export class AgentHost {
       session.goal = typeof line.update.status === 'string' ? line.update.status : null;
     }
     if (session.hookRun !== null && hookRunEnds(session.hookRun, line, hookLine)) this.endHookRun(session);
-    this.opts.listener?.onUpdate?.(session.id, line);
+    if (session.run !== null) session.run.tap.onUpdate(line);
+    else this.opts.listener?.onUpdate?.(session.id, line);
     if (line.xai) {
       const compaction = readCompaction(line.update);
       if (compaction !== null) this.onCompaction(session, compaction);
@@ -6463,13 +6776,16 @@ export class AgentHost {
     const result = readWebToolResult(update);
     this.pruneGateGrantForUpdate(session, update, result !== null);
     if (result === null) return;
+    if (result.kind !== 'error') session.hasRead = true;
+    if (this.mode === 'personal') session.links.learn(result, session.ledger, session.turn?.turnId ?? null);
     const before = session.ledger.size;
     applyWebResult(result, {
       ledger: session.ledger,
       onKeyCheck: (provider, check) => this.opts.providers.markKeyCheck(provider, check, keyOf(session.web, provider)),
     });
     if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
-    this.opts.listener?.onWebResult?.(session.id, result);
+    if (session.run !== null) session.run.tap.onWebResult(result);
+    else this.opts.listener?.onWebResult?.(session.id, result);
   }
 
   /**
@@ -6513,8 +6829,9 @@ export class AgentHost {
         this.cancelUnknownTurns();
         return { result: { outcome: { outcome: 'cancelled' } } };
       }
-      if (this.mode === 'chat') return { result: await this.chatPermission(req) };
-      return { result: await this.workPermission(proc, req) };
+      if (this.mode === 'work') return { result: await this.workPermission(proc, req) };
+      if (this.mode === 'personal') return { result: this.personalPermission(req) };
+      return { result: await this.chatPermission(req) };
     }
     if (method === '_x.ai/exit_plan_mode') {
       return { result: this.mode === 'work' ? await this.workPlan(proc, params) : PLAN_CANCELLED };
@@ -6616,19 +6933,76 @@ export class AgentHost {
     if (session?.turn != null) {
       if (session.turn.recorded === null) session.turn.recorded = decision.cause;
       if (decision.cancelTurn) this.cancelTurnLater(session, decision.cause);
-    } else if (decision.cancelTurn && this.running !== null) {
-      const running = this.running;
-      queueMicrotask(() =>
-        queueMicrotask(() => {
-          try {
-            running.process.client.notify('session/cancel', { sessionId: req.sessionId });
-          } catch {
-            // The process is gone.
-          }
-        }),
-      );
+    } else if (decision.cancelTurn) {
+      this.cancelStray(req.sessionId);
     }
     return { outcome: decision.answer };
+  }
+
+  /** The reply to a permission request of Personal. No card ever opens: the host decides each call at once. */
+  private personalPermission(req: PermissionRequest): Record<string, unknown> {
+    const session = this.sessions.get(req.sessionId);
+    const turn = session?.turn ?? null;
+    if (session === undefined || turn === null) {
+      this.cancelStray(req.sessionId);
+      return PERMISSION_CANCELLED;
+    }
+    if (turn.cancelled === true || turn.phase === 'cancelling') return PERMISSION_CANCELLED;
+    const { run } = session;
+    const profile = run === null ? 'personal' : 'personal-run';
+    const web = sessionServers(session, this.mode, this.opts.webServer !== undefined).includes(WEB_SERVER_NAME);
+    const tools = personalToolKeys(profile, web);
+    const decision = decidePersonalPermission(req, {
+      sessionGuarded: session.guarded,
+      tools,
+      calls: turn.calls,
+      callsMax: run === null ? PERSONAL_CALLS_PER_TURN_MAX : null,
+      refusals: turn.refusals,
+      refuseWeb: (tool, value) => this.refuseWeb(session, turn, tool, value),
+    });
+    turn.calls += 1;
+    if (decision.kind === 'approve') {
+      if (session.ledgerDirty) this.saveLedger(session);
+      if (run !== null) run.tap.onStep(calledTool(req, tools));
+      return { outcome: decision.answer };
+    }
+    if (decision.kind === 'note') {
+      if (decision.wrong) turn.refusals += 1;
+      const answer = noteAnswer(REJECT_ONCE_OPTION_ID, decision.note);
+      if (answer !== null) return answer;
+    }
+    const cause = decision.kind === 'cancel' ? decision.cause : 'tool-refused';
+    if (turn.recorded === null) turn.recorded = cause;
+    this.cancelTurnLater(session, cause);
+    return PERMISSION_CANCELLED;
+  }
+
+  /** The check of a web call of Personal: a sentence for the model refuses it. A run has no notes, only its links. */
+  private refuseWeb(
+    session: HostSession,
+    turn: TurnRecord,
+    tool: 'web_search' | 'web_fetch',
+    value: string,
+  ): string | null {
+    if (session.run !== null) return tool === 'web_fetch' ? session.links.openInRun(value) : null;
+    const why = this.personal?.refuseWeb({ sessionId: session.id, tool, value }) ?? null;
+    if (why !== null || tool === 'web_search') return why;
+    return session.links.open(value, turn.turnId);
+  }
+
+  /** A request of a session with no turn of the host: the agent stops what it does there. */
+  private cancelStray(sessionId: string): void {
+    const { running } = this;
+    if (running === null) return;
+    queueMicrotask(() =>
+      queueMicrotask(() => {
+        try {
+          running.process.client.notify('session/cancel', { sessionId });
+        } catch {
+          // The process is gone.
+        }
+      }),
+    );
   }
 
   /**
@@ -8119,16 +8493,24 @@ function keyOf(web: ChatWebEnv, provider: ProviderId): string {
   return '';
 }
 
-/** The MCP servers a session was given: Work omits `mlx_web` when neither search nor fetch is configured. */
+/** What the session was made as: the guard and the tool names go by it. */
+function profileOf(mode: ChatMode, session: HostSession): SessionProfile {
+  return mode === 'personal' && session.run !== null ? 'personal-run' : mode;
+}
+
+/** The tool of `tools` that a call names, without its server. */
+function calledTool(req: PermissionRequest, tools: readonly string[]): string {
+  const name = webCallShape(req, tools)?.toolName ?? '';
+  const at = name.indexOf('__');
+  return at === -1 ? name : name.slice(at + 2);
+}
+
+/** The MCP servers a session was given: only Chat has `mlx_web` when neither search nor fetch is configured. */
 function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat', hasWebServer = true): string[] {
-  const workWeb =
-    mode === 'work' &&
-    hasWebServer &&
-    session !== undefined &&
-    session.ledgerFile !== null &&
-    workWebEnabled(session.web);
-  const web = mode === 'chat' || workWeb;
+  const setUp = hasWebServer && session !== undefined && session.ledgerFile !== null && workWebEnabled(session.web);
+  const web = mode === 'chat' || setUp;
   return [
+    ...(mode === 'personal' ? [PERSONAL_SERVER_NAME] : []),
     ...(web ? [WEB_SERVER_NAME] : []),
     ...(session?.browser === true ? [BROWSER_SERVER_NAME] : []),
     ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : []),

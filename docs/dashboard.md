@@ -349,16 +349,17 @@ const runtime = createDashboardRuntime({ modelsDir, dbPath });
 
 ## Pages
 
-Fifteen routes. Eleven sit in the sidebar (`⌘1`…`⌘9` jump to the first nine; all eleven sit in the `⌘K` command palette); one route table
+Nineteen routes. Twelve sit in the sidebar (`⌘1`…`⌘9` jump to the first nine; all twelve sit in the `⌘K` command palette); one route table
 (`ui/src/shell/routes.tsx`) feeds the router, the sidebar, the breadcrumb, the hotkeys and the palette.
 
 | Key       | Goes to                                                                       |
 | --------- | ----------------------------------------------------------------------------- |
 | `⌘1`      | Overview                                                                      |
 | `⌘2`      | Chat                                                                          |
-| `⌘3`      | Images                                                                        |
-| `⌘4`      | System One                                                                    |
-| `⌘5`…`⌘9` | Sessions, Metrics, Engine, Cache, Models                                      |
+| `⌘3`      | Personal                                                                      |
+| `⌘4`      | Images                                                                        |
+| `⌘5`      | System One                                                                    |
+| `⌘6`…`⌘9` | Sessions, Metrics, Engine, Cache                                              |
 | `⌘,`      | Settings                                                                      |
 | `⌘⇧O`     | A new conversation in the last used mode                                      |
 | `⌘K`      | The command palette (it also lists the 20 newest conversations of both modes) |
@@ -367,6 +368,10 @@ Fifteen routes. Eleven sit in the sidebar (`⌘1`…`⌘9` jump to the first nin
 | ------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/`                       | Overview       | Live engine panel and health list; token activity (five lifetime tiles and a 53-week day grid, see [Token activity](#token-activity)); "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                                                                                                                                                   | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/token-activity`, `/metrics/turns`, `/models`, `/cache`, `/downloads`                                      |
 | `/chat`                   | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work)                                                                                                                           | `/chat/*` routes, the Chat host and conversation streams, live channel                                                                                                       |
+| `/personal`               | Personal       | The agent that remembers, reminds and watches: one endless thread with Today beside it. `?m=<id>` opens a message. Until it is set up the first run stands in its place, and while it is off a page to turn it on, export or delete, and while its data does not open what to do. The item stays away when the app's own process has no Personal. See [personal-agent.md](personal-agent.md)                                                                     | `/personal/*` routes, the Chat host stream                                                                                                                                   |
+| `/personal/routines`      | Routines       | What Personal does by itself: routines, monitors, reminders and tasks. A tab of the Personal page, like the next two                                                                                                                                                                                                                                                                                                                                             | `/personal/jobs`                                                                                                                                                             |
+| `/personal/memory`        | Memory         | What Personal knows: its notes and their changes, with Undo where nothing came after                                                                                                                                                                                                                                                                                                                                                                             | `/personal/notes`, `/personal/changes`                                                                                                                                       |
+| `/personal/activity`      | Activity       | What Personal did, with the reason, and for each run what it wrote and its steps                                                                                                                                                                                                                                                                                                                                                                                 | `/personal/activity`, `/personal/runs/:id`                                                                                                                                   |
 | `/images`                 | Images         | Draws and changes pictures with Qwen-Image-2.1: the gallery by day, one prompt box, the picture that is drawn now at each step, a picture with its versions, Compare, the model downloads. `?picture=<id>` opens a picture, `?drawing=<run>` a run. See [Images](#images)                                                                                                                                                                                        | `/images/*` routes, the images channel, `/downloads`                                                                                                                         |
 | `/system-one`             | System One     | Extract (Clairic) and Decide (CLEF) in one frame: the source on the left; on the right the fields or questions merged with their answers (and Request and Code views), routing thresholds, a run strip, a line from a selected row to its span. Batch scores cases against expected values. Saved specs, history, an API drawer                                                                                                                                  | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                                                                   |
 | `/sessions`               | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                                                                                                                                                     | `/sessions`                                                                                                                                                                  |
@@ -376,7 +381,7 @@ Fifteen routes. Eleven sit in the sidebar (`⌘1`…`⌘9` jump to the first nin
 | `/cache`                  | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                                                                                                                                                     | `/cache`, `/cache/prefix`                                                                                                                                                    |
 | `/models`                 | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                                                                                                                                                      | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                                                           |
 | `/coding-agents`          | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                                                                                                                                                  | `/coding-agents`                                                                                                                                                             |
-| `/providers`              | Web Search     | "Now" summary of what Chat and Work share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                                                                                                                                                        | `/providers`                                                                                                                                                                 |
+| `/providers`              | Web Search     | "Now" summary of what Chat, Work and Personal share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                                                                                                                                              | `/providers`                                                                                                                                                                 |
 | `/settings`               | Settings       | Seven tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Notifications (what this computer tells you, and its sound), Coding (the answer length, Claude Code in Work), Integrations (Gmail, the GitHub CLI sign-in state with Recheck, and 1Password), Remote (sharing and paired devices), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,` | `localStorage`, `queryLocalFonts()`, `/chat/work/settings`, `/gmail`, the Chat host state's `gmail`, `/github/auth`, `/onepassword`, `/health`, `/third-party-licenses.json` |
 | `/settings/password-book` | Password book  | The 1Password logins and API keys Portato may ask for, by reference (see [1Password](#1password)): one row each with Remove from book, and Add from 1Password, a right panel that lists the logins of every saved account, or the key items and one item's fields. Opened from the 1Password row; no sidebar item                                                                                                                                                | `/onepassword/book`, `/onepassword/book/candidates`, `/onepassword/book/usernames`, `/onepassword/book/fields`, `/onepassword/book/keys`                                     |
 | `/welcome`                | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                                                                                                                                                      | `/models`, `/catalog`, `/downloads`                                                                                                                                          |
@@ -2147,15 +2152,17 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     90,000 bytes; the
     estimate over 80 % of a known window. A window the host state does not know yet blocks nothing. `send()` runs the
     same checks, so Retry and Send again cannot pass them.
-  - Retry and Send again resend the files while this window holds them. A failed send keeps one `failed` record per
+  - Retry and Send again resend the files while this window holds them. Each failed send keeps a `failed` record of its
     place (conversation or the New screen; text, files and the failure's strip, in `pages/chat/drafts.ts`). The message
     is put back into the composer only when it has no text, no files and no file still being read; otherwise the newer
-    draft stays as it is and the strip keeps Retry. The record outlives a move to another place and closing Chat, so
-    the strip and Retry show again on return. A failure shown as a toast (a busy conversation) keeps one too when the
-    message could not be put back. Acting on the strip (Pick another, Choose folder…) takes it away: a message the
-    composer holds needs no record, one it does not keeps a Retry strip. The record goes on Retry, when a send from
+    draft stays as it is and the strip keeps Retry. A second failure does not take the place of the first: the strip
+    shows the message that the composer holds, else the oldest, and Retry takes them one by one. The records outlive a
+    move to another place and closing Chat, so the strip and Retry show again on return. A failure shown as a toast (a
+    busy conversation) keeps one too when the message could not be put back. Acting on the strip (Pick another, Choose folder…) takes it away: a message the
+    composer holds needs no record, one it does not keeps a Retry strip. The shown record goes on Retry, when a send from
     its place goes through, when the user types into a composer the message was put back into, and when the place is
-    forgotten (a deleted conversation).
+    forgotten (a deleted conversation). In Personal the strip names the message by its first words and has Discard, and
+    a send that goes through takes no record.
     `lastSent` is one record per window. After a reload, or once another message was sent, the thread's button reads
     "Send again without files" and sends the text only.
   - Folders (Work only; `ui/src/lib/attach-folder.ts`, `src/chat/attach-folder.ts`): the row Add folder opens the
@@ -2485,6 +2492,15 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   model is in memory and does not say it loads. When the turn has no output yet and the live file shows that the
   model runs as many answers as its limit while a request waits, and every running answer started before the turn (so
   none is its own request; `ChatHostState.answers`), the thread says "Waiting for a running answer".
+- The end of the thread (`ui/src/lib/stick-to-bottom.ts`, for Chat, Work and Personal): the thread opens at its end and
+  follows it while it grows, also when the message box gets taller. Only the user lets go of it, by wheel, key, touch or
+  scrollbar, however slowly; coming back down to the end follows again. A held scrollbar is never moved. A place that
+  moved because the page around it changed its size is no scroll of the user. "Jump to latest" says "new messages" for
+  a new last message, an answer that streams, a view that comes after its answer or a card that asks, not for an older
+  part or a report that opened. While something the user opened in the thread (a tab or a Details of a view) gets its
+  height, the place is kept; the end is followed again when it is still near.
+- The actions of a user message (copy, and the menu in Chat and Work) stand left of its bubble at the last line, on hover
+  and focus, so the answer follows the bubble without an empty line.
 - Wait line: while a turn runs and nothing moves on screen, the end of the thread shows one status line beside a 20 px
   dotted orb (`arc-x/wait-line`, `arc-x/wait-orb`; the orb is `aria-hidden`), with a clock (`m:ss`) that counts from
   the start of this wait: the turn's start before its first entry, else the newest time of the turn's entries (the end
@@ -4115,6 +4131,30 @@ Chat / Work agent ─▶ mlx_browser (stdio MCP: src/chat/browser/)
 - **Address ledger:** `browser_open` opens only HTTPS addresses the user wrote, search results listed, or `browser_read` returned (plus `http://localhost:<port>` dev servers in Work); anything else fails `blocked`. Links listed in a snapshot are followed by clicking their `[eN]` ref.
 - **Ephemeral partitions and Peek tabs:** each conversation's agent tab attaches to an in-memory Electron session `agent-<16 hex>` (no `persist:`, cleared when the tab closes or the conversation is deleted; at most 4 agent tabs at once). Agent tabs load no 1Password frame preload (`mlx_logins__fill_login` fills only user-opened Peek tabs, never an agent tab), block file downloads and file pickers, and auto-answer JavaScript `confirm()` / `prompt()` dialogs with Cancel (even while the user has control). The agent bar under the tab toolbar offers **Take over** (pauses agent steps for up to 10 minutes while the user interacts), **Hand back** (resumes from the current page), and **Stop** (ends agent browsing for the current turn).
 
+## Personal
+
+The third agent: one endless conversation that remembers, reminds, watches pages and folders and works at times the user
+chooses. [personal-agent.md](personal-agent.md) has all of it: what it does, its pages, the thread, jobs, the store, the
+routes, the prompts and the limits. Here is only how it sits in the Control Panel.
+
+- `src/personal/app.ts` builds it from parts the runtime has: the Personal host of the Chat service, the search
+  providers, the folder rules of Work, the live watcher (models in memory, lanes, memory pressure), the Images queue and
+  the port to MAIN. It opens after the start of the runtime. A failure of Personal leaves the rest of the app at work
+  and logs the name of the step, never a text.
+- It gives way to the user. A turn in any mode, a view being built for an answer, a picture and typing in any message box
+  go before a run in the background.
+- At quit the agents of Chat and Work stop at once. Beside them the run of Personal ends (at most 3 s), and then its
+  agent stops, so a run that the quit cuts waits for the next start.
+- Its sessions are in no list. `/api/chat/conversations/:id…` answers 409 `personal-session` for all but the stream,
+  Stop, the queue and the cards of the live one, and so do rename, delete and export of `/api/sessions/:id`. The database
+  worker reads their transcripts for the main thread by a route of its own, which no page can call.
+- **Callers of `POST /v1/messages`.** Beside the agents, the panel itself asks the engine three small questions, each
+  without tools and only with an engine on this computer: the memory writer, the nightly tidy of doubles and the hand-over
+  note of the thread. They carry the model name `portato-personal` and go to a chat model that is in memory; only the
+  tidy, at night with nobody there, may load one. They end when the user types.
+  Chat's UI pass, which builds a view of an answer on the conversation's own model ([intelligent-ui.md](intelligent-ui.md),
+  section 14), and the model check of Export for debug are the other two callers.
+
 ## Images
 
 `/images` draws pictures from words and changes or combines 1 to 16 pictures with unified Qwen-Image-2.1.
@@ -4189,6 +4229,7 @@ Chat and Work add, under `~/.mlx-node/chat` (0700):
 | `web-ledger/work-<uuid>.gate`                          | Work: per-session fail-closed `mlx_web` consent gate (`MLX_WEB_GATE`, `{mode:'open'}` or `{mode:'ask', grants:[…]}` with single-use grants); 0600                |
 | `never-allow.json`                                     | Work: the never-allow rules, the command words and the Work folder's real path; 0600                                                                             |
 | `permission/<id>.jsonl`                                | Work: one conversation's permission record, metadata only; removed with the conversation                                                                         |
+| `personal/`                                            | Personal: its store, settings, ledger and the home of its agent; the user's words are in it, so 0600 in a 0700 folder (see [Personal](#personal))                |
 | `work-settings.json`                                   | Work: the app-wide Work settings, `{"version":1,"claudeCode":bool,"defaultPermissionMode":mode,"maxAnswerTokens":n}` (the last one for Chat too); 0600           |
 
 Work sessions are the agent's own, in `~/.mlx-agent/sessions/`, as from a terminal. Keys live in the Keychain only.
@@ -4201,7 +4242,8 @@ the developer folder and its `usr/bin/git` runs if it is executable, else the st
 looked for again at the next read.
 
 Every record on disk is metadata only: a number, a closed enum or an identifier. Prompt text, tool arguments, model
-output, error text, stderr and URLs are never written by the app, with four exceptions. `composer/<id>.json` holds
+output, error text, stderr and URLs are never written by the app, with five exceptions. `personal/personal.sqlite`
+holds what Personal is for: notes, jobs, messages and what was said, until the user deletes them. `composer/<id>.json` holds
 the messages the user queued (see Queue), with their file text and picture bytes, until they are sent, and goes with
 the last row and with the conversation. `web-ledger/<mode>-<uuid>.json` holds the normal forms of the addresses of a
 Chat or Work session's user messages, parsed search results and pages read, query and user info kept; it goes with the
@@ -4381,17 +4423,20 @@ ingest; trace files are never pruned (see [Token activity](#token-activity)).
 
 ## Live channel
 
-Live state is pushed over the same port; no page polls for it. Two timers read data. The Coding Agents page (hidden
+Live state is pushed over the same port; no page polls for it. Three timers read data. The Coding Agents page (hidden
 for now, see [Pages](#pages)) re-reads `GET /api/coding-agents` every 30 s while the window is visible (and on window
 focus). The Overview's token activity checks the local date 2 s after local midnight and at least every 10 min (a
 sleep, a clock or a time zone change moves midnight), and re-reads `GET /api/metrics/token-activity` when the date has
 turned, then once a minute while the answer's `today` is still behind the local date (a failed reload, or a worker
-whose day has not turned yet). The Chat
+whose day has not turned yet). The jobs of Personal load again once a minute while the window is visible and the next
+look of a monitor has passed, and Today while a monitor is on (`lib/personal/minute.ts`): a look that found nothing is not
+pushed. The Chat
 load card and the thread's wait line (`components/wait-clock.tsx`) have a 1 s clock while they are shown, and so do a
 running helper's rows (the rail, the thread row and the run card: `useNow` in the same file); it changes only their
 elapsed-time and quiet-time text (the kernel step count, the engine's request phases and the helper's numbers come
 with the live snapshot and the host state). A Gmail draft card's Send countdown (`components/send-countdown.tsx`) ticks
-for its 5 s and reads nothing; the send route runs only when it ends. The 1Password row re-reads `GET /api/onepassword`
+for its 5 s and reads nothing; the send route runs only when it ends. The Undo toast of Personal
+(`components/arc-x/undo-toast`) counts down while its Undo is offered and reads nothing. The 1Password row re-reads `GET /api/onepassword`
 every 1 s only while it shows "Waiting for 1Password" (2 minutes at most; Connect answers at once, so the wait cannot
 ride one page call). The 1Password switch guide (`lib/onepassword-switch.ts`) re-reads `GET /api/onepassword/switch`
 every 2 s while it shows, the window is visible and the switch is not on yet.
@@ -4428,7 +4473,7 @@ One design system: Arc (`uiarc.dev`) in a desktop density.
 | Folder / file                       | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ui/src/components/arc/`            | Vendored Arc **free** components (MIT), copied by hand. `PROVENANCE.md` lists each file, its source and every local change; `LICENSE` beside it. Excluded from our format and lint                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `ui/src/components/arc-x/`          | Own components, written from scratch on Arc tokens: surfaces, tables, the chart kit, number and motion parts, transcript parts. A folder holds `<name>.tsx` and, when it has styles, `<name>.module.css`                                                                                                                                                                                                                                                                                                                                                                                        |
+| `ui/src/components/arc-x/`          | Own components on Arc tokens: surfaces, tables, the chart kit, number and motion parts, transcript parts. Most are written from scratch; some, among them the parts of Personal, are adapted from **Arc Pro** (not MIT), and "Adapted from Arc Pro" in `components/arc/PROVENANCE.md` lists each with what changed. A folder holds `<name>.tsx` and, when it has styles, `<name>.module.css`                                                                                                                                                                                                    |
 | `ui/src/components/arc-x/wait-orb/` | The one exception in `arc-x/`: `engine.ts` holds orb geometry derived from the MIT package `thinking-orbs` 0.3.2, with its `LICENSE` and a `PROVENANCE.md` that lists every local change. The component and its painter are own code                                                                                                                                                                                                                                                                                                                                                            |
 | `ui/src/styles/tokens.css`          | Density and own tokens on top of Arc `foundation.css`: controls 28 / 32 / 40 px, radii 10 / 14 / 20 px, type 11–32 px, 8 model colors, data and phase colors, durations, staggers. The font settings' tokens: `--font-reading`, `--text-reading`, `--tracking-reading`, `--text-mono`, `--text-field`                                                                                                                                                                                                                                                                                           |
 | `ui/src/styles/tailwind-theme.css`  | A locked Tailwind theme: layout and text utilities only, no palette. Pages use Tailwind for layout; `arc-x/` and `shell/` use CSS modules only                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -5103,15 +5148,21 @@ The worker holds no keys, so the main thread redacts the answers of `GET /api/se
 `/api/sessions/:id/timeline` and `/api/chat/conversations` for every session with the provider keys and the inference
 token (a Work command may print one), waiting at most 10 s for the Keychain.
 
+### Personal routes
+
+All under `/api/personal/`, on the transport thread, with the same rules for bodies. The table is in
+[personal-agent.md](personal-agent.md#contract). The host stream carries `{type: 'personal', state}` after its first
+`state` and on each change.
+
 ## Web search providers
 
-Chat and Work share the same `mlx_web` MCP server (`web_search` and `web_fetch`) with one search provider (DuckDuckGo
-with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl. DuckDuckGo's unofficial
-`POST https://html.duckduckgo.com/html/` endpoint returns HTML; a bot challenge, 403 or 429 is `rate-limited`, and no
-challenge is bypassed. When Firecrawl is on it does every `web_fetch`; otherwise a keyed search provider does.
-DuckDuckGo with Firecrawl off uses the built-in `direct` reader for an approved result page in both Chat and Work. A
-saved Firecrawl choice whose key is unavailable keeps page fetching off until the Keychain answers or the user
-explicitly turns the crawler off.
+Chat, Work and Personal share the same `mlx_web` MCP server (`web_search` and `web_fetch`) with one search provider
+(DuckDuckGo with no key, Exa, DeepSeek or Brave: exactly one or none) and, independently, Firecrawl. DuckDuckGo's
+unofficial `POST https://html.duckduckgo.com/html/` endpoint returns HTML; a bot challenge, 403 or 429 is
+`rate-limited`, and no challenge is bypassed. When Firecrawl is on it does every `web_fetch`; otherwise a keyed search
+provider does. DuckDuckGo with Firecrawl off uses the built-in `direct` reader for an approved result page in both Chat
+and Work. A saved Firecrawl choice whose key is unavailable keeps page fetching off until the Keychain answers or the
+user explicitly turns the crawler off.
 
 - **Keys** live in the macOS Keychain, service `mlx-node`, accounts `search-exa-api-key`, `search-deepseek-api-key`,
   `search-brave-api-key`, `crawl-firecrawl-api-key` (`@napi-rs/keyring`). The providers service reads each once into
@@ -5193,13 +5244,13 @@ explicitly turns the crawler off.
   absolute destination as Markdown, so a follow-on address from the returned page can enter the session ledger; unsafe
   and private destinations remain plain text. The web row shows "A–B of N". A transcript stored before `offset` holds
   `note: cut at 12000 characters`; it still reads as a cut page with no part.
-- **The Web Search page**: the "Now" summary shows the single configuration shared by Chat and Work; the Web access
-  section offers DuckDuckGo without a key, plus each configured keyed provider and Off. Its Crawler list shows
+- **The Web Search page**: the "Now" summary shows the single configuration shared by Chat, Work and Personal; the Web
+  access section offers DuckDuckGo without a key, plus each configured keyed provider and Off. Its Crawler list shows
   Firecrawl only with a key, and Off (its note says who reads pages then); with no key "Add a Firecrawl key below."
   stands in place of the list. Keyed controls are locked while the Keychain is down; DuckDuckGo and Off remain usable. A
   DuckDuckGo Check runs a real search, with no Keychain read.
-- **A change** (key, selection, a late Keychain answer) marks both agent hosts stale: each restarts when no turn is in
-  flight (`applyPending` while one is). The selection is also changed from the composer's `+` menu: the Web search
+- **A change** (key, selection, a late Keychain answer) marks the three agent hosts stale: each restarts when no turn is
+  in flight (`applyPending` while one is). The selection is also changed from the composer's `+` menu: the Web search
   panel sends `search` only, the Crawler panel `firecrawl` only.
 
 | Route                         | Method | Body                                      | Reply                                       |

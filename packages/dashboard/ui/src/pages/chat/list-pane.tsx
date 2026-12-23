@@ -79,7 +79,7 @@ function itemOf(
     permissionMode: row.mode === 'work' ? raised.find((entry) => entry.id === row.id)?.mode : undefined,
     id: row.id,
     title: chatTitle(row.title, row.mode),
-    mode: row.mode,
+    mode: row.mode === 'work' ? 'work' : 'chat',
     updatedAt: row.updatedAt,
     folder: row.mode === 'work' ? row.cwd : null,
     ...(row.mode === 'work' && row.noFolder === true ? { noFolder: true } : {}),

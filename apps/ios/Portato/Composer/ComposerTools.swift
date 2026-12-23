@@ -13,7 +13,7 @@ struct HostToolsMenu: View {
       Label("Web search", systemImage: "globe")
       Text(session.state?.web?.picked.map(WebWords.name) ?? "Off")
     }
-    gmail
+    if mode != .personal { gmail }
   }
 
   private func act(_ action: @escaping () async throws(RemoteError) -> Void) {

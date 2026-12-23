@@ -174,6 +174,7 @@ describe('sticky page header', () => {
       'components/arc/hover-card/hover-card.module.css .card',
       'components/arc/popover/popover.module.css .content',
       'components/arc/select/select.module.css .content',
+      'components/arc/time-picker/time-picker.module.css .menu',
       'components/arc/tooltip/tooltip.module.css .tooltip',
       'components/arc-x/confirm-popover/confirm-popover.module.css .content',
       'components/arc-x/model-picker/model-picker.module.css .menu',

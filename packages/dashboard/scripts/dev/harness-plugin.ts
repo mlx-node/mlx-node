@@ -22,6 +22,7 @@ import { type RpcRuntime, serveRuntimeOverPort } from '../../src/rpc/host.js';
 import type { RpcPort, RpcPortEvents } from '../../src/rpc/port.js';
 import type { ChatRuntimeOptions } from '../../src/runtime.js';
 import { withFakeImages } from './fake-images.js';
+import { personalWorlds } from './fake-personal.js';
 
 export const DEV_OPEN = 'mlx:dev-open';
 export const DEV_RPC = 'mlx:dev-rpc';
@@ -413,12 +414,14 @@ function channelOf(data: unknown): string | null {
 
 /**
  * Serve `runtime` to every tab that opens a channel on `ws`. Returns the detach, which also closes every channel.
+ * `worldOf`: the runtime of a tab that names the start of its Personal.
  * Messages cross as JSON: RPC requests, replies and download / live events are plain data.
  */
 export function attachHarness(
   ws: HarnessChannel,
   runtime: RpcRuntime,
   folders: HarnessFolders = NO_FOLDERS,
+  worldOf: (scenario: string | null) => RpcRuntime = () => runtime,
 ): () => void {
   const channels = new Map<string, Channel>();
 
@@ -451,7 +454,8 @@ export function attachHarness(
       },
     };
     channels.set(id, channel);
-    channel.dispose = serveRuntimeOverPort(runtime, port);
+    const { personal } = data as { personal?: unknown };
+    channel.dispose = serveRuntimeOverPort(worldOf(typeof personal === 'string' ? personal : null), port);
   };
 
   const onRpc = (data: unknown): void => {
@@ -474,7 +478,7 @@ export function attachHarness(
         ? folders.work
         : purpose === 'model'
           ? folders.model
-          : purpose === 'attach'
+          : purpose === 'attach' || purpose === 'watch'
             ? folders.attach
             : purpose === 'skill'
               ? (folders.skill ?? null)
@@ -506,6 +510,16 @@ export function devHarness(runtime: RpcRuntime, options: HarnessOptions): Plugin
   assertHarnessChat(options.chat);
   const allowNetwork = options.allowNetwork ?? process.env.MLX_DEV_NETWORK === '1';
   const served = withFakeImages(guardRuntime(runtime, allowNetwork));
+  const worlds = personalWorlds(served);
+  const worldOf = (scenario: string | null): RpcRuntime => {
+    const usual = process.env.MLX_DEV_PERSONAL ?? 'full';
+    try {
+      return worlds(scenario ?? usual);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : error);
+      return worlds('full');
+    }
+  };
   return {
     name: 'mlx-node-dev-harness',
     apply: 'serve',
@@ -517,7 +531,12 @@ export function devHarness(runtime: RpcRuntime, options: HarnessOptions): Plugin
           : [{ tag: 'script', attrs: { type: 'module', src: `/@fs${BRIDGE_FILE}` }, injectTo: 'body' }],
     },
     configureServer(server) {
-      const detach = attachHarness(server.ws as unknown as HarnessChannel, served, options.folders ?? NO_FOLDERS);
+      const detach = attachHarness(
+        server.ws as unknown as HarnessChannel,
+        served,
+        options.folders ?? NO_FOLDERS,
+        worldOf,
+      );
       server.httpServer?.once('close', detach);
       server.middlewares.use((request, response, next) => {
         if (request.method !== 'GET' || !isGalleryUrl(request.url)) {

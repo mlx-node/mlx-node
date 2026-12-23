@@ -308,4 +308,4 @@ You need Node.js 22.19 or newer, Rust 1.89 or newer and, on a Mac, the macOS 26.
 
 ## License
 
-The project's own code is under the [MIT license](LICENSE). A few interface files are under the Arc Pro license and not the MIT license: the Arc Pro components of the website and the Control Panel's activity chart. [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) lists them.
+The project's own code is under the [MIT license](LICENSE). A few interface files are under the Arc Pro license and not the MIT license: the Arc Pro components of the website, and in the Control Panel the activity chart, the parts of Personal and a few others. [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) lists them.

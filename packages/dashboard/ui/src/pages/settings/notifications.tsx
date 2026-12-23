@@ -4,7 +4,12 @@ import { ButtonLink } from '../../components/arc-x/button-link/button-link';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import SegmentedControl, { type Segment } from '../../components/arc/segmented-control/segmented-control';
 import { Switch } from '../../components/arc/switch/switch';
-import { isNoticeSound, setNotificationSettings, useNotificationSettings } from '../../lib/notification-settings';
+import {
+  isNoticeSound,
+  isTellWords,
+  setNotificationSettings,
+  useNotificationSettings,
+} from '../../lib/notification-settings';
 import { isMacPlatform } from '../../lib/platform';
 import { SETTINGS } from '../../lib/settings-strings';
 import { webViewAvailable } from '../../lib/web-view';
@@ -18,6 +23,12 @@ const SOUND_OPTIONS: Segment[] = [
   { value: 'needs', label: NOTIFICATIONS.sounds.needs },
   { value: 'all', label: NOTIFICATIONS.sounds.all },
   { value: 'off', label: NOTIFICATIONS.sounds.off },
+];
+
+const TELL_OPTIONS: Segment[] = [
+  { value: 'words', label: NOTIFICATIONS.tellWords.words },
+  { value: 'fixed', label: NOTIFICATIONS.tellWords.fixed },
+  { value: 'off', label: NOTIFICATIONS.tellWords.off },
 ];
 
 function NoticeSwitch(props: {
@@ -78,6 +89,25 @@ export function NotificationsTab(): ReactElement {
             checked={shown?.finished ?? null}
             onChange={(finished) => setNotificationSettings({ finished })}
           />
+          <Row kind="control" label={NOTIFICATIONS.tells}>
+            {shown === null ? (
+              <Placeholder width={260} height={32} />
+            ) : (
+              <SegmentedControl
+                label={NOTIFICATIONS.tells}
+                options={TELL_OPTIONS}
+                value={shown.tells}
+                onValueChange={(tells) => {
+                  if (isTellWords(tells)) setNotificationSettings({ tells });
+                }}
+              />
+            )}
+          </Row>
+          {shown === null ? null : (
+            <p className={styles.rowNote} role="status">
+              {NOTIFICATIONS.tellsNote[shown.tells]}
+            </p>
+          )}
           <Row kind="control" label={NOTIFICATIONS.sound}>
             {shown === null ? (
               <Placeholder width={200} height={32} />

@@ -298,7 +298,7 @@ private struct NeedsYouCard: View {
   @Environment(Navigator.self) private var navigator
 
   private var waiting: [Conversation] {
-    ChatMode.allCases.flatMap { session.conversations($0) ?? [] }
+    ChatMode.listed.flatMap { session.conversations($0) ?? [] }
       .filter { session.state?.active[$0.id]?.waiting == true }.sorted { $0.updatedAt > $1.updatedAt }
   }
 

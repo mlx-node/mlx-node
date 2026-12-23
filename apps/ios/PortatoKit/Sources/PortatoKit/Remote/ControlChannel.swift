@@ -29,6 +29,10 @@ actor ControlChannel: LinkHolder {
   static let callLimit = Duration.seconds(30)
   /// A picture has some megabytes, and the host saves the given ones before it answers a run.
   static let pictureLimit = Duration.seconds(120)
+  /// The first message of a session of Personal waits until its agent runs.
+  static let agentLimit = Duration.seconds(180)
+  /// The host looks at the page of a monitor before it answers.
+  static let lookLimit = Duration.seconds(60)
   static let withdrawLimit = Duration.seconds(5)
   static let pingEvery = Duration.seconds(15)
   static let pongLimit = Duration.seconds(10)
@@ -85,7 +89,9 @@ actor ControlChannel: LinkHolder {
   }
 
   private static func limit(_ path: String) -> Duration {
-    path == "/api/images/run" || path.hasSuffix("/file?variant=full") ? pictureLimit : callLimit
+    if path == "/api/images/run" || path.hasSuffix("/file?variant=full") { return pictureLimit }
+    if path == "/api/personal/prompt" { return agentLimit }
+    return path.hasPrefix("/api/personal/jobs") ? lookLimit : callLimit
   }
 
   private static var cancelled: RemoteError {
@@ -148,8 +154,8 @@ actor ControlChannel: LinkHolder {
     let message: JSON =
       switch reader.topic {
       case .host: ["kind": "chat", "id": number, "scope": "host"]
-      case .conversation(let conversation):
-        drawsUi
+      case .conversation(let conversation, let views):
+        views && drawsUi
           ? ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation), "ui": 1]
           : ["kind": "chat", "id": number, "scope": "conversation", "conversationId": .string(conversation)]
       case .live: ["kind": "watch", "id": number, "topic": "live"]
@@ -160,13 +166,13 @@ actor ControlChannel: LinkHolder {
   }
 
   /// A host answers a ping without views until it knows that it builds them. Once a later ping says so, every
-  /// conversation asks again and starts from a new sync.
+  /// conversation that can have views asks again and starts from a new sync.
   private func readViewsAgain() async {
     let draws = await source.drawsUi()
     guard draws != drawsUi, link != nil else { return }
     drawsUi = draws
     for (key, reader) in readers.sorted(by: { $0.key < $1.key }) {
-      guard case .conversation = reader.topic, let id = reader.remoteId else { continue }
+      guard case .conversation(_, views: true) = reader.topic, let id = reader.remoteId else { continue }
       readerOf[id] = nil
       post(["kind": "unsubscribe", "id": .number(Double(id))])
       open(key)

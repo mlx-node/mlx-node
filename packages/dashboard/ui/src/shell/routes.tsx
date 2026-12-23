@@ -10,6 +10,7 @@ import {
   MessagesSquare,
   ScanSearch,
   Settings as SettingsIcon,
+  Sparkles,
   TrendingUp,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
@@ -23,6 +24,7 @@ import Metrics from '../pages/metrics';
 import Models from '../pages/models';
 import Overview from '../pages/overview';
 import PasswordBook from '../pages/password-book';
+import Personal from '../pages/personal';
 import Providers from '../pages/providers';
 import SessionDetail from '../pages/session-detail';
 import Sessions from '../pages/sessions';
@@ -35,6 +37,10 @@ export interface AppRoute {
   id:
     | 'overview'
     | 'chat'
+    | 'personal'
+    | 'personal-routines'
+    | 'personal-memory'
+    | 'personal-activity'
     | 'images'
     | 'system-one'
     | 'sessions'
@@ -55,6 +61,8 @@ export interface AppRoute {
   /** Parent route id for detail pages; drives the breadcrumb and the active nav item. */
   parent?: AppRoute['id'];
   element: ComponentType;
+  /** Routes with the same frame are one page: it stays mounted between them. */
+  frame?: string;
   end?: boolean;
 }
 
@@ -62,6 +70,39 @@ export interface AppRoute {
 export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'overview', path: '/', label: 'Overview', icon: LayoutDashboard, section: 'top', element: Overview, end: true },
   { id: 'chat', path: '/chat', label: 'Chat', icon: MessageCircle, section: 'top', element: Chat },
+  {
+    id: 'personal',
+    path: '/personal',
+    label: 'Personal',
+    icon: Sparkles,
+    section: 'top',
+    element: Personal,
+    frame: 'personal',
+  },
+  {
+    id: 'personal-routines',
+    path: '/personal/routines',
+    label: 'Routines',
+    parent: 'personal',
+    element: Personal,
+    frame: 'personal',
+  },
+  {
+    id: 'personal-memory',
+    path: '/personal/memory',
+    label: 'Memory',
+    parent: 'personal',
+    element: Personal,
+    frame: 'personal',
+  },
+  {
+    id: 'personal-activity',
+    path: '/personal/activity',
+    label: 'Activity',
+    parent: 'personal',
+    element: Personal,
+    frame: 'personal',
+  },
   { id: 'images', path: '/images', label: 'Images', icon: Image, section: 'top', element: Images },
   { id: 'system-one', path: '/system-one', label: 'System One', icon: ScanSearch, section: 'top', element: SystemOne },
   { id: 'sessions', path: '/sessions', label: 'Sessions', icon: MessagesSquare, section: 'observe', element: Sessions },
@@ -89,8 +130,13 @@ export const NAV_SECTIONS: ReadonlyArray<{ id: NavSection; label: string | null 
   { id: 'manage', label: 'Manage' },
 ];
 
-/** The sidebar items in table order; item n answers ⌘n. */
 export const NAV_ROUTES: readonly AppRoute[] = APP_ROUTES.filter((route) => route.icon !== undefined);
+const OLD_NAV_ROUTES = NAV_ROUTES.filter((route) => route.id !== 'personal');
+
+/** The sidebar items in table order; item n answers ⌘n. Personal stays away when the runtime has none. */
+export function navRoutes(hasPersonal = true): readonly AppRoute[] {
+  return hasPersonal ? NAV_ROUTES : OLD_NAV_ROUTES;
+}
 
 function segments(path: string): string[] {
   return path.split('/').filter((part) => part.length > 0);
@@ -106,6 +152,11 @@ function matches(route: AppRoute, pathname: string): boolean {
 /** The route whose path matches `pathname` exactly (a `:param` matches one segment), or undefined. */
 export function routeForPath(pathname: string): AppRoute | undefined {
   return APP_ROUTES.find((route) => matches(route, pathname));
+}
+
+/** What the page at `pathname` stays mounted for: its frame, else the address itself. */
+export function frameOf(pathname: string): string {
+  return routeForPath(pathname)?.frame ?? pathname;
 }
 
 export function routeById(id: AppRoute['id']): AppRoute | undefined {

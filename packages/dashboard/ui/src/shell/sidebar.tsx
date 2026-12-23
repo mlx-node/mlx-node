@@ -9,8 +9,9 @@ import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { CHAT, fill } from '../lib/chat-strings';
 import { IMAGES } from '../lib/images/strings';
+import { PERSONAL } from '../lib/personal/personal-strings';
 import { chatEntryPath, useChatHost } from '../pages/chat/use-chat-host';
-import { type AppRoute, NAV_ROUTES, NAV_SECTIONS } from './routes';
+import { type AppRoute, NAV_SECTIONS, navRoutes } from './routes';
 import styles from './sidebar.module.css';
 import { StatusFooter } from './status-footer';
 import { UpdateNotice } from './update-notice';
@@ -38,6 +39,26 @@ function badgeFor(route: AppRoute, status: ShellStatus): Badge | null {
     if (running > 0) {
       const label = fill(CHAT.badgeRunning, { n: running });
       return { node: <LiveDot tone="success" pulse size={6} label={label} />, text: label, tone: 'success' };
+    }
+  }
+  if (route.id === 'personal' && status.personal !== undefined && status.personal !== null) {
+    const { needs, unread } = status.personal;
+    if (needs > 0) {
+      const label = needs === 1 ? PERSONAL.badge.needOne : fill(PERSONAL.badge.needs, { n: needs });
+      return {
+        node: (
+          <span className={styles.count} data-needs="">
+            <span aria-hidden="true">{needs}</span>
+            <span className={styles.srOnly}>{label}</span>
+          </span>
+        ),
+        text: label,
+        tone: 'accent',
+      };
+    }
+    if (unread > 0) {
+      const label = unread === 1 ? PERSONAL.badge.unreadOne : fill(PERSONAL.badge.unread, { n: unread });
+      return { node: <LiveDot tone="accent" size={6} label={label} />, text: label, tone: 'accent' };
     }
   }
   if (route.id === 'images' && status.image !== undefined && status.image !== null) {
@@ -119,6 +140,7 @@ function NavItem({
 /** Nav items in three sections, then the live status footer. */
 export function Sidebar({ status, rail }: SidebarProps): ReactElement {
   const chatTo = chatEntryPath(useChatHost(), useLocation().pathname);
+  const shownRoutes = navRoutes(status.personal?.isMissing !== true);
   // Labels fade only after a mode switch, never on the first paint.
   const [shownRail, setShownRail] = useState(rail);
   const [switched, setSwitched] = useState(false);
@@ -138,7 +160,7 @@ export function Sidebar({ status, rail }: SidebarProps): ReactElement {
         <nav aria-label="Sections" className={styles.nav}>
           <LayoutGroup id="sidebar">
             {NAV_SECTIONS.map((section) => {
-              const routes = NAV_ROUTES.filter((route) => route.section === section.id);
+              const routes = shownRoutes.filter((route) => route.section === section.id);
               if (routes.length === 0) return null;
               return (
                 <div key={section.id} className={styles.section}>

@@ -582,6 +582,11 @@ export class Conversation {
     this.base.measured = true;
   }
 
+  /** Why the stored transcript could not be read whole; null when it could, and with no base. */
+  transcriptError(): string | null {
+    return this.base?.transcriptError ?? null;
+  }
+
   /** The turn metrics of the current base; none with no base. */
   turnMetrics(): readonly TurnMetric[] {
     return this.base?.turns ?? [];

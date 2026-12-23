@@ -19,6 +19,8 @@ export interface PanelProps {
   /** Accessible name when there is no title. */
   ariaLabel?: string;
   busy?: boolean;
+  /** 'visible': a list that opens in it can stand over its edge. Default 'clip'. */
+  overflow?: 'clip' | 'visible';
   /** The title wraps onto more lines instead of ending in an ellipsis. */
   wrap?: boolean;
   children: ReactNode;
@@ -28,7 +30,7 @@ export interface PanelProps {
 /** True inside a Panel: a component that would draw its own card draws none, so a card never holds a card. */
 export const InPanel = createContext(false);
 
-/** The card surface: border, surface radius, no shadow, clipped. Labelled by its title. */
+/** The card surface: border, surface radius, no shadow, clipped by default. Labelled by its title. */
 export function Panel(props: PanelProps): ReactElement {
   const titleId = useId();
   const hasTitle = props.title !== undefined && props.title.length > 0;
@@ -38,6 +40,7 @@ export function Panel(props: PanelProps): ReactElement {
     <section
       className={cn(styles.root, props.className)}
       data-padding={props.padding ?? 'default'}
+      data-overflow={props.overflow === 'visible' ? 'visible' : undefined}
       aria-labelledby={hasTitle ? titleId : undefined}
       aria-label={hasTitle ? undefined : props.ariaLabel}
       aria-busy={props.busy === true ? true : undefined}

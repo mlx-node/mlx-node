@@ -36,7 +36,7 @@ const goodInfo = {
 
 function input(over: Partial<GuardInput> = {}): GuardInput {
   return {
-    mode: 'chat',
+    profile: 'chat',
     reply: { sessionId: 's', currentModelId: 'm', cwd: '/w', efforts: null, effort: null },
     info: goodInfo,
     mcpReady: true,
@@ -145,11 +145,11 @@ describe('checkSession', () => {
 
   it('Work expects any agent but mlx-chat and does not compare tools, skills or MCP servers', () => {
     const work = { ...goodInfo, agentName: 'grok-build-plan', toolDefinitionsCount: 20, usageCategories: [] };
-    expect(checkSession(input({ mode: 'work', info: work, mcpReady: false }))).toMatchObject({
+    expect(checkSession(input({ profile: 'work', info: work, mcpReady: false }))).toMatchObject({
       ok: true,
       toolCount: 20,
     });
-    expect(checkSession(input({ mode: 'work', info: goodInfo }))).toMatchObject({ ok: false, row: 1 });
+    expect(checkSession(input({ profile: 'work', info: goodInfo }))).toMatchObject({ ok: false, row: 1 });
   });
 });
 

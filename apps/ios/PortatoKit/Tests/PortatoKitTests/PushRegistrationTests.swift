@@ -69,6 +69,8 @@ private final class FakeService: PushService {
   var isAway = false
   var isTooOld = false
   var hasNoKeychain = false
+  /// Its Portato has Personal.
+  var tells = false
   var registration: JSON?
   var puts: [JSON] = []
   var ends = 0
@@ -78,6 +80,7 @@ private final class FakeService: PushService {
   var ping: HostPing {
     var json: [String: JSON] = ["ok": true, "hostId": .string(id), "name": "Mac", "scope": "control"]
     if !isTooOld { json["push"] = .bool(registration != nil) }
+    if tells { json["tells"] = true }
     guard let ping = HostPing(.object(json)) else { preconditionFailure("not a ping") }
     return ping
   }
@@ -172,6 +175,67 @@ private final class FakeService: PushService {
     await world["a"].refresh()
     await world.rest()
     #expect(world["a"].puts.count == 1 && world.service.asked == 2)
+  }
+
+  /// A computer from before Personal refuses a registration with a field that it does not know.
+  @Test func messagesOfPersonalOnlyForAComputerThatHasThem() async {
+    let world = World("a", "b")
+    world["b"].tells = true
+    await world.turnOn()
+    #expect(world["a"].registration?.object?.keys.contains("tells") == false && world["b"].registration?.tells == "words")
+    #expect(world.push.knowsTells("a") == false && world.push.knowsTells("b") == true && world.push.tells == .words)
+    #expect(world["a"].puts.count == 1)
+    world.push.tells = .fixed
+    await world.rest()
+    #expect(world["a"].puts.count == 1 && world["b"].registration?.tells == "fixed")
+    world.push.tells = .off
+    await world.rest()
+    // Without the field the computer would take this app for one from before Personal.
+    #expect(world["b"].registration?.tells == "off" && world["a"].puts.count == 1)
+    #expect(world["a"].registration?.object?.keys.contains("tells") == false)
+    // It was updated: the next ping brings the rest.
+    world["a"].tells = true
+    await world["a"].refresh()
+    await world.rest()
+    #expect(world["a"].registration?.tells == "off" && world["a"].puts.count == 2)
+    world.push.tells = .words
+    await world.rest()
+    #expect(world["a"].registration?.tells == "words" && world["a"].puts.count == 3)
+    #expect(world.service.made.count == 2)
+  }
+
+  @Test func messagesOfPersonalAlone() async {
+    let world = World("a", "b")
+    world["b"].tells = true
+    await world.push.begin()
+    for computer in world.computers.values { await computer.refresh() }
+    world.push.tells = .words
+    await world.rest()
+    #expect(world.system.asked == 1 && !world.push.needsPerson && !world.push.finished)
+    // The other one has nothing to send, so it gets no address.
+    #expect(world["a"].puts.isEmpty && world["b"].registration?.tells == "words")
+    #expect(world["b"].registration?.needsPerson.bool == false)
+    world.push.tells = .off
+    await world.rest()
+    #expect(world["b"].registration == nil && world.service.ended.count == 1 && world.keys.all().isEmpty)
+  }
+
+  /// The switches that an app from before Personal saved.
+  @Test func anUpdateKeepsTheSwitches() async throws {
+    let world = World("a")
+    await world.turnOn()
+    let saved = try JSON(data: #require(world.defaults.data(forKey: "push")))
+    var switches = try #require(saved.switches.object)
+    #expect(switches.removeValue(forKey: "tellWords") == nil)
+    world.restart()
+    await world.push.begin()
+    await world["a"].refresh()
+    await world.rest()
+    #expect(world.push.needsPerson && world.push.finished && world.push.tells == .words)
+    #expect(world.service.made.count == 1 && world["a"].puts.count == 1)
+    world.push.tells = .off
+    world.restart()
+    #expect(world.push.tells == .off && world.push.needsPerson)
   }
 
   @Test func aNoOfIOSRegistersNothing() async {

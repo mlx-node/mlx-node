@@ -59,7 +59,7 @@ import {
   TAB_CLOSED_REASON,
   TAB_REPLACED_REASON,
 } from '../src/chat/browser/result-text.js';
-import type { ChatMode } from '../src/chat/types.js';
+import type { ListedMode } from '../src/chat/types.js';
 
 function facts(over: Partial<PageFacts> = {}): PageFacts {
   return {
@@ -147,7 +147,7 @@ interface Setup {
   closedTabs: string[];
   ledger: Set<string>;
   sessions: Map<string, string>;
-  issue(mode: ChatMode, conv?: string): string;
+  issue(mode: ListedMode, conv?: string): string;
   /** Mints a grant for `call` under `id` (else a new tool call id) and returns that id; a click or type names tab 1. */
   allow(call: BrowserCall, owner?: string, origin?: string | null, key?: string, id?: string): string;
   /**
@@ -164,7 +164,7 @@ afterEach(async () => {
   for (const service of services.splice(0)) await service.close();
 });
 
-async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
+async function setup(mode: ListedMode = 'chat'): Promise<Setup> {
   const control = new FakeControl();
   const dir = join(mkdtempSync(join(tmpdir(), 'mlxbb-')), 'browser');
   const service = new BrowserService({ dir, control });
@@ -188,7 +188,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
   });
   await service.fresh();
   const endpoint = service.endpoint;
-  const issue = (m: ChatMode, conv = 'c1'): string => {
+  const issue = (m: ListedMode, conv = 'c1'): string => {
     const key = service.issueKey(m)!;
     sessions.set(key, conv);
     return key;

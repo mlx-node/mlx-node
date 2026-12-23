@@ -24,6 +24,21 @@
   grid-template-columns: var(--chat-list-width) minmax(0, 1fr) var(--chat-rail-width);
 }
 
+/* No bar and no list: the page's own bar stands above, sticky and as high as this one. */
+.grid[data-bare] {
+  min-height: calc(100vh - var(--shell-titlebar-height) - var(--chat-bar-height));
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.grid[data-bare][data-rail] {
+  grid-template-columns: minmax(0, 1fr) 0px;
+}
+
+.grid[data-bare][data-rail='open'] {
+  grid-template-columns: minmax(0, 1fr) var(--chat-rail-width);
+}
+
 /* An agent's view in the rail's column: the column widens to hold it. */
 .grid[data-rail-view] {
   --chat-rail-width: var(--chat-view-width);

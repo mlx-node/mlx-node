@@ -15,7 +15,7 @@ import { ChatMarkdownParser } from '../ui/src/lib/chat-markdown-parser.js';
 import { answerMarkdown, conversationMarkdown } from '../ui/src/lib/chat-turns.js';
 import { createUiEcho, ECHO_LIFE_MS, pressRoute, type UiEcho } from '../ui/src/lib/ui-echo.js';
 import { stripUiSource } from '../ui/src/lib/ui-source.js';
-import { applyUiOps, type UiEntries, type UiFenceState, uiFromSnapshot } from '../ui/src/lib/ui-store.js';
+import { applyUiOps, type UiEntries, type UiFenceState, uiFromSnapshot, viewsSince } from '../ui/src/lib/ui-store.js';
 
 const FIXTURES = join(import.meta.dirname, '../../../crates/mlx-genui/fixtures');
 const NAMES = ['tokyo', 'genui', 'broken', 'budget', 'widgets', 'parts', 'edits'] as const;
@@ -159,6 +159,29 @@ function code(language: string, text: string): { type: string; language: string;
   return { type: 'code_block', language, code: text };
 }
 
+describe('viewsSince', () => {
+  const views = (entry: number, ...statuses: UiFenceStatus[]): UiEntry => ({
+    e: entry,
+    fences: statuses.map((status, f) => ({ f, meta: { ...META, status }, nodes: [] })),
+  });
+
+  it('changes when a view comes or gets whole, not when a control of it moves', () => {
+    const streaming = uiFromSnapshot([views(1, 'settled'), views(3, 'settled', 'streaming')]);
+    const whole = uiFromSnapshot([views(1, 'settled'), views(3, 'settled', 'settled')]);
+    expect(viewsSince(streaming, 2)).not.toBe(viewsSince(whole, 2));
+    expect(viewsSince(whole, 2)).not.toBe(viewsSince(uiFromSnapshot([views(3, 'settled', 'settled', 'waiting')]), 2));
+    const moved = applyUiOps(whole, [{ op: 'live', e: 3, f: 0, live: { values: { nights: 4 }, sent: [] } }]);
+    expect(viewsSince(moved, 2)).toBe(viewsSince(whole, 2));
+  });
+
+  it('reads the newest answer alone', () => {
+    const before = uiFromSnapshot([views(1, 'failed')]);
+    const after = uiFromSnapshot([views(1, 'settled')]);
+    expect(viewsSince(before, 2)).toBe('');
+    expect(viewsSince(after, 2)).toBe('');
+  });
+});
+
 describe('alignFences', () => {
   it('maps root code blocks to fences in order, by kind and head', () => {
     const fences = [fence(0, 'inline', '<Card title="Trip">\n  <Columns>\n'), fence(1, 'pass', '{intent: "x"}')];
@@ -289,6 +312,11 @@ describe('answerMarkdown', () => {
   it('copies an answer without the source of its views', () => {
     const text = 'Here is the trip.\n\n```ui\n<Stat label="Days" value={5}/>\n```\n\nHave a good one.';
     expect(answerMarkdown([{ kind: 'assistant', ts: 1, text }])).toBe('Here is the trip.\n\nHave a good one.');
+  });
+
+  it('copies the source where it stands as code', () => {
+    const text = 'Here is the trip.\n\n```ui\n<Stat label="Days" value={5}/>\n```\n\nHave a good one.';
+    expect(answerMarkdown([{ kind: 'assistant', ts: 1, text }], { views: false })).toBe(text);
   });
 });
 

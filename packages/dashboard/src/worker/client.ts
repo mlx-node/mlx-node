@@ -208,6 +208,7 @@ export function startDbWorker(opts: DbWorkerOptions): DbWorkerClient {
         prefixCacheRoot: opts.prefixCacheRoot,
         agentHome: opts.agentHome,
         chatAgentHome: opts.chatAgentHome,
+        personalAgentHome: opts.personalAgentHome,
         chatIndexPath: opts.chatIndexPath,
         scratchFolders: opts.scratchFolders,
         exportDir: opts.exportDir,

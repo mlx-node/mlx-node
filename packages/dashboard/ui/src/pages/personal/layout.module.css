@@ -1,0 +1,71 @@
+.bar {
+  container: personal-bar / inline-size;
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  display: flex;
+  height: var(--chat-bar-height);
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+  gap: var(--space-2);
+}
+
+.bar .tabList {
+  padding: 2px;
+}
+
+.bar .tab {
+  min-width: 0;
+}
+
+/* The row scrolls when it is narrow, which would cut a ring around a tab. */
+.bar .tab:focus-visible {
+  --focus-outline-offset: 0px;
+}
+
+.actions {
+  display: flex;
+  min-width: 0;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+@container personal-bar (max-width: 32rem) {
+  .bar .tab {
+    padding: 0 var(--space-2);
+  }
+}
+
+/* The panel is a page of its own: it takes no text style and no gap from the tab part. */
+.panel.panel {
+  margin-top: 0;
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+/* It ends at the edges of the window, which would cut a ring around it. */
+.panel.panel:focus-visible {
+  --focus-outline-offset: -3px;
+}
+
+.instead {
+  display: grid;
+  min-height: calc(100vh - var(--shell-titlebar-height));
+  box-sizing: border-box;
+  align-content: safe center;
+  padding: var(--space-6) var(--space-4);
+}
+
+.loading {
+  display: grid;
+  width: 100%;
+  max-width: 600px;
+  margin-inline: auto;
+  gap: var(--space-4);
+}

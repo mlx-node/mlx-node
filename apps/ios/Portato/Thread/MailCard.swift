@@ -14,7 +14,7 @@ struct MailAsk: Equatable {
   var from: String?
 
   init?(_ tool: ToolCall) {
-    let (name, input) = ToolLabel.unwrap(tool)
+    let (name, input) = tool.inner
     guard name == "mlx_gmail__gmail_draft", !tool.isRunning, !tool.isFailed, tool.blocked == nil,
       let to = input.to.string, let subject = input.subject.string, let body = input.body.string
     else { return nil }

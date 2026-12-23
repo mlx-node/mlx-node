@@ -5,7 +5,7 @@
  * asks before web search: an email is untrusted text, and a call could carry mail text to a provider. Work allows
  * `mlx_gmail` reads and drafts ({@link gmailCall}), `mlx_logins` calls ({@link workLoginsAnswer}) and valid `mlx_web`
  * calls ({@link decideWorkWebPermission}) with no card. `mlx_browser` calls are decided by
- * {@link decideBrowserPermission} in both modes.
+ * {@link decideBrowserPermission} in both modes. Personal never opens a card ({@link decidePersonalPermission}).
  * Options are always chosen by exact `optionId`, never by kind: the agent offers `enable-always-approve` with kind
  * `allow_once`.
  */
@@ -184,7 +184,7 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
-/** The tools a direct call may name: the two web, three Gmail, two sign-in and nine browser tools. */
+/** The tools a direct call of Chat and Work may name: the two web, three Gmail, two sign-in and nine browser tools. */
 const DIRECT_TOOL_KEYS: readonly string[] = [
   ...WEB_TOOL_KEYS,
   ...GMAIL_TOOL_KEYS,
@@ -195,9 +195,12 @@ const DIRECT_TOOL_KEYS: readonly string[] = [
 /**
  * Call shape A (through `use_tool`) or B (a direct `mlx_web__…`, `mlx_gmail__…`, `mlx_logins__…` or `mlx_browser__…`
  * call) with what its tool receives, or null for anything else: a shell or edit request, any non-MCP tool, the
- * `tool_input_file` / `file` forms, any extra key.
+ * `tool_input_file` / `file` forms, any extra key. `directKeys`: the tools a direct call may name.
  */
-export function webCallShape(req: PermissionRequest): WebCallShape | null {
+export function webCallShape(
+  req: PermissionRequest,
+  directKeys: readonly string[] = DIRECT_TOOL_KEYS,
+): WebCallShape | null {
   const raw = req.rawInput;
   if (req.tool === null || !isPlainObject(raw) || !hasExactKeys(raw, CALL_KEYS)) return null;
   if (typeof raw.tool_name !== 'string') return null;
@@ -211,7 +214,7 @@ export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const direct = req.tool.name;
   if (
     direct !== null &&
-    DIRECT_TOOL_KEYS.includes(direct) &&
+    directKeys.includes(direct) &&
     req.tool.namespace === 'mcp' &&
     raw.variant === 'MCPTool' &&
     raw.tool_name === direct
@@ -668,6 +671,108 @@ export function decideChatPermission(req: PermissionRequest, ctx: ChatPermission
   return { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID), row: 7 };
 }
 
+/** Tool calls per turn of the thread, refused ones with them; the next request ends the turn as `tool-loop`. */
+export const PERSONAL_CALLS_PER_TURN_MAX = 24;
+/** Calls that reach no tool of the session, per turn: this one ends it. */
+export const PERSONAL_REFUSALS_PER_TURN_MAX = 3;
+
+export interface PersonalPermissionContext {
+  /** The request names a session of this host whose guard passed, and a turn of it runs. */
+  sessionGuarded: boolean;
+  /** Every full tool name the session may call. */
+  tools: readonly string[];
+  /** Requests of this turn so far, whatever came of them. */
+  calls: number;
+  /** Null: the limit is the run's `maxTurns`. */
+  callsMax: number | null;
+  /** Calls of this turn that reached no tool of the session. */
+  refusals: number;
+  /** The check of a web call: a sentence for the model refuses it. Null: no check. */
+  refuseWeb: ((tool: 'web_search' | 'web_fetch', value: string) => string | null) | null;
+}
+
+export type PersonalPermissionDecision =
+  | { kind: 'approve'; answer: PermissionAnswer }
+  /** Refused with a note: the turn goes on. `wrong`: the call reached no tool of the session. */
+  | { kind: 'note'; note: string; wrong: boolean }
+  /** Answered `cancelled`, then `session/cancel`. */
+  | { kind: 'cancel'; answer: PermissionAnswer; cause: 'tool-refused' | 'tool-loop' };
+
+/** What the model reads after a call that reached no tool: the real names, and nothing of the call. */
+export function personalToolsNote(tools: readonly string[]): string {
+  return [
+    // The agent's own line before it says that the user refused.
+    'The app did not run this call. The user did not refuse it.',
+    'Call use_tool with "tool_name" and "tool_input", and give "tool_input" as one JSON object.',
+    `These are all the tool names: ${tools.join(', ')}.`,
+    // A run gives its value with a tool that is not one of the app.
+    ...(tools.includes('mlx_personal__job_data')
+      ? ['StructuredOutput is none of them: call it directly, as a tool of its own.']
+      : []),
+  ].join(' ');
+}
+
+/** What `refuseWeb` checks: the words or the address; every argument when that is no text. */
+function webValue(tool: 'web_search' | 'web_fetch', input: Record<string, unknown>): string {
+  const value = tool === 'web_fetch' ? input.url : input.query;
+  return typeof value === 'string' ? value : JSON.stringify(input);
+}
+
+/**
+ * Whether a call carries arguments: an object, a text that is one, or nothing. The agent gives the tool of any
+ * other text no arguments, and the tool would then answer to a call the model did not make.
+ */
+function hasReadableInput(req: PermissionRequest): boolean {
+  const input = isPlainObject(req.rawInput) ? req.rawInput.tool_input : undefined;
+  if (input === undefined || input === null || isPlainObject(input)) return true;
+  if (typeof input !== 'string') return false;
+  if (input.trim() === '') return true;
+  try {
+    return isPlainObject(JSON.parse(input));
+  } catch {
+    return false;
+  }
+}
+
+/** The ladder of Personal, for the thread and for a run: no card, and a wrong call costs a step, not the answer. */
+export function decidePersonalPermission(
+  req: PermissionRequest,
+  ctx: PersonalPermissionContext,
+): PersonalPermissionDecision {
+  if (!ctx.sessionGuarded) return { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused' };
+  const ids = req.options.map((o) => o.optionId);
+  const canReject = ids.includes(REJECT_ONCE_OPTION_ID);
+  if (ctx.callsMax !== null && ctx.calls >= ctx.callsMax) {
+    return { kind: 'cancel', answer: CANCELLED, cause: 'tool-loop' };
+  }
+  const wrong = (): PersonalPermissionDecision =>
+    canReject && ctx.refusals < PERSONAL_REFUSALS_PER_TURN_MAX - 1
+      ? { kind: 'note', note: personalToolsNote(ctx.tools), wrong: true }
+      : { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused' };
+  // Personal has no helpers: a request of one is no call of its session.
+  if (req.requester !== null) return wrong();
+  if (ids.includes(ENABLE_ALWAYS_APPROVE_OPTION_ID) || !ids.includes(ALLOW_ONCE_OPTION_ID)) return wrong();
+  const call = webCallShape(req, ctx.tools);
+  if (call === null || !ctx.tools.includes(call.toolName)) return wrong();
+  if (!hasReadableInput(req)) return wrong();
+  const web =
+    call.toolName === 'mlx_web__web_search'
+      ? 'web_search'
+      : call.toolName === 'mlx_web__web_fetch'
+        ? 'web_fetch'
+        : null;
+  if (web !== null && call.input.kind === 'unreadable') return wrong();
+  if (web !== null && call.input.kind === 'object' && ctx.refuseWeb !== null) {
+    const reason = ctx.refuseWeb(web, webValue(web, call.input.value));
+    if (reason !== null) {
+      return canReject
+        ? { kind: 'note', note: reason, wrong: false }
+        : { kind: 'cancel', answer: CANCELLED, cause: 'tool-refused' };
+    }
+  }
+  return { kind: 'approve', answer: selected(ALLOW_ONCE_OPTION_ID) };
+}
+
 /** An argument as the card shows it: a text as it is, any other value as its JSON text. */
 function argText(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -1031,6 +1136,11 @@ export function noteAnswer(optionId: string, note: string): Record<string, unkno
   return { outcome: { outcome: 'selected', optionId }, _meta: { followup_message: note } };
 }
 
+/** The agent's category of a turn that `agentProfile.maxTurns` ended. */
+export const MAX_TURNS_CATEGORY = 'max_turns_reached';
+/** The agent's category of an `end_turn` that stopped a model which made one call again and again. */
+const SAME_CALL_CATEGORY = 'action_stationarity';
+
 export interface TurnEnd {
   mode: ChatMode;
   /** The `session/prompt` result, when it answered. */
@@ -1058,12 +1168,17 @@ export function turnOutcome(end: TurnEnd): TurnOutcome {
     if (end.result?.cancellationCategory === 'HookDenied' && end.recorded === null) return 'hook-stopped';
     if (end.result?.cancellationCategory === 'PermissionRejected') {
       if (end.recorded !== null && end.recorded !== 'cancelled' && end.recorded !== 'app-closed') return end.recorded;
-      return end.mode === 'chat' ? 'tool-refused' : 'denied';
+      return end.mode === 'work' ? 'denied' : 'tool-refused';
+    }
+    // The run's profile has a limit of model steps.
+    if (end.mode === 'personal' && end.result?.cancellationCategory === MAX_TURNS_CATEGORY && end.recorded === null) {
+      return 'tool-loop';
     }
     return end.recorded === null ? 'interrupted' : causeOutcome(end.recorded);
   }
   if (stop === 'max_tokens') return 'output-limit';
   if (stop === 'refusal') return 'refused';
   if (stop === 'max_turn_requests') return 'tool-loop';
+  if (end.mode === 'personal' && end.result?.cancellationCategory === SAME_CALL_CATEGORY) return 'tool-loop';
   return 'completed';
 }

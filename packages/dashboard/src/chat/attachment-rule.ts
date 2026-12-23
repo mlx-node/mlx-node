@@ -71,6 +71,8 @@ export const FOLDER_NOTE_MARKER = 'Portato folder note 1';
 export const FILE_NOTE_MARKER = 'Portato file note 1';
 /** The first line of the note a prompt carries after a model switch; a text file that starts with it is refused. */
 export const MODEL_NOTE_MARKER = 'Portato model note 1';
+/** The first line of the block a message to Personal carries last; a text file that starts with it is refused. */
+export const NOW_NOTE_MARKER = 'Portato now note 1';
 /** The first line of the note a prompt carries for a view event; a text file that starts with it is refused. */
 export const UI_NOTE_MARKER = 'Portato ui event 1';
 /** Characters of an attached folder's or file's path at most. */
@@ -755,6 +757,21 @@ export function isModelNoteText(text: string): boolean {
 export function isUiNoteText(text: string): boolean {
   const end = text.indexOf('\n');
   return lineAt([end === -1 ? text : text.slice(0, end)], 0) === UI_NOTE_MARKER;
+}
+
+/** Whether the first line of `text` is the first line of the now block. */
+export function isNowNoteText(text: string): boolean {
+  const end = text.indexOf('\n');
+  return lineAt([end === -1 ? text : text.slice(0, end)], 0) === NOW_NOTE_MARKER;
+}
+
+/** What a reader does not see: control characters, marks of the writing direction, a byte order mark. */
+const UNSEEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** Whether a file would read as the now block to a model: also with unseen characters or space before its line. */
+export function looksLikeNowNote(text: string): boolean {
+  const start = text.replace(UNSEEN, '').trimStart().slice(0, 200).normalize('NFKC').replace(/\s+/g, ' ');
+  return start.toLowerCase().startsWith(NOW_NOTE_MARKER.toLowerCase());
 }
 
 /** A folder note's name and path, read from its first three lines only; null when it is not one the app writes. */

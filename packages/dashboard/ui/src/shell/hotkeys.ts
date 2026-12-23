@@ -51,10 +51,10 @@ export function useHotkeys(hotkeys: readonly Hotkey[]): void {
   }, []);
 }
 
-let pageSearch: RefObject<HTMLElement | null> | null = null;
+let pageSearch: RefObject<Pick<HTMLElement, 'focus'> | null> | null = null;
 
 /** A page names its search field; `/` focuses it while that page is mounted. */
-export function usePageSearch(ref: RefObject<HTMLElement | null>): void {
+export function usePageSearch(ref: RefObject<Pick<HTMLElement, 'focus'> | null>): void {
   useEffect(() => {
     pageSearch = ref;
     return () => {

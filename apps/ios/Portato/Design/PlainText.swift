@@ -19,6 +19,33 @@ nonisolated enum PlainText {
     return out
   }
 
+  /// Words of the person and of Personal: sentences, not a command or an address. Emoji and special spaces stay. What
+  /// the computer takes out of such text (`cleanText` in `packages/dashboard/src/chat/web/normalize.ts`) goes here too,
+  /// for example the marks that turn the direction around. Anything else that nobody can see is a code.
+  static func words(_ text: String) -> String {
+    guard text.unicodeScalars.contains(where: isHidden) else { return text }
+    var out = "", isFlag = false
+    for scalar in text.unicodeScalars {
+      switch scalar.value {
+      case 0..<0x09, 0x0B..<0x20, 0x7F..<0xA0, 0x061C, 0x200B, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFEFF:
+        continue
+      case 0xA0, 0xAD, 0x2000...0x200A, 0x200C, 0x200D, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFE0E, 0xFE0F:
+        out.unicodeScalars.append(scalar)
+      // The flags of England, Scotland and Wales are a black flag and letters of this kind.
+      case 0xE0020...0xE007F where isFlag: out.unicodeScalars.append(scalar)
+      default:
+        out += visible(String(scalar))
+        isFlag = scalar.value == 0x1F3F4
+      }
+    }
+    return out
+  }
+
+  /// ``words(_:)`` as one line.
+  static func wordsLine(_ text: String) -> String {
+    words(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+  }
+
   /// One line, for a title or a label.
   static func oneLine(_ text: String) -> String {
     visible(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))

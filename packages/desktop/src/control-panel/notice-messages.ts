@@ -16,7 +16,7 @@ export interface NoticeMessage {
 const TITLE_MAX = 120;
 const BODY_MAX = 200;
 const VIEWERS_MAX = 32;
-/** A conversation id, `images` or `download:<job id>`. */
+/** A conversation id, `images`, `download:<job id>`, `personal` or `tell:<message id>`. */
 const SUBJECT_MAX = 200;
 const ID_LENGTH = 36;
 
@@ -35,6 +35,7 @@ const KINDS: ReadonlySet<unknown> = new Set<NoticeKind>([
   'failed',
   'picture',
   'download',
+  'tell',
 ]);
 
 type Fields = Record<string, unknown>;
@@ -58,9 +59,13 @@ function isId(value: unknown): value is string {
   return typeof value === 'string' && value.length === ID_LENGTH;
 }
 
+const NOTICE_KEYS = ['id', 'subject', 'kind', 'needsPerson', 'mode', 'title', 'body', 'at', 'tookMs', 'fromPeer'];
+
 function readNotice(value: unknown): Notice | null {
-  const n = exact(value, ['id', 'subject', 'kind', 'needsPerson', 'mode', 'title', 'body', 'at', 'tookMs', 'fromPeer']);
-  if (n === null || !isId(n.id) || !isText(n.subject, SUBJECT_MAX) || !KINDS.has(n.kind)) return null;
+  const isTell = typeof value === 'object' && value !== null && (value as Fields).kind === 'tell';
+  const n = exact(value, isTell ? [...NOTICE_KEYS, 'fixed'] : NOTICE_KEYS);
+  if (n === null || (isTell && !isText(n.fixed, BODY_MAX))) return null;
+  if (!isId(n.id) || !isText(n.subject, SUBJECT_MAX) || !KINDS.has(n.kind)) return null;
   if (n.mode !== 'chat' && n.mode !== 'work' && n.mode !== null) return null;
   if (!isText(n.title, TITLE_MAX) || !isText(n.body, BODY_MAX) || !isTime(n.at)) return null;
   if (n.tookMs !== null && !isTime(n.tookMs)) return null;
@@ -76,6 +81,7 @@ function readNotice(value: unknown): Notice | null {
     at: n.at,
     tookMs: n.tookMs,
     fromPeer: n.fromPeer,
+    ...(isTell ? { fixed: n.fixed as string } : {}),
   };
 }
 

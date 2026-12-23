@@ -29,6 +29,8 @@ export interface DbWorkerBootstrap {
   agentHome: string;
   /** `GROK_HOME` of the Chat agent: its sessions are the Chat conversations. */
   chatAgentHome: string;
+  /** `GROK_HOME` of the agent of Personal. */
+  personalAgentHome: string;
   /** `conversations.json`, the Work index. Read only here. */
   chatIndexPath: string;
   /** `scratch-folders.json`, the folders Work without a folder made. Read only here. */

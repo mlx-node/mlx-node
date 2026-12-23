@@ -1,7 +1,8 @@
 /**
  * An inference engine on 127.0.0.1 that answers the agent's model calls from a script, in the shapes the server
  * package writes: `GET /v1/models` (the host's `listModels` entry), the select and unload calls, and one model route
- * streamed as Anthropic SSE (`message_start`, progress `ping`s, content blocks, `message_delta`, `message_stop`).
+ * streamed as Anthropic SSE (`message_start`, progress `ping`s, content blocks, `message_delta`, `message_stop`), or
+ * one JSON message for a request without a stream.
  * The first model call names the route; a model call on any other path is answered 404 and kept in `strays`.
  * Nothing loads a model.
  */
@@ -313,6 +314,13 @@ export async function startScriptedEngine(models: ScriptedModel[], reply: ModelS
         return;
       }
       request.answered = true;
+      // The app's own questions take no stream.
+      if (body.stream !== true) {
+        model.doneAt = Date.now() - t0;
+        const content = answer.blocks.filter((block) => block.type === 'text');
+        send(200, { type: 'message', role: 'assistant', content, stop_reason: answer.stopReason ?? 'end_turn' });
+        return;
+      }
       void stream(
         response,
         model,

@@ -40,7 +40,7 @@ import {
 } from './api/handlers/export.js';
 import { probeHostGpu } from './api/handlers/host.js';
 import type { RemoteControlHandler } from './api/handlers/remote.js';
-import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
+import { answerPromptPictures, PERSONAL_SESSION_ROUTE, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
 import { MAX_BUCKETS, runtimeBucketSql } from './api/sql.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
@@ -54,7 +54,7 @@ import type { BrowserControl } from './chat/browser/main-wire.js';
 import { readGoogleClient, type GoogleClient } from './chat/gmail-account/oauth.js';
 import { KeyringGmailSecretStore, type GmailSecretStore } from './chat/gmail-account/secrets.js';
 import { GmailService } from './chat/gmail-account/service.js';
-import { chatPaths, defaultChatRoot } from './chat/paths.js';
+import { chatPaths, defaultChatRoot, personalPaths } from './chat/paths.js';
 import { KeyringSecretStore, type SecretStore } from './chat/providers/secrets.js';
 import { ProvidersService } from './chat/providers/service.js';
 import type { ProviderId } from './chat/providers/types.js';
@@ -93,6 +93,9 @@ import {
   metricsTraceDir,
   systemOneHistoryPath,
 } from './paths.js';
+import { closePersonal, createPersonal, openPersonal, type PersonalTests } from './personal/app.js';
+import type { PersonalMainPort } from './personal/ports.js';
+import type { PersonalService } from './personal/service.js';
 import { createRemoteFeed } from './remote/feed.js';
 import type { ManagedHostInfo, RemoteState } from './remote/types.js';
 import type { ChatScope } from './rpc/protocol.js';
@@ -266,6 +269,8 @@ export interface ChatRuntimeOptions {
   onBusyChange?: () => void;
   /** Tests: how the Work branch tray finds and runs git. */
   gitDeps?: Partial<GitDeps>;
+  /** Tests: the clock of the conversations and of Personal, and the web of its monitors. */
+  personal?: PersonalTests;
 }
 
 export interface DashboardRuntimeOptions {
@@ -337,6 +342,8 @@ export interface DashboardRuntimeOptions {
   engineControl?: (action: EngineAction) => void;
   /** What the person should know while they look elsewhere, for MAIN's notifications (docs/notifications.md). */
   noticeControl?: (event: NoticeEvent) => void;
+  /** MAIN's side of Personal: the menu bar, the buttons of a notification, sleep and power. */
+  personal?: PersonalMainPort;
   /** The window's app update actions, for MAIN. Without it `POST /api/app/update` answers 503. */
   appUpdateControl?: (action: AppUpdateAction) => void;
   /**
@@ -609,6 +616,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     prefixCacheRoot,
     agentHome,
     chatAgentHome: paths.chatAgent,
+    personalAgentHome: personalPaths(paths).chatAgent,
     chatIndexPath: paths.conversations,
     scratchFolders: paths.scratchFolders,
     browserShotsDir: paths.browserShots,
@@ -626,6 +634,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         ...workerBoot,
       });
   const notices = new NoticeTracker({ emit: (event) => opts.noticeControl?.(event) });
+  // Made below, over what it uses; the parts before it tell it of the user's work.
+  let personal: PersonalService | null = null;
   const downloads = new DownloadManager({
     modelsDir,
     // Made below; a job cannot end before this factory returns.
@@ -754,6 +764,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     if (nextKey !== prevEngineSourceKey && (prevWasRemoteEngine || nextIsRemoteEngine)) {
       live.invalidate();
     }
+    if (nextKey !== prevEngineSourceKey) personal?.engineChanged();
     prevEngineSourceKey = nextKey;
     prevWasRemoteEngine = nextIsRemoteEngine;
   });
@@ -856,17 +867,19 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     ...(browser === undefined ? {} : { agentTabOrigin: (sessionId) => browser.pageOrigin(sessionId) }),
   });
   const readEndpoint = chatOpts.readEndpoint ?? (() => readDesktopEndpoint());
+  const readSession = async (path: string): Promise<SessionDetailResponse | null> => {
+    const response = await worker.call({ method: 'GET', path });
+    if (response.ok) return response.body as SessionDetailResponse;
+    if (response.code === 'E_NOT_FOUND' || response.code === 'E_BAD_REQUEST') return null;
+    throw new Error('session read failed');
+  };
   const chat = new ChatService({
     paths,
     readEndpoint,
     modelSize: chatOpts.modelSize,
     resolveAgent: () => resolveAgent(chatOpts.agentCommand),
-    readSession: async (id: string): Promise<SessionDetailResponse | null> => {
-      const response = await worker.call({ method: 'GET', path: `/api/sessions/${encodeURIComponent(id)}` });
-      if (response.ok) return response.body as SessionDetailResponse;
-      if (response.code === 'E_NOT_FOUND' || response.code === 'E_BAD_REQUEST') return null;
-      throw new Error('session read failed');
-    },
+    readSession: (id) => readSession(`/api/sessions/${encodeURIComponent(id)}`),
+    readPersonalSession: (id) => readSession(`/api/sessions/${encodeURIComponent(id)}/personal`),
     readTraceCalls: async (query) => {
       const search = new URLSearchParams({ model: query.model, from: String(query.from), to: String(query.to) });
       const response = await worker.call({ method: 'GET', path: `/api/metrics/context-calls?${search.toString()}` });
@@ -895,13 +908,17 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     flushMs: chatOpts.flushMs,
     stateCoalesceMs: chatOpts.stateCoalesceMs,
     appEnds: chatOpts.appEnds,
-    onBusyChange: chatOpts.onBusyChange,
+    onBusyChange: () => {
+      chatOpts.onBusyChange?.();
+      personal?.busyChanged(chat.workingModels());
+    },
     notices,
     canReachPerson: () => {
       const host = remoteFeed.current()?.host;
       return host !== undefined && host.mode !== 'off' && host.devices.some((device) => device.push === true);
     },
     gitDeps: chatOpts.gitDeps,
+    ...(chatOpts.personal?.now === undefined ? {} : { now: chatOpts.personal.now }),
     genui: opts.genui,
   });
   const stopReachWatch = remoteFeed.subscribe(() => chat.reachChanged());
@@ -912,16 +929,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     baseEnv: workBase,
     loginPath: workLoginPath,
     resolveAgent: () => resolveAgent(chatOpts.agentCommand),
-    workFolderRules: {
-      home: workHome,
-      refused: [
-        paths.root,
-        join(workHome, '.mlx-node'),
-        agentHome,
-        join(workHome, '.mlx-agent'),
-        join(workHome, 'Library', 'Keychains'),
-      ],
-    },
+    workFolderRules: chat.folderRules,
     workSettings: () => chat.getWorkSettings(),
     gitDeps: chatOpts.gitDeps,
     ...opts.userSkills,
@@ -929,7 +937,10 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const engineRefresh = new EngineRefresh({
     readEndpoint,
     remoteEngine: isRemoteEngineActive,
-    refreshed: () => chat.modelsChanged(),
+    refreshed: () => {
+      chat.modelsChanged();
+      personal?.engineChanged();
+    },
   });
   const systemone = new SystemOneService({
     modelsDir,
@@ -946,11 +957,31 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     readEndpoint,
     remoteEngine: isRemoteEngineActive,
     hostGpu,
-    onBegan: () => notices.picturesBegan(),
-    onEnded: (line) => notices.picturesEnded(line),
+    onBegan: () => {
+      notices.picturesBegan();
+      personal?.engineWanted();
+    },
+    onEnded: (line) => {
+      notices.picturesEnded(line);
+      personal?.busyChanged();
+    },
     ...(opts.imagesDir === undefined ? {} : { dir: opts.imagesDir }),
     ...(opts.moveToTrash === undefined ? {} : { moveToTrash: opts.moveToTrash }),
   });
+  personal = createPersonal({
+    chat,
+    providers,
+    images,
+    notices: notices.personal,
+    main: opts.personal ?? null,
+    dir: paths.personal,
+    homeDir: workHome,
+    readEndpoint,
+    live: localReadLive,
+    isEngineElsewhere: isRemoteEngineActive,
+    tests: chatOpts.personal,
+  });
+  if (personal !== null) openPersonal(personal);
   let engineGpu: CatalogGpuInfo | undefined;
   let engineGpuInFlight = false;
   /** The facts of the computer whose engine this app uses, asked once for each connection, again after a failure. */
@@ -1008,6 +1039,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     userSkills,
     providers,
     gmail,
+    personal: personal ?? undefined,
     systemone,
     images,
     github,
@@ -1114,7 +1146,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       await Promise.all([
         downloads.shutdown(),
         codingAgents.close(),
-        chat.close(),
+        chat.close(closePersonal(personal)),
         systemone.close(),
         images.close(),
         userSkills.dispose(),
@@ -1191,8 +1223,10 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         const check = { model: checkModel(await checkEngine(), model) };
         return { ...response, body: { ...(response.body as object), check } };
       }
-      // Only the model check reads a scan's text; a page never does.
-      if (route?.pattern === EXPORT_CHECK_TEXT_ROUTE) return failure('E_NOT_FOUND', 'No such route.');
+      // Only the model check reads a scan's text, and only the Chat service a session of Personal; a page never does.
+      if (route?.pattern === EXPORT_CHECK_TEXT_ROUTE || route?.pattern === PERSONAL_SESSION_ROUTE) {
+        return failure('E_NOT_FOUND', 'No such route.');
+      }
       if (route?.pattern === EXPORT_SAVE_ROUTE) {
         if (c.bodyError !== undefined) return failure('E_BAD_REQUEST', c.bodyError);
         const body = readExportSaveBody(c.body);

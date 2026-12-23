@@ -6,7 +6,8 @@
  * bootstrap, though, so an activation that arrives first has to be remembered
  * rather than dropped. A process launch is itself an open request: the app may
  * rest in the tray after the user closes the window, but explicitly opening it
- * must never produce an invisible process.
+ * must never produce an invisible process. Only a start by the system at login is
+ * no such request ({@link LaunchVisibility.quietLaunch}).
  */
 
 import type { HandoffTarget } from './single-instance.js';
@@ -18,6 +19,8 @@ export interface LaunchSurface {
 export interface LaunchVisibility {
   /** Record a Finder/Dock/second-instance request and surface it when possible. */
   activate(): void;
+  /** The system started the process, not the user: {@link ready} shows a window only for an activation before it. */
+  quietLaunch(): void;
   /** Install the Control Panel created by bootstrap and satisfy any pending launch. */
   ready(surface: LaunchSurface): void;
   /** Stop surfacing windows; a later activation now means "open again after quit". */
@@ -34,7 +37,8 @@ export function createLaunchVisibility(): LaunchVisibility {
   let surface: LaunchSurface | null = null;
   // Starting the process means the user opened the app. Do not infer intent from
   // the presence of a settings file: another build may already have created it.
-  let pending = true;
+  let launched = true;
+  let activated = false;
   let shuttingDown = false;
   let relaunchRequested = false;
   let handoffTarget: HandoffTarget | null = null;
@@ -48,15 +52,19 @@ export function createLaunchVisibility(): LaunchVisibility {
         return;
       }
       if (surface === null) {
-        pending = true;
+        activated = true;
         return;
       }
       surface.show();
     },
+    quietLaunch(): void {
+      launched = false;
+    },
     ready(next): void {
       surface = next;
-      if (!pending) return;
-      pending = false;
+      if (!launched && !activated) return;
+      launched = false;
+      activated = false;
       next.show();
     },
     beginShutdown(): void {

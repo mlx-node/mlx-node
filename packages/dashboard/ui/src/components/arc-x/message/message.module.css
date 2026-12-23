@@ -55,13 +55,14 @@
   max-width: none;
 }
 
+/* The actions stand left of the bubble, at its last line: under it their empty line would part it from the answer. */
 .root[data-variant='chat'][data-role='user'] {
-  justify-items: end;
+  grid-template-columns: minmax(0, 1fr) fit-content(var(--chat-bubble-max));
+  padding-bottom: var(--space-2);
 }
 
 .root[data-variant='chat'][data-role='user'] > .body {
-  justify-self: end;
-  max-width: var(--chat-bubble-max);
+  grid-column: 2;
   color: var(--foreground);
   white-space: pre-wrap;
 }
@@ -99,6 +100,17 @@
 .root:not([data-role='user']) > .caption {
   justify-self: start;
   text-align: left;
+}
+
+.root[data-variant='chat'][data-role='user'] > .caption {
+  grid-column: 1 / -1;
+}
+
+.root[data-variant='chat'][data-role='user'] > .footer {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: end;
+  margin-bottom: var(--space-1);
 }
 
 .footer {

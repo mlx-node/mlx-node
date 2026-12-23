@@ -4,7 +4,12 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { directFetch } from '../src/chat/web/adapters/direct.js';
-import { type DirectAddress, type DirectLookup, publicAddress } from '../src/chat/web/direct-transport.js';
+import {
+  type DirectAddress,
+  type DirectLookup,
+  type DirectRequestOptions,
+  publicAddress,
+} from '../src/chat/web/direct-transport.js';
 import { type AdapterContext, httpDirectText, MAX_RESPONSE_BYTES } from '../src/chat/web/http.js';
 import { parseWebResultText } from '../src/chat/web/result-text.js';
 
@@ -267,5 +272,103 @@ describe('direct node request', () => {
     });
     expect(await fetchLoopback(port, '/slow', 30)).toEqual({ kind: 'failed', code: 'timeout' });
     expect(await fetchLoopback(port, '/drop')).toEqual({ kind: 'failed', code: 'offline' });
+  });
+});
+
+describe('what a caller may ask for beside the text', () => {
+  const ask = (port: number, path: string, more: Partial<DirectRequestOptions> = {}) =>
+    httpDirectText({ url: url(port, path), timeoutMs: 1000, lookup: look, dialAddress: '127.0.0.1', ...more });
+
+  it('names the target of a redirect and never opens it', async () => {
+    const paths: Array<string | undefined> = [];
+    const port = await listen((request, response) => {
+      paths.push(request.url);
+      response.writeHead(301, { Location: 'https://other.example/next', 'Retry-After': '120' });
+      response.end(SECRET);
+    });
+    expect(await ask(port, '/old', { wantHeaders: true })).toEqual({
+      kind: 'response',
+      status: 301,
+      text: '',
+      contentType: '',
+      headers: {
+        location: 'https://other.example/next',
+        etag: null,
+        lastModified: null,
+        retryAfter: '120',
+        contentEncoding: null,
+      },
+    });
+    expect(paths).toEqual(['/old']);
+  });
+
+  it('sends the validators of the last read, and reads more types under another Accept', async () => {
+    const seen: IncomingMessage[] = [];
+    const port = await listen((request, response) => {
+      seen.push(request);
+      if (request.headers['if-none-match'] === '"a1"') {
+        response.writeHead(304);
+        response.end();
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/rss+xml', ETag: '"a1"' });
+      response.end('<rss/>');
+    });
+    const types = new Set(['application/rss+xml']);
+    const first = await ask(port, '/feed', { types, accept: 'application/rss+xml', wantHeaders: true });
+    expect(first).toMatchObject({ status: 200, text: '<rss/>', headers: { etag: '"a1"' } });
+    const validators = { etag: '"a1"', lastModified: 'Tue, 22 Dec 2026 08:00:00 GMT' };
+    expect(await ask(port, '/feed', { types, validators })).toMatchObject({ status: 304, text: '' });
+    expect(seen[0]?.headers).toMatchObject({ accept: 'application/rss+xml' });
+    expect(seen[1]?.headers['if-modified-since']).toBe(validators.lastModified);
+    expect(await ask(port, '/feed')).toMatchObject({ status: 200, text: '' });
+  });
+
+  it('reads the charset the document names, only when asked', async () => {
+    const pages: Record<string, [string, Buffer]> = {
+      '/meta': ['text/html', Buffer.concat([Buffer.from('<meta charset="shift_jis"><p>'), Buffer.from([0x93, 0xfa])])],
+      '/xml': [
+        'application/xml',
+        Buffer.concat([Buffer.from('<?xml version="1.0" encoding="ISO-8859-1"?><a>'), Buffer.from([0xe9])]),
+      ],
+      '/header': [
+        'text/html; charset=windows-1251',
+        Buffer.concat([Buffer.from('<meta charset=utf-8>'), Buffer.from([0xc4])]),
+      ],
+      '/lies': ['text/html', Buffer.from('<meta charset="utf-16"><p>äö')],
+      '/unknown': ['text/html', Buffer.from('<meta charset="no-such-set"><p>äö')],
+    };
+    const port = await listen((request, response) => {
+      const [type, body] = pages[request.url ?? '']!;
+      response.writeHead(200, { 'Content-Type': type });
+      response.end(body);
+    });
+    const more = { sniffCharset: true, types: new Set(['application/xml']) };
+    const text = async (path: string, options?: Partial<DirectRequestOptions>): Promise<string> => {
+      const reply = await ask(port, path, options);
+      return reply.kind === 'response' ? reply.text : reply.code;
+    };
+    expect(await text('/meta', more)).toContain('日');
+    expect(await text('/xml', more)).toContain('é');
+    expect(await text('/header', more)).toContain('Д');
+    expect(await text('/lies', more)).toContain('äö');
+    expect(await text('/unknown', more)).toContain('äö');
+    expect(await text('/meta')).not.toContain('日');
+  });
+
+  it('ends at once when its signal aborts, before and during the read', async () => {
+    let hits = 0;
+    const port = await listen((_request, response) => {
+      hits += 1;
+      response.writeHead(200, { 'Content-Type': 'text/html' });
+      response.write('<p>part');
+    });
+    const during = new AbortController();
+    const reading = ask(port, '/', { signal: during.signal, timeoutMs: 20_000 });
+    await expect.poll(() => hits).toBe(1);
+    during.abort();
+    expect(await reading).toEqual({ kind: 'failed', code: 'offline' });
+    expect(await ask(port, '/', { signal: AbortSignal.abort() })).toEqual({ kind: 'failed', code: 'offline' });
+    expect(hits).toBe(1);
   });
 });

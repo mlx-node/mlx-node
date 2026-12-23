@@ -13,6 +13,7 @@ import { afterEach, describe, expect, expectTypeOf, it } from 'vite-plus/test';
 import type * as ServerGmail from '../src/chat/gmail-account/types.js';
 import type * as ServerProviders from '../src/chat/providers/types.js';
 import type * as Server from '../src/chat/types.js';
+import type { PersonalState } from '../src/personal/types.js';
 import { DashboardApiError, mutate } from '../ui/src/lib/api.js';
 import {
   applyConversationEvent,
@@ -396,6 +397,11 @@ describe('host store', () => {
     setVisibility('hidden');
     first.emitChatHost({ type: 'conversations-changed' });
     await until(() => store.getSnapshot().conversationsVersion === 1);
+    // The state of Personal comes on the same stream: no list of Chat fetches again for it.
+    first.emitChatHost({ type: 'personal', state: { on: true } as PersonalState });
+    first.emitChatHost({ type: 'conversations-changed' });
+    await until(() => store.getSnapshot().conversationsVersion >= 2);
+    expect(store.getSnapshot().conversationsVersion).toBe(2);
     expect(first.chatWatchers()).toBe(1);
     first.dropPort();
     first();

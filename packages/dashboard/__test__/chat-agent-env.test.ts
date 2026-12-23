@@ -109,6 +109,15 @@ describe('chatAgentEnv', () => {
       else process.env.SOME_PARENT_VAR = before;
     }
   });
+
+  it('gives the agent a number of retries only where one is set', () => {
+    const input = { paths, endpoint, username: 'dev', maxAnswerTokens: ROOM };
+    const models = { max_completion_tokens: 77_536 };
+    expect(JSON.parse(chatAgentEnv({ ...input, maxRetries: 3 }).GROK_CONFIG!)).toEqual({
+      models: { ...models, max_retries: 3 },
+    });
+    expect(JSON.parse(chatAgentEnv(input).GROK_CONFIG!)).toEqual({ models });
+  });
 });
 
 describe('workAgentEnv', () => {

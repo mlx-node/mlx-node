@@ -114,6 +114,8 @@ interface Rig {
   stored: UiStoredPass[];
   releases: () => number;
   busy: { now: boolean };
+  /** `workingOn` at each `onWork`. */
+  works: Array<string | null>;
 }
 
 async function rig(): Promise<Rig> {
@@ -139,6 +141,7 @@ async function rig(): Promise<Rig> {
   const stored: UiStoredPass[] = [];
   let released = 0;
   const busy = { now: false };
+  const works: Array<string | null> = [];
   const held = {
     ask: (ref: UiFenceRef) => feed.ask(ref),
     pass: (ref: UiFenceRef, text: string, done: boolean, last?: boolean) => feed.pass(ref, text, done, last),
@@ -149,7 +152,7 @@ async function rig(): Promise<Rig> {
       feed.storePass(key, pass);
     },
   };
-  const runner = new UiPassRunner({
+  const runner: UiPassRunner = new UiPassRunner({
     hold: async (): Promise<PassHold> => ({
       feed: held,
       publish: (more) => published.push(...more),
@@ -161,6 +164,7 @@ async function rig(): Promise<Rig> {
     model: () => 'qwen3.5-4b',
     busy: () => busy.now,
     needles: () => [TOKEN],
+    onWork: () => works.push(runner.workingOn),
   });
   return {
     feed,
@@ -170,6 +174,7 @@ async function rig(): Promise<Rig> {
     stored,
     releases: () => released,
     busy,
+    works,
   };
 }
 
@@ -295,6 +300,19 @@ describe('the UI pass', () => {
     expect(bodies).toHaveLength(2);
     expect(passStatus(feed, ref)).toBe('settled');
     expect(stored.map((s) => s.status)).toEqual(['settled']);
+  });
+
+  // Mutation: `onWork` before the next pass is taken from the queue → a run of Personal starts between two passes (red).
+  it('says when it begins and when it is done, and nothing between two passes that follow each other', async () => {
+    const { runner, ref, releases, works } = await rig();
+    replies.push({ parts: GOOD }, { parts: GOOD });
+    expect(runner.workingOn).toBeNull();
+    runner.enqueue(ID, ref);
+    runner.enqueue('other', ref);
+    expect(runner.workingOn).toBe(ID);
+    await io(() => releases() === 2 && runner.workingOn === null);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(works).toEqual([ID, 'other', null]);
   });
 
   // Mutation: a repeated enqueue of a queued marker returns before the kick → Try again does nothing (red).

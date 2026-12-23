@@ -8,7 +8,8 @@
  * account address, and `gmail-drafts/`, which holds the To line of each draft the user sent, with what was sent,
  * `onepassword.json`, which holds the names, UUIDs and sign-in addresses of the 1Password accounts Portato connects
  * to, and `password-book.json`, which holds the titles, usernames, vault titles and websites of the 1Password logins in
- * the Password book (never a value); any other chat text is written only by the agent, into its own home
+ * the Password book (never a value), and `personal/`, which holds the store of Personal beside the home of its agent
+ * ({@link personalPaths}); any other chat text is written only by the agent, into its own home
  * `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local
  * socket `mlx_gmail` asks, and `logins/` only the local socket `mlx_logins` asks.
  */
@@ -101,6 +102,8 @@ export interface ChatPaths {
   skillsJournal: string;
   /** Temporary staged checkouts/folders while the user reviews a skill install plan (`user-skills/service.ts`), mode 0700. */
   skillsStage: string;
+  /** Personal: its store, its settings and the folders of its agent ({@link personalPaths}). */
+  personal: string;
 }
 
 export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
@@ -143,7 +146,33 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     skillsRegistry: join(root, 'skills-registry.json'),
     skillsJournal: join(root, 'skills-journal.json'),
     skillsStage: join(root, 'skills-stage'),
+    personal: join(root, 'personal'),
   };
+}
+
+/**
+ * The paths as the agent of Personal sees them: its own home, session folder, temp folder and address ledgers under
+ * `personal/`, so nothing of it is in the home of Chat or of the user. Every other path stays.
+ */
+export function personalPaths(paths: ChatPaths): ChatPaths {
+  const agent = join(paths.personal, 'agent');
+  return {
+    ...paths,
+    chatHome: join(paths.personal, 'home'),
+    chatWorkspace: join(paths.personal, 'workspace'),
+    chatAgent: agent,
+    chatConfig: join(agent, 'config.toml'),
+    chatRequirements: join(agent, 'requirements.toml'),
+    chatSessions: join(agent, 'sessions'),
+    tmp: join(paths.personal, 'tmp'),
+    webLedger: join(paths.personal, 'ledger'),
+  };
+}
+
+/** The folders {@link personalPaths} adds: all the agent of Personal writes. The store's files stay. */
+export function personalAgentDirs(paths: ChatPaths): string[] {
+  const own = personalPaths(paths);
+  return [own.chatAgent, own.chatHome, own.chatWorkspace, own.tmp, own.webLedger];
 }
 
 export function pluginDir(paths: ChatPaths, id: string): string {

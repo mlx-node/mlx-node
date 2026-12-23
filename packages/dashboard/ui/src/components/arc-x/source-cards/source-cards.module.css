@@ -1,0 +1,217 @@
+/* Adapted from the Arc Pro component source-cards (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md. */
+
+/* Equal cards: 12px padding, an 18px site row, a 4px gap and a title of two lines on an 18px rhythm. The count shares
+   that height, so the row never shifts. */
+.root {
+  --sc-card: 84px;
+  container-type: inline-size;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: 18px;
+}
+
+.root *,
+.root *::before,
+.root *::after {
+  box-sizing: border-box;
+}
+
+.count {
+  display: flex;
+  margin: 0 0 var(--space-2);
+  align-items: center;
+  gap: var(--space-1-5);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.grid {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  grid-template-columns: repeat(var(--sc-cols, 4), minmax(0, 1fr));
+  gap: var(--space-2);
+  list-style: none;
+}
+
+.restClip {
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+.rest {
+  padding-top: var(--space-2);
+}
+
+.slot {
+  display: grid;
+  min-width: 0;
+}
+
+.enter {
+  animation: source-cards-reveal var(--duration-standard) var(--ease-enter) both;
+  animation-delay: calc(var(--stagger-item) * var(--step, 0));
+}
+
+.card {
+  --sc-paint: var(--surface);
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  height: var(--sc-card);
+  flex-direction: column;
+  gap: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-3);
+  background: var(--sc-paint);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+}
+
+.link {
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    --sc-paint: color-mix(in oklab, var(--surface-muted) 55%, var(--surface));
+    border-color: var(--border-strong);
+  }
+}
+
+.link:active {
+  --sc-paint: var(--surface-muted);
+}
+
+.cardTop {
+  display: flex;
+  min-width: 0;
+  height: 18px;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+/* A long site loses its start: the end is the part that says whose page it is. */
+.host {
+  min-width: 0;
+  overflow: hidden;
+  direction: rtl;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fileMark {
+  width: 16px;
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.cardTitle {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.stack {
+  justify-content: space-between;
+}
+
+.stackTop {
+  display: flex;
+  height: 18px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.stackMarks {
+  display: flex;
+  margin-left: -2px;
+  isolation: isolate;
+}
+
+.stackMark {
+  position: relative;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  place-items: center;
+  margin-right: -5px;
+  border-radius: 6px;
+  background: var(--sc-paint);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.stack[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+
+.stackText {
+  display: grid;
+  min-width: 0;
+}
+
+.stackCount {
+  font-variant-numeric: tabular-nums;
+}
+
+.stackHosts {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (max-width: 540px) {
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 240px) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@keyframes source-cards-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .enter {
+    animation: none;
+  }
+
+  .link,
+  .stackMark,
+  .chevron {
+    transition: none;
+  }
+}

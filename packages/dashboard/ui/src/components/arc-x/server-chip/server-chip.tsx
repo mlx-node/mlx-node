@@ -21,7 +21,7 @@ export interface PeekChipProps {
 /** One chip on a row that brings a page up in Peek; its click never opens or closes the row. */
 export function PeekChip({ icon, label, name, title, onClick }: PeekChipProps): ReactElement {
   return (
-    <button type="button" className={styles.chip} aria-label={name} title={title} onClick={onClick}>
+    <button type="button" className={styles.chip} data-peek-chip="" aria-label={name} title={title} onClick={onClick}>
       {icon}
       <span className={styles.host}>{label}</span>
     </button>

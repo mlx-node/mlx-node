@@ -74,7 +74,7 @@ interface Tag {
 
 const EMPTY_ATTRIBUTES: ReadonlyMap<string, string> = new Map();
 
-function tagAt(html: string, start: number, literal: boolean): Tag | null {
+function tagAt(html: string, start: number, literal: boolean, work: Work): Tag | null {
   let at = start + 1;
   const closing = html.charCodeAt(at) === 0x2f;
   if (closing) at += 1;
@@ -89,15 +89,22 @@ function tagAt(html: string, start: number, literal: boolean): Tag | null {
   const attributes = new Map<string, string>();
   while (at < html.length) {
     while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
-    if (html.charCodeAt(at) === 0x3e) return { name, literal: false, closing, end: at + 1, attributes };
+    if (html.charCodeAt(at) === 0x3e) {
+      work.left -= at - start;
+      return { name, literal: false, closing, end: at + 1, attributes };
+    }
     if (html.charCodeAt(at) === 0x2f && html.charCodeAt(at + 1) === 0x3e) {
+      work.left -= at - start;
       return { name, literal: false, closing, end: at + 2, attributes };
     }
     const keyStart = at;
     while (at < html.length) {
       const code = html.charCodeAt(at);
       if (asciiSpace(code) || code === 0x3d || code === 0x3e || code === 0x2f) break;
-      if (code === 0x3c) return null;
+      if (code === 0x3c) {
+        work.left -= at - start;
+        return null;
+      }
       at += 1;
     }
     if (at === keyStart) {
@@ -124,6 +131,7 @@ function tagAt(html: string, start: number, literal: boolean): Tag | null {
     }
     if (!attributes.has(key)) attributes.set(key, value);
   }
+  work.left -= at - start;
   return null;
 }
 
@@ -607,14 +615,27 @@ class Blocks {
 }
 
 const MAX_HTML_WORK = 120_000;
+/** What one tag costs of {@link Work.left}, beside its characters. */
+const TAG_COST = 8;
 
 interface Work {
   used: number;
+  /** The characters that tags and skipped elements may still take; reading stops when none are left. */
+  left: number;
 }
 
 function spend(work: Work): boolean {
   work.used += 1;
-  return work.used <= MAX_HTML_WORK;
+  work.left -= TAG_COST;
+  return work.used <= MAX_HTML_WORK && work.left > 0;
+}
+
+/** The end of an element of {@link SKIP} that has no end tag in its place. */
+function pastRawText(html: string, tag: Tag, work: Work): number {
+  if (work.left <= 0) return html.length;
+  const end = rawTextEnd(html, tag.end, tag.name);
+  work.left -= end - tag.end;
+  return end;
 }
 
 interface Container {
@@ -641,7 +662,7 @@ function containers(html: string, work: Work): Container[] {
       at = end === -1 ? html.length : end + 1;
       continue;
     }
-    const tag = tagAt(html, start, true);
+    const tag = tagAt(html, start, true, work);
     if (tag === null || tag.name === '') {
       at = start + 1;
       continue;
@@ -651,7 +672,7 @@ function containers(html: string, work: Work): Container[] {
         at = tag.end;
         continue;
       }
-      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
+      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? pastRawText(html, tag, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -685,7 +706,7 @@ function matchingClose(
   while (at < html.length && spend(work)) {
     const start = html.indexOf('<', at);
     if (start === -1) return null;
-    const tag = tagAt(html, start, true);
+    const tag = tagAt(html, start, true, work);
     if (tag === null || tag.name === '') {
       at = start + 1;
       continue;
@@ -696,7 +717,7 @@ function matchingClose(
     }
     if (tag.closing && level === baseLevel) return { start, end: tag.end };
     if (!tag.closing && SKIP.has(tag.name) && tag.name !== name && !VOID.has(tag.name)) {
-      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
+      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? pastRawText(html, tag, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -724,7 +745,7 @@ function scan(html: string, work: Work, range?: Container, base?: string): { tit
       at = close === -1 ? end : close + marker.length;
       continue;
     }
-    const tag = tagAt(html, start, true);
+    const tag = tagAt(html, start, true, work);
     if (tag === null) {
       at = start + 1;
       continue;
@@ -743,7 +764,7 @@ function scan(html: string, work: Work, range?: Container, base?: string): { tit
     if (SKIP.has(tag.name)) {
       if (!tag.closing && !VOID.has(tag.name)) {
         const close = matchingClose(html, tag.end, tag.name, 0, work);
-        at = close?.end ?? rawTextEnd(html, tag.end, tag.name);
+        at = close?.end ?? pastRawText(html, tag, work);
       } else at = tag.end;
       continue;
     }
@@ -806,24 +827,35 @@ export function stepsText(steps: readonly ReadStep[], linkAllowed: (href: string
   return readLines(blocks.text).trim();
 }
 
-export function htmlText(html: string, base?: string): { title: string; text: string } {
-  const work = { used: 0 };
+/**
+ * `maxRead`: how many characters of tags the search for the main part may read, and then the reading of its text. A tag
+ * without an end is read again from each `<` in it, so a caller in the app's own process sets a limit: past it, the
+ * text ends there.
+ */
+export function htmlText(html: string, base?: string, maxRead = Infinity): { title: string; text: string } {
+  const work: Work = { used: 0, left: maxRead };
   const regions = containers(html, work);
   const chosen =
     regions.find((region) => region.name === 'main' || region.role) ??
     regions.find((region) => region.name === 'article');
+  work.left = maxRead;
   const content = scan(html, work, chosen, base);
   return { title: documentTitle(html) || content.title, text: content.text };
 }
 
-export function readableText(body: string, contentType: string, base?: string): { title: string; text: string } | null {
+export function readableText(
+  body: string,
+  contentType: string,
+  base?: string,
+  maxRead?: number,
+): { title: string; text: string } | null {
   const type = contentType.split(';', 1)[0]!.trim().toLowerCase();
   if (
     type === 'text/html' ||
     type === 'application/xhtml+xml' ||
     (type === '' && /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(body))
   ) {
-    return htmlText(body, base);
+    return htmlText(body, base, maxRead);
   }
   if (
     type === 'text/plain' ||

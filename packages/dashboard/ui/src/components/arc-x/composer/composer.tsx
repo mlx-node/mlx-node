@@ -45,9 +45,20 @@ export interface ComposerNotice {
   secondary?: { label: string; onSelect: () => void };
 }
 
+/** How the user changed the text. */
+export interface ComposerEdit {
+  /** The `inputType` of the browser: `insertText`, `insertFromPaste`, `historyUndo`; '' when it says none. */
+  kind: string;
+  /** Where the caret stands after it. */
+  caret: number;
+  /** Where a pasted piece starts. */
+  from?: number;
+}
+
 export interface ComposerProps {
   value: string;
-  onValueChange: (value: string) => void;
+  /** `edit` is absent when the text changed by itself (a `/` command filled in). */
+  onValueChange: (value: string, edit?: ComposerEdit) => void;
   placeholder: string;
   phase: ComposerPhase;
   onSend: () => void;
@@ -72,6 +83,8 @@ export interface ComposerProps {
    */
   commands?: { rows: readonly CommandRow[]; later: boolean };
   notice?: ComposerNotice;
+  /** What the message answers: the first line of the box, over the queued messages. */
+  about?: ReactNode;
   /** The queued messages, under the notice strip and above the attachments. */
   queue?: ReactNode;
   /** Alt+↑ in an empty box: open the last queued message for edit. */
@@ -197,6 +210,16 @@ function NoticeStrip({ notice }: { notice: ComposerNotice }): ReactElement {
   );
 }
 
+/** Makes the field as high as its text, up to its largest height; from there it scrolls. */
+function fitText(node: HTMLTextAreaElement): void {
+  node.style.height = 'auto';
+  const height = node.scrollHeight;
+  if (height > 0) node.style.height = `${height}px`;
+  const cap = Number.parseFloat(getComputedStyle(node).maxHeight);
+  if (Number.isFinite(cap) && height > cap) node.setAttribute('data-at-max', '');
+  else node.removeAttribute('data-at-max');
+}
+
 /** The message box: a growing text field, an optional notice strip, the tools row and the Send / Stop button. */
 export function Composer(props: ComposerProps): ReactElement {
   const max = props.maxLength ?? MAX_LENGTH;
@@ -307,15 +330,28 @@ export function Composer(props: ComposerProps): ReactElement {
   }, [props.value]);
 
   useLayoutEffect(() => {
-    const node = area.current;
-    if (node === null) return;
-    node.style.height = 'auto';
-    const height = node.scrollHeight;
-    if (height > 0) node.style.height = `${height}px`;
-    const cap = Number.parseFloat(getComputedStyle(node).maxHeight);
-    if (Number.isFinite(cap) && height > cap) node.setAttribute('data-at-max', '');
-    else node.removeAttribute('data-at-max');
+    if (area.current !== null) fitText(area.current);
   }, [props.value, fonts]);
+
+  // The same text has more lines in a narrower box.
+  useLayoutEffect(() => {
+    const node = area.current;
+    const field = node?.parentElement;
+    if (node === null || field == null || typeof ResizeObserver === 'undefined') return;
+    let width = field.clientWidth;
+    let frame = 0;
+    const watch = new ResizeObserver(() => {
+      if (field.clientWidth === width) return;
+      width = field.clientWidth;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => fitText(node));
+    });
+    watch.observe(field);
+    return () => {
+      cancelAnimationFrame(frame);
+      watch.disconnect();
+    };
+  }, []);
 
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
@@ -387,7 +423,9 @@ export function Composer(props: ComposerProps): ReactElement {
     return true;
   };
 
+  const pasteFrom = useRef<number | undefined>(undefined);
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    pasteFrom.current = event.currentTarget.selectionStart;
     if (onFiles === undefined) return;
     const data = event.clipboardData;
     if (data.types.includes('text/plain')) return;
@@ -456,6 +494,7 @@ export function Composer(props: ComposerProps): ReactElement {
         />
       ) : null}
       {props.notice !== undefined ? <NoticeStrip notice={props.notice} /> : null}
+      {props.about}
       {props.queue}
       {props.attachments}
       <div className={styles.field}>
@@ -474,8 +513,12 @@ export function Composer(props: ComposerProps): ReactElement {
           aria-activedescendant={menuOpen ? optionId(active) : undefined}
           spellCheck
           onChange={(event) => {
+            const native = event.nativeEvent;
+            const kind = 'inputType' in native ? String(native.inputType) : '';
+            const from = kind === 'insertFromPaste' ? pasteFrom.current : undefined;
+            pasteFrom.current = undefined;
             setCaret(event.target.selectionStart);
-            props.onValueChange(event.target.value);
+            props.onValueChange(event.target.value, { kind, caret: event.target.selectionStart, from });
           }}
           onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
           onFocus={(event) => {

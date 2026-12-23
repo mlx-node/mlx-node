@@ -17,6 +17,10 @@ struct EndScroll<Content: View>: View {
   let isRunning: Bool
   /// The last row gets more words.
   let isGrowing: Bool
+  /// Older rows come in above the others now: what the person sees stays in its place.
+  var growsUp = false
+  /// Hears whether the end is on the screen.
+  var atEnd: (Bool) -> Void = { _ in }
   /// Each new number is a wish to see the end.
   var toEnd = 0
   @ViewBuilder let content: Content
@@ -57,7 +61,7 @@ struct EndScroll<Content: View>: View {
         .readableWidth()
     }
     .defaultScrollAnchor(.bottom, for: .initialOffset)
-    .defaultScrollAnchor(isSettled ? nil : .bottom, for: .sizeChanges)
+    .defaultScrollAnchor(isSettled && !growsUp ? nil : .bottom, for: .sizeChanges)
     .scrollPosition($position)
     .scrollDismissesKeyboard(.interactively)
     .onScrollPhaseChange { _, phase in
@@ -113,6 +117,7 @@ struct EndScroll<Content: View>: View {
       isAtEnd = place?.isEnd ?? isAtEnd
     }
     .onChange(of: rows) { if !isAtEnd { hasNews = true } }
+    .onChange(of: isAtEnd, initial: true) { atEnd(isAtEnd) }
     .onChange(of: toEnd) {
       (isAtEnd, isHeld) = (true, false)
       goToEnd(animated: true)

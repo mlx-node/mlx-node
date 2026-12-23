@@ -6,7 +6,8 @@
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
  * - `POST /v1/models/unload`, and `POST /v1/models/refresh` after the models folder changed;
  * - `POST /v1/debug/perf-metrics`, toggling opt-in per-session profiling;
- * - `POST /v1/messages` of Export for debug's model check: one non-streamed answer, with no tools;
+ * - `POST /v1/messages` of Export for debug's model check, and of Personal's own questions (its notes, the hand-over
+ *   note): one non-streamed answer, with no tools;
  * - `POST /v1/messages` of the UI pass (`chat/ui/pass.ts`): one streamed answer on the conversation's model, no
  *   thinking, no tools, after the turn.
  */
@@ -75,6 +76,9 @@ export function selectUrl(base: string): URL | null {
   return engineUrl(base, '/v1/messages/count_tokens');
 }
 
+/** The engine keeps it with the request: `ChatHostState.requests[].session`, `CLIENT_SESSION_HEADER` of the server. */
+const SESSION_HEADER = 'x-grok-session-id';
+
 type PostResult = { status: number; body: string } | 'socket' | 'timeout' | 'aborted';
 
 /** One POST. Resolves; never rejects. Reads at most `bodyMax` bytes of the answer. */
@@ -82,7 +86,7 @@ function post(
   url: URL,
   token: string,
   payload: string | null,
-  options: { maxMs: number; signal?: AbortSignal; bodyMax: number },
+  options: { maxMs: number; signal?: AbortSignal; bodyMax: number; session?: string },
 ): Promise<PostResult> {
   if (options.signal?.aborted === true) return Promise.resolve('aborted');
   return new Promise<PostResult>((resolve) => {
@@ -92,6 +96,7 @@ function post(
       headers['content-type'] = 'application/json';
       headers['content-length'] = Buffer.byteLength(payload);
     }
+    if (options.session !== undefined) headers[SESSION_HEADER] = options.session;
     const req = request(url, { method: 'POST', agent: false, headers });
     const finish = (result: PostResult): void => {
       if (done) return;
@@ -220,19 +225,37 @@ export type MessageAnswer =
   | 'timeout'
   | 'aborted';
 
+/** An answer with a status the caller may act on: 400 is a text that does not fit. */
+export interface MessageRefusal {
+  status: number;
+}
+
 /** `POST /v1/messages` with `payload` (the caller's JSON body). Resolves; never rejects. */
 export async function createMessage(
   target: Pick<SelectTarget, 'url' | 'token'>,
   payload: string,
   options: { maxMs: number; signal?: AbortSignal },
 ): Promise<MessageAnswer> {
+  const answer = await sendMessage(target, payload, options);
+  return typeof answer === 'object' && 'status' in answer ? 'failed' : answer;
+}
+
+/**
+ * {@link createMessage} for a caller that tells its own requests from others: `session` (letters, digits and `-`)
+ * names this one in the engine's list, and any other refusal comes with its status.
+ */
+export async function sendMessage(
+  target: Pick<SelectTarget, 'url' | 'token'>,
+  payload: string,
+  options: { maxMs: number; signal?: AbortSignal; session?: string },
+): Promise<MessageAnswer | MessageRefusal> {
   const url = engineUrl(target.url, '/v1/messages');
   if (url === null) return 'socket';
   const result = await post(url, target.token, payload, { ...options, bodyMax: MESSAGE_BODY_MAX });
   if (typeof result === 'string') return result;
   if (result.status === 401 || result.status === 403) return 'auth';
   if (result.status === 409 || result.status === 429 || result.status === 503) return 'busy';
-  if (result.status !== 200) return 'failed';
+  if (result.status !== 200) return { status: result.status };
   let parsed: unknown;
   try {
     parsed = JSON.parse(result.body);

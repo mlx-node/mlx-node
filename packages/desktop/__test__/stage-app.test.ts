@@ -233,7 +233,7 @@ function seedApp(root: string): void {
   );
   write(
     join(dashboard, 'dist', 'chat', 'service.js'),
-    "export const serviceScripts = () => [new URL('./web/server.js', import.meta.url).href, new URL('./gmail/server.js', import.meta.url).href, new URL('./browser/server.js', import.meta.url).href, new URL('./logins/server.js', import.meta.url).href];\nexport const secrets = () => import('@napi-rs/keyring');\n",
+    "export const serviceScripts = () => [new URL('./web/server.js', import.meta.url).href, new URL('./gmail/server.js', import.meta.url).href, new URL('./browser/server.js', import.meta.url).href, new URL('./logins/server.js', import.meta.url).href, new URL('./personal/server.js', import.meta.url).href];\nexport const secrets = () => import('@napi-rs/keyring');\n",
   );
   write(
     join(dashboard, 'dist', 'chat', 'skills', 'manifest.js'),
@@ -245,6 +245,7 @@ function seedApp(root: string): void {
     'chat/gmail/server.js',
     'chat/browser/server.js',
     'chat/logins/server.js',
+    'chat/personal/server.js',
   ]) {
     write(join(dashboard, 'dist', file), 'export {};\n');
   }
@@ -414,6 +415,7 @@ describe('stageApp', () => {
       join(stage, 'dist', 'chat', 'gmail', 'server.js'),
       join(stage, 'dist', 'chat', 'browser', 'server.js'),
       join(stage, 'dist', 'chat', 'logins', 'server.js'),
+      join(stage, 'dist', 'chat', 'personal', 'server.js'),
     ]);
     expect(fileURLToPath(located.skills)).toBe(join(stage, 'skills') + sep);
   });

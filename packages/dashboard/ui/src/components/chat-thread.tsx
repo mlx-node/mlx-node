@@ -2,6 +2,7 @@ import type { UiEvent } from '@mlx-node/genui/types';
 import { BellRing, CircleHelp, Cpu, FileText, RotateCw } from 'lucide-react';
 import {
   createContext,
+  Fragment,
   memo,
   useContext,
   useEffect,
@@ -105,8 +106,10 @@ import {
   subagentAllowedText,
   subagentDeniedText,
 } from '../lib/permission-text';
+import { personalCallOf } from '../lib/personal/tools';
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
+import { leaveEnd } from '../lib/stick-to-bottom';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
 import type { UiEntries, UiEntryState } from '../lib/ui-store';
 import {
@@ -161,6 +164,10 @@ import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
 import { PdfUnreadRow } from './pdf-unread-row';
+import { AboutLine } from './personal/about-line';
+import { PersonalRow } from './personal/personal-row';
+import { ThreadProposal } from './personal/proposal-card';
+import { madeRecord, proposalOf } from './personal/proposals';
 import { PlanModeLine } from './plan-mode-line';
 import { RuleRow } from './rule-row';
 import { type HelperMarks, RunBlock } from './run-block';
@@ -302,6 +309,14 @@ export interface ChatThreadProps {
   reportUnfinished?: boolean;
   /** True renders Gmail draft calls as read-only tool rows instead of interactive Send/Discard cards (e.g. copied retries). */
   readOnlyDrafts?: boolean;
+  /** Personal: what stands before the turn that holds an entry (a day line, cards), by the entry's index. Keep one Map. */
+  inserts?: ReadonlyMap<number, ReactNode>;
+  /** Personal: what stands under the newest turn and its wait line. */
+  after?: ReactNode;
+  /** Personal: what a message answers, by its entry's index: a line above its bubble. Keep one Map. */
+  about?: ReadonlyMap<number, string>;
+  /** Every turn is mounted, with no button for the earlier ones. */
+  isWhole?: boolean;
 }
 
 /**
@@ -444,6 +459,10 @@ interface ThreadJump {
 }
 
 const JumpContext = createContext<ThreadJump>({ to: undefined, target: null });
+
+const NO_ABOUT: ReadonlyMap<number, string> = new Map();
+/** What the messages of the user answer; read by their rows alone. */
+const AboutContext = createContext(NO_ABOUT);
 
 /**
  * Marks the card of entry `at` (its index in the conversation's entries) for the activity rail's jump. It draws no box
@@ -602,7 +621,7 @@ function isDrawn(entry: TranscriptEntry, at: number, mode: ChatMode, places: Run
   // The note of a web or browser call the user did not allow: its row says so.
   if (entry.kind === 'user' && entry.note === true && (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text)))
     return false;
-  return !(mode === 'chat' && entry.kind === 'tool' && entry.name === 'search_tool');
+  return !(mode !== 'work' && entry.kind === 'tool' && entry.name === 'search_tool');
 }
 
 interface TaskRowView {
@@ -1001,6 +1020,7 @@ function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
 
 const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   const { entry, at, mode, refusal, folder, names } = props;
+  const personal = personalCallOf(entry);
   const gmail = useMemo(() => gmailCallOf(entry), [entry]);
   const browser = useMemo(() => browserCallOf(entry), [entry]);
   const web = useMemo(() => webCallOf(entry), [entry]);
@@ -1019,6 +1039,12 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <LoginRow entry={entry} line={props.login} live={props.live} />
+      </EntryAnchor>
+    );
+  if (personal !== null)
+    return (
+      <EntryAnchor at={at}>
+        <PersonalRow entry={entry} call={personal} live={props.live} />
       </EntryAnchor>
     );
   if (gmail !== null)
@@ -1224,6 +1250,7 @@ const UserRow = memo(function UserRow(props: {
   pdfNames: ReadonlyMap<string, string>;
 }): ReactElement {
   const { entry, at, rewind } = props;
+  const about = useContext(AboutContext).get(at);
   if (entry.note === true) {
     const rule = neverNoteWords(entry.text);
     return rule === null ? <NoteRow text={entry.text} ts={entry.ts} /> : <ThreadRuleRow words={rule} ts={entry.ts} />;
@@ -1244,7 +1271,7 @@ const UserRow = memo(function UserRow(props: {
       </EntryAnchor>
     );
   }
-  return (
+  const message = (
     <Message
       role="user"
       variant="chat"
@@ -1293,6 +1320,7 @@ const UserRow = memo(function UserRow(props: {
       )}
     </Message>
   );
+  return about === undefined ? message : <AboutLine text={about}>{message}</AboutLine>;
 });
 
 const AnswerRow = memo(function AnswerRow(props: {
@@ -1553,6 +1581,17 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       );
       continue;
     }
+    const proposal = mode === 'personal' ? proposalOf(entry) : null;
+    if (entry.kind === 'tool' && proposal !== null) {
+      i += 1;
+      push(
+        <EntryAnchor key={at} at={at}>
+          <ThreadProposal entry={entry} proposal={proposal} />
+        </EntryAnchor>,
+        false,
+      );
+      continue;
+    }
     if (entry.kind === 'tool' && entry.ask !== undefined) {
       i += 1;
       push(
@@ -1572,16 +1611,20 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       const rows: ToolRowProps[] = [];
       while (i < drawn.length) {
         const next = drawn[i]!;
+        // A call that saved or set something stands alone, so its words and its Undo are always in view.
+        if (mode === 'personal' && madeRecord(next.entry) && rows.length > 0) break;
         if (
           next.entry.kind !== 'tool' ||
           next.entry.ask !== undefined ||
           (!props.readOnlyDrafts && draftOf(next.entry) !== null) ||
+          (mode === 'personal' && proposalOf(next.entry) !== null) ||
           (rows.length > 0 && before?.has(next.at) === true) ||
           (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
         )
           break;
         rows.push(toolRow(next.entry, next.at));
         i += 1;
+        if (mode === 'personal' && madeRecord(next.entry)) break;
       }
       if (rows.length === 1) push(<ToolRow key={at} {...rows[0]!} />, true);
       else
@@ -1746,7 +1789,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     for (const pdf of pdfUnread(turn.entries, 0, pdfThread.running, pdfThread.started, pdfThread.session))
       push(<PdfUnreadRow key={`pdf-${pdf.id}`} pdf={pdf} onRead={pdfThread.onRead} />, false);
 
-  const answer = finished ? answerMarkdown(turn.entries) : '';
+  const answer = finished ? answerMarkdown(turn.entries, { views: mode !== 'personal' }) : '';
   if (finished && (turn.end !== null || props.outcome !== null || turnPrompt(turn) !== null || answer !== '')) {
     const outcome = props.outcome;
     const prompt = turnPrompt(turn);
@@ -2309,7 +2352,7 @@ function hasWork(turn: ThreadTurn | undefined): boolean {
 /** Something of a running turn moves on screen: a drawn tool row runs, or text or a thought got an event in 3 s. */
 function moving(turn: ThreadTurn, mode: ChatMode, quiet: boolean): boolean {
   for (const entry of turn.entries) {
-    if (entry.kind !== 'tool' || (mode === 'chat' && entry.name === 'search_tool')) continue;
+    if (entry.kind !== 'tool' || (mode !== 'work' && entry.name === 'search_tool')) continue;
     const status = toolStatus(entry.status).status;
     if (status === 'running' || status === 'pending') return true;
   }
@@ -2411,7 +2454,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   }, [shapeTurns, entries, changed]);
   // The rule keeps its identity while the hosts stay the same, so finished turns do not re-render on each event.
   const hostsKey = useMemo(
-    () => (mode === 'chat' ? [...conversationHosts(shape)].sort().join('\n') : null),
+    () => (mode !== 'work' ? [...conversationHosts(shape)].sort().join('\n') : null),
     [shape, mode],
   );
   const links = useMemo<LinkRule>(
@@ -2469,11 +2512,12 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     if (jumpTarget === null) return;
     const box = entryBox(document.querySelector(`[data-entry-at="${String(jumpTarget.at)}"]`));
     if (box === null) return;
+    leaveEnd(root);
     box.scrollIntoView({ block: 'center', behavior: staticMotion ? 'auto' : 'smooth' });
     box.setAttribute('data-entry-flash', '');
     const timer = setTimeout(() => box.removeAttribute('data-entry-flash'), ENTRY_FLASH_MS);
     return () => clearTimeout(timer);
-  }, [jumpTarget, staticMotion]);
+  }, [root, jumpTarget, staticMotion]);
   const jumpRef = props.jumpRef;
   useLayoutEffect(() => {
     if (jumpRef === undefined) return;
@@ -2486,8 +2530,20 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
 
   const last = list[list.length - 1];
   const lastIndex = list.length - 1;
-  const hidden = Math.max(0, list.length - mounted);
+  const hidden = props.isWhole === true ? 0 : Math.max(0, list.length - mounted);
   const visible = list.slice(hidden);
+  const inserts = props.inserts;
+  const insertsAt = useMemo(() => {
+    const at = new Map<number, ReactElement[]>();
+    for (const [index, node] of inserts ?? []) {
+      const start = shapeTurns[turnIndexOf(shapeTurns, index)]?.start;
+      if (start === undefined) continue;
+      const nodes = at.get(start) ?? [];
+      nodes.push(<Fragment key={index}>{node}</Fragment>);
+      at.set(start, nodes);
+    }
+    return at;
+  }, [inserts, shapeTurns]);
   // A turn runs before its prompt entry arrives: until then the last turn is the previous, ended one.
   const liveLast = running && last !== undefined && last.end === null;
   const switches = useMemo(() => shownSwitches(shapeTurns, liveLast), [shapeTurns, liveLast]);
@@ -2776,9 +2832,8 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                         app: app(list[absolute + 1]),
                         reportUnfinished,
                       });
-                  return (
+                  const view = (
                     <TurnView
-                      key={turn.start}
                       turn={turn}
                       mode={mode}
                       links={links}
@@ -2808,6 +2863,12 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                       rewind={props.rewind}
                       readOnlyDrafts={readOnlyDrafts}
                     />
+                  );
+                  return (
+                    <Fragment key={turn.start}>
+                      {insertsAt.get(turn.start)}
+                      {view}
+                    </Fragment>
                   );
                 })}
                 {placed !== null && placed.end.length > 0 ? (
@@ -2848,6 +2909,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                     onStatus={props.onStatus}
                   />
                 ) : null}
+                {props.after}
               </div>
             </WakeReportsContext.Provider>
           </RulesContext.Provider>
@@ -2865,7 +2927,9 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
               <RunHelpersContext.Provider value={helpersByRun}>
                 <PdfContext.Provider value={threadPdf}>
                   <LoginEndsContext.Provider value={props.loginEnds ?? NO_LOGIN_ENDS}>
-                    <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
+                    <GmailDraftsContext.Provider value={threadDrafts}>
+                      <AboutContext.Provider value={props.about ?? NO_ABOUT}>{thread}</AboutContext.Provider>
+                    </GmailDraftsContext.Provider>
                   </LoginEndsContext.Provider>
                 </PdfContext.Provider>
               </RunHelpersContext.Provider>

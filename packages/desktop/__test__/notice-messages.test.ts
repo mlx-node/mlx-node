@@ -44,7 +44,18 @@ const KINDS = Object.keys({
   failed: true,
   picture: true,
   download: true,
+  tell: true,
 } satisfies Record<NoticeKind, true>);
+
+/** A message of Personal, with the words for a device that shows none of the message. */
+const TELL: Notice = {
+  ...NOTICE,
+  subject: 'tell:m1',
+  kind: 'tell',
+  mode: null,
+  tookMs: null,
+  fixed: 'Something for you',
+};
 
 const envelope = (event: unknown): unknown => ({ type: 'mlx-notice', event });
 const show = (fields: Record<string, unknown> = {}): unknown =>
@@ -67,8 +78,20 @@ describe('readNoticeMessage', () => {
   });
 
   it('takes every kind of the dashboard, and no other', () => {
-    for (const kind of KINDS) expect(readNoticeMessage(show({ kind })), kind).toEqual(show({ kind }));
+    for (const kind of KINDS) {
+      const message = kind === 'tell' ? show({ ...TELL }) : show({ kind });
+      expect(readNoticeMessage(message), kind).toEqual(message);
+    }
     for (const kind of ['', 'Done', 'ended', null]) expect(readNoticeMessage(show({ kind }))).toBe('invalid');
+  });
+
+  it('takes a message of Personal only with its fixed words, and no other notice with them', () => {
+    const { fixed: _gone, ...bare } = TELL;
+    expect(readNoticeMessage(envelope({ op: 'show', notice: bare }))).toBe('invalid');
+    for (const fixed of ['', 7, null, 'f'.repeat(NOTICE_BODY_MAX + 1)]) {
+      expect(readNoticeMessage(show({ ...TELL, fixed })), String(fixed)).toBe('invalid');
+    }
+    expect(readNoticeMessage(show({ fixed: 'Something for you' }))).toBe('invalid');
   });
 
   it('has the limits of the dashboard', () => {

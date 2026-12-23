@@ -247,6 +247,21 @@ export function applyUiOps(state: UiEntries, ops: readonly UiOp[] | undefined): 
   return out;
 }
 
+/**
+ * How far the views of the newest answer are, of those from entry `from` on: it changes when a view comes and when it is
+ * whole, and not when the user moves a control in it.
+ */
+export function viewsSince(ui: UiEntries, from: number): string {
+  let newest = -1;
+  for (const entry of ui.keys()) if (entry >= from && entry > newest) newest = entry;
+  return (
+    ui
+      .get(newest)
+      ?.fences.map(({ meta }) => meta.status)
+      .join() ?? ''
+  );
+}
+
 /** The fence of an entry by its ordinal. */
 export function uiFence(entry: UiEntryState | undefined, ordinal: number): UiFenceState | undefined {
   return entry?.fences.find((fence) => fence.f === ordinal);

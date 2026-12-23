@@ -5,8 +5,26 @@
  */
 
 import type { InitializeFacts, SessionInfoFacts, SessionReplyFacts } from '../acp/messages.js';
-import type { ChatMode } from '../types.js';
-import { CHAT_AGENT_NAME, CHAT_MCP_SERVER_COUNT, CHAT_SKILL_COUNT, CHAT_TOOL_COUNT } from './profiles.js';
+import {
+  CHAT_AGENT_NAME,
+  CHAT_MCP_SERVER_COUNT,
+  CHAT_SKILL_COUNT,
+  CHAT_TOOL_COUNT,
+  PERSONAL_AGENT_NAME,
+  PERSONAL_RUN_AGENT_NAME,
+  PERSONAL_TOOL_COUNT,
+  type SessionProfile,
+} from './profiles.js';
+
+/** What a session of an app profile has. Work runs the user's own agent and is not here. */
+const CLOSED_PROFILES: Readonly<
+  Record<Exclude<SessionProfile, 'work'>, { agentName: string; tools: number; skills: number }>
+> = {
+  chat: { agentName: CHAT_AGENT_NAME, tools: CHAT_TOOL_COUNT, skills: CHAT_SKILL_COUNT },
+  personal: { agentName: PERSONAL_AGENT_NAME, tools: PERSONAL_TOOL_COUNT, skills: 0 },
+  'personal-run': { agentName: PERSONAL_RUN_AGENT_NAME, tools: PERSONAL_TOOL_COUNT, skills: 0 },
+};
+const CLOSED_NAMES: ReadonlySet<string> = new Set(Object.values(CLOSED_PROFILES).map((profile) => profile.agentName));
 
 export type SelfCheck =
   | {
@@ -49,7 +67,7 @@ export function categoryCount(info: SessionInfoFacts, label: string): number | n
 }
 
 export interface GuardInput {
-  mode: ChatMode;
+  profile: SessionProfile;
   reply: SessionReplyFacts;
   /** null when `_x.ai/session/info` failed or had another shape. */
   info: SessionInfoFacts | null;
@@ -69,21 +87,23 @@ export type GuardResult =
   | { ok: false; row: GuardRow; reason: 'profile-mismatch' | 'model-unavailable' | 'cwd-mismatch' };
 
 export function checkSession(input: GuardInput): GuardResult {
-  const { info, mode } = input;
+  const { info, profile } = input;
   const fail = (row: GuardRow): GuardResult => ({
     ok: false,
     row,
     reason: row === 5 ? 'model-unavailable' : row === 6 ? 'cwd-mismatch' : 'profile-mismatch',
   });
   if (info === null || info.agentName === null || info.agentName === '') return fail(1);
-  if (mode === 'chat' ? info.agentName !== CHAT_AGENT_NAME : info.agentName === CHAT_AGENT_NAME) return fail(1);
-  if (mode === 'chat') {
-    if (info.toolDefinitionsCount !== CHAT_TOOL_COUNT) return fail(2);
-    if (categoryCount(info, 'Skills') !== CHAT_SKILL_COUNT) return fail(3);
+  if (profile === 'work') {
+    if (CLOSED_NAMES.has(info.agentName)) return fail(1);
+    if (info.toolDefinitionsCount === null) return fail(2);
+  } else {
+    const expected = CLOSED_PROFILES[profile];
+    if (info.agentName !== expected.agentName) return fail(1);
+    if (info.toolDefinitionsCount !== expected.tools) return fail(2);
+    if (categoryCount(info, 'Skills') !== expected.skills) return fail(3);
     const servers = input.mcpServers ?? CHAT_MCP_SERVER_COUNT;
     if (!input.mcpReady || categoryCount(info, 'MCP servers') !== servers) return fail(4);
-  } else if (info.toolDefinitionsCount === null) {
-    return fail(2);
   }
   if (input.reply.currentModelId !== input.requestedModelId) return fail(5);
   if (input.reply.cwd !== input.cwd) return fail(6);

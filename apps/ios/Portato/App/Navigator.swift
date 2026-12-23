@@ -27,7 +27,7 @@ final class Navigators {
 @Observable
 final class Navigator {
   enum Area: Hashable {
-    case mode(ChatMode), images, engine
+    case personal, mode(ChatMode), images, engine
   }
 
   /// The mode of the sidebar's list. The app opens in the last one.
@@ -49,12 +49,28 @@ final class Navigator {
   @ObservationIgnored private(set) var beginnings: [ChatMode: Int] = [:]
   /// By conversation: the text of the message that a started rewind removes.
   @ObservationIgnored var rewinding: [String: String] = [:]
+  /// A notification of Personal that the person opened. Its page goes there and takes it.
+  struct Opened: Equatable {
+    /// Two taps on the same notification are two.
+    var number: Int
+    /// Nil for the messages of a night, and for the end of an answer.
+    var message: String?
+    /// It told several messages.
+    var isNews: Bool
+  }
+  var opened: Opened?
+  @ObservationIgnored private var taps = 0
+  /// The person sees the end of Personal's thread, where a new message comes. The page says it.
+  var seesPersonal = false
+  /// How many sheets and pickers are open above the page, from the message box and what stands with it.
+  var covers = 0
 
   init(host: String?) {
     self.host = host
     let last = host == nil ? nil : UserDefaults.standard.string(forKey: Self.modeKey)
-    let mode = last.flatMap(ChatMode.init) ?? .chat
-    (self.mode, area, place) = (mode, .mode(mode), host.map(WorkPlace.last) ?? .none)
+    let mode = ChatMode.listed.first { $0.rawValue == last } ?? .chat
+    area = last == ChatMode.personal.rawValue ? .personal : .mode(mode)
+    (self.mode, place) = (mode, host.map(WorkPlace.last) ?? .none)
   }
 
   private static let modeKey = "lastMode"
@@ -75,7 +91,11 @@ final class Navigator {
   /// Goes to what a notification is about, also from a sheet that is open.
   func go(to notice: PushNotice) {
     uncover()
-    if notice.subject == PushNotice.images {
+    if notice.isPersonal {
+      taps += 1
+      opened = Opened(number: taps, message: notice.messageId, isNews: notice.role == .tells)
+      pick(.personal)
+    } else if notice.subject == PushNotice.images {
       pick(.images)
     } else if notice.isDownload {
       pick(.engine)
@@ -94,6 +114,7 @@ final class Navigator {
   var subject: String? {
     guard !isPairing, !isSettingsOpen, !isSidebarOpen, openView == nil else { return nil }
     switch area {
+    case .personal: return seesPersonal ? PushNotice.personal : nil
     case .images: return PushNotice.images
     case .engine: return nil
     case .mode(let mode): if case .conversation(let id) = page(mode) { return id } else { return nil }
@@ -102,9 +123,13 @@ final class Navigator {
 
   func pick(_ area: Area) {
     self.area = area
-    guard case .mode(let mode) = area else { return }
-    self.mode = mode
-    if host != nil { UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey) }
+    let last: ChatMode
+    switch area {
+    case .personal: last = .personal
+    case .mode(let mode): (self.mode, last) = (mode, mode)
+    case .images, .engine: return
+    }
+    if host != nil { UserDefaults.standard.set(last.rawValue, forKey: Self.modeKey) }
   }
 
   func choose(_ place: WorkPlace) {
@@ -122,12 +147,16 @@ final class Navigator {
 
   func draft(_ key: String) -> Draft {
     if let draft = drafts[key] { return draft }
-    let draft = Draft()
+    let draft = Draft(tracksPaste: key == Self.personalKey)
     drafts[key] = draft
     return draft
   }
 
-  func newDraft(_ mode: ChatMode) -> Draft { draft(mode == .chat ? "new-chat" : "new-work") }
+  func newDraft(_ mode: ChatMode) -> Draft { draft("new-\(mode.rawValue)") }
+
+  private static let personalKey = "personal"
+  /// The message to Personal. It belongs to no session, because the computer picks one.
+  var personalDraft: Draft { draft(Self.personalKey) }
 
   /// Forgets the draft of a deleted conversation and returns its uploads.
   func dropDraft(_ conversation: String) -> [Upload] { drafts.removeValue(forKey: conversation)?.uploads ?? [] }
@@ -139,4 +168,27 @@ final class Navigator {
     mails[key] = edit
     return edit
   }
+}
+
+/// Counts a sheet or a picker of the message box in ``Navigator/covers`` while it is open.
+private struct Covers: ViewModifier {
+  let isOpen: Bool
+  @Environment(Navigator.self) private var navigator
+  @State private var isCounted = false
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: isOpen, initial: true) { count(isOpen) }
+      .onDisappear { count(false) }
+  }
+
+  private func count(_ isOpen: Bool) {
+    guard isOpen != isCounted else { return }
+    isCounted = isOpen
+    navigator.covers += isOpen ? 1 : -1
+  }
+}
+
+extension View {
+  func covers(_ isOpen: Bool) -> some View { modifier(Covers(isOpen: isOpen)) }
 }
