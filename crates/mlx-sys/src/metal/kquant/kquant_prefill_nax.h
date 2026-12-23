@@ -643,7 +643,29 @@ METAL_FUNC void stage32_prefill(
       *reinterpret_cast<threadgroup half4*>(dst + 8 * j) = half4(v0, v1);
       *reinterpret_cast<threadgroup half4*>(dst + 8 * j + 4) = half4(v2, v3);
     }
-  } else if constexpr (F == Q4K || F == A4) {
+  } else if constexpr (F == Q4K) {
+    // Splash 1.9.1 FP16 subnormal nibble dequant: Q4_K's scale is
+    // float(half d) * uint6(sc) (< 2^22), so shifting by 2^24 is exact in
+    // FP32 and eliminates the 0x6400 OR + half2(1024) subtract per nibble pair.
+    const float s = c.s.x * 0x1p24f;
+    const float m = c.m.x;
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      const uint v = w[j];
+      const half2 p04 =
+          half2(fma(float2(as_type<half2>(v & 0x000F000Fu)), float2(s), float2(m)));
+      const half2 p15 = half2(
+          fma(float2(as_type<half2>((v >> 4) & 0x000F000Fu)), float2(s), float2(m)));
+      const half2 p26 = half2(
+          fma(float2(as_type<half2>((v >> 8) & 0x000F000Fu)), float2(s), float2(m)));
+      const half2 p37 = half2(fma(
+          float2(as_type<half2>((v >> 12) & 0x000F000Fu)), float2(s), float2(m)));
+      *reinterpret_cast<threadgroup half4*>(dst + 8 * j) =
+          half4(p04.x, p15.x, p26.x, p37.x);
+      *reinterpret_cast<threadgroup half4*>(dst + 8 * j + 4) =
+          half4(p04.y, p15.y, p26.y, p37.y);
+    }
+  } else if constexpr (F == A4) {
     const float s = c.s.x;
     const float m = c.m.x;
 #pragma unroll

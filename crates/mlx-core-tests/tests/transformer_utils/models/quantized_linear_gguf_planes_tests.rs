@@ -1222,6 +1222,7 @@ fn fmt_name(f: u32) -> &'static str {
 
 /// Weights of one synthetic copy: Tiled64 projections and planes of the same
 /// GGUF payloads.
+#[allow(clippy::large_enum_variant)]
 enum Weights {
     Merged(QuantizedLinear, MxArray),
     Pair(QuantizedLinear, QuantizedLinear, MxArray, MxArray),

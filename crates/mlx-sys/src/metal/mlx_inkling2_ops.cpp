@@ -211,6 +211,17 @@ struct Inkling2PagedKvPathCommitParams {
 };
 static_assert(sizeof(Inkling2PagedKvPathCommitParams) == 32);
 
+struct Inkling2PagedKvPathCommitBatchParams {
+  uint32_t num_copies;
+  uint32_t num_kv_heads;
+  uint32_t head_dim;
+  uint32_t block_size;
+  uint32_t kv_mode;
+  uint32_t chunk_layers;
+  uint64_t total_slots;
+};
+static_assert(sizeof(Inkling2PagedKvPathCommitBatchParams) == 32);
+
 struct Inkling2BlockAttnResParams {
   uint32_t rows;
   uint32_t dim;
@@ -487,6 +498,60 @@ MTL::ComputePipelineState* get_cached_inkling2_kernel(
   return pipe;
 }
 
+// Our rebuilt 8-SG Inkling2 Q8 NAX kernels dispatch 256 threads/TG, whereas
+// stale `main`-era metallibs cap those same symbols at 128 threads/TG
+// (`[[max_total_threads_per_threadgroup(128)]]`). Verify the cached pipeline
+// supports >= 256 threads/TG so stale metallibs fall back cleanly to the
+// 128-thread non-NAX kernels.
+MTL::ComputePipelineState* try_get_cached_inkling2_q8_nax_256(
+    metal::Device& device,
+    const char* op_name,
+    const char* kernel_name) {
+  thread_local metal::Device* cached_device = nullptr;
+  thread_local std::unordered_map<const char*, MTL::ComputePipelineState*> cache;
+  if (cached_device != &device) {
+    cache.clear();
+    cached_device = &device;
+  }
+  auto it = cache.find(kernel_name);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  MTL::ComputePipelineState* usable = nullptr;
+  try {
+    auto* pipe = get_cached_inkling2_kernel(device, op_name, kernel_name);
+    if (pipe != nullptr && pipe->maxTotalThreadsPerThreadgroup() >= 256u) {
+      usable = pipe;
+    }
+  } catch (const std::exception&) {
+    usable = nullptr;
+  }
+  cache.emplace(kernel_name, usable);
+  return usable;
+}
+
+// Zero-size shared-buffer alias preserving `arr.offset()` verbatim (MLX
+// computes `new_offset = itemsize * offset + arr.offset()`), Metal residency,
+// intra-encoder RAW/WAR/WAW barriers, cross-CB fences, tracing, and
+// debug-graph verification while charging 0 to `CommandEncoder::buffer_sizes_`
+// and avoiding `restore_input_budget` on repeated bindings in the same CB.
+inline array zero_budget_alias(const array& arr) {
+  array view(Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(
+      arr, Strides{1}, arr.flags(), /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
+// Bind a static resident weight tensor with 0 command-buffer size budget so
+// persistent weights never trigger MLX's 50 MB `max_mb_per_buffer_` CB splits
+// (including repeated bindings across loop passes or DFlash2 DecodeAhead steps).
+inline void bind_weight_zero_budget(
+    metal::CommandEncoder& enc,
+    const array& w,
+    int slot) {
+  enc.set_input_array_with_budget(zero_budget_alias(w), slot, 0);
+}
+
 // Bind an in-place KV pool output without charging the full 32K pool
 // `data_size()` (~67M-268M elements > MLX's 50M CB limit) to
 // `CommandEncoder::buffer_sizes_`. A zero-size `copy_shared_buffer` alias bound
@@ -500,9 +565,7 @@ inline void bind_inplace_pool_output(
     metal::CommandEncoder& enc,
     const array& pool,
     int slot) {
-  array view(Shape{0}, pool.dtype(), nullptr, {});
-  view.copy_shared_buffer(
-      pool, Strides{1}, pool.flags(), /*data_size=*/0, /*offset=*/0);
+  array view = zero_budget_alias(pool);
   enc.set_output_array(view, slot);
 }
 
@@ -692,7 +755,7 @@ void encode_bf16_linear(
     enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
         device, "bf16_linear_m1", "inkling2_bf16_linear_m1"));
     enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
+    bind_weight_zero_budget(enc, w, 1);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(128, 1, 1));
@@ -704,7 +767,7 @@ void encode_bf16_linear(
     enc.set_compute_pipeline_state(
         get_cached_inkling2_kernel(device, "bf16_linear_batched", kname));
     enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
+    bind_weight_zero_budget(enc, w, 1);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     enc.dispatch_threadgroups(MTL::Size(tiles_m * tiles_n, 1, 1), MTL::Size(128, 1, 1));
@@ -714,70 +777,11 @@ void encode_bf16_linear(
     enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
         device, "bf16_linear_simd", "inkling2_bf16_linear_simd"));
     enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
+    bind_weight_zero_budget(enc, w, 1);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(128, 1, 1));
   }
-}
-
-// Shared exact Symmetric Q8_0 matmul encoder used by `Inkling2Q8SymMatmul` and
-// `Inkling2OProjSconvResidual` (guarantees 0-ULP parity across all env modes).
-void encode_q8_sym_matmul(
-    metal::Device& device,
-    metal::CommandEncoder& enc,
-    const array& x,
-    const array& w,
-    const array& scales,
-    const array* w_aux,
-    array& out_main,
-    array* out_aux,
-    uint32_t rows,
-    uint32_t out_dim,
-    uint32_t in_dim,
-    uint32_t aux_dim,
-    Dtype out_dtype) {
-  const bool use_nax = metal::is_nax_available() && rows > resolved_q8_simd_max_m();
-  const bool use_nax_m8_n16 = use_nax && rows <= 8u && out_dim <= 3072u;
-  const bool use_nax_m8_n32 = use_nax && rows <= 8u && out_dim > 3072u;
-  const uint32_t tiles_m =
-      use_nax ? ((use_nax_m8_n16 || use_nax_m8_n32) ? 1u : ((rows + 31u) / 32u)) : 1u;
-  const uint32_t rows_per_tg =
-      use_nax ? (use_nax_m8_n16 ? 16u : 32u) : (rows <= 16u ? 16u : 8u);
-  const uint32_t q8_tgs = tiles_m * ((out_dim + rows_per_tg - 1u) / rows_per_tg);
-  const uint32_t aux_tgs =
-      aux_dim > 0u ? tiles_m * ((aux_dim + rows_per_tg - 1u) / rows_per_tg) : 0u;
-  const uint32_t flags =
-      ((out_dtype == float32) ? 1u : 0u) | ((aux_dim > 0u) ? 2u : 0u);
-  Inkling2Q8SymParams params{
-      rows, out_dim, in_dim, 0u, 0.0f, aux_dim, flags, 0u};
-
-  const uint32_t dummy = 0u;
-  const char* kname = use_nax_m8_n16
-      ? "inkling2_q8_sym_matmul_nax_m8_bf16"
-      : (use_nax_m8_n32
-             ? "inkling2_q8_sym_matmul_nax_m8_n32_bf16"
-             : (use_nax ? "inkling2_q8_sym_matmul_nax_bf16"
-                        : "inkling2_q8_sym_matmul_bf16"));
-  enc.set_compute_pipeline_state(
-      get_cached_inkling2_kernel(device, "q8_sym_matmul", kname));
-  enc.set_input_array(x, 0);
-  enc.set_input_array(w, 1);
-  enc.set_input_array(scales, 2);
-  if (aux_dim > 0u && w_aux != nullptr) {
-    enc.set_input_array(*w_aux, 3);
-  } else {
-    enc.set_bytes(dummy, 3);
-  }
-  enc.set_output_array(out_main, 4);
-  if (aux_dim > 0u && out_aux != nullptr) {
-    enc.set_output_array(*out_aux, 5);
-  } else {
-    enc.set_output_array(out_main, 5);
-  }
-  enc.set_bytes(params, 6);
-  enc.dispatch_threadgroups(
-      MTL::Size(q8_tgs + aux_tgs, 1, 1), MTL::Size(128, 1, 1));
 }
 
 array ensure_row_contiguous(
@@ -807,6 +811,80 @@ array ensure_row_contiguous_aligned(
   copy_gpu(input, out, CopyType::General, s);
   enc.add_temporary(out);
   return out;
+}
+
+// Shared exact Symmetric Q8_0 matmul encoder used by `Inkling2Q8SymMatmul`,
+// `Inkling2OProjSconvResidual`, and `Inkling2OProjSconvAttnRes` (guarantees
+// 0-ULP parity across all env modes). Clamped-row `ct_a` inside the NAX Q8_0
+// kernels handles arbitrary `M >= 1` directly with zero padding allocations.
+void encode_q8_sym_matmul(
+    metal::Device& device,
+    metal::CommandEncoder& enc,
+    Stream s,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array* w_aux,
+    array& out_main,
+    array* out_aux,
+    uint32_t rows,
+    uint32_t out_dim,
+    uint32_t in_dim,
+    uint32_t aux_dim,
+    Dtype out_dtype) {
+  const bool want_nax = metal::is_nax_available() && rows > resolved_q8_simd_max_m();
+  const bool want_nax_m8 = want_nax && rows <= 8u;
+  const bool want_nax_m16 = want_nax && rows > 8u && rows <= 16u;
+  MTL::ComputePipelineState* nax_pipe = nullptr;
+  if (want_nax) {
+    const char* nax_kname = want_nax_m8
+        ? "inkling2_q8_sym_matmul_nax_m8_n32_bf16"
+        : (want_nax_m16 ? "inkling2_q8_sym_matmul_nax_m8_bf16"
+                        : "inkling2_q8_sym_matmul_nax_bf16");
+    nax_pipe = try_get_cached_inkling2_q8_nax_256(
+        device, "q8_sym_matmul", nax_kname);
+  }
+  const bool use_nax = (nax_pipe != nullptr);
+  const bool use_nax_m8 = use_nax && want_nax_m8;
+  const bool use_nax_m16 = use_nax && want_nax_m16;
+  const uint32_t tiles_m =
+      use_nax ? ((use_nax_m8 || use_nax_m16) ? 1u : ((rows + 31u) / 32u)) : 1u;
+  const uint32_t rows_per_tg =
+      use_nax ? 32u : (rows <= 16u ? 16u : 8u);
+  const uint32_t q8_tgs = tiles_m * ((out_dim + rows_per_tg - 1u) / rows_per_tg);
+  const uint32_t aux_tgs =
+      aux_dim > 0u ? tiles_m * ((aux_dim + rows_per_tg - 1u) / rows_per_tg) : 0u;
+  const uint32_t flags =
+      ((out_dtype == float32) ? 1u : 0u) | ((aux_dim > 0u) ? 2u : 0u);
+  Inkling2Q8SymParams params{
+      rows, out_dim, in_dim, 0u, 0.0f, aux_dim, flags, 0u};
+
+  const array x_in = ensure_row_contiguous_aligned(x, 16u, s, enc);
+
+  const uint32_t dummy = 0u;
+  MTL::ComputePipelineState* pipe = use_nax
+      ? nax_pipe
+      : get_cached_inkling2_kernel(
+            device, "q8_sym_matmul", "inkling2_q8_sym_matmul_bf16");
+  enc.set_compute_pipeline_state(pipe);
+  enc.set_input_array(x_in, 0);
+  bind_weight_zero_budget(enc, w, 1);
+  bind_weight_zero_budget(enc, scales, 2);
+  if (aux_dim > 0u && w_aux != nullptr) {
+    bind_weight_zero_budget(enc, *w_aux, 3);
+  } else {
+    enc.set_bytes(dummy, 3);
+  }
+  enc.set_output_array(out_main, 4);
+  if (aux_dim > 0u && out_aux != nullptr) {
+    enc.set_output_array(*out_aux, 5);
+  } else {
+    enc.set_output_array(out_main, 5);
+  }
+  enc.set_bytes(params, 6);
+  const size_t tg_threads = use_nax ? 256 : 128;
+  enc.dispatch_threadgroups(
+      MTL::Size(q8_tgs + aux_tgs, 1, 1), MTL::Size(tg_threads, 1, 1));
 }
 
 std::pair<array, uint32_t> ensure_2d_strided(
@@ -2431,7 +2509,7 @@ class Inkling2PagedKvPathCommit : public fast::Custom {
         device, "paged_kv_path_commit", "inkling2_paged_kv_path_commit"));
     bind_inplace_pool_output(enc, outputs[0], 0);
     bind_inplace_pool_output(enc, outputs[1], 1);
-    if (kv_mode_ == 0u || kv_mode_ == 4u) {
+    if (kv_mode_ == 0u || kv_mode_ == 3u || kv_mode_ == 4u) {
       bind_inplace_pool_output(enc, outputs[2], 2);
       bind_inplace_pool_output(enc, outputs[3], 3);
     } else {
@@ -2449,16 +2527,15 @@ class Inkling2PagedKvPathCommit : public fast::Custom {
         0u,
         pool_capacity};
     enc.set_bytes(params, 6);
-    // Keep BOTH pre- and post-dispatch barriers: `Inkling2PagedKvPathCommit`
-    // reads `src_slots` and writes `dst_slots` in-place via `bind_inplace_pool_output`
-    // (which only records `next_outputs_`, not `next_inputs_`). The pre-barrier
-    // orders prior verify writes before our read; the post-barrier orders our
-    // read/write before the next cycle's `KvPrepPaged` pool write (which only
-    // checks `prev_inputs_` in `register_output_array`), preventing WAR/WAW races
-    // inside MLX's concurrent Metal encoder.
-    enc.barrier();
+    // No manual global `enc.barrier()` needed: `bind_inplace_pool_output` calls
+    // `CommandEncoder::set_output_array(view, slot)`, which runs BOTH
+    // `set_input_array` (checking `prev_outputs_` for RAW/WAW and recording
+    // `next_inputs_` + `all_inputs_`) AND `register_output_array` (checking
+    // `prev_inputs_` for WAR and recording `next_outputs_` + `all_outputs_`).
+    // `dispatch_threadgroups` -> `maybeInsertBarrier()` therefore inserts a
+    // barrier before layer L ONLY on a real hazard with layer L's own pool,
+    // allowing all 52 layers' disjoint pools to compact concurrently!
     enc.dispatch_threadgroups(MTL::Size(num_kv_heads_, 1, 1), MTL::Size(128, 1, 1));
-    enc.barrier();
 #else
     (void)inputs;
     (void)outputs;
@@ -2471,6 +2548,180 @@ class Inkling2PagedKvPathCommit : public fast::Custom {
   uint32_t head_dim_;
   uint32_t block_size_;
   uint32_t kv_mode_;
+};
+
+// ============================================================================
+// 6d. Inkling2PagedKvPathCommitBatch (batched multi-layer in-place KV slot
+//     compaction for tree commit: 1 MLX Custom primitive per KV group, chunked
+//     into direct-bound Metal dispatches of up to 14 unscaled / 7 scaled layers
+//     so every mutated pool buffer is directly bound with 0 budget charge,
+//     airtight Metal residency, and full MLX RAW/WAR/WAW hazard tracking).
+// ============================================================================
+class Inkling2PagedKvPathCommitBatch : public fast::Custom {
+ public:
+  Inkling2PagedKvPathCommitBatch(
+      Stream s,
+      size_t num_layers,
+      uint32_t num_kv_heads,
+      uint32_t head_dim,
+      uint32_t block_size,
+      uint32_t kv_mode)
+      : Custom(
+            s,
+            [](std::vector<array>) -> std::vector<array> {
+              throw std::runtime_error(
+                  "Inkling2PagedKvPathCommitBatch requires Metal");
+            }),
+        num_layers_(num_layers),
+        num_kv_heads_(num_kv_heads),
+        head_dim_(head_dim),
+        block_size_(block_size),
+        kv_mode_(kv_mode),
+        has_scales_(kv_mode == 0u || kv_mode == 3u || kv_mode == 4u) {}
+
+  DEFINE_NAME(Inkling2PagedKvPathCommitBatch)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Inkling2PagedKvPathCommitBatch*>(&other);
+    return rhs != nullptr && num_layers_ == rhs->num_layers_ &&
+        num_kv_heads_ == rhs->num_kv_heads_ &&
+        head_dim_ == rhs->head_dim_ &&
+        block_size_ == rhs->block_size_ &&
+        kv_mode_ == rhs->kv_mode_ &&
+        has_scales_ == rhs->has_scales_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const size_t n_pools = num_layers_ * (has_scales_ ? 4u : 2u);
+    std::vector<Shape> shapes;
+    shapes.reserve(n_pools);
+    for (size_t i = 0; i < n_pools; ++i) {
+      shapes.push_back(inputs[i].shape());
+    }
+    return shapes;
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Inkling2PagedKvPathCommitBatch requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+#ifdef MLX_NODE_METAL_ENABLED
+    const size_t stride = has_scales_ ? 4u : 2u;
+    const size_t n_pools = num_layers_ * stride;
+    if (num_layers_ == 0u || inputs.size() != n_pools + 2u ||
+        outputs.size() != n_pools) {
+      throw std::invalid_argument(
+          "Inkling2PagedKvPathCommitBatch: invalid arity");
+    }
+
+    for (size_t i = 0; i < n_pools; ++i) {
+      outputs[i].copy_shared_buffer(inputs[i]);
+    }
+
+    const array& src_slots = inputs[n_pools];
+    const array& dst_slots = inputs[n_pools + 1u];
+    const uint32_t num_copies = static_cast<uint32_t>(src_slots.shape(0));
+    if (num_copies == 0u) {
+      return;
+    }
+
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+
+    // Prepare contiguous slot buffers BEFORE binding the compute pipeline state.
+    array src_c = ensure_row_contiguous(src_slots, s, enc);
+    array dst_c = ensure_row_contiguous(dst_slots, s, enc);
+
+    const uint64_t pool_capacity = inputs[0].shape(0) > 0
+        ? static_cast<uint64_t>(inputs[0].shape(0)) *
+            static_cast<uint64_t>(block_size_)
+        : 0ull;
+
+    enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
+        device,
+        "paged_kv_path_commit_batch",
+        "inkling2_paged_kv_path_commit_batch"));
+
+    constexpr size_t kMaxChunkUnscaled = 14u;
+    constexpr size_t kMaxChunkScaled = 7u;
+    const size_t max_chunk = has_scales_ ? kMaxChunkScaled : kMaxChunkUnscaled;
+
+    for (size_t l0 = 0; l0 < num_layers_;) {
+      size_t n_chunk = 0;
+      const void* chunk_ptrs[28];
+      size_t n_ptrs = 0;
+      while (n_chunk < max_chunk && l0 + n_chunk < num_layers_) {
+        const size_t base_out = (l0 + n_chunk) * stride;
+        bool conflict = false;
+        if (n_chunk > 0) {
+          for (size_t j = 0; j < stride && !conflict; ++j) {
+            const void* ptr = outputs[base_out + j].buffer().ptr();
+            for (size_t k = 0; k < n_ptrs; ++k) {
+              if (chunk_ptrs[k] == ptr) {
+                conflict = true;
+                break;
+              }
+            }
+          }
+        }
+        if (conflict) {
+          break;
+        }
+        for (size_t j = 0; j < stride; ++j) {
+          chunk_ptrs[n_ptrs++] = outputs[base_out + j].buffer().ptr();
+        }
+        ++n_chunk;
+      }
+
+      for (size_t i = 0; i < n_chunk; ++i) {
+        const size_t base_out = (l0 + i) * stride;
+        const int base_slot = static_cast<int>(i * stride);
+        for (size_t j = 0; j < stride; ++j) {
+          bind_inplace_pool_output(
+              enc, outputs[base_out + j], base_slot + static_cast<int>(j));
+        }
+      }
+      // Bind unused trailing writable slots to `outputs[l0 * stride]` (already
+      // bound at slot 0 in this chunk) rather than read-only `set_bytes`, so
+      // Metal API validation (`MTL_DEBUG_LAYER=1`) sees writable buffers on all
+      // `device uchar*` arguments with zero extra barriers or budget charge.
+      for (int slot = static_cast<int>(n_chunk * stride); slot < 28; ++slot) {
+        bind_inplace_pool_output(enc, outputs[l0 * stride], slot);
+      }
+      enc.set_input_array(src_c, 28);
+      enc.set_input_array(dst_c, 29);
+      Inkling2PagedKvPathCommitBatchParams params{
+          num_copies,
+          num_kv_heads_,
+          head_dim_,
+          block_size_,
+          kv_mode_,
+          static_cast<uint32_t>(n_chunk),
+          pool_capacity};
+      enc.set_bytes(params, 30);
+      enc.dispatch_threadgroups(
+          MTL::Size(num_kv_heads_, 1, static_cast<NS::UInteger>(n_chunk)),
+          MTL::Size(128, 1, 1));
+      l0 += n_chunk;
+    }
+#else
+    (void)inputs;
+    (void)outputs;
+    throw std::runtime_error("Inkling2PagedKvPathCommitBatch requires Metal");
+#endif
+  }
+
+ private:
+  size_t num_layers_;
+  uint32_t num_kv_heads_;
+  uint32_t head_dim_;
+  uint32_t block_size_;
+  uint32_t kv_mode_;
+  bool has_scales_;
 };
 
 // ============================================================================
@@ -4419,7 +4670,7 @@ class Inkling2Bf16LmHeadSoftcapArgmax : public fast::Custom {
         "bf16_lm_head_softcap_argmax_p1",
         p1_name));
     enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
+    bind_weight_zero_budget(enc, w, 1);
     enc.set_output_array(partial_vals, 2);
     enc.set_output_array(partial_idxs, 3);
     enc.set_bytes(p1_params, 4);
@@ -4496,11 +4747,18 @@ class Inkling2LmHeadQ8SoftcapArgmax : public fast::Custom {
     auto& device = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
+    MTL::ComputePipelineState* nax_p1 =
+        (metal::is_nax_available() && rows_ > resolved_q8_simd_max_m())
+        ? try_get_cached_inkling2_q8_nax_256(
+              device,
+              "lm_head_q8_softcap_argmax",
+              "inkling2_lm_head_q8_nax_softcap_argmax_p1")
+        : nullptr;
+    const bool use_nax = (nax_p1 != nullptr);
     array x = ensure_row_contiguous_aligned(inputs[0], 16u, s, enc);
     array w = ensure_row_contiguous_aligned(inputs[1], 16u, s, enc);
     array scales = ensure_row_contiguous(inputs[2], s, enc);
 
-    const bool use_nax = metal::is_nax_available() && rows_ > resolved_q8_simd_max_m();
     const uint32_t num_splits = use_nax
         ? std::max<uint32_t>(1u, (out_cols_ + 63u) / 64u)
         : std::min<uint32_t>(
@@ -4522,18 +4780,21 @@ class Inkling2LmHeadQ8SoftcapArgmax : public fast::Custom {
 
     Inkling2Q8SymParams p1_params{
         rows_, out_cols_, in_dim_, num_splits, softcap_, 0u, 0u, 0u};
-    const char* p1_name = use_nax
-        ? "inkling2_lm_head_q8_nax_softcap_argmax_p1"
-        : "inkling2_lm_head_q8_softcap_argmax_stage1";
-    enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-        device, "lm_head_q8_softcap_argmax", p1_name));
+    MTL::ComputePipelineState* p1_pipe = use_nax
+        ? nax_p1
+        : get_cached_inkling2_kernel(
+              device,
+              "lm_head_q8_softcap_argmax",
+              "inkling2_lm_head_q8_softcap_argmax_stage1");
+    enc.set_compute_pipeline_state(p1_pipe);
     enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
-    enc.set_input_array(scales, 2);
+    bind_weight_zero_budget(enc, w, 1);
+    bind_weight_zero_budget(enc, scales, 2);
     enc.set_output_array(partial_vals, 3);
     enc.set_output_array(partial_idxs, 4);
     enc.set_bytes(p1_params, 5);
-    enc.dispatch_threadgroups(MTL::Size(num_splits, 1, 1), MTL::Size(128, 1, 1));
+    const size_t p1_threads = use_nax ? 256 : 128;
+    enc.dispatch_threadgroups(MTL::Size(num_splits, 1, 1), MTL::Size(p1_threads, 1, 1));
 
     auto& out_ids = outputs[0];
     out_ids.set_data(allocator::malloc(out_ids.nbytes()));
@@ -4609,6 +4870,19 @@ class Inkling2LmHeadQ8Bf16 : public fast::Custom {
     auto& device = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
+    const bool want_nax = metal::is_nax_available() && rows_ > resolved_q8_simd_max_m();
+    const bool use_m8 = want_nax && rows_ <= 8u;
+    const bool use_m16 = want_nax && rows_ > 8u && rows_ <= 16u;
+    MTL::ComputePipelineState* nax_pipe = nullptr;
+    if (want_nax) {
+      const char* kname = use_m8
+          ? "inkling2_q8_sym_matmul_nax_m8_n32_bf16"
+          : (use_m16 ? "inkling2_q8_sym_matmul_nax_m8_bf16"
+                     : "inkling2_q8_sym_matmul_nax_bf16");
+      nax_pipe = try_get_cached_inkling2_q8_nax_256(
+          device, "q8_sym_matmul_nax_bf16", kname);
+    }
+    const bool use_nax = (nax_pipe != nullptr);
     array x = ensure_row_contiguous_aligned(inputs[0], 16u, s, enc);
     array w = ensure_row_contiguous_aligned(inputs[1], 16u, s, enc);
     array scales = ensure_row_contiguous(inputs[2], s, enc);
@@ -4619,32 +4893,27 @@ class Inkling2LmHeadQ8Bf16 : public fast::Custom {
     Inkling2Q8SymParams params{
         rows_, out_cols_, in_dim_, 0u, softcap_, 0u, flags, 0u};
 
-    if (metal::is_nax_available() && rows_ > resolved_q8_simd_max_m()) {
-      const bool use_m8 = rows_ <= 8u;
-      const uint32_t num_tgs = (out_cols_ + 31u) / 32u;
+    if (use_nax) {
+      const uint32_t tiles_m = (use_m8 || use_m16) ? 1u : ((rows_ + 31u) / 32u);
+      const uint32_t num_tgs = tiles_m * ((out_cols_ + 31u) / 32u);
       const uint32_t dummy = 0u;
-      const char* kname = use_m8 ? "inkling2_q8_sym_matmul_nax_m8_n32_bf16"
-                                 : "inkling2_q8_sym_matmul_nax_bf16";
-      enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-          device,
-          "q8_sym_matmul_nax_bf16",
-          kname));
+      enc.set_compute_pipeline_state(nax_pipe);
       enc.set_input_array(x, 0);
-      enc.set_input_array(w, 1);
-      enc.set_input_array(scales, 2);
+      bind_weight_zero_budget(enc, w, 1);
+      bind_weight_zero_budget(enc, scales, 2);
       enc.set_bytes(dummy, 3);
       enc.set_output_array(out, 4);
       enc.set_output_array(out, 5);
       enc.set_bytes(params, 6);
-      enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(128, 1, 1));
+      enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(256, 1, 1));
     } else {
       const uint32_t rows_per_tg = rows_ <= 16u ? 16u : 8u;
       const uint32_t num_tgs = (out_cols_ + rows_per_tg - 1u) / rows_per_tg;
       enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
           device, "lm_head_q8_bf16", "inkling2_lm_head_q8_bf16"));
       enc.set_input_array(x, 0);
-      enc.set_input_array(w, 1);
-      enc.set_input_array(scales, 2);
+      bind_weight_zero_budget(enc, w, 1);
+      bind_weight_zero_budget(enc, scales, 2);
       enc.set_output_array(out, 3);
       enc.set_bytes(params, 4);
       enc.dispatch_threadgroups(MTL::Size(num_tgs, 1, 1), MTL::Size(128, 1, 1));
@@ -4716,7 +4985,6 @@ class Inkling2Q8SymMatmul : public fast::Custom {
     auto& device = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
 
-    array x = ensure_row_contiguous_aligned(inputs[0], 16u, s, enc);
     array w = ensure_row_contiguous_aligned(inputs[1], 16u, s, enc);
     array scales = ensure_row_contiguous(inputs[2], s, enc);
     std::optional<array> w_aux;
@@ -4732,7 +5000,7 @@ class Inkling2Q8SymMatmul : public fast::Custom {
       out_aux_ptr = &outputs[1];
     }
     encode_q8_sym_matmul(
-        device, enc, x, w, scales,
+        device, enc, s, inputs[0], w, scales,
         w_aux ? &(*w_aux) : nullptr,
         out_main, out_aux_ptr,
         rows_, out_dim_, in_dim_, aux_dim_, out_dtype_);
@@ -4886,7 +5154,7 @@ class Inkling2OProjSconvResidual : public fast::Custom {
     // 1. Exact `o_proj` dispatch (Sym-Q8_0 or BF16) -> `proj_buf`
     if (is_q8_) {
       encode_q8_sym_matmul(
-          device, enc, x, w, *scales_opt, nullptr, proj_buf, nullptr,
+          device, enc, s, x, w, *scales_opt, nullptr, proj_buf, nullptr,
           rows_, out_dim_, in_dim_, 0u, bfloat16);
     } else {
       encode_bf16_linear(device, enc, x, w, proj_buf, rows_, out_dim_, in_dim_);
@@ -5193,7 +5461,7 @@ class Inkling2OProjSconvAttnRes : public fast::Custom {
     // 1. Exact `o_proj` dispatch (Sym-Q8_0 or BF16) -> `proj_buf`
     if (is_q8_) {
       encode_q8_sym_matmul(
-          device, enc, x, w, *scales_opt, nullptr, proj_buf, nullptr,
+          device, enc, s, x, w, *scales_opt, nullptr, proj_buf, nullptr,
           rows_, out_dim_, in_dim_, 0u, bfloat16);
     } else {
       encode_bf16_linear(device, enc, x, w, proj_buf, rows_, out_dim_, in_dim_);
@@ -5471,6 +5739,7 @@ const std::vector<std::string>& kernel_names() {
       "inkling2_sconv_k4_kv_prep_paged_bf16",
       "inkling2_qr_clip_sconv_k4_kv_prep_paged_bf16",
       "inkling2_paged_kv_path_commit",
+      "inkling2_paged_kv_path_commit_batch",
       "inkling2_block_attn_res_bf16_v2",
       "inkling2_block_attn_res_f32_v2",
       "inkling2_pair_rms_norm_f32",
@@ -6543,7 +6812,7 @@ bool mlx_inkling2_paged_kv_path_commit(
       !src_slots_ptr || !dst_slots_ptr ||
       !out_k_pool || !out_v_pool || !out_k_scale || !out_v_scale ||
       num_kv_heads == 0 || head_dim == 0 || block_size == 0 ||
-      (kv_mode > 2u && kv_mode != 4u)) {
+      kv_mode > 4u) {
     return false;
   }
   try {
@@ -6586,6 +6855,18 @@ bool mlx_inkling2_paged_kv_path_commit(
           k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
           k_pool.shape() != Shape{nb, nkv, hd / 8, bs, 8} ||
           v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+        return false;
+      }
+    } else if (kv_mode == 3u) {
+      if (hd % 16 != 0 ||
+          k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+          k_pool.shape() != Shape{nb, nkv, hd / 16, bs, 16} ||
+          v_pool.shape() != Shape{nb, nkv, hd, bs} ||
+          k_scale.dtype() != float32 || v_scale.dtype() != float32 ||
+          !k_scale.flags().row_contiguous || !v_scale.flags().row_contiguous ||
+          k_scale.offset() != 0 || v_scale.offset() != 0 ||
+          k_scale.shape() != Shape{nb, nkv, bs} ||
+          v_scale.shape() != Shape{nb, nkv, bs}) {
         return false;
       }
     } else if (kv_mode == 4u) {
@@ -6651,6 +6932,239 @@ bool mlx_inkling2_paged_kv_path_commit(
 #else
   (void)k_pool_ptr; (void)v_pool_ptr; (void)k_scale_ptr; (void)v_scale_ptr;
   (void)src_slots_ptr; (void)dst_slots_ptr;
+  (void)num_kv_heads; (void)head_dim; (void)block_size; (void)kv_mode;
+  return false;
+#endif
+}
+
+bool mlx_inkling2_paged_kv_path_commit_batch(
+    mlx_array* const* k_pools_ptr,
+    mlx_array* const* v_pools_ptr,
+    mlx_array* const* k_scales_ptr,
+    mlx_array* const* v_scales_ptr,
+    size_t num_layers,
+    mlx_array* src_slots_ptr,
+    mlx_array* dst_slots_ptr,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t block_size,
+    uint32_t kv_mode,
+    mlx_array** out_k_pools,
+    mlx_array** out_v_pools,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
+  constexpr size_t kMaxBatchLayers = 512u;
+  if (num_layers > 0u && num_layers <= kMaxBatchLayers) {
+    if (out_k_pools) {
+      for (size_t i = 0; i < num_layers; ++i) out_k_pools[i] = nullptr;
+    }
+    if (out_v_pools) {
+      for (size_t i = 0; i < num_layers; ++i) out_v_pools[i] = nullptr;
+    }
+    if (out_k_scales) {
+      for (size_t i = 0; i < num_layers; ++i) out_k_scales[i] = nullptr;
+    }
+    if (out_v_scales) {
+      for (size_t i = 0; i < num_layers; ++i) out_v_scales[i] = nullptr;
+    }
+  }
+#ifdef MLX_NODE_METAL_ENABLED
+  const bool has_scales = (kv_mode == 0u || kv_mode == 3u || kv_mode == 4u);
+  if (num_layers == 0u || num_layers > kMaxBatchLayers ||
+      !k_pools_ptr || !v_pools_ptr || !src_slots_ptr || !dst_slots_ptr ||
+      !out_k_pools || !out_v_pools ||
+      (has_scales &&
+       (!k_scales_ptr || !v_scales_ptr || !out_k_scales || !out_v_scales)) ||
+      num_kv_heads == 0u || head_dim == 0u || block_size == 0u ||
+      kv_mode > 4u) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::inkling2_ops;
+    if (!metal::is_available()) {
+      return false;
+    }
+    const auto& src_slots = *reinterpret_cast<array*>(src_slots_ptr);
+    const auto& dst_slots = *reinterpret_cast<array*>(dst_slots_ptr);
+    if (src_slots.ndim() != 1 || dst_slots.ndim() != 1 ||
+        src_slots.dtype() != int64 || dst_slots.dtype() != int64 ||
+        src_slots.shape(0) != dst_slots.shape(0)) {
+      return false;
+    }
+
+    const int nkv = static_cast<int>(num_kv_heads);
+    const int hd = static_cast<int>(head_dim);
+    const int bs = static_cast<int>(block_size);
+    if ((kv_mode == 1u && (hd % 8) != 0) || (kv_mode == 3u && (hd % 16) != 0)) {
+      return false;
+    }
+
+    const size_t stride = has_scales ? 4u : 2u;
+    std::vector<array> inputs;
+    std::vector<Shape> out_shapes;
+    std::vector<Dtype> out_dtypes;
+    inputs.reserve(num_layers * stride + 2u);
+    out_shapes.reserve(num_layers * stride);
+    out_dtypes.reserve(num_layers * stride);
+
+    int nb = 0;
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (!k_pools_ptr[l] || !v_pools_ptr[l]) {
+        return false;
+      }
+      const auto& k_pool = *reinterpret_cast<array*>(k_pools_ptr[l]);
+      const auto& v_pool = *reinterpret_cast<array*>(v_pools_ptr[l]);
+      if (!k_pool.flags().row_contiguous || !v_pool.flags().row_contiguous ||
+          k_pool.offset() != 0 || v_pool.offset() != 0 ||
+          k_pool.shape(0) <= 0 || k_pool.shape(0) != v_pool.shape(0)) {
+        return false;
+      }
+      if (l == 0) {
+        nb = k_pool.shape(0);
+      } else if (k_pool.shape(0) != nb) {
+        return false;
+      }
+      if (has_scales) {
+        if (!k_scales_ptr[l] || !v_scales_ptr[l]) {
+          return false;
+        }
+        const auto& k_scale = *reinterpret_cast<array*>(k_scales_ptr[l]);
+        const auto& v_scale = *reinterpret_cast<array*>(v_scales_ptr[l]);
+        if (k_scale.dtype() != float32 || v_scale.dtype() != float32 ||
+            !k_scale.flags().row_contiguous || !v_scale.flags().row_contiguous ||
+            k_scale.offset() != 0 || v_scale.offset() != 0 ||
+            k_scale.shape() != Shape{nb, nkv, bs} ||
+            v_scale.shape() != Shape{nb, nkv, bs}) {
+          return false;
+        }
+        if (kv_mode == 0u) {
+          if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+              k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+              v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+            return false;
+          }
+        } else if (kv_mode == 3u) {
+          if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+              k_pool.shape() != Shape{nb, nkv, hd / 16, bs, 16} ||
+              v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+            return false;
+          }
+        } else {
+          // kv_mode == 4u
+          if (k_pool.dtype() != int8 || v_pool.dtype() != int8 ||
+              k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+              v_pool.shape() != Shape{nb, nkv, bs, hd}) {
+            return false;
+          }
+        }
+        inputs.push_back(k_pool);
+        inputs.push_back(v_pool);
+        inputs.push_back(k_scale);
+        inputs.push_back(v_scale);
+        out_shapes.push_back(k_pool.shape());
+        out_shapes.push_back(v_pool.shape());
+        out_shapes.push_back(k_scale.shape());
+        out_shapes.push_back(v_scale.shape());
+        out_dtypes.push_back(k_pool.dtype());
+        out_dtypes.push_back(v_pool.dtype());
+        out_dtypes.push_back(k_scale.dtype());
+        out_dtypes.push_back(v_scale.dtype());
+      } else {
+        if (kv_mode == 1u) {
+          if (k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
+              k_pool.shape() != Shape{nb, nkv, hd / 8, bs, 8} ||
+              v_pool.shape() != Shape{nb, nkv, hd, bs}) {
+            return false;
+          }
+        } else {
+          // kv_mode == 2u
+          if (k_pool.dtype() != bfloat16 || v_pool.dtype() != bfloat16 ||
+              k_pool.shape() != Shape{nb, nkv, bs, hd} ||
+              v_pool.shape() != Shape{nb, nkv, bs, hd}) {
+            return false;
+          }
+        }
+        inputs.push_back(k_pool);
+        inputs.push_back(v_pool);
+        out_shapes.push_back(k_pool.shape());
+        out_shapes.push_back(v_pool.shape());
+        out_dtypes.push_back(k_pool.dtype());
+        out_dtypes.push_back(v_pool.dtype());
+      }
+    }
+
+    const int64_t pool_capacity =
+        static_cast<int64_t>(nb) * static_cast<int64_t>(block_size);
+    if (src_slots.shape(0) > 0) {
+      if (!src_slots.is_available() || !dst_slots.is_available() ||
+          !src_slots.data_shared_ptr() || !dst_slots.data_shared_ptr()) {
+        return false;
+      }
+      const int64_t s_stride = src_slots.strides(0);
+      const int64_t d_stride = dst_slots.strides(0);
+      const int64_t* s_data = src_slots.data<int64_t>();
+      const int64_t* d_data = dst_slots.data<int64_t>();
+      for (int i = 0; i < src_slots.shape(0); ++i) {
+        const int64_t sv = s_data[static_cast<int64_t>(i) * s_stride];
+        const int64_t dv = d_data[static_cast<int64_t>(i) * d_stride];
+        if (sv < 0 || dv < 0 || sv >= pool_capacity || dv >= pool_capacity) {
+          return false;
+        }
+      }
+    }
+
+    inputs.push_back(src_slots);
+    inputs.push_back(dst_slots);
+
+    auto s = to_stream(Device::gpu);
+    auto prim = std::make_shared<Inkling2PagedKvPathCommitBatch>(
+        s, num_layers, num_kv_heads, head_dim, block_size, kv_mode);
+    auto results = array::make_arrays(
+        std::move(out_shapes),
+        std::move(out_dtypes),
+        std::move(prim),
+        std::move(inputs));
+
+    for (size_t l = 0; l < num_layers; ++l) {
+      const size_t base = l * stride;
+      out_k_pools[l] =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[base + 0u])));
+      out_v_pools[l] =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[base + 1u])));
+      if (has_scales) {
+        out_k_scales[l] = reinterpret_cast<mlx_array*>(
+            new array(std::move(results[base + 2u])));
+        out_v_scales[l] = reinterpret_cast<mlx_array*>(
+            new array(std::move(results[base + 3u])));
+      }
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_paged_kv_path_commit_batch", e.what());
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (out_k_pools[l]) {
+        delete reinterpret_cast<mlx::core::array*>(out_k_pools[l]);
+        out_k_pools[l] = nullptr;
+      }
+      if (out_v_pools[l]) {
+        delete reinterpret_cast<mlx::core::array*>(out_v_pools[l]);
+        out_v_pools[l] = nullptr;
+      }
+      if (has_scales && out_k_scales && out_k_scales[l]) {
+        delete reinterpret_cast<mlx::core::array*>(out_k_scales[l]);
+        out_k_scales[l] = nullptr;
+      }
+      if (has_scales && out_v_scales && out_v_scales[l]) {
+        delete reinterpret_cast<mlx::core::array*>(out_v_scales[l]);
+        out_v_scales[l] = nullptr;
+      }
+    }
+    return false;
+  }
+#else
+  (void)k_pools_ptr; (void)v_pools_ptr; (void)k_scales_ptr; (void)v_scales_ptr;
+  (void)num_layers; (void)src_slots_ptr; (void)dst_slots_ptr;
   (void)num_kv_heads; (void)head_dim; (void)block_size; (void)kv_mode;
   return false;
 #endif

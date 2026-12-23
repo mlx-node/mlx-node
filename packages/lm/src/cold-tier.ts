@@ -45,14 +45,13 @@ import { MODEL_FAMILY_DATA } from './family-data.js';
  *  - `gemma4` owns full and sliding attention in distinct paged groups. The
  *    full-attention chain is authoritative and one grouped sliding sidecar
  *    restores every sliding group at the same exact boundary, atomically.
- *  - `muse_glimmer` uses the same hybrid contract for its 13 full-attention
- *    and 39 sliding-attention layers.
  *  - `lfm2` / `lfm2_moe` keep ShortConv state outside the full-attention pool.
  *    A `ColdGroup::ConvState` sidecar persists that state at the same exact
  *    boundary; missing or malformed state reconciles down or restarts at zero.
  *
- * `qwen3_5` / `qwen3_5_moe` are not in it: like Splash, their SSD tier holds
- * DFlash2 states, not per-turn KV, so a KV chain alone never backs a prefix.
+ * `qwen3_5` / `qwen3_5_moe` / `inkling2` / `muse_glimmer` / `nemochonk` are not
+ * in it: like Splash, their SSD tier holds per-model StateDisk / DFlash2 states,
+ * not per-turn KV in the process tier, so a KV chain alone never backs a prefix.
  * Nor are `qwen4_exp` and `hy_v4_flash`: their prefix states and their
  * chains live in the model's own tier ({@link COLD_TIER_STATE_FAMILIES}).
  *

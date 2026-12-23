@@ -32,7 +32,7 @@ async fn muse_glimmer_cold_tier_restart_parity() {
         config.cache_owner_id = Some(owner.clone());
         config.cache_root_owner_id = Some(owner);
         config.enable_mtp = Some(false);
-        let model = MuseGlimmerModel::load(model_dir.to_string_lossy().into_owned()).await?;
+        let model = MuseGlimmerModel::load(model_dir.to_string_lossy().into_owned(), None).await?;
         model.chat_session_start(messages, Some(config)).await
     })
     .await;

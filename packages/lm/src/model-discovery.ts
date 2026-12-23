@@ -13,6 +13,8 @@ import {
   familyTraitsFor,
   NON_GENERATIVE_FAMILY_IDS,
   familyDataFor,
+  hasMuseGlimmer15ReasoningEffortTemplate,
+  MUSE_GLIMMER_15_SAMPLING_DEFAULTS,
   reasoningEffortsFor,
   type FamilyTraits,
   type LaunchPreset,
@@ -1696,28 +1698,6 @@ export async function discoverLocalChatModels(
       if (debug) console.warn(`[mlx] skip ${path}: no launch preset for ${modelType}`);
       return;
     }
-    let preset: LaunchPreset = basePreset;
-    if (!decision) {
-      // Unified sampling default precedence matching native loaders:
-      // family preset < GGUF `general.sampling.*` < `generation_config.json` (when loaded).
-      // Native `qwen4_exp` GGUF builds assets strictly from embedded GGUF metadata and
-      // ignores adjacent JSON files, so skip sibling `generation_config.json` for `qwen4_exp` GGUFs.
-      const ggufSampling = format === 'gguf' ? ggufMetadata?.sampling : undefined;
-      const canReadGenerationConfig = format === 'mlx' || (modelType !== 'qwen4_exp' && metadataRoot !== modelsDirReal);
-      const generationSampling = canReadGenerationConfig
-        ? await readGenerationConfigSamplingOverlay(metadataRoot)
-        : undefined;
-      if (ggufSampling !== undefined || generationSampling !== undefined) {
-        preset = {
-          ...basePreset,
-          sampling: {
-            ...basePreset.sampling,
-            ...ggufSampling,
-            ...generationSampling,
-          },
-        };
-      }
-    }
     const baseTraits = decision
       ? { reasoning: false, thinkingLevels: {}, fallbackContextWindow: decisionContextCap }
       : familyTraitsFor(modelType);
@@ -1727,7 +1707,8 @@ export async function discoverLocalChatModels(
     }
 
     // Qwen3.5/3.6 and Qwen3.8 share `qwen3_5` (and potentially `qwen3_5_moe`);
-    // Qwen3.8-Flash-Next and Qwen4-35B-A3B share `qwen4_exp`.
+    // Qwen3.8-Flash-Next and Qwen4-35B-A3B share `qwen4_exp`;
+    // Muse-Glimmer 1.0 and 1.5 share `muse_glimmer`.
     // For `qwen3_5`/`qwen3_5_moe` GGUFs, mirror native GGUF preparation
     // (`gguf_plan.rs` + `write_embedded_gpt2_tokenizer`): native only
     // materializes the GGUF's embedded `tokenizer.chat_template` when
@@ -1737,11 +1718,19 @@ export async function discoverLocalChatModels(
     // (`qwen4_exp/gguf.rs::assets_in`) ALWAYS builds its tokenizer and chat
     // template strictly from embedded GGUF metadata and ignores adjacent
     // `tokenizer.json`/`tokenizer_config.json`/`chat_template.jinja` sidecars.
+    let chatTemplate: string | undefined;
     let traits = baseTraits;
-    if (!decision && (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'qwen4_exp')) {
-      let chatTemplate: string | undefined;
+    if (
+      !decision &&
+      (modelType === 'qwen3_5' ||
+        modelType === 'qwen3_5_moe' ||
+        modelType === 'qwen4_exp' ||
+        modelType === 'muse_glimmer')
+    ) {
       if (modelType === 'qwen4_exp' && format === 'gguf') {
         chatTemplate = ggufMetadata?.hasEmbeddedGpt2Tokenizer === true ? ggufMetadata.chatTemplate : undefined;
+      } else if (modelType === 'muse_glimmer' && format === 'gguf') {
+        chatTemplate = (await readDirectoryChatTemplate(metadataRoot)) ?? ggufMetadata?.chatTemplate;
       } else {
         const ggufMaterializesTemplate =
           format === 'gguf' &&
@@ -1755,6 +1744,31 @@ export async function discoverLocalChatModels(
       const resolvedEfforts = reasoningEffortsFor(modelType, { chatTemplate });
       if (resolvedEfforts !== baseTraits.reasoningEfforts) {
         traits = { ...baseTraits, reasoningEfforts: resolvedEfforts };
+      }
+    }
+
+    let preset: LaunchPreset = basePreset;
+    if (!decision) {
+      // Unified sampling default precedence matching native loaders:
+      // family preset (or Muse-Glimmer 1.5 template default) < GGUF `general.sampling.*` < `generation_config.json`.
+      // Native `qwen4_exp` GGUF builds assets strictly from embedded GGUF metadata and
+      // ignores adjacent JSON files, so skip sibling `generation_config.json` for `qwen4_exp` GGUFs.
+      const isMuseGlimmer15 = modelType === 'muse_glimmer' && hasMuseGlimmer15ReasoningEffortTemplate(chatTemplate);
+      const defaultSampling = isMuseGlimmer15 ? MUSE_GLIMMER_15_SAMPLING_DEFAULTS : basePreset.sampling;
+      const ggufSampling = format === 'gguf' ? ggufMetadata?.sampling : undefined;
+      const canReadGenerationConfig = format === 'mlx' || (modelType !== 'qwen4_exp' && metadataRoot !== modelsDirReal);
+      const generationSampling = canReadGenerationConfig
+        ? await readGenerationConfigSamplingOverlay(metadataRoot)
+        : undefined;
+      if (isMuseGlimmer15 || ggufSampling !== undefined || generationSampling !== undefined) {
+        preset = {
+          ...basePreset,
+          sampling: {
+            ...defaultSampling,
+            ...ggufSampling,
+            ...generationSampling,
+          },
+        };
       }
     }
 

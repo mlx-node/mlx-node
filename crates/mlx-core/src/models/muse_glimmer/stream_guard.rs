@@ -235,9 +235,9 @@ pub(super) const MARKER_LITERALS: &[&str] = &[
     "</atem:parameter>",
 ];
 
-/// `user` and `self` are in the protocol, so they must fit whatever tool list the
-/// caller declares — including none at all.
-const BUILTIN_RECIPIENT_CHARS: usize = 4;
+/// `user`, `self`, and `commentary` are in the protocol, so they must fit
+/// whatever tool list the caller declares — including none at all.
+const BUILTIN_RECIPIENT_CHARS: usize = COMMENTARY_RECIPIENT.len();
 
 /// Absolute bound on the header region, whatever recipient allowance the caller
 /// asks for. Purely a memory bound: it exists so an unbounded header stays
@@ -299,13 +299,18 @@ pub(super) const ATEM_OPEN: &str = "<atem:";
 pub(super) const ATEM_CLOSE: &str = "</atem:";
 pub(super) const ATEM_CALLS_OPEN: &str = "<atem:function_calls>";
 pub(super) const ATEM_CALLS_CLOSE: &str = "</atem:function_calls>";
+const ATEM_INVOKE_OPEN_PREFIX: &str = "<atem:invoke";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM_OPEN_PREFIX: &str = "<atem:parameter";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
 /// The only role this guard recognizes on generated-message headers.
 pub(super) const ASSISTANT_ROLE: &str = "assistant";
-/// The two recipients the protocol reserves for TEXT, named rather than spelled
-/// inline in [`channel_for`] so that one source of truth answers both "which channel
-/// does the guard route this recipient to" and "which header must the spec's
-/// `open_pattern` open".
+/// The recipients the protocol reserves for TEXT, named rather than spelled
+/// inline in [`channel_for`] so that one source of truth answers both "which
+/// channel does the guard route this recipient to" and "which headers the parser
+/// treats as text rather than tool calls".
 pub(super) const CONTENT_RECIPIENT: &str = "user";
+pub(super) const COMMENTARY_RECIPIENT: &str = "commentary";
 pub(super) const REASONING_RECIPIENT: &str = "self";
 /// The turn's **first** header, byte for byte: one ASCII space then `to=`. Its
 /// `<|start|>assistant` came from the generation prompt, not the stream.
@@ -383,7 +388,8 @@ mod channel_vis {
     /// Which channel the current message's `to=` value selected.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Channel {
-        /// `to=user` — the answer, and the only channel that is ever emitted.
+        /// `to=user` or `to=commentary` — user-visible text, and the only
+        /// channel that is ever emitted.
         Content,
         /// `to=self` — chain-of-thought.
         Reasoning,
@@ -393,6 +399,79 @@ mod channel_vis {
     }
 }
 use channel_vis::Channel;
+
+/// Which non-tool channel [`State::InText`] is reading. Separating text channels
+/// from [`State::InToolCall`] makes it structurally impossible for a text channel
+/// to arm the ATEM XML tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextChannel {
+    /// `to=user` or `to=commentary` — streamed to the user.
+    Content,
+    /// `to=self` — suppressed chain-of-thought.
+    Reasoning,
+}
+
+/// Incremental ATEM XML structure state inside a [`Channel::ToolCall`] message.
+///
+/// Muse-Glimmer 1.5 emits parallel tool calls as consecutive assistant messages
+/// separated by `<|eom|>`:
+///
+/// ```text
+/// <|start|>assistant to=tool_a<|message|><atem:function_calls>
+/// <atem:invoke name="tool_a">...</atem:invoke>
+/// </atem:function_calls><|eom|><|start|>assistant to=tool_b<|message|>...
+/// ```
+///
+/// Tracking open/close state incrementally lets `<|eom|>` transition cleanly to
+/// [`State::AwaitingHeader`] once an ATEM block is cleanly closed
+/// ([`Self::AfterCallsClose`] or [`Self::AfterBareInvoke`]), while keeping every
+/// unclosed or malformed ATEM body fail-closed (`TurnEnd::Refused` on `<|eom|>`
+/// or `<|start|>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolXmlState {
+    /// Before any `<atem:` / `</atem:` markup has appeared in this tool message.
+    /// Leading whitespace is ignored; non-whitespace prose marks `saw_non_ws` so
+    /// a later `<atem:` transitions straight to [`Self::Malformed`].
+    BeforeXml { saw_non_ws: bool },
+    /// Inside `<atem:function_calls>...</atem:function_calls>`, expecting
+    /// whitespace, `<atem:invoke ...>`, or `</atem:function_calls>`.
+    InCalls,
+    /// Saw `<atem:invoke` plus whitespace; scanning attributes until unquoted `>`.
+    /// Tracking `in_quote` lets tool names containing `>` (e.g. `name="a>b"`)
+    /// survive without closing the tag early.
+    InInvokeOpenTag { wrapped: bool, in_quote: bool },
+    /// Inside `<atem:invoke ...>...</atem:invoke>`, expecting whitespace,
+    /// `<atem:parameter ...>`, or `</atem:invoke>`.
+    InInvoke { wrapped: bool },
+    /// Saw `<atem:parameter` plus whitespace; scanning attributes until unquoted `>`.
+    InParamOpenTag { wrapped: bool, in_quote: bool },
+    /// Inside `<atem:parameter ...>...</atem:parameter>`. Arbitrary body bytes
+    /// stream through in O(1) memory until `</atem:parameter>`.
+    InParamValue { wrapped: bool },
+    /// Cleanly closed bare `</atem:invoke>` (no `<atem:function_calls>` wrapper).
+    /// Another `<atem:invoke ...>` or whitespace + `<|eom|>`/`<|eot|>`/`<|end_of_text|>`
+    /// may follow; any other non-whitespace transitions to [`Self::Malformed`].
+    AfterBareInvoke,
+    /// Cleanly closed `</atem:function_calls>`. Only whitespace + `<|eom|>` /
+    /// `<|eot|>` / `<|end_of_text|>` may follow; any other non-whitespace
+    /// transitions to [`Self::Malformed`].
+    AfterCallsClose,
+    /// Malformed or unexpected markup around ATEM XML. Fail-closed: `<|eom|>` and
+    /// `<|start|>` stop with [`TurnEnd::Refused`]; `<|eot|>`/`<|end_of_text|>` stop
+    /// with [`TurnEnd::Terminator`].
+    Malformed,
+}
+
+/// Result of matching a literal ATEM tag at byte 0 of a non-empty `pending` slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagMatch {
+    /// Complete tag matched; value is bytes to drain from `pending`.
+    Matched(usize),
+    /// `pending` is still a strict prefix of this tag; wait for more input.
+    Incomplete,
+    /// `pending` cannot match this tag.
+    NoMatch,
+}
 
 /// What a (possibly incomplete) header region is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,19 +489,13 @@ enum State {
     /// Before `<|message|>`: routing metadata. Never emitted, never dropped —
     /// the role and the `to=` value both live here and are needed whole.
     AwaitingHeader,
-    /// Inside a message body.
-    ///
-    /// `xml` latches once `<atem:` or `</atem:` appears **in a
-    /// [`Channel::ToolCall`] message**, and then suppresses the rest of it: that is
-    /// a real tool payload, and the guard cannot tell a terminated one from one
-    /// whose remainder would be handed to the next header, so it fails closed.
-    ///
-    /// It does NOT latch on a text channel. The same characters in a `to=user`
-    /// answer or a `to=self` thought are prose the recipient makes prose, and
-    /// suppressing them truncated answers and killed turns. `Content`/`Reasoning`
-    /// with `xml: true` is therefore unreachable, and [`StreamGuard::scan`] fails
-    /// closed if it ever occurs.
-    InMessage { channel: Channel, xml: bool },
+    /// Inside a text channel (`to=user`, `to=commentary`, or `to=self`).
+    /// ATEM markup here is prose — never tracked or refused.
+    InText(TextChannel),
+    /// Inside a tool-call channel (`to=<tool>`), tracking ATEM XML open/close
+    /// state so cleanly closed parallel tool calls can continue across `<|eom|>`
+    /// while unclosed or malformed XML stays fail-closed.
+    InToolCall(ToolXmlState),
 }
 
 /// Guards one assistant turn's token stream.
@@ -518,6 +591,8 @@ pub struct StreamGuard {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub tokens: usize,
+    /// Number of body tokens observed inside `to=self` reasoning messages.
+    reasoning_tokens: u32,
     /// Whether the turn is over, and WHY — see [`TurnEnd`]. Replaces a bare `bool`
     /// so there is exactly one place that records the reason, set by the single
     /// [`Self::seal`] every terminal path already goes through.
@@ -596,6 +671,7 @@ impl StreamGuard {
             header_allowance,
             messages: 0,
             tokens: 0,
+            reasoning_tokens: 0,
             end: TurnEnd::Open,
         }
     }
@@ -748,7 +824,11 @@ impl StreamGuard {
             self.pending.push_str(&piece);
         }
 
+        let was_reasoning = self.state == State::InText(TextChannel::Reasoning);
         self.scan();
+        if was_reasoning && self.state == State::InText(TextChannel::Reasoning) {
+            self.reasoning_tokens = self.reasoning_tokens.saturating_add(1);
+        }
         // The allowance is spent, so the turn is over on THIS id rather than on the
         // next one — a caller that stops at exactly `max_tokens` must not have to
         // sample a token it may not have just to be told its budget ran out.
@@ -855,6 +935,18 @@ impl StreamGuard {
     /// Stable after [`Self::flush`], like [`Self::raw_turn`].
     pub fn turn_end(&self) -> TurnEnd {
         self.end
+    }
+
+    /// True while the guard is currently reading body tokens of a `to=self`
+    /// reasoning message.
+    pub fn is_in_reasoning(&self) -> bool {
+        self.state == State::InText(TextChannel::Reasoning)
+    }
+
+    /// Exact number of body tokens observed on the `to=self` reasoning channel
+    /// during this turn (excluding header and control-marker tokens).
+    pub fn reasoning_tokens(&self) -> u32 {
+        self.reasoning_tokens
     }
 
     /// Whether the turn is over at all. The `bool` this field used to be.
@@ -1007,13 +1099,7 @@ impl StreamGuard {
     pub fn flush(&mut self) -> String {
         let mut out = std::mem::take(&mut self.ready);
         let tail = std::mem::take(&mut self.pending);
-        if matches!(
-            self.state,
-            State::InMessage {
-                channel: Channel::Content,
-                xml: false
-            }
-        ) {
+        if self.state == State::InText(TextChannel::Content) {
             out.push_str(strip_partial_marker(&tail, CONTROL_MARKERS));
         }
         // `seal` keeps whatever reason a terminal path already recorded, so this
@@ -1143,82 +1229,22 @@ impl StreamGuard {
                         self.stop(TurnEnd::Refused);
                         return;
                     }
-                    self.state = State::InMessage {
-                        channel,
-                        xml: false,
+                    self.state = match channel {
+                        Channel::Content => State::InText(TextChannel::Content),
+                        Channel::Reasoning => State::InText(TextChannel::Reasoning),
+                        Channel::ToolCall => {
+                            State::InToolCall(ToolXmlState::BeforeXml { saw_non_ws: false })
+                        }
                     };
                 }
-                // A latched TOOL body is fail-closed at every marker that could
-                // end it. `<|eot|>`/`<|end_of_text|>` end the turn anyway; both
-                // `<|eom|>` and `<|start|>` would otherwise hand the remainder of
-                // an unterminated payload to a fresh header, and an unanchored
-                // ` to=user<|message|>` after it streamed the rest of the tool
-                // call as the answer. `output_parser::parse` rules the same way:
-                // a tool body it could not delimit makes the rest of the input
-                // unstructured, and resuming inside it is how a payload becomes
-                // the answer.
-                //
-                // The channel is MATCHED here, not discarded with `..`. Ignoring it
-                // is what made this arm kill a turn over an answer's own prose: the
-                // recipient is what decides whether an ATEM block is an action, and
-                // this arm's whole justification is about a real tool payload.
-                State::InMessage {
-                    channel: Channel::ToolCall,
-                    xml: true,
-                } => {
-                    if let Some((i, marker)) =
-                        self.earliest_with_authority(&[EOM, EOT, EOS, START], CONTROL_MARKERS)
-                    {
-                        self.resolve(i, false);
-                        // `<|eot|>`/`<|end_of_text|>` are the model ending its turn;
-                        // `<|eom|>`/`<|start|>` are this arm failing closed on a tool
-                        // body it could not delimit, which is a refusal.
-                        self.stop(match marker {
-                            EOT | EOS => TurnEnd::Terminator,
-                            _ => TurnEnd::Refused,
-                        });
-                    }
-                    return;
-                }
-                // `xml` latches on the tool channel and nowhere else, so a latched
-                // text channel is unreachable. Fail closed rather than run the arm
-                // above on an answer, which is the bug this gating fixed — and if a
-                // future edit puts the ATEM needles back on a text channel, the turn
-                // stops here and the seam tests say so, rather than silently
-                // suppressing prose again.
-                State::InMessage { xml: true, .. } => {
-                    self.stop(TurnEnd::Refused);
-                    return;
-                }
-                State::InMessage {
-                    channel,
-                    xml: false,
-                } => {
-                    let emit = channel == Channel::Content;
+                State::InText(text_channel) => {
+                    let emit = text_channel == TextChannel::Content;
                     // `<atem:` opens a CALL only where `chat_template.jinja` renders
-                    // one: a message addressed to a TOOL. In a `to=user` answer or a
-                    // `to=self` thought the same characters are prose — most often
-                    // because a human asked how the tools work — so they are not a
+                    // one: a message addressed to a TOOL. In `to=user`, `to=commentary`,
+                    // or `to=self`, the same characters are prose — so they are not a
                     // marker here at all, and the text keeps flowing on whatever
                     // channel it was written in.
-                    //
-                    // `output_parser` has ruled exactly this since fix round 3
-                    // (`an_atem_block_is_an_action_only_in_a_tool_channel_message`,
-                    // `an_atem_block_in_an_answer_stays_in_the_answer`). One needle
-                    // set for every channel was the disagreement: it truncated an
-                    // answer at the tag, and — because a latched body is fail-closed
-                    // at `<|eom|>` and `<|start|>` — it ENDED THE TURN over a thought
-                    // that quoted the syntax, so the real answer was never generated.
-                    let needles: &[&str] = if channel == Channel::ToolCall {
-                        &[EOM, EOT, EOS, START, MSG, ATEM_OPEN, ATEM_CLOSE]
-                    } else {
-                        &[EOM, EOT, EOS, START, MSG]
-                    };
-                    // Provenance-GATED for the control needles, text-matched for the
-                    // ATEM literals. A `<|eot|>` the model typed out closes nothing
-                    // here, exactly as it closes nothing in
-                    // `output_parser::earliest_terminator`, so the two sides now agree
-                    // on the bytes they used to split over.
+                    let needles: &[&str] = &[EOM, EOT, EOS, START, MSG];
                     let Some((i, marker)) = self.earliest_with_authority(needles, CONTROL_MARKERS)
                     else {
                         return; // need more input
@@ -1244,22 +1270,332 @@ impl StreamGuard {
                         MSG => {
                             self.pending.drain(..MSG.len());
                         }
-                        // Only in the needle set on the tool channel, so the guard
-                        // is redundant — and deliberately so: it is the one line
-                        // that makes "an action needs a tool recipient" impossible
-                        // to lose by editing the needle list alone.
-                        ATEM_OPEN | ATEM_CLOSE if channel == Channel::ToolCall => {
-                            self.pending.drain(..marker.len());
-                            self.state = State::InMessage { channel, xml: true };
-                        }
-                        // Unreachable while `needles` and these arms agree. Fail
-                        // closed rather than latching `xml` for a needle nobody
-                        // taught this match about.
                         _ => {
                             self.stop(TurnEnd::Refused);
                             return;
                         }
                     }
+                }
+                State::InToolCall(ToolXmlState::BeforeXml { mut saw_non_ws }) => {
+                    let needles: &[&str] = &[EOM, EOT, EOS, START, MSG, ATEM_OPEN, ATEM_CLOSE];
+                    let Some((i, marker)) = self.earliest_with_authority(needles, CONTROL_MARKERS)
+                    else {
+                        return; // need more input
+                    };
+                    if !saw_non_ws && self.pending[..i].chars().any(|c| !c.is_whitespace()) {
+                        saw_non_ws = true;
+                    }
+                    self.resolve(i, false);
+                    match marker {
+                        EOT | EOS => {
+                            self.stop(TurnEnd::Terminator);
+                            return;
+                        }
+                        EOM => {
+                            self.pending.drain(..EOM.len());
+                            self.state = State::AwaitingHeader;
+                        }
+                        START => {
+                            self.state = State::AwaitingHeader;
+                        }
+                        MSG => {
+                            self.pending.drain(..MSG.len());
+                            self.state =
+                                State::InToolCall(ToolXmlState::BeforeXml { saw_non_ws: true });
+                        }
+                        // A closing `</atem:` before any opener, or an opener after
+                        // non-whitespace junk: fail closed in `Malformed` without
+                        // draining `pending` so any control marker behind it is
+                        // handled on the next iteration.
+                        ATEM_CLOSE => {
+                            self.state = State::InToolCall(ToolXmlState::Malformed);
+                        }
+                        ATEM_OPEN if saw_non_ws => {
+                            self.state = State::InToolCall(ToolXmlState::Malformed);
+                        }
+                        ATEM_OPEN => {
+                            let calls = match_exact_tag(&self.pending, ATEM_CALLS_OPEN);
+                            let invoke = match_open_tag(&self.pending, ATEM_INVOKE_OPEN_PREFIX);
+                            match (calls, invoke) {
+                                (TagMatch::Matched(n), _) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(ToolXmlState::InCalls);
+                                }
+                                (_, TagMatch::Matched(n)) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(ToolXmlState::InInvokeOpenTag {
+                                        wrapped: false,
+                                        in_quote: false,
+                                    });
+                                }
+                                (TagMatch::Incomplete, _) | (_, TagMatch::Incomplete) => {
+                                    // Keep `saw_non_ws` updated and wait for the rest of
+                                    // the tag (length <= 21 <= HOLD_BACK_CHARS).
+                                    self.state =
+                                        State::InToolCall(ToolXmlState::BeforeXml { saw_non_ws });
+                                    return;
+                                }
+                                (TagMatch::NoMatch, TagMatch::NoMatch) => {
+                                    self.state = State::InToolCall(ToolXmlState::Malformed);
+                                }
+                            }
+                        }
+                        _ => {
+                            self.stop(TurnEnd::Refused);
+                            return;
+                        }
+                    }
+                }
+                State::InToolCall(
+                    xml_state @ (ToolXmlState::InCalls
+                    | ToolXmlState::InInvoke { .. }
+                    | ToolXmlState::AfterBareInvoke
+                    | ToolXmlState::AfterCallsClose),
+                ) => {
+                    let ws_len = self.pending.len()
+                        - self.pending.trim_start_matches(char::is_whitespace).len();
+                    if ws_len > 0 {
+                        self.pending.drain(..ws_len);
+                    }
+                    if self.pending.is_empty() {
+                        return;
+                    }
+                    let base = self.pending_start();
+                    let mut matched_control = None;
+                    for &marker in &[EOT, EOS, EOM, START] {
+                        if self.pending.starts_with(marker)
+                            && self.has_authority(base..base + marker.len())
+                        {
+                            matched_control = Some(marker);
+                            break;
+                        }
+                    }
+                    if let Some(marker) = matched_control {
+                        match marker {
+                            EOT | EOS => {
+                                self.stop(TurnEnd::Terminator);
+                                return;
+                            }
+                            EOM => {
+                                if matches!(
+                                    xml_state,
+                                    ToolXmlState::AfterBareInvoke | ToolXmlState::AfterCallsClose
+                                ) {
+                                    self.pending.drain(..EOM.len());
+                                    self.state = State::AwaitingHeader;
+                                    continue;
+                                }
+                                // `<|eom|>` arrived while `<atem:function_calls>` or
+                                // `<atem:invoke>` was still open: fail closed.
+                                self.stop(TurnEnd::Refused);
+                                return;
+                            }
+                            // `<|start|>` without a preceding `<|eom|>` inside/after an
+                            // ATEM tool body is never valid protocol: fail closed.
+                            START => {
+                                self.stop(TurnEnd::Refused);
+                                return;
+                            }
+                            _ => {
+                                self.stop(TurnEnd::Refused);
+                                return;
+                            }
+                        }
+                    }
+                    match xml_state {
+                        ToolXmlState::InCalls => {
+                            let invoke = match_open_tag(&self.pending, ATEM_INVOKE_OPEN_PREFIX);
+                            let close = match_exact_tag(&self.pending, ATEM_CALLS_CLOSE);
+                            match (invoke, close) {
+                                (TagMatch::Matched(n), _) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(ToolXmlState::InInvokeOpenTag {
+                                        wrapped: true,
+                                        in_quote: false,
+                                    });
+                                }
+                                (_, TagMatch::Matched(n)) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(ToolXmlState::AfterCallsClose);
+                                }
+                                (TagMatch::Incomplete, _) | (_, TagMatch::Incomplete) => return,
+                                (TagMatch::NoMatch, TagMatch::NoMatch) => {
+                                    self.state = State::InToolCall(ToolXmlState::Malformed);
+                                }
+                            }
+                        }
+                        ToolXmlState::InInvoke { wrapped } => {
+                            let param = match_open_tag(&self.pending, ATEM_PARAM_OPEN_PREFIX);
+                            let close = match_exact_tag(&self.pending, ATEM_INVOKE_CLOSE);
+                            match (param, close) {
+                                (TagMatch::Matched(n), _) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(ToolXmlState::InParamOpenTag {
+                                        wrapped,
+                                        in_quote: false,
+                                    });
+                                }
+                                (_, TagMatch::Matched(n)) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(if wrapped {
+                                        ToolXmlState::InCalls
+                                    } else {
+                                        ToolXmlState::AfterBareInvoke
+                                    });
+                                }
+                                (TagMatch::Incomplete, _) | (_, TagMatch::Incomplete) => return,
+                                (TagMatch::NoMatch, TagMatch::NoMatch) => {
+                                    self.state = State::InToolCall(ToolXmlState::Malformed);
+                                }
+                            }
+                        }
+                        ToolXmlState::AfterBareInvoke => {
+                            match match_open_tag(&self.pending, ATEM_INVOKE_OPEN_PREFIX) {
+                                TagMatch::Matched(n) => {
+                                    self.pending.drain(..n);
+                                    self.state = State::InToolCall(ToolXmlState::InInvokeOpenTag {
+                                        wrapped: false,
+                                        in_quote: false,
+                                    });
+                                }
+                                TagMatch::Incomplete => return,
+                                TagMatch::NoMatch => {
+                                    self.state = State::InToolCall(ToolXmlState::Malformed);
+                                }
+                            }
+                        }
+                        ToolXmlState::AfterCallsClose => {
+                            // Only whitespace + provenanced terminator / `<|eom|>` is
+                            // legal after `</atem:function_calls>`.
+                            self.state = State::InToolCall(ToolXmlState::Malformed);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                State::InToolCall(
+                    open_state @ (ToolXmlState::InInvokeOpenTag { wrapped, in_quote }
+                    | ToolXmlState::InParamOpenTag { wrapped, in_quote }),
+                ) => {
+                    let is_invoke = matches!(open_state, ToolXmlState::InInvokeOpenTag { .. });
+                    let stop_marker = self.earliest_with_authority(
+                        &[EOT, EOS, EOM, START, MSG, ATEM_OPEN, ATEM_CLOSE],
+                        CONTROL_MARKERS,
+                    );
+                    let limit = match stop_marker {
+                        Some((i, _)) => i,
+                        None => strip_partial_marker(&self.pending, MARKER_LITERALS).len(),
+                    };
+                    // `"` (0x22) and `>` (0x3E) are ASCII, so their byte positions
+                    // and `pos + 1` are always valid UTF-8 char boundaries.
+                    let next_delim = self.pending.as_bytes()[..limit]
+                        .iter()
+                        .position(|&b| b == b'"' || (!in_quote && b == b'>'));
+                    if let Some(pos) = next_delim {
+                        let b = self.pending.as_bytes()[pos];
+                        self.pending.drain(..pos + 1);
+                        if b == b'"' {
+                            let next_quote = !in_quote;
+                            self.state = State::InToolCall(if is_invoke {
+                                ToolXmlState::InInvokeOpenTag {
+                                    wrapped,
+                                    in_quote: next_quote,
+                                }
+                            } else {
+                                ToolXmlState::InParamOpenTag {
+                                    wrapped,
+                                    in_quote: next_quote,
+                                }
+                            });
+                        } else {
+                            self.state = State::InToolCall(if is_invoke {
+                                ToolXmlState::InInvoke { wrapped }
+                            } else {
+                                ToolXmlState::InParamValue { wrapped }
+                            });
+                        }
+                        continue;
+                    }
+                    if limit > 0 {
+                        self.pending.drain(..limit);
+                        if stop_marker.is_some() {
+                            continue;
+                        }
+                        return;
+                    }
+                    match stop_marker {
+                        Some((_, EOT | EOS)) => {
+                            self.stop(TurnEnd::Terminator);
+                            return;
+                        }
+                        Some((_, EOM | START)) => {
+                            self.stop(TurnEnd::Refused);
+                            return;
+                        }
+                        Some((_, MSG | ATEM_OPEN | ATEM_CLOSE)) => {
+                            self.state = State::InToolCall(ToolXmlState::Malformed);
+                        }
+                        Some(_) => {
+                            self.stop(TurnEnd::Refused);
+                            return;
+                        }
+                        None => return,
+                    }
+                }
+                State::InToolCall(ToolXmlState::InParamValue { wrapped }) => {
+                    let Some((i, marker)) = self.earliest_with_authority(
+                        &[
+                            EOT,
+                            EOS,
+                            EOM,
+                            START,
+                            ATEM_PARAM_CLOSE,
+                            ATEM_INVOKE_CLOSE,
+                            ATEM_CALLS_CLOSE,
+                        ],
+                        CONTROL_MARKERS,
+                    ) else {
+                        return; // need more input
+                    };
+                    self.resolve(i, false);
+                    match marker {
+                        EOT | EOS => {
+                            self.stop(TurnEnd::Terminator);
+                            return;
+                        }
+                        EOM | START => {
+                            // Unclosed `<atem:parameter>` when message ended: fail closed.
+                            self.stop(TurnEnd::Refused);
+                            return;
+                        }
+                        ATEM_PARAM_CLOSE => {
+                            self.pending.drain(..ATEM_PARAM_CLOSE.len());
+                            self.state = State::InToolCall(ToolXmlState::InInvoke { wrapped });
+                        }
+                        ATEM_INVOKE_CLOSE | ATEM_CALLS_CLOSE => {
+                            // Outer close tag arrived before `</atem:parameter>`.
+                            self.state = State::InToolCall(ToolXmlState::Malformed);
+                        }
+                        _ => {
+                            self.stop(TurnEnd::Refused);
+                            return;
+                        }
+                    }
+                }
+                // A malformed TOOL body is fail-closed at every marker that could
+                // end it: `<|eot|>`/`<|end_of_text|>` end the turn as `Terminator`,
+                // while `<|eom|>` and `<|start|>` refuse so an unclosed or corrupt
+                // payload can never reopen as content.
+                State::InToolCall(ToolXmlState::Malformed) => {
+                    if let Some((i, marker)) =
+                        self.earliest_with_authority(&[EOM, EOT, EOS, START], CONTROL_MARKERS)
+                    {
+                        self.resolve(i, false);
+                        self.stop(match marker {
+                            EOT | EOS => TurnEnd::Terminator,
+                            _ => TurnEnd::Refused,
+                        });
+                    }
+                    return;
                 }
             }
         }
@@ -1319,12 +1655,23 @@ impl StreamGuard {
         match self.state {
             // Never released and never dropped: the whole header is needed.
             State::AwaitingHeader => String::new(),
-            State::InMessage {
-                channel: Channel::Content,
-                xml: false,
-            } => self.split_hold_back(),
-            // Reasoning, tool calls, and anything after an `<atem:` tag.
-            State::InMessage { .. } => {
+            State::InText(TextChannel::Content) => self.split_hold_back(),
+            // Reasoning is never emitted.
+            State::InText(TextChannel::Reasoning) => {
+                self.split_hold_back();
+                String::new()
+            }
+            // Tool calls are never emitted; before `<atem:` appears, preserve
+            // whether any discarded prefix contained non-whitespace prose.
+            State::InToolCall(ToolXmlState::BeforeXml { mut saw_non_ws }) => {
+                let dropped = self.split_hold_back();
+                if !saw_non_ws && dropped.chars().any(|c| !c.is_whitespace()) {
+                    saw_non_ws = true;
+                }
+                self.state = State::InToolCall(ToolXmlState::BeforeXml { saw_non_ws });
+                String::new()
+            }
+            State::InToolCall(_) => {
                 self.split_hold_back();
                 String::new()
             }
@@ -1345,6 +1692,36 @@ impl StreamGuard {
             .nth(n - HOLD_BACK_CHARS)
             .map_or(self.pending.len(), |(i, _)| i);
         self.pending.drain(..cut).collect()
+    }
+}
+
+/// Match an exact ATEM literal tag (such as `<atem:function_calls>` or
+/// `</atem:invoke>`) at byte 0 of `s`.
+fn match_exact_tag(s: &str, literal: &str) -> TagMatch {
+    if s.starts_with(literal) {
+        TagMatch::Matched(literal.len())
+    } else if literal.starts_with(s) {
+        TagMatch::Incomplete
+    } else {
+        TagMatch::NoMatch
+    }
+}
+
+/// Match an opening ATEM tag that carries attributes (such as `<atem:invoke ` or
+/// `<atem:parameter `) at byte 0 of `s`: requires `prefix` followed by at least
+/// one whitespace character so `<atem:invokex>` or bare `<atem:invoke>` does not
+/// match.
+fn match_open_tag(s: &str, prefix: &str) -> TagMatch {
+    if let Some(rest) = s.strip_prefix(prefix) {
+        match rest.chars().next() {
+            None => TagMatch::Incomplete,
+            Some(ch) if ch.is_whitespace() => TagMatch::Matched(prefix.len() + ch.len_utf8()),
+            Some(_) => TagMatch::NoMatch,
+        }
+    } else if prefix.starts_with(s) {
+        TagMatch::Incomplete
+    } else {
+        TagMatch::NoMatch
     }
 }
 
@@ -1413,11 +1790,11 @@ fn is_recipient(candidate: &str) -> bool {
     !candidate.is_empty() && !candidate.contains(|c: char| c.is_whitespace() || c == '<')
 }
 
-/// Routes one validated recipient. Anything that is not `user` or `self` is a
-/// tool name, and a tool call is never content.
+/// Routes one validated recipient. `user` and `commentary` are user-visible
+/// content, `self` is reasoning, and anything else is a tool name (never emitted).
 fn channel_for(recipient: &str) -> Channel {
     match recipient {
-        CONTENT_RECIPIENT => Channel::Content,
+        CONTENT_RECIPIENT | COMMENTARY_RECIPIENT => Channel::Content,
         REASONING_RECIPIENT => Channel::Reasoning,
         _ => Channel::ToolCall,
     }
@@ -1467,6 +1844,7 @@ pub mod test_hooks {
     pub const EOS: &str = super::EOS;
     pub const ATEM_OPEN: &str = super::ATEM_OPEN;
     pub const ATEM_CLOSE: &str = super::ATEM_CLOSE;
+    pub const COMMENTARY_RECIPIENT: &str = super::COMMENTARY_RECIPIENT;
     pub const BARE_HEADER_PREFIX: &str = super::BARE_HEADER_PREFIX;
     pub const ANCHORED_HEADER_PREFIX: &str = super::ANCHORED_HEADER_PREFIX;
 

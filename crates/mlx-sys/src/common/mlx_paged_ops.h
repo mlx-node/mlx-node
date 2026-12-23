@@ -478,7 +478,8 @@ class PagedPrefillAttention : public Custom {
       int num_kv_heads,
       int head_size,
       KvDtype kv_dtype,
-      bool int8_queries)
+      bool int8_queries,
+      int sliding_window = 0)
       : Custom(stream, std::move(fallback)),
         committed_tokens_(committed_tokens),
         rows_(rows),
@@ -489,7 +490,8 @@ class PagedPrefillAttention : public Custom {
         num_kv_heads_(num_kv_heads),
         head_size_(head_size),
         kv_dtype_(kv_dtype),
-        int8_queries_(int8_queries) {}
+        int8_queries_(int8_queries),
+        sliding_window_(sliding_window) {}
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override {
@@ -523,7 +525,8 @@ class PagedPrefillAttention : public Custom {
         num_kv_heads_,
         head_size_,
         static_cast<uint8_t>(kv_dtype_),
-        int8_queries_);
+        int8_queries_,
+        sliding_window_);
   }
 
  private:
@@ -537,6 +540,7 @@ class PagedPrefillAttention : public Custom {
   int head_size_;
   KvDtype kv_dtype_;
   bool int8_queries_;
+  int sliding_window_;
 };
 
 /// `PagedQueryCodes`: the decode kernels' INT8 query codes by the tile's
@@ -620,7 +624,8 @@ std::array<array, 2> paged_prefill_attention(
     KvDtype kv_dtype,
     bool int8_queries,
     float scale,
-    StreamOrDevice s = {});
+    StreamOrDevice s = {},
+    int sliding_window = 0);
 
 /// `Inkling2PagedAttention`: relative-bias + natural-log LSE varlen paged
 /// attention for Inkling-2-Mini (INT8 32-token KTM and BF16 vLLM pools,
@@ -1002,6 +1007,97 @@ extern "C" bool mlx_paged_prefill_attention_forward(
     float scale,
     mlx_array** out_attention,
     mlx_array** out_workspace);
+
+// Sliding-window variant of `mlx_paged_prefill_attention_forward`
+// (`sliding_window == 0` is full causal attention; `> 0` masks keys older than
+// `q_pos + 1 - sliding_window` and skips evicted pages/blocks).
+extern "C" bool mlx_paged_prefill_attention_forward_with_window(
+    mlx_array* q,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    mlx_array* block_table,
+    mlx_array* workspace,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    uint8_t kv_dtype,
+    bool int8_queries,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace);
+
+// Lightweight probe for sliding-window (`sliding_window > 0`) support in
+// `mlx_paged_prefill_attention_forward_with_window` (separated from the base
+// full-attention pipeline probe so stale Metal libraries keep full-attention
+// paged prefill enabled).
+extern "C" bool mlx_paged_prefill_swa_supported();
+
+// Tree-masked variant of `mlx_paged_prefill_attention_forward_with_window`
+// for speculative verify trees (`1 <= rows <= 16`).
+// `tree_rows` may be null (linear causal chain) or a `[rows, 2]` uint32
+// array where `tree_rows[r, 0] = ancestors_mask[r]` and
+// `tree_rows[r, 1] = depth[r]`. Honors any armed `mlx_paged_prefill_scope_arm`
+// (gate fusion and/or pre-staged `q_staged`).
+extern "C" bool mlx_paged_prefill_attention_forward_tree(
+    mlx_array* q,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    mlx_array* block_table,
+    mlx_array* workspace,
+    mlx_array* tree_rows,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    uint8_t kv_dtype,
+    bool int8_queries,
+    float scale,
+    mlx_array** out_attention,
+    mlx_array** out_workspace);
+
+// Muse-Glimmer 1.5 single-dispatch fused Q-norm*q_scale + K-norm + optional RoPE
+// + KV-head-major `q_staged` write + vLLM paged KV write (`D = 128`,
+// `kv_dtype`: 1 = BF16 vLLM, 3 = INT8 vLLM).
+// `qkv_gate`: `[T, row_stride]` or `[1, T, row_stride]` BF16 with
+// `q` at `0..H_q*128`, `k` at `H_q*128..+H_kv*128`, `v` at `..+H_kv*128`.
+// `offsets`: `[T]` int32 per-row RoPE positions (may be null when `rope_dims == 0`).
+// `slot_mapping`: `[T]` int64 paged KV slots (`slot < 0` skips KV write).
+extern "C" bool mlx_muse_qkv_prep_d128(
+    mlx_array* qkv_gate,
+    mlx_array* offsets,
+    mlx_array* slot_mapping,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    int num_q_heads,
+    int num_kv_heads,
+    int block_size,
+    float q_scale,
+    float eps,
+    int rope_dims,
+    float rope_base,
+    float rope_scale,
+    bool traditional_rope,
+    uint8_t kv_dtype,
+    mlx_array** out_q_staged,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scale,
+    mlx_array** out_v_scale);
 
 // Inkling-2-Mini relative-bias + LSE varlen paged attention (KTM INT8 & BF16),
 // with optional on-the-fly `rel_bias_w [rel_extent, 16]` and optional fused `gate`/`sink`.

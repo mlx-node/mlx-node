@@ -2320,3 +2320,224 @@ fn load_embedding_quantized_or_bf16_enforces_safety_guards() {
         assert!(err.to_string().contains("non-float dtype"));
     }
 }
+
+#[test]
+fn modelopt_nvfp4_requires_finite_positive_weight_scale_2() {
+    let rows = 16i64;
+    let cols = 32i64;
+    let make_base_params = || -> HashMap<String, MxArray> {
+        HashMap::from([
+            (
+                "proj.weight".to_string(),
+                MxArray::zeros(&[rows, cols / 2], Some(DType::Uint8)).unwrap(),
+            ),
+            (
+                "proj.weight_scale".to_string(),
+                MxArray::from_uint8(
+                    &vec![0x38u8; (rows * (cols / 16)) as usize],
+                    &[rows, cols / 16],
+                )
+                .unwrap(),
+            ),
+        ])
+    };
+
+    // 1. Missing weight_scale_2 must fail loud on both linear and embedding.
+    {
+        let params = make_base_params();
+        let err = build_modelopt_nvfp4_linear(&params, "proj")
+            .err()
+            .expect("missing weight_scale_2 must fail on linear");
+        assert!(
+            err.to_string().contains("weight_scale_2"),
+            "unexpected error: {err}"
+        );
+        let mut emb = Embedding::new_uninitialized(rows as u32, cols as u32).unwrap();
+        let err = load_modelopt_nvfp4_embedding(&mut emb, &params, "proj", DType::BFloat16)
+            .expect_err("missing weight_scale_2 must fail on embedding");
+        assert!(
+            err.to_string().contains("weight_scale_2"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 2. Non-positive or non-finite weight_scale_2 must fail loud on both linear and embedding.
+    for bad in [0.0f32, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut params = make_base_params();
+        params.insert(
+            "proj.weight_scale_2".to_string(),
+            MxArray::from_float32(&[bad], &[1]).unwrap(),
+        );
+        let err = build_modelopt_nvfp4_linear(&params, "proj")
+            .err()
+            .unwrap_or_else(|| panic!("weight_scale_2={bad} must fail on linear"));
+        assert!(
+            err.to_string().contains("weight_scale_2"),
+            "bad={bad} unexpected error: {err}"
+        );
+        let mut emb = Embedding::new_uninitialized(rows as u32, cols as u32).unwrap();
+        let err = load_modelopt_nvfp4_embedding(&mut emb, &params, "proj", DType::BFloat16)
+            .expect_err(&format!("weight_scale_2={bad} must fail on embedding"));
+        assert!(
+            err.to_string().contains("weight_scale_2"),
+            "bad={bad} unexpected error: {err}"
+        );
+    }
+
+    // 3. Non-scalar or non-floating weight_scale_2 must fail loud.
+    {
+        let mut params = make_base_params();
+        params.insert(
+            "proj.weight_scale_2".to_string(),
+            MxArray::from_float32(&[0.25, 0.25], &[2]).unwrap(),
+        );
+        assert!(build_modelopt_nvfp4_linear(&params, "proj").is_err());
+
+        params.insert(
+            "proj.weight_scale_2".to_string(),
+            MxArray::from_int32(&[1], &[1]).unwrap(),
+        );
+        assert!(build_modelopt_nvfp4_linear(&params, "proj").is_err());
+    }
+
+    // 4. Positive finite F32 / F16 / BF16 scalar weight_scale_2 succeeds and attaches outer_scale.
+    for dt in [DType::Float32, DType::Float16, DType::BFloat16] {
+        let mut params = make_base_params();
+        let s2 = MxArray::from_float32(&[0.25], &[1])
+            .unwrap()
+            .astype(dt)
+            .unwrap();
+        params.insert("proj.weight_scale_2".to_string(), s2);
+        let ql = build_modelopt_nvfp4_linear(&params, "proj")
+            .unwrap()
+            .expect("valid ModelOpt NVFP4 linear must build");
+        let outer = ql.outer_scale().expect("outer_scale must be attached");
+        assert!((outer.to_float32().unwrap()[0] - 0.25).abs() < 1e-3);
+
+        let mut emb = Embedding::new_uninitialized(rows as u32, cols as u32).unwrap();
+        assert!(load_modelopt_nvfp4_embedding(&mut emb, &params, "proj", DType::BFloat16).unwrap());
+    }
+}
+
+#[test]
+fn fractional_q4_preserves_sidecar_precision_for_small_residuals() {
+    let n = 64i64;
+    let k = 256i64;
+    // All 4-bit codes = 8 (packed as 0x88 per byte: low nibble 8, high nibble 8).
+    let packed = MxArray::from_uint8(&vec![0x88u8; (n * (k / 2)) as usize], &[n, k / 2]).unwrap();
+
+    // 1. Float32 sidecars with Codex's residual case: offset = -7.99, scale = 1.0, code = 8
+    //    -> exact weight = (8 + (-7.99)) * 1.0 = 0.01. Casting bias to BF16 would round
+    //    -7.99 to -8.0 and zero out every weight!
+    let scale_f32 = MxArray::from_float32(&vec![1.0f32; n as usize], &[n, 1]).unwrap();
+    let offset_f32 = MxArray::from_float32(&vec![-7.99f32; n as usize], &[n, 1]).unwrap();
+
+    let (_, scales_128, biases_128) =
+        repack_fractional_q4_to_affine_128(&packed, &scale_f32, &offset_f32, DType::BFloat16)
+            .unwrap();
+    assert_eq!(scales_128.dtype().unwrap(), DType::Float32);
+    assert_eq!(biases_128.dtype().unwrap(), DType::Float32);
+    assert!((biases_128.to_float32().unwrap()[0] - (-7.99f32)).abs() < 1e-6);
+
+    let (_, scales_64, biases_64) =
+        repack_fractional_q4_to_affine_64(&packed, &scale_f32, &offset_f32, DType::BFloat16)
+            .unwrap();
+    assert_eq!(scales_64.dtype().unwrap(), DType::Float32);
+    assert_eq!(biases_64.dtype().unwrap(), DType::Float32);
+    assert!((biases_64.to_float32().unwrap()[0] - (-7.99f32)).abs() < 1e-6);
+
+    // build_fractional_q4_linear_tiled64 must keep F32 sidecars un-tiled in row-major MLX affine
+    // so forward(ones_bf16) yields 256 * 0.01 = 2.56 (never 0.0).
+    let params_f32 = HashMap::from([
+        ("proj.weight_packed".to_string(), packed.clone()),
+        ("proj.weight_scale".to_string(), scale_f32.clone()),
+        ("proj.weight_offset".to_string(), offset_f32.clone()),
+    ]);
+    let ql = build_fractional_q4_linear_tiled64(&params_f32, "proj")
+        .unwrap()
+        .expect("fractional_q4 linear must build");
+    assert_eq!(ql.mode(), "affine");
+    assert_eq!(ql.get_scales().dtype().unwrap(), DType::Float32);
+    assert_eq!(ql.get_biases().unwrap().dtype().unwrap(), DType::Float32);
+    let x_bf16 = MxArray::ones(&[1, k], Some(DType::BFloat16)).unwrap();
+    let y = ql.forward(&x_bf16).unwrap();
+    assert_eq!(y.dtype().unwrap(), DType::BFloat16);
+    let y_vals = y.to_float32().unwrap();
+    assert!(
+        (y_vals[0] - 2.56f32).abs() < 0.03,
+        "expected ~2.56 (256 * 0.01), got {} (BF16 truncation would produce 0.0)",
+        y_vals[0]
+    );
+
+    // load_fractional_q4_embedding must also preserve the 0.01 residual before casting to BF16.
+    let mut emb = Embedding::new_uninitialized(n as u32, k as u32).unwrap();
+    assert!(load_fractional_q4_embedding(&mut emb, &params_f32, "proj", DType::BFloat16).unwrap());
+    let idx = MxArray::from_int32(&[0], &[1]).unwrap();
+    let gathered = emb.forward(&idx).unwrap();
+    assert_eq!(gathered.dtype().unwrap(), DType::BFloat16);
+    let g_val = gathered.to_float32().unwrap()[0];
+    assert!(
+        (g_val - 0.01f32).abs() < 2e-4,
+        "expected bf16(0.01) ~= 0.01, got {g_val}"
+    );
+
+    // 2. Float16 sidecars with Float16 target preserve exact Float16; with BFloat16 target
+    //    promote to Float32 (matching MLX promote_types(F16, BF16) == F32) so small
+    //    differences survive without BF16 rounding.
+    let scale_f16 = MxArray::from_float32(&vec![1.0f32; n as usize], &[n, 1])
+        .unwrap()
+        .astype(DType::Float16)
+        .unwrap();
+    let offset_f16 = MxArray::from_float32(&vec![-7.99f32; n as usize], &[n, 1])
+        .unwrap()
+        .astype(DType::Float16)
+        .unwrap();
+    let expected_f16_bias = offset_f16.to_float32().unwrap()[0]; // -7.9921875 exact in F16
+    let (_, s_f16, b_f16) =
+        repack_fractional_q4_to_affine_128(&packed, &scale_f16, &offset_f16, DType::Float16)
+            .unwrap();
+    assert_eq!(s_f16.dtype().unwrap(), DType::Float16);
+    assert_eq!(b_f16.dtype().unwrap(), DType::Float16);
+    assert_eq!(b_f16.to_float32().unwrap()[0], expected_f16_bias);
+
+    let (_, s_f16_to_bf16, b_f16_to_bf16) =
+        repack_fractional_q4_to_affine_64(&packed, &scale_f16, &offset_f16, DType::BFloat16)
+            .unwrap();
+    assert_eq!(s_f16_to_bf16.dtype().unwrap(), DType::Float32);
+    assert_eq!(b_f16_to_bf16.dtype().unwrap(), DType::Float32);
+    assert_eq!(b_f16_to_bf16.to_float32().unwrap()[0], expected_f16_bias);
+
+    // 3. Native BFloat16 sidecars with BFloat16 target stay BFloat16 and still tile to a4g64@t64
+    //    on Metal hosts.
+    let scale_bf16 = MxArray::from_float32(&vec![1.0f32; n as usize], &[n, 1])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let offset_bf16 = MxArray::from_float32(&vec![-7.9375f32; n as usize], &[n, 1])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let params_bf16 = HashMap::from([
+        ("proj.weight_packed".to_string(), packed),
+        ("proj.weight_scale".to_string(), scale_bf16),
+        ("proj.weight_offset".to_string(), offset_bf16),
+    ]);
+    let ql_bf16 = build_fractional_q4_linear_tiled64(&params_bf16, "proj")
+        .unwrap()
+        .expect("bf16 fractional_q4 linear must build");
+    assert_eq!(ql_bf16.get_scales().dtype().unwrap(), DType::BFloat16);
+    assert_eq!(
+        ql_bf16.get_biases().unwrap().dtype().unwrap(),
+        DType::BFloat16
+    );
+    if kquant_tiled_enabled() {
+        assert_eq!(ql_bf16.mode(), "a4g64@t64");
+    } else {
+        assert_eq!(ql_bf16.mode(), "affine");
+    }
+    let y_bf16 = ql_bf16.forward(&x_bf16).unwrap().to_float32().unwrap()[0];
+    assert!(
+        (y_bf16 - 16.0f32).abs() < 0.05,
+        "expected 256 * (8 - 7.9375) = 16.0, got {y_bf16}"
+    );
+}

@@ -5243,6 +5243,23 @@ impl LayerKVPool {
     /// any byte of `dst`.
     #[cfg(target_os = "macos")]
     pub fn read_block_all_layers_into(&self, block_id: u32, dst: &mut [u8]) -> Result<(), String> {
+        // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and
+        // `read_block_all_layers_into_uninit` never writes uninitialized bytes into `dst`.
+        let dst_uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr() as *mut std::mem::MaybeUninit<u8>,
+                dst.len(),
+            )
+        };
+        self.read_block_all_layers_into_uninit(block_id, dst_uninit)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_block_all_layers_into_uninit(
+        &self,
+        block_id: u32,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<(), String> {
         use crate::metal::is_metal_extraction_supported;
 
         if !is_metal_extraction_supported() {
@@ -5299,6 +5316,14 @@ impl LayerKVPool {
             ));
         }
         for (layer_idx, layer) in layers.iter().enumerate() {
+            if (bytes.scale > 0) != layer.scales.is_some()
+                || (bytes.index > 0) != layer.index.is_some()
+            {
+                return Err(format!(
+                    "LayerKVPool::read_block_all_layers_into: layer {layer_idx} plane layout \
+                     mismatch against PlaneBytes"
+                ));
+            }
             Self::check_slot_fits_layer(
                 "LayerKVPool::read_block_all_layers_into",
                 layer_idx,
@@ -5331,14 +5356,16 @@ impl LayerKVPool {
                     let offset = bytes.blob_offset(plane) as usize;
                     let len = bytes.of(plane) as usize;
                     // SAFETY: `inner_read()` pins the shared buffers, their
-                    // complete slots were checked above, `dst.len()` matches
-                    // `num_layers * (key_bytes + value_bytes)`, and the
-                    // completed-write/pin contract plus this transfer lease
-                    // excludes mutation.
+                    // complete slots and plane presence were checked above
+                    // (partitioning `[0..key_bytes)` and `[0..value_bytes)` with
+                    // zero gaps), `dst.len()` matches `num_layers * (key_bytes +
+                    // value_bytes)`, and writing through `*mut u8` initializes
+                    // every byte of `dst` without creating `&mut [u8]` over
+                    // uninitialized memory.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             (buffer.contents() as *const u8).add(block_id as usize * len),
-                            blob[offset..offset + len].as_mut_ptr(),
+                            blob[offset..offset + len].as_mut_ptr() as *mut u8,
                             len,
                         );
                     }
@@ -5356,14 +5383,14 @@ impl LayerKVPool {
         drop(inner);
 
         // SAFETY: the shared staging buffers are CPU-accessible now that the
-        // blit has completed, they stay alive for this whole loop, and each
-        // layer reads its own disjoint window into its disjoint slice of `dst`,
-        // whose exact length `num_layers * (key_bytes + value_bytes)` was
-        // validated above.
+        // blit has completed, they stay alive for this whole loop, every plane
+        // of every layer was blitted into its disjoint window, and each layer
+        // initializes its exact disjoint slice of `dst` (`num_layers *
+        // (key_bytes + value_bytes)` bytes).
         unsafe {
             let mut key_cursor = key_staging.contents() as *const u8;
             let mut value_cursor = value_staging.contents() as *const u8;
-            let mut dst_cursor = dst.as_mut_ptr();
+            let mut dst_cursor = dst.as_mut_ptr() as *mut u8;
             for _ in 0..num_layers {
                 std::ptr::copy_nonoverlapping(key_cursor, dst_cursor, key_bytes);
                 dst_cursor = dst_cursor.add(key_bytes);
@@ -5510,6 +5537,29 @@ impl LayerKVPool {
         block_ids: &[u32],
         dst: &mut [u8],
     ) -> Result<(), String> {
+        // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and
+        // `read_blocks_all_layers_into_uninit` never writes uninitialized bytes
+        // into `dst`.
+        let dst_uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr() as *mut std::mem::MaybeUninit<u8>,
+                dst.len(),
+            )
+        };
+        self.read_blocks_all_layers_into_uninit(block_ids, dst_uninit)
+    }
+
+    /// Like [`Self::read_blocks_all_layers_into`], but accepts an uninitialized
+    /// destination slice so callers avoid zero-faulting multi-MiB host buffers
+    /// before Metal shared-buffer copies / staging blits overwrite every byte.
+    ///
+    /// On `Ok(())`, every byte in `dst` is guaranteed initialized.
+    #[cfg(target_os = "macos")]
+    pub fn read_blocks_all_layers_into_uninit(
+        &self,
+        block_ids: &[u32],
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<(), String> {
         let (num_layers, num_blocks) = {
             let inner = self.inner_read();
             (inner.layers.len(), inner.num_blocks)
@@ -5578,29 +5628,12 @@ impl LayerKVPool {
         }
         for (slot_idx, &block_id) in block_ids.iter().enumerate() {
             let start = slot_idx * block_stride;
-            self.read_block_all_layers_into(block_id, &mut dst[start..start + block_stride])?;
+            self.read_block_all_layers_into_uninit(
+                block_id,
+                &mut dst[start..start + block_stride],
+            )?;
         }
         Ok(())
-    }
-
-    /// Like [`Self::read_blocks_all_layers_into`], but accepts an uninitialized
-    /// destination slice so callers avoid zero-faulting multi-MiB host buffers
-    /// before GPU D2H overwrites every byte.
-    ///
-    /// On `Ok(())`, every byte in `dst` is guaranteed initialized.
-    #[cfg(target_os = "macos")]
-    pub fn read_blocks_all_layers_into_uninit(
-        &self,
-        block_ids: &[u32],
-        dst: &mut [std::mem::MaybeUninit<u8>],
-    ) -> Result<(), String> {
-        // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`; zeroing every
-        // byte initializes the slice before delegating to the Metal path.
-        unsafe {
-            std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
-            let init_dst = std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len());
-            self.read_blocks_all_layers_into(block_ids, init_dst)
-        }
     }
 
     #[cfg(not(target_os = "macos"))]

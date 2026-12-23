@@ -1336,20 +1336,155 @@ inkling2_qr_clip_sconv_k4_kv_prep_paged_bf16(
 }
 
 // ============================================================================
-// 6c. inkling2_paged_kv_path_commit
+// 6c. inkling2_paged_kv_path_commit & inkling2_paged_kv_path_commit_batch
 //     In-place KV slot compaction for speculative tree verification commit:
-//     copies `src_slots[i] -> dst_slots[i]` in ascending order across all 4 KV modes.
-//     Grid: (num_kv_heads, 1, 1), TG: (128, 1, 1).
+//     copies `src_slots[i] -> dst_slots[i]` in ascending order across all 5 KV modes.
+//     Single-layer grid: (num_kv_heads, 1, 1), TG: (128, 1, 1).
+//     Batched grid:      (num_kv_heads, 1, chunk_layers), TG: (128, 1, 1),
+//     direct-binding up to 14 unscaled (kv_mode 1,2) or 7 scaled (kv_mode 0,3,4)
+//     layers per dispatch across buffer(0)..buffer(27) for 100% Metal residency
+//     and hazard-tracking safety without indirect GPU pointers.
 // ============================================================================
 struct Inkling2PagedKvPathCommitParams {
   uint num_copies;
   uint num_kv_heads;
   uint head_dim;
   uint block_size;
-  uint kv_mode; // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 values_token_major, 4 = INT8 values_token_major
+  uint kv_mode; // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 VT, 3 = INT8 vLLM (x=16), 4 = INT8 VT
   uint _pad0;
   ulong total_slots;
 };
+
+struct Inkling2PagedKvPathCommitBatchParams {
+  uint num_copies;
+  uint num_kv_heads;
+  uint head_dim;
+  uint block_size;
+  uint kv_mode;      // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 VT, 3 = INT8 vLLM (x=16), 4 = INT8 VT
+  uint chunk_layers; // 1..=14 (unscaled kv_mode 1,2) or 1..=7 (scaled kv_mode 0,3,4)
+  ulong total_slots;
+};
+
+inline void inkling2_paged_kv_path_commit_layer(
+    device uchar *k_pool,
+    device uchar *v_pool,
+    device float *k_scale,
+    device float *v_scale,
+    device const int64_t *src_slots,
+    device const int64_t *dst_slots,
+    uint num_copies,
+    uint num_kv_heads,
+    uint head_dim,
+    uint block_size,
+    uint kv_mode,
+    ulong total_slots_u64,
+    uint h,
+    uint tid,
+    uint tpg) {
+  if (h >= num_kv_heads) {
+    return;
+  }
+  const ulong hd = ulong(head_dim);
+  const ulong bs = ulong(block_size);
+  const int64_t bs_i64 = int64_t(block_size);
+  const int64_t total_slots = int64_t(total_slots_u64);
+  for (uint i = 0u; i < num_copies; ++i) {
+    const int64_t s_slot = src_slots[i];
+    const int64_t d_slot = dst_slots[i];
+    if (s_slot < 0 || d_slot < 0 || s_slot >= total_slots || d_slot >= total_slots) {
+      return;
+    }
+  }
+
+  for (uint i = 0u; i < num_copies; ++i) {
+    const int64_t s_slot = src_slots[i];
+    const int64_t d_slot = dst_slots[i];
+    if (s_slot == d_slot) {
+      continue;
+    }
+    const ulong s_bh = ulong(s_slot / bs_i64) * ulong(num_kv_heads) + ulong(h);
+    const ulong s_tok = ulong(s_slot % bs_i64);
+    const ulong d_bh = ulong(d_slot / bs_i64) * ulong(num_kv_heads) + ulong(h);
+    const ulong d_tok = ulong(d_slot % bs_i64);
+
+    if (kv_mode == 0u) {
+      device char *k_buf = reinterpret_cast<device char *>(k_pool);
+      device char *v_buf = reinterpret_cast<device char *>(v_pool);
+      const ulong s_sc = s_bh * bs + s_tok;
+      const ulong d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      for (uint d = tid; d < head_dim; d += tpg) {
+        k_buf[d_sc * hd + ulong(d)] = k_buf[s_sc * hd + ulong(d)];
+        v_buf[(d_bh * hd + ulong(d)) * bs + d_tok] =
+            v_buf[(s_bh * hd + ulong(d)) * bs + s_tok];
+      }
+    } else if (kv_mode == 1u) {
+      device bfloat *k_buf = reinterpret_cast<device bfloat *>(k_pool);
+      device bfloat *v_buf = reinterpret_cast<device bfloat *>(v_pool);
+      const ulong x = 8ul;
+      const ulong chunks = hd / x;
+      for (uint d = tid; d < head_dim; d += tpg) {
+        const ulong x_idx = ulong(d) / x;
+        const ulong x_off = ulong(d) % x;
+        const ulong s_k = (s_bh * chunks + x_idx) * bs * x + s_tok * x + x_off;
+        const ulong d_k = (d_bh * chunks + x_idx) * bs * x + d_tok * x + x_off;
+        k_buf[d_k] = k_buf[s_k];
+        v_buf[(d_bh * hd + ulong(d)) * bs + d_tok] =
+            v_buf[(s_bh * hd + ulong(d)) * bs + s_tok];
+      }
+    } else if (kv_mode == 3u) {
+      // INT8 vLLM (x=16): K [nb, nkv, hd/16, bs, 16] int8 (16B-aligned uint4 chunks),
+      // V [nb, nkv, hd, bs] int8, k_scale/v_scale [nb, nkv, bs] f32.
+      device uint4 *k_vec = reinterpret_cast<device uint4 *>(k_pool);
+      device char *v_buf = reinterpret_cast<device char *>(v_pool);
+      const ulong s_sc = s_bh * bs + s_tok;
+      const ulong d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      const ulong chunks = hd >> 4ul;
+      for (uint c = tid; c < uint(chunks); c += tpg) {
+        const ulong s_k = (s_bh * chunks + ulong(c)) * bs + s_tok;
+        const ulong d_k = (d_bh * chunks + ulong(c)) * bs + d_tok;
+        k_vec[d_k] = k_vec[s_k];
+      }
+      for (uint d = tid; d < head_dim; d += tpg) {
+        v_buf[(d_bh * hd + ulong(d)) * bs + d_tok] =
+            v_buf[(s_bh * hd + ulong(d)) * bs + s_tok];
+      }
+    } else if (kv_mode == 4u) {
+      // INT8 values_token_major: K/V [nb, nkv, bs, hd] int8, k_scale/v_scale [nb, nkv, bs] f32.
+      device char *k_buf = reinterpret_cast<device char *>(k_pool);
+      device char *v_buf = reinterpret_cast<device char *>(v_pool);
+      const ulong s_sc = s_bh * bs + s_tok;
+      const ulong d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      const ulong s_base = s_sc * hd;
+      const ulong d_base = d_sc * hd;
+      for (uint d = tid; d < head_dim; d += tpg) {
+        k_buf[d_base + ulong(d)] = k_buf[s_base + ulong(d)];
+        v_buf[d_base + ulong(d)] = v_buf[s_base + ulong(d)];
+      }
+    } else {
+      device bfloat *k_buf = reinterpret_cast<device bfloat *>(k_pool);
+      device bfloat *v_buf = reinterpret_cast<device bfloat *>(v_pool);
+      const ulong s_base = (s_bh * bs + s_tok) * hd;
+      const ulong d_base = (d_bh * bs + d_tok) * hd;
+      for (uint d = tid; d < head_dim; d += tpg) {
+        k_buf[d_base + ulong(d)] = k_buf[s_base + ulong(d)];
+        v_buf[d_base + ulong(d)] = v_buf[s_base + ulong(d)];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+}
 
 [[kernel, max_total_threads_per_threadgroup(128)]] void
 inkling2_paged_kv_path_commit(
@@ -1363,89 +1498,153 @@ inkling2_paged_kv_path_commit(
     uint h [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tpg [[threads_per_threadgroup]]) {
-  const uint n_kv = params.num_kv_heads;
-  if (h >= n_kv) {
+  inkling2_paged_kv_path_commit_layer(
+      k_pool,
+      v_pool,
+      k_scale,
+      v_scale,
+      src_slots,
+      dst_slots,
+      params.num_copies,
+      params.num_kv_heads,
+      params.head_dim,
+      params.block_size,
+      params.kv_mode,
+      params.total_slots,
+      h,
+      tid,
+      tpg);
+}
+
+inline device uchar *inkling2_select_kv_batch_buf(
+    uint idx,
+    device uchar *b0, device uchar *b1, device uchar *b2, device uchar *b3,
+    device uchar *b4, device uchar *b5, device uchar *b6, device uchar *b7,
+    device uchar *b8, device uchar *b9, device uchar *b10, device uchar *b11,
+    device uchar *b12, device uchar *b13, device uchar *b14, device uchar *b15,
+    device uchar *b16, device uchar *b17, device uchar *b18, device uchar *b19,
+    device uchar *b20, device uchar *b21, device uchar *b22, device uchar *b23,
+    device uchar *b24, device uchar *b25, device uchar *b26, device uchar *b27) {
+  switch (idx) {
+    case 0u: return b0;
+    case 1u: return b1;
+    case 2u: return b2;
+    case 3u: return b3;
+    case 4u: return b4;
+    case 5u: return b5;
+    case 6u: return b6;
+    case 7u: return b7;
+    case 8u: return b8;
+    case 9u: return b9;
+    case 10u: return b10;
+    case 11u: return b11;
+    case 12u: return b12;
+    case 13u: return b13;
+    case 14u: return b14;
+    case 15u: return b15;
+    case 16u: return b16;
+    case 17u: return b17;
+    case 18u: return b18;
+    case 19u: return b19;
+    case 20u: return b20;
+    case 21u: return b21;
+    case 22u: return b22;
+    case 23u: return b23;
+    case 24u: return b24;
+    case 25u: return b25;
+    case 26u: return b26;
+    default: return b27;
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+inkling2_paged_kv_path_commit_batch(
+    device uchar *b0 [[buffer(0)]],
+    device uchar *b1 [[buffer(1)]],
+    device uchar *b2 [[buffer(2)]],
+    device uchar *b3 [[buffer(3)]],
+    device uchar *b4 [[buffer(4)]],
+    device uchar *b5 [[buffer(5)]],
+    device uchar *b6 [[buffer(6)]],
+    device uchar *b7 [[buffer(7)]],
+    device uchar *b8 [[buffer(8)]],
+    device uchar *b9 [[buffer(9)]],
+    device uchar *b10 [[buffer(10)]],
+    device uchar *b11 [[buffer(11)]],
+    device uchar *b12 [[buffer(12)]],
+    device uchar *b13 [[buffer(13)]],
+    device uchar *b14 [[buffer(14)]],
+    device uchar *b15 [[buffer(15)]],
+    device uchar *b16 [[buffer(16)]],
+    device uchar *b17 [[buffer(17)]],
+    device uchar *b18 [[buffer(18)]],
+    device uchar *b19 [[buffer(19)]],
+    device uchar *b20 [[buffer(20)]],
+    device uchar *b21 [[buffer(21)]],
+    device uchar *b22 [[buffer(22)]],
+    device uchar *b23 [[buffer(23)]],
+    device uchar *b24 [[buffer(24)]],
+    device uchar *b25 [[buffer(25)]],
+    device uchar *b26 [[buffer(26)]],
+    device uchar *b27 [[buffer(27)]],
+    device const int64_t *src_slots [[buffer(28)]],
+    device const int64_t *dst_slots [[buffer(29)]],
+    constant Inkling2PagedKvPathCommitBatchParams &params [[buffer(30)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tpg3 [[threads_per_threadgroup]]) {
+  const uint h = tgid.x;
+  const uint l = tgid.z;
+  const uint tid = tid3.x;
+  const uint tpg = tpg3.x;
+  if (h >= params.num_kv_heads || l >= params.chunk_layers) {
     return;
   }
-  const ulong hd = ulong(params.head_dim);
-  const ulong bs = ulong(params.block_size);
-  const int64_t bs_i64 = int64_t(params.block_size);
-  const int64_t total_slots = int64_t(params.total_slots);
-  for (uint i = 0u; i < params.num_copies; ++i) {
-    const int64_t s_slot = src_slots[i];
-    const int64_t d_slot = dst_slots[i];
-    if (s_slot < 0 || d_slot < 0 || s_slot >= total_slots || d_slot >= total_slots) {
-      return;
-    }
+  const bool has_scales =
+      (params.kv_mode == 0u || params.kv_mode == 3u || params.kv_mode == 4u);
+  device uchar *k_pool = nullptr;
+  device uchar *v_pool = nullptr;
+  device float *k_scale = nullptr;
+  device float *v_scale = nullptr;
+  if (has_scales) {
+    const uint base = l * 4u;
+    k_pool = inkling2_select_kv_batch_buf(
+        base + 0u, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27);
+    v_pool = inkling2_select_kv_batch_buf(
+        base + 1u, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27);
+    k_scale = reinterpret_cast<device float *>(inkling2_select_kv_batch_buf(
+        base + 2u, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27));
+    v_scale = reinterpret_cast<device float *>(inkling2_select_kv_batch_buf(
+        base + 3u, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27));
+  } else {
+    const uint base = l * 2u;
+    k_pool = inkling2_select_kv_batch_buf(
+        base + 0u, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27);
+    v_pool = inkling2_select_kv_batch_buf(
+        base + 1u, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13,
+        b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27);
   }
-
-  for (uint i = 0u; i < params.num_copies; ++i) {
-    const int64_t s_slot = src_slots[i];
-    const int64_t d_slot = dst_slots[i];
-    if (s_slot == d_slot) {
-      continue;
-    }
-    const ulong s_bh = ulong(s_slot / bs_i64) * ulong(n_kv) + ulong(h);
-    const ulong s_tok = ulong(s_slot % bs_i64);
-    const ulong d_bh = ulong(d_slot / bs_i64) * ulong(n_kv) + ulong(h);
-    const ulong d_tok = ulong(d_slot % bs_i64);
-
-    if (params.kv_mode == 0u) {
-      device char *k_buf = reinterpret_cast<device char *>(k_pool);
-      device char *v_buf = reinterpret_cast<device char *>(v_pool);
-      const ulong s_sc = s_bh * bs + s_tok;
-      const ulong d_sc = d_bh * bs + d_tok;
-      if (tid == 0u) {
-        k_scale[d_sc] = k_scale[s_sc];
-        v_scale[d_sc] = v_scale[s_sc];
-      }
-      for (uint d = tid; d < params.head_dim; d += tpg) {
-        k_buf[d_sc * hd + ulong(d)] = k_buf[s_sc * hd + ulong(d)];
-        v_buf[(d_bh * hd + ulong(d)) * bs + d_tok] =
-            v_buf[(s_bh * hd + ulong(d)) * bs + s_tok];
-      }
-    } else if (params.kv_mode == 1u) {
-      device bfloat *k_buf = reinterpret_cast<device bfloat *>(k_pool);
-      device bfloat *v_buf = reinterpret_cast<device bfloat *>(v_pool);
-      const ulong x = 8ul;
-      const ulong chunks = hd / x;
-      for (uint d = tid; d < params.head_dim; d += tpg) {
-        const ulong x_idx = ulong(d) / x;
-        const ulong x_off = ulong(d) % x;
-        const ulong s_k = (s_bh * chunks + x_idx) * bs * x + s_tok * x + x_off;
-        const ulong d_k = (d_bh * chunks + x_idx) * bs * x + d_tok * x + x_off;
-        k_buf[d_k] = k_buf[s_k];
-        v_buf[(d_bh * hd + ulong(d)) * bs + d_tok] =
-            v_buf[(s_bh * hd + ulong(d)) * bs + s_tok];
-      }
-    } else if (params.kv_mode == 4u) {
-      // INT8 values_token_major: K/V [nb, nkv, bs, hd] int8, k_scale/v_scale [nb, nkv, bs] f32.
-      device char *k_buf = reinterpret_cast<device char *>(k_pool);
-      device char *v_buf = reinterpret_cast<device char *>(v_pool);
-      const ulong s_sc = s_bh * bs + s_tok;
-      const ulong d_sc = d_bh * bs + d_tok;
-      if (tid == 0u) {
-        k_scale[d_sc] = k_scale[s_sc];
-        v_scale[d_sc] = v_scale[s_sc];
-      }
-      const ulong s_base = s_sc * hd;
-      const ulong d_base = d_sc * hd;
-      for (uint d = tid; d < params.head_dim; d += tpg) {
-        k_buf[d_base + ulong(d)] = k_buf[s_base + ulong(d)];
-        v_buf[d_base + ulong(d)] = v_buf[s_base + ulong(d)];
-      }
-    } else {
-      device bfloat *k_buf = reinterpret_cast<device bfloat *>(k_pool);
-      device bfloat *v_buf = reinterpret_cast<device bfloat *>(v_pool);
-      const ulong s_base = (s_bh * bs + s_tok) * hd;
-      const ulong d_base = (d_bh * bs + d_tok) * hd;
-      for (uint d = tid; d < params.head_dim; d += tpg) {
-        k_buf[d_base + ulong(d)] = k_buf[s_base + ulong(d)];
-        v_buf[d_base + ulong(d)] = v_buf[s_base + ulong(d)];
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-  }
+  inkling2_paged_kv_path_commit_layer(
+      k_pool,
+      v_pool,
+      k_scale,
+      v_scale,
+      src_slots,
+      dst_slots,
+      params.num_copies,
+      params.num_kv_heads,
+      params.head_dim,
+      params.block_size,
+      params.kv_mode,
+      params.total_slots,
+      h,
+      tid,
+      tpg);
 }
 
 // ============================================================================

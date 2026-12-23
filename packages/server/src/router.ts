@@ -8,7 +8,13 @@ import type { AudioService } from './audio-service.js';
 import { handleMemoryRelease, type MemoryReleaseAnswer } from './endpoints/memory-release.js';
 import { handleCountMessageTokens } from './endpoints/messages-count-tokens.js';
 import { handleCreateMessage } from './endpoints/messages.js';
-import { handleListModels, handleRefreshModels, handleUnloadModels, listedFamily } from './endpoints/models.js';
+import {
+  handleListModels,
+  handleRefreshModels,
+  handleUnloadModels,
+  listedFamily,
+  listedReasoningEfforts,
+} from './endpoints/models.js';
 import { handleCreateResponse } from './endpoints/responses.js';
 import { handleSystemOne } from './endpoints/systemone.js';
 import {
@@ -231,6 +237,8 @@ export async function routeRequest(
   const path = requestPathname(req);
   const levelsFamily =
     extras?.thinkingLevels === true ? (name: string) => listedFamily(name, registry, listModels) : undefined;
+  const levelsCheckpointEfforts =
+    extras?.thinkingLevels === true ? (name: string) => listedReasoningEfforts(name, registry, listModels) : undefined;
   const rejectAudio = (body: unknown): boolean => {
     const name = body && typeof body === 'object' && 'model' in body ? body.model : undefined;
     if (
@@ -479,6 +487,7 @@ export async function routeRequest(
       modelWorkCoordinator,
       extras?.bindLoadedModel,
       levelsFamily,
+      levelsCheckpointEfforts,
     );
     return;
   }
@@ -514,6 +523,7 @@ export async function routeRequest(
         cycleGuard: extras?.thinkingCycleGuard,
         endText: extras?.thinkingEndText,
         ...(levelsFamily !== undefined ? { levelsFamily } : {}),
+        ...(levelsCheckpointEfforts !== undefined ? { levelsCheckpointEfforts } : {}),
       },
       extras?.turnJournal,
       extras?.bindLoadedModel,

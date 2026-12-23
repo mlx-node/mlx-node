@@ -16,6 +16,7 @@ import {
   INKLING2_SAMPLING_DEFAULTS,
   K2_SAMPLING_DEFAULTS,
   LFM2_SAMPLING_DEFAULTS,
+  MUSE_GLIMMER_15_SAMPLING_DEFAULTS,
   MUSE_GLIMMER_SAMPLING_DEFAULTS,
   NEMOTRON_SAMPLING_DEFAULTS,
   QWEN3_NON_THINKING_SAMPLING_DEFAULTS,
@@ -457,6 +458,30 @@ describe('discoverLocalChatModels generation_config.json sampling overlay', () =
     expect(models.find((m) => m.name === 'Qwen3.8-27B')!.preset.sampling).toEqual(QWEN35_SAMPLING_DEFAULTS);
   });
 
+  it('applies Muse-Glimmer 1.5 sampling (temp 1.0, top_p 0.95, top_k 64) over 1.0 defaults via generation_config.json or 1.5 chat template', async () => {
+    const muse15Template =
+      "{% set reasoning_effort_map = {'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh'} %}";
+    const root = writeModelDir(
+      'muse-glimmer-15-sampling',
+      'Muse-Glimmer-1.5-30B-INT4',
+      { model_type: 'muse_glimmer', quantization_config: { quant_method: 'fractional_q4' } },
+      { do_sample: true, temperature: 1.0, top_p: 0.95, top_k: 64 },
+    );
+    // Template-only 1.5 checkpoint (without do_sample: true) still gets 1.5 defaults instead of 1.0's topK: 20.
+    const templateOnlyDir = join(root, 'Muse-Glimmer-1.5-30B-NVFP4');
+    mkdirSync(templateOnlyDir, { recursive: true });
+    writeFileSync(join(templateOnlyDir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }));
+    writeFileSync(join(templateOnlyDir, 'chat_template.jinja'), muse15Template);
+
+    const models = await discoverLocalChatModels(root);
+    expect(models.find((m) => m.name === 'Muse-Glimmer-1.5-30B-INT4')!.preset.sampling).toEqual(
+      MUSE_GLIMMER_15_SAMPLING_DEFAULTS,
+    );
+    expect(models.find((m) => m.name === 'Muse-Glimmer-1.5-30B-NVFP4')!.preset.sampling).toEqual(
+      MUSE_GLIMMER_15_SAMPLING_DEFAULTS,
+    );
+  });
+
   it('ignores malformed, negative, oversized, or non-regular (FIFO) generation_config.json files without stalling', async () => {
     const root = writeModelDir(
       'malformed-fields',
@@ -640,5 +665,30 @@ describe('GGUF general.sampling.* discovery overlay and native parity', () => {
 
     expect((await readGgufDiscoveryMetadata(ggufPath)).sampling).toBeUndefined();
     expect(readGgufDiscoveryMetadataSync(ggufPath).sampling).toBeUndefined();
+  });
+
+  it('overrides Muse-Glimmer 1.0 topK: 20 via GGUF general.sampling.* for Muse-Glimmer 1.5 GGUFs', async () => {
+    const root = join(tmp, 'muse15-gguf-models');
+    const dir = join(root, 'muse-glimmer-1.5-30b-gguf');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ model_type: 'muse_glimmer' }));
+    writeFileSync(join(dir, 'tokenizer.json'), '{}');
+    const ggufPath = join(dir, 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf');
+    writeFileSync(
+      ggufPath,
+      buildMinimalGguf([
+        { key: 'general.architecture', type: 'string', value: 'muse-glimmer' },
+        { key: 'general.sampling.temp', type: 'f32', value: 1.0 },
+        { key: 'general.sampling.top_p', type: 'f32', value: 0.95 },
+        { key: 'general.sampling.top_k', type: 'u32', value: 64 },
+      ]),
+    );
+
+    const models = await discoverLocalChatModels(root);
+    const discovered = models.find((m) => m.path === ggufPath)!;
+    expect(discovered).toBeDefined();
+    expect(discovered.preset.sampling.temperature).toBeCloseTo(1.0, 6);
+    expect(discovered.preset.sampling.topP).toBeCloseTo(0.95, 6);
+    expect(discovered.preset.sampling.topK).toBe(64);
   });
 });

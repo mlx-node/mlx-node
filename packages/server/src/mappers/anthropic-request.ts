@@ -3,7 +3,7 @@
 import type { ChatConfig, ChatMessage, PrefixBreakpointHint, ToolDefinition } from '@mlx-node/core';
 
 import { decodeBase64Strict, isAllowedImageMediaType, MAX_REQUEST_IMAGES } from '../base64.js';
-import { thinkingFor } from '../host/thinking-levels.js';
+import { thinkingFor, type CheckpointEffortOption } from '../host/thinking-levels.js';
 import { MAX_STOP_SEQUENCE_CHARACTERS, MAX_STOP_SEQUENCES } from '../stop-sequence-buffer.js';
 import type {
   AnthropicContentBlock,
@@ -177,12 +177,14 @@ function mapTool(tool: AnthropicToolDefinition): ToolDefinition {
 
 /**
  * `levelsFamily`: on a server with `thinkingLevels`, the family of the request's model. A level it lists maps
- * `extra_body.reasoning_effort` through its row (`host/thinking-levels.ts`); any other value maps as without it.
- * `output_config.effort` is never read.
+ * `extra_body.reasoning_effort` through its row (`host/thinking-levels.ts`), refined by `checkpointEfforts` when a
+ * family hosts checkpoints with distinct native effort protocols (e.g. Muse-Glimmer 1.5 vs 1.0); any other value maps
+ * as without it. `output_config.effort` is never read.
  */
 export function mapAnthropicRequest(
   req: AnthropicMessagesRequest | AnthropicCountTokensRequest,
   levelsFamily?: string,
+  checkpointEfforts?: readonly CheckpointEffortOption[],
 ): MappedAnthropicRequest {
   // Enforce the 64-image request cap before decoding any base64 payload, naming
   // the oldest image block path (Splash `dialects/anthropic.py` parity).
@@ -664,7 +666,7 @@ export function mapAnthropicRequest(
     if (normalizedEffort === undefined) {
       throw new Error('Invalid extra_body.reasoning_effort');
     }
-    const level = levelsFamily === undefined ? null : thinkingFor(levelsFamily, normalizedEffort);
+    const level = levelsFamily === undefined ? null : thinkingFor(levelsFamily, normalizedEffort, checkpointEfforts);
     if (level === null) {
       config.reasoningEffort = normalizedEffort;
     } else {

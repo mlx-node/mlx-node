@@ -106,6 +106,8 @@ pub(super) fn routes<T>(f: impl FnOnce() -> Result<T>) -> Result<(T, impl Fn(&st
         "qmm_m8_nax_t64",
         "qmm_m16_nax_t64",
         "qmm_m32_nax_t64",
+        "qmm_matrix_nax_t64",
+        "qmm_matrix_nax_t64_u",
         "qmm_t_nax_t64",
         "qmm_t_splitk_t64",
         "qmv_wide_t64",
@@ -239,11 +241,13 @@ fn lane_tier_rows_equal_the_eight_row_tier_bitwise() -> Result<()> {
                 "qmm_m32_nax_t64"
             };
             let (plain, count) = routes(|| bits(&ql.forward(&xs.reshape(&[lanes * 8, k])?)?))?;
-            if ty == GgufTensorType::Q6K && n >= 65536 {
+            if (ty == GgufTensorType::Q6K && n >= 65536)
+                || (ty == GgufTensorType::Q4K && count("qmm_matrix_nax_t64") == 1)
+            {
                 assert_eq!(
                     count(tier),
                     1,
-                    "{what}: {lanes} lanes Q6K large-vocab without the flag must take {tier}"
+                    "{what}: {lanes} lanes without the flag must take {tier}"
                 );
             } else {
                 assert_eq!(
@@ -327,12 +331,13 @@ fn lane_tier_rows_equal_the_eight_row_tier_bitwise() -> Result<()> {
     Ok(())
 }
 
-/// The flag is the only way onto the 16/32-row tier: the same 16 rows take
-/// the shipped GEMM through `forward` and the m16 tier through
-/// `forward_lanes`. Red: KT1.
+/// The flag is the only way onto the 16/32-row tier for non-Q4K K-quants:
+/// the same 16 rows take the shipped GEMM through `forward` and the m16 tier
+/// through `forward_lanes` (Q4K on Apple10+ takes `q4k_qmm_matrix_nax_t64`
+/// for all `M = 3..=32` unconditionally). Red: KT1.
 #[test]
 fn lane_tier_is_opt_in() -> Result<()> {
-    let ql = projection(GgufTensorType::Q4K, 17408, HIDDEN, 0x7111)?;
+    let ql = projection(GgufTensorType::Q5K, 17408, HIDDEN, 0x7111)?;
     let x = bf16_input(&[2, 8, HIDDEN], 0x7112)?;
     if !ql.wave_exact(2, 8, &x)? {
         eprintln!("skipping: no 8-row tensor-op tier on this device");
@@ -718,5 +723,224 @@ fn q6k_t64_nax_row_tiers_m4_to_m32_match_cpu_reference() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Large-vocab `q4k@t64` (`N >= 65536`) routes `M = 4..=32` onto the
+/// `m8/m16/m32` NAX row tiers ahead of `qmm_splitk` (matching `q6k@t64`),
+/// ragged `M = 12..=32` `q4k@t64` (`N >= 2048`) stays on Metal 4 NAX
+/// `qmm_t_nax_t64` rather than dropping onto non-NAX `qmm_t_splitk_t64`, and
+/// `QuantizedLinear::lane_tier_holds` caches across repeated calls and
+/// invalidates cleanly on mutation (`set_bias`).
+#[test]
+fn q4k_t64_large_vocab_row_tiers_ragged_nax_and_lane_tier_cache() -> Result<()> {
+    let probe = CString::new("q4k@t64").map_err(|e| Error::from_reason(e.to_string()))?;
+    // SAFETY: plain query.
+    if !unsafe { mlx_sys::mlx_kquant_lane_tier_available(probe.as_ptr(), 4, 65536, 2048) } {
+        eprintln!("skipping: no Q4K NAX tier on this device");
+        return Ok(());
+    }
+
+    // 1. Large-vocab Q4_K (`N = 65536, K = 2048`): M = 4..=32 hits m8/m16/m32 NAX.
+    {
+        let (n, k) = (65536i64, 2048i64);
+        let ql = projection(GgufTensorType::Q4K, n, k, 0xA410)?;
+        let w_t = ql
+            .dequantized_weight()?
+            .astype(DType::Float32)?
+            .transpose(None)?;
+        w_t.eval();
+
+        let x_all = bf16_input(&[32, k], 0xA411)?;
+        let ref_all = x_all.astype(DType::Float32)?.matmul(&w_t)?.to_float32()?;
+
+        for m in [4i64, 7, 8, 9, 16, 24, 32] {
+            let x_m = x_all.slice_axis(0, 0, m)?;
+            x_m.eval();
+            assert!(
+                !ql.store_epilogue_route(m, k)?,
+                "Q4K large-vocab N={n} K={k} M={m} must decline GEMM store epilogue when taking NAX row tier"
+            );
+            let expected_tier = if m <= 8 {
+                "qmm_m8_nax_t64"
+            } else if m <= 16 {
+                "qmm_m16_nax_t64"
+            } else {
+                "qmm_m32_nax_t64"
+            };
+            let (got_bits, count) = routes(|| bits(&ql.forward(&x_m)?))?;
+            assert_eq!(
+                count(expected_tier),
+                1,
+                "Q4K N={n} K={k} M={m}: expected {expected_tier}"
+            );
+            assert_eq!(
+                count("qmm_t_nax_t64") + count("qmm_t_splitk_t64") + count("qmv_wide_t64"),
+                0,
+                "Q4K N={n} K={k} M={m}: fell off NAX row tier"
+            );
+            assert_eq!(splits_of(&count), Some(1));
+            let (mut worst, mut peak) = (0.0f32, 0.0f32);
+            for (idx, &b) in got_bits.iter().enumerate() {
+                assert_ne!(b & 0x7f80, 0x7f80, "Q4K N={n} M={m}: non-finite at {idx}");
+                let g = to_f32(b);
+                let r = ref_all[idx];
+                worst = worst.max((g - r).abs());
+                peak = peak.max(r.abs());
+            }
+            assert!(peak > 0.0);
+            assert!(
+                worst <= 2.5e-2 * peak,
+                "Q4K N={n} K={k} M={m}: worst={worst} > 2.5% of peak={peak}"
+            );
+        }
+    }
+
+    // 2. Ragged Q4_K (`N = 6656, K = 4096`, Muse-Glimmer o_proj): M = 13, 17, 25 stay on NAX.
+    {
+        let (n, k) = (6656i64, 4096i64);
+        let mut ql = projection(GgufTensorType::Q4K, n, k, 0xA420)?;
+        let w_t = ql
+            .dequantized_weight()?
+            .astype(DType::Float32)?
+            .transpose(None)?;
+        w_t.eval();
+
+        let x_all = bf16_input(&[25, k], 0xA421)?;
+        let ref_all = x_all.astype(DType::Float32)?.matmul(&w_t)?.to_float32()?;
+
+        for m in [13i64, 17, 25] {
+            let x_m = x_all.slice_axis(0, 0, m)?;
+            x_m.eval();
+            let (got_bits, count) = routes(|| bits(&ql.forward(&x_m)?))?;
+            if unsafe { mlx_sys::mlx_kquant_q4k_matrix_nax_supported() } {
+                let expected_tier = if m <= 16 {
+                    "qmm_m16_nax_t64"
+                } else {
+                    "qmm_m32_nax_t64"
+                };
+                assert_eq!(
+                    count("qmm_matrix_nax_t64"),
+                    1,
+                    "Q4K ragged N={n} K={k} M={m} must take Apple10+ MatmulLaneQuads qmm_matrix_nax_t64"
+                );
+                assert_eq!(
+                    count(expected_tier),
+                    1,
+                    "Q4K ragged N={n} K={k} M={m} must take {expected_tier}"
+                );
+            } else {
+                assert_eq!(
+                    count("qmm_t_nax_t64"),
+                    1,
+                    "Q4K ragged N={n} K={k} M={m} must take Metal 4 NAX qmm_t_nax_t64"
+                );
+            }
+            assert_eq!(
+                count("qmm_t_splitk_t64"),
+                0,
+                "Q4K ragged N={n} K={k} M={m} must not drop off NAX onto qmm_t_splitk_t64"
+            );
+            let (mut worst, mut peak) = (0.0f32, 0.0f32);
+            for (idx, &b) in got_bits.iter().enumerate() {
+                assert_ne!(b & 0x7f80, 0x7f80, "Q4K ragged M={m}: non-finite at {idx}");
+                let g = to_f32(b);
+                let r = ref_all[idx];
+                worst = worst.max((g - r).abs());
+                peak = peak.max(r.abs());
+            }
+            assert!(peak > 0.0);
+            assert!(
+                worst <= 3e-2 * peak,
+                "Q4K ragged N={n} K={k} M={m}: worst={worst} > 3% of peak={peak}"
+            );
+        }
+
+        // 3. `lane_tier_holds` cache hit + invalidation on mutation.
+        assert!(ql.lane_tier_holds(k)?);
+        assert!(ql.lane_tier_holds(k)?);
+        ql.set_bias(Some(MxArray::zeros(&[n], Some(DType::BFloat16))?));
+        assert!(!ql.lane_tier_holds(k)?);
+        ql.set_bias(None);
+        assert!(ql.lane_tier_holds(k)?);
+    }
+
+    Ok(())
+}
+
+/// Apple10+ MatmulLaneQuads `q4k@t64` (`M = 3..=32`) and uniform-subblock
+/// compacted `q4ku` (`M = 1..=32`) verify BF16 + direct FP32 (`try_q4k_head_f32`)
+/// accuracy and exact lane-count bitwise invariance across 1..=4 lanes.
+#[test]
+fn q4k_matrix_nax_m3_to_m32_and_f32_head_match_reference() -> Result<()> {
+    if !unsafe { mlx_sys::mlx_kquant_q4k_matrix_nax_supported() } {
+        eprintln!("skipping: Apple10+ Q4K MatmulLaneQuads kernels unavailable on this device");
+        return Ok(());
+    }
+    let (n, k) = (4096i64, 2048i64);
+    let ql = projection(GgufTensorType::Q4K, n, k, 0xB410)?;
+    assert!(!ql.is_q4k_uniform(), "random Q4K fixture must not compact");
+    let w_t = ql
+        .dequantized_weight()?
+        .astype(DType::Float32)?
+        .transpose(None)?;
+    w_t.eval();
+
+    let x_all = bf16_input(&[32, k], 0xB411)?;
+    let ref_all = x_all.astype(DType::Float32)?.matmul(&w_t)?.to_float32()?;
+
+    for m in [3i64, 7, 9, 16, 17, 24, 32] {
+        let x_m = x_all.slice_axis(0, 0, m)?;
+        x_m.eval();
+        assert!(
+            !ql.store_epilogue_route(m, k)?,
+            "Q4K Apple10+ M={m} must decline BF16 GEMM store epilogue"
+        );
+        let expected_tier = if m <= 8 {
+            "qmm_m8_nax_t64"
+        } else if m <= 16 {
+            "qmm_m16_nax_t64"
+        } else {
+            "qmm_m32_nax_t64"
+        };
+        let (got_bits, count) = routes(|| bits(&ql.forward(&x_m)?))?;
+        assert_eq!(count("qmm_matrix_nax_t64"), 1, "Q4K M={m}");
+        assert_eq!(
+            count(expected_tier),
+            1,
+            "Q4K M={m}: expected {expected_tier}"
+        );
+        assert_eq!(
+            splits_of(&count),
+            Some(1),
+            "Q4K N=4096 M={m} must run splits=1"
+        );
+
+        let f32_out = ql
+            .try_q4k_head_f32(&x_m)?
+            .expect("Q4K try_q4k_head_f32 must succeed for M=3..=32");
+        assert_eq!(f32_out.dtype()?, DType::Float32);
+        let got_f32 = f32_out.to_float32()?;
+
+        let (mut worst_bf16, mut worst_f32, mut peak) = (0.0f32, 0.0f32, 0.0f32);
+        for (idx, (&b, &f)) in got_bits.iter().zip(got_f32.iter()).enumerate() {
+            assert_ne!(b & 0x7f80, 0x7f80, "Q4K M={m}: non-finite bf16 at {idx}");
+            assert!(f.is_finite(), "Q4K M={m}: non-finite f32 at {idx}");
+            let r = ref_all[idx];
+            worst_bf16 = worst_bf16.max((to_f32(b) - r).abs());
+            worst_f32 = worst_f32.max((f - r).abs());
+            peak = peak.max(r.abs());
+        }
+        assert!(peak > 0.0);
+        assert!(
+            worst_bf16 <= 2.5e-2 * peak,
+            "Q4K bf16 M={m}: worst={worst_bf16} peak={peak}"
+        );
+        assert!(
+            worst_f32 <= 2e-2 * peak,
+            "Q4K f32 M={m}: worst={worst_f32} peak={peak}"
+        );
+    }
+
     Ok(())
 }

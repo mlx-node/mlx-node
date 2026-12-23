@@ -5,7 +5,7 @@ use rand::{Rng, RngExt};
 use super::spanned_head::{SpannedVocabLayout, remap_spanned_candidate_ids};
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
-use crate::nn::Embedding;
+use crate::nn::{Embedding, EmbeddingRawView};
 use crate::sampling::{SparseDistribution, is_greedy_temperature};
 
 pub struct CandidateSelector {
@@ -134,9 +134,11 @@ pub fn device_sampled_path<R: Rng + ?Sized>(
 
 impl CandidateSelector {
     /// Fused top-16 over the vocab via the Metal or CUDA primitive. Returns
-    /// (ids [B,L,16] i32, values [B,L,16] logits_dtype) ascending by value —
-    /// the same contract the argpartition slice produces. `None` falls back to
-    /// the generic path for shape, dtype, or backend capability misses.
+    /// `(ids [B,L,16] i32, values [B,L,16] f32)` ascending by value — the
+    /// exact widened logit values without a redundant `f32 -> bf16 -> f32`
+    /// round-trip before `DFlash2SelectorEdges` / softcap edge scoring.
+    /// `None` falls back to the generic `argpartition` path for shape, dtype,
+    /// or backend capability misses.
     fn fused_topk16(&self, logits: &MxArray) -> Option<(MxArray, MxArray)> {
         if self.top_k != 16 {
             return None;
@@ -146,17 +148,6 @@ impl CandidateSelector {
             return None;
         }
         let (ids, values) = crate::kernels::dflash2::topk16(logits)?;
-        // The kernel emits f32 values (widened for the merge compare), while
-        // the take_along_axis fallback returns logits.dtype(). bf16→f32 is
-        // lossless, so casting back restores bit-parity: `scores`' add then
-        // runs in the model dtype instead of promoting to f32 before the
-        // final astype — a different rounding that flips near-tie picks.
-        let logits_dtype = logits.dtype().ok()?;
-        let values = if values.dtype().ok()? == logits_dtype {
-            values
-        } else {
-            values.astype(logits_dtype).ok()?
-        };
         let dims = [shape[0], shape[1], self.top_k as i64];
         Some((ids.reshape(&dims).ok()?, values.reshape(&dims).ok()?))
     }
@@ -267,6 +258,16 @@ impl CandidateSelector {
         )
     }
 
+    fn has_dense_codebooks(&self) -> bool {
+        matches!(
+            self.predecessor_codebook.raw_view(),
+            Some(EmbeddingRawView::Dense(_))
+        ) && matches!(
+            self.successor_codebook.raw_view(),
+            Some(EmbeddingRawView::Dense(_))
+        )
+    }
+
     fn effective_valid_vocab_size(&self) -> usize {
         self.valid_vocab_size
             .unwrap_or(self.vocab_size)
@@ -292,6 +293,7 @@ impl CandidateSelector {
         } else {
             logits
         };
+        let logits_dtype = active_logits.dtype()?;
         let (candidates, unary) = match self.fused_topk16(active_logits) {
             Some((ids, values)) => (ids, values),
             None => {
@@ -308,13 +310,24 @@ impl CandidateSelector {
             1,
             self.rank as i64,
         ])?;
-        let candidates = candidates.astype(DType::Int32)?;
+        let candidates = if candidates.dtype()? == DType::Int32 {
+            candidates
+        } else {
+            candidates.astype(DType::Int32)?
+        };
         let candidates = if let Some(layout) = spanned_layout {
             remap_spanned_candidate_ids(&candidates, layout)?
         } else {
             candidates
         };
-        let scores = self.edge_scores(&candidates, &unary, &projected, anchor_ids, length)?;
+        let scores = self.edge_scores_with_unary_dtype(
+            &candidates,
+            &unary,
+            &projected,
+            anchor_ids,
+            length,
+            Some(logits_dtype),
+        )?;
         Ok((candidates, scores))
     }
 
@@ -447,6 +460,7 @@ impl CandidateSelector {
         } else {
             logits
         };
+        let logits_dtype = active_logits.dtype()?;
         let (all_candidates, all_unary) = match self.fused_topk16(active_logits) {
             Some((ids, values)) => (ids, values),
             None => {
@@ -458,7 +472,11 @@ impl CandidateSelector {
                 (candidates, unary)
             }
         };
-        let all_candidates = all_candidates.astype(DType::Int32)?;
+        let all_candidates = if all_candidates.dtype()? == DType::Int32 {
+            all_candidates
+        } else {
+            all_candidates.astype(DType::Int32)?
+        };
         let all_candidates = if let Some(layout) = spanned_layout {
             remap_spanned_candidate_ids(&all_candidates, layout)?
         } else {
@@ -472,6 +490,7 @@ impl CandidateSelector {
             &all_projected,
             anchors,
             length,
+            Some(logits_dtype),
         )?;
         let mut pairs = Vec::with_capacity(n);
         for (i, scores) in per_lane_scores.into_iter().enumerate() {
@@ -614,6 +633,7 @@ impl CandidateSelector {
         projected: &MxArray,
         anchors: &[u32],
         length: usize,
+        source_unary_dtype: Option<DType>,
     ) -> Result<Vec<MxArray>> {
         let n = anchors.len();
         let n_i64 = n as i64;
@@ -624,13 +644,23 @@ impl CandidateSelector {
         let use_cuda = crate::accelerator::cuda_ops_available();
         let use_metal = !use_cuda
             && (softcap > 0.0
-                || std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32").is_ok_and(|v| v == "1"))
+                || !matches!(
+                    std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32")
+                        .ok()
+                        .as_deref()
+                        .map(str::trim),
+                    Some("0" | "false" | "FALSE" | "off" | "OFF")
+                ))
             && unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 };
-        if self.top_k == 16 && self.rank == 256 && (use_cuda || use_metal) {
+        if self.top_k == 16
+            && self.rank == 256
+            && (use_cuda || use_metal)
+            && self.has_dense_codebooks()
+        {
             let predecessor = self.predecessor_codebook.get_weight();
             let successor = self.successor_codebook.get_weight();
             let unary_arg;
-            let unary_ref = if use_cuda {
+            let unary_ref = if use_cuda || unary.dtype()? == DType::Float32 {
                 unary
             } else {
                 unary_arg = unary.astype(DType::Float32)?;
@@ -694,16 +724,24 @@ impl CandidateSelector {
         let edges = predecessors
             .mul(&proj_4d)?
             .matmul(&successors.transpose(Some(&[0, 1, 3, 2]))?)?;
+        let unary_4d = unary.reshape(&[n_i64, len_i64, 1, k_i64])?;
         let all_scores = if softcap > 0.0 {
-            let unary_f32 = unary
-                .reshape(&[n_i64, len_i64, 1, k_i64])?
-                .astype(DType::Float32)?;
+            let unary_f32 = if unary_4d.dtype()? == DType::Float32 {
+                unary_4d
+            } else {
+                unary_4d.astype(DType::Float32)?
+            };
             let scores_f32 = edges.astype(DType::Float32)?.add(&unary_f32)?;
             apply_post_edge_softcap(&scores_f32, softcap)?
         } else {
-            edges
-                .add(&unary.reshape(&[n_i64, len_i64, 1, k_i64])?)?
-                .astype(DType::Float32)?
+            // Preserve native model-dtype add rounding on the unfused fallback
+            // path (matching `take_along_axis`) when `fused_topk16` passed
+            // widened FP32 unary values from lower-precision logits.
+            let unary_native = match source_unary_dtype {
+                Some(dt) if unary_4d.dtype()? != dt => unary_4d.astype(dt)?,
+                _ => unary_4d,
+            };
+            edges.add(&unary_native)?.astype(DType::Float32)?
         };
         let mut per_lane = Vec::with_capacity(n);
         for i in 0..n {
@@ -717,6 +755,7 @@ impl CandidateSelector {
         Ok(per_lane)
     }
 
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     pub fn edge_scores(
         &self,
         candidates: &MxArray,
@@ -725,17 +764,39 @@ impl CandidateSelector {
         anchor_ids: &MxArray,
         length: usize,
     ) -> Result<MxArray> {
+        self.edge_scores_with_unary_dtype(candidates, unary, projected, anchor_ids, length, None)
+    }
+
+    fn edge_scores_with_unary_dtype(
+        &self,
+        candidates: &MxArray,
+        unary: &MxArray,
+        projected: &MxArray,
+        anchor_ids: &MxArray,
+        length: usize,
+        source_unary_dtype: Option<DType>,
+    ) -> Result<MxArray> {
         let softcap = self.post_softcap.filter(|&c| c > 0.0).unwrap_or(0.0);
         let use_cuda = crate::accelerator::cuda_ops_available();
         let use_metal = !use_cuda
             && (softcap > 0.0
-                || std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32").is_ok_and(|v| v == "1"))
+                || !matches!(
+                    std::env::var("MLX_DFLASH2_SELECTOR_EDGES_FP32")
+                        .ok()
+                        .as_deref()
+                        .map(str::trim),
+                    Some("0" | "false" | "FALSE" | "off" | "OFF")
+                ))
             && unsafe { sys::mlx_metal_is_available() && sys::mlx_default_device() == 1 };
-        if self.top_k == 16 && self.rank == 256 && (use_cuda || use_metal) {
+        if self.top_k == 16
+            && self.rank == 256
+            && (use_cuda || use_metal)
+            && self.has_dense_codebooks()
+        {
             let predecessor = self.predecessor_codebook.get_weight();
             let successor = self.successor_codebook.get_weight();
             let unary_arg;
-            let unary_ref = if use_cuda {
+            let unary_ref = if use_cuda || unary.dtype()? == DType::Float32 {
                 unary
             } else {
                 unary_arg = unary.astype(DType::Float32)?;
@@ -780,14 +841,24 @@ impl CandidateSelector {
         let edges = predecessors
             .mul(projected)?
             .matmul(&successors.transpose(Some(&[0, 2, 1]))?)?;
+        let unary_3d = unary.reshape(&[length as i64, 1, self.top_k as i64])?;
         if softcap > 0.0 {
-            let unary_f32 = unary
-                .reshape(&[length as i64, 1, self.top_k as i64])?
-                .astype(DType::Float32)?;
+            let unary_f32 = if unary_3d.dtype()? == DType::Float32 {
+                unary_3d
+            } else {
+                unary_3d.astype(DType::Float32)?
+            };
             let scores_f32 = edges.astype(DType::Float32)?.add(&unary_f32)?;
             apply_post_edge_softcap(&scores_f32, softcap)
         } else {
-            let scores = edges.add(&unary.reshape(&[length as i64, 1, self.top_k as i64])?)?;
+            // Preserve native model-dtype add rounding on the unfused fallback
+            // path (matching `take_along_axis`) when `fused_topk16` passed
+            // widened FP32 unary values from lower-precision logits.
+            let unary_native = match source_unary_dtype {
+                Some(dt) if unary_3d.dtype()? != dt => unary_3d.astype(dt)?,
+                _ => unary_3d,
+            };
+            let scores = edges.add(&unary_native)?;
             scores.astype(DType::Float32)
         }
     }

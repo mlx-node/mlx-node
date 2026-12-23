@@ -32,7 +32,7 @@ describe('cold-tier restore allowlist', () => {
   // Splash keeps no per-turn KV on disk for these: their tier holds DFlash2 /
   // StateDisk states, so a KV chain alone must never back a restore.
   it('leaves state-tier families out of COLD_TIER_RESTORE_FAMILIES and includes them in COLD_TIER_STATE_FAMILIES', () => {
-    for (const family of ['qwen3_5', 'qwen3_5_moe', 'qwen4_exp', 'inkling2', 'nemochonk']) {
+    for (const family of ['qwen3_5', 'qwen3_5_moe', 'qwen4_exp', 'inkling2', 'nemochonk', 'muse_glimmer']) {
       expect(COLD_TIER_RESTORE_FAMILIES.has(family), family).toBe(false);
       expect(COLD_TIER_STATE_FAMILIES.has(family), family).toBe(true);
     }

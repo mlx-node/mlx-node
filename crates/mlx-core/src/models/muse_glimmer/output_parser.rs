@@ -119,7 +119,8 @@ use std::path::Path;
 // here reads the guard's private state — `raw_turn()` is its public accessor — so the
 // two modules stay independent apart from that one signature.
 use super::stream_guard::{
-    ASSISTANT_ROLE, ATEM_CALLS_CLOSE, ATEM_CALLS_OPEN, MSG, START, StreamGuard,
+    ASSISTANT_ROLE, ATEM_CALLS_CLOSE, ATEM_CALLS_OPEN, COMMENTARY_RECIPIENT, MSG, START,
+    StreamGuard,
 };
 
 // ── On-disk spec ───────────────────────────────────────────────────
@@ -156,6 +157,12 @@ enum RawContentKind {
 #[serde(deny_unknown_fields)]
 struct RawValueParserArgs {
     allow_non_json: bool,
+    /// Whether leading/trailing whitespace is stripped from parameter values
+    /// before parsing. Fresh Muse-Glimmer 1.0 and 1.5 checkpoints explicitly set
+    /// `"strip": false`; older configs omit the key, which also defaults to
+    /// `false` so string parameter whitespace is preserved verbatim.
+    #[serde(default)]
+    strip: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -271,8 +278,9 @@ enum Sink {
     /// `content` -> [`ParsedTurn::content`].
     Content,
     /// `tool_calls` -> [`ParsedTurn::tool_calls`]; `tag` is `content_args
-    /// .tag_pattern`, which pulls one `<atem:parameter>` per match.
-    ToolCalls { tag: Regex },
+    /// .tag_pattern`, which pulls one `<atem:parameter>` per match, and `strip`
+    /// mirrors `content_args.value_parser.args.strip` (defaulting to `false`).
+    ToolCalls { tag: Regex, strip: bool },
 }
 
 #[derive(Debug)]
@@ -644,7 +652,7 @@ impl<'a> GeneratedTurn<'a> {
 pub struct ParsedTurn {
     /// Chain-of-thought (`to=self`). MUST NOT be shown as the answer.
     pub reasoning: Option<String>,
-    /// The user-visible answer (`to=user`).
+    /// The user-visible answer (`to=user` and `to=commentary`).
     pub content: Option<String>,
     pub tool_calls: Vec<ParsedToolCall>,
 }
@@ -709,9 +717,9 @@ fn check_kind(field: &str, got: RawContentKind, want: RawContentKind) -> Result<
 /// A `text` field: `reasoning_content` or `content`.
 fn compile_text_field(name: &str, raw: RawField, sink: Sink) -> Result<CompiledField> {
     check_kind(name, raw.content_kind, RawContentKind::Text)?;
-    // ParsedTurn has one slot for each text channel. Accepting `repeats: true`
-    // while `set_once` keeps only the first segment would silently implement a
-    // different response spec from the checkpoint's declaration.
+    // ParsedTurn holds a single concatenated string per text channel (not a list
+    // of items). A spec that marks a text field `repeats: true` expects an array
+    // shape we do not emit, so refuse it rather than silently diverging.
     if raw.repeats {
         return Err(Error::from_reason(format!(
             "muse_glimmer: response_template field {name:?} is marked repeats, but this parser \
@@ -766,6 +774,8 @@ fn compile_tool_field(raw: RawField) -> Result<CompiledField> {
         ));
     }
 
+    let strip = args.value_parser.args.strip.unwrap_or(false);
+
     let close = raw.close.into_vec();
     check_close(NAME, &close)?;
     let open = compile_regex(NAME, "open_pattern", &raw.open_pattern)?;
@@ -777,7 +787,7 @@ fn compile_tool_field(raw: RawField) -> Result<CompiledField> {
     Ok(CompiledField {
         open,
         close,
-        sink: Sink::ToolCalls { tag },
+        sink: Sink::ToolCalls { tag, strip },
     })
 }
 
@@ -798,7 +808,11 @@ fn skip_whitespace(body: &str, from: usize) -> usize {
 /// Build one call's arguments from `<atem:parameter>` tags, but only if they
 /// consume the complete body. `None` means the closed invoke was malformed and
 /// must not become an executable call.
-fn parse_arguments(tag: &Regex, body: &str) -> Option<(serde_json::Value, Vec<(String, String)>)> {
+fn parse_arguments(
+    tag: &Regex,
+    strip: bool,
+    body: &str,
+) -> Option<(serde_json::Value, Vec<(String, String)>)> {
     // `serde_json::Map` is `preserve_order`-backed: insertion order IS the
     // model's emission order, which some tools are sensitive to and which a
     // sorted map would quietly destroy.
@@ -819,12 +833,17 @@ fn parse_arguments(tag: &Regex, body: &str) -> Option<(serde_json::Value, Vec<(S
         if map.contains_key(key.as_str()) {
             return None;
         }
-        let parsed = parse_value(value.as_str());
+        let value_str = if strip {
+            value.as_str().trim()
+        } else {
+            value.as_str()
+        };
+        let parsed = parse_value(value_str);
         // A JSON string literal's coercion input is its decoded text; bare
         // text decodes to itself.
         let raw = match &parsed {
             serde_json::Value::String(s) => s.clone(),
-            _ => value.as_str().to_owned(),
+            _ => value_str.to_owned(),
         };
         map.insert(key.as_str().to_owned(), parsed);
         raw_values.push((key.as_str().to_owned(), raw));
@@ -833,17 +852,18 @@ fn parse_arguments(tag: &Regex, body: &str) -> Option<(serde_json::Value, Vec<(S
     Some((serde_json::Value::Object(map), raw_values))
 }
 
-/// Fill a single-valued text channel, first segment wins.
+/// Append a text segment to a channel, concatenating multiple segments verbatim
+/// without synthesising any delimiter the model did not emit.
 ///
-/// Only `tool_calls` declares `repeats`, so for the two `text` fields the spec's
-/// contract is one segment and a second one is outside it. Keeping the first and
-/// ignoring the rest is the contract; joining them would synthesise a delimiter
-/// the model never emitted, and [`ParsedTurn`]'s `Option<String>` leaves the
-/// caller no way to undo that. Widening the type to carry a segment list is an
-/// interface decision for the streaming path, not something to smuggle in here.
-fn set_once(slot: &mut Option<String>, segment: &str) {
-    if slot.is_none() {
-        *slot = Some(segment.to_owned());
+/// Muse-Glimmer 1.5 emits multiple user-visible segments in one turn (such as
+/// `to=commentary` before tool calls or `to=commentary` followed by `to=user`)
+/// and can emit multiple `to=self` reasoning blocks. Direct concatenation matches
+/// the bytes streamed by [`StreamGuard`] and keeps Turn 2 KV-prefix re-rendering
+/// aligned with `chat_template.jinja`.
+fn append_segment(slot: &mut Option<String>, segment: &str) {
+    match slot {
+        Some(existing) => existing.push_str(segment),
+        None => *slot = Some(segment.to_owned()),
     }
 }
 
@@ -952,8 +972,8 @@ const START_MARKER: &str = START;
 
 /// What the message at a header is, once its recipient has been read.
 enum Message<'a> {
-    /// Recipient `self` or `user`: one text segment. An ATEM block inside it is
-    /// prose a human was meant to read, not an action.
+    /// Recipient `self`, `user`, or `commentary`: one text segment. An ATEM block
+    /// inside it is prose a human was meant to read, not an action.
     Text {
         field: &'a CompiledField,
         body_start: usize,
@@ -1029,6 +1049,39 @@ fn anchored_text_open(field: &CompiledField, text: &str, arrival: usize) -> Opti
         // slicing loses it no context.
         if let Some(m) = field.open.find(&text[at..]).filter(|m| m.start() == 0) {
             return Some((at, at + m.end()));
+        }
+    }
+    None
+}
+
+/// Match the built-in `to=commentary<|message|>` opener anchored at `arrival`.
+///
+/// Muse-Glimmer 1.5 emits user-visible intermediate text on `to=commentary`
+/// (before/between tool calls or before `to=user`), even though its
+/// `tokenizer_config.json` `response_template.fields.content.open_pattern` still
+/// only names `to=user<|message|>`. Matching it anchored with the same prefix
+/// table as [`anchored_text_open`] routes commentary to the `Content` channel and
+/// ensures any ATEM markup inside commentary remains prose rather than a tool
+/// call.
+fn anchored_commentary_open(text: &str, arrival: usize) -> Option<(usize, usize)> {
+    if arrival > text.len() {
+        return None;
+    }
+    for prefix in header_prefixes(arrival) {
+        let Some(rest) = text[arrival..].strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(after_to) = rest.strip_prefix(RECIPIENT_PREFIX) else {
+            continue;
+        };
+        let Some(after_recipient) = after_to.strip_prefix(COMMENTARY_RECIPIENT) else {
+            continue;
+        };
+        if after_recipient.starts_with(MESSAGE_MARKER) {
+            let at = arrival + prefix.len();
+            let body_start =
+                at + RECIPIENT_PREFIX.len() + COMMENTARY_RECIPIENT.len() + MESSAGE_MARKER.len();
+            return Some((at, body_start));
         }
     }
     None
@@ -1342,6 +1395,11 @@ impl ResponseTemplate {
         if let Some((field, body_start)) = text_open {
             return Some(Message::Text { field, body_start });
         }
+        if let Some((_, body_start)) = anchored_commentary_open(turn.text, at)
+            && let Some(field) = self.fields.iter().find(|f| matches!(f.sink, Sink::Content))
+        {
+            return Some(Message::Text { field, body_start });
+        }
         self.tool_header_at(turn, at)
             .map(|(recipient, body_start)| Message::Tool {
                 recipient,
@@ -1526,8 +1584,8 @@ impl ResponseTemplate {
         body_start: usize,
         into: &mut Vec<ParsedToolCall>,
     ) {
-        let Some((field, tag)) = self.fields.iter().find_map(|f| match &f.sink {
-            Sink::ToolCalls { tag } => Some((f, tag)),
+        let Some((field, tag, strip)) = self.fields.iter().find_map(|f| match &f.sink {
+            Sink::ToolCalls { tag, strip } => Some((f, tag, *strip)),
             _ => None,
         }) else {
             return;
@@ -1595,7 +1653,7 @@ impl ResponseTemplate {
                 break;
             }
             let Some((arguments, raw_values)) =
-                parse_arguments(tag, &body[whole.end()..close_start])
+                parse_arguments(tag, strip, &body[whole.end()..close_start])
             else {
                 valid = false;
                 break;
@@ -1653,8 +1711,8 @@ impl ResponseTemplate {
                     let end = self.segment_end(field, turn, body_start);
                     let body = &turn.text[body_start..end.body_end];
                     match &field.sink {
-                        Sink::Reasoning => set_once(&mut out.reasoning, body),
-                        Sink::Content => set_once(&mut out.content, body),
+                        Sink::Reasoning => append_segment(&mut out.reasoning, body),
+                        Sink::Content => append_segment(&mut out.content, body),
                         // `header_at` filters the tool field out of this branch.
                         Sink::ToolCalls { .. } => {}
                     }
@@ -1765,7 +1823,7 @@ impl ResponseTemplate {
                 sink: match &field.sink {
                     Sink::Reasoning => FieldSinkForTest::Reasoning,
                     Sink::Content => FieldSinkForTest::Content,
-                    Sink::ToolCalls { tag } => FieldSinkForTest::ToolCalls {
+                    Sink::ToolCalls { tag, .. } => FieldSinkForTest::ToolCalls {
                         tag_pattern: tag.as_str(),
                     },
                 },
@@ -1868,7 +1926,7 @@ const SPEC_JSON_INNER: &str = r#"{
             "close": "</atem:invoke>", "content": "xml-inline", "repeats": true,
             "content_args": {
               "tag_pattern": "<atem:parameter\\b[^>]*?\\bname=\"(?P<key>[^\"]+)\"[^>]*?>(?P<value>.*?)</atem:parameter>",
-              "value_parser": {"name": "json", "args": {"allow_non_json": true}}
+              "value_parser": {"name": "json", "args": {"allow_non_json": true, "strip": false}}
             },
             "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}}
           }

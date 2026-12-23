@@ -49,13 +49,34 @@ export const HY4_FLASH_DFLY2_B6 = {
   sizeGb: 6.24,
 } as const;
 
+export const MUSE_GLIMMER_15_ASSISTANT = {
+  label: 'Muse-Glimmer-1.5-30B Assistant',
+  hfRepo: 'meta-llama/Muse-Glimmer-1.5-30B-assistant',
+  sizeGb: 2.0,
+} as const;
+
+export const MUSE_GLIMMER_15_INT4_ASSISTANT = {
+  label: 'Muse-Glimmer-1.5-30B INT4 Assistant',
+  hfRepo: 'meta-llama/Muse-Glimmer-1.5-30B-INT4-assistant',
+  sizeGb: 1.0,
+} as const;
+
+export const MUSE_GLIMMER_15_NVFP4_ASSISTANT = {
+  label: 'Muse-Glimmer-1.5-30B NVFP4 Assistant',
+  hfRepo: 'meta-llama/Muse-Glimmer-1.5-30B-NVFP4-assistant',
+  sizeGb: 1.0,
+} as const;
+
 export type DraftCompanion =
   | typeof QWEN38_DFLASH2
   | typeof QWEN36_MOE_DFLASH2
   | typeof INKLING2_DFLASH2
   | typeof QWEN38_FLASH_NEXT_DFLASH2
   | typeof QWEN4_35B_DFLASH2
-  | typeof HY4_FLASH_DFLY2_B6;
+  | typeof HY4_FLASH_DFLY2_B6
+  | typeof MUSE_GLIMMER_15_ASSISTANT
+  | typeof MUSE_GLIMMER_15_INT4_ASSISTANT
+  | typeof MUSE_GLIMMER_15_NVFP4_ASSISTANT;
 
 const GGUF_SCALAR_BYTES = new Map<number, number>([
   [0, 1],
@@ -404,9 +425,49 @@ export function isDFlash2DraftDirectory(path: string): boolean {
   return Array.isArray(config?.architectures) && config.architectures.includes('DFlash2DraftModel');
 }
 
+function isSafeRelativeShard(relPath: string): boolean {
+  if (relPath.length === 0 || relPath.includes('\\') || relPath.includes('\0') || relPath.startsWith('/')) {
+    return false;
+  }
+  if (
+    relPath.length >= 2 &&
+    relPath[1] === ':' &&
+    ((relPath[0]! >= 'a' && relPath[0]! <= 'z') || (relPath[0]! >= 'A' && relPath[0]! <= 'Z'))
+  ) {
+    return false;
+  }
+  for (const segment of relPath.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false;
+  }
+  return true;
+}
+
+function hasIndexedSafetensorsSync(dirPath: string): boolean {
+  const indexPath = join(dirPath, 'model.safetensors.index.json');
+  if (!regularFile(indexPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(indexPath, 'utf8')) as unknown;
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.weight_map)) return false;
+    const shards = new Set<string>();
+    for (const value of Object.values(parsed.weight_map)) {
+      if (typeof value !== 'string' || !isSafeRelativeShard(value)) return false;
+      shards.add(value);
+    }
+    if (shards.size === 0) return false;
+    for (const shard of shards) {
+      if (!regularFile(join(dirPath, shard))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Cheap completeness check; the native loader validates tensor shapes and target compatibility. */
 export function isDFlash2Companion(path: string): boolean {
-  return isDFlash2DraftDirectory(path) && regularFile(join(path, 'model.safetensors'));
+  return (
+    isDFlash2DraftDirectory(path) && (regularFile(join(path, 'model.safetensors')) || hasIndexedSafetensorsSync(path))
+  );
 }
 
 /** True when `dirPath` holds a Hy4-flash DFly2 draft `config.json` (`HY4DFlyDraftModel` / `hy4_angelspec_draft`). */
@@ -445,7 +506,12 @@ export function isDraftCompanion(dirPath: string, modelType?: string, companionR
     }
     return isDFlash2Companion(dirPath) && hasDFlash2ConfigObject(dirPath);
   }
-  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2') {
+  if (
+    modelType === 'qwen3_5' ||
+    modelType === 'qwen3_5_moe' ||
+    modelType === 'inkling2' ||
+    modelType === 'muse_glimmer'
+  ) {
     return isDFlash2Companion(dirPath);
   }
   if (modelType === undefined) return isDFlash2Companion(dirPath) || isHy4Dfly2Companion(dirPath);
@@ -548,6 +614,49 @@ function isEmbeddedDFlash2Companion(
   return true;
 }
 
+function splitNameTokens(name: string): string[] {
+  const tokens: string[] = [];
+  let start = -1;
+  for (let i = 0; i <= name.length; i++) {
+    const ch = i < name.length ? name[i]! : '-';
+    const isSep = ch === '-' || ch === '_' || ch === '.';
+    if (isSep) {
+      if (start >= 0) {
+        tokens.push(name.slice(start, i).toLowerCase());
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  return tokens;
+}
+
+function matchMuseGlimmer15Variant(name: string): 'base' | 'int4' | 'nvfp4' | undefined {
+  const tokens = splitNameTokens(name);
+  if (tokens.includes('assistant') || tokens.includes('dflash') || tokens.includes('dflash2')) {
+    return undefined;
+  }
+  let matchedAt = -1;
+  for (let i = 0; i + 4 < tokens.length; i++) {
+    if (
+      tokens[i] === 'muse' &&
+      tokens[i + 1] === 'glimmer' &&
+      tokens[i + 2] === '1' &&
+      tokens[i + 3] === '5' &&
+      tokens[i + 4] === '30b'
+    ) {
+      matchedAt = i;
+      break;
+    }
+  }
+  if (matchedAt < 0) return undefined;
+  const tail = tokens.slice(matchedAt + 5);
+  if (tail.includes('nvfp4')) return 'nvfp4';
+  if (tail.includes('int4')) return 'int4';
+  return 'base';
+}
+
 /**
  * Shared DFlash2 companion metadata for a released target model, or `undefined`
  * when `modelPath`/`modelType` does not name a released target with a shared
@@ -567,6 +676,15 @@ export function draftCompanionForModel(modelPath: string, modelType: string): Dr
   }
   if (modelType === 'inkling2') {
     return matchesTarget(/(?:^|[-_.])inkling[-_.]?2[-_.]mini(?:[-_.]|$)/i) ? INKLING2_DFLASH2 : undefined;
+  }
+  if (modelType === 'muse_glimmer') {
+    const variant =
+      matchMuseGlimmer15Variant(basename(modelPath)) ??
+      (isGguf ? matchMuseGlimmer15Variant(basename(modelDir)) : undefined);
+    if (variant === 'nvfp4') return MUSE_GLIMMER_15_NVFP4_ASSISTANT;
+    if (variant === 'int4') return MUSE_GLIMMER_15_INT4_ASSISTANT;
+    if (variant === 'base') return MUSE_GLIMMER_15_ASSISTANT;
+    return undefined;
   }
   if (modelType === 'qwen4_exp') {
     const matchesQwen4Target = (pattern: RegExp): boolean =>
@@ -850,7 +968,14 @@ function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | 
 export function findDFlash2Draft(modelPath: string, modelType: string, modelsDir?: string): string | undefined {
   if (modelType === 'hy_v4_flash') return findHy4Dfly2Draft(modelPath, modelsDir);
   if (modelType === 'qwen4_exp') return findQwen4DFlash2Draft(modelPath, modelsDir);
-  if (modelType !== 'qwen3_5' && modelType !== 'qwen3_5_moe' && modelType !== 'inkling2') return undefined;
+  if (
+    modelType !== 'qwen3_5' &&
+    modelType !== 'qwen3_5_moe' &&
+    modelType !== 'inkling2' &&
+    modelType !== 'muse_glimmer'
+  ) {
+    return undefined;
+  }
   const isGguf = modelPath.toLowerCase().endsWith('.gguf');
   // Discovery records the lexical symlink path, and the recorded model path
   // must stay lexical, so searches run against BOTH the lexical dir and the

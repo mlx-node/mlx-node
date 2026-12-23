@@ -1,4 +1,4 @@
-//! Meta DFlash companion for Muse-Glimmer.
+//! Meta DFlash (v1.0) companion for Muse-Glimmer.
 //!
 //! The drafter consumes five post-layer target residuals, projects them into a
 //! context stream, and predicts a 16-token block in one non-causal forward.
@@ -91,16 +91,49 @@ impl DFlashAttention {
     ) -> Result<MxArray> {
         let batch = x.shape_at(0)?;
         let seq = x.shape_at(1)?;
-        let queries =
-            self.q_proj
+        let q_4d = self
+            .q_proj
+            .forward(x)?
+            .reshape(&[batch, seq, self.num_heads, self.head_dim])?;
+        let k_4d =
+            self.k_proj
                 .forward(x)?
-                .reshape(&[batch, seq, self.num_heads, self.head_dim])?;
-        let queries = self
-            .q_norm
-            .forward(&queries)?
+                .reshape(&[batch, seq, self.num_kv_heads, self.head_dim])?;
+        let block_values = self
+            .v_proj
+            .forward(x)?
+            .reshape(&[batch, seq, self.num_kv_heads, self.head_dim])?
             .transpose(Some(&[0, 2, 1, 3]))?;
-        let queries = self.rope.forward(&queries, Some(query_base))?;
-        let (block_keys, block_values) = self.project_context(x, query_base)?;
+
+        // R3: fused QK-Norm + RoPE in one Metal/CUDA dispatch when eligible.
+        let fused_qk = if self.q_norm.eps_f32() == self.k_norm.eps_f32() {
+            let offsets = MxArray::from_int32(&vec![query_base; batch as usize], &[batch])?;
+            crate::kernels::attention::qk_norm_rope_offsets(
+                &q_4d,
+                &k_4d,
+                self.q_norm.weight(),
+                self.k_norm.weight(),
+                &offsets,
+                self.q_norm.eps_f32(),
+                self.rope.base,
+                self.rope.scale,
+                self.rope.dims,
+            )?
+        } else {
+            None
+        };
+        let (queries, block_keys) = match fused_qk {
+            Some(pair) => pair,
+            None => {
+                let q = self.q_norm.forward(&q_4d)?.transpose(Some(&[0, 2, 1, 3]))?;
+                let k = self.k_norm.forward(&k_4d)?.transpose(Some(&[0, 2, 1, 3]))?;
+                (
+                    self.rope.forward(&q, Some(query_base))?,
+                    self.rope.forward(&k, Some(query_base))?,
+                )
+            }
+        };
+
         let (keys, values, key_base) = match context {
             Some((context_keys, context_values)) => (
                 MxArray::concatenate(context_keys, &block_keys, 2)?,
@@ -160,10 +193,17 @@ impl DFlashLayer {
             context_base,
             query_base,
         )?;
-        let hidden = x.add(&attention)?;
-        let mlp = self
-            .mlp
-            .forward(&self.post_attention_norm.forward(&hidden)?)?;
+        // R4: fused residual add + post_attention_norm in one GPU dispatch.
+        let (hidden, normed_ffn) =
+            match self.post_attention_norm.forward_residual_add(x, &attention) {
+                Some(pair) => pair,
+                None => {
+                    let h = x.add(&attention)?;
+                    let n = self.post_attention_norm.forward(&h)?;
+                    (h, n)
+                }
+            };
+        let mlp = self.mlp.forward(&normed_ffn)?;
         hidden.add(&mlp)
     }
 }
@@ -221,6 +261,28 @@ impl DFlashContextCache {
     }
 }
 
+fn lm_head_has_bias(lm_head: Option<&LinearProj>) -> bool {
+    match lm_head {
+        Some(LinearProj::Standard(lin)) => lin.bias_ref().is_some(),
+        Some(LinearProj::Quantized(ql)) => ql.get_bias().is_some(),
+        Some(LinearProj::SplashTiled64Q8(sq8)) => sq8.bias().is_some(),
+        None => false,
+    }
+}
+
+fn softcap_2d(logits_2d: &MxArray, vocab: usize, cap: f32) -> Result<MxArray> {
+    if (crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
+        && matches!(logits_2d.dtype()?, DType::BFloat16 | DType::Float32)
+        && let Ok(capped) = crate::models::inkling2::kernels::inkling2_lm_head_softcap(
+            logits_2d, None, vocab, cap, false,
+        )
+    {
+        return Ok(capped);
+    }
+    let cap_f64 = cap as f64;
+    logits_2d.div_scalar(cap_f64)?.tanh()?.mul_scalar(cap_f64)
+}
+
 pub(crate) struct DFlashModel {
     pub(crate) config: MuseGlimmerDFlashConfig,
     fc: LinearProj,
@@ -259,11 +321,9 @@ impl DFlashModel {
         self.hidden_norm.forward(&self.fc.forward(&concatenated)?)
     }
 
-    pub(crate) fn forward_block(
+    fn forward_block_hidden(
         &self,
         target_embedding: &Embedding,
-        target_lm_head: Option<&LinearProj>,
-        target_config: &MuseGlimmerTextConfig,
         block_ids: &MxArray,
         query_base: i32,
         context: &DFlashContextCache,
@@ -280,16 +340,63 @@ impl DFlashModel {
             let context_base = context_len.saturating_sub(live_len);
             hidden = layer.forward(&hidden, cached.as_ref(), context_base, query_base)?;
         }
-        let hidden = self.norm.forward(&hidden)?;
-        let logits = match target_lm_head {
-            Some(lm_head) => lm_head.forward(&hidden)?,
-            None => target_embedding.as_linear(&hidden)?,
-        }
-        .mul_scalar(target_config.output_multiplier as f64)?;
-        let cap = target_config.final_logit_softcapping as f64;
-        logits.div_scalar(cap)?.tanh()?.mul_scalar(cap)
+        self.norm.forward(&hidden)
     }
 
+    /// Project `[1, K, H]` normed hidden rows through the target `lm_head`,
+    /// pre-multiplying by `output_multiplier` on `[1, K, H]` (30x smaller than
+    /// `[1, K, vocab]`) whenever the head is bias-free.
+    fn project_scaled_raw_logits(
+        hidden: &MxArray,
+        target_embedding: &Embedding,
+        target_lm_head: Option<&LinearProj>,
+        target_config: &MuseGlimmerTextConfig,
+    ) -> Result<MxArray> {
+        let mult = target_config.output_multiplier as f64;
+        let apply_mult = (target_config.output_multiplier - 1.0).abs() > f32::EPSILON;
+        if apply_mult && !lm_head_has_bias(target_lm_head) {
+            let scaled = hidden.mul_scalar(mult)?;
+            crate::models::forward::project_logits(&scaled, target_lm_head, target_embedding)
+        } else {
+            let raw =
+                crate::models::forward::project_logits(hidden, target_lm_head, target_embedding)?;
+            if apply_mult {
+                raw.mul_scalar(mult)
+            } else {
+                Ok(raw)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn forward_block(
+        &self,
+        target_embedding: &Embedding,
+        target_lm_head: Option<&LinearProj>,
+        target_config: &MuseGlimmerTextConfig,
+        block_ids: &MxArray,
+        query_base: i32,
+        context: &DFlashContextCache,
+    ) -> Result<MxArray> {
+        let hidden = self.forward_block_hidden(target_embedding, block_ids, query_base, context)?;
+        let rows = hidden.shape_at(1)?;
+        let vocab = target_config.vocab_size as i64;
+        let raw_logits = Self::project_scaled_raw_logits(
+            &hidden,
+            target_embedding,
+            target_lm_head,
+            target_config,
+        )?;
+        let logits_2d = raw_logits.reshape(&[rows, vocab])?;
+        let capped = softcap_2d(
+            &logits_2d,
+            target_config.vocab_size,
+            target_config.final_logit_softcapping,
+        )?;
+        capped.reshape(&[1, rows, vocab])
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose<R: Rng + ?Sized>(
         &self,
         target_embedding: &Embedding,
@@ -301,41 +408,64 @@ impl DFlashModel {
         sampling: &SamplingConfig,
         rng: &mut R,
     ) -> Result<(Vec<i32>, Vec<MxArray>)> {
+        if max_len == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
         // DFlash is parallel infill, not an autoregressive draft. The query
         // contains one bonus/anchor token followed by K mask tokens, and only
-        // the K mask rows are projected to draft distributions. Sampling the
-        // anchor row shifts every proposal by one: position zero can still
-        // look plausible, but every later acceptance collapses to zero.
+        // the K mask rows are projected to draft distributions. Slice off
+        // anchor row 0 BEFORE `lm_head` to save 1/(K+1) of the vocab matmul.
         let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
         let block = MxArray::from_int32(&ids, &[1, ids.len() as i64])?;
-        let logits = self.forward_block(
+        let hidden =
+            self.forward_block_hidden(target_embedding, &block, context.logical_len, context)?;
+        let proposal_hidden = hidden.slice_axis(1, 1, max_len as i64 + 1)?;
+        let raw_logits = Self::project_scaled_raw_logits(
+            &proposal_hidden,
             target_embedding,
             target_lm_head,
             target_config,
-            &block,
-            context.logical_len,
-            context,
         )?;
-        let greedy = is_greedy_temperature(sampling.temperature.unwrap_or(1.0));
         let vocab = target_config.vocab_size as i64;
-        let mut draft_ids = Vec::with_capacity(max_len);
-        let mut distributions = Vec::with_capacity(if greedy { 0 } else { max_len });
-        for position in 0..max_len {
-            let query_row = position as i64 + 1;
-            let row = logits
-                .slice_axis(1, query_row, query_row + 1)?
-                .reshape(&[vocab])?;
-            if greedy {
-                draft_ids.push(row.argmax(0, Some(false))?.astype(DType::Int32)?);
-            } else {
-                let distribution =
-                    sampling_distribution(&row, Some(*sampling))?.astype(DType::Float32)?;
-                draft_ids.push(crate::sampling::sample_dense_distribution_array(
-                    &distribution,
-                    rng,
-                )?);
-                distributions.push(distribution);
+        let logits_2d = raw_logits.reshape(&[max_len as i64, vocab])?;
+        let cap = target_config.final_logit_softcapping;
+        let greedy = is_greedy_temperature(sampling.temperature.unwrap_or(1.0));
+
+        if greedy {
+            // R5: fused softcap + argmax in one Metal/CUDA kernel (zero [K, V]
+            // capped logits DRAM write and zero K-iteration slice+argmax loop!).
+            if (crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available())
+                && matches!(logits_2d.dtype()?, DType::BFloat16 | DType::Float32)
+                && let Ok(argmax_ids) =
+                    crate::models::inkling2::kernels::inkling2_lm_head_softcap_argmax(
+                        &logits_2d,
+                        None,
+                        target_config.vocab_size,
+                        cap,
+                        false,
+                    )
+            {
+                return Ok((argmax_ids.to_int32()?.to_vec(), Vec::new()));
             }
+            let capped = softcap_2d(&logits_2d, target_config.vocab_size, cap)?;
+            let argmax_ids = capped.argmax(1, Some(false))?.astype(DType::Int32)?;
+            return Ok((argmax_ids.to_int32()?.to_vec(), Vec::new()));
+        }
+
+        let capped = softcap_2d(&logits_2d, target_config.vocab_size, cap)?;
+        let mut draft_ids = Vec::with_capacity(max_len);
+        let mut distributions = Vec::with_capacity(max_len);
+        for position in 0..max_len {
+            let row = capped
+                .slice_axis(0, position as i64, position as i64 + 1)?
+                .reshape(&[vocab])?;
+            let distribution =
+                sampling_distribution(&row, Some(*sampling))?.astype(DType::Float32)?;
+            draft_ids.push(crate::sampling::sample_dense_distribution_array(
+                &distribution,
+                rng,
+            )?);
+            distributions.push(distribution);
         }
         Ok((
             crate::sampling::materialize_draft_tokens(&draft_ids)?,

@@ -125,9 +125,26 @@ pub struct MuseGlimmerDFlashConfig {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
+    #[serde(alias = "target_layer_ids")]
     pub target_layers: Vec<usize>,
     pub mask_token_id: usize,
+    #[serde(alias = "is_causal")]
     pub causal: bool,
+    /// Muse-Glimmer 1.5 DFlash2 ShortConv kernel size (`4`).
+    #[serde(default)]
+    pub conv_kernel_size: Option<u32>,
+    /// Muse-Glimmer 1.5 DFlash2 ShortConv group size (`16`).
+    #[serde(default)]
+    pub conv_group_size: Option<u32>,
+    /// Muse-Glimmer 1.5 DFlash2 candidate selector low-rank bottleneck (`256`).
+    #[serde(default)]
+    pub selector_rank: Option<u32>,
+    /// Muse-Glimmer 1.5 DFlash2 candidate selector top-K (`16`).
+    #[serde(default)]
+    pub selector_top_k: Option<u32>,
+    /// Optional RoPE layout override (`"interleaved"` for GGUF DFlash2, `"half_split"` for HF).
+    #[serde(default)]
+    pub rope_layout: Option<String>,
 }
 
 /// Vision tower geometry.
@@ -142,10 +159,10 @@ pub struct MuseGlimmerDFlashConfig {
 /// `num_attention_heads: 0` all parsed and reached the runtime while the text
 /// config next door refused seven separate traps.
 ///
-/// The tower's own `layer_types` table (`window_attention` / `full_attention`)
-/// is deliberately NOT read here — resolving and validating it belongs with the
-/// vision tower that consumes it, and a `#[serde(default)]` empty table would be
-/// a silent trap of exactly the kind this module exists to prevent.
+/// Optional 1.5 vision fields (`use_ij_pos_encoding`, `video_compression_ratio`,
+/// `layer_types`, `max_position_embeddings`, `rope_parameters`, `hidden_act`)
+/// are accepted via `#[serde(default)]` so 1.5 checkpoints parse cleanly without
+/// relaxing any 1.0 geometry invariant.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MuseGlimmerVisionConfig {
     pub hidden_size: usize,
@@ -158,6 +175,18 @@ pub struct MuseGlimmerVisionConfig {
     pub pos_emb_height: usize,
     pub pos_emb_width: usize,
     pub layer_norm_eps: f32,
+    #[serde(default)]
+    pub use_ij_pos_encoding: Option<bool>,
+    #[serde(default)]
+    pub video_compression_ratio: Option<u32>,
+    #[serde(default)]
+    pub layer_types: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_position_embeddings: Option<u32>,
+    #[serde(default)]
+    pub rope_parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    pub hidden_act: Option<String>,
 }
 
 /// Validated text-decoder config.
@@ -235,6 +264,15 @@ pub struct MuseGlimmerConfig {
 }
 
 impl MuseGlimmerDFlashConfig {
+    /// True when this config describes a Muse-Glimmer 1.5 DFlash2 drafter
+    /// (ShortConv + candidate selector) rather than a legacy 1.0 DFlash drafter.
+    pub fn is_dflash2(&self) -> bool {
+        self.selector_rank.is_some()
+            || self.selector_top_k.is_some()
+            || self.conv_kernel_size.is_some()
+            || self.conv_group_size.is_some()
+    }
+
     fn validate(&self, target: &RawTextConfig) -> Result<()> {
         for (name, value) in [
             ("num_hidden_layers", self.num_hidden_layers),
@@ -307,6 +345,33 @@ impl MuseGlimmerDFlashConfig {
             return Err(Error::from_reason(
                 "muse_glimmer: Meta's DFlash companion must use non-causal query attention",
             ));
+        }
+        for (name, value) in [
+            ("conv_kernel_size", self.conv_kernel_size),
+            ("conv_group_size", self.conv_group_size),
+            ("selector_rank", self.selector_rank),
+            ("selector_top_k", self.selector_top_k),
+        ] {
+            if value == Some(0) {
+                return Err(Error::from_reason(format!(
+                    "muse_glimmer: dflash_config.{name} must be non-zero when present"
+                )));
+            }
+        }
+        if let Some(group_size) = self.conv_group_size
+            && !self.hidden_size.is_multiple_of(group_size as usize)
+        {
+            return Err(Error::from_reason(format!(
+                "muse_glimmer: dflash_config.conv_group_size {group_size} must divide hidden_size {}",
+                self.hidden_size
+            )));
+        }
+        if let Some(layout) = self.rope_layout.as_deref()
+            && !matches!(layout, "half_split" | "interleaved")
+        {
+            return Err(Error::from_reason(format!(
+                "muse_glimmer: unsupported dflash_config.rope_layout '{layout}'"
+            )));
         }
         Ok(())
     }

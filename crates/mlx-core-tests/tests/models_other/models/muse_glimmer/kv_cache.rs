@@ -1524,7 +1524,7 @@ mod tests {
         // scan still reaches everything" can be checked at all, since a scan
         // that silently stopped descending would otherwise just report fewer
         // files and still pass a loose floor.
-        const FAMILY_FILES: usize = 17;
+        const FAMILY_FILES: usize = 20;
         assert!(
             checked >= FAMILY_FILES,
             "the tripwire scanned only {checked} file(s), fewer than the {FAMILY_FILES} this \
@@ -1548,5 +1548,324 @@ mod tests {
                 .map(|(p, _)| p.file_name())
                 .collect::<Vec<_>>()
         );
+    }
+
+    // ── Hybrid-precision grouping, SWA linear lane scaling & MemoryPlan ──
+
+    /// Hybrid-precision grouping splits Muse-Glimmer's 52 layers into:
+    /// - Group 0: 13 Full (NoPE) layers in INT8
+    /// - Group 1: 39 Sliding (2048) layers in BF16
+    #[test]
+    fn hybrid_precision_grouping_yields_int8_global_and_bf16_sliding_groups() {
+        let cfg = checkpoint_config();
+        let specs = compute_layer_kv_cache_specs_hybrid(
+            &cfg,
+            16,
+            KVCacheDType::Int8,
+            KVCacheDType::BFloat16,
+        )
+        .expect("hybrid specs must derive");
+        assert_eq!(specs.len(), 52);
+        for spec in &specs {
+            let expected_dtype = match cfg.text_config.layer_kinds[spec.layer_index] {
+                LayerKind::Full => KVCacheDType::Int8,
+                LayerKind::Sliding => KVCacheDType::BFloat16,
+            };
+            assert_eq!(spec.physical_layout.cache_dtype, expected_dtype);
+        }
+
+        let groups = compute_layer_kv_cache_groups_hybrid(
+            &cfg,
+            16,
+            KVCacheDType::Int8,
+            KVCacheDType::BFloat16,
+            CHUNK,
+        )
+        .expect("hybrid groups must derive");
+
+        assert_eq!(groups.len(), 2);
+
+        assert_eq!(groups[0].group_id, 0);
+        assert_eq!(groups[0].attention_kind, AttentionKind::Full);
+        assert_eq!(groups[0].layer_indices, FULL_LAYERS.to_vec());
+        assert_eq!(groups[0].layer_indices.len(), 13);
+        assert_eq!(
+            groups[0].physical_layout,
+            KVCachePhysicalLayout::new(16, 2, 128, KVCacheDType::Int8)
+        );
+
+        assert_eq!(groups[1].group_id, 1);
+        assert_eq!(
+            groups[1].attention_kind,
+            AttentionKind::SlidingWindow {
+                sliding_window: 2048
+            }
+        );
+        assert_eq!(groups[1].layer_indices.len(), 39);
+        assert_eq!(
+            groups[1].physical_layout,
+            KVCachePhysicalLayout::new(16, 2, 128, KVCacheDType::BFloat16)
+        );
+    }
+
+    /// Group 1 (39 SWA layers) max blocks must scale linearly with concurrent
+    /// `lanes` so 4 and 8 concurrent sequences at a full 2048-token window plus
+    /// one active prefill chunk and the null sentinel never exhaust Group 1.
+    #[test]
+    fn swa_pool_block_bounds_scales_linearly_with_lanes() {
+        use mlx_core::models::muse_glimmer::memory::{
+            MUSE_PAGED_BLOCK_SIZE, swa_pool_block_bounds, swa_window_blocks,
+        };
+
+        let cfg = checkpoint_config();
+        let bs = MUSE_PAGED_BLOCK_SIZE;
+        assert_eq!(bs, 16);
+        let win_blocks = swa_window_blocks(&cfg, bs);
+        assert_eq!(win_blocks, 128);
+
+        let max_chunk = 2048u32;
+        let chunk_blocks = max_chunk.div_ceil(bs);
+        assert_eq!(chunk_blocks, 128);
+
+        let (runway_1, max_1) = swa_pool_block_bounds(&cfg, bs, max_chunk, 1);
+        let (runway_4, max_4) = swa_pool_block_bounds(&cfg, bs, max_chunk, 4);
+        let (runway_8, max_8) = swa_pool_block_bounds(&cfg, bs, max_chunk, 8);
+
+        // Initial runway is fixed to 1 lane + 1 chunk + null + cushion (261 blocks).
+        assert_eq!(runway_1, 1 + 128 + 128 + 4);
+        assert_eq!(runway_4, runway_1);
+        assert_eq!(runway_8, runway_1);
+        assert_eq!(max_1, runway_1);
+
+        // Each additional lane adds `win_blocks + 4` = 132 blocks linearly.
+        let per_lane = win_blocks + 4;
+        assert_eq!(max_4 - max_1, 3 * per_lane);
+        assert_eq!(max_8 - max_4, 4 * per_lane);
+        assert_eq!(max_4, 1 + 4 * 128 + 128 + 4 * 4);
+        assert_eq!(max_8, 1 + 8 * 128 + 128 + 8 * 4);
+
+        // 4 and 8 concurrent lanes at full 2048 window + 1 chunk + 1 null block fit cleanly.
+        assert!(max_4 >= 1 + 4 * win_blocks + chunk_blocks);
+        assert!(max_8 >= 1 + 8 * win_blocks + chunk_blocks);
+    }
+
+    /// Evaluate Muse-Glimmer's unified `MemoryPlan` for a 1M-context config on
+    /// simulated 32 GB / 64 GB / 128 GB hosts:
+    /// - Initial upfront runway stays compact (hundreds of MiB, NOT 13.1 GiB!).
+    /// - `global_max_blocks` scales with host budget.
+    /// - INT8 Global saves ~1.9× memory (giving ~1.94× more Global blocks) vs BF16 Global.
+    #[test]
+    fn evaluate_muse_plan_one_million_context_across_host_budgets() {
+        use mlx_core::disk_tier::CacheDisk;
+        use mlx_core::engine::memory_plan::LiveMemory;
+        use mlx_core::models::muse_glimmer::memory::{
+            DRAFT_WINDOW_HEADER_BYTES, MUSE_PAGED_BLOCK_SIZE, draft_window_span_bytes,
+            evaluate_muse_plan, full_layer_count, group_bytes_per_block, muse_lane_ceiling,
+            sliding_layer_count, state_blob_bytes_with_draft, swa_window_blob_bytes,
+        };
+        use mlx_core::models::qwen3_5::dflash2::dflash2_config_with_context;
+        use mlx_core::models::qwen3_5::draft_context::DraftContextWindow;
+        use mlx_core::transformer::KvFormat;
+        use mlx_paged_attn::metal::MetalDtype;
+
+        let text_1m = text_config_json(52).replace(
+            "\"max_position_embeddings\": 131072",
+            "\"max_position_embeddings\": 1048576",
+        );
+        let cfg = MuseGlimmerConfig::from_json_str(&config_json(&text_1m))
+            .expect("1M-context Muse-Glimmer config must validate");
+        assert_eq!(cfg.text_config.max_position_embeddings, 1_048_576);
+        assert_eq!(full_layer_count(&cfg), 13);
+        assert_eq!(sliding_layer_count(&cfg), 39);
+
+        let bs = MUSE_PAGED_BLOCK_SIZE;
+        let int8_bpb = group_bytes_per_block(&cfg, 13, MetalDtype::Int8, bs)
+            .expect("global int8 bytes_per_block");
+        let bf16_bpb = group_bytes_per_block(&cfg, 13, MetalDtype::BFloat16, bs)
+            .expect("global bf16 bytes_per_block");
+        let swa_bpb = group_bytes_per_block(&cfg, 39, MetalDtype::BFloat16, bs)
+            .expect("swa bf16 bytes_per_block");
+        assert_eq!(int8_bpb, 109_824);
+        assert_eq!(bf16_bpb, 212_992);
+        assert_eq!(swa_bpb, 638_976);
+        let bpb_ratio = bf16_bpb as f64 / int8_bpb as f64;
+        assert!(
+            (1.90..=1.98).contains(&bpb_ratio),
+            "expected ~1.94x INT8 vs BF16 savings, got {bpb_ratio:.3}x"
+        );
+
+        let swa_blob = swa_window_blob_bytes(&cfg, bs).expect("swa blob bytes");
+        assert_eq!(swa_blob, 128 * swa_bpb);
+
+        // Lane ceiling: 4 below 256 GB, 8 at or above 256 GB.
+        assert_eq!(muse_lane_ceiling(None), 4);
+        assert_eq!(muse_lane_ceiling(Some(32u64 << 30)), 4);
+        assert_eq!(muse_lane_ceiling(Some(128u64 << 30)), 4);
+        assert_eq!(muse_lane_ceiling(Some(256u64 << 30)), 8);
+
+        // Optional DFlash2 draft window span accounting.
+        let dflash_cfg = dflash2_config_with_context(cfg.text_config.hidden_size, 2048);
+        assert_eq!(draft_window_span_bytes(None), 0);
+        assert_eq!(
+            draft_window_span_bytes(Some(&dflash_cfg)),
+            DRAFT_WINDOW_HEADER_BYTES
+                + DraftContextWindow::bytes(cfg.text_config.hidden_size as u32, 2048)
+        );
+        let state_with_draft = state_blob_bytes_with_draft(&cfg, bs, Some(&dflash_cfg))
+            .expect("state blob with draft");
+        assert_eq!(
+            state_with_draft,
+            swa_blob + draft_window_span_bytes(Some(&dflash_cfg))
+        );
+
+        let weights_bytes = 18u64 << 30;
+        let live_32g = LiveMemory {
+            working_set_bytes: 24u64 << 30,
+            active_bytes: weights_bytes,
+            registered_pool_bytes: 0,
+        };
+        let live_64g = LiveMemory {
+            working_set_bytes: 48u64 << 30,
+            active_bytes: weights_bytes,
+            registered_pool_bytes: 0,
+        };
+        let live_128g = LiveMemory {
+            working_set_bytes: 96u64 << 30,
+            active_bytes: weights_bytes,
+            registered_pool_bytes: 0,
+        };
+
+        let plan_32_int8 = evaluate_muse_plan(
+            "MuseGlimmer",
+            &cfg,
+            KvFormat::Int8,
+            live_32g,
+            None,
+            None,
+            4,
+            CacheDisk::Auto,
+            None,
+        )
+        .expect("32 GB INT8 plan");
+        let plan_32_bf16 = evaluate_muse_plan(
+            "MuseGlimmer",
+            &cfg,
+            KvFormat::Bf16,
+            live_32g,
+            None,
+            None,
+            4,
+            CacheDisk::Auto,
+            None,
+        )
+        .expect("32 GB BF16 plan");
+
+        let plan_64_int8 = evaluate_muse_plan(
+            "MuseGlimmer",
+            &cfg,
+            KvFormat::Int8,
+            live_64g,
+            None,
+            None,
+            4,
+            CacheDisk::Auto,
+            None,
+        )
+        .expect("64 GB INT8 plan");
+        let plan_64_bf16 = evaluate_muse_plan(
+            "MuseGlimmer",
+            &cfg,
+            KvFormat::Bf16,
+            live_64g,
+            None,
+            None,
+            4,
+            CacheDisk::Auto,
+            None,
+        )
+        .expect("64 GB BF16 plan");
+
+        let plan_128_int8 = evaluate_muse_plan(
+            "MuseGlimmer",
+            &cfg,
+            KvFormat::Int8,
+            live_128g,
+            None,
+            None,
+            4,
+            CacheDisk::Auto,
+            Some(&dflash_cfg),
+        )
+        .expect("128 GB INT8 plan with DFlash2");
+        let plan_128_bf16 = evaluate_muse_plan(
+            "MuseGlimmer",
+            &cfg,
+            KvFormat::Bf16,
+            live_128g,
+            None,
+            None,
+            4,
+            CacheDisk::Off,
+            Some(&dflash_cfg),
+        )
+        .expect("128 GB BF16 plan with CacheDisk::Off");
+
+        // 1. Initial upfront runway is compact (< 512 MiB combined), NOT 13.1 GiB upfront.
+        for (name, plan) in [
+            ("32g int8", &plan_32_int8),
+            ("64g int8", &plan_64_int8),
+            ("128g int8", &plan_128_int8),
+            ("32g bf16", &plan_32_bf16),
+            ("64g bf16", &plan_64_bf16),
+            ("128g bf16", &plan_128_bf16),
+        ] {
+            let initial_bytes = u64::from(plan.global_runway_blocks)
+                .saturating_mul(plan.global_bytes_per_block)
+                .saturating_add(
+                    u64::from(plan.swa_runway_blocks).saturating_mul(plan.swa_bytes_per_block),
+                );
+            assert!(
+                initial_bytes < (512u64 << 20),
+                "{name}: initial runway {initial_bytes} bytes must stay well below 512 MiB"
+            );
+            assert!(
+                plan.global_max_blocks > plan.global_runway_blocks,
+                "{name}: global_max_blocks ({}) must exceed runway ({})",
+                plan.global_max_blocks,
+                plan.global_runway_blocks
+            );
+            assert!(plan.swa_max_blocks >= plan.swa_runway_blocks);
+            assert_eq!(plan.block_size, 16);
+        }
+
+        // 2. Max Global blocks scale strictly with host RAM budget.
+        assert!(plan_32_int8.global_max_blocks < plan_64_int8.global_max_blocks);
+        assert!(plan_64_int8.global_max_blocks < plan_128_int8.global_max_blocks);
+        assert_eq!(plan_64_int8.effective_window_tokens, 1_048_576);
+        assert_eq!(plan_64_int8.lanes, 4);
+        assert_eq!(plan_128_int8.effective_window_tokens, 1_048_576);
+        assert_eq!(plan_128_int8.lanes, 4);
+        assert!(plan_32_int8.effective_window_tokens > plan_32_bf16.effective_window_tokens);
+
+        // 3. State staging tracks CacheDisk and DFlash2 attachment.
+        assert_eq!(plan_32_int8.state_staging_bytes, swa_blob);
+        assert_eq!(plan_128_int8.state_staging_bytes, state_with_draft);
+        assert_eq!(plan_128_bf16.state_staging_bytes, 0);
+
+        // 4. INT8 Global yields ~1.9x more block capacity than BF16 Global at every budget.
+        for (name, int8_plan, bf16_plan) in [
+            ("32g", &plan_32_int8, &plan_32_bf16),
+            ("64g", &plan_64_int8, &plan_64_bf16),
+            ("128g", &plan_128_int8, &plan_128_bf16),
+        ] {
+            let cap_ratio = int8_plan.global_max_blocks as f64 / bf16_plan.global_max_blocks as f64;
+            assert!(
+                (1.85..=2.0).contains(&cap_ratio),
+                "{name}: expected ~1.94x INT8 vs BF16 global block capacity, got {cap_ratio:.3}x \
+                 (int8={}, bf16={})",
+                int8_plan.global_max_blocks,
+                bf16_plan.global_max_blocks
+            );
+        }
     }
 }

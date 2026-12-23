@@ -19,6 +19,7 @@ pub use activations::Activations;
 pub use conv1d::Conv1d;
 pub use conv3d::{Conv3d, conv3d};
 pub use embedding::Embedding;
+pub(crate) use embedding::EmbeddingRawView;
 pub use linear::Linear;
 pub use losses::Losses;
 pub use normalization::{

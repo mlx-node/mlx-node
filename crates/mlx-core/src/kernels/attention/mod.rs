@@ -354,9 +354,9 @@ fn sdpa_draft_masked_batched_cuda(
 }
 
 /// Batched DFlash2 draft attention (`N in 1..=8`, BF16):
-/// - Metal: NAX tensor-op (`Q == 8`, `D == 128`) running ONE split + ONE reduce
+/// - Metal: NAX tensor-op (`Q in {8, 16}`, `D == 128`) running ONE split + ONE reduce
 ///   dispatch across all `N` lanes with heterogeneous per-lane KV lengths and
-///   optional masks, returning token-major `[N, 8, HQ * 128]` directly.
+///   optional masks, returning token-major `[N, Q, HQ * 128]` directly.
 /// - CUDA: Tensor-Core split-KV Flash-Decoding (`Q in 1..=16`, `D in {128, 256}`)
 ///   running ONE split + ONE reduce dispatch across all `N` lanes with per-lane
 ///   KV pointers/lengths/splits and optional bool masks, returning token-major
@@ -444,6 +444,54 @@ pub(crate) fn qk_norm_rope_offsets(
         ),
         ActiveBackend::CudaGpu => cuda::qk_norm_rope_offsets(
             queries, keys, q_weight, k_weight, offsets, eps, rope_base, rope_scale, rope_dims,
+        ),
+        ActiveBackend::Cpu => Ok(None),
+    }
+}
+
+/// Fused Q/K RMSNorm + partial RoPE (non-traditional or traditional interleaved)
+/// with per-batch `offsets` (`int32[B]`, or scalar for `B == 1`).
+///
+/// Inputs: `queries` `[B, T, HQ, D]`, `keys` `[B, T, HK, D]`, `q_weight`/`k_weight` `[D]`.
+/// Outputs: `([B, HQ, T, D], [B, HK, T, D])`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_offsets_ext(
+    queries: &MxArray,
+    keys: &MxArray,
+    q_weight: &MxArray,
+    k_weight: &MxArray,
+    offsets: &MxArray,
+    eps: f32,
+    rope_base: f32,
+    rope_scale: f32,
+    rope_dims: i32,
+    traditional: bool,
+) -> Result<Option<(MxArray, MxArray)>> {
+    match active_backend() {
+        ActiveBackend::MetalGpu => metal::qk_norm_rope_offsets_ext(
+            queries,
+            keys,
+            q_weight,
+            k_weight,
+            offsets,
+            eps,
+            rope_base,
+            rope_scale,
+            rope_dims,
+            traditional,
+        ),
+        ActiveBackend::CudaGpu => cuda::qk_norm_rope_offsets_ext(
+            queries,
+            keys,
+            q_weight,
+            k_weight,
+            offsets,
+            eps,
+            rope_base,
+            rope_scale,
+            rope_dims,
+            traditional,
         ),
         ActiveBackend::Cpu => Ok(None),
     }

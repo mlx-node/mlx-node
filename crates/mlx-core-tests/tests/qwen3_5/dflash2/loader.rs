@@ -147,4 +147,118 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&bf16_codebook_dir);
     }
+
+    #[test]
+    fn dflash2_modelopt_nvfp4_rejects_missing_and_non_positive_weight_scale_2() {
+        let json = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 64,
+                "selector_top_k": 4,
+                "target_layer_ids": [0]
+            },
+            "head_dim": 64,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "is_causal": false,
+            "layer_types": ["sliding_attention"],
+            "max_position_embeddings": 1024,
+            "num_attention_heads": 4,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 1,
+            "num_target_layers": 1,
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION"
+            },
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10_000, "rope_type": "default"},
+            "sliding_window": 16,
+            "vocab_size": 512
+        });
+
+        let write_nvfp4_case = |suffix: &str, scale_2: Option<f32>| -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "mlx-dflash2-nvfp4-s2-{suffix}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("config.json"), json.to_string()).unwrap();
+            let config = read_dflash2_config(&dir).unwrap();
+
+            let mut tensors = HashMap::new();
+            for (name, shape) in expected_tensor_shapes(&config) {
+                if name == "layers.0.self_attn.q_proj.weight" {
+                    let out_dim = shape[0];
+                    let in_dim = shape[1];
+                    tensors.insert(
+                        name,
+                        MxArray::zeros(&[out_dim, in_dim / 2], Some(DType::Uint8)).unwrap(),
+                    );
+                    tensors.insert(
+                        "layers.0.self_attn.q_proj.weight_scale".to_string(),
+                        MxArray::from_uint8(
+                            &vec![0x38u8; (out_dim * (in_dim / 16)) as usize],
+                            &[out_dim, in_dim / 16],
+                        )
+                        .unwrap(),
+                    );
+                    if let Some(v) = scale_2 {
+                        tensors.insert(
+                            "layers.0.self_attn.q_proj.weight_scale_2".to_string(),
+                            MxArray::from_float32(&[v], &[1]).unwrap(),
+                        );
+                    }
+                } else {
+                    tensors.insert(
+                        name,
+                        MxArray::random_normal(&shape, 0.0, 0.02, Some(DType::BFloat16)).unwrap(),
+                    );
+                }
+            }
+            mlx_core::utils::safetensors::save_safetensors(
+                dir.join("model.safetensors"),
+                &mut tensors,
+                None,
+            )
+            .unwrap();
+            dir
+        };
+
+        // Valid positive weight_scale_2 loads cleanly.
+        let ok_dir = write_nvfp4_case("ok", Some(0.25));
+        assert!(
+            load_dflash2(&ok_dir).is_ok(),
+            "valid ModelOpt NVFP4 DFlash2 with positive weight_scale_2 must load"
+        );
+        let _ = fs::remove_dir_all(&ok_dir);
+
+        // Missing weight_scale_2 must fail loud before building the model.
+        let missing_dir = write_nvfp4_case("missing", None);
+        let err = load_dflash2(&missing_dir)
+            .err()
+            .expect("missing weight_scale_2 must fail loud");
+        assert!(
+            err.to_string().contains("weight_scale_2"),
+            "unexpected error for missing weight_scale_2: {err}"
+        );
+        let _ = fs::remove_dir_all(&missing_dir);
+
+        // Zero, negative, and NaN weight_scale_2 must each fail loud.
+        for (label, bad) in [("zero", 0.0f32), ("neg", -0.25), ("nan", f32::NAN)] {
+            let bad_dir = write_nvfp4_case(label, Some(bad));
+            let err = load_dflash2(&bad_dir)
+                .err()
+                .unwrap_or_else(|| panic!("weight_scale_2={bad} must fail loud"));
+            assert!(
+                err.to_string().contains("weight_scale_2"),
+                "label={label} unexpected error: {err}"
+            );
+            let _ = fs::remove_dir_all(&bad_dir);
+        }
+    }
 }

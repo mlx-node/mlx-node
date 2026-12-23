@@ -1136,6 +1136,14 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
             "scheduled verification commit is unavailable",
         ))
     }
+    /// Whether `seq` still owns an active scheduled draft context after
+    /// [`Self::commit_scheduled_verify`]. Backends that invalidate draft state
+    /// while preserving an already-committed target KV turn return `false` so
+    /// the scheduler clears speculation on that lane and finishes it
+    /// autoregressively from its committed frontier.
+    fn has_scheduled_draft_owner(&self, _seq: SeqId) -> bool {
+        true
+    }
     /// Record that the in-flight scheduled verify wave failed GPU readback /
     /// completion before [`Self::commit_scheduled_verify`] runs so backends
     /// that mutated recurrent state in-place can quarantine affected lanes
@@ -3743,6 +3751,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         // after the pass so we can exclude it from GPU `own_prefill_us` while
         // still forwarding the exact same `row_io_wait` to `StepResult`.
         let row_io_wait = self.inner.take_last_prefill_host_io_wait_micros();
+        self.downgrade_missing_draft_owner(turn);
         let logits = match pass_result {
             Ok(ScheduledPrefillPass::Done(logits)) => logits,
             Ok(ScheduledPrefillPass::Paused) => {

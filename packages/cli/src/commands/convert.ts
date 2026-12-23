@@ -775,7 +775,7 @@ export async function run(argv: string[]) {
           const outputConfig = JSON.parse(readFileSync(join(stagedOutputDir, 'config.json'), 'utf-8')) as {
             model_type?: unknown;
           };
-          isMuseOutput = outputConfig.model_type === 'muse_glimmer';
+          isMuseOutput = outputConfig.model_type === 'muse_glimmer' || outputConfig.model_type === 'muse_glimmer_text';
         } catch {
           // The native conversion owns config validation. If a third-party
           // backend did not emit a readable Muse config, do not delete files

@@ -692,6 +692,43 @@ impl HybridKVCacheCoordinator {
         Ok(())
     }
 
+    pub(crate) fn snapshot_pending_pool_writes_all(
+        &self,
+    ) -> Vec<(
+        usize,
+        crate::transformer::paged_kv_cache_adapter::PendingPoolWritesSnapshot,
+    )> {
+        let mut snapshots = Vec::with_capacity(self.inner.groups().len());
+        for group_id in 0..self.inner.groups().len() {
+            if let Ok(adapter) = self.adapter(group_id) {
+                snapshots.push((group_id, adapter.snapshot_pending_pool_writes()));
+            }
+        }
+        snapshots
+    }
+
+    pub(crate) fn restore_pending_pool_writes_all(
+        &mut self,
+        snapshots: Vec<(
+            usize,
+            crate::transformer::paged_kv_cache_adapter::PendingPoolWritesSnapshot,
+        )>,
+    ) {
+        for (group_id, snapshot) in snapshots {
+            if let Ok(adapter) = self.adapter_mut(group_id) {
+                adapter.restore_pending_pool_writes(snapshot);
+            }
+        }
+    }
+
+    pub(crate) fn clear_prefill_workspaces_all(&mut self) {
+        for group_id in 0..self.inner.groups().len() {
+            if let Ok(adapter) = self.adapter_mut(group_id) {
+                adapter.clear_prefill_workspace();
+            }
+        }
+    }
+
     pub fn finalize_keep_live_all(
         &mut self,
         seq_id: u32,

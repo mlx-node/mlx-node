@@ -24,8 +24,10 @@ pub const fn max_prefill_rows(cuda: bool) -> u32 {
 }
 /// Splits of a prefill launch (Splash `SPLASH_PREFILL_ATTENTION_MAXIMUM_SPLITS`).
 pub const PREFILL_MAX_SPLITS: u32 = 32;
-/// Rows of a verify launch (Splash `SPLASH_TARGET_VERIFY_ROWS`).
+/// Rows of a verify launch (Splash `SPLASH_DRAFT_QUERY_ROWS`).
 pub const VERIFY_ROWS: u32 = 8;
+/// Maximum rows of a verify-tree launch (Splash `SPLASH_TARGET_VERIFY_ROWS`).
+pub const VERIFY_TREE_ROWS: u32 = 16;
 /// Maximum rows of an Inkling2 verify-tree launch (`M <= 16` single-tile `_r16` MPP kernel).
 pub const INKLING2_VERIFY_ROWS: u32 = 16;
 /// Splash `kv::kVerifySplits`, `kVerifyMaximumSplits`, `kVerifyPagesPerSplit`.
@@ -49,6 +51,10 @@ pub const INKLING2_LONG_VERIFY_PAGES: u32 = 2000;
 pub enum Pass {
     Prefill,
     Verify,
+    /// 9..=16-row verify tree launch: keeps `Pass::Verify` (`VERIFY_ROWS = 8`)
+    /// workspace and split boundaries untouched while giving 16-row trees
+    /// `VERIFY_MAX_SPLITS = 128` splits and 2-tile workspace sizing.
+    VerifyTree,
 }
 
 impl Pass {
@@ -56,7 +62,7 @@ impl Pass {
     pub fn max_splits(self) -> u32 {
         match self {
             Pass::Prefill => PREFILL_MAX_SPLITS,
-            Pass::Verify => VERIFY_MAX_SPLITS,
+            Pass::Verify | Pass::VerifyTree => VERIFY_MAX_SPLITS,
         }
     }
 }
@@ -89,6 +95,30 @@ pub fn verify_splits(committed: u32) -> u32 {
     let pages = (u64::from(committed) + u64::from(VERIFY_ROWS)).div_ceil(u64::from(PAGE_TOKENS));
     let scaled = pages.div_ceil(u64::from(VERIFY_PAGES_PER_SPLIT));
     scaled.clamp(u64::from(VERIFY_MIN_SPLITS), u64::from(VERIFY_MAX_SPLITS)) as u32
+}
+
+/// Page-aware verify-tree split count for `1..=VERIFY_TREE_ROWS` rows (`16` max),
+/// used exclusively by `Pass::VerifyTree` (leaving `Pass::Verify` / `verify_splits`
+/// unchanged):
+/// - `pages <= 16` (`<= 512` tokens): returns `1`, hitting `direct_store = true`
+///   in `paged_prefill_attention.metal` (zero workspace DRAM, zero `encoder.barrier()`,
+///   zero reduce kernel across all layers).
+/// - `17..=64` pages (SWA windows `<= 2048` tokens): returns `ceil(pages / 8)` clamped
+///   to `2..=8`, avoiding 256 mostly-empty split threadgroups on SWA layers.
+/// - `pages > 64` (long full-attention contexts `> 2048` tokens): scales by
+///   `VERIFY_PAGES_PER_SPLIT` clamped to `8..=VERIFY_MAX_SPLITS` (`128`).
+pub fn verify_tree_splits(committed: u32, rows: u32) -> u32 {
+    let pages = (u64::from(committed) + u64::from(rows.clamp(1, VERIFY_TREE_ROWS)))
+        .div_ceil(u64::from(PAGE_TOKENS));
+    if pages <= 16 {
+        1
+    } else if pages <= 64 {
+        pages.div_ceil(8).clamp(2, 8) as u32
+    } else {
+        pages
+            .div_ceil(u64::from(VERIFY_PAGES_PER_SPLIT))
+            .clamp(8, u64::from(VERIFY_MAX_SPLITS)) as u32
+    }
 }
 
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
@@ -187,6 +217,7 @@ pub fn splits(pass: Pass, rows: u32, history: u32, pages_per_split: u32) -> u32 
     match pass {
         Pass::Prefill => prefill_splits(rows, history, pages_per_split),
         Pass::Verify => verify_splits(history),
+        Pass::VerifyTree => verify_tree_splits(history, rows),
     }
 }
 
@@ -225,6 +256,7 @@ pub fn workspace_bound_floats(pass: Pass, query_heads: u32, head_dim: u32) -> u6
     let slots = match pass {
         Pass::Prefill => prefill_workspace_slots(PREFILL_MAX_ROWS),
         Pass::Verify => tiles(VERIFY_ROWS) * VERIFY_MAX_SPLITS,
+        Pass::VerifyTree => tiles(VERIFY_TREE_ROWS) * VERIFY_MAX_SPLITS,
     };
     u64::from(slots) * u64::from(TILE_ROWS) * u64::from(query_heads) * (u64::from(head_dim) + 2)
 }
@@ -245,6 +277,7 @@ pub fn attention_bytes(
     let rows = match pass {
         Pass::Prefill => rows.min(PREFILL_MAX_ROWS),
         Pass::Verify => rows.min(VERIFY_ROWS),
+        Pass::VerifyTree => rows.min(VERIFY_TREE_ROWS),
     };
     let row_bytes = u64::from(query_heads) * u64::from(head_dim) * 2;
     let kv_row_bytes = u64::from(kv_heads) * u64::from(head_dim) * 2;
@@ -351,6 +384,46 @@ mod tests {
         for (group, parts) in [(4, 1), (6, 1), (8, 1), (16, 2), (32, 4)] {
             assert_eq!(tile_parts(group), parts, "group {group}");
         }
+    }
+
+    #[test]
+    fn verify_tree_splits_scales_by_active_pages_and_leaves_verify_splits_unchanged() {
+        // Short contexts <= 16 pages (<= 512 tokens) hit `direct_store = true` (`splits == 1`).
+        assert_eq!(verify_tree_splits(0, 1), 1);
+        assert_eq!(verify_tree_splits(0, 16), 1);
+        assert_eq!(verify_tree_splits(496, 16), 1);
+        assert_eq!(splits(Pass::VerifyTree, 8, 496, 32), 1);
+        assert_eq!(splits(Pass::VerifyTree, 16, 496, 32), 1);
+        // SWA range (17..=64 pages -> 2..=8 splits, seamless handoff to 8 at 65 pages).
+        assert_eq!(verify_tree_splits(497, 16), 3);
+        assert_eq!(verify_tree_splits(1024, 16), 5);
+        assert_eq!(verify_tree_splits(2032, 16), 8);
+        assert_eq!(verify_tree_splits(2048, 16), 8);
+        // Long full-attention contexts scale smoothly up to VERIFY_MAX_SPLITS (128).
+        assert_eq!(verify_tree_splits(4080, 16), 8);
+        assert_eq!(verify_tree_splits(4096, 16), 9);
+        assert_eq!(verify_tree_splits(16384, 16), 33);
+        assert_eq!(verify_tree_splits(70000, 16), VERIFY_MAX_SPLITS);
+        // Monotonic non-decreasing and always within 1..=VERIFY_MAX_SPLITS.
+        for rows in [1, 4, 8, 12, 16] {
+            let mut prev = 1u32;
+            for committed in [
+                0, 32, 256, 496, 512, 1024, 2032, 2048, 4096, 16384, 65536, 1_000_000,
+            ] {
+                let s = verify_tree_splits(committed, rows);
+                assert!(
+                    (prev..=VERIFY_MAX_SPLITS).contains(&s),
+                    "rows={rows} committed={committed}: {s} not in {prev}..={VERIFY_MAX_SPLITS}"
+                );
+                prev = s;
+            }
+        }
+        // `Pass::Verify` (`verify_splits`) remains 100% unchanged for Qwen3.5 parity.
+        assert_eq!(verify_splits(0), 32);
+        assert_eq!(verify_splits(496), 32);
+        assert_eq!(verify_splits(2048), 32);
+        assert_eq!(verify_splits(16384), 33);
+        assert_eq!(verify_splits(70000), 128);
     }
 
     /// Every chunk of every history fits the workspace bound, and its splits

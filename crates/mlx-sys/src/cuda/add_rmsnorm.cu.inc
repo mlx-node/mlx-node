@@ -680,4 +680,222 @@ __global__ __launch_bounds__(256) void mlx_stacked_gate_bias_cuda_kernel(
     out[idx] = fused_from_f32<T>(fused_to_f32<T>(a) * fused_to_f32<T>(sig));
   }
 }
+
+// Fused sandwich norm boundary:
+//   h      = T(float(x) + float(T(float(w_post) * float(T(float(delta) * rsqrtf(mean(delta^2) + eps_post))))))
+//   normed = T(float(w_pre) * float(T(float(h) * rsqrtf(mean(h^2) + eps_pre))))
+// Emits both `h_out` and `normed_out`. At `sizeof(T) == 2` and `axis <= 8192`
+// (BLOCK_SIZE == 512, 2 * 512 * 8 = 8192, including Muse-Glimmer H = 6656),
+// each thread keeps `delta` (pass 1 -> 2) and `h` (pass 2 -> 3) in registers
+// (`uint4 d0, d1`) so neither `delta` nor `h_out` is ever re-read from DRAM.
+template <typename T, int BLOCK_SIZE>
+__global__ __launch_bounds__(BLOCK_SIZE) void mlx_fused_post_norm_add_pre_norm_cuda_kernel(
+    const T* __restrict__ x,
+    const T* __restrict__ delta,
+    const T* __restrict__ w_post,
+    const T* __restrict__ w_pre,
+    float eps_post,
+    float eps_pre,
+    T* __restrict__ h_out,
+    T* __restrict__ normed_out,
+    int rows,
+    int axis) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const size_t base = (size_t)row * (size_t)axis;
+  const T* xr = x + base;
+  const T* dr = delta + base;
+  T* hr = h_out + base;
+  T* nr = normed_out + base;
+
+  constexpr int NUM_WARPS = BLOCK_SIZE / 32;
+  __shared__ float smem[NUM_WARPS];
+  __shared__ float s_inv_post;
+  __shared__ float s_inv_pre;
+
+  if constexpr (sizeof(T) == 2) {
+    const bool vec8 =
+        ((axis & 7) == 0) &&
+        (((reinterpret_cast<unsigned long long>(xr) |
+           reinterpret_cast<unsigned long long>(dr) |
+           reinterpret_cast<unsigned long long>(w_post) |
+           reinterpret_cast<unsigned long long>(w_pre) |
+           reinterpret_cast<unsigned long long>(hr) |
+           reinterpret_cast<unsigned long long>(nr)) & 15ull) == 0);
+    if (vec8) {
+      const int nvec = axis >> 3;
+      const uint4* xv = reinterpret_cast<const uint4*>(xr);
+      const uint4* dv = reinterpret_cast<const uint4*>(dr);
+      const uint4* wpv = reinterpret_cast<const uint4*>(w_post);
+      uint4* hv = reinterpret_cast<uint4*>(hr);
+      uint4* nv = reinterpret_cast<uint4*>(nr);
+      const bool use_reg2 = (nvec <= 2 * BLOCK_SIZE);
+
+      float sq_delta = 0.0f;
+      auto accum_delta_vec8 = [&](uint4 da) {
+        const T* de = reinterpret_cast<const T*>(&da);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float df = fused_to_f32<T>(de[j]);
+          sq_delta += df * df;
+        }
+      };
+
+      uint4 r0, r1;
+      if (use_reg2) {
+        if (tid < nvec) {
+          r0 = dv[tid];
+          accum_delta_vec8(r0);
+        }
+        if (tid + BLOCK_SIZE < nvec) {
+          r1 = dv[tid + BLOCK_SIZE];
+          accum_delta_vec8(r1);
+        }
+      } else {
+        for (int i = tid; i < nvec; i += BLOCK_SIZE) {
+          accum_delta_vec8(dv[i]);
+        }
+      }
+
+      sq_delta = fused_warp_sum(sq_delta);
+      if (lane == 0) {
+        smem[warp] = sq_delta;
+      }
+      __syncthreads();
+      if (warp == 0) {
+        float total = lane < NUM_WARPS ? smem[lane] : 0.0f;
+        total = fused_warp_sum(total);
+        if (lane == 0) {
+          s_inv_post = rsqrtf(total / static_cast<float>(axis) + eps_post);
+        }
+      }
+      __syncthreads();
+      const float inv_post = s_inv_post;
+
+      float sq_h = 0.0f;
+      auto post_add_vec8 = [&](uint4 da, int idx) -> uint4 {
+        const uint4 xa = xv[idx];
+        const uint4 wpa = wpv[idx];
+        uint4 ha;
+        const T* de = reinterpret_cast<const T*>(&da);
+        const T* xe = reinterpret_cast<const T*>(&xa);
+        const T* wpe = reinterpret_cast<const T*>(&wpa);
+        T* he = reinterpret_cast<T*>(&ha);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const T d_scaled = fused_from_f32<T>(fused_to_f32<T>(de[j]) * inv_post);
+          const T post_v = fused_from_f32<T>(
+              fused_to_f32<T>(wpe[j]) * fused_to_f32<T>(d_scaled));
+          const T hv_j = fused_from_f32<T>(
+              fused_to_f32<T>(xe[j]) + fused_to_f32<T>(post_v));
+          he[j] = hv_j;
+          const float hf = fused_to_f32<T>(hv_j);
+          sq_h += hf * hf;
+        }
+        hv[idx] = ha;
+        return ha;
+      };
+
+      if (use_reg2) {
+        if (tid < nvec) {
+          r0 = post_add_vec8(r0, tid);
+        }
+        if (tid + BLOCK_SIZE < nvec) {
+          r1 = post_add_vec8(r1, tid + BLOCK_SIZE);
+        }
+      } else {
+        for (int i = tid; i < nvec; i += BLOCK_SIZE) {
+          (void)post_add_vec8(dv[i], i);
+        }
+      }
+
+      sq_h = fused_warp_sum(sq_h);
+      if (lane == 0) {
+        smem[warp] = sq_h;
+      }
+      __syncthreads();
+      if (warp == 0) {
+        float total = lane < NUM_WARPS ? smem[lane] : 0.0f;
+        total = fused_warp_sum(total);
+        if (lane == 0) {
+          s_inv_pre = rsqrtf(total / static_cast<float>(axis) + eps_pre);
+        }
+      }
+      __syncthreads();
+      const float inv_pre = s_inv_pre;
+
+      if (use_reg2) {
+        if (tid < nvec) {
+          fused_norm_store_vec8<T, false>(r0, w_pre, nv, tid, inv_pre);
+        }
+        if (tid + BLOCK_SIZE < nvec) {
+          fused_norm_store_vec8<T, false>(
+              r1, w_pre, nv, tid + BLOCK_SIZE, inv_pre);
+        }
+      } else {
+        for (int i = tid; i < nvec; i += BLOCK_SIZE) {
+          fused_norm_store_vec8<T, false>(hv[i], w_pre, nv, i, inv_pre);
+        }
+      }
+      return;
+    }
+  }
+
+  float sq_delta = 0.0f;
+  for (int i = tid; i < axis; i += BLOCK_SIZE) {
+    const float df = fused_to_f32<T>(dr[i]);
+    sq_delta += df * df;
+  }
+  sq_delta = fused_warp_sum(sq_delta);
+  if (lane == 0) {
+    smem[warp] = sq_delta;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float total = lane < NUM_WARPS ? smem[lane] : 0.0f;
+    total = fused_warp_sum(total);
+    if (lane == 0) {
+      s_inv_post = rsqrtf(total / static_cast<float>(axis) + eps_post);
+    }
+  }
+  __syncthreads();
+  const float inv_post = s_inv_post;
+
+  float sq_h = 0.0f;
+  for (int i = tid; i < axis; i += BLOCK_SIZE) {
+    const T d_scaled = fused_from_f32<T>(fused_to_f32<T>(dr[i]) * inv_post);
+    const T post_v = fused_from_f32<T>(
+        fused_to_f32<T>(w_post[i]) * fused_to_f32<T>(d_scaled));
+    const T hv_i = fused_from_f32<T>(
+        fused_to_f32<T>(xr[i]) + fused_to_f32<T>(post_v));
+    hr[i] = hv_i;
+    const float hf = fused_to_f32<T>(hv_i);
+    sq_h += hf * hf;
+  }
+  sq_h = fused_warp_sum(sq_h);
+  if (lane == 0) {
+    smem[warp] = sq_h;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float total = lane < NUM_WARPS ? smem[lane] : 0.0f;
+    total = fused_warp_sum(total);
+    if (lane == 0) {
+      s_inv_pre = rsqrtf(total / static_cast<float>(axis) + eps_pre);
+    }
+  }
+  __syncthreads();
+  const float inv_pre = s_inv_pre;
+
+  for (int i = tid; i < axis; i += BLOCK_SIZE) {
+    const T h_scaled = fused_from_f32<T>(fused_to_f32<T>(hr[i]) * inv_pre);
+    nr[i] = fused_from_f32<T>(
+        fused_to_f32<T>(w_pre[i]) * fused_to_f32<T>(h_scaled));
+  }
+}
 )cuda"

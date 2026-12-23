@@ -74,6 +74,7 @@ enum Form {
     Chain,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RealWeights {
     Merged {
         pair: (QuantizedLinear, i64),

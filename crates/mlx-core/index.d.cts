@@ -1528,17 +1528,32 @@ export declare class Lfm2Model {
 }
 
 export declare class MuseGlimmerModel {
-  static load(modelPath: string): Promise<MuseGlimmerModel>;
+  static load(modelPath: string, options?: MuseGlimmerLoadOptions | undefined | null): Promise<MuseGlimmerModel>;
+  /** What the load's warm-up did; `null` for a load with no paged pool. */
+  get warmup(): WarmupReport | null;
   /** Resolved tokenizer/config directory, including the native cache after a GGUF load. */
   modelAssetsPath(): string;
+  /** Active persistent StateDisk namespace directory name, or `null` for temp/off/closed caches. */
+  stateTierNamespace(): string | null;
+  /** Stored states' SSD cache mode: `'persistent'`, `'temp'`, or `'off'`. */
+  stateTierMode(): 'persistent' | 'temp' | 'off';
+  /** Snapshot the SSD StateDisk / cold-tier counters (`ColdCacheStats`). */
+  coldCacheStats(): ColdCacheStats;
   hasMtpWeights(): boolean;
   hasBlockPagedCache(): boolean;
   maxConcurrentSequences(): number;
-  /**
-   * Model-wide context snapshot used by higher layers for compaction.
-   * `effective_window_tokens` is min(trained, live pool).
-   */
+  /** Model-wide context snapshot used by higher layers for compaction. */
   contextLimits(): MuseGlimmerContextLimits;
+  /**
+   * Flush waiting ordinary states (if persistent) and close the SSD StateDisk cache by
+   * `deadline_ms` (Unix epoch ms, defaults to 5s from now).
+   */
+  closeCache(deadlineMs?: number | undefined | null): Promise<boolean>;
+  /**
+   * Frees weights, KV pools, and scheduler state now: the model thread drops them and
+   * exits before this promise resolves; every later call fails.
+   */
+  dispose(): Promise<void>;
   /**
    * Lock-free model-thread health probe for `/readyz` and `/health`.
    * Never touches the MLX allocator, locks, or model-thread channel.
@@ -6737,14 +6752,53 @@ export declare const enum MultimodalContentOrder {
 
 /**
  * Trained and physically available active-context limits for one loaded
- * Muse-Glimmer model. Values are snapshots because the physical pool is fixed
- * for the lifetime of the resident model.
+ * Muse-Glimmer model.
  */
 export interface MuseGlimmerContextLimits {
   trainedWindowTokens: number;
   effectiveWindowTokens: number;
   pagedBlockCapacity: number;
   pagedBlockSize: number;
+  restOfWindowOutputBudget: boolean;
+  omittedBudgetIsRestOfWindow: boolean;
+  kvFormat: 'int8' | 'bf16';
+  attentionQueries: 'int8' | 'bf16';
+  governorModelId?: number;
+}
+
+/** Optional load-time configuration for [`MuseGlimmerModel::load`]. */
+export interface MuseGlimmerLoadOptions {
+  /**
+   * Explicit speculative drafter checkpoint path (DFlash2 directory).
+   * Strict: fails on load/validation error; pass `"none"` / `"off"` / `""` to disable all drafts.
+   */
+  draftModelPath?: string;
+  /**
+   * Auto-discovered external DFlash2 companion candidate path tried with soft fallback when
+   * `draft_model_path` is unset and `auto_load_draft != Some(false)`.
+   */
+  autoDraftModelPath?: string;
+  /**
+   * Auto-discover a colocated/sibling DFlash2 or GGUF companion drafter when `draft_model_path`
+   * is unset (default `true`).
+   */
+  autoLoadDraft?: boolean;
+  /** Group 0 (Global full-attention) KV cache format: `'int8'` (default on GPU paged) or `'bf16'`. */
+  kvFormat?: 'int8' | 'bf16' | undefined;
+  /** GPU/host memory budget ceiling in bytes (`--max-memory`). */
+  maxMemoryBytes?: number | undefined;
+  /** Maximum context token limit (`--max-context`). */
+  maxContextTokens?: number | undefined;
+  /** Decode time owed per unit of prefill time while other requests generate (`--decode-share`). */
+  decodeShare?: number;
+  /** Paged attention activation mode (`--activations`): `'auto'` or `'bf16'`. */
+  activations?: 'auto' | 'bf16' | undefined;
+  /** SSD StateDisk quota (`--max-cache-disk`): `'auto'`, a byte count, or `'0'` (off). */
+  cacheDisk?: string;
+  /** Root directory for persistent StateDisk cache (`--cache-dir`); requires `persistPagedCache`. */
+  cacheDir?: string;
+  /** Keep the SSD StateDisk cache across restarts (`--no-persist-cache` / `MLX_PERSIST_PAGED_CACHE`). */
+  persistPagedCache?: boolean;
 }
 
 /** JS-facing summary of a loaded NemoChonk checkpoint configuration. */
@@ -7171,7 +7225,10 @@ export declare function preflightMuseDflashGguf(inputPath: string, targetConfigD
  * config overlays without modifying sources, but must preserve that source
  * record. Each returned directory carries one lease reference.
  */
-export declare function prepareMuseGlimmerGguf(modelPath: string): Promise<string>;
+export declare function prepareMuseGlimmerGguf(
+  modelPath: string,
+  loadCompanionDraft?: boolean | undefined | null,
+): Promise<string>;
 
 /**
  * Per-call Viterbi calibration overrides.

@@ -16,11 +16,21 @@ pub mod decode_tuning;
 pub mod decoder_layer;
 pub(crate) mod dflash;
 #[cfg(not(feature = "test-hooks"))]
+pub(crate) mod dflash2;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod dflash2;
+#[cfg(not(feature = "test-hooks"))]
 pub(crate) mod dflash_decode;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod dflash_decode;
 pub mod kv_cache;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod memory;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod memory;
 pub mod mlp;
 pub mod model;
 pub mod output_parser;
@@ -30,6 +40,12 @@ mod row_exact;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod row_exact;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) mod state_disk;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod state_disk;
 pub mod stream_guard;
 
-pub use model::MuseGlimmerModel;
+pub use config::MuseGlimmerConfig;
+pub use model::{MuseGlimmerContextLimits, MuseGlimmerLoadOptions, MuseGlimmerModel};

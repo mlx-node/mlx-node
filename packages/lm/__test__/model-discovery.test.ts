@@ -2776,4 +2776,112 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
       ['model-split', 'nemochonk', true],
     ]);
   });
+
+  it('discovers Muse-Glimmer 1.5 INT4/NVFP4/BF16/GGUF variants cleanly, hides -assistant drafts, and resolves 1.5 vs 1.0 reasoningEfforts', async () => {
+    const MUSE_15_TEMPLATE =
+      "{%- set reasoning_effort_map = {'low': 1, 'medium': 2, 'high': 3, 'xhigh': 4} -%}{%- set effort = reasoning_effort|default('xhigh') -%}";
+    const MUSE_10_TEMPLATE = '{%- if add_generation_prompt -%}<|thought|>{%- endif -%}';
+    const MUSE_15_EFFORTS = [
+      { value: 'low', label: 'Low' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'high', label: 'High' },
+      { value: 'xhigh', label: 'X-High', default: true },
+    ];
+    const MUSE_10_EFFORTS = [
+      { value: 'none', label: 'Off' },
+      { value: 'low', label: 'Low' },
+      { value: 'high', label: 'High', default: true },
+    ];
+
+    const dir = modelsDir('muse-glimmer-15-variants', {
+      'Muse-Glimmer-1.5-30B-INT4/config.json': JSON.stringify({
+        model_type: 'muse_glimmer',
+        architectures: ['MuseGlimmerForConditionalGeneration'],
+        text_config: { model_type: 'muse_glimmer_text', max_position_embeddings: 262144 },
+        quantization_config: { quant_method: 'fractional_q4' },
+      }),
+      'Muse-Glimmer-1.5-30B-INT4/generation_config.json': JSON.stringify({
+        do_sample: true,
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 64,
+      }),
+      'Muse-Glimmer-1.5-30B-INT4/tokenizer_config.json': JSON.stringify({ chat_template: MUSE_15_TEMPLATE }),
+      'Muse-Glimmer-1.5-30B-INT4/model.safetensors': 'weights',
+
+      'Muse-Glimmer-1.5-30B-NVFP4/config.json': JSON.stringify({
+        model_type: 'muse_glimmer',
+        architectures: ['MuseGlimmerForConditionalGeneration'],
+        text_config: { model_type: 'muse_glimmer_text', max_position_embeddings: 262144 },
+        quantization_config: {
+          quant_method: 'modelopt',
+          quant_algo: 'MIXED_PRECISION',
+          quantized_layers: { 'model.language_model.layers.0.mlp': { quant_algo: 'NVFP4' } },
+        },
+      }),
+      'Muse-Glimmer-1.5-30B-NVFP4/chat_template.jinja': MUSE_15_TEMPLATE,
+      'Muse-Glimmer-1.5-30B-NVFP4/model.safetensors': 'weights',
+
+      'muse-glimmer-1.5-30b-gguf/config.json': JSON.stringify({
+        model_type: 'muse_glimmer',
+        text_config: { model_type: 'muse_glimmer_text', max_position_embeddings: 262144 },
+      }),
+      'muse-glimmer-1.5-30b-gguf/tokenizer.json': '{}',
+      'muse-glimmer-1.5-30b-gguf/chat_template.jinja': MUSE_15_TEMPLATE,
+      'muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf': minimalGguf('muse-glimmer'),
+
+      // Companion draft checkpoints must be hidden from chat discovery.
+      'Muse-Glimmer-1.5-30B-INT4-assistant/config.json': JSON.stringify({ architectures: ['DFlash2DraftModel'] }),
+      'Muse-Glimmer-1.5-30B-INT4-assistant/model.safetensors': 'draft',
+
+      // Muse-Glimmer 1.0 stays on 1.0 reasoningEfforts and sampling defaults.
+      'Muse-Glimmer-30B/config.json': JSON.stringify({
+        model_type: 'muse_glimmer',
+        text_config: { model_type: 'muse_glimmer_text', max_position_embeddings: 131072 },
+      }),
+      'Muse-Glimmer-30B/chat_template.jinja': MUSE_10_TEMPLATE,
+      'Muse-Glimmer-30B/model.safetensors': 'weights',
+    });
+
+    const found = await discoverLocalChatModels(dir);
+    const byName = new Map(found.map((model) => [model.name, model]));
+
+    expect(byName.has('Muse-Glimmer-1.5-30B-INT4-assistant')).toBe(false);
+    expect(byName.get('Muse-Glimmer-1.5-30B-INT4')).toMatchObject({
+      modelType: 'muse_glimmer',
+      base: 'Muse-Glimmer-1.5-30B',
+      variant: 'INT4',
+      contextWindow: 262144,
+      traits: expect.objectContaining({ reasoningEfforts: MUSE_15_EFFORTS }),
+      preset: expect.objectContaining({
+        sampling: expect.objectContaining({ temperature: 1.0, topP: 0.95, topK: 64 }),
+      }),
+    });
+    expect(byName.get('Muse-Glimmer-1.5-30B-NVFP4')).toMatchObject({
+      modelType: 'muse_glimmer',
+      base: 'Muse-Glimmer-1.5-30B',
+      variant: 'NVFP4',
+      contextWindow: 262144,
+      traits: expect.objectContaining({ reasoningEfforts: MUSE_15_EFFORTS }),
+      preset: expect.objectContaining({
+        sampling: expect.objectContaining({ temperature: 1.0, topP: 0.95, topK: 64 }),
+      }),
+    });
+    expect(byName.get('Muse-Glimmer-1.5-30B-INT4-Q4_K')).toMatchObject({
+      modelType: 'muse_glimmer',
+      base: 'Muse-Glimmer-1.5-30B',
+      variant: 'INT4-Q4_K',
+      format: 'gguf',
+      contextWindow: 262144,
+      traits: expect.objectContaining({ reasoningEfforts: MUSE_15_EFFORTS }),
+    });
+    expect(byName.get('Muse-Glimmer-30B')).toMatchObject({
+      modelType: 'muse_glimmer',
+      contextWindow: 131072,
+      traits: expect.objectContaining({ reasoningEfforts: MUSE_10_EFFORTS }),
+      preset: expect.objectContaining({
+        sampling: expect.objectContaining({ temperature: 0.6, topP: 0.95, topK: 20 }),
+      }),
+    });
+  });
 });

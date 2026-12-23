@@ -576,6 +576,13 @@ impl GgufMetaValue {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     pub fn as_bool_array(&self) -> Option<&[bool]> {
         match self {
             Self::ArrayBool(v) => Some(v.as_slice()),
@@ -2501,10 +2508,14 @@ pub(super) fn is_muse_glimmer_mmproj_gguf(metadata: &HashMap<String, GgufMetaVal
         .get("general.architecture")
         .and_then(GgufMetaValue::as_str)
         == Some("clip")
-        && metadata
+        && (metadata
             .get("clip.projector_type")
             .and_then(GgufMetaValue::as_str)
-            == Some("muse-glimmer")
+            .is_some_and(|t| matches!(t, "muse-glimmer" | "muse-glimmer-1.5"))
+            || metadata
+                .get("clip.vision.projector_type")
+                .and_then(GgufMetaValue::as_str)
+                .is_some_and(|t| matches!(t, "muse-glimmer" | "muse-glimmer-1.5")))
 }
 
 pub(super) fn is_muse_glimmer_dflash_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {
@@ -2815,6 +2826,10 @@ fn muse_glimmer_mmproj_name_to_hf(name: &str) -> Option<String> {
         return Some(result);
     }
 
+    if name == "v.patch_embd.weight.1" {
+        return Some("model.vision_tower.patch_embedder.patch_embedding.weight.1".to_string());
+    }
+
     for (from, to) in [
         (
             "v.patch_embd",
@@ -2842,13 +2857,21 @@ fn muse_glimmer_mmproj_name_to_hf(name: &str) -> Option<String> {
     Some(result)
 }
 
-/// Map the companion DFlash GGUF to a compact, self-contained drafter
+/// Map the companion DFlash / DFlash2 GGUF to a compact, self-contained drafter
 /// namespace. The target embedding and lm_head are intentionally absent from
 /// this file: Meta's drafter shares both with the target model.
 fn muse_glimmer_dflash_name_to_hf(name: &str) -> Option<String> {
     let mut result = name.to_string();
     if result.starts_with("blk.") {
         result = result.replacen("blk.", "layers.", 1);
+        if let Some(prefix) = result.strip_suffix(".attn_conv_base") {
+            return Some(format!("{prefix}.attention_conv.base_kernel"));
+        }
+        if let Some(prefix) = result.strip_suffix(".ffn_conv_base") {
+            return Some(format!("{prefix}.mlp_conv.base_kernel"));
+        }
+        result = result.replace(".attn_conv_proj.", ".attention_conv.kernel_projection.");
+        result = result.replace(".ffn_conv_proj.", ".mlp_conv.kernel_projection.");
         result = result.replace(".attn_q.", ".self_attn.q_proj.");
         result = result.replace(".attn_k.", ".self_attn.k_proj.");
         result = result.replace(".attn_v.", ".self_attn.v_proj.");
@@ -2867,6 +2890,29 @@ fn muse_glimmer_dflash_name_to_hf(name: &str) -> Option<String> {
     }
     if let Some(renamed) = rename_global_quant_group(name, "output_norm", "norm") {
         return Some(renamed);
+    }
+    if let Some(renamed) = rename_global_quant_group(
+        name,
+        "selector_hidden",
+        "candidate_selector.hidden_projection",
+    ) {
+        return Some(renamed);
+    }
+    if name == "selector_predecessor.weight" {
+        return Some("candidate_selector.predecessor_codebook".to_string());
+    }
+    if let Some(suffix) = name.strip_prefix("selector_predecessor")
+        && QUANT_GROUP_SUFFIXES.contains(&suffix)
+    {
+        return Some(format!("candidate_selector.predecessor_codebook{suffix}"));
+    }
+    if name == "selector_successor.weight" {
+        return Some("candidate_selector.successor_codebook".to_string());
+    }
+    if let Some(suffix) = name.strip_prefix("selector_successor")
+        && QUANT_GROUP_SUFFIXES.contains(&suffix)
+    {
+        return Some(format!("candidate_selector.successor_codebook{suffix}"));
     }
     Some(result)
 }
@@ -6288,6 +6334,47 @@ pub(super) fn source_quantization_profiles(
     Ok(profiles)
 }
 
+/// Detect whether a Muse-Glimmer `dflash` GGUF is a DFlash2 drafter (carrying
+/// grouped dynamic causal convolutions and a Markov candidate selector) rather
+/// than a DFlash-1 drafter. Any DFlash2 metadata key or DFlash2 tensor triggers
+/// DFlash2 validation so a partial/corrupt DFlash2 GGUF fails loud instead of
+/// silently degrading to DFlash-1.
+pub(super) fn is_muse_dflash2_gguf(gguf: &GgufFile) -> bool {
+    const DFLASH2_META_KEYS: [&str; 4] = [
+        "dflash.conv_kernel_size",
+        "dflash.conv_group_size",
+        "dflash.selector_rank",
+        "dflash.selector_top_k",
+    ];
+    if DFLASH2_META_KEYS
+        .iter()
+        .any(|key| gguf.metadata.contains_key(*key))
+    {
+        return true;
+    }
+    gguf.tensors.iter().any(|tensor| {
+        matches!(
+            tensor.name.as_str(),
+            "selector_hidden.weight" | "selector_predecessor.weight" | "selector_successor.weight"
+        ) || tensor.name.ends_with(".attn_conv_base")
+            || tensor.name.ends_with(".attn_conv_proj.weight")
+            || tensor.name.ends_with(".ffn_conv_base")
+            || tensor.name.ends_with(".ffn_conv_proj.weight")
+    })
+}
+
+fn read_dflash_u32(gguf: &GgufFile, key: &str) -> Result<u32> {
+    let value = gguf
+        .metadata
+        .get(key)
+        .ok_or_else(|| Error::from_reason(format!("DFlash GGUF is missing '{key}'")))?;
+    value.as_u32().ok_or_else(|| {
+        Error::from_reason(format!(
+            "DFlash GGUF metadata '{key}' must be a nonnegative integer that fits u32"
+        ))
+    })
+}
+
 fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
     if !is_muse_glimmer_dflash_gguf(&gguf.metadata) {
         let architecture = gguf
@@ -6299,17 +6386,7 @@ fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
             "Muse-Glimmer --draft requires a DFlash GGUF (general.architecture=dflash), got '{architecture}'"
         )));
     }
-    let read_u32 = |key: &str| -> Result<u32> {
-        let value = gguf
-            .metadata
-            .get(key)
-            .ok_or_else(|| Error::from_reason(format!("DFlash GGUF is missing '{key}'")))?;
-        value.as_u32().ok_or_else(|| {
-            Error::from_reason(format!(
-                "DFlash GGUF metadata '{key}' must be a nonnegative integer that fits u32"
-            ))
-        })
-    };
+    let read_u32 = |key: &str| read_dflash_u32(gguf, key);
     let target_layers = match gguf.metadata.get("dflash.target_layers") {
         Some(GgufMetaValue::ArrayU32(values)) => values.clone(),
         Some(GgufMetaValue::ArrayI32(values)) => values
@@ -6317,6 +6394,18 @@ fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
             .map(|&value| u32::try_from(value))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| Error::from_reason("DFlash target_layers contains a negative index"))?,
+        Some(GgufMetaValue::ArrayU64(values)) => values
+            .iter()
+            .map(|&value| u32::try_from(value))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::from_reason("DFlash target_layers index exceeds u32"))?,
+        Some(GgufMetaValue::ArrayI64(values)) => values
+            .iter()
+            .map(|&value| u32::try_from(value))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| {
+                Error::from_reason("DFlash target_layers contains an out-of-range index")
+            })?,
         _ => {
             return Err(Error::from_reason(
                 "DFlash GGUF is missing its target_layers array",
@@ -6331,10 +6420,17 @@ fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(serde_json::json!({
+    let causal = match gguf.metadata.get("dflash.attention.causal") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            Error::from_reason("DFlash GGUF metadata 'dflash.attention.causal' must be a boolean")
+        })?,
+    };
+    let hidden_size = read_u32("dflash.embedding_length")?;
+    let mut cfg = serde_json::json!({
         "num_hidden_layers": read_u32("dflash.block_count")?,
         "block_size": read_u32("dflash.block_size")?,
-        "hidden_size": read_u32("dflash.embedding_length")?,
+        "hidden_size": hidden_size,
         "intermediate_size": read_u32("dflash.feed_forward_length")?,
         "num_attention_heads": read_u32("dflash.attention.head_count")?,
         "num_key_value_heads": read_u32("dflash.attention.head_count_kv")?,
@@ -6351,13 +6447,69 @@ fn muse_dflash_config_value(gguf: &GgufFile) -> Result<serde_json::Value> {
             .ok_or_else(|| Error::from_reason("DFlash GGUF is missing its RoPE theta"))?,
         "target_layers": target_layers,
         "mask_token_id": read_u32("tokenizer.ggml.mask_token_id")?,
-        "causal": false,
-    }))
+        "causal": causal,
+    });
+    if is_muse_dflash2_gguf(gguf) {
+        let conv_kernel_size = read_u32("dflash.conv_kernel_size")?;
+        let conv_group_size = read_u32("dflash.conv_group_size")?;
+        let selector_rank = read_u32("dflash.selector_rank")?;
+        let selector_top_k = read_u32("dflash.selector_top_k")?;
+        if conv_kernel_size == 0
+            || conv_group_size == 0
+            || !hidden_size.is_multiple_of(conv_group_size)
+        {
+            return Err(Error::from_reason(format!(
+                "DFlash2 GGUF has invalid conv geometry: conv_kernel_size={conv_kernel_size}, \
+                 conv_group_size={conv_group_size}, hidden_size={hidden_size}"
+            )));
+        }
+        if selector_rank == 0 || selector_top_k == 0 {
+            return Err(Error::from_reason(format!(
+                "DFlash2 GGUF has invalid selector geometry: selector_rank={selector_rank}, \
+                 selector_top_k={selector_top_k}"
+            )));
+        }
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert(
+                "conv_kernel_size".to_string(),
+                serde_json::json!(conv_kernel_size),
+            );
+            obj.insert(
+                "conv_group_size".to_string(),
+                serde_json::json!(conv_group_size),
+            );
+            obj.insert(
+                "selector_rank".to_string(),
+                serde_json::json!(selector_rank),
+            );
+            obj.insert(
+                "selector_top_k".to_string(),
+                serde_json::json!(selector_top_k),
+            );
+            // llama.cpp `LLM_ARCH_DFLASH` (without dsv4_hc_mult / n_lora_kv) uses
+            // `LLAMA_ROPE_TYPE_NEOX` (half-split), unlike the target `muse-glimmer`
+            // GGUF which uses interleaved `LLAMA_ROPE_TYPE_NORM`.
+            obj.insert(
+                "rope_layout".to_string(),
+                serde_json::Value::String("half_split".to_string()),
+            );
+        }
+    }
+    Ok(cfg)
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn validate_muse_dflash_tensor_descriptors(
     gguf: &GgufFile,
     config: &crate::models::muse_glimmer::config::MuseGlimmerDFlashConfig,
+) -> Result<()> {
+    validate_muse_dflash_tensor_descriptors_with_vocab(gguf, config, None)
+}
+
+fn validate_muse_dflash_tensor_descriptors_with_vocab(
+    gguf: &GgufFile,
+    config: &crate::models::muse_glimmer::config::MuseGlimmerDFlashConfig,
+    target_vocab_size: Option<usize>,
 ) -> Result<()> {
     let dimension = |name: &str, value: usize| {
         u64::try_from(value).map_err(|_| {
@@ -6391,8 +6543,14 @@ fn validate_muse_dflash_tensor_descriptors(
             .ok_or_else(|| Error::from_reason("DFlash context projection width overflows usize"))?,
     )?;
 
+    let is_dflash2 = is_muse_dflash2_gguf(gguf);
+    let extra_per_layer = if is_dflash2 { 4 } else { 0 };
     let mut required = Vec::<(String, Vec<u64>)>::with_capacity(
-        3usize.saturating_add(config.num_hidden_layers.saturating_mul(11)),
+        (if is_dflash2 { 6usize } else { 3usize }).saturating_add(
+            config
+                .num_hidden_layers
+                .saturating_mul(11 + extra_per_layer),
+        ),
     );
     required.push(("fc.weight".to_string(), vec![hidden, context_width]));
     required.push(("enc.output_norm.weight".to_string(), vec![hidden]));
@@ -6423,6 +6581,59 @@ fn validate_muse_dflash_tensor_descriptors(
         ]);
     }
 
+    let dflash2_selector = if is_dflash2 {
+        let conv_kernel_size = u64::from(read_dflash_u32(gguf, "dflash.conv_kernel_size")?);
+        let conv_group_size = u64::from(read_dflash_u32(gguf, "dflash.conv_group_size")?);
+        let selector_rank = u64::from(read_dflash_u32(gguf, "dflash.selector_rank")?);
+        let selector_top_k = u64::from(read_dflash_u32(gguf, "dflash.selector_top_k")?);
+        if conv_kernel_size == 0 || conv_group_size == 0 || !hidden.is_multiple_of(conv_group_size)
+        {
+            return Err(Error::from_reason(format!(
+                "DFlash2 GGUF has invalid conv geometry: conv_kernel_size={conv_kernel_size}, \
+                 conv_group_size={conv_group_size}, hidden_size={hidden}"
+            )));
+        }
+        if selector_rank == 0 || selector_top_k == 0 {
+            return Err(Error::from_reason(format!(
+                "DFlash2 GGUF has invalid selector geometry: selector_rank={selector_rank}, \
+                 selector_top_k={selector_top_k}"
+            )));
+        }
+        let groups = hidden / conv_group_size;
+        let conv_proj_width = 2u64
+            .checked_mul(conv_kernel_size)
+            .and_then(|v| v.checked_mul(groups))
+            .ok_or_else(|| Error::from_reason("DFlash2 conv projection width overflows u64"))?;
+        for index in 0..config.num_hidden_layers {
+            let base = format!("blk.{index}");
+            required.extend([
+                (
+                    format!("{base}.attn_conv_base"),
+                    vec![2, conv_kernel_size, hidden],
+                ),
+                (
+                    format!("{base}.attn_conv_proj.weight"),
+                    vec![conv_proj_width, hidden],
+                ),
+                (
+                    format!("{base}.ffn_conv_base"),
+                    vec![2, conv_kernel_size, hidden],
+                ),
+                (
+                    format!("{base}.ffn_conv_proj.weight"),
+                    vec![conv_proj_width, hidden],
+                ),
+            ]);
+        }
+        required.push((
+            "selector_hidden.weight".to_string(),
+            vec![selector_rank, hidden],
+        ));
+        Some((selector_rank, selector_top_k))
+    } else {
+        None
+    };
+
     let mut descriptors = HashMap::with_capacity(gguf.tensors.len());
     for tensor in &gguf.tensors {
         if descriptors.insert(tensor.name.as_str(), tensor).is_some() {
@@ -6432,16 +6643,77 @@ fn validate_muse_dflash_tensor_descriptors(
             )));
         }
     }
+    let trim_leading_ones = |dims: &[u64], target_rank: usize| -> Vec<u64> {
+        let mut actual = dims.iter().rev().copied().collect::<Vec<_>>();
+        while actual.len() > target_rank && actual.first() == Some(&1) {
+            actual.remove(0);
+        }
+        actual
+    };
+    let mut expected_names = std::collections::HashSet::<String>::with_capacity(
+        required.len() + if dflash2_selector.is_some() { 2 } else { 0 },
+    );
     for (name, expected) in required {
         let tensor = descriptors.get(name.as_str()).ok_or_else(|| {
             Error::from_reason(format!("DFlash GGUF is missing required tensor '{name}'"))
         })?;
-        let actual = tensor.dims.iter().rev().copied().collect::<Vec<_>>();
+        let actual = trim_leading_ones(&tensor.dims, expected.len());
         if actual != expected {
             return Err(Error::from_reason(format!(
                 "DFlash GGUF tensor '{name}' has MLX shape {actual:?}; expected {expected:?} from dflash_config"
             )));
         }
+        expected_names.insert(name);
+    }
+
+    if let Some((selector_rank, selector_top_k)) = dflash2_selector {
+        let expected_vocab = target_vocab_size
+            .map(|v| dimension("vocab_size", v))
+            .transpose()?;
+        let mut codebook_vocab: Option<u64> = expected_vocab;
+        for name in ["selector_predecessor.weight", "selector_successor.weight"] {
+            let tensor = descriptors.get(name).ok_or_else(|| {
+                Error::from_reason(format!("DFlash2 GGUF is missing required tensor '{name}'"))
+            })?;
+            let actual = trim_leading_ones(&tensor.dims, 2);
+            if actual.len() != 2 || actual[1] != selector_rank {
+                return Err(Error::from_reason(format!(
+                    "DFlash2 GGUF tensor '{name}' has MLX shape {actual:?}; expected [vocab_size, {selector_rank}]"
+                )));
+            }
+            let vocab = actual[0];
+            if vocab == 0 || vocab <= config.mask_token_id as u64 || vocab < selector_top_k {
+                return Err(Error::from_reason(format!(
+                    "DFlash2 GGUF tensor '{name}' has invalid vocab dimension {vocab} \
+                     (mask_token_id={}, selector_top_k={selector_top_k})",
+                    config.mask_token_id
+                )));
+            }
+            if let Some(prev) = codebook_vocab {
+                if vocab != prev {
+                    return Err(Error::from_reason(format!(
+                        "DFlash2 GGUF tensor '{name}' has MLX shape {actual:?}; expected [{prev}, {selector_rank}]"
+                    )));
+                }
+            } else {
+                codebook_vocab = Some(vocab);
+            }
+            expected_names.insert(name.to_string());
+        }
+    }
+
+    // Strict tensor accounting: refuse any unknown/unexpected extra tensors so
+    // a mismatched or future drafter can never silently drop weights.
+    let mut unexpected = descriptors
+        .keys()
+        .copied()
+        .filter(|&name| !expected_names.contains(name))
+        .collect::<Vec<_>>();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        return Err(Error::from_reason(format!(
+            "DFlash GGUF contains unexpected tensors that would be ignored: {unexpected:?}"
+        )));
     }
     Ok(())
 }
@@ -6607,12 +6879,13 @@ pub(super) fn prepare_muse_secondary_config(
     if is_dflash {
         let validated =
             crate::models::muse_glimmer::config::MuseGlimmerConfig::from_json_str(&output)?;
-        validate_muse_dflash_tensor_descriptors(
+        validate_muse_dflash_tensor_descriptors_with_vocab(
             gguf,
             validated
                 .dflash_config
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("validated DFlash config must be present"))?,
+            Some(validated.text_config.vocab_size),
         )?;
     }
     Ok(Some(output))
@@ -6652,12 +6925,13 @@ pub fn preflight_muse_dflash_gguf(input_path: String, target_config_dir: String)
         Error::from_reason(format!("Failed to serialize DFlash preflight: {error}"))
     })?;
     let validated = crate::models::muse_glimmer::config::MuseGlimmerConfig::from_json_str(&merged)?;
-    validate_muse_dflash_tensor_descriptors(
+    validate_muse_dflash_tensor_descriptors_with_vocab(
         &gguf,
         validated
             .dflash_config
             .as_ref()
             .ok_or_else(|| Error::from_reason("validated DFlash config must be present"))?,
+        Some(validated.text_config.vocab_size),
     )?;
     Ok(())
 }
@@ -9504,8 +9778,36 @@ pub(crate) fn resolve_gemma4_gguf_source(path: &Path) -> Result<Option<PathBuf>>
     resolve_native_gguf_source(path, "gemma4", "Gemma4")
 }
 
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 pub(crate) fn resolve_muse_glimmer_gguf_source(path: &Path) -> Result<Option<PathBuf>> {
-    resolve_native_gguf_source(path, "muse-glimmer", "Muse-Glimmer")
+    resolve_muse_glimmer_gguf_source_with_companion(path, true)
+}
+
+/// Resolve a Muse-Glimmer GGUF file or directory without overriding an existing
+/// SafeTensors checkpoint. When `load_companion_draft` is `false`, ignores
+/// `dflash-*.gguf` sibling files during directory scan so a malformed companion
+/// cannot block text-only target resolution.
+pub(crate) fn resolve_muse_glimmer_gguf_source_with_companion(
+    path: &Path,
+    load_companion_draft: bool,
+) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching_gguf_filtered(
+        path,
+        |candidate| {
+            !load_companion_draft
+                && candidate.file_name().is_some_and(|name| {
+                    let lower = name.to_string_lossy().to_ascii_lowercase();
+                    lower.starts_with("dflash-") && lower.ends_with(".gguf")
+                })
+        },
+        |gguf| {
+            gguf.metadata
+                .get("general.architecture")
+                .and_then(GgufMetaValue::as_str)
+                == Some("muse-glimmer")
+        },
+        "Muse-Glimmer",
+    )
 }
 
 /// Resolve an Inkling2 / Inkling2-Loop GGUF directory without overriding an
@@ -9599,6 +9901,15 @@ fn resolve_native_gguf_source_matching_gguf(
     matches_main: impl Fn(&GgufFile) -> bool,
     family: &str,
 ) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching_gguf_filtered(path, |_| false, matches_main, family)
+}
+
+fn resolve_native_gguf_source_matching_gguf_filtered(
+    path: &Path,
+    skip_candidate: impl Fn(&Path) -> bool,
+    matches_main: impl Fn(&GgufFile) -> bool,
+    family: &str,
+) -> Result<Option<PathBuf>> {
     let is_gguf = |p: &Path| {
         p.extension()
             .and_then(|s| s.to_str())
@@ -9622,7 +9933,11 @@ fn resolve_native_gguf_source_matching_gguf(
     let mut targets = Vec::new();
     for entry in entries {
         let candidate = entry.path();
-        if candidate.is_file() && is_gguf(&candidate) && matches_main(&parse_gguf(&candidate)?) {
+        if candidate.is_file()
+            && is_gguf(&candidate)
+            && !skip_candidate(&candidate)
+            && matches_main(&parse_gguf(&candidate)?)
+        {
             targets.push(candidate);
         }
     }
@@ -9856,16 +10171,29 @@ fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
             return Ok(Some(preferred.canonicalize()?));
         }
     }
+    let scan_dflash_dir = |dir: &Path, out: &mut Vec<PathBuf>| -> Result<()> {
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let lower = name.to_ascii_lowercase();
+            if path.is_file()
+                && lower.starts_with("dflash-")
+                && lower.ends_with(".gguf")
+                && is_muse_glimmer_dflash_gguf(&parse_gguf(&path)?.metadata)
+            {
+                out.push(path.canonicalize()?);
+            }
+        }
+        Ok(())
+    };
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if path.is_file()
-            && name.to_ascii_lowercase().starts_with("dflash-")
-            && name.to_ascii_lowercase().ends_with(".gguf")
-            && is_muse_glimmer_dflash_gguf(&parse_gguf(&path)?.metadata)
-        {
-            candidates.push(path.canonicalize()?);
+    scan_dflash_dir(parent, &mut candidates)?;
+    if candidates.is_empty() {
+        for sub in ["dflash", "draft"] {
+            scan_dflash_dir(&parent.join(sub), &mut candidates)?;
         }
     }
     match candidates.len() {
@@ -9879,7 +10207,10 @@ fn muse_glimmer_native_draft(input: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn muse_glimmer_native_preflight(input: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+fn muse_glimmer_native_preflight(
+    input: &Path,
+    load_companion_draft: bool,
+) -> Result<(PathBuf, Option<PathBuf>)> {
     let input = input.canonicalize()?;
     NativeGgufFamily::MuseGlimmer.check_main_header(&parse_gguf(&input)?, &input)?;
     let parent = input.parent().ok_or_else(|| {
@@ -9897,13 +10228,18 @@ fn muse_glimmer_native_preflight(input: &Path) -> Result<(PathBuf, Option<PathBu
         }
     }
     crate::models::muse_glimmer::config::MuseGlimmerConfig::from_path(parent)?;
-    let draft = muse_glimmer_native_draft(&input)?;
-    if let Some(draft) = &draft {
-        preflight_muse_dflash_gguf(
-            draft.to_string_lossy().into_owned(),
-            parent.to_string_lossy().into_owned(),
-        )?;
-    }
+    let draft = if load_companion_draft {
+        let draft = muse_glimmer_native_draft(&input)?;
+        if let Some(draft) = &draft {
+            preflight_muse_dflash_gguf(
+                draft.to_string_lossy().into_owned(),
+                parent.to_string_lossy().into_owned(),
+            )?;
+        }
+        draft
+    } else {
+        None
+    };
     Ok((input, draft))
 }
 
@@ -10084,14 +10420,19 @@ pub use native_gguf_family_vis::NativeGgufFamily;
 /// config overlays without modifying sources, but must preserve that source
 /// record. Each returned directory carries one lease reference.
 #[napi]
-pub async fn prepare_muse_glimmer_gguf(model_path: String) -> Result<String> {
-    Ok(
-        prepare_gguf_assets(Path::new(&model_path), NativeGgufFamily::MuseGlimmer)
-            .await?
-            .asset_dir
-            .to_string_lossy()
-            .into_owned(),
+pub async fn prepare_muse_glimmer_gguf(
+    model_path: String,
+    load_companion_draft: Option<bool>,
+) -> Result<String> {
+    Ok(prepare_gguf_assets_with_companion(
+        Path::new(&model_path),
+        NativeGgufFamily::MuseGlimmer,
+        load_companion_draft.unwrap_or(true),
     )
+    .await?
+    .asset_dir
+    .to_string_lossy()
+    .into_owned())
 }
 
 /// Release ONE lease reference `prepare_*`/`assets` took on `dir`. Leases
@@ -10523,7 +10864,7 @@ pub fn native_gguf_preflight(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family, None, false)
+    native_gguf_preflight_impl(input, family, None, false, true)
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -10533,7 +10874,7 @@ pub(crate) fn native_gguf_preflight_with_mmproj(
     family: NativeGgufFamily,
     explicit_mmproj: Option<&Path>,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family, explicit_mmproj, false)
+    native_gguf_preflight_impl(input, family, explicit_mmproj, false, true)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -10543,17 +10884,18 @@ pub fn native_gguf_preflight_with_mmproj(
     family: NativeGgufFamily,
     explicit_mmproj: Option<&Path>,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family, explicit_mmproj, false)
+    native_gguf_preflight_impl(input, family, explicit_mmproj, false, true)
 }
 
 #[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
 pub(crate) fn native_gguf_preflight_with_vision_options(
     input: &Path,
     family: NativeGgufFamily,
     explicit_mmproj: Option<&Path>,
     disable_vision: bool,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family, explicit_mmproj, disable_vision)
+    native_gguf_preflight_impl(input, family, explicit_mmproj, disable_vision, true)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -10564,7 +10906,7 @@ pub fn native_gguf_preflight_with_vision_options(
     explicit_mmproj: Option<&Path>,
     disable_vision: bool,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    native_gguf_preflight_impl(input, family, explicit_mmproj, disable_vision)
+    native_gguf_preflight_impl(input, family, explicit_mmproj, disable_vision, true)
 }
 
 fn native_gguf_preflight_impl(
@@ -10572,6 +10914,7 @@ fn native_gguf_preflight_impl(
     family: NativeGgufFamily,
     explicit_mmproj: Option<&Path>,
     disable_vision: bool,
+    load_companion_draft: bool,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
     use super::gguf_source::{merge_split_headers, resolve_main_parts};
     match family {
@@ -10601,9 +10944,8 @@ fn native_gguf_preflight_impl(
         NativeGgufFamily::Gemma4 => {
             gemma4_native_preflight(input).map(|(main, companion)| (vec![main], companion))
         }
-        NativeGgufFamily::MuseGlimmer => {
-            muse_glimmer_native_preflight(input).map(|(main, companion)| (vec![main], companion))
-        }
+        NativeGgufFamily::MuseGlimmer => muse_glimmer_native_preflight(input, load_companion_draft)
+            .map(|(main, companion)| (vec![main], companion)),
         NativeGgufFamily::Inkling2 => inkling2_native_preflight(input),
     }
 }
@@ -10632,26 +10974,48 @@ fn parts_identity_digest(parts: &[super::gguf_source::GgufFileIdentity]) -> Stri
 /// layout tags, quant block), tokenizer, templates, `joint_head_config.json`
 /// and `gguf-source.json` — no weights. The headers are parsed once here and
 /// travel with the plans and identities to the loader.
+#[allow(dead_code)]
 pub(crate) async fn prepare_gguf_assets(
     input: &Path,
     family: NativeGgufFamily,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_with_vision_options(input, family, None, false).await
+    prepare_gguf_assets_with_options(input, family, None, false, true).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_gguf_assets_with_vision_options(
     input: &Path,
     family: NativeGgufFamily,
     explicit_mmproj: Option<&Path>,
     disable_vision: bool,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_with_options(input, family, explicit_mmproj, disable_vision, true).await
+}
+
+#[allow(dead_code)]
+pub(crate) async fn prepare_gguf_assets_with_companion(
+    input: &Path,
+    family: NativeGgufFamily,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_with_options(input, family, None, false, load_companion_draft).await
+}
+
+pub(crate) async fn prepare_gguf_assets_with_options(
+    input: &Path,
+    family: NativeGgufFamily,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
     let root = native_gguf_cache_root()?;
-    prepare_gguf_assets_in_with_vision_options(
+    prepare_gguf_assets_in_with_options(
         input,
         family,
         &root,
         explicit_mmproj,
         disable_vision,
+        load_companion_draft,
     )
     .await
 }
@@ -10663,9 +11027,10 @@ pub async fn prepare_gguf_assets_in(
     family: NativeGgufFamily,
     cache_root: &Path,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_in_impl(input, family, cache_root, None, false).await
+    prepare_gguf_assets_in_impl(input, family, cache_root, None, false, true).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_gguf_assets_in_with_vision_options(
     input: &Path,
     family: NativeGgufFamily,
@@ -10673,7 +11038,56 @@ pub(crate) async fn prepare_gguf_assets_in_with_vision_options(
     explicit_mmproj: Option<&Path>,
     disable_vision: bool,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
-    prepare_gguf_assets_in_impl(input, family, cache_root, explicit_mmproj, disable_vision).await
+    prepare_gguf_assets_in_impl(
+        input,
+        family,
+        cache_root,
+        explicit_mmproj,
+        disable_vision,
+        true,
+    )
+    .await
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[allow(dead_code)]
+pub(crate) async fn prepare_gguf_assets_in_with_companion(
+    input: &Path,
+    family: NativeGgufFamily,
+    cache_root: &Path,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_in_impl(input, family, cache_root, None, false, load_companion_draft).await
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn prepare_gguf_assets_in_with_companion(
+    input: &Path,
+    family: NativeGgufFamily,
+    cache_root: &Path,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_in_impl(input, family, cache_root, None, false, load_companion_draft).await
+}
+
+pub(crate) async fn prepare_gguf_assets_in_with_options(
+    input: &Path,
+    family: NativeGgufFamily,
+    cache_root: &Path,
+    explicit_mmproj: Option<&Path>,
+    disable_vision: bool,
+    load_companion_draft: bool,
+) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
+    prepare_gguf_assets_in_impl(
+        input,
+        family,
+        cache_root,
+        explicit_mmproj,
+        disable_vision,
+        load_companion_draft,
+    )
+    .await
 }
 
 async fn prepare_gguf_assets_in_impl(
@@ -10682,14 +11096,20 @@ async fn prepare_gguf_assets_in_impl(
     cache_root: &Path,
     explicit_mmproj: Option<&Path>,
     disable_vision: bool,
+    load_companion_draft: bool,
 ) -> Result<crate::engine::checkpoint_source::GgufCheckpoint> {
     use crate::engine::checkpoint_source::{
         GgufCheckpoint, native_import_plans, open_gguf_main, open_gguf_source,
         write_gguf_source_json,
     };
 
-    let (parts, companion) =
-        native_gguf_preflight_with_vision_options(input, family, explicit_mmproj, disable_vision)?;
+    let (parts, companion) = native_gguf_preflight_impl(
+        input,
+        family,
+        explicit_mmproj,
+        disable_vision,
+        load_companion_draft,
+    )?;
     let cache_root = initialize_native_gguf_cache_root(cache_root).map_err(|error| {
         Error::from_reason(format!(
             "Failed to create native GGUF cache root '{}': {error}",
@@ -11248,8 +11668,16 @@ pub mod gguf_test_hooks {
         super::is_qwen35_moe_main_gguf(metadata)
     }
 
+    pub fn is_muse_glimmer_mmproj_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {
+        super::is_muse_glimmer_mmproj_gguf(metadata)
+    }
+
     pub fn is_muse_glimmer_dflash_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {
         super::is_muse_glimmer_dflash_gguf(metadata)
+    }
+
+    pub fn is_muse_dflash2_gguf(gguf: &GgufFile) -> bool {
+        super::is_muse_dflash2_gguf(gguf)
     }
 
     pub fn is_inkling2_main_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {

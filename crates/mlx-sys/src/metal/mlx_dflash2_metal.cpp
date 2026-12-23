@@ -1,13 +1,17 @@
 #include "mlx_common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 
 #ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/allocator.h"
+#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/jit/includes.h"
 #include "mlx/fast_primitives.h"
@@ -112,6 +116,217 @@ const char* topk16_header =
 const char* dflash2_conv_source =
 #include "metal/common/dflash2_conv.metal.inc"
     ;
+
+#include "metal/common/dflash2_select_tree.metal.inc"
+
+bool select_tree_pipeline_supported(const array& output,
+                                    mlx::core::Dtype lookup_tokens_dtype,
+                                    bool intercepts_const) {
+  auto& device = mlx::core::metal::device(output.primitive().stream().device);
+  struct Entry {
+    MTL::Device* device;
+    mlx::core::Dtype lookup_tokens_dtype;
+    bool intercepts_const;
+    bool supported;
+  };
+  static std::mutex mutex;
+  static std::vector<Entry> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (const auto& entry : cache) {
+    if (entry.device == device.mtl_device() &&
+        entry.lookup_tokens_dtype == lookup_tokens_dtype &&
+        entry.intercepts_const == intercepts_const) {
+      return entry.supported;
+    }
+  }
+  const bool supported = selector_pipeline_supported(output, 128);
+  cache.push_back(
+      {device.mtl_device(), lookup_tokens_dtype, intercepts_const, supported});
+  return supported;
+}
+
+// Native `fast::Custom` primitive for `dflash2_selector_edges` that binds
+// the two resident `[vocab, 256]` BF16 codebooks with 0 CB budget charge
+// (avoiding MLX's 52.4M-element Metal command-buffer split when both 51.7M-elem
+// codebooks are bound in one kernel).
+struct SelectorEdgesParams {
+  uint32_t vocab;
+  float softcap;
+};
+
+inline mlx::core::array selector_edges_zero_budget_alias(
+    const mlx::core::array& arr) {
+  mlx::core::array view(mlx::core::Shape{0}, arr.dtype(), nullptr, {});
+  view.copy_shared_buffer(
+      arr, mlx::core::Strides{1}, arr.flags(), /*data_size=*/0, /*offset=*/0);
+  return view;
+}
+
+inline mlx::core::array selector_edges_row_contiguous(
+    const mlx::core::array& input,
+    const mlx::core::Stream& s,
+    mlx::core::metal::CommandEncoder& enc) {
+  if (input.flags().row_contiguous) {
+    return input;
+  }
+  mlx::core::array contiguous(input.shape(), input.dtype(), nullptr, {});
+  contiguous.set_data(mlx::core::allocator::malloc(contiguous.nbytes()));
+  mlx::core::copy_gpu(input, contiguous, mlx::core::CopyType::General, s);
+  enc.add_temporary(contiguous);
+  return contiguous;
+}
+
+MTL::ComputePipelineState* selector_edges_pipeline(
+    mlx::core::metal::Device& device) {
+  auto* library = device.get_library("mlx_node_dflash2_selector_edges", [] {
+    return std::string(R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct SelectorEdgesParams {
+  uint vocab;
+  float softcap;
+};
+
+[[kernel]] void mlx_node_dflash2_selector_edges(
+    device const int* candidates [[buffer(0)]],
+    device const float* unary [[buffer(1)]],
+    device const bfloat* hidden [[buffer(2)]],
+    device const bfloat* predecessor [[buffer(3)]],
+    device const bfloat* successor [[buffer(4)]],
+    device const int* anchor [[buffer(5)]],
+    constant SelectorEdgesParams& params [[buffer(6)]],
+    device float* scores [[buffer(7)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+  const uint predecessor_shape[1] = { params.vocab };
+  const float softcap[1] = { params.softcap };
+)") +
+#include "metal/common/dflash2_selector_edges.metal.inc"
+        + "\n}\n";
+  });
+  return device.get_kernel("mlx_node_dflash2_selector_edges", library);
+}
+
+bool selector_edges_pipeline_supported(mlx::core::metal::Device& device) {
+  auto* mtl_dev = device.mtl_device();
+  static std::mutex mutex;
+  static std::vector<std::pair<MTL::Device*, bool>> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = std::find_if(
+      cache.begin(), cache.end(),
+      [mtl_dev](const auto& item) { return item.first == mtl_dev; });
+  if (it != cache.end()) {
+    return it->second;
+  }
+  auto* pipe = selector_edges_pipeline(device);
+  const bool valid = pipe != nullptr &&
+      pipe->threadExecutionWidth() == kSimdWidth &&
+      pipe->maxTotalThreadsPerThreadgroup() >= 256 &&
+      pipe->staticThreadgroupMemoryLength() <=
+          mtl_dev->maxThreadgroupMemoryLength();
+  if (!valid && pipe != nullptr) {
+    std::cerr << "dflash2_selector_edges unsupported pipeline: SIMD width="
+              << pipe->threadExecutionWidth() << " (requires " << kSimdWidth
+              << "), max threads=" << pipe->maxTotalThreadsPerThreadgroup()
+              << " (requires 256), static memory="
+              << pipe->staticThreadgroupMemoryLength() << ", device memory="
+              << mtl_dev->maxThreadgroupMemoryLength() << std::endl;
+  }
+  cache.emplace_back(mtl_dev, valid);
+  return valid;
+}
+
+class DFlash2SelectorEdges final : public mlx::core::fast::Custom {
+ public:
+  DFlash2SelectorEdges(mlx::core::Stream s, float softcap)
+      : Custom(
+            s,
+            [](std::vector<mlx::core::array>) -> std::vector<mlx::core::array> {
+              throw std::runtime_error("DFlash2SelectorEdges has no fallback");
+            }),
+        softcap_(softcap) {}
+
+  DEFINE_NAME(DFlash2SelectorEdges)
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto& o = static_cast<const DFlash2SelectorEdges&>(other);
+    return softcap_ == o.softcap_;
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {mlx::core::Shape{inputs[0].shape(1), 16, 16}};
+  }
+
+  void eval_cpu(
+      const std::vector<mlx::core::array>&,
+      std::vector<mlx::core::array>&) override {
+    throw std::runtime_error("DFlash2SelectorEdges requires Metal");
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    using namespace mlx::core;
+    if (inputs.size() != 6 || outputs.size() != 1) {
+      throw std::runtime_error(
+          "DFlash2SelectorEdges: input/output count mismatch");
+    }
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+
+    const array c = selector_edges_row_contiguous(inputs[0], s, enc);
+    const array u = selector_edges_row_contiguous(inputs[1], s, enc);
+    const array h = selector_edges_row_contiguous(inputs[2], s, enc);
+    const array p = selector_edges_row_contiguous(inputs[3], s, enc);
+    const array succ = selector_edges_row_contiguous(inputs[4], s, enc);
+    const array a = selector_edges_row_contiguous(inputs[5], s, enc);
+
+    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
+
+    auto* pipe = selector_edges_pipeline(device);
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(c, 0);
+    enc.set_input_array(u, 1);
+    enc.set_input_array(h, 2);
+    // Resident dense BF16 codebooks (`[202048, 256]` = 51.7M elems each) are
+    // sparsely indexed by at most ~112 candidate IDs; bind with 0 CB budget so
+    // the pair never triggers a 52.4M-element Metal command-buffer split.
+    if (p.buffer().ptr() == inputs[3].buffer().ptr()) {
+      enc.set_input_array_with_budget(selector_edges_zero_budget_alias(p), 3, 0);
+    } else {
+      enc.set_input_array(p, 3);
+    }
+    if (succ.buffer().ptr() == inputs[4].buffer().ptr()) {
+      enc.set_input_array_with_budget(
+          selector_edges_zero_budget_alias(succ), 4, 0);
+    } else {
+      enc.set_input_array(succ, 4);
+    }
+    enc.set_input_array(a, 5);
+    const SelectorEdgesParams params{
+        static_cast<uint32_t>(p.shape(0)), softcap_};
+    enc.set_bytes(params, 6);
+    enc.set_output_array(outputs[0], 7);
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<size_t>(c.shape(1)), 1, 1),
+        MTL::Size(256, 1, 1));
+  }
+
+  std::vector<mlx::core::array> vjp(
+      const std::vector<mlx::core::array>&,
+      const std::vector<mlx::core::array>&,
+      const std::vector<int>&,
+      const std::vector<mlx::core::array>&) override {
+    throw std::runtime_error("DFlash2SelectorEdges is inference-only");
+  }
+
+ private:
+  float softcap_;
+};
 #endif
 
 } // namespace
@@ -210,33 +425,17 @@ mlx_array* dflash2_selector_edges_metal(
         a.shape() != Shape{1})
       return nullptr;
     const float cap = (std::isfinite(softcap) && softcap > 0.0f) ? softcap : 0.0f;
-    array softcap_arr(&cap, Shape{1}, float32);
-    static auto kernel = mlx::core::fast::metal_kernel(
-        "dflash2_selector_edges", {"candidates", "unary", "hidden",
-                                    "predecessor", "successor", "anchor", "softcap"}, {"scores"},
-#include "metal/common/dflash2_selector_edges.metal.inc"
-    );
-    auto output = kernel({c, u, h, p, s, a, softcap_arr}, {{c.shape(1), 16, 16}}, {float32},
-                         {c.shape(1) * 256, 1, 1}, {256, 1, 1}, {},
-                         std::nullopt, false, Device::gpu);
-    // All supported calls have identical generated input types and rank.
-    // Shape metadata is dynamic, so validate this one source once per device.
-    auto* device = mlx::core::metal::device(default_stream(Device::gpu).device).mtl_device();
-    static std::mutex mutex;
-    static std::vector<std::pair<MTL::Device*, bool>> supported;
-    bool valid = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      auto it = std::find_if(supported.begin(), supported.end(),
-                            [device](const auto& item) { return item.first == device; });
-      if (it == supported.end()) {
-        valid = selector_pipeline_supported(output[0], 256);
-        supported.emplace_back(device, valid);
-      } else {
-        valid = it->second;
-      }
+    auto stream = default_stream(Device::gpu);
+    auto& device = mlx::core::metal::device(stream.device);
+    if (!selector_edges_pipeline_supported(device)) {
+      return nullptr;
     }
-    if (!valid) return nullptr;
+    auto prim = std::make_shared<DFlash2SelectorEdges>(stream, cap);
+    auto output = array::make_arrays(
+        {Shape{c.shape(1), 16, 16}},
+        {float32},
+        std::move(prim),
+        {c, u, h, p, s, a});
     return reinterpret_cast<mlx_array*>(new array(std::move(output[0])));
   } catch (const std::exception& e) {
     std::cerr << "mlx_dflash2_selector_edges error: " << e.what() << std::endl;
@@ -504,5 +703,175 @@ extern "C" mlx_array* mlx_dflash2_verify_budget(mlx_array* confidence, mlx_array
   }
 #else
   return nullptr;
+#endif
+}
+
+extern "C" bool mlx_dflash2_select_tree_metal(
+    mlx_array* candidates,
+    mlx_array* scores,
+    mlx_array* lookup_tokens,
+    mlx_array* lookup_rates,
+    mlx_array* budget_intercepts,
+    uint32_t anchor,
+    uint32_t anchor_pos,
+    int32_t lookup_len,
+    int32_t max_nodes,
+    int32_t max_depth,
+    float budget_slope,
+    bool cost_enabled,
+    float cost_base_ms,
+    float cost_slope_ms,
+    int32_t cost_min_nodes,
+    bool cost_bucketed,
+    const uint32_t* stop_tokens,
+    int32_t stop_count,
+    mlx_array** outputs) {
+  if (outputs) {
+    for (int i = 0; i < 8; ++i) {
+      outputs[i] = nullptr;
+    }
+  }
+#ifdef MLX_NODE_METAL_ENABLED
+  if (!outputs) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    if (!candidates || !scores || !lookup_tokens || !lookup_rates ||
+        !budget_intercepts || !mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return false;
+    }
+    if (lookup_len < 0 || lookup_len > 15 || max_nodes < 1 || max_nodes > 16 ||
+        max_depth < 0 || max_depth > 15 || !std::isfinite(budget_slope)) {
+      return false;
+    }
+    const uint64_t max_row_depth = static_cast<uint64_t>(std::max(max_depth, 1));
+    if (static_cast<uint64_t>(anchor_pos) + max_row_depth >
+        static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    if (cost_enabled &&
+        (!std::isfinite(cost_base_ms) || !std::isfinite(cost_slope_ms) ||
+         cost_min_nodes < 1 || cost_min_nodes > 16)) {
+      return false;
+    }
+    if (stop_count < 0 || stop_count > 8 ||
+        (stop_count > 0 && stop_tokens == nullptr)) {
+      return false;
+    }
+
+    const auto& c = *reinterpret_cast<array*>(candidates);
+    const auto& s = *reinterpret_cast<array*>(scores);
+    const auto& lt = *reinterpret_cast<array*>(lookup_tokens);
+    const auto& lr = *reinterpret_cast<array*>(lookup_rates);
+    const auto& bi = *reinterpret_cast<array*>(budget_intercepts);
+
+    if (c.dtype() != int32 || c.ndim() != 3 || c.shape(0) != 1 ||
+        c.shape(1) < 1 || c.shape(1) > 7 || c.shape(2) != 16) {
+      return false;
+    }
+    const int L = c.shape(1);
+    if (s.dtype() != float32 || s.shape() != Shape{L, 16, 16}) {
+      return false;
+    }
+    if ((lt.dtype() != int32 && lt.dtype() != uint32) ||
+        lt.shape() != Shape{16}) {
+      return false;
+    }
+    const bool valid_lr = lr.dtype() == float32 &&
+        (lr.shape() == Shape{16} || lr.shape() == Shape{16, 4});
+    if (!valid_lr) {
+      return false;
+    }
+    if (bi.dtype() != float32 ||
+        (bi.shape() != Shape{8} && bi.shape() != Shape{7})) {
+      return false;
+    }
+
+    const uint32_t rates_by_agreement =
+        (lr.ndim() == 2 && lr.shape(1) == 4) ? 1u : 0u;
+    const uint32_t clamped_min_nodes =
+        cost_enabled ? static_cast<uint32_t>(cost_min_nodes) : 1u;
+    const uint32_t cost_flags =
+        (cost_enabled ? 1u : 0u) |
+        (cost_bucketed ? 2u : 0u) |
+        ((clamped_min_nodes & 0xffu) << 8) |
+        ((static_cast<uint32_t>(stop_count) & 0xffu) << 16);
+
+    uint32_t params_u32[16] = {};
+    params_u32[0] = static_cast<uint32_t>(L);
+    params_u32[1] = anchor;
+    params_u32[2] = static_cast<uint32_t>(lookup_len);
+    params_u32[3] = static_cast<uint32_t>(max_nodes);
+    params_u32[4] = static_cast<uint32_t>(max_depth);
+    params_u32[5] = rates_by_agreement;
+    params_u32[6] = anchor_pos;
+    params_u32[7] = cost_flags;
+    for (int i = 0; i < stop_count; ++i) {
+      params_u32[8 + i] = stop_tokens[i];
+    }
+
+    float params_f32[8] = {};
+    params_f32[0] = budget_slope;
+    params_f32[1] = cost_enabled ? cost_base_ms : 0.0f;
+    params_f32[2] = cost_enabled ? cost_slope_ms : 0.0f;
+
+    array params_u32_arr(params_u32, Shape{16}, uint32);
+    array params_f32_arr(params_f32, Shape{8}, float32);
+
+    static auto kernel = mlx::core::fast::metal_kernel(
+        "dflash2_select_tree",
+        {"candidates", "scores", "lookup_tokens", "lookup_rates",
+         "budget_intercepts", "params_u32", "params_f32"},
+        {"out_tokens", "out_parent", "out_depths", "out_ancestors_mask",
+         "out_conv_taps", "out_node_meta", "out_tree_rows", "out_offsets"},
+        kDFlash2SelectTreeBody,
+        kDFlash2SelectTreeHeader,
+        /* ensure_row_contiguous */ true,
+        /* atomic_outputs */ false);
+
+    auto results = kernel(
+        {c, s, lt, lr, bi, params_u32_arr, params_f32_arr},
+        {{1, max_nodes},
+         {max_nodes},
+         {max_nodes},
+         {max_nodes},
+         {max_nodes, 4},
+         {max_nodes, 4},
+         {max_nodes, 2},
+         {max_nodes}},
+        {uint32, int32, int32, uint32, int32, float32, uint32, int32},
+        {128, 1, 1},
+        {128, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        Device::gpu);
+
+    if (!select_tree_pipeline_supported(
+            results[0], lt.dtype(), bi.size() < 8)) {
+      return false;
+    }
+
+    std::unique_ptr<array> owned[8];
+    for (int i = 0; i < 8; ++i) {
+      owned[i] = std::make_unique<array>(std::move(results[i]));
+    }
+    for (int i = 0; i < 8; ++i) {
+      outputs[i] = reinterpret_cast<mlx_array*>(owned[i].release());
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_dflash2_select_tree_metal error: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)candidates; (void)scores; (void)lookup_tokens; (void)lookup_rates;
+  (void)budget_intercepts; (void)anchor; (void)anchor_pos; (void)lookup_len;
+  (void)max_nodes; (void)max_depth; (void)budget_slope; (void)cost_enabled;
+  (void)cost_base_ms; (void)cost_slope_ms; (void)cost_min_nodes;
+  (void)cost_bucketed; (void)stop_tokens; (void)stop_count;
+  return false;
 #endif
 }
