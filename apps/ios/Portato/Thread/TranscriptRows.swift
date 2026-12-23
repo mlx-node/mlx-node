@@ -18,6 +18,8 @@ struct TranscriptRow: Identifiable, Equatable {
     case subagent(AgentRow)
     case workflow(RunBlock)
     case mail(MailAsk)
+    /// A tool of Personal that made or changed a record.
+    case record(PersonalCall)
     case quiet(QuietText)
     case outcome(Outcome)
   }
@@ -55,11 +57,14 @@ struct Outcome: Equatable {
 }
 
 extension TranscriptRow {
-  static func make(_ state: ThreadState) -> [TranscriptRow] {
+  /// `canAct` is false for a conversation that nobody can write to any more. `mode`: of a part of Personal, which has no
+  /// record in a list.
+  static func make(_ state: ThreadState, canAct: Bool = true, mode: ChatMode? = nil) -> [TranscriptRow] {
+    let mode = mode ?? state.conversation?.mode ?? .chat
     var rows = make(
       state.entries, isBusy: state.isBusy, marks: state.permissionMarks, work: WorkBlocks(state),
-      hasLiveEnd: state.lastEnd?.outcome != nil, canAct: true)
-    if !state.isBusy, let outcome = lastOutcome(state) {
+      hasLiveEnd: state.lastEnd?.outcome != nil, canAct: canAct, mode: mode)
+    if canAct, !state.isBusy, let outcome = lastOutcome(state, mode) {
       rows.append(TranscriptRow(id: Key(index: state.entries.count), kind: .outcome(outcome)))
     }
     return rows
@@ -67,12 +72,14 @@ extension TranscriptRow {
 
   /// The rows of one agent's own transcript.
   static func make(_ feed: AgentFeed) -> [TranscriptRow] {
-    make(feed.entries, isBusy: feed.phase == .live, marks: [], work: WorkBlocks(), hasLiveEnd: false, canAct: false)
+    make(
+      feed.entries, isBusy: feed.phase == .live, marks: [], work: WorkBlocks(), hasLiveEnd: false, canAct: false,
+      mode: .work)
   }
 
   private static func make(
     _ entries: [TranscriptEntry], isBusy: Bool, marks: [PermissionMark], work: WorkBlocks, hasLiveEnd: Bool,
-    canAct: Bool
+    canAct: Bool, mode: ChatMode
   ) -> [TranscriptRow] {
     var rows: [TranscriptRow] = []
     rows.reserveCapacity(entries.count)
@@ -109,6 +116,11 @@ extension TranscriptRow {
           rows.append(row)
           continue
         }
+        if let personal = PersonalCall(call), personal.hasRecord {
+          row.kind = .record(personal)
+          rows.append(row)
+          continue
+        }
         let tool = Tool(id: index, call: call, mark: marks.word(call.id))
         if case .tools(let before) = rows.last?.kind {
           rows[rows.count - 1].kind = .tools(before + [tool])
@@ -123,8 +135,8 @@ extension TranscriptRow {
       case .workflow: continue
       case .turnEnd(let mark):
         let isLastTurn = !entries[(index + 1)...].contains { $0.startsTurn }
-        guard !(isLastTurn && !isBusy && hasLiveEnd), var outcome = Outcome(mark) else { continue }
-        if isLastTurn, !isBusy, canAct { outcome.action = resend(Outcome.action(mark), entries) }
+        guard !(isLastTurn && !isBusy && hasLiveEnd), var outcome = Outcome(mark, mode: mode) else { continue }
+        if isLastTurn, !isBusy, canAct { outcome.action = resend(Outcome.action(mark, mode: mode), entries) }
         row.kind = .outcome(outcome)
       case .notice(.retry(let retry)) where retry.isOpen && !row.isOver: continue
       default:
@@ -139,9 +151,9 @@ extension TranscriptRow {
     return rows
   }
 
-  private static func lastOutcome(_ state: ThreadState) -> Outcome? {
+  private static func lastOutcome(_ state: ThreadState, _ mode: ChatMode) -> Outcome? {
     if let end = state.lastEnd, end.outcome != nil {
-      var outcome = Outcome(end, mode: state.conversation?.mode ?? .chat)
+      var outcome = Outcome(end, mode: mode)
       outcome?.action = resend(Outcome.action(end), state.entries)
       return outcome
     }
@@ -193,14 +205,6 @@ extension TranscriptEntry {
   var isFromAgent: Bool {
     switch body {
     case .assistant, .thinking, .tool, .plan, .planMode, .subagent, .workflow: true
-    default: false
-    }
-  }
-
-  var startsTurn: Bool {
-    switch body {
-    case .user(let message): !message.isInterjection && !message.isNote
-    case .wake: true
     default: false
     }
   }

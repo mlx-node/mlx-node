@@ -209,6 +209,7 @@ it('its status re-read is the one timer in the SPA, and the docs say so', () => 
   walk(ui);
   expect(timers.sort()).toEqual([
     'components/arc-x/load-card/load-card.tsx',
+    'components/arc-x/undo-toast/undo-toast.tsx',
     'components/send-countdown.tsx',
     'components/wait-clock.tsx',
     'lib/onepassword-switch.ts',
@@ -217,6 +218,7 @@ it('its status re-read is the one timer in the SPA, and the docs say so', () => 
   ]);
   for (const clock of [
     'components/arc-x/load-card/load-card.tsx',
+    'components/arc-x/undo-toast/undo-toast.tsx',
     'components/send-countdown.tsx',
     'components/wait-clock.tsx',
   ]) {

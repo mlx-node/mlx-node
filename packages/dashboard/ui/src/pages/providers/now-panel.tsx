@@ -8,7 +8,7 @@ import { PROVIDERS } from '../../lib/providers-strings';
 import type { ProvidersResponse } from '../../lib/providers-types';
 import { chatLines } from '../../lib/providers-view';
 
-/** What Chat and Work get from the current selection. */
+/** What Chat, Work and Personal get from the current selection. */
 export function NowPanel({ data }: { data: ProvidersResponse }): ReactElement {
   const lines = chatLines(data);
   return (
@@ -16,6 +16,7 @@ export function NowPanel({ data }: { data: ProvidersResponse }): ReactElement {
       <div className="grid gap-3">
         <KeyValue
           layout="rows"
+          wrap
           ariaLabel={PROVIDERS.now}
           items={[
             {

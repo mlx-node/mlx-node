@@ -67,7 +67,9 @@ import { bindMainPort, createControlPanelBroker, type ControlPanelBroker } from 
 import { buildControlPanelEnv, onePasswordHelperEnv, sidecarEnvOverrides } from './child-env.js';
 import { electronBrokerDeps } from './control-panel-child.js';
 import { createDockPolicyController, type DockPolicyController } from './dock-policy.js';
+import { createKeepAwake } from './keep-awake.js';
 import { createLaunchVisibility } from './launch-visibility.js';
+import { argsAfterRestart, createLoginItem } from './login-item.js';
 import { fileMenuTemplate, viewMenuTemplate } from './menu-policy.js';
 import { createNoticeRouter, type NoticeRouter, type SystemNotice } from './notices.js';
 import { electronOnePasswordSpawn } from './onepassword-child.js';
@@ -76,6 +78,8 @@ import { createSwitchProbe, runLaunchctl } from './onepassword-switch.js';
 import { resolveAppPaths, type AppPaths } from './paths.js';
 import { openOnePasswordApp, pushField, pushSnapshot } from './peek-signin-electron.js';
 import { createPeekSignin } from './peek-signin.js';
+import { createPersonalMain, type PersonalMain } from './personal.js';
+import { createPowerWatch, type PowerWatch } from './power.js';
 import { installAppProtocol, registerSchemes } from './protocol.js';
 import { createQuitHandler } from './quit.js';
 import {
@@ -118,7 +122,7 @@ import {
 import { utilityChildTransport } from './supervisor/child-utility.js';
 import { createSupervisor, type Supervisor } from './supervisor/index.js';
 import { prepareExtraCaBundle, securityText } from './system-ca.js';
-import { claudeConnectCommand, codexConnectCommand } from './tray-view.js';
+import { claudeConnectCommand, codexConnectCommand, presentPersonal } from './tray-view.js';
 import { createTray, type TrayController } from './tray.js';
 import {
   createUpdateNotice,
@@ -159,11 +163,16 @@ let broker: ControlPanelBroker<WebContents> | null = null;
 let remoteManager: RemoteManager | null = null;
 /** The 1Password helper, started at the first Connect and kept while the app runs. */
 let onePassword: OnePasswordHost | null = null;
-let hostPowerSaveBlockerId: number | null = null;
+const keepAwake = createKeepAwake({
+  start: () => powerSaveBlocker.start('prevent-app-suspension'),
+  stop: (id) => void powerSaveBlocker.stop(id),
+});
 let panelLedger: PanelLedger | null = null;
 let updates: DesktopUpdater | null = null;
 let updateNotice: UpdateNotice | null = null;
 let notices: NoticeRouter | null = null;
+let personal: PersonalMain | null = null;
+let power: PowerWatch | null = null;
 /** Held so a shown notification is not collected with its click handler. */
 let shownNotification: Notification | null = null;
 /** Same, for "{device} wants to pair"; separate so one notice never drops the other's handler. */
@@ -529,6 +538,8 @@ function wire(): void {
         quitting = true;
         // Before the remote manager ends: a phone must not keep a request that ends with the app.
         notices?.dispose();
+        personal?.dispose();
+        power?.dispose();
         // Before the settings flush: a Cloudflare turn off that goes on meanwhile must not send its delete.
         remoteManager?.beginQuit();
         updates?.stop();
@@ -545,7 +556,7 @@ function wire(): void {
         if (approvedTarget !== null) {
           app.relaunch({ execPath: approvedTarget.execPath, args: [] });
         } else {
-          app.relaunch();
+          app.relaunch({ args: argsAfterRestart(process.argv) });
         }
       },
       quit: () => app.quit(),
@@ -900,6 +911,37 @@ async function bootstrap(): Promise<void> {
     openApp: () => openOnePasswordApp((url) => shell.openExternal(url)),
   });
 
+  const loginItem = createLoginItem({
+    platform: process.platform,
+    installed: app.isPackaged && !windowsStore && !smoke,
+    argv: process.argv,
+    app,
+  });
+  const powerWatch = createPowerWatch({
+    idleSeconds: () => powerMonitor.getSystemIdleTime(),
+    onBattery: () => powerMonitor.isOnBatteryPower(),
+    listens: () => settings.personalOn && broker?.running() === true,
+    send: (presence) => broker?.sendPresence(presence),
+    delay,
+  });
+  power = powerWatch;
+  const personalMain = createPersonalMain({
+    isOn: () => settings.personalOn,
+    keepOn: (personalOn) => {
+      if (quitting) return;
+      settings = { ...settings, personalOn };
+      scheduleSave();
+    },
+    start: () => {
+      if (!quitting) broker?.start();
+    },
+    send: (command) => broker?.sendPersonalCommand(command) === true,
+    keepAwake: (on) => keepAwake.set('personal', on && !quitting),
+    changed: refreshTray,
+    delay,
+  });
+  personal = personalMain;
+
   broker = createControlPanelBroker<WebContents>({
     ...electronBrokerDeps({
       entry: paths.controlPanelEntry,
@@ -920,6 +962,7 @@ async function bootstrap(): Promise<void> {
     report: (event) => {
       observeSmoke?.(event);
       if (event.type === 'brokered') return;
+      if (event.type === 'control-panel-gave-up') personal?.panelGaveUp();
       console.error(`[mlx] control panel ${event.type}:`, event);
     },
     engine: (action) => {
@@ -1010,6 +1053,9 @@ async function bootstrap(): Promise<void> {
     peek: (request) => peekSignin.call(request),
     notice: (event) => notices?.event(event),
     noticesGone: () => notices?.childGone(),
+    personal: (control) => personal?.control(control),
+    personalGone: () => personal?.panelGone(),
+    presence: () => powerWatch.now(),
     record: (row) => ledger.record(row),
   });
 
@@ -1062,7 +1108,7 @@ async function bootstrap(): Promise<void> {
       if (supervisor?.snapshot().state === 'stopped') autoStartInference();
     },
     onHostSharingChange: (running) => {
-      setHostPowerSaveBlocked(running && !quitting);
+      keepAwake.set('sharing', running && !quitting);
     },
     onStateChange: (state) => {
       broker?.sendRemoteState(state);
@@ -1097,7 +1143,7 @@ async function bootstrap(): Promise<void> {
     bounds: () => settings.controlPanelWindow,
     workAreas: () => screen.getAllDisplays().map((display): Rect => display.workArea),
     isQuitting: () => quitting,
-    hideOnClose: () => shouldHideOnClose(process.platform, settings.showStatusIcon),
+    hideOnClose: livesWithoutWindow,
     onCloseWithoutTray: () => app.quit(),
     statusIcon: {
       get: () => settings.showStatusIcon,
@@ -1109,6 +1155,12 @@ async function bootstrap(): Promise<void> {
         if (quitting) return;
         settings = { ...settings, notifications };
         scheduleSave();
+      },
+    },
+    background: {
+      get: () => ({ openAtLogin: loginItem.state(), closingQuits: !livesWithoutWindow() }),
+      setOpenAtLogin: (on) => {
+        if (!quitting) loginItem.set(on);
       },
     },
     onWindowChange: () => notices?.windowChanged(),
@@ -1124,6 +1176,7 @@ async function bootstrap(): Promise<void> {
     },
     onAgentTabEvent: (event) => broker?.sendBrowserEvent(event),
   });
+  if (loginItem.startedThisProcess() && settings.personalOn && livesWithoutWindow()) launchVisibility.quietLaunch();
   launchVisibility.ready(controlPanel);
 
   notices = createNoticeRouter({
@@ -1142,17 +1195,24 @@ async function bootstrap(): Promise<void> {
     notify: showSystemNotice,
     show: () => controlPanel?.show(),
     open: (target) => controlPanel?.open(target),
+    answer: (messageId, answer) => personalMain.answer(messageId, answer),
     push: remoteManager.push,
     now: () => Date.now(),
-    delay: (fn, ms) => {
-      const timer = setTimeout(fn, ms);
-      timer.unref();
-      return () => clearTimeout(timer);
-    },
+    delay,
     report: (error) => console.error('[mlx] notices:', error),
   });
-  powerMonitor.on('lock-screen', () => notices?.locked());
-  powerMonitor.on('unlock-screen', () => notices?.unlocked());
+  powerMonitor.on('lock-screen', () => {
+    notices?.locked();
+    powerWatch.locked();
+  });
+  powerMonitor.on('unlock-screen', () => {
+    notices?.unlocked();
+    powerWatch.unlocked();
+  });
+  powerMonitor.on('suspend', () => powerWatch.slept());
+  powerMonitor.on('resume', () => powerWatch.woke());
+  powerMonitor.on('on-ac', () => powerWatch.batteryChanged());
+  powerMonitor.on('on-battery', () => powerWatch.batteryChanged());
 
   const noticePath = updateNoticeFile(resolveMlxNodeHome());
   updateNotice = createUpdateNotice({
@@ -1208,7 +1268,9 @@ async function bootstrap(): Promise<void> {
         ? () => null
         : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
       remoteStatus: () => (remoteManager === null ? null : formatRemoteTrayStatus(remoteManager.getState())),
+      personal: () => presentPersonal(personalMain.view(), Date.now()),
       actions: {
+        personal: (command) => personalMain.command(command),
         openControlPanel: () => controlPanel?.show(),
         copyClaudeConnectCommand: () => copyClientCommand(claudeConnectCommand),
         copyCodexConnectCommand: () => copyClientCommand(codexConnectCommand),
@@ -1229,6 +1291,8 @@ async function bootstrap(): Promise<void> {
   if (!smoke) {
     updates.start();
     agentUpdates?.start();
+    // Personal works with no window to ask for the Control Panel.
+    if (settings.personalOn) broker.start();
   }
 
   try {
@@ -1256,20 +1320,16 @@ function autoStartInference(): void {
   void supervisor.start().catch(reportInferenceFailure);
 }
 
-function setHostPowerSaveBlocked(active: boolean): void {
-  if (active) {
-    if (hostPowerSaveBlockerId === null || !powerSaveBlocker.isStarted(hostPowerSaveBlockerId)) {
-      hostPowerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
-    }
-    return;
-  }
-  if (hostPowerSaveBlockerId !== null) {
-    const id = hostPowerSaveBlockerId;
-    hostPowerSaveBlockerId = null;
-    if (powerSaveBlocker.isStarted(id)) {
-      powerSaveBlocker.stop(id);
-    }
-  }
+/** Closing the window leaves the app running, with another way to open it. */
+function livesWithoutWindow(): boolean {
+  return shouldHideOnClose(process.platform, settings.showStatusIcon);
+}
+
+/** A timer that never keeps the process alive during quit. */
+function delay(fn: () => void, ms: number): () => void {
+  const timer = setTimeout(fn, ms);
+  timer.unref();
+  return () => clearTimeout(timer);
 }
 
 function formatRemoteTrayStatus(state: RemoteState): string | null {
@@ -1343,7 +1403,12 @@ function showSystemNotice(notice: SystemNotice): { close(): void } | null {
     body: notice.body,
     silent: notice.silent,
     ...(notice.sticky && process.platform !== 'darwin' ? { timeoutType: 'never' as const } : {}),
+    // Many Linux desktops draw no buttons. There a click on the notification opens the message.
+    ...(notice.buttons.length === 0 || process.platform === 'linux'
+      ? {}
+      : { actions: notice.buttons.map(({ label }) => ({ type: 'button' as const, text: label })) }),
   });
+  notification.on('action', ({ actionIndex }) => notice.buttons[actionIndex]?.onPress());
   notification.on('click', () => notice.onClick());
   notification.on('failed', (_event, error) => console.error('[mlx] could not show a notification:', error));
   notification.show();
@@ -1474,7 +1539,7 @@ async function shutdown(): Promise<void> {
   dockPolicy?.dispose();
   dockPolicy = null;
   await flushSettings();
-  setHostPowerSaveBlocked(false);
+  keepAwake.dispose();
   controlPanel?.dispose();
   buildTray = null;
   tray?.dispose();

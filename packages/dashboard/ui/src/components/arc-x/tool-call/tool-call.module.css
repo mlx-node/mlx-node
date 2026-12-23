@@ -122,12 +122,17 @@
   grid-template-columns: 14px auto minmax(0, 1fr) auto auto 14px 14px;
 }
 
-/* Over the row's own button: its controls take their clicks, the row keeps the rest. */
+/* Over the row's own button: its controls take their clicks, the row keeps the rest. A control is never narrower than
+   its words: in a narrow row the texts beside it give way. */
 .head > .aside {
   display: inline-flex;
-  min-width: 0;
   max-width: 24rem;
   pointer-events: auto;
+}
+
+/* The label of a chip ends in an ellipsis. */
+.head > .aside:has([data-peek-chip]) {
+  min-width: 0;
 }
 
 .icon {

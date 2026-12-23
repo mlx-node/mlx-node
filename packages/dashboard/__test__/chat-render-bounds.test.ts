@@ -2,7 +2,14 @@
  * @vitest-environment happy-dom
  */
 
-import { act, createElement, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement } from 'react';
+import {
+  act,
+  createElement,
+  useLayoutEffect,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactElement,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
@@ -11,7 +18,15 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import { ChatFrame } from '../ui/src/components/arc-x/chat-frame/chat-frame.js';
 import { ReasoningBlock } from '../ui/src/components/arc-x/reasoning-block/reasoning-block.js';
 import { ChatThread } from '../ui/src/components/chat-thread.js';
-import { useStickToBottom, type StickToBottom } from '../ui/src/lib/stick-to-bottom.js';
+import {
+  HOLD_MOST_MS,
+  HOLD_MS,
+  holdPlace,
+  leaveEnd,
+  SETTLE_QUIET_MS,
+  useStickToBottom,
+  type StickToBottom,
+} from '../ui/src/lib/stick-to-bottom.js';
 import type { TranscriptEntry } from '../ui/src/lib/types.js';
 import { formatSearchText } from '../ui/src/lib/web-result-text.js';
 import { conversationHosts } from '../ui/src/lib/web-tools.js';
@@ -37,6 +52,7 @@ function rerender(element: ReactElement): void {
 
 afterEach(() => {
   skipAnimations(true);
+  vi.useRealTimers();
   vi.restoreAllMocks();
   if (mounted === undefined) return;
   const { root, container } = mounted;
@@ -1914,6 +1930,439 @@ describe('jump to latest', () => {
       });
       expect(stick!.pinned).toBe(true);
       expect(stick!.fresh).toBe(false);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  /** A thread of 1,000 px in a window of 500, at its end. `newest` as the page gives it. */
+  function mountThread(newest?: readonly unknown[] | null, motion = false): Rig & { see: (next: unknown[]) => void } {
+    skipAnimations(!motion);
+    const rig = createScrollRig({ width: 600, height: 1_000, clientHeight: 500 });
+    let stick: StickToBottom | undefined;
+    let see: (next: unknown[]) => void = () => undefined;
+    // The page keeps the place of a thread by its key.
+    const key = expect.getState().currentTestName!;
+    const dock = document.createElement('div');
+    function Probe(): ReactElement {
+      const [now, setNow] = useState(newest);
+      see = setNow;
+      stick = useStickToBottom(rig.root, key, { newest: now });
+      const { dockRef } = stick;
+      useLayoutEffect(() => dockRef(dock), [dockRef]);
+      return createElement('div', { ref: stick.contentRef, id: 'column' });
+    }
+    mount(createElement(Probe));
+    const column = document.getElementById('column')!;
+    const grow = (height: number): void => {
+      rig.setBox({ width: 600, height });
+      rig.setScrollHeight(height);
+    };
+    return {
+      ...rig,
+      grow,
+      dock,
+      see: (next) => act(() => see(next)),
+      stick: () => stick!,
+      observe: () => act(() => rig.notify(column)),
+      scroll: (top) => {
+        rig.setScrollTopRaw(top);
+        act(() => void rig.root.dispatchEvent(new Event('scroll')));
+      },
+      send: (event) => act(() => void rig.root.dispatchEvent(event)),
+    };
+  }
+  interface Rig extends ScrollRig {
+    dock: HTMLElement;
+    stick: () => StickToBottom;
+    grow: (height: number) => void;
+    observe: () => void;
+    scroll: (top: number) => void;
+    send: (event: Event) => void;
+  }
+  const wheel = (deltaY: number): WheelEvent => new WheelEvent('wheel', { deltaY, bubbles: true });
+  const pointer = (type: string, clientX: number, buttons = 1): PointerEvent =>
+    new PointerEvent(type, { clientX, buttons, bubbles: true });
+
+  it('stays at the end when a card comes as a line above it goes, which moves the place without the user', () => {
+    const rig = mountThread([]);
+    try {
+      // The browser tells of the scroll before the observer tells of the new size.
+      rig.grow(1_270);
+      rig.scroll(460);
+      expect(rig.stick().pinned).toBe(true);
+      expect(rig.root.scrollTop).toBe(770);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(770);
+      // The same place with nothing else changed is the user's.
+      rig.scroll(600);
+      expect(rig.stick().pinned).toBe(false);
+      rig.grow(1_400);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(600);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('lets a slow wheel get away from an answer that grows, and follows again on the way down', () => {
+    const rig = mountThread([]);
+    try {
+      let top = 500;
+      for (let height = 1_010; height <= 1_050; height += 10) {
+        rig.send(wheel(-4));
+        top -= 4;
+        rig.scroll(top);
+        rig.grow(height);
+        rig.observe();
+        expect(rig.root.scrollTop).toBe(top);
+        expect(rig.stick().pinned).toBe(false);
+      }
+      rig.send(wheel(40));
+      rig.scroll(530);
+      expect(rig.stick().pinned).toBe(true);
+      rig.grow(1_100);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(600);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('moves nothing under a scrollbar that is held, whatever comes meanwhile', () => {
+    const rig = mountThread([]);
+    try {
+      Object.defineProperty(rig.root, 'clientWidth', { value: 585, configurable: true });
+      rig.send(pointer('pointerdown', 592));
+      rig.grow(1_200);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(500);
+      rig.scroll(480);
+      rig.grow(1_300);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(480);
+      rig.send(pointer('pointerup', 592, 0));
+      rig.grow(1_400);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(480);
+      expect(rig.stick().pinned).toBe(false);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('calls only a new last thing new, not a column that got taller', () => {
+    const [first, second] = [{}, {}];
+    const rig = mountThread([first]);
+    try {
+      rig.send(wheel(-40));
+      rig.scroll(300);
+      rig.grow(1_200);
+      rig.observe();
+      expect(rig.stick().fresh).toBe(false);
+      rig.see([first]);
+      expect(rig.stick().fresh).toBe(false);
+      rig.see([second]);
+      expect(rig.stick().fresh).toBe(true);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('shows the first content at its end at once, however many steps it comes in, and chases what comes after', async () => {
+    const rig = mountThread(null, true);
+    try {
+      for (const height of [1_400, 2_600]) {
+        rig.grow(height);
+        rig.observe();
+        expect(rig.root.scrollTop).toBe(height - 500);
+        expect(rig.rafCalls()).toBe(0);
+      }
+      rig.see([{}]);
+      rig.grow(3_000);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(2_500);
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, SETTLE_QUIET_MS + 40)));
+      rig.grow(3_300);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(2_500);
+      expect(rig.pendingFrames()).toBe(1);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('keeps the end above a message box that gets taller, and the place of a user who went up', () => {
+    const rig = mountThread([], true);
+    try {
+      rig.grow(1_120);
+      act(() => rig.notify(rig.dock));
+      expect(rig.root.scrollTop).toBe(620);
+      expect(rig.rafCalls()).toBe(0);
+      rig.send(wheel(-40));
+      rig.scroll(400);
+      rig.grow(1_200);
+      act(() => rig.notify(rig.dock));
+      expect(rig.root.scrollTop).toBe(400);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('follows again when what was opened at the end is closed, which no scroll tells of', () => {
+    const rig = mountThread([]);
+    try {
+      act(() => leaveEnd(rig.root));
+      rig.grow(1_120);
+      rig.observe();
+      expect(rig.stick().pinned).toBe(false);
+      // Closed in part: there is still something below.
+      rig.grow(1_060);
+      rig.observe();
+      expect(rig.stick().pinned).toBe(false);
+      rig.grow(1_000);
+      rig.observe();
+      expect(rig.stick().pinned).toBe(true);
+      rig.grow(1_300);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(800);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('puts a left thread back to its place, also when a message above it gets shorter as it measures itself', () => {
+    const rig = createScrollRig({ width: 600, height: 2_000, clientHeight: 500 });
+    let stick: StickToBottom | undefined;
+    /** A message that is 36 px too high until it knows that its text fits, as the browser's anchoring then has it. */
+    function Message(): ReactElement {
+      const [measured, setMeasured] = useState(false);
+      useLayoutEffect(() => {
+        if (!measured) setMeasured(true);
+        else rig.root.scrollTop -= 36;
+      }, [measured]);
+      return createElement('p');
+    }
+    function Probe({ at }: { at: string }): ReactElement {
+      stick = useStickToBottom(rig.root, at);
+      return createElement('div', { ref: stick.contentRef }, createElement(Message, { key: at }));
+    }
+    try {
+      mount(createElement(Probe, { at: 'left-one' }));
+      act(() => void rig.root.dispatchEvent(wheel(-40)));
+      rig.setScrollTopRaw(700);
+      act(() => void rig.root.dispatchEvent(new Event('scroll')));
+      rerender(createElement(Probe, { at: 'left-two' }));
+      rerender(createElement(Probe, { at: 'left-one' }));
+      expect(rig.root.scrollTop).toBe(700);
+      expect(stick!.pinned).toBe(false);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('offers no way to the end where nothing stands below', () => {
+    const [first, second] = [{}, {}];
+    const rig = mountThread([first]);
+    try {
+      // The whole thread fits in the window, and a wheel over it moves nothing.
+      rig.grow(400);
+      rig.observe();
+      rig.send(wheel(-40));
+      rig.see([second]);
+      expect(rig.stick().showJump).toBe(false);
+      rig.grow(900);
+      rig.observe();
+      expect(rig.stick().showJump).toBe(true);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  it('lets go of the end for a place that the page goes to, also while it is still near', () => {
+    const rig = mountThread([]);
+    try {
+      act(() => leaveEnd(rig.root));
+      rig.scroll(490);
+      rig.grow(1_300);
+      rig.observe();
+      expect(rig.root.scrollTop).toBe(490);
+      expect(rig.stick().pinned).toBe(false);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
+  describe('something the user opens in the thread', () => {
+    /** A thread at its end, on a clock that the test moves. `open` is a tab or a Details of a view that is pressed. */
+    function mountHeld(newest: readonly unknown[], motion = false): ReturnType<typeof mountThread> & Held {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const rig = mountThread(newest, motion);
+      const opened = rig.root.appendChild(document.createElement('button'));
+      // The first content has all come.
+      act(() => void vi.advanceTimersByTime(SETTLE_QUIET_MS + 1));
+      return {
+        ...rig,
+        open: () => act(() => holdPlace(opened)),
+        wait: (ms) => act(() => void vi.advanceTimersByTime(ms)),
+        growTo: (height) => {
+          rig.grow(height);
+          rig.observe();
+        },
+      };
+    }
+    interface Held {
+      open: () => void;
+      wait: (ms: number) => void;
+      growTo: (height: number) => void;
+    }
+
+    it('stays where it is while it gets its height, and the end is followed again when it is still near', () => {
+      const rig = mountHeld([], true);
+      try {
+        rig.open();
+        for (const height of [1_020, 1_048]) {
+          rig.wait(HOLD_MS - 1);
+          rig.growTo(height);
+          expect(rig.root.scrollTop).toBe(500);
+          expect(rig.pendingFrames()).toBe(0);
+        }
+        rig.wait(HOLD_MS);
+        expect(rig.stick().pinned).toBe(true);
+        rig.growTo(1_100);
+        expect(rig.pendingFrames()).toBe(1);
+      } finally {
+        rig.cleanup();
+      }
+    });
+
+    it('stays where it is after that too when much came under it, with the way to the end', () => {
+      const rig = mountHeld([]);
+      try {
+        rig.open();
+        rig.growTo(2_400);
+        rig.wait(HOLD_MS);
+        expect(rig.root.scrollTop).toBe(500);
+        expect(rig.stick().pinned).toBe(false);
+        expect(rig.stick().showJump).toBe(true);
+        expect(rig.stick().fresh).toBe(false);
+      } finally {
+        rig.cleanup();
+      }
+    });
+
+    it('waits no longer than its limit for an answer that streams on', () => {
+      const rig = mountHeld([]);
+      try {
+        rig.open();
+        let height = 1_000;
+        for (let at = 0; at < HOLD_MOST_MS; at += 200) {
+          expect(rig.stick().pinned).toBe(false);
+          rig.growTo((height += 5));
+          rig.wait(200);
+        }
+        expect(rig.stick().pinned).toBe(true);
+      } finally {
+        rig.cleanup();
+      }
+    });
+
+    it('keeps no place of a user who reads further up', () => {
+      const rig = mountHeld([]);
+      try {
+        rig.send(wheel(-40));
+        rig.scroll(480);
+        rig.open();
+        rig.wait(HOLD_MS);
+        expect(rig.stick().pinned).toBe(false);
+      } finally {
+        rig.cleanup();
+      }
+    });
+
+    it('lets a hand on the thread end the wait: up stays, down follows', () => {
+      const rig = mountHeld([]);
+      try {
+        rig.open();
+        rig.growTo(1_020);
+        rig.send(wheel(-4));
+        rig.scroll(496);
+        rig.wait(HOLD_MOST_MS);
+        expect(rig.stick().pinned).toBe(false);
+        rig.send(wheel(40));
+        rig.scroll(520);
+        expect(rig.stick().pinned).toBe(true);
+        rig.open();
+        expect(rig.stick().pinned).toBe(false);
+        rig.send(wheel(40));
+        expect(rig.stick().pinned).toBe(true);
+      } finally {
+        rig.cleanup();
+      }
+    });
+
+    it('goes to the end when the user asks for it, also in the wait', () => {
+      const rig = mountHeld([]);
+      try {
+        rig.open();
+        rig.growTo(1_400);
+        act(() => rig.stick().jump());
+        expect(rig.root.scrollTop).toBe(900);
+        rig.growTo(1_500);
+        expect(rig.root.scrollTop).toBe(1_000);
+        rig.wait(HOLD_MOST_MS);
+        expect(rig.stick().pinned).toBe(true);
+      } finally {
+        rig.cleanup();
+      }
+    });
+
+    it('tells of a new thing that came in the wait only after it, and only when the end is far', () => {
+      const [first, second, third] = [{}, {}, {}];
+      const rig = mountHeld([first]);
+      try {
+        rig.open();
+        rig.growTo(1_020);
+        rig.see([second]);
+        expect(rig.stick().fresh).toBe(false);
+        rig.wait(HOLD_MS);
+        expect(rig.stick().pinned).toBe(true);
+        expect(rig.stick().fresh).toBe(false);
+        rig.open();
+        rig.growTo(1_400);
+        rig.see([third]);
+        expect(rig.stick().fresh).toBe(false);
+        rig.wait(HOLD_MS);
+        expect(rig.stick().fresh).toBe(true);
+      } finally {
+        rig.cleanup();
+      }
+    });
+  });
+
+  it('carries neither the wait nor a new thing over to the next thread', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const rig = createScrollRig({ width: 600, height: 1_000, clientHeight: 500 });
+    let stick: StickToBottom | undefined;
+    function Probe({ at, newest }: { at: string; newest: readonly unknown[] }): ReactElement {
+      stick = useStickToBottom(rig.root, at, { newest });
+      return createElement('div', { ref: stick.contentRef, id: 'column' });
+    }
+    try {
+      mount(createElement(Probe, { at: 'next-one', newest: [1] }));
+      act(() => void rig.root.dispatchEvent(wheel(-40)));
+      rerender(createElement(Probe, { at: 'next-one', newest: [2] }));
+      expect(stick!.fresh).toBe(true);
+      rerender(createElement(Probe, { at: 'next-two', newest: [3] }));
+      expect(stick!.fresh).toBe(false);
+      expect(stick!.pinned).toBe(true);
+      act(() => holdPlace(rig.root.appendChild(document.createElement('button'))));
+      expect(stick!.pinned).toBe(false);
+      rerender(createElement(Probe, { at: 'next-three', newest: [4] }));
+      expect(stick!.pinned).toBe(true);
+      act(() => void rig.root.dispatchEvent(wheel(-40)));
+      act(() => void vi.advanceTimersByTime(HOLD_MOST_MS));
+      expect(stick!.pinned).toBe(false);
     } finally {
       rig.cleanup();
     }

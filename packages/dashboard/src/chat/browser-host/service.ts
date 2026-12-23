@@ -33,7 +33,7 @@ import {
   TAB_REPLACED_REASON,
   type BrowserErrorCode,
 } from '../browser/result-text.js';
-import type { ChatMode } from '../types.js';
+import type { ListedMode } from '../types.js';
 import { BrowserBroker, endedReply, type BrowserGrant, type BrowserJob, type CancelCallsOptions } from './broker.js';
 import {
   didFor,
@@ -85,7 +85,7 @@ export interface BrowserSource {
   /** Before a session starts or loads: the endpoint is up (bounded, never throws). */
   fresh(): Promise<void>;
   /** A new key for one session of `mode` (its `mlx_browser` env), or null while the endpoint is down. */
-  issueKey(mode: ChatMode): string | null;
+  issueKey(mode: ListedMode): string | null;
   /** The session's `mlx_browser` is gone: its key runs nothing more. */
   revokeKey(key: string | null): void;
   /**
@@ -145,7 +145,7 @@ export interface BrowserServiceOptions {
 }
 
 interface TabView {
-  mode: ChatMode;
+  mode: ListedMode;
   walk: Walk | null;
   /** The walk the last list with no `find` counted its new items from; a snapshot past offset 0 counts from it too. */
   newSince: Walk | null;
@@ -173,7 +173,7 @@ type Sent =
 /** Where an owner sent ops: a conversation, and the mode of its key. */
 interface Target {
   conv: string;
-  mode: ChatMode;
+  mode: ListedMode;
 }
 
 /**
@@ -296,7 +296,7 @@ export class BrowserService implements BrowserSource {
   /** By conversation: the stop generation MAIN's events told last. */
   private readonly gens = new Map<string, number>();
   /** Conversations whose tab close was requested but not yet confirmed by MAIN. */
-  private readonly pendingClose = new Map<string, { mode: ChatMode; seq: number }>();
+  private readonly pendingClose = new Map<string, { mode: ListedMode; seq: number }>();
   private readonly unsubscribe: () => void;
   private readonly closing = new AbortController();
   private seq = 0;
@@ -328,7 +328,7 @@ export class BrowserService implements BrowserSource {
     await this.broker.listen();
   }
 
-  issueKey(mode: ChatMode): string | null {
+  issueKey(mode: ListedMode): string | null {
     return this.broker.issue(mode);
   }
 
@@ -544,7 +544,7 @@ export class BrowserService implements BrowserSource {
     return reply;
   }
 
-  private tab(conv: string, mode: ChatMode): TabView {
+  private tab(conv: string, mode: ListedMode): TabView {
     let tab = this.tabs.get(conv);
     if (tab === undefined) {
       tab = { mode, walk: null, newSince: null, refs: new Map(), tab: null, url: null, state: null, stateSeq: 0 };
@@ -664,7 +664,7 @@ export class BrowserService implements BrowserSource {
     void this.send(request, new AbortController().signal);
   }
 
-  private release(conv: string, mode: ChatMode, owner: string): void {
+  private release(conv: string, mode: ListedMode, owner: string): void {
     this.fireAndForget({ conv, mode, owner, gen: this.genOf(conv), op: { kind: 'release' } });
   }
 

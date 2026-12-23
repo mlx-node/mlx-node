@@ -37,10 +37,32 @@ export interface DirectRequestOptions {
   lookup?: DirectLookup;
   /** Test-only dial mapping after public-address validation; lets a fake use a loopback fixture. */
   dialAddress?: string;
+  /** Replaces the `Accept` header. */
+  accept?: string;
+  /** Media types read beside the usual text types. */
+  types?: ReadonlySet<string>;
+  /** Sent as `If-None-Match` and `If-Modified-Since`: values an earlier reply of the same address had. */
+  validators?: { etag: string | null; lastModified: string | null };
+  /** The reply gets {@link DirectHeaders}, also one that is a redirect or an error. */
+  wantHeaders?: boolean;
+  /** Without a charset in the header: the one the document names, and any encoding the platform can read. */
+  sniffCharset?: boolean;
+  /** Aborted, the reply is `offline`. */
+  signal?: AbortSignal;
+}
+
+/** The answer headers a caller may ask for. Null: not sent. */
+export interface DirectHeaders {
+  location: string | null;
+  etag: string | null;
+  lastModified: string | null;
+  retryAfter: string | null;
+  /** A server that packs the body although `identity` was asked for: the text is then not readable. */
+  contentEncoding: string | null;
 }
 
 export type DirectTextReply =
-  | { kind: 'response'; status: number; text: string; contentType: string }
+  | { kind: 'response'; status: number; text: string; contentType: string; headers?: DirectHeaders }
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' | 'blocked' };
 
 function ipv4Blocked(address: string): boolean {
@@ -130,15 +152,74 @@ export function publicAddress(address: string): boolean {
   return false;
 }
 
-function responseType(header: string | string[] | undefined): { contentType: string; mime: string; charset: string } {
+function responseType(header: string | string[] | undefined): {
+  contentType: string;
+  mime: string;
+  charset: string;
+  /** The charset as the header names it. */
+  named: string | null;
+} {
   const contentType = (Array.isArray(header) ? header[0] : header)?.trim() ?? '';
   const mime = contentType.split(';', 1)[0]!.trim().toLowerCase();
   const charset = /(?:^|;)\s*charset\s*=\s*(["']?)([a-z0-9._-]+)\1(?:\s*;|\s*$)/i.exec(contentType)?.[2];
-  return { contentType, mime, charset: CHARSETS[charset?.toLowerCase() ?? ''] ?? 'utf-8' };
+  return { contentType, mime, charset: CHARSETS[charset?.toLowerCase() ?? ''] ?? 'utf-8', named: charset ?? null };
 }
 
-function readable(mime: string): boolean {
-  return TEXT_TYPES.has(mime);
+function readable(mime: string, more: ReadonlySet<string> | undefined): boolean {
+  return TEXT_TYPES.has(mime) || more?.has(mime) === true;
+}
+
+function requestHeaders(request: Pick<DirectRequestOptions, 'accept' | 'validators'>): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: request.accept ?? DIRECT_ACCEPT,
+    'Accept-Encoding': 'identity',
+    'User-Agent': 'mlx-node',
+  };
+  const { etag = null, lastModified = null } = request.validators ?? {};
+  if (etag !== null) headers['If-None-Match'] = etag;
+  if (lastModified !== null) headers['If-Modified-Since'] = lastModified;
+  return headers;
+}
+
+/** `{headers}` for the reply when the caller asked for it, else nothing: the reply of every other caller stays as it is. */
+function replyHeaders(
+  request: Pick<DirectRequestOptions, 'wantHeaders'>,
+  read: (name: string) => string | null | undefined,
+): { headers?: DirectHeaders } {
+  if (request.wantHeaders !== true) return {};
+  return {
+    headers: {
+      location: read('location') ?? null,
+      etag: read('etag') ?? null,
+      lastModified: read('last-modified') ?? null,
+      retryAfter: read('retry-after') ?? null,
+      contentEncoding: read('content-encoding') ?? null,
+    },
+  };
+}
+
+/** How far into a document its own charset is looked for, as a browser does. */
+const CHARSET_HEAD_BYTES = 1024;
+
+/** The charset of a byte order mark, an XML declaration or a `meta` tag; null when the document names none. */
+function documentCharset(data: Buffer): string | null {
+  if (data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) return 'utf-8';
+  if (data[0] === 0xff && data[1] === 0xfe) return 'utf-16le';
+  if (data[0] === 0xfe && data[1] === 0xff) return 'utf-16be';
+  const head = data.subarray(0, CHARSET_HEAD_BYTES).toString('latin1');
+  const named =
+    /<\?xml[^>]{0,200}?encoding\s{0,9}=\s{0,9}["']([\w.:-]{1,40})/i.exec(head)?.[1] ??
+    /<meta[^>]{0,200}?charset\s{0,9}=\s{0,9}["']?([\w.:-]{1,40})/i.exec(head)?.[1] ??
+    null;
+  // A document that could be read this far is not in UTF-16, whatever it says.
+  return named?.toLowerCase().startsWith('utf-16') === true ? 'utf-8' : named;
+}
+
+function bodyText(data: Buffer, type: ReturnType<typeof responseType>, sniff: boolean | undefined): string {
+  if (sniff !== true) return decode(data, type.charset);
+  const named = type.named ?? documentCharset(data);
+  if (named === null) return decode(data, type.charset);
+  return decode(data, CHARSETS[named.toLowerCase()] ?? named);
 }
 
 function decode(data: Buffer, charset: string): string {
@@ -227,10 +308,12 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
       let timedOut = false;
       let req: ClientRequest;
       let incoming: import('node:http').IncomingMessage | undefined;
+      const abort = (): void => finish({ kind: 'failed', code: 'offline' });
       const finish = (reply: DirectTextReply): void => {
         if (done) return;
         done = true;
         clearTimeout(timeout);
+        request.signal?.removeEventListener('abort', abort);
         incoming?.destroy();
         req.destroy();
         resolve(reply);
@@ -250,11 +333,7 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
         method: 'GET',
         path: `${request.url.pathname}${request.url.search}`,
         agent: false,
-        headers: {
-          Accept: DIRECT_ACCEPT,
-          'Accept-Encoding': 'identity',
-          'User-Agent': 'mlx-node',
-        },
+        headers: requestHeaders(request),
         lookup: pinnedLookup,
         servername: hostname,
       };
@@ -268,6 +347,7 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
         timedOut = true;
         finish({ kind: 'failed', code: 'timeout' });
       }, remaining());
+      request.signal?.addEventListener('abort', abort, { once: true });
       req.on('socket', (socket) => {
         const verifyPeer = (): void => {
           const remote = socketAddress(socket);
@@ -286,12 +366,16 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
         incoming = response;
         const status = response.statusCode ?? 0;
         const type = responseType(response.headers['content-type']);
+        const more = replyHeaders(request, (name) => {
+          const value = response.headers[name];
+          return Array.isArray(value) ? value[0] : value;
+        });
         if (status >= 300 && status < 400) {
-          finish({ kind: 'response', status, text: '', contentType: type.contentType });
+          finish({ kind: 'response', status, text: '', contentType: type.contentType, ...more });
           return;
         }
-        if (status >= 200 && status < 300 && !readable(type.mime)) {
-          finish({ kind: 'response', status, text: '', contentType: type.contentType });
+        if (status >= 200 && status < 300 && !readable(type.mime, request.types)) {
+          finish({ kind: 'response', status, text: '', contentType: type.contentType, ...more });
           return;
         }
         const declared = Number(response.headers['content-length']);
@@ -314,15 +398,18 @@ export async function nodeDirectText(request: DirectRequestOptions): Promise<Dir
           finish({
             kind: 'response',
             status,
-            text: status >= 200 && status < 300 ? decode(Buffer.concat(chunks, size), type.charset) : '',
+            text:
+              status >= 200 && status < 300 ? bodyText(Buffer.concat(chunks, size), type, request.sniffCharset) : '',
             contentType: type.contentType,
+            ...more,
           });
         });
         response.on('aborted', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
         response.on('error', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
       });
       req.on('error', () => finish({ kind: 'failed', code: timedOut ? 'timeout' : 'offline' }));
-      req.end();
+      if (request.signal?.aborted === true) abort();
+      else req.end();
     });
   } catch {
     return { kind: 'failed', code: 'offline' };
@@ -341,12 +428,15 @@ export async function fetchDirectText(
     timedOut = true;
     controller.abort();
   }, request.timeoutMs);
+  const abort = (): void => controller.abort();
+  if (request.signal?.aborted === true) abort();
+  request.signal?.addEventListener('abort', abort, { once: true });
   try {
     let response: Response;
     try {
       response = await request.fetch(request.url, {
         method: 'GET',
-        headers: { Accept: DIRECT_ACCEPT, 'Accept-Encoding': 'identity', 'User-Agent': 'mlx-node' },
+        headers: requestHeaders(request),
         redirect: 'manual',
         signal: controller.signal,
       });
@@ -354,16 +444,17 @@ export async function fetchDirectText(
       return { kind: 'failed', code: timedOut ? 'timeout' : 'offline' };
     }
     const type = responseType(response.headers.get('content-type') ?? undefined);
+    const more = replyHeaders(request, (name) => response.headers.get(name));
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
       controller.abort();
-      return { kind: 'response', status: response.status, text: '', contentType: type.contentType };
+      return { kind: 'response', status: response.status, text: '', contentType: type.contentType, ...more };
     }
-    if (response.status >= 200 && response.status < 300 && !readable(type.mime)) {
+    if (response.status >= 200 && response.status < 300 && !readable(type.mime, request.types)) {
       controller.abort();
-      return { kind: 'response', status: response.status, text: '', contentType: type.contentType };
+      return { kind: 'response', status: response.status, text: '', contentType: type.contentType, ...more };
     }
     if (response.body === null) {
-      return { kind: 'response', status: response.status, text: '', contentType: type.contentType };
+      return { kind: 'response', status: response.status, text: '', contentType: type.contentType, ...more };
     }
     const reader = response.body.getReader();
     const parts: Uint8Array[] = [];
@@ -385,12 +476,17 @@ export async function fetchDirectText(
     return {
       kind: 'response',
       status: response.status,
-      text: response.status >= 200 && response.status < 300 ? decode(Buffer.concat(parts, size), type.charset) : '',
+      text:
+        response.status >= 200 && response.status < 300
+          ? bodyText(Buffer.concat(parts, size), type, request.sniffCharset)
+          : '',
       contentType: type.contentType,
+      ...more,
     };
   } catch {
     return { kind: 'failed', code: timedOut ? 'timeout' : 'offline' };
   } finally {
     clearTimeout(timer);
+    request.signal?.removeEventListener('abort', abort);
   }
 }

@@ -18,7 +18,7 @@ import {
 import { CHAT } from '../ui/src/lib/chat-strings.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
 import { mount, rerender, unmountAll } from './helpers/mount.js';
-import { byRole } from './render.js';
+import { byRole, waitFor } from './render.js';
 
 afterEach(unmountAll);
 
@@ -222,6 +222,54 @@ describe('Composer', () => {
     expect(area.value).toBe('typed');
     expect((byRole(container, 'button', 'Send') as HTMLButtonElement).disabled).toBe(false);
     expect(container.textContent).toContain('TOOLS');
+  });
+
+  it('says how the text changed, and where a pasted piece starts', () => {
+    const onValueChange = vi.fn();
+    const container = mount(createElement(Composer, props({ value: 'So: ', onValueChange })));
+    const area = byRole(container, 'textbox', 'Message') as HTMLTextAreaElement;
+    const put = (value: string, inputType: string): void =>
+      act(() => {
+        Reflect.set(HTMLTextAreaElement.prototype, 'value', value, area);
+        area.setSelectionRange(value.length, value.length);
+        area.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }));
+      });
+    area.setSelectionRange(4, 4);
+    act(() => void area.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true })));
+    put('So: a page', 'insertFromPaste');
+    expect(onValueChange).toHaveBeenLastCalledWith('So: a page', { kind: 'insertFromPaste', caret: 10, from: 4 });
+    put('So: a page!', 'insertText');
+    expect(onValueChange).toHaveBeenLastCalledWith('So: a page!', { kind: 'insertText', caret: 11, from: undefined });
+  });
+
+  it('fits its height to the text again when the box gets another width', async () => {
+    let width = 600;
+    const resized: Array<() => void> = [];
+    class Watch {
+      constructor(callback: () => void) {
+        resized.push(callback);
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    vi.stubGlobal('ResizeObserver', Watch);
+    const client = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width);
+    const scroll = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockImplementation(() => (width < 500 ? 120 : 40));
+    try {
+      const container = mount(createElement(Composer, props({ value: 'A few words that wrap' })));
+      const area = byRole(container, 'textbox', 'Message') as HTMLTextAreaElement;
+      expect(area.style.height).toBe('40px');
+      width = 300;
+      act(() => resized.forEach((run) => run()));
+      await waitFor(() => area.style.height === '120px');
+    } finally {
+      client.mockRestore();
+      scroll.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

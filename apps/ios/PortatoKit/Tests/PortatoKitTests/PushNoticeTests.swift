@@ -88,6 +88,61 @@ struct PushNoticeTests {
     #expect(cleared.categoryIdentifier == "clear")
   }
 
+  private func told(_ subject: String, op: String = "show") throws -> UNNotificationContent {
+    let words: JSON = [
+      "v": 1, "op": .string(op), "id": "i", "subject": .string(subject), "kind": "tell", "mode": nil, "needsPerson": true,
+      "title": "Reminder", "body": "Call the school", "host": "Studio", "at": 1,
+    ]
+    return PushNotice.fill(pushed(try seal(words, key)), keys: [key])
+  }
+
+  /// Its category gives it the buttons, although it also needs the person as a request does.
+  @Test func aMessageOfPersonal() throws {
+    let content = try told("tell:m_7")
+    #expect(content.categoryIdentifier == "tell" && content.title == "Reminder" && content.body == "Call the school")
+    let notice = try #require(PushNotice(content.userInfo, category: content.categoryIdentifier, keys: []))
+    #expect(notice.messageId == "m_7" && notice.isPersonal)
+    // Several of one night have no buttons.
+    let held = try told("tell:held")
+    #expect(held.categoryIdentifier == "tells")
+    let many = try #require(PushNotice(held.userInfo, category: held.categoryIdentifier, keys: []))
+    #expect(many.messageId == nil && many.isPersonal)
+    #expect(try told("tell:m_7", op: "clear").categoryIdentifier == "clear")
+  }
+
+  /// The id goes into the path of a route.
+  @Test func anIdOfAMessageIsNoPath() {
+    for id in ["", "../state", "a/b", "a?b", "a b", "\u{e9}", "\u{661}", String(repeating: "a", count: 65)] {
+      let notice = PushNotice(host: "h", subject: "tell:\(id)", id: "i", role: .tell)
+      #expect(notice.messageId == nil, "\(id)")
+    }
+  }
+
+  @Test func whenAMessageOfPersonalIsOver() {
+    func state(_ unread: [String]) -> PersonalState { PersonalState(["unread": .array(unread.map(JSON.string))]) }
+    func notice(_ subject: String, _ role: PushNotice.Role) -> PushNotice {
+      PushNotice(host: "h", subject: subject, id: "i", role: role)
+    }
+    let one = notice("tell:m", .tell), night = notice("tell:held", .tells), end = notice("personal", .end)
+    #expect(!one.isOver(in: state(["m"])) && one.isOver(in: state(["o"])) && one.isOver(in: state([])))
+    #expect(!night.isOver(in: state(["o"])) && night.isOver(in: state([])))
+    #expect(!end.isOver(in: state([])))
+    // The list ends at 50, so an older message can still be unread.
+    #expect(!one.isOver(in: state((0..<50).map { "n\($0)" })))
+  }
+
+  /// The computer sends every message of Personal, also while its thread is on this screen.
+  @Test func whatShowsWhileTheAppIsOpen() {
+    func showing(_ role: PushNotice.Role, _ isSeen: Bool, isUrgent: Bool = false) -> PushShowing {
+      PushNotice(host: "h", subject: "tell:m", id: "i", role: role).showing(isSeen: isSeen, isUrgent: isUrgent)
+    }
+    #expect(showing(.tell, false) == .banner && showing(.tells, false) == .banner)
+    #expect(showing(.tell, false, isUrgent: true) == .banner && showing(.tell, true, isUrgent: true) == .sound)
+    #expect(showing(.tell, true) == .nothing && showing(.tells, true) == .nothing)
+    #expect(showing(.request, false) == .banner && showing(.request, true) == .nothing)
+    #expect(showing(.end, false) == .list && showing(.end, true) == .nothing && showing(.clear, false) == .nothing)
+  }
+
   @Test func readsAPayloadAndAFilledNotificationAlike() throws {
     let raw = try #require(PushNotice(pushed(Vectors.pushSealed).userInfo, keys: [key]))
     #expect(

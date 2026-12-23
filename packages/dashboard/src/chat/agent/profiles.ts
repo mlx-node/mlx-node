@@ -1,5 +1,5 @@
 /**
- * The session contract of both modes. Every field of every request is built here; only the message text, its
+ * The session contract of the three modes. Every field of every request is built here; only the message text, its
  * attachments and the Work folder come from the page, and all are checked before they get here. `agentProfile` must stay an object: a
  * string is read as an agent name and silently gives the full default agent.
  */
@@ -7,6 +7,12 @@
 import { randomBytes } from 'node:crypto';
 
 import { attachmentUri, folderName, isToolPdf, pathNote, pdfNotes, type AttachmentInput } from '../attachment-rule.js';
+import {
+  PERSONAL_TOOL_KEYS,
+  personalMcpConfig,
+  personalMcpServer,
+  type PersonalServerInput,
+} from '../personal/profile.js';
 import { UI_NOTE_NAME } from '../ui/note.js';
 import { UI_CHAT_PROMPT } from '../ui/prompt.js';
 
@@ -38,6 +44,14 @@ export const LOGINS_TOOL_KEYS = ['mlx_logins__list_logins', 'mlx_logins__fill_lo
  * for a fill (`CLIENT_WAIT_MS`, 7.5 minutes), so the server always answers first.
  */
 export const LOGINS_TOOL_TIMEOUT_MS = 8 * 60_000;
+/** The thread of Personal. */
+export const PERSONAL_AGENT_NAME = 'mlx-personal';
+/** One hidden background run of Personal. */
+export const PERSONAL_RUN_AGENT_NAME = 'mlx-personal-run';
+/** `use_tool` alone: `search_tool` is taken away, because the prompt names every tool. */
+export const PERSONAL_TOOL_COUNT = 1;
+/** What a session is made as. Personal has two, in one agent process. */
+export type SessionProfile = 'chat' | 'work' | 'personal' | 'personal-run';
 export const CHAT_SKILL_COUNT = 1;
 /**
  * `mlx_web`, plus `mlx_browser` in the desktop app, `mlx_gmail` when the session has Gmail and `mlx_logins` when it has
@@ -556,6 +570,60 @@ export function webWorkRules(web: ChatWebEnv, gmailConnected = false): string {
   return lines.join('\n');
 }
 
+/** The full names a session of Personal may call: its own tools, and the web tools while it has `mlx_web`. */
+export function personalToolKeys(profile: 'personal' | 'personal-run', web: boolean): string[] {
+  const own = PERSONAL_TOOL_KEYS[profile === 'personal' ? 'thread' : 'run'];
+  return [...own, ...(web ? WEB_TOOL_KEYS : [])];
+}
+
+export interface PersonalSessionInput {
+  /** realpath of the workspace folder of Personal: empty. */
+  cwd: string;
+  modelId: string;
+  /** The whole system prompt. */
+  system: string;
+  personal: PersonalServerInput;
+  /** `mlx_web`, when the session may use the web. */
+  web: {
+    server: { command: string; script: string };
+    config: ChatWebEnv;
+    ledgerFile: string;
+    extraCaCerts?: string;
+  } | null;
+  /** A background run and its limit of model steps; null: the thread. */
+  run: { maxTurns: number } | null;
+}
+
+/** `maxTurns` is read from the profile only: the same key in `_meta` does nothing. */
+export function personalSessionParams(input: PersonalSessionInput): Record<string, unknown> {
+  const { run, web } = input;
+  return {
+    cwd: input.cwd,
+    mcpServers: [
+      personalMcpServer(input.personal),
+      ...(web === null ? [] : [webMcpServer(web.server, web.config, web.ledgerFile, web.extraCaCerts)]),
+    ],
+    _meta: {
+      modelId: input.modelId,
+      ...(run === null ? {} : { sessionKind: 'headless' }),
+      yoloMode: false,
+      autoMode: false,
+      askUserQuestion: false,
+      mcpConfig: personalMcpConfig(),
+      agentProfile: {
+        name: run === null ? PERSONAL_AGENT_NAME : PERSONAL_RUN_AGENT_NAME,
+        description: run === null ? 'Portato Personal' : 'Portato Personal, one background run',
+        promptMode: 'full',
+        promptBody: input.system,
+        tools: ['use_tool'],
+        disallowedTools: ['search_tool'],
+        discoverSkills: false,
+        ...(run === null ? {} : { maxTurns: run.maxTurns }),
+      },
+    },
+  };
+}
+
 export interface ChatSessionInput {
   /** realpath of the Chat workspace. */
   cwd: string;
@@ -822,6 +890,23 @@ export interface PromptMeta {
 
 /** The label of the model note's resource uri. */
 export const MODEL_NOTE_NAME = 'model-switch';
+/** The label of the now block's resource uri: the prompt of Personal calls the file by this name. */
+export const NOW_NOTE_NAME = 'now';
+
+/** A file of the user with the name of the now block gets another one: the model finds the block by its name. */
+function besideNowNote(name: string): string {
+  return name.trim().toLowerCase() === NOW_NOTE_NAME ? `${NOW_NOTE_NAME} (file)` : name;
+}
+
+/** What a prompt carries beside the message, its attachments and the model note. */
+export interface PromptExtras {
+  /** Chat and Work: the ui note of the view event that sent the message. */
+  uiNote?: string;
+  /** The thread of Personal: the now block, always the last block. */
+  nowNote?: string;
+  /** A run of Personal: the turn ends with a value of this schema (`_meta.structuredOutput` of the reply). */
+  outputSchema?: Record<string, unknown>;
+}
 
 function resource(name: string, text: string): Record<string, unknown> {
   return { type: 'resource', resource: { uri: attachmentUri(name), mimeType: 'text/plain', text } };
@@ -831,9 +916,9 @@ function resource(name: string, text: string): Record<string, unknown> {
  * One text block, then one `resource` block per text file, one `resource` note per folder and per file sent by its
  * path, one per PDF, one `image` block per picture, then one `image` block per page of the PDFs the message carries,
  * PDF by PDF: each PDF note names its pages' places among the image blocks, or the id the PDF tool reads its pages by.
- * Last, the ui note of a view event, then the model note, if any. A path note carries the path in its text, never in
- * its uri, and adds no image block. No block carries `_meta` (a `bash_command` there would run a shell) and no image
- * carries `uri` (a file:// uri is read as a disk path). `meta` goes on the request only.
+ * Last, the ui note of a view event, then the model note or the now block, if any. A path note carries the path in its
+ * text, never in its uri, and adds no image block. No block carries `_meta` (a `bash_command` there would run a shell)
+ * and no image carries `uri` (a file:// uri is read as a disk path). `meta` goes on the request only.
  */
 export function promptParams(
   sessionId: string,
@@ -841,17 +926,18 @@ export function promptParams(
   attachments: readonly AttachmentInput[] = [],
   meta?: PromptMeta,
   modelNote?: string,
-  uiNote?: string,
+  extras: PromptExtras = {},
 ): Record<string, unknown> {
   const prompt: Array<Record<string, unknown>> = [{ type: 'text', text }];
-  for (const item of attachments) if (item.kind === 'file') prompt.push(resource(item.name, item.text));
+  const nameOf = extras.nowNote === undefined ? (name: string) => name : besideNowNote;
+  for (const item of attachments) if (item.kind === 'file') prompt.push(resource(nameOf(item.name), item.text));
   for (const item of attachments) {
     const note = pathNote(item);
-    if (note !== null && 'path' in item) prompt.push(resource(folderName(item.path), note));
+    if (note !== null && 'path' in item) prompt.push(resource(nameOf(folderName(item.path)), note));
   }
   const notes = pdfNotes(attachments, sessionId);
   let note = 0;
-  for (const item of attachments) if (item.kind === 'pdf') prompt.push(resource(item.name, notes[note++]!));
+  for (const item of attachments) if (item.kind === 'pdf') prompt.push(resource(nameOf(item.name), notes[note++]!));
   for (const item of attachments) {
     if (item.kind === 'image') prompt.push({ type: 'image', data: item.data, mimeType: item.mediaType });
   }
@@ -859,7 +945,11 @@ export function promptParams(
     if (item.kind !== 'pdf' || isToolPdf(item)) continue;
     for (const page of item.images) prompt.push({ type: 'image', data: page, mimeType: 'image/jpeg' });
   }
-  if (uiNote !== undefined) prompt.push(resource(UI_NOTE_NAME, uiNote));
+  if (extras.uiNote !== undefined) prompt.push(resource(UI_NOTE_NAME, extras.uiNote));
   if (modelNote !== undefined) prompt.push(resource(MODEL_NOTE_NAME, modelNote));
+  if (extras.nowNote !== undefined) prompt.push(resource(NOW_NOTE_NAME, extras.nowNote));
+  if (extras.outputSchema !== undefined) {
+    return { sessionId, prompt, _meta: { outputSchema: extras.outputSchema } };
+  }
   return meta === undefined ? { sessionId, prompt } : { sessionId, prompt, _meta: { mode: meta.mode } };
 }

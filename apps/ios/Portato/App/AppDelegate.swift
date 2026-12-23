@@ -1,12 +1,17 @@
 import PortatoKit
 import SwiftUI
-import UserNotifications
 
 /// What only a delegate hears: the token for pushes, and a push that starts the app without a window.
 final class AppDelegate: NSObject, UIApplicationDelegate {
   let notifications = Notifications()
+  private var made: Portato?
   /// Made with the first window. A start without one opens no connection.
-  private(set) lazy var portato = makePortato()
+  var portato: Portato {
+    if let made { return made }
+    let portato = makePortato()
+    made = portato
+    return portato
+  }
 
   private func makePortato() -> Portato {
     #if DEBUG
@@ -23,8 +28,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     _ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
   ) -> Bool {
     // Set later, it would miss the tap that starts the app.
-    UNUserNotificationCenter.current().delegate = notifications
+    notifications.begin()
+    notifications.portato = { [weak self] in self?.made }
     UploadFile.removeOldCopies()
+    PersonalExport.remove()
     return true
   }
 

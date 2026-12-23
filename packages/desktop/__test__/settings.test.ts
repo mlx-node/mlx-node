@@ -62,7 +62,8 @@ describe('normalizeSettings', () => {
       showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 900, height: 700, x: 12, y: 34 },
-      notifications: { needs: false, finished: false, sound: 'all' },
+      notifications: { needs: false, finished: false, tells: 'fixed', sound: 'all' },
+      personalOn: true,
     });
     expect(settings).toEqual({
       autoStartInference: false,
@@ -70,7 +71,8 @@ describe('normalizeSettings', () => {
       showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 900, height: 700, x: 12, y: 34 },
-      notifications: { needs: false, finished: false, sound: 'all' },
+      notifications: { needs: false, finished: false, tells: 'fixed', sound: 'all' },
+      personalOn: true,
     });
     expect(repaired).toEqual([]);
   });
@@ -113,18 +115,25 @@ describe('normalizeSettings', () => {
   });
 
   it('repairs the notification settings per key and keeps the rest', () => {
-    expect(DEFAULT_SETTINGS.notifications).toEqual({ needs: true, finished: true, sound: 'needs' });
+    expect(DEFAULT_SETTINGS.notifications).toEqual({
+      needs: true,
+      finished: true,
+      tells: 'words',
+      sound: 'needs',
+    });
     expect(normalizeSettings({})).toMatchObject({
       settings: { notifications: DEFAULT_SETTINGS.notifications },
       repaired: [],
     });
     expect(normalizeSettings({ notifications: { needs: false } })).toMatchObject({
-      settings: { notifications: { needs: false, finished: true, sound: 'needs' } },
+      settings: { notifications: { needs: false, finished: true, tells: 'words', sound: 'needs' } },
       repaired: [],
     });
-    expect(normalizeSettings({ notifications: { needs: 'no', finished: false, sound: 'loud' } })).toMatchObject({
-      settings: { notifications: { needs: true, finished: false, sound: 'needs' } },
-      repaired: ['notifications.sound', 'notifications.needs'],
+    expect(
+      normalizeSettings({ notifications: { needs: 'no', finished: false, tells: true, sound: 'loud' } }),
+    ).toMatchObject({
+      settings: { notifications: { needs: true, finished: false, tells: 'words', sound: 'needs' } },
+      repaired: ['notifications.tells', 'notifications.sound', 'notifications.needs'],
     });
     for (const value of [null, 'all', 1]) {
       const result = normalizeSettings({ notifications: value });
@@ -254,7 +263,8 @@ describe('saveSettings', () => {
       showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 1000, height: 620, x: 40, y: 60 },
-      notifications: { needs: true, finished: false, sound: 'off' },
+      notifications: { needs: true, finished: false, tells: 'off', sound: 'off' },
+      personalOn: true,
     };
     await saveSettings(file, settings);
     expect((await loadSettings(file)).settings).toEqual(settings);

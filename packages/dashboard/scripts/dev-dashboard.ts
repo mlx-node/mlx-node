@@ -21,6 +21,9 @@
  * `fresh` a first start (nothing). Unset: the fixture home's file as it is, and no file reads as a first start.
  * `MLX_DEV_IMAGES=gallery|empty|setup|edit-missing|engine-off|busy|fail|unsupported|off`: the Images page, played in
  * memory with fake runs and downloads (`dev/fake-images.ts`).
+ * `MLX_DEV_PERSONAL=full|first-run|off|paused|empty|engine-off|no-model|locked|unreadable|newer|slow|fail|broken|none`:
+ * the start of Personal, played in memory; `/personal?personal=<name>` picks it for one tab (`dev/fake-personal.ts`
+ * has the words that make its answers do something).
  * `MLX_DEV_APP_VERSION=<X.Y.Z>`: the running app version (default this package's).
  * `MLX_DEV_APP_UPDATE=ready:<X.Y.Z>|downloading:<percent>:<X.Y.Z>|available:<X.Y.Z>|current|checking|error|disabled`:
  * the app update MAIN would post (unset: none, as outside the app). `available` is the Linux notify-only form. A ready or

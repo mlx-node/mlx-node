@@ -1,0 +1,65 @@
+.columns {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  /* The last row can stand over the Undo of a note. */
+  padding-bottom: 64px;
+  gap: var(--space-4);
+}
+
+/* Each part of a card brings its own inset; a line parts them. */
+.side > * + *,
+.list > * + * {
+  border-top: 1px solid var(--border);
+}
+
+/* It opens from nothing: its own height and the Undo under it. */
+.left {
+  scroll-margin-bottom: 140px;
+}
+
+.failed {
+  padding: var(--space-3);
+}
+
+.learnedLoading {
+  display: grid;
+  padding: var(--space-4);
+  gap: var(--space-3);
+}
+
+.tools {
+  position: sticky;
+  z-index: 2;
+  top: var(--chat-bar-height);
+  background: var(--surface);
+}
+
+/* The rows of the last search stay readable until the new ones are there; only a slow answer shows. */
+.rows {
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.rows[data-busy] {
+  opacity: 0.55;
+  transition: opacity var(--duration-considered) var(--ease-standard) var(--duration-standard);
+}
+
+@container page (min-width: 60rem) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr) 20rem;
+    align-items: start;
+    gap: var(--space-5);
+  }
+
+  .side {
+    order: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rows,
+  .rows[data-busy] {
+    transition: none;
+  }
+}

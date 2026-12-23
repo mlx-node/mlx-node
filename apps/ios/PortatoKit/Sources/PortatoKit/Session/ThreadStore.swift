@@ -14,6 +14,9 @@ public final class ThreadStore: Identifiable {
   public private(set) var isQuiet = false
   /// The views of the answers, from a host that builds them.
   public let ui = UiStore()
+  /// False: the host sends no views, and a `ui` fence stays code. A button of a view speaks as the person, and in
+  /// Personal only the person's own words may set or change something.
+  public let hasViews: Bool
   /// By conversation or child session id.
   private var growth: [String: Growth] = [:]
 
@@ -51,10 +54,17 @@ public final class ThreadStore: Identifiable {
   var isInUse: Bool { followers > 0 || endingEdits > 0 || !openEdits.isEmpty }
   private var base: String { "/api/chat/conversations/\(id)" }
 
-  init(id: String, channel: any HostChannel) {
+  init(id: String, channel: any HostChannel, hasViews: Bool = true) {
     self.id = id
     self.channel = channel
+    self.hasViews = hasViews
     ui.post = { [weak self] (input: UiInput) async throws(RemoteError) in try await self?.uiInput(input) }
+  }
+
+  /// The rows of a conversation that nobody follows, as its file has them now. They show until ``follow()`` has the
+  /// live state.
+  func show(_ stored: ThreadState) {
+    if followers == 0 { state = stored }
   }
 
   /// Follows the conversation until the calling task ends.
@@ -62,7 +72,7 @@ public final class ThreadStore: Identifiable {
     followers += 1
     defer { followers -= 1 }
     while !Task.isCancelled, state.gone == nil {
-      for await event in await channel.stream(.conversation(id)) {
+      for await event in await channel.stream(.conversation(id, views: hasViews)) {
         guard let next = await Self.reduce(newest, event) else { break }
         newest = next
         if event.type.string == "agent-entries" || event.type.string == "ops" && event.ops.array.isEmpty {

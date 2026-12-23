@@ -140,6 +140,7 @@ import { loginAnswerPath } from '../lib/login-tools';
 import { parseModelDisplay } from '../lib/model-display';
 import { scratchShown } from '../lib/paths';
 import { folderName, modeRank, settingsToast, tempFor } from '../lib/permission-text';
+import { typingElsewhere } from '../lib/personal/typing';
 import { pickFolder } from '../lib/pick-folder';
 import { useRemoteSnapshot } from '../lib/remote';
 import { runStripOf } from '../lib/run-strip';
@@ -149,6 +150,7 @@ import { useStickToBottom } from '../lib/stick-to-bottom';
 import { toast } from '../lib/toast';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
 import { createUiEcho, pressRoute, type UiEcho } from '../lib/ui-echo';
+import { viewsSince } from '../lib/ui-store';
 import { useJson } from '../lib/use-api';
 import { oneLine } from '../lib/web-tools';
 import { type AppCommand, useCommands } from '../shell/commands';
@@ -185,6 +187,7 @@ import {
   type RenameTarget,
 } from './chat/conversation-actions';
 import {
+  allFailedInScope,
   attachDrafts,
   bindNewDraftFolderInScope,
   chooseFolder,
@@ -225,6 +228,7 @@ import {
   sameFolderPick,
   setOpenWorkPlaceInScope,
   type SettledPlace,
+  settleFailedInScope,
   settleNewPlace,
   storedMode,
   storedThinking,
@@ -331,17 +335,23 @@ function restorable(place: string, reading: ReadonlyMap<string, number>): boolea
 }
 
 /**
- * The user acted on what a failed send's strip asked (a folder, a model, an update): the strip goes. A message the
- * composer holds needs no record; one it does not keeps a Retry strip.
+ * The user acted on what a failed send's strip asked (a folder, a model, an update): the strip goes, also from the
+ * other messages that asked the same. A message the composer holds needs no record; one it does not keeps a Retry strip.
  */
 function settleFailed(place: string): void {
-  const record = readFailed(place);
-  if (record === null || record.strip === null || record.strip.action?.kind === 'retry') return;
+  const asked = readFailed(place)?.strip;
+  if (asked === undefined || asked === null || asked.action?.kind === 'retry') return;
   const [text, label] = CHAT.sendErrors.other;
-  writeFailed(
-    place,
-    record.restored ? null : { ...record, strip: { tone: 'danger', text, action: { label, kind: 'retry' } } },
-  );
+  const scope = getDraftHostScope();
+  for (const record of allFailedInScope(scope, place)) {
+    if (record.strip?.action?.kind !== asked.action?.kind) continue;
+    settleFailedInScope(
+      scope,
+      place,
+      record,
+      record.restored ? null : { ...record, strip: { tone: 'danger', text, action: { label, kind: 'retry' } } },
+    );
+  }
 }
 
 /** The host's stages of the PDF tool: the pages of a PDF, one call each, in order. */
@@ -396,6 +406,16 @@ function writeRailPref(pref: RailPref): RailPref {
 let newVisits = 0;
 const glyph = (icon: typeof Copy): ReactNode => createElement(icon, { size: 16, strokeWidth: 1.75 });
 
+/**
+ * What stands at the end of the thread: the last entry, the views of the last answer, which can come after it, and a
+ * card that asks. Null while nothing is loaded.
+ */
+function newestOf(conv: ConversationState | null): readonly unknown[] | null {
+  if (conv === null) return null;
+  const asked = conv.entries.findLastIndex(({ kind }) => kind === 'user');
+  return [conv.entries.at(-1), viewsSince(conv.ui, asked), conv.interactions.at(-1)?.id];
+}
+
 /** The sentence a refused view call shows on its view. */
 function uiRefusal(error: unknown): string {
   const reason = error instanceof DashboardApiError ? error.reason : undefined;
@@ -447,7 +467,7 @@ export default function Chat(): ReactElement {
   const hostSnapshot = useChatHost();
   const host = hostSnapshot.state;
   const present = useIsPresent();
-  const view = useConversation(conversationId, !present);
+  const view = useConversation(conversationId, { paused: !present });
   const conv = view.state;
   const gone = conversationId !== null ? view.gone : null;
   // The entries less the text of answers and thoughts ({@link entryShape}): it keeps its object while an answer
@@ -815,7 +835,7 @@ export default function Chat(): ReactElement {
   const seesImages = modelRow?.images === true;
   const windowTokens = modelRow?.contextTokens ?? null;
   const family = modelRow?.family ?? null;
-  const pdfTool = host?.pdfTool[mode] ?? false;
+  const pdfTool = host?.pdfTool[mode === 'work' ? 'work' : 'chat'] ?? false;
   const bases = useMemo(
     () => (host === null ? [] : modelBases(host, resident, mode, modelValue, picked, { level: levelPicked, busy })),
     [host, resident, mode, modelValue, picked, levelPicked, busy],
@@ -1262,7 +1282,7 @@ export default function Chat(): ReactElement {
 
   const root = useScrollRoot();
   const cover = useCover();
-  const stick = useStickToBottom(root, threadKey);
+  const stick = useStickToBottom(root, threadKey, { newest: conversationId === null ? [] : newestOf(conv) });
   const threadJump = useRef<((at: number) => void) | null>(null);
 
   const [exportOpen, setExportOpen] = useState(false);
@@ -1400,12 +1420,10 @@ export default function Chat(): ReactElement {
     // Retry takes the failed message; another send leaves it until this one goes through, unless the composer has it.
     const prior = readFailedInScope(startedScope, origin);
     if (prior !== null && (prior.restored || (prior.text === text && prior.files === files))) {
-      writeFailedInScope(startedScope, origin, null, forgetEpoch);
+      settleFailedInScope(startedScope, origin, prior);
     }
     const sent = (): void => {
-      if (prior !== null && readFailedInScope(startedScope, origin) === prior) {
-        writeFailedInScope(startedScope, origin, null, forgetEpoch);
-      }
+      if (prior !== null) settleFailedInScope(startedScope, origin, prior);
     };
     const sentPick =
       fromNew && mode === 'work' && (newPick.kind === 'folder' || newPick.kind === 'none') ? newPick : null;
@@ -1642,7 +1660,7 @@ export default function Chat(): ReactElement {
     const forgetEpoch = placeForgetEpochInScope(startedScope, origin);
     const prior = readFailedInScope(startedScope, origin);
     if (prior !== null && (prior.restored || (prior.text === text && prior.files === files))) {
-      writeFailedInScope(startedScope, origin, null, forgetEpoch);
+      settleFailedInScope(startedScope, origin, prior);
     }
     if (readDraft(origin) === text) setDraft('');
     const stored = readAttachments(origin);
@@ -2211,6 +2229,7 @@ export default function Chat(): ReactElement {
 
   const onDraftChange = (text: string): void => {
     setDraft(text);
+    if (text !== '') typingElsewhere();
     if (
       onNewWork &&
       text !== '' &&
@@ -2221,7 +2240,7 @@ export default function Chat(): ReactElement {
       bindNewDraftFolderInScope(hostScope, newPick);
     }
     if (stripError !== null) setStripError(null);
-    if (failed?.restored === true) writeFailed(place, null);
+    if (failed?.restored === true) settleFailedInScope(getDraftHostScope(), place, failed);
     if (attachNote !== null) setAttachNote(null);
     if (turnStrip !== null && conv !== null) setDismissedEnd(conv.lastEnd);
   };
@@ -4198,7 +4217,7 @@ export default function Chat(): ReactElement {
           ) : null
         }
         dock={
-          <div className="grid gap-2">
+          <div ref={stick.dockRef} className="grid gap-2">
             {conv !== null ? (
               <ConversationNotices
                 notices={conv.notices.filter(

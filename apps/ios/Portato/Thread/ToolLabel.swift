@@ -52,7 +52,7 @@ struct ToolLabel: Equatable {
   var wholeTitle = "Input"
 
   init(_ tool: ToolCall, folder: String?) {
-    let call = Self.unwrap(tool)
+    let call = tool.inner
     self = Self.known(call.name, call.input, tool, folder) ?? Self.other(tool, call.name)
   }
 
@@ -64,16 +64,6 @@ struct ToolLabel: Equatable {
 
   func verb(_ tool: ToolCall) -> String? {
     words.map { tool.isRunning ? $0.running : tool.isFailed ? $0.failed : $0.done }
-  }
-
-  /// An MCP call comes by its own name, or inside `use_tool`.
-  static func unwrap(_ tool: ToolCall) -> (name: String, input: JSON) {
-    let input = tool.input.flatMap { try? JSON(text: $0) } ?? .null
-    if let inner = input.tool_name.string, tool.name == "use_tool" || inner == tool.name {
-      let fields = input.tool_input
-      return (inner, fields.string.flatMap { try? JSON(text: $0) } ?? fields)
-    }
-    return (tool.name, input)
   }
 
   private static func known(_ name: String, _ input: JSON, _ tool: ToolCall, _ folder: String?) -> ToolLabel? {
@@ -132,7 +122,41 @@ struct ToolLabel: Equatable {
       var label = other(tool, name)
       label.icon = .symbol(ToolCall.monitorSymbol)
       return label
-    default: return name.hasPrefix("mlx_browser__browser_") ? browser(name, input, tool) : nil
+    default:
+      if let call = PersonalCall(tool) { return personal(call) }
+      return name.hasPrefix("mlx_browser__browser_") ? browser(name, input, tool) : nil
+    }
+  }
+
+  /// A call of Personal that runs, failed or only read something. One that made a record is a ``RecordRow``.
+  private static func personal(_ call: PersonalCall) -> ToolLabel {
+    let title = PlainText.wordsLine(String(call.title.prefix { !$0.isNewline }))
+    switch call.tool {
+    case .searchMemory:
+      let words = Words("Looking in memory", "Looked in memory", "Could not look in memory")
+      return title.isEmpty ? ToolLabel("magnifyingglass", words, "") : quoted("magnifyingglass", words, call.title, "Words")
+    case .saveNote: return ToolLabel("note.text", Words("Saving a note", "Saved a note", "No note was saved"), "")
+    case .forgetNote:
+      return ToolLabel("note.text", Words("Forgetting a note", "Forgot a note", "The note was not forgotten"), "")
+    case .remind:
+      return ToolLabel("bell", Words("Setting a reminder", "Set a reminder", "No reminder was set"), title)
+    case .startTask: return ToolLabel("bolt", Words("Starting a task", "Started a task", "No task was started"), title)
+    case .draftRoutine:
+      return ToolLabel("repeat", Words("Writing a routine", "Wrote a routine", "No routine was written"), title)
+    case .draftMonitor:
+      return ToolLabel("eye", Words("Writing a monitor", "Wrote a monitor", "No monitor was written"), title)
+    case .listJobs:
+      return ToolLabel(
+        "list.bullet", Words("Looking at your routines", "Looked at your routines", "Could not look at your routines"), "")
+    case .setJob:
+      return ToolLabel("switch.2", Words("Changing a routine", "Changed a routine", "The routine did not change"), "")
+    case .readActivity:
+      return ToolLabel(
+        "clock", Words("Looking at the activity", "Looked at the activity", "Could not look at the activity"), "")
+    case .openSkill:
+      return ToolLabel(
+        "book", Words("Reading how to do this", "Read how to do this", "Could not read how to do this"), "")
+    case .readJobData: return ToolLabel("doc.text", Words("Reading its data", "Read its data", "Could not read its data"), "")
     }
   }
 

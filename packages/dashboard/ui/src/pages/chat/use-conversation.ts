@@ -15,6 +15,8 @@ import {
 import type { ConversationEvent } from '../../lib/chat-types';
 
 const stores = new Map<string, ConversationStore>();
+/** The same, for a reader that draws no views: its stream never asks for them. */
+const plainStores = new Map<string, ConversationStore>();
 const arrivals = new Map<string, number>();
 const EMPTY: ConversationSnapshot = { state: null, gone: null };
 /** The state an `ops` event moves (its `ui` ops too). */
@@ -30,11 +32,12 @@ function transcriptOnly(prev: ConversationSnapshot, next: ConversationSnapshot):
   );
 }
 
-function storeFor(id: string): ConversationStore {
-  let store = stores.get(id);
+function storeFor(id: string, views = true): ConversationStore {
+  const known = views ? stores : plainStores;
+  let store = known.get(id);
   if (store === undefined) {
-    store = createConversationStore(id);
-    stores.set(id, store);
+    store = createConversationStore(id, { views });
+    known.set(id, store);
   }
   return store;
 }
@@ -61,6 +64,7 @@ export function listenConversation(id: string, listener: (event: ConversationEve
 /** Forget a conversation's store (it was deleted): a later open starts from a fresh `sync`. */
 export function forgetConversation(id: string): void {
   stores.delete(id);
+  plainStores.delete(id);
   arrivals.delete(id);
 }
 
@@ -81,15 +85,18 @@ export interface ConversationView extends ConversationSnapshot {
 /**
  * The open conversation (null on the New screen). While `paused` the page is not told of a change to the transcript
  * alone; any other event still re-renders it, since a leaving page acts on some (a hook-blocked prompt goes back to
- * the drafts). A render always reads the latest state.
+ * the drafts). A render always reads the latest state. `views` false: a page that draws none, so none are asked for.
  */
-export function useConversation(id: string | null, paused = false): ConversationView {
+export function useConversation(
+  id: string | null,
+  { paused = false, views = true }: { paused?: boolean; views?: boolean } = {},
+): ConversationView {
   const pending = useRef<(() => void) | null>(null);
   // `paused` is a dependency: the re-subscribe when it clears makes React re-check the state the page missed.
   const subscribe = useCallback(
     (listener: () => void): (() => void) => {
       if (id === null) return () => {};
-      const store = storeFor(id);
+      const store = storeFor(id, views);
       let last = store.getSnapshot();
       const stop = store.subscribe(() => {
         arrivals.set(id, Date.now());
@@ -112,9 +119,9 @@ export function useConversation(id: string | null, paused = false): Conversation
         queueMicrotask(stop);
       };
     },
-    [id, paused],
+    [id, paused, views],
   );
-  const getSnapshot = useCallback(() => (id === null ? EMPTY : storeFor(id).getSnapshot()), [id]);
+  const getSnapshot = useCallback(() => (id === null ? EMPTY : storeFor(id, views).getSnapshot()), [id, views]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   return { ...snapshot, asOfMs: id === null ? undefined : arrivals.get(id) };
 }

@@ -9,7 +9,7 @@ import { ApiError, type ApiErrorCode } from '../api/errors.js';
 import { AgentHostError, FAILURE_MESSAGES, InteractionError } from './agent/agent-host.js';
 import type { ChatFailureCode, WorkGitErrorCode } from './types.js';
 
-export type GuardedRoute = 'chat' | 'provider-key' | 'provider-validate' | 'provider-selection' | 'gmail';
+export type GuardedRoute = 'chat' | 'provider-key' | 'provider-validate' | 'provider-selection' | 'gmail' | 'personal';
 
 const ROUTE_FAILURES: Readonly<Record<GuardedRoute, string>> = {
   chat: 'The agent could not be reached.',
@@ -17,6 +17,7 @@ const ROUTE_FAILURES: Readonly<Record<GuardedRoute, string>> = {
   'provider-validate': 'The provider could not be reached.',
   'provider-selection': 'Skills could not be installed.',
   gmail: 'Gmail could not be reached.',
+  personal: 'Personal could not be reached.',
 };
 
 const CODE_OF_FAILURE: Readonly<Record<ChatFailureCode, ApiErrorCode>> = {
@@ -50,6 +51,11 @@ const CODE_OF_FAILURE: Readonly<Record<ChatFailureCode, ApiErrorCode>> = {
 /** The typed route failure of a code: its API code, its fixed sentence, and the code as `reason`. */
 export function chatRouteError(code: ChatFailureCode): ApiError {
   return new ApiError(CODE_OF_FAILURE[code], FAILURE_MESSAGES[code], code);
+}
+
+/** A session of Personal where only one of Chat, Work or the terminal has a place. */
+export function personalSessionError(): ApiError {
+  return ApiError.conflict('This is a session of Personal.', 'personal-session');
 }
 
 const WORK_GIT_ERRORS: Readonly<Record<WorkGitErrorCode, { code: ApiErrorCode; message: string }>> = {

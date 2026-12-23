@@ -5,6 +5,7 @@ import { getTransportUp, subscribeConnection } from '../lib/connection';
 import { useImageJobs } from '../lib/images/store';
 import type { ImageJob } from '../lib/images/types';
 import { useRuntimeLive } from '../lib/live';
+import { usePersonal } from '../lib/personal/state';
 import { type RemoteState, useRemoteState } from '../lib/remote';
 import type { DownloadsResponse, EngineStatus } from '../lib/types';
 import { useJson } from '../lib/use-api';
@@ -23,6 +24,8 @@ export interface ShellStatus {
   chat: { running: number; waiting: number } | null;
   /** The picture run that draws now; null when none does. Optional as `remote` is. */
   image?: ImageJob | null;
+  /** `isMissing`: the runtime has no Personal. Null before its first state. Optional as `remote` is. */
+  personal?: { isMissing: boolean; needs: number; unread: number } | null;
   /** Remote access state when available from the desktop app; optional so local fixtures stay minimal. */
   remote?: RemoteState | null;
 }
@@ -61,6 +64,9 @@ export function useShellStatus(): ShellStatus {
   const connected = useSyncExternalStore(subscribeConnection, getTransportUp, getTransportUp);
   const chat = chatActivity(useChatHost());
   const image = useImageJobs().find((job) => job.status !== 'waiting') ?? null;
+  const { state, isMissing } = usePersonal();
+  const personal =
+    state === null && !isMissing ? null : { isMissing, needs: state?.needs ?? 0, unread: state?.unread.length ?? 0 };
   const remote = useRemoteState().data;
-  return { engine: live?.status, primary, runningDownloads, connected, chat, image, remote };
+  return { engine: live?.status, primary, runningDownloads, connected, chat, image, personal, remote };
 }

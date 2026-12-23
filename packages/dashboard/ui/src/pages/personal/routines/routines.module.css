@@ -1,0 +1,22 @@
+.root {
+  /* The tab row lies over the top of the page. */
+  --routines-under: var(--chat-bar-height);
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+}
+
+/* The space under the status line comes and goes with it. */
+.status {
+  transition: margin-bottom var(--duration-considered) var(--ease-standard);
+}
+
+.status[data-shown] {
+  margin-bottom: var(--space-4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status {
+    transition: none;
+  }
+}

@@ -6,9 +6,13 @@ final class ThreadContext {
   let store: ThreadStore
   /// The child session of an agent whose own transcript this is; nil for the conversation.
   let agent: String?
+  /// Rewind and Fork work here.
+  var canBranch: Bool { agent == nil && personal == nil }
+  /// The page of Personal, for the rows of its tools.
+  let personal: PersonalActions?
   let markdown = MarkdownCache()
   let notice = Notice()
-  /// Nil in an agent's own transcript: its views stay code.
+  /// Nil in Personal and in an agent's own transcript: their views stay code.
   let ui: UiAct?
   var openTool: (Int) -> Void = { _ in }
   var openAgent: (String) -> Void = { _ in }
@@ -19,10 +23,11 @@ final class ThreadContext {
   /// Rows at or after this entry came while the conversation was on screen.
   private var firstNew: Int?
 
-  init(store: ThreadStore, agent: String? = nil) {
+  init(store: ThreadStore, agent: String? = nil, personal: PersonalActions? = nil) {
     self.store = store
     self.agent = agent
-    ui = agent == nil ? UiAct(store: store, notice: notice) : nil
+    self.personal = personal
+    ui = agent == nil && store.hasViews ? UiAct(store: store, notice: notice) : nil
   }
 
   /// The actions hold the page, and the page holds this context. A page that goes away must take them back, or both
@@ -126,6 +131,7 @@ struct TranscriptRowView: View, Equatable {
     case .quiet(let text): QuietRow(text: text)
     case .outcome(let outcome): OutcomeRow(outcome: context.withFiles(outcome)) { context.endTurn($0) }
     case .mail(let mail): MailCard(mail: mail, context: context)
+    case .record(let call): if let personal = context.personal { RecordRow(call: call, actions: personal) }
     }
   }
 }

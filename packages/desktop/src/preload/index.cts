@@ -52,8 +52,8 @@ function isRequestId(value: unknown): value is string {
 }
 
 /** Keep in sync with `isFolderPurpose` in `src/main/window-policy.ts`. */
-function isFolderPurpose(value: unknown): value is 'work' | 'model' | 'attach' | 'skill' {
-  return value === 'work' || value === 'model' || value === 'attach' || value === 'skill';
+function isFolderPurpose(value: unknown): value is 'work' | 'model' | 'attach' | 'skill' | 'watch' {
+  return value === 'work' || value === 'model' || value === 'attach' || value === 'skill' || value === 'watch';
 }
 
 /**
@@ -156,6 +156,17 @@ const CONTROL_PANEL_NOTIFICATIONS_CHANNEL = 'mlx:control-panel-notifications';
 const NOTIFICATIONS_GET_MESSAGE = 'mlx:notifications-get';
 const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
 const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
+
+/**
+ * The page's question how Portato goes on without its window, its switch for opening at login, and MAIN's answer to
+ * both. Keep in sync with the background constants in `src/main/window-policy.ts`.
+ */
+const CONTROL_PANEL_BACKGROUND_GET_CHANNEL = 'mlx:control-panel-background-get';
+const CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL = 'mlx:control-panel-open-at-login-set';
+const CONTROL_PANEL_BACKGROUND_CHANNEL = 'mlx:control-panel-background';
+const BACKGROUND_GET_MESSAGE = 'mlx:background-get';
+const OPEN_AT_LOGIN_SET_MESSAGE = 'mlx:open-at-login-set';
+const BACKGROUND_MESSAGE = 'mlx:background';
 
 /**
  * What a click on a system notification opens, and the page's two answers: it listens, and it took a target. Keep in
@@ -388,18 +399,38 @@ function isText(value: unknown, max: number): value is string {
 function readNotifications(value: unknown): Record<string, unknown> | null {
   if (typeof value !== 'object' || value === null) return null;
   const record = value as Record<string, unknown>;
-  if (!hasOnlyKeys(record, ['needs', 'finished', 'sound'])) return null;
-  const { needs, finished, sound } = record;
+  if (!hasOnlyKeys(record, ['needs', 'finished', 'tells', 'sound'])) return null;
+  const { needs, finished, tells, sound } = record;
   if (typeof needs !== 'boolean' || typeof finished !== 'boolean') return null;
-  return sound === 'needs' || sound === 'all' || sound === 'off' ? { needs, finished, sound } : null;
+  if (tells !== 'words' && tells !== 'fixed' && tells !== 'off') return null;
+  return sound === 'needs' || sound === 'all' || sound === 'off' ? { needs, finished, tells, sound } : null;
+}
+
+/** Keep in sync with `BackgroundState` in `src/main/window-policy.ts`. */
+function readBackground(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const { openAtLogin, closingQuits } = record;
+  if (!hasOnlyKeys(record, ['openAtLogin', 'closingQuits']) || typeof closingQuits !== 'boolean') return null;
+  if (openAtLogin === null) return { openAtLogin, closingQuits };
+  if (typeof openAtLogin !== 'object') return null;
+  const login = openAtLogin as Record<string, unknown>;
+  const { on, needsApproval } = login;
+  if (!hasOnlyKeys(login, ['on', 'needsApproval'])) return null;
+  if (typeof on !== 'boolean' || typeof needsApproval !== 'boolean') return null;
+  return { openAtLogin: { on, needsApproval }, closingQuits };
 }
 
 /** Keep in sync with `OpenTarget` in `src/main/window-policy.ts`. 200 is the longest subject of a notice. */
 function readOpenTarget(value: unknown): Record<string, unknown> | null {
   if (typeof value !== 'object' || value === null) return null;
   const record = value as Record<string, unknown>;
-  const { kind, id, mode } = record;
+  const { kind, id, mode, message } = record;
   if (kind === 'images' || kind === 'models') return hasOnlyKeys(record, ['kind']) ? { kind } : null;
+  if (kind === 'personal') {
+    if (hasOnlyKeys(record, ['kind'])) return { kind };
+    return hasOnlyKeys(record, ['kind', 'message']) && isText(message, 200) ? { kind, message } : null;
+  }
   if (kind !== 'conversation' || !hasOnlyKeys(record, ['kind', 'id', 'mode'])) return null;
   return isText(id, 200) && (mode === 'chat' || mode === 'work') ? { kind, id, mode } : null;
 }
@@ -614,6 +645,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     ok?: unknown;
     show?: unknown;
     settings?: unknown;
+    on?: unknown;
   };
   const type = message.type;
   if (type === CONTROL_PANEL_READY_CHANNEL) requestPort();
@@ -670,10 +702,18 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (type === NOTIFICATIONS_GET_MESSAGE && isRequestId(message.requestId)) {
     ipcRenderer.send(CONTROL_PANEL_NOTIFICATIONS_GET_CHANNEL, message.requestId);
   }
-  // A request id and the three checked settings cross; MAIN checks them again and answers with the resulting ones.
+  // A request id and the four checked settings cross; MAIN checks them again and answers with the resulting ones.
   if (type === NOTIFICATIONS_SET_MESSAGE && isRequestId(message.requestId)) {
     const settings = readNotifications(message.settings);
     if (settings !== null) ipcRenderer.send(CONTROL_PANEL_NOTIFICATIONS_SET_CHANNEL, message.requestId, settings);
+  }
+  // Only a request id crosses; MAIN answers with what holds without a window.
+  if (type === BACKGROUND_GET_MESSAGE && isRequestId(message.requestId)) {
+    ipcRenderer.send(CONTROL_PANEL_BACKGROUND_GET_CHANNEL, message.requestId);
+  }
+  // Only a request id and a boolean cross; the system may refuse, so MAIN answers with what holds then.
+  if (type === OPEN_AT_LOGIN_SET_MESSAGE && isRequestId(message.requestId) && typeof message.on === 'boolean') {
+    ipcRenderer.send(CONTROL_PANEL_OPEN_AT_LOGIN_SET_CHANNEL, message.requestId, message.on);
   }
   // Nothing crosses but the fact: the page listens for open targets, or it took the one MAIN sent.
   if (type === OPEN_TARGET_READY_MESSAGE) ipcRenderer.send(OPEN_TARGET_READY_CHANNEL);
@@ -757,6 +797,12 @@ ipcRenderer.on(CONTROL_PANEL_NOTIFICATIONS_CHANNEL, (_event: IpcRendererEvent, r
   const settings = readNotifications(value);
   if (!isRequestId(requestId) || settings === null) return;
   window.postMessage({ type: NOTIFICATIONS_MESSAGE, requestId, settings }, '*');
+});
+
+ipcRenderer.on(CONTROL_PANEL_BACKGROUND_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, value: unknown) => {
+  const background = readBackground(value);
+  if (!isRequestId(requestId) || background === null) return;
+  window.postMessage({ type: BACKGROUND_MESSAGE, requestId, background }, '*');
 });
 
 ipcRenderer.on(OPEN_TARGET_CHANNEL, (_event: IpcRendererEvent, value: unknown) => {

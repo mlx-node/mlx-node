@@ -237,7 +237,7 @@ export function liveOutcome(
       return {
         tone: 'danger',
         glyph: 'alert',
-        text: mode === 'work' ? o['refused-work'] : o['refused-chat'],
+        text: o[`refused-${mode}`],
         action: 'update-agent',
       };
   }
@@ -276,13 +276,15 @@ function twice(line: OutcomeLine | null): OutcomeLine | null {
   return line === null ? null : { ...line, text: CHAT.outcomes['output-limit-twice'] };
 }
 
-/** The outcome of a stored turn, from its `turn-end`. */
-export function storedOutcome(end: TurnEnd): OutcomeLine | null {
+/** The outcome of a stored turn, from its `turn-end`. `mode`: Chat and Work show no line for a model the agent stopped. */
+export function storedOutcome(end: TurnEnd, mode?: ChatMode): OutcomeLine | null {
   const o = CHAT.outcomes;
   if (end.lengthLimit === true) return { tone: 'warning', glyph: 'alert', text: o['output-limit'], action: 'continue' };
   const detail = end.error !== undefined && end.error !== '' ? end.error : undefined;
   let line: OutcomeLine | null;
-  if (end.stopReason === 'end_turn') line = null;
+  if (end.stopReason === 'end_turn' && end.agentStopped === true && mode === 'personal')
+    line = { tone: 'warning', glyph: 'alert', text: o['tool-loop'], action: 'send-again' };
+  else if (end.stopReason === 'end_turn') line = null;
   else if (end.stopReason === 'cancelled' && end.hookStopped === true) line = HOOK_STOPPED;
   else if (end.stopReason === 'cancelled')
     line = { tone: 'neutral', glyph: 'stop', text: o['stopped-stored'], action: 'send-again' };
@@ -329,7 +331,7 @@ export function turnOutcome(turn: ThreadTurn, state: TurnEndState): OutcomeLine 
     state.app === undefined ? null : appEndFor({ end: turn.end, startedAt: turnStartedAt(turn) }, state.app);
   if (appEnd !== null) return { tone: 'warning', glyph: 'alert', text: appEndText(appEnd), action: 'continue' };
   if (turn.end !== null) {
-    const line = storedOutcome(turn.end);
+    const line = storedOutcome(turn.end, state.mode);
     return isLengthEnd(turn.end) && continuedWithoutTool(turn) ? twice(line) : line;
   }
   if (state.reportUnfinished !== false && turn.entries.some(startsTurn))
@@ -379,11 +381,17 @@ export function turnStatsTitle(metric: TurnMetric | null, model: string | null):
   return parts.length === 0 ? undefined : parts.join(' · ');
 }
 
-/** The Markdown of a turn's answer: its assistant entries, joined by a blank line, without the source of its views. */
-export function answerMarkdown(entries: readonly TranscriptEntry[]): string {
+/**
+ * The Markdown of a turn's answer: its assistant entries, joined by a blank line, without the source of its views.
+ * `views` false: the thread draws none, so their source is code of the answer.
+ */
+export function answerMarkdown(
+  entries: readonly TranscriptEntry[],
+  { views = true }: { views?: boolean } = {},
+): string {
   return entries
     .filter((entry): entry is Extract<TranscriptEntry, { kind: 'assistant' }> => entry.kind === 'assistant')
-    .map((entry) => stripUiSource(entry.text).trim())
+    .map((entry) => (views ? stripUiSource(entry.text) : entry.text).trim())
     .filter((text) => text !== '')
     .join('\n\n');
 }

@@ -1,5 +1,5 @@
 // Served in place of the app's `shell/routes.tsx` (src/build/portato-swap.ts): the same exports, ids, paths, labels,
-// icons and sections, but no page. The real table imports all fourteen pages, so a mock of the sidebar would pull the
+// icons and sections, but no page. The real table imports every page, so a mock of the sidebar would pull the
 // whole app. scripts/check-portato-mock.mjs fails when the nav rows here and in the real table differ.
 import {
   Boxes,
@@ -13,6 +13,7 @@ import {
   MessagesSquare,
   ScanSearch,
   Settings as SettingsIcon,
+  Sparkles,
   TrendingUp,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
@@ -23,6 +24,10 @@ export interface AppRoute {
   id:
     | 'overview'
     | 'chat'
+    | 'personal'
+    | 'personal-routines'
+    | 'personal-memory'
+    | 'personal-activity'
     | 'images'
     | 'system-one'
     | 'sessions'
@@ -41,6 +46,7 @@ export interface AppRoute {
   section?: NavSection;
   parent?: AppRoute['id'];
   element: ComponentType;
+  frame?: string;
   end?: boolean;
 }
 
@@ -49,6 +55,39 @@ const none: ComponentType = () => null;
 export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'overview', path: '/', label: 'Overview', icon: LayoutDashboard, section: 'top', element: none, end: true },
   { id: 'chat', path: '/chat', label: 'Chat', icon: MessageCircle, section: 'top', element: none },
+  {
+    id: 'personal',
+    path: '/personal',
+    label: 'Personal',
+    icon: Sparkles,
+    section: 'top',
+    element: none,
+    frame: 'personal',
+  },
+  {
+    id: 'personal-routines',
+    path: '/personal/routines',
+    label: 'Routines',
+    parent: 'personal',
+    element: none,
+    frame: 'personal',
+  },
+  {
+    id: 'personal-memory',
+    path: '/personal/memory',
+    label: 'Memory',
+    parent: 'personal',
+    element: none,
+    frame: 'personal',
+  },
+  {
+    id: 'personal-activity',
+    path: '/personal/activity',
+    label: 'Activity',
+    parent: 'personal',
+    element: none,
+    frame: 'personal',
+  },
   { id: 'images', path: '/images', label: 'Images', icon: Image, section: 'top', element: none },
   { id: 'system-one', path: '/system-one', label: 'System One', icon: ScanSearch, section: 'top', element: none },
   { id: 'sessions', path: '/sessions', label: 'Sessions', icon: MessagesSquare, section: 'observe', element: none },
@@ -70,6 +109,11 @@ export const NAV_SECTIONS: ReadonlyArray<{ id: NavSection; label: string | null 
 ];
 
 export const NAV_ROUTES: readonly AppRoute[] = APP_ROUTES.filter((route) => route.icon !== undefined);
+
+/** The pictures show an app that has every page. */
+export function navRoutes(): readonly AppRoute[] {
+  return NAV_ROUTES;
+}
 
 function segments(path: string): string[] {
   return path.split('/').filter((part) => part.length > 0);

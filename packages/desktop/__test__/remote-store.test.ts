@@ -426,6 +426,7 @@ describe('RemoteStore push registrations', () => {
     key: randomBytes(32).toString('base64url'),
     needsPerson: true,
     finished: false,
+    tells: 'fixed',
   });
 
   async function pairPhone(store: RemoteStore, deviceHostId = PHONE_HOST_ID): Promise<string> {

@@ -70,7 +70,13 @@ import { BrowserTools, readBrowserConfig } from '../src/chat/browser/tools.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_BUNDLE, BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
-import type { BrowserInteraction, ChatMode, Interaction, PermissionInteraction, TurnState } from '../src/chat/types.js';
+import type {
+  BrowserInteraction,
+  ListedMode,
+  Interaction,
+  PermissionInteraction,
+  TurnState,
+} from '../src/chat/types.js';
 import type { RuntimeLive } from '../src/live.js';
 import {
   endpointModel,
@@ -230,7 +236,7 @@ interface Fake {
 }
 
 interface FakeOptions {
-  mode?: ChatMode;
+  mode?: ListedMode;
   browser?: BrowserSource;
   images?: boolean;
   gmail?: GmailSource;
@@ -2216,7 +2222,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
     key: string,
     sessionId: string,
     owner: string,
-    mode: ChatMode = 'chat',
+    mode: ListedMode = 'chat',
   ): Promise<void> {
     service.attach({
       session: (k) => {
@@ -3069,7 +3075,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
   /** A host over the real service of `main`, wired as the Control Panel wires it. */
   async function hostOn(
     main: ReturnType<typeof tabsMain>,
-    mode: ChatMode,
+    mode: ListedMode,
     gates: string,
     first: (project: string) => Json = () => call('browser_click', { ref: 'e1' }),
   ) {
@@ -4737,7 +4743,7 @@ describe('backend hardening: idle helpers, ledger F-a/F-b, rewind closeTab, hot 
 
   it('F-b: mail-read browser_open blocks unlisted URLs and Chat loopback with canonical reasons, asks for listed URLs (including hash) and Work loopback', () => {
     const listed = (u: string): boolean => u === 'https://listed.example/page';
-    const ctx = (mode: ChatMode): BrowserPermissionContext => ({
+    const ctx = (mode: ListedMode): BrowserPermissionContext => ({
       mode,
       permission: 'ask',
       mailAsk: true,

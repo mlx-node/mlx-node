@@ -29,7 +29,7 @@ struct UserRow: View {
           .contextMenu {
             Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = message.text }
             Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(message.text) }
-            if context.agent == nil, !message.isInterjection, !message.isNote {
+            if context.canBranch, !message.isInterjection, !message.isNote {
               Divider()
               Button("Rewind to here…", systemImage: "arrow.uturn.backward") { context.rewind(index) }
               Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
@@ -121,6 +121,7 @@ struct LoadedPicture: View {
     .sheet(isPresented: $isOpen) {
       if let image { PictureView(image: image) }
     }
+    .covers(isOpen)
   }
 
   private var isTile: Bool { if case .tile = box { true } else { false } }
@@ -209,11 +210,13 @@ struct AnswerMenu: View, Equatable {
   }
 
   var body: some View {
-    let plain = UiSource.strip(isLive ? context.words(index) ?? stored : stored)
+    let text = isLive ? context.words(index) ?? stored : stored
+    // Personal draws no views, so there a `ui` fence is code of the answer like any other.
+    let plain = context.store.hasViews ? UiSource.strip(text) : text
     Button("Copy", systemImage: "square.on.square") { UIPasteboard.general.string = plain }
     Button("Select text", systemImage: "character.cursor.ibeam") { context.selectText(plain) }
     ShareLink(item: plain)
-    if context.agent == nil {
+    if context.canBranch {
       Divider()
       Button("Fork with this answer", systemImage: "arrow.triangle.branch") { context.fork(index) }
     }

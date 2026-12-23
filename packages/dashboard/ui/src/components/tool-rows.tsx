@@ -45,6 +45,7 @@ import { gmailCallOf } from '../lib/gmail-tools';
 import { truncateMiddle } from '../lib/labels';
 import { type LoginLine, loginCallOf } from '../lib/login-tools';
 import { type AllowedMark, allowedWord, type DeniedMark, deniedWord } from '../lib/permission-text';
+import { personalCallOf } from '../lib/personal/tools';
 import { commandLanguage, outputLanguage } from '../lib/run-code';
 import type { TranscriptEntry } from '../lib/types';
 import { findLocalServers } from '../lib/web-address';
@@ -75,6 +76,7 @@ import { SourceList, type SourceItem } from './arc-x/source-list/source-list';
 import { ToolCall, ToolCallField, type ToolStatus } from './arc-x/tool-call/tool-call';
 import { AllowedCard } from './chat-permission-marks';
 import { ShowMeHowButton, showSwitchGuide, useShowMeHow } from './onepassword-switch-guide';
+import { personalMark } from './personal/personal-marks';
 
 export type ToolEntry = Extract<TranscriptEntry, { kind: 'tool' }>;
 
@@ -190,6 +192,8 @@ export function toolMark(entry: ToolEntry, options: ToolMarkOptions = {}): { key
   }
   const loginKind = options.login !== undefined ? options.login?.kind : loginCallOf(entry)?.call.kind;
   if (loginKind !== undefined) return { key: `login:${loginKind}`, icon: LOGIN_MARKS[loginKind] };
+  const personal = personalCallOf(entry);
+  if (personal !== null) return personalMark(personal);
   const gmail = gmailCallOf(entry);
   if (gmail !== null) {
     const kind = gmail.call.kind === 'search' ? 'search' : gmail.call.kind === 'read' ? 'read' : 'draft';

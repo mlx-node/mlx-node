@@ -7,7 +7,7 @@ import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { type CommandItem, CommandPalette } from '../components/arc/command-palette/command-palette';
 import { motionTokens } from '../components/arc/motion-tokens';
 import { getJson } from '../lib/api';
-import type { ConversationRow } from '../lib/chat-types';
+import { LISTED_MODES, type ConversationRow } from '../lib/chat-types';
 import { useHomeDir } from '../lib/home-dir';
 import type { ImageRecord, ImagesState } from '../lib/images/types';
 import type { ModelsResponse, SessionListResponse, SessionRow } from '../lib/types';
@@ -65,7 +65,7 @@ function useOpenTimeCommands(open: boolean, navigate: (to: string) => void): App
       },
     );
     Promise.all(
-      (['chat', 'work'] as const).map((mode) =>
+      LISTED_MODES.map((mode) =>
         getJson<{ conversations: ConversationRow[] }>(`/chat/conversations?mode=${mode}`).then(
           (body) => body.conversations.filter((row) => row.mode === mode),
           () => [] as ConversationRow[],

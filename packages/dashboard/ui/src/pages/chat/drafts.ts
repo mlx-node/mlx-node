@@ -8,7 +8,7 @@ import { ATTACH_MAX } from '../../../../src/chat/attachment-rule.js';
 import { isThinkingLevel } from '../../../../src/chat/thinking-levels.js';
 import { attachQueue, type DraftAttachment, type PdfDrawing } from '../../lib/chat-attachments';
 import { CHAT } from '../../lib/chat-strings';
-import type { ChatMode, ThinkingLevel } from '../../lib/chat-types';
+import { CHAT_MODES, LISTED_MODES, type ChatMode, type ListedMode, type ThinkingLevel } from '../../lib/chat-types';
 import type { StripNotice } from './blockers';
 
 /** The New screen of both modes shares one draft: it is one composer. */
@@ -59,7 +59,8 @@ interface HostDraftBucket {
   /** How often `forgetPlace` removed each place: a read that started before a delete must not bring its files back. */
   forgets: Map<string, number>;
   lastPlace: Record<ChatMode, string | null>;
-  failures: Map<string, FailedSend>;
+  /** Oldest first: a second failure does not take the place of the first. */
+  failures: Map<string, readonly FailedSend[]>;
   plans: Map<string, PlanArm>;
   /** Places whose "no plan mode" notice already turned the chip off; the notice goes at the next send. */
   planNoticed: Set<string>;
@@ -77,7 +78,7 @@ function createHostDraftBucket(): HostDraftBucket {
     attachments: new Map(),
     pending: new Map(),
     forgets: new Map(),
-    lastPlace: { chat: null, work: null },
+    lastPlace: { chat: null, work: null, personal: null },
     failures: new Map(),
     plans: new Map(),
     planNoticed: new Set(),
@@ -333,15 +334,25 @@ export function stopPending(place: string, id: string): boolean {
   return true;
 }
 
+/** Every failed message of the place, oldest first. */
+export function allFailedInScope(scope: string, place: string): readonly FailedSend[] {
+  return buckets.get(scope)?.failures.get(place) ?? [];
+}
+
+/** The failed message that the place shows: the one the composer holds, else the oldest that has a strip. */
 export function readFailedInScope(scope: string, place: string): FailedSend | null {
-  return buckets.get(scope)?.failures.get(place) ?? null;
+  const all = allFailedInScope(scope, place);
+  return all.find(({ restored }) => restored) ?? all.find(({ strip }) => strip !== null) ?? all[0] ?? null;
 }
 
 export function readFailed(place: string): FailedSend | null {
   return readFailedInScope(activeHostScope, place);
 }
 
-/** Writes a failed-send record into `scope`'s bucket; dropped if `forgetPlace` removed `place` in `scope` since `forgetEpoch`. */
+/**
+ * Keeps one more failed message in `scope`'s bucket; null forgets all of the place. Dropped if `forgetPlace` removed
+ * `place` in `scope` since `forgetEpoch`.
+ */
 export function writeFailedInScope(
   scope: string,
   place: string,
@@ -351,7 +362,7 @@ export function writeFailedInScope(
   if (forgetEpoch !== placeForgetEpochInScope(scope, place)) return;
   const b = bucketFor(scope);
   if (record === null) b.failures.delete(place);
-  else b.failures.set(place, record);
+  else b.failures.set(place, [...(b.failures.get(place) ?? []), record]);
   clearEmptyDraftWorkPlace(b, place);
   if (scope === activeHostScope) changed();
 }
@@ -359,11 +370,24 @@ export function writeFailedInScope(
 /** Dropped when `forgetPlace` removed the place or the active host switched after `epoch` was taken. */
 export function writeFailed(place: string, record: FailedSend | null, epoch: number = placeEpoch(place)): void {
   if (epoch !== placeEpoch(place)) return;
-  const b = bucket();
-  if (record === null) b.failures.delete(place);
-  else b.failures.set(place, record);
+  writeFailedInScope(activeHostScope, place, record);
+}
+
+/** One failed message goes, or `next` stands in its place; the others of the place stay. */
+export function settleFailedInScope(
+  scope: string,
+  place: string,
+  record: FailedSend,
+  next: FailedSend | null = null,
+): void {
+  const b = bucketFor(scope);
+  const all = b.failures.get(place);
+  if (all === undefined || !all.includes(record)) return;
+  const left = all.flatMap((item) => (item !== record ? [item] : next === null ? [] : [next]));
+  if (left.length === 0) b.failures.delete(place);
+  else b.failures.set(place, left);
   clearEmptyDraftWorkPlace(b, place);
-  changed();
+  if (scope === activeHostScope) changed();
 }
 
 export function readPlan(place: string): PlanArm | null {
@@ -400,8 +424,7 @@ export function rememberPlace(mode: ChatMode, id: string): void {
 /** A conversation that was deleted or is gone is nobody's place any more, scoped to `scope`'s host bucket. */
 export function forgetPlaceInScope(scope: string, id: string): void {
   const b = bucketFor(scope);
-  if (b.lastPlace.chat === id) b.lastPlace.chat = null;
-  if (b.lastPlace.work === id) b.lastPlace.work = null;
+  for (const mode of CHAT_MODES) if (b.lastPlace[mode] === id) b.lastPlace[mode] = null;
   const hadDraft = b.drafts.delete(id);
   b.attachments.delete(id);
   for (const item of b.pending.get(id) ?? NO_PENDING) item.stop.abort();
@@ -644,11 +667,12 @@ const THINKING_KEY = 'mlx-node:chat-thinking:v1';
 /** The last model picked per base, in both modes: `{ [base in lower case]: id }`. */
 const VARIANT_KEY = 'mlx-node:chat-variant:v1';
 
-export function isChatMode(value: string | null | undefined): value is ChatMode {
-  return value === 'chat' || value === 'work';
+/** The modes the Chat page switches between. */
+export function isChatMode(value: string | null | undefined): value is ListedMode {
+  return LISTED_MODES.some((mode) => mode === value);
 }
 
-export function storedMode(): ChatMode {
+export function storedMode(): ListedMode {
   try {
     const value = globalThis.localStorage?.getItem(MODE_KEY);
     return isChatMode(value) ? value : 'chat';

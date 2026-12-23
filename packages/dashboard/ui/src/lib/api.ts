@@ -166,6 +166,8 @@ export interface MutateOptions {
   timeoutMs?: number;
   /** Cancels this call via RPC cancellation when aborted. */
   signal?: AbortSignal;
+  /** The call changes nothing that a page shows: cached GET bodies and shared GETs stay. */
+  keepsCache?: boolean;
 }
 
 /**
@@ -209,9 +211,12 @@ export async function mutate<T>(
   body?: unknown,
   options: MutateOptions = {},
 ): Promise<T> {
+  const call = (): Promise<T> =>
+    callApi<T>(method, path, body, { timeoutMs: options.timeoutMs, signal: options.signal });
+  if (options.keepsCache === true) return call();
   endSharedGets();
   try {
-    return await callApi<T>(method, path, body, { timeoutMs: options.timeoutMs, signal: options.signal });
+    return await call();
   } finally {
     clearCache();
   }
@@ -253,11 +258,16 @@ export function subscribeChatHost(onEvent: (event: ChatHostEvent) => void): Subs
 }
 
 /**
- * Watch one conversation: a `sync` first, then numbered events, with the generated UI's trees (`ui: 1`). Same
- * lifetime rule as {@link subscribeChatHost}.
+ * Watch one conversation: a `sync` first, then numbered events, with the generated UI's trees (`ui: 1`) unless `views`
+ * is false. Same lifetime rule as {@link subscribeChatHost}.
  */
-export function subscribeConversation(id: string, onEvent: (event: ConversationEvent) => void): Subscription {
-  const unsubscribe = requireClient().watchChat({ scope: 'conversation', conversationId: id, ui: 1 }, (event) =>
+export function subscribeConversation(
+  id: string,
+  onEvent: (event: ConversationEvent) => void,
+  { views = true }: { views?: boolean } = {},
+): Subscription {
+  const scope = { scope: 'conversation', conversationId: id } as const;
+  const unsubscribe = requireClient().watchChat(views ? { ...scope, ui: 1 } : scope, (event) =>
     onEvent(event as ConversationEvent),
   );
   return { close: unsubscribe };

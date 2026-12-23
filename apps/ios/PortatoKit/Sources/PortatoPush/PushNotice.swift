@@ -6,11 +6,15 @@ public struct PushNotice: Sendable, Equatable {
   /// Also the category of the notification.
   public enum Role: String, Sendable, CaseIterable {
     case request, end
+    /// A message of Personal. It has the buttons Done and Later.
+    case tell
+    /// Several messages of Personal in one, after a night.
+    case tells
     /// The request no longer waits.
     case clear
   }
   public var host: String
-  /// A conversation's id, ``images``, or `download:` and a job.
+  /// A conversation's id, ``images``, ``personal``, `download:` and a job, or `tell:` and a message of Personal.
   public var subject: String
   public var id: String
   public var kind: String?
@@ -21,6 +25,23 @@ public struct PushNotice: Sendable, Equatable {
   /// The subject of the Images page.
   public static let images = "images"
   public var isDownload: Bool { subject.hasPrefix("download:") }
+  /// The subject of the thread of Personal.
+  public static let personal = "personal"
+  private static let tellPrefix = "tell:"
+  /// Several messages of one night have this in the place of an id.
+  private static let held = "held"
+  /// It belongs to Personal: a message, or the end of an answer in its thread.
+  public var isPersonal: Bool { subject == Self.personal || subject.hasPrefix(Self.tellPrefix) }
+  /// The message of Personal that it tells. Its id goes into the path of a route, so it has only letters, digits, `_`
+  /// and `-`.
+  public var messageId: String? {
+    guard role == .tell else { return nil }
+    let id = subject.dropFirst(Self.tellPrefix.count)
+    let isId = id.unicodeScalars.allSatisfy { scalar in
+      scalar == "_" || scalar == "-" || scalar.isASCII && (Character(scalar).isLetter || Character(scalar).isNumber)
+    }
+    return isId && (1...64).contains(id.count) ? String(id) : nil
+  }
 
   public init(host: String, subject: String, id: String, kind: String? = nil, mode: String? = nil, role: Role) {
     self.host = host
@@ -33,8 +54,14 @@ public struct PushNotice: Sendable, Equatable {
 
   private init(_ words: PushWords, host: String) {
     self.init(
-      host: host, subject: words.subject, id: words.id, kind: words.kind, mode: words.mode,
-      role: words.op == .clear ? .clear : words.needsPerson == true ? .request : .end)
+      host: host, subject: words.subject, id: words.id, kind: words.kind, mode: words.mode, role: Self.role(words))
+  }
+
+  /// A message of Personal can need the person too, but it is no request of a conversation.
+  private static func role(_ words: PushWords) -> Role {
+    if words.op == .clear { return .clear }
+    if words.subject.hasPrefix(tellPrefix) { return words.subject == tellPrefix + held ? .tells : .tell }
+    return words.needsPerson == true ? .request : .end
   }
 
   /// From a payload as it came, or from a notification that the extension filled.

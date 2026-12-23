@@ -40,6 +40,7 @@ export type BlockActionKind =
   | 'open-providers'
   | 'copy-details'
   | 'retry'
+  | 'discard'
   | 'pick-model'
   | 'choose-folder'
   | 'go-to-ask'
@@ -256,10 +257,7 @@ export function sendFailure(
     case 'load-slow':
       return strip([CHAT.history.loadSlow, CHAT.history.tryAgain], 'retry');
     case 'profile-mismatch':
-      return strip(
-        mode === 'work' ? e['profile-mismatch-work'] : e['profile-mismatch-chat'],
-        canInstall ? 'install' : null,
-      );
+      return strip(e[`profile-mismatch-${mode}`], canInstall ? 'install' : null);
     case 'model-unavailable':
       return strip(e['model-unavailable'], 'pick-model');
     case 'model-load-failed':
@@ -297,6 +295,8 @@ export function sendFailure(
       );
     case 'attachment-refused':
       return strip(e['attachment-refused'], null);
+    case 'notes-stay':
+      return strip(e['notes-stay'], null, 'warning');
     case 'pictures-full':
       return strip(e['pictures-full'], null);
     case 'queue-full':

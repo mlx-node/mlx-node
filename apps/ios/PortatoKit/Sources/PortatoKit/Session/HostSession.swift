@@ -65,6 +65,7 @@ public final class HostSession: Identifiable {
   nonisolated static let keySaveBound = Duration.seconds(20)
   public let images: ImagesStore
   public let uploads: Uploads
+  public let personal: PersonalStore
 
   private var lists: [ChatMode: [Conversation]] = [:]
   /// The last opened one is at the end.
@@ -81,11 +82,13 @@ public final class HostSession: Identifiable {
 
   public init(
     host: SavedHost, channel: any HostChannel, vault: HostVault? = nil, images: ImagesStore = ImagesStore(),
-    uploads: Uploads = Uploads(), isDemo: Bool = false, clock: any Clock<Duration> = ContinuousClock()
+    uploads: Uploads = Uploads(), personal: PersonalStore = PersonalStore(), isDemo: Bool = false,
+    clock: any Clock<Duration> = ContinuousClock()
   ) {
     id = host.id
     self.images = images
     self.uploads = uploads
+    self.personal = personal
     self.isDemo = isDemo
     paired = host
     self.vault = vault
@@ -93,6 +96,7 @@ public final class HostSession: Identifiable {
     self.clock = clock
     images.connect(channel)
     uploads.connect(channel, computer: host.name)
+    personal.connect(channel, host: host.id)
   }
 
   /// Whether this session was opened with the pairing of `host`. A new pairing has a new token.
@@ -113,6 +117,7 @@ public final class HostSession: Identifiable {
           guard state.isOnline, !wasOnline else { continue }
           for thread in self.threads { Task { await thread.releaseEdits() } }
           self.images.refresh()
+          self.personal.linked()
           await self.refreshLists()
         }
       })
@@ -171,6 +176,7 @@ public final class HostSession: Identifiable {
       if next != state { state = next }
       stateAt = .now
       if let engine, engine != next.inference { images.refresh() }
+    case "personal": personal.take(event.state)
     case "conversations-changed": await refreshLists()
     default: break
     }
@@ -189,7 +195,7 @@ public final class HostSession: Identifiable {
   public func waitingCount(_ mode: ChatMode) -> Int { state?.waitingCount(mode) ?? 0 }
 
   public func refreshLists() async {
-    for mode in ChatMode.allCases {
+    for mode in ChatMode.listed {
       do {
         let body = try await channel.call("GET", "/api/chat/conversations?mode=\(mode.rawValue)", nil)
         lists[mode] = body.conversations.array.compactMap(Conversation.init)
@@ -266,7 +272,7 @@ public final class HostSession: Identifiable {
   public func delete(_ id: String) async throws(RemoteError) {
     _ = try await channel.call("DELETE", "/api/chat/conversations/\(id)", nil)
     threads.removeAll { $0.id == id }
-    for mode in ChatMode.allCases { lists[mode]?.removeAll { $0.id == id } }
+    for mode in ChatMode.listed { lists[mode]?.removeAll { $0.id == id } }
   }
 
   /// The folders inside `path` on the host; nil for the home folder.
@@ -359,8 +365,13 @@ public final class HostSession: Identifiable {
 
   /// Turns Gmail on or off in one mode, for every account.
   public func setGmail(_ isOn: Bool, in mode: ChatMode) async throws(RemoteError) {
-    _ = try await channel.call(
-      "PUT", "/api/gmail/switches", [mode == .chat ? "useInChat" : "useInWork": .bool(isOn)])
+    let field: String
+    switch mode {
+    case .chat: field = "useInChat"
+    case .work: field = "useInWork"
+    case .personal: return
+    }
+    _ = try await channel.call("PUT", "/api/gmail/switches", .object([field: .bool(isOn)]))
   }
 
   // MARK: Engine

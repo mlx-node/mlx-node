@@ -12,6 +12,7 @@ import {
   base64Bytes,
   diskPicturesRef,
   isModelNoteText,
+  isNowNoteText,
   isUiNoteText,
   nameOfUri,
   readFileNote,
@@ -3037,21 +3038,21 @@ export function promptPictureBlocks(
   return found;
 }
 
-function noteText(block: unknown): string | null {
+function resourceText(block: unknown): string | null {
   if (!isRecord(block) || block.type !== 'resource' || !isRecord(block.resource)) return null;
   return str(block.resource.text);
 }
 
 /** A resource block that holds the app's model note: the model reads it, the user never sees it. */
 function isModelNoteBlock(block: unknown): boolean {
-  const text = noteText(block);
+  const text = resourceText(block);
   return text !== null && isModelNoteText(text);
 }
 
-/** A resource block that holds one of the app's hidden notes (a model note or a ui note). */
+/** A resource block that holds one of the app's hidden notes: a model note, a ui note or the now block of Personal. */
 function isHiddenNoteBlock(block: unknown): boolean {
-  const text = noteText(block);
-  return text !== null && (isModelNoteText(text) || isUiNoteText(text));
+  const text = resourceText(block);
+  return text !== null && (isModelNoteText(text) || isUiNoteText(text) || isNowNoteText(text));
 }
 
 /**

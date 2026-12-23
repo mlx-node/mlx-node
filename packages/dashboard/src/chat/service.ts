@@ -47,8 +47,11 @@ import {
 import { ApiError } from '../api/errors.js';
 import type { LiveEvent, RuntimeLive, RuntimeLiveModel } from '../live.js';
 import type { ConversationFacts, NoticeTracker, RunFacts, WatchOrigin, WorkEnd } from '../notices/tracker.js';
+import { PERSONAL_SUBJECT } from '../notices/types.js';
 import { requestWords } from '../notices/words.js';
 import type { LoginsSource } from '../onepassword/agent-logins.js';
+import type { PersonalAgentSource, RunHost, ThreadEvents, ThreadHost, ThreadPrompt } from '../personal/ports.js';
+import type { PersonalState } from '../personal/types.js';
 import type { ChatScope } from '../rpc/protocol.js';
 import type { SessionInfoFacts } from './acp/messages.js';
 import {
@@ -56,12 +59,14 @@ import {
   AgentHostError,
   chatFailure,
   type AgentHostListener,
+  type CreatedSession,
   type HostTimings,
   type LaunchResolution,
   type LoginAsk,
   type LoginAskAnswer,
   type McpClosed,
   type NoteDeny,
+  type NowNote,
   type RewindHostEnd,
   type RewindPreview,
   type RuleDeny,
@@ -79,11 +84,13 @@ import {
   readPdfCommand,
 } from './agent/pdf-tool.js';
 import type { PdfFacts } from './agent/permissions.js';
+import { PersonalRuns } from './agent/personal-run.js';
 import {
   ALLOW_ONCE_OPTION_ID,
   type ChatPromptSkills,
   GMAIL_SERVER_NAME,
   REJECT_ONCE_OPTION_ID,
+  skillBody,
 } from './agent/profiles.js';
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
@@ -99,6 +106,7 @@ import {
   diskPicturesRef,
   imageCount,
   isToolPdf,
+  looksLikeNowNote,
   pdfToolId,
   type PdfStartBy,
   sentViews,
@@ -145,6 +153,7 @@ import {
 } from './context-sources.js';
 import { Conversation, type ConversationSink, type HostView } from './conversation.js';
 import { PermissionDraft } from './draft-mode.js';
+import { withFileMarks } from './file-marks.js';
 import type { GmailService } from './gmail-account/service.js';
 import type { GmailState } from './gmail-account/types.js';
 import { parseGmailResultText } from './gmail/result-text.js';
@@ -152,7 +161,7 @@ import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.
 import { readLastModelSync, writeLastModel } from './last-model.js';
 import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
-import { removeChatPromptHistory, type ChatPaths } from './paths.js';
+import { personalAgentDirs, personalPaths, removeChatPromptHistory, type ChatPaths } from './paths.js';
 import { PdfStore, readPdfMeta, removePdf, removeSessionPdfs } from './pdf-store.js';
 import {
   changedSettings,
@@ -167,10 +176,10 @@ import {
 } from './permission-log.js';
 import type { ProvidersService } from './providers/service.js';
 import type { ProviderSource } from './providers/source.js';
-import { ConversationQueue, QUEUE_FULL_MESSAGE, type QueueRow } from './queue.js';
-import { needleList, redactDeep, redactText } from './redact.js';
+import { ConversationQueue, QUEUE_FULL_MESSAGE, type QueueRow, type ThreadExtras } from './queue.js';
+import { needleList, redactDeep, redactEntry, redactText } from './redact.js';
 import { answerEnd, planFiles, rewindCounts, targetOf } from './rewind-target.js';
-import { chatRouteError, folderNotMadeError, routeError, workGitError } from './route-errors.js';
+import { chatRouteError, folderNotMadeError, personalSessionError, routeError, workGitError } from './route-errors.js';
 import {
   type AgentActionInput,
   checkAttachments,
@@ -187,8 +196,11 @@ import {
 import { defaultSkillsDir, readChatHelp, readChatSkill } from './skills/manifest.js';
 import { stepLevel } from './thinking-levels.js';
 import { agentTitle, promptTitle, resolveTitle } from './titles.js';
+import { typedOf } from './typed-words.js';
 import {
+  CHAT_MODES,
   CONTINUE_PROMPT,
+  LISTED_MODES,
   type AgentModeState,
   type AgentWatchAnswer,
   type AppEnd,
@@ -205,6 +217,7 @@ import {
   type GoalAction,
   type Interaction,
   type InteractionAnswerResult,
+  type ListedMode,
   type LoginEnd,
   type ModelThinking,
   type NeverRulesResponse,
@@ -323,6 +336,9 @@ export function conversationContext(
   };
 }
 
+const NO_CONVERSATION = 'No such conversation.';
+/** The thread is one conversation to the user, so no session of it has a title of its own. */
+const PERSONAL_TITLE = 'Personal';
 const QUEUE_ROW_GONE = 'No such queued message.';
 const STEER_WORK_ONLY = 'Send now is for Work conversations only.';
 const GOAL_WORK_ONLY = 'A goal is for Work conversations only.';
@@ -370,11 +386,8 @@ type TurnBy = 'local' | 'peer' | 'follow';
 /** What a message typed with `whenBusy: 'now'` became: sent to the running answer, queued, or a new answer. */
 export type PromptReply = { turnId: string } | { queued: string; steer?: 'refused' | 'late' } | { steered: true };
 
-/** A view event's hidden note for a queued row, with the view entry of its fence. */
-interface QueuedUiNote {
-  note: string;
-  entry: number;
-}
+/** What a message has beside its words and files: a message to Personal, or the hidden note of a view that sent it. */
+type MessageExtras = Pick<QueueRow, 'thread' | 'uiNote' | 'uiEntry'>;
 
 /** A check that failed when the queue's next row was due: its fixed sentence and its reason code. */
 function blockedHold(error: unknown): QueueHold {
@@ -388,6 +401,17 @@ function blockedHold(error: unknown): QueueHold {
  */
 function rewindToken(conversation: Conversation, entry: number): string {
   return `${conversation.baseVersion}:${conversation.shownEntries().length}:${entry}`;
+}
+
+/** The text of the newest answer, without its thoughts and calls. */
+function answerText(entries: readonly TranscriptEntry[]): string {
+  const parts: string[] = [];
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (entry.kind === 'user') break;
+    if (entry.kind === 'assistant') parts.unshift(entry.text);
+  }
+  return parts.join('\n\n').trim();
 }
 
 /** What the host holds live for a conversation, for a page's `sync`. */
@@ -529,6 +553,10 @@ export interface ChatServiceOptions {
   logins?: LoginsSource;
   /** How the agent starts `mlx_logins`. Default: the web server's command and the logins server entry next to this file. */
   loginsServer?: { command: string; script: string };
+  /** How the agent starts `mlx_personal`. Default: the web server's command and the Personal server entry next to this file. */
+  personalServer?: { command: string; script: string };
+  /** A session's detail from the agent home of Personal (the database worker's reader). Default: read in this process. */
+  readPersonalSession?: (id: string) => Promise<SessionDetailResponse | null>;
   skillsDir?: string;
   /** Runs `mlx agent update`; without it the install action reports `failed`. */
   installAgent?: () => Promise<void>;
@@ -563,7 +591,10 @@ export interface ChatServiceOptions {
   now?: () => number;
   /** How earlier Control Panel lives ended (MAIN's ledger), carried in the host state. */
   appEnds?: Promise<readonly AppEnd[]>;
-  /** Called when a turn starts or ends. */
+  /**
+   * Called when a turn starts or ends, when one goes on after its open request closed, and when the app begins or ends
+   * building a view of an answer (the UI pass).
+   */
   onBusyChange?: () => void;
   /** Hears what the person should know of each conversation, and which ones are on a screen. */
   notices?: NoticeTracker;
@@ -651,6 +682,21 @@ export function loginsServerScript(): string {
   return fileURLToPath(new URL('./logins/server-ts-bootstrap.ts', import.meta.url));
 }
 
+/** The Personal server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function personalServerScript(): string {
+  const built = new URL('./personal/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./personal/server-ts-bootstrap.ts', import.meta.url));
+}
+
+/** What the rest of Personal gives the chat service ({@link ChatService.attachPersonal}). */
+export interface PersonalSide {
+  agent: PersonalAgentSource;
+  events: ThreadEvents;
+  /** For a host stream that starts; each change comes by {@link ChatService.personalChanged}. */
+  state(): PersonalState;
+}
+
 const GMAIL_UNAVAILABLE: GmailState = {
   status: 'unavailable',
   accounts: [],
@@ -679,9 +725,31 @@ export class ChatService {
   private readonly hosts: Record<ChatMode, AgentHost>;
   private readonly chatReader: AgentSessionsReader;
   private readonly workReader: AgentSessionsReader;
+  private readonly personalReader: AgentSessionsReader;
+  /** The rest of Personal; null until it is attached, and no session of Personal starts before that. */
+  private personal: PersonalSide | null = null;
+  /** The live session, as Personal said it last. */
+  private threadId: string | null = null;
+  /** The live conversation of Personal. */
+  readonly threadHost: ThreadHost;
+  /** The hidden background runs of Personal. */
+  readonly runHost: RunHost;
+  /** Sessions of the thread whose agent got a message of the user: the first one carries more. */
+  private readonly threadStarted = new Set<string>();
+  /** The messages of Personal on their way to the agent, by turn. */
+  private readonly threadPrompts = new Map<string, ThreadPrompt>();
+  /** The tokens each session of the thread held at its newest answer's end. */
+  private readonly threadUsed = new Map<string, number>();
+  /** The answer whose end no notice told yet: when it began, and how it ended once it did. */
+  private threadAnswer: { startedAt: number; end: WorkEnd | null } | null = null;
+  /** Models that Personal had loaded and no chat used since: a new chat does not start on one for that. */
+  private readonly personalModels = new Set<string>();
+  /** The model a new chat starts on, as the last host state said. */
+  private startModel: string | null = null;
   /** {@link workSessionDir}'s finds, by session id. */
   private readonly workDirs = new Map<string, string>();
-  private readonly folderRules: WorkFolderRules;
+  /** The folder rule of Work; what else looks into a folder for the user keeps to it too. */
+  readonly folderRules: WorkFolderRules;
   /** The temp roots Auto covers beside the Work folder. */
   private readonly tempRoots: readonly AllowedRoot[];
   private indexChain: Promise<void> = Promise.resolve();
@@ -708,6 +776,7 @@ export class ChatService {
   private readonly planAsked = new Map<string, { turnId: string; moves: number }>();
   private readonly hostSinks = new Set<(event: ChatHostEvent) => void>();
   private readonly chatSkillOk: boolean;
+  private readonly webSkill: string | null;
   private install: ChatHostState['agent']['install'] = 'idle';
   private inferenceToken: string | null = null;
   private stateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -854,6 +923,7 @@ export class ChatService {
       model: (id) => this.conversations.get(id)?.info.modelId ?? null,
       busy: (id) => this.uiPassWaits(id),
       needles: () => needleList(this.needles()),
+      onWork: () => this.busyChanged(),
       now: () => this.now(),
       log: uiLog,
     });
@@ -861,8 +931,7 @@ export class ChatService {
     this.providers = options.providers;
     options.providers.attach({
       changed: () => {
-        this.hosts.chat.markStale();
-        this.hosts.work.markStale();
+        for (const mode of CHAT_MODES) this.hosts[mode].markStale();
         this.scheduleState();
       },
       keysChanged: () => {
@@ -875,7 +944,7 @@ export class ChatService {
         }
       },
       applyPending: () =>
-        (['chat', 'work'] as const).some((mode) => {
+        CHAT_MODES.some((mode) => {
           const state = this.hosts[mode].modeState();
           return state.stale && (state.turnsInFlight > 0 || state.background > 0 || state.tasks > 0);
         }),
@@ -919,6 +988,7 @@ export class ChatService {
       chatSkills = undefined;
     }
     this.chatSkillOk = chatSkills !== undefined;
+    this.webSkill = chatSkills === undefined ? null : skillBody(chatSkills.web).trimEnd();
     this.chatReader = new AgentSessionsReader({
       agentHome: options.paths.chatAgent,
       origin: 'chat',
@@ -941,6 +1011,8 @@ export class ChatService {
     );
     this.tempRoots = options.tempRoots ?? resolveTempRoot('/tmp', home, appTemps);
     this.workReader = new AgentSessionsReader({ agentHome: workHome, browserShotsDir: options.paths.browserShots });
+    const ownPaths = personalPaths(options.paths);
+    this.personalReader = new AgentSessionsReader({ agentHome: ownPaths.chatAgent, origin: 'personal' });
     sweepTombstones(this.chatReader.sessionsRoot, options.paths.browserShots);
     sweepTombstones(this.workReader.sessionsRoot, options.paths.browserShots);
     let diskSessions: { dirs: Set<string>; complete: boolean } | null = null;
@@ -1038,6 +1110,44 @@ export class ChatService {
         readLocalLive,
         listener: this.listenerFor('work'),
       }),
+      personal: new AgentHost({
+        ...common,
+        paths: ownPaths,
+        mode: 'personal',
+        chatSkills,
+        personal: () => this.personal?.agent,
+        personalServer: options.personalServer ?? {
+          command: (options.webServer ?? { command: process.execPath }).command,
+          script: personalServerScript(),
+        },
+        webServer: options.webServer ?? { command: process.execPath, script: webServerScript() },
+        extraCaCerts: options.extraCaCerts,
+        username: options.username,
+        maxAnswerTokens: () => this.workSettings.maxAnswerTokens,
+        sessionDir: (id) => this.sessionDir('personal', id),
+        listener: this.personalListener(),
+      }),
+    };
+    const runs = new PersonalRuns(this.hosts.personal, () => this.needles());
+    this.runHost = {
+      run: (input) => {
+        this.personalUses(input.modelId);
+        return runs.run(input);
+      },
+    };
+    this.threadHost = {
+      create: (input) => this.threadCreate(input),
+      prompt: (id, input, modelId, peer) => this.threadPrompt(id, input, modelId, peer),
+      context: (id) => this.threadContext(id),
+      busy: (id) => this.threadBusy(id),
+      turn: (id) => this.hosts.personal.turnState(id),
+      addresses: (id) => this.hosts.personal.ledger(id)?.members() ?? [],
+      hasRead: (id) => this.hosts.personal.hasRead(id),
+      entries: (id) => this.threadEntries(id),
+      close: (id) => this.threadClose(id),
+      remove: (ids) => this.personalRemove(ids),
+      stop: () => this.hosts.personal.restart(),
+      wipe: () => this.personalWipe(),
     };
     options.notices?.follow({
       read: (id) => this.noticeFacts(id),
@@ -1099,21 +1209,40 @@ export class ChatService {
   }
 
   /**
-   * The conversations with a turn running, both modes, wake turns, workflow runs, helpers, commands and monitors
-   * included: quitting stops them. Synchronous: no worker, no fs.
+   * The conversations with a turn running, the thread of Personal, wake turns, workflow runs, helpers, commands and
+   * monitors included: quitting stops them. A background run of Personal is not one: it waits for the next start.
+   * Synchronous: no worker, no fs.
    */
   busyConversations(): string[] {
     const out = new Set<string>();
-    for (const mode of ['chat', 'work'] as const) {
+    for (const mode of CHAT_MODES) {
       for (const a of this.hosts[mode].active()) if (a.busy || a.background || a.tasks > 0) out.add(a.sessionId);
     }
     return [...out];
   }
 
+  /**
+   * The models that work for the user in Chat and Work now: an answer, or a view of one (the UI pass). One that waits
+   * for the user's answer needs no engine.
+   */
+  workingModels(): string[] {
+    const rows = LISTED_MODES.flatMap((mode) => this.hosts[mode].active());
+    const work = rows.filter((row) => (row.busy && !row.waiting) || row.background || row.op !== null);
+    const ids = work.map((row) => row.sessionId);
+    const { workingOn } = this.uiPasses;
+    if (workingOn !== null) ids.push(workingOn);
+    return ids.map((id) => this.conversations.get(id)?.info.modelId ?? '');
+  }
+
+  /** The model builds a view of an answer now (the UI pass). No list of turns shows it. */
+  buildsView(): boolean {
+    return this.uiPasses.workingOn !== null;
+  }
+
   /** {@link busyConversations} less the turns already stopping for another cause (a Stop, a cap): a close keeps it. */
   closingConversations(): string[] {
     const out = new Set<string>();
-    for (const mode of ['chat', 'work'] as const) {
+    for (const mode of CHAT_MODES) {
       for (const a of this.hosts[mode].active()) if ((a.busy && !a.stopping) || a.background) out.add(a.sessionId);
     }
     return [...out];
@@ -1322,6 +1451,22 @@ export class ChatService {
     this.early.set(id, kept);
   }
 
+  /** The new session, or `agent-slow` past the budget: `onSlow` then sees to the one that still comes. */
+  private async inCreateBudget(created: Promise<CreatedSession>, onSlow: () => void): Promise<CreatedSession> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const budget = new Promise<'slow'>((resolve) => {
+      timer = setTimeout(() => resolve('slow'), this.opts.createBudgetMs ?? CREATE_BUDGET_MS);
+    });
+    try {
+      const raced = await Promise.race([created, budget]);
+      if (raced !== 'slow') return raced;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    onSlow();
+    throw chatRouteError('agent-slow');
+  }
+
   /** `onSlow`: past the budget, the late session's end (its delete included) is handed there before `agent-slow`. */
   private async createIn(
     mode: ChatMode,
@@ -1338,26 +1483,14 @@ export class ChatService {
       ...(cwd === undefined ? {} : { cwd }),
       ...(peer ? { unlinkedOnly: true } : {}),
     });
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const budget = new Promise<'slow'>((resolve) => {
-      timer = setTimeout(() => resolve('slow'), this.opts.createBudgetMs ?? CREATE_BUDGET_MS);
-    });
-    let session;
-    try {
-      const raced = await Promise.race([created, budget]);
-      if (raced === 'slow') {
-        onSlow(
-          created.then(
-            (late) => host.deleteSession(late.sessionId, late.cwd).catch(() => {}),
-            () => {},
-          ),
-        );
-        throw chatRouteError('agent-slow');
-      }
-      session = raced;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+    const session = await this.inCreateBudget(created, () =>
+      onSlow(
+        created.then(
+          (late) => host.deleteSession(late.sessionId, late.cwd).catch(() => {}),
+          () => {},
+        ),
+      ),
+    );
     const at = this.now();
     if (mode === 'work') {
       try {
@@ -1582,7 +1715,7 @@ export class ChatService {
       const moved = live.defaultPermissionMode !== this.workSettings.defaultPermissionMode;
       this.workSettings = live;
       if (stale) this.hosts.work.markStale();
-      if (answerStale) for (const mode of ['chat', 'work'] as const) this.hosts[mode].markStaleSoon();
+      if (answerStale) for (const mode of CHAT_MODES) this.hosts[mode].markStaleSoon();
       if (moved) {
         this.draft.epoch += 1;
         this.scheduleState();
@@ -1826,34 +1959,34 @@ export class ChatService {
     const cwd = await this.sendChecks(conversation, attachments, whenBusy === undefined);
     const uiHeld = uiEvent === undefined ? null : await this.uiHold(conversation);
     // The sent mark goes once the message goes (a refused message marks nothing); a view's message never steers.
-    const uiNote = (): QueuedUiNote | undefined => {
-      if (uiHeld === null || uiEvent === undefined) return undefined;
+    const viewNote = (): MessageExtras => {
+      if (uiHeld === null || uiEvent === undefined) return {};
       const { ops, note } = uiHeld.feed.sent(uiEvent);
       conversation.uiOps(ops);
-      return note === null ? undefined : { note, entry: uiEvent.entry };
+      return note === null ? {} : { uiNote: note, uiEntry: uiEvent.entry };
     };
     try {
       // A typed message waits for a recap being written; without `whenBusy` it starts, and the agent drops the recap.
       if (whenBusy !== undefined && host.recapState(id) !== null) {
-        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, uiNote);
+        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, viewNote);
       }
       if (host.isBusy(id) || this.rewinding.has(id) || (whenBusy === 'queue' && host.goalRuns(id))) {
         if (whenBusy === undefined) throw chatRouteError('conversation-busy');
         if (whenBusy === 'queue' || attachments.length > 0 || isSlashText(text) || uiEvent !== undefined) {
-          return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, uiNote);
+          return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, viewNote);
         }
         const steered = await this.steerText(conversation, text, plan, unlinkedOnly);
         if (steered !== null) return steered;
       }
-      const note = uiNote();
+      const extras = viewNote();
       try {
         const by = unlinkedOnly ? 'peer' : 'local';
         return {
-          turnId: this.startTurn(conversation, text, cwd, attachments, plan, undefined, by, note?.note).turnId,
+          turnId: this.startTurn(conversation, text, cwd, attachments, plan, undefined, by, extras).turnId,
         };
       } catch (error) {
         if (whenBusy !== undefined && (host.isBusy(id) || this.rewinding.has(id))) {
-          return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, () => note);
+          return this.enqueue(conversation, text, attachments, plan, unlinkedOnly, () => extras);
         }
         throw error;
       }
@@ -1920,25 +2053,28 @@ export class ChatService {
   /**
    * What a message must pass before its turn starts, sent by the user or by the queue: its folders, pictures, the Work
    * folder or the Chat skill, the stored transcript, the picture room, a fresh read of the engine, last no branch
-   * switch in the Work folder. `busyFails`: a busy conversation is refused before the transcript is read. Returns the
-   * Work folder.
+   * switch in the Work folder. `busyFails`: a busy conversation is refused before the transcript is read. `model`: the
+   * message goes to this one, not to the conversation's. A message of Personal stays when its session has notes that
+   * may not go to the engine of now. Returns the Work folder.
    */
   private async sendChecks(
     conversation: Conversation,
     attachments: readonly AttachmentInput[],
     busyFails: boolean,
+    model: string | null = null,
   ): Promise<string | undefined> {
     const mode = conversation.info.mode;
     await assertSendPaths(mode, attachments, this.folderRules);
     const hasMedia = attachments.some((a) => a.kind === 'image' || a.kind === 'pdf');
-    let checkedModelId = conversation.info.modelId;
+    const modelNow = (): string => model ?? conversation.info.modelId;
+    let checkedModelId = modelNow();
     let family = await this.checkImages(mode, checkedModelId, attachments);
     let cwd: string | undefined;
     if (mode === 'work') {
       const problem = await this.folderState(conversation);
       if (problem !== null) throw cwdError(problem);
       cwd = conversation.info.cwd ?? undefined;
-    } else {
+    } else if (mode === 'chat') {
       await this.assertChatReady();
     }
     const host = this.hosts[mode];
@@ -1954,8 +2090,8 @@ export class ChatService {
     await this.endpoint();
     if (cwd !== undefined) this.assertNotSwitching(cwd);
     const recheckModel = async (): Promise<void> => {
-      while (hasMedia && conversation.info.modelId !== checkedModelId) {
-        checkedModelId = conversation.info.modelId;
+      while (hasMedia && modelNow() !== checkedModelId) {
+        checkedModelId = modelNow();
         family = await this.checkImages(mode, checkedModelId, attachments);
         checkPictureRoom(conversation, attachments, family, maxBase64);
       }
@@ -1963,6 +2099,8 @@ export class ChatService {
     await recheckModel();
     await this.placePdfs(conversation, attachments);
     await recheckModel();
+    const stays = mode === 'personal' ? this.personal?.agent.refuseSend(conversation.info.id) : null;
+    if (stays != null) throw ApiError.conflict(stays, 'notes-stay');
     this.keepUploads(attachments);
     return cwd;
   }
@@ -2148,7 +2286,7 @@ export class ChatService {
 
   /** The user's Stop: the queue is held, so nothing runs on by itself after it. */
   async cancel(id: string): Promise<{ cancelled: boolean }> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     const cancelled = this.hosts[conversation.info.mode].cancel(id);
     if (cancelled) this.holdQueue(conversation, { why: 'stopped' });
     return { cancelled };
@@ -2165,7 +2303,7 @@ export class ChatService {
    * the peer's, sends the peer's words into the answer (`AgentHost.steer`).
    */
   async queueSend(id: string, rowId: string, unlinkedOnly = false): Promise<{ steered: true }> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     if (conversation.info.mode !== 'work') throw ApiError.conflict(STEER_WORK_ONLY, 'steer-work-only');
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
@@ -2199,7 +2337,7 @@ export class ChatService {
    * ({@link peerFreed}) makes them all the peer's.
    */
   async queueEdit(id: string, rowId: string, input: QueuePatchInput, peer = false): Promise<Record<string, never>> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
     if (queue === undefined || row === undefined) throw ApiError.notFound(QUEUE_ROW_GONE);
@@ -2217,7 +2355,7 @@ export class ChatService {
 
   /** As for {@link queueEdit}: a paired peer's remove that lets the rows go makes them the peer's. */
   async queueRemove(id: string, rowId: string, peer = false): Promise<Record<string, never>> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
     const waited = queue?.waiting === true;
@@ -2229,7 +2367,7 @@ export class ChatService {
   }
 
   async queueClear(id: string): Promise<Record<string, never>> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     const queue = this.queues.get(id);
     if (queue === undefined || (queue.size === 0 && queue.held === null)) return {};
     const before = queue.stored();
@@ -2265,7 +2403,7 @@ export class ChatService {
    * (`unlinkedOnly`) makes every row queued now the peer's, however late each one goes.
    */
   async queueRelease(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     const queue = this.queues.get(id);
     if (queue === undefined) return {};
     const released = queue.release();
@@ -2824,9 +2962,30 @@ export class ChatService {
   /** The agent's session folder of the conversation; null when it is not found. */
   private sessionDir(mode: ChatMode, id: string): string | null {
     if (mode === 'work') return this.workSessionDir(id);
+    if (mode === 'personal') return this.personalSessionDir(id);
     const dir = this.chatDirs.get(id) ?? this.chatReader.scan().sessions.get(id)?.dir ?? null;
     if (dir !== null) this.chatDirs.set(id, dir);
     return dir;
+  }
+
+  private personalSessionDir(id: string): string | null {
+    return this.personalFolders(id).find((dir) => existsSync(join(dir, 'summary.json'))) ?? null;
+  }
+
+  /**
+   * The folders with the name `id` in the home of Personal, a half deleted one too. By the name alone: every session
+   * is in the one workspace folder, and there can be many.
+   */
+  private personalFolders(id: string): string[] {
+    if (!safeId(id)) return [];
+    const root = this.personalReader.sessionsRoot;
+    try {
+      return readdirSync(root)
+        .map((folder) => join(root, folder, id))
+        .filter((dir) => existsSync(dir));
+    } catch {
+      return [];
+    }
   }
 
   /** The parts the agent's session folder holds; null when the folder or its items are not found. */
@@ -2836,7 +2995,8 @@ export class ChatService {
   }
 
   private agentThreshold(mode: ChatMode, dir: string | null): Promise<number | null> {
-    const home = mode === 'work' ? this.workHome : this.opts.paths.chatAgent;
+    const homes = { chat: this.opts.paths.chatAgent, work: this.workHome, personal: this.personalReader.agentHome };
+    const home = homes[mode];
     // Chat's agent inherits none of the app's environment, and its own overlay carries no threshold.
     const env = mode === 'work' ? (this.opts.baseEnv ?? process.env) : {};
     return this.thresholds.read(home, env, dir).catch(() => null);
@@ -3068,7 +3228,7 @@ export class ChatService {
 
   /** The person's Fill once or Deny on a sign-in card, in the host of the conversation's mode. */
   async answerLogin(id: string, interactionId: string, choice: 'fill' | 'deny'): Promise<void> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     this.hosts[conversation.info.mode].answerLogin(id, interactionId, choice);
   }
 
@@ -3084,7 +3244,7 @@ export class ChatService {
     input: InteractionAnswerInput,
     peer = false,
   ): Promise<InteractionAnswerResult> {
-    const conversation = await this.known(id);
+    const conversation = await this.streamed(id);
     if (peer) this.hosts[conversation.info.mode].peerAnswers(id, interactionId);
     if ('web' in input) {
       const host = this.hosts[conversation.info.mode];
@@ -3108,7 +3268,7 @@ export class ChatService {
       host.answerBrowser(id, interactionId, input.browser);
       return {};
     }
-    if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
+    if (conversation.info.mode !== 'work') throw ApiError.notFound('No such request.');
     if ('never' in input) return this.answerNever(conversation, interactionId, input.never);
     if ('mcp' in input) {
       const fields = this.hosts.work.answerElicit(id, interactionId, input);
@@ -3837,18 +3997,19 @@ export class ChatService {
     return answer;
   }
 
-  /** Turns in flight and background engine work, over both modes. */
+  /** Turns in flight and background engine work, over every mode, a background run of Personal with them. */
   private liveWork(): number {
-    return (['chat', 'work'] as const).reduce((n, mode) => {
+    const own = this.hosts.personal.hasTurns() ? 1 : 0;
+    return LISTED_MODES.reduce((n, mode) => {
       const state = this.hosts[mode].modeState();
       return n + state.turnsInFlight + state.background;
-    }, 0);
+    }, own);
   }
 
   async agentAction(input: AgentActionInput): Promise<ChatHostState> {
     this.assertOpen();
     if (input.action === 'restart') {
-      const modes: ChatMode[] = input.mode === undefined ? ['chat', 'work'] : [input.mode];
+      const modes: readonly ChatMode[] = input.mode === undefined ? CHAT_MODES : [input.mode];
       for (const mode of modes) await this.hosts[mode].restart();
     } else if (this.install !== 'running') {
       const run = this.opts.installAgent;
@@ -3983,6 +4144,7 @@ export class ChatService {
         if (!live) return;
         started = true;
         sendState(state);
+        if (this.personal !== null) send({ type: 'personal', state: this.personal.state() });
       },
       () => {},
     );
@@ -4026,7 +4188,8 @@ export class ChatService {
       conversation.info = { ...conversation.info, hot: host.isHot(id) };
       pending.detach = conversation.attach(send, hostView(host, id), held === null ? {} : { ui: 1 });
       held?.release();
-      unwatched = this.opts.notices?.watched(id, origin) ?? unwatched;
+      const subject = conversation.info.mode === 'personal' ? PERSONAL_SUBJECT : id;
+      unwatched = this.opts.notices?.watched(subject, origin) ?? unwatched;
     };
     void attach();
     return () => {
@@ -4051,8 +4214,7 @@ export class ChatService {
 
   /** A live watcher event: while turns run, the endpoint is re-read; the host state follows the engine. */
   onRuntimeEvent(): void {
-    void this.hosts.chat.checkEndpoint();
-    void this.hosts.work.checkEndpoint();
+    for (const mode of CHAT_MODES) void this.hosts[mode].checkEndpoint();
     this.scheduleState();
   }
 
@@ -4063,9 +4225,12 @@ export class ChatService {
     this.scheduleState();
   }
 
-  /** Control Panel exit: open requests are answered, every turn is cancelled, then the stop ladder. */
-  async close(): Promise<void> {
-    if (this.closed) return;
+  /**
+   * Control Panel exit: open requests are answered, every turn is cancelled, then the stop ladder. The agent of Personal
+   * stops once `personalEnded`: its run ends first, and the other agents do not wait for that.
+   */
+  async close(personalEnded: Promise<void> = Promise.resolve()): Promise<void> {
+    if (this.closed) return personalEnded;
     this.closed = true;
     if (this.stateTimer !== null) clearTimeout(this.stateTimer);
     this.stateTimer = null;
@@ -4074,7 +4239,10 @@ export class ChatService {
     this.liveOff?.();
     this.liveOff = null;
     this.draft.clear();
-    await Promise.all([this.hosts.chat.close(), this.hosts.work.close()]);
+    await Promise.all([
+      ...LISTED_MODES.map((mode) => this.hosts[mode].close()),
+      personalEnded.then(() => this.hosts.personal.close()),
+    ]);
     for (const conversation of this.conversations.values()) conversation.flush();
     this.livePictures.clear();
     this.shotSizes.clear();
@@ -4095,6 +4263,329 @@ export class ChatService {
     await this.sentModelWrite;
     await this.composerStore.settled();
     await this.contextStore.settled();
+  }
+
+  // ── Personal ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** Once, when the rest of Personal is there. */
+  attachPersonal(side: PersonalSide): void {
+    this.personal = side;
+    this.personalChanged(side.state());
+  }
+
+  /** Another live session is read, so its queue and its size are known. */
+  personalChanged(state: PersonalState): void {
+    const { conversationId } = state;
+    if (conversationId !== null && conversationId !== this.threadId) void this.resolve(conversationId).catch(() => {});
+    this.threadId = conversationId;
+    this.emitHost({ type: 'personal', state });
+  }
+
+  /** The model a new chat starts on, as the last host state said; null before the first one. */
+  newChatModel(): string | null {
+    return this.startModel;
+  }
+
+  /**
+   * The web rules of Chat, as a session of Personal gets them; null while no provider is set up. The key of one can
+   * still wait in 1Password.
+   */
+  webRules(): string | null {
+    const { search, fetch } = this.providers.summary();
+    return search === null && fetch === null ? null : this.webSkill;
+  }
+
+  /** The keys and tokens that this process knows now: no text of the app shows one. */
+  knownSecrets(): string[] {
+    return needleList(this.needles());
+  }
+
+  private tellThread(tell: (events: ThreadEvents) => void): void {
+    try {
+      if (this.personal !== null) tell(this.personal.events);
+    } catch {
+      // What Personal makes of an event never changes a turn.
+    }
+  }
+
+  /** The thread's part of a change that any conversation can have: its turn, its queue. */
+  private threadMoved(conversation: Conversation): void {
+    if (conversation.info.mode !== 'personal') return;
+    this.tellThread((events) => events.moved(conversation.info.id));
+    this.threadNotice(conversation);
+  }
+
+  /** The notice of an answer of the thread, once nothing of the queue goes on after it. */
+  private threadNotice(conversation: Conversation): void {
+    const { id } = conversation.info;
+    const answer = this.threadAnswer;
+    if (answer?.end == null || this.hosts.personal.isBusy(id) || (this.queues.get(id)?.next() ?? null) !== null) return;
+    this.threadAnswer = null;
+    const { startedAt, end } = answer;
+    this.opts.notices?.personal.threadEnded({ end, startedAt, fromPeer: this.hosts.personal.peerLeads(id) });
+  }
+
+  /** Personal loads `modelId`: that alone does not make it the model of a new chat, unless a new chat had it before. */
+  private personalUses(modelId: string): void {
+    if (modelId !== this.sentModel && modelId !== this.startModel) this.personalModels.add(modelId);
+  }
+
+  private async threadCreate(input: Parameters<ThreadHost['create']>[0]): Promise<{ conversationId: string }> {
+    this.assertOpen();
+    if ((await this.endpoint()) === null) throw chatRouteError('inference-stopped');
+    const modelId = input.modelId ?? (await this.state()).defaultModelId;
+    if (modelId === null) throw chatRouteError('no-models');
+    this.personalUses(modelId);
+    const created = this.hosts.personal.createSession({
+      modelId,
+      addresses: input.addresses,
+      ...(input.peer === true ? { unlinkedOnly: true } : {}),
+    });
+    let session: CreatedSession;
+    try {
+      session = await this.inCreateBudget(created, () => {
+        void created.then((late) => this.removePersonal(late.sessionId)).catch(() => {});
+      });
+    } catch (error) {
+      if (error instanceof AgentHostError) throw chatRouteError(error.code);
+      throw error;
+    }
+    const id = session.sessionId;
+    const at = this.now();
+    const thinking = this.levelOn(input.thinking, session.modelId);
+    if (thinking !== undefined) this.composerStore.setThinking(id, thinking).catch(() => {});
+    const conversation = this.newConversation({
+      id,
+      mode: 'personal',
+      title: PERSONAL_TITLE,
+      cwd: null,
+      modelId: session.modelId,
+      createdAt: at,
+      updatedAt: at,
+      hot: true,
+      permissionMode: 'ask',
+      ...(thinking === undefined ? {} : { thinking }),
+    });
+    conversation.marksLoaded = true;
+    conversation.seed([], [], null);
+    this.conversations.set(id, conversation);
+    return { conversationId: id };
+  }
+
+  private async threadPrompt(
+    id: string,
+    input: ThreadPrompt,
+    modelId: string | null,
+    peer: boolean,
+  ): Promise<PromptReply> {
+    this.assertOpen();
+    const conversation = await this.resolve(id);
+    if (conversation?.info.mode !== 'personal') throw ApiError.notFound(NO_CONVERSATION);
+    const { text, about, attachments = [] } = input;
+    if (attachments.some((file) => file.kind === 'file' && looksLikeNowNote(file.text))) {
+      throw chatRouteError('attachment-refused');
+    }
+    const thread: ThreadExtras = { pasted: [...input.pasted], about, modelId };
+    await this.checkSlash(conversation, text);
+    await this.sendChecks(conversation, attachments, false, modelId);
+    const host = this.hosts.personal;
+    const queued = (): PromptReply =>
+      this.enqueue(conversation, text, attachments, undefined, peer, () => ({ thread }));
+    if (host.isBusy(id)) return queued();
+    try {
+      const by = peer ? 'peer' : 'local';
+      return {
+        turnId: this.startTurn(conversation, text, undefined, attachments, undefined, undefined, by, { thread }).turnId,
+      };
+    } catch (error) {
+      if (host.isBusy(id)) return queued();
+      throw error;
+    }
+  }
+
+  /** The hidden block of a message of the thread, in the tick the message goes to the agent. */
+  private nowNote(sessionId: string, prompt: ThreadPrompt): NowNote | null {
+    const first = !this.threadStarted.has(sessionId);
+    return this.personal?.agent.note({ sessionId, first, prompt }) ?? null;
+  }
+
+  private threadContext(id: string): { used: number; window: number } | null {
+    const used = this.threadUsed.get(id);
+    const conversation = this.conversations.get(id);
+    const window = conversation === undefined ? undefined : this.windows.get(conversation.info.modelId);
+    return used === undefined || window === undefined ? null : { used, window };
+  }
+
+  /** Kept beside the conversation, which drops its transcript while the agent rests and no page shows it. */
+  private rememberUse(conversation: Conversation): void {
+    const used = conversation.contextUsed();
+    if (conversation.info.mode === 'personal' && used !== null) this.threadUsed.set(conversation.info.id, used);
+  }
+
+  private threadBusy(id: string): boolean {
+    const host = this.hosts.personal;
+    return host.isBusy(id) || (this.queues.get(id)?.size ?? 0) > 0 || host.openInteractions(id).length > 0;
+  }
+
+  /** A session of the thread as its stream shows it, or any session of Personal from the disk. */
+  private async threadEntries(id: string): ReturnType<ThreadHost['entries']> {
+    const held = this.conversations.get(id);
+    if (held?.info.mode === 'personal' && held.hasBase()) {
+      return {
+        entries: [...held.shownEntries()],
+        turns: [...held.turnMetrics()],
+        transcriptError: held.transcriptError(),
+      };
+    }
+    if (this.personalSessionDir(id) === null) throw ApiError.notFound(NO_CONVERSATION);
+    const [detail, needles] = await Promise.all([this.readSession(id), this.redactionNeedles()]);
+    if (detail === null) throw ApiError.notFound(NO_CONVERSATION);
+    return {
+      entries: detail.transcript.map((entry) => redactEntry(entry, needles)),
+      turns: redactDeep(detail.turns, needles),
+      transcriptError: detail.transcriptError ?? null,
+    };
+  }
+
+  private async threadClose(id: string): Promise<void> {
+    if (this.threadBusy(id)) throw chatRouteError('conversation-busy');
+    await this.hosts.personal.closeSession(id);
+    const conversation = this.conversations.get(id);
+    if (conversation?.info.mode === 'personal') await this.goCold(conversation);
+  }
+
+  /** Each of `ids`, whatever became of the others; then the first failure. */
+  private async personalRemove(ids: readonly string[]): Promise<void> {
+    let failed: { error: unknown } | null = null;
+    for (const id of ids) {
+      try {
+        await this.removePersonal(id);
+      } catch (error) {
+        failed ??= { error };
+      }
+    }
+    await removeChatPromptHistory(personalPaths(this.opts.paths)).catch(() => {});
+    if (failed !== null) throw failed.error;
+  }
+
+  private async removePersonal(id: string): Promise<void> {
+    const host = this.hosts.personal;
+    if (host.isBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
+    this.deleting.add(id);
+    try {
+      await host.closeSession(id);
+      // The agent takes the session out of its search index too; a process is not started for that.
+      if (host.launchInfo() !== null && this.personalSessionDir(id) !== null) {
+        await host.deleteSession(id, '').catch(() => {});
+      }
+      for (const left of this.personalFolders(id)) await rm(left, { recursive: true, force: true });
+      await this.forgetPersonal(id);
+    } finally {
+      this.deleting.delete(id);
+    }
+  }
+
+  /** All the app keeps of a session of Personal beside the agent's files. */
+  private async forgetPersonal(id: string): Promise<void> {
+    await this.forgetQueue(id);
+    await this.contextStore.remove(id).catch(() => {});
+    await this.removeSizes(id);
+    this.conversations.get(id)?.gone('deleted');
+    this.conversations.delete(id);
+    this.livePictures.keep(id);
+    this.threadStarted.delete(id);
+    this.threadUsed.delete(id);
+  }
+
+  private async personalWipe(): Promise<void> {
+    await this.hosts.personal.clear(async () => {
+      const ids = scanSessionDirs(this.personalReader.sessionsRoot).dirs;
+      for (const { info } of this.conversations.values()) if (info.mode === 'personal') ids.add(info.id);
+      for (const id of ids) await this.forgetPersonal(id);
+      this.threadAnswer = null;
+      for (const dir of personalAgentDirs(this.opts.paths)) await rm(dir, { recursive: true, force: true });
+    });
+  }
+
+  /**
+   * What the agent of Personal says of the thread: no list and no start model hears of it. A background run is no
+   * conversation, so its id is not found here.
+   */
+  private personalListener(): AgentHostListener {
+    const conv = (id: string): Conversation | undefined => {
+      const c = this.conversations.get(id);
+      return c?.info.mode === 'personal' ? c : undefined;
+    };
+    return {
+      onState: () => {
+        const models = this.hosts.personal.models();
+        this.rememberWindows(models);
+        this.rememberLevels(models);
+        this.scheduleState();
+      },
+      onUpdate: (id, line) => conv(id)?.applyLine(line),
+      onModel: (id, modelId) => conv(id)?.setInfo({ modelId }),
+      onCompaction: (id, compaction, end) => conv(id)?.compactionChanged(compaction, end),
+      onNotice: (id, notice) => conv(id)?.notice(notice),
+      onNoticeCleared: (id, code) => conv(id)?.clearNotice(code),
+      onTurn: (id, turn) => {
+        this.updateLive();
+        const c = conv(id);
+        if (c === undefined || turn === null) return;
+        if (this.threadAnswer === null) this.opts.notices?.personal.threadWorks();
+        this.threadAnswer = { startedAt: this.threadAnswer?.startedAt ?? turn.startedAt, end: null };
+        if (turn.phase === 'running') this.threadSent(c, turn.turnId);
+        if (turn.phase === 'running' && !c.info.hot && this.hosts.personal.isHot(id)) c.setInfo({ hot: true });
+        c.turnChanged(turn);
+      },
+      onTurnEnd: (id, result) => {
+        const c = conv(id);
+        if (c !== undefined) this.threadTurnEnded(c, result);
+        this.updateLive();
+        this.scheduleState();
+        this.busyChanged();
+        if (c === undefined) return;
+        // After the host's own end steps of this turn: the next row's turn starts from a settled host.
+        queueMicrotask(() => {
+          if (this.threadAnswer !== null) this.threadAnswer.end = workEndOf(result);
+          this.answerEnded(c, result.outcome);
+          this.threadMoved(c);
+        });
+      },
+      onCold: (ids) => {
+        for (const id of ids) {
+          const c = conv(id);
+          if (c !== undefined) void this.goCold(c);
+        }
+      },
+    };
+  }
+
+  /** The prompt of the turn went to the agent. */
+  private threadSent(conversation: Conversation, turnId: string): void {
+    const prompt = this.threadPrompts.get(turnId);
+    if (prompt === undefined) return;
+    const { id } = conversation.info;
+    this.threadPrompts.delete(turnId);
+    this.threadStarted.add(id);
+    this.rowStarted(conversation, turnId, true);
+    this.tellThread((events) => events.sent({ conversationId: id, prompt, at: this.now() }));
+  }
+
+  private threadTurnEnded(conversation: Conversation, result: TurnResult): void {
+    const { id } = conversation.info;
+    const { outcome, turnId } = result;
+    this.threadPrompts.delete(turnId);
+    this.rowStarted(conversation, turnId, result.unsent !== true);
+    if (result.unsent === true) conversation.promptUnsent();
+    this.turnCounted(conversation, result);
+    this.rememberUse(conversation);
+    conversation.turnEnded(result);
+    conversation.info = { ...conversation.info, updatedAt: this.now(), hot: this.hosts.personal.isHot(id) };
+    this.livePictures.ended(id, turnId);
+    if (result.unsent === true || outcome === undefined) return;
+    const text = answerText(conversation.shownEntries());
+    this.tellThread((events) => events.answered({ conversationId: id, text, outcome, at: this.now() }));
   }
 
   // ── internals ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -4212,9 +4703,14 @@ export class ChatService {
     return this.genuiLoad;
   }
 
-  /** The conversation's UI feed, built on first need; null when the engine is off or the conversation is gone. */
+  /**
+   * The conversation's UI feed, built on first need; null when the engine is off or the conversation is gone. The
+   * thread of Personal never gets one, whoever asks: a view's button sends its text as words of the user, and there
+   * those allow a note or a job. So it has no tree, no pass and no ui-state file (docs/personal-agent.md).
+   */
   private uiReady(conversation: Conversation): Promise<ConversationUiFeed | null> {
-    const id = conversation.info.id;
+    const { id, mode } = conversation.info;
+    if (mode === 'personal') return Promise.resolve(null);
     const live = this.uiFeeds.get(id);
     if (live !== undefined && !live.closed) return Promise.resolve(live);
     let building = this.uiBuilding.get(id);
@@ -4375,6 +4871,7 @@ export class ChatService {
       ...(this.opts.gmail?.secretNeedles() ?? []),
       ...(this.opts.browser?.secretNeedles() ?? []),
       ...(this.opts.logins?.secretNeedles() ?? []),
+      ...(this.personal?.agent.secretNeedles() ?? []),
     ];
     if (this.inferenceToken !== null) needles.push(this.inferenceToken);
     return needles;
@@ -4390,10 +4887,23 @@ export class ChatService {
     });
   }
 
-  /** A conversation this service knows: in its table, or a session of the Chat home (or a Work session) on disk. */
+  /**
+   * A conversation of Chat or Work this service knows: in its table, or a session on disk. A session of Personal, a
+   * background run too, is 409 `personal-session`: only {@link streamed} takes the thread.
+   */
   private async known(id: string): Promise<Conversation> {
     const conversation = await this.resolve(id);
-    if (conversation === null) throw ApiError.notFound('No such conversation.');
+    if (conversation?.info.mode === 'personal' || (conversation === null && this.personalSessionDir(id) !== null)) {
+      throw personalSessionError();
+    }
+    if (conversation === null) throw ApiError.notFound(NO_CONVERSATION);
+    return conversation;
+  }
+
+  /** What the conversation stream shows can be stopped, answered and queued to: {@link known}, or the thread. */
+  private async streamed(id: string): Promise<Conversation> {
+    const conversation = await this.resolve(id);
+    if (conversation === null) throw ApiError.notFound(NO_CONVERSATION);
     return conversation;
   }
 
@@ -4408,15 +4918,33 @@ export class ChatService {
     return pending;
   }
 
+  /** A session's detail, from the agent home it is in. */
+  private async readSession(id: string): Promise<SessionDetailResponse | null> {
+    if (this.conversations.get(id)?.info.mode !== 'personal' && this.personalSessionDir(id) === null) {
+      return this.opts.readSession(id);
+    }
+    const detail = await (this.opts.readPersonalSession?.(id) ?? this.personalReader.detail(id));
+    if (detail === null) return null;
+    const transcript: TranscriptEntry[] = [];
+    for (const entry of detail.transcript) {
+      if (entry.kind !== 'user') transcript.push(entry);
+      // A note is what the app told the model about a refused call: the agent keeps it as words of the user.
+      else if (entry.note !== true) transcript.push({ ...entry, text: withFileMarks(entry.text) });
+    }
+    return { ...detail, transcript };
+  }
+
   private async readConversation(id: string): Promise<Conversation | null> {
     const [detail, , record] = await Promise.all([
-      this.opts.readSession(id),
+      this.readSession(id),
       this.loadNeedles(),
       this.contextStore.read(id),
     ]);
     if (detail === null) return null;
     const origin = detail.session.origin;
-    if (origin !== 'chat' && origin !== 'work') return null;
+    if (origin === 'agent') return null;
+    // A background run is no conversation: the run page reads it with `ThreadHost.entries`.
+    if (origin === 'personal' && detail.session.kind === 'headless') return null;
     const existing = this.conversations.get(id);
     if (existing !== undefined) return existing;
     const conversation = this.newConversation(infoOf(detail, origin, this.hosts[origin].isHot(id)));
@@ -4432,7 +4960,7 @@ export class ChatService {
   private async loadBase(conversation: Conversation): Promise<void> {
     const id = conversation.info.id;
     const [detail, , record] = await Promise.all([
-      this.opts.readSession(id),
+      this.readSession(id),
       this.loadNeedles(),
       this.contextStore.read(id),
     ]);
@@ -4441,7 +4969,8 @@ export class ChatService {
       conversation.seed([], [], null);
       return;
     }
-    conversation.info = { ...conversation.info, title: agentTitle(detail.session.title) || conversation.info.title };
+    const title = conversation.info.mode === 'personal' ? '' : agentTitle(detail.session.title);
+    conversation.info = { ...conversation.info, title: title || conversation.info.title };
     this.seedFromDisk(conversation, detail, record);
   }
 
@@ -4451,11 +4980,17 @@ export class ChatService {
    * the record holds. Else the last stored count, an estimate.
    */
   private seedFromDisk(conversation: Conversation, detail: SessionDetailResponse, record: ContextRecord | null): void {
-    const { modelId } = conversation.info;
+    const { id, mode, modelId } = conversation.info;
+    // An agent that crashed on the first message can have stored none of it.
+    if (mode === 'personal') {
+      if (detail.transcript.some((entry) => entry.kind === 'user')) this.threadStarted.add(id);
+      else this.threadStarted.delete(id);
+    }
     const ended = endCount(detail.endUsed ?? null, detail.transcript, detail.turns, modelId);
     const holds = record !== null && recordMatches(record, detail.transcript, detail.turns, modelId);
     const used = ended ?? (holds ? record.used : (detail.contextUsed ?? null));
     conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, used, ended !== null || holds);
+    this.rememberUse(conversation);
   }
 
   // ── the queue ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -4498,14 +5033,13 @@ export class ChatService {
     attachments: readonly AttachmentInput[],
     plan: boolean | undefined,
     unlinkedOnly: boolean,
-    uiNote: () => QueuedUiNote | undefined = () => undefined,
+    extras: () => MessageExtras = () => ({}),
   ): { queued: string } {
     const id = conversation.info.id;
     if (this.deleting.has(id)) throw chatRouteError('conversation-busy');
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
     const queue = this.queueOf(id);
     if (queue.full) throw new ApiError('E_CONFLICT', QUEUE_FULL_MESSAGE, 'queue-full');
-    const ui = uiNote();
     const row = queue.add({
       text,
       attachments: [...attachments],
@@ -4515,7 +5049,7 @@ export class ChatService {
         ? {}
         : { unheld: true as const }),
       ...(unlinkedOnly ? { unlinkedOnly: true as const } : {}),
-      ...(ui === undefined ? {} : { uiNote: ui.note, uiEntry: ui.entry }),
+      ...extras(),
     });
     if (row === null) throw new ApiError('E_CONFLICT', QUEUE_FULL_MESSAGE, 'queue-full');
     this.publishQueue(conversation, queue, true);
@@ -4605,6 +5139,7 @@ export class ChatService {
   private publishQueue(conversation: Conversation, queue: ConversationQueue, store: boolean): void {
     conversation.queueChanged(queue.view());
     this.opts.notices?.changed(conversation.info.id);
+    this.threadMoved(conversation);
     if (store) {
       const id = conversation.info.id;
       // The rows stay in memory when the write fails: only a restart would lose them.
@@ -4764,7 +5299,7 @@ export class ChatService {
     this.draining.set(id, checking);
     let cwd: string | undefined;
     try {
-      cwd = await this.sendChecks(conversation, row.attachments, false);
+      cwd = await this.sendChecks(conversation, row.attachments, false, row.thread?.modelId);
     } catch (error) {
       if (queue.next() === row) this.holdQueue(conversation, blockedHold(error));
       return;
@@ -4783,7 +5318,7 @@ export class ChatService {
         row.plan,
         undefined,
         row.unlinkedOnly === true ? 'peer' : 'follow',
-        row.uiNote,
+        row,
       );
     } catch (error) {
       if (!host.isBusy(id)) this.holdQueue(conversation, blockedHold(error));
@@ -4799,6 +5334,7 @@ export class ChatService {
     if (model === undefined) return;
     this.sendingModels.delete(turnId);
     if (sent) this.sentAt = this.now();
+    if (sent) this.personalModels.delete(model);
     if (sent && model !== this.sentModel) {
       this.sentModel = model;
       this.sentModelWrite = this.sentModelWrite
@@ -4823,32 +5359,39 @@ export class ChatService {
     plan?: boolean,
     sendable?: () => boolean,
     by: TurnBy = 'local',
-    uiNote?: string,
+    extras: MessageExtras = {},
   ): { turnId: string } {
-    const id = conversation.info.id;
-    const host = this.hosts[conversation.info.mode];
+    const { id, mode } = conversation.info;
+    const { thread, uiNote } = extras;
+    const host = this.hosts[mode];
+    const modelId = thread?.modelId ?? conversation.info.modelId;
+    const picked = conversation.info.thinking;
+    const thinking = thread === undefined ? picked : this.levelOn(picked, modelId);
     // Read in the tick the turn starts: a peer's say during the follow-up's own checks counts.
     const unlinkedOnly = by === 'peer' || (by === 'follow' && host.peerLeads(id));
     if (host.isBusy(id) || this.deleting.has(id) || this.rewinding.has(id)) throw chatRouteError('conversation-busy');
     // A delete that finished while the prompt read the disk: the agent would load the deleted session back.
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
     const entries = conversation.diskEntries();
+    const prompt: ThreadPrompt | null =
+      thread === undefined ? null : { text, pasted: thread.pasted, attachments: [...attachments], about: thread.about };
     let started;
     try {
       started = host.startTurn(
         id,
         text,
         {
-          modelId: conversation.info.modelId,
+          modelId,
           ...(cwd === undefined ? {} : { cwd }),
           ...(entries === undefined ? {} : { entries }),
-          ...(conversation.info.thinking === undefined ? {} : { thinking: conversation.info.thinking }),
+          ...(thinking === undefined ? {} : { thinking }),
           ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
         },
         attachments,
         {
           plan: plan === true,
           ...(sendable === undefined ? {} : { sendable }),
+          ...(prompt === null ? {} : { nowNote: () => this.nowNote(id, prompt), typed: typedOf(prompt) }),
           ...(uiNote === undefined ? {} : { uiNote }),
         },
       );
@@ -4856,7 +5399,15 @@ export class ChatService {
       if (error instanceof AgentHostError) throw chatRouteError(error.code);
       throw error;
     }
-    this.sendingModels.set(started.turnId, conversation.info.modelId);
+    if (prompt === null) this.sendingModels.set(started.turnId, modelId);
+    else {
+      this.threadPrompts.set(started.turnId, prompt);
+      this.personalUses(modelId);
+    }
+    if (modelId !== conversation.info.modelId) {
+      conversation.modelSwitch(modelId);
+      conversation.setInfo({ modelId, ...(thinking === undefined ? {} : { thinking }) });
+    }
     this.scheduleState();
     conversation.clearNotice('no-plan-mode');
     conversation.clearNotice('question-too-long');
@@ -4869,6 +5420,7 @@ export class ChatService {
     const picturesRef = conversation.hasBase() ? this.livePictures.add(id, started.turnId, attachments) : null;
     conversation.userPrompt(text, sentViews(attachments), picturesRef ?? undefined);
     void started.done.catch(() => {});
+    this.threadMoved(conversation);
     const toolPdf = conversation.info.mode === 'work' ? attachments.find(isToolPdf) : undefined;
     if (toolPdf !== undefined) {
       this.hostStart(conversation, started, pdfToolId(toolPdf.stage, toolPdf.pages));
@@ -4878,7 +5430,7 @@ export class ChatService {
     return { turnId: started.turnId };
   }
 
-  private listenerFor(mode: ChatMode): AgentHostListener {
+  private listenerFor(mode: ListedMode): AgentHostListener {
     const conv = (id: string): Conversation | undefined => {
       const c = this.conversations.get(id);
       return c?.info.mode === mode ? c : undefined;
@@ -5012,6 +5564,7 @@ export class ChatService {
         notices?.requestClosed(id, interactionId);
         this.watchPage();
         this.scheduleState();
+        this.busyChanged();
       },
       onMcpClosed: (id, closed) => this.mcpClosed(id, closed),
       onMcpDone: (id, server) => this.mcpClosed(id, { server, mode: 'url', outcome: 'completed' }),
@@ -5044,6 +5597,8 @@ export class ChatService {
     const conversation = this.conversations.get(id);
     if (conversation === undefined) return null;
     const { mode } = conversation.info;
+    // The notices of Personal are its own.
+    if (mode === 'personal') return null;
     const host = this.hosts[mode];
     const follows =
       host.engineBusy(id) ||
@@ -5103,7 +5658,7 @@ export class ChatService {
     conversation.flush();
     const version = conversation.baseVersion;
     const [detail, record] = await Promise.all([
-      this.opts.readSession(conversation.info.id).catch(() => null),
+      this.readSession(conversation.info.id).catch(() => null),
       this.contextStore.read(conversation.info.id),
     ]);
     const host = this.hosts[conversation.info.mode];
@@ -5128,8 +5683,8 @@ export class ChatService {
   /** Confirmed on-disk presence for delete recovery: never treats an incomplete scan as proof of deletion. */
   private sessionPresence(mode: ChatMode, id: string): DeletingShotState {
     if (this.unstored.has(id)) return 'live';
-    const root = mode === 'chat' ? this.chatReader.sessionsRoot : this.workReader.sessionsRoot;
-    const scanned = scanSessionDirs(root);
+    const readers = { chat: this.chatReader, work: this.workReader, personal: this.personalReader };
+    const scanned = scanSessionDirs(readers[mode].sessionsRoot);
     if (scanned.dirs.has(id)) return 'live';
     return scanned.complete ? 'deleted' : 'unknown';
   }
@@ -5184,7 +5739,7 @@ export class ChatService {
   private async pictureDiskRef(id: string, ref: string): Promise<string | null> {
     const conversation = this.conversations.get(id);
     if (conversation === undefined) return null;
-    const detail = await this.opts.readSession(id);
+    const detail = await this.readSession(id);
     if (detail === null || this.conversations.get(id) !== conversation) return null;
     const view = conversation.shownEntries();
     const at = view.findIndex((entry) => entry.kind === 'user' && entry.picturesRef === ref);
@@ -5207,14 +5762,15 @@ export class ChatService {
 
   /**
    * The live watcher (it feeds the endpoint check) is open while a turn, wake, run, helper, command or monitor is
-   * live, or a host stream is attached.
+   * live, a background run of Personal with them, or a host stream is attached.
    */
   private updateLive(): void {
     const live = this.opts.live;
     if (live === undefined || this.closed) return;
     const wanted =
       this.hostSinks.size > 0 ||
-      (['chat', 'work'] as const).some((mode) => {
+      this.hosts.personal.hasTurns() ||
+      LISTED_MODES.some((mode) => {
         const state = this.hosts[mode].modeState();
         return state.turnsInFlight > 0 || state.background > 0 || state.tasks > 0;
       });
@@ -5411,7 +5967,7 @@ export class ChatService {
     // A heartbeat written before the last message left can still name the model that its load replaced.
     const isHeartbeatOld = running.every((process) => process.ts < this.sentAt);
     const active: ChatHostState['active'] = [];
-    for (const mode of ['chat', 'work'] as const) {
+    for (const mode of LISTED_MODES) {
       for (const a of this.hosts[mode].active()) {
         active.push({
           conversationId: a.sessionId,
@@ -5428,6 +5984,16 @@ export class ChatService {
       }
     }
     const busyIds = new Set(active.filter((a) => a.busy).map((a) => a.conversationId));
+    const inUse = resident.map((entry) => entry.modelId);
+    const isChats = (id: string): boolean => servedModel(id) !== null && !this.personalModels.has(id);
+    const everyModel = models.map((model) => model.id);
+    this.startModel =
+      servedModel([...this.sendingModels.values()].at(-1)) ??
+      (isHeartbeatOld ? servedModel(this.sentModel) : null) ??
+      firstOf(inUse.filter(isChats), order) ??
+      loading.find((load) => isChats(load.model))?.model ??
+      servedModel(this.sentModel) ??
+      firstOf(everyModel, order);
     return {
       inference,
       loading: loading.map((load) => ({
@@ -5441,21 +6007,13 @@ export class ChatService {
       answers,
       requests,
       models,
-      defaultModelId:
-        servedModel([...this.sendingModels.values()].at(-1)) ??
-        (isHeartbeatOld ? servedModel(this.sentModel) : null) ??
-        firstOf(
-          resident.map((entry) => entry.modelId),
-          order,
-        ) ??
-        servedModel(loading.find((load) => servedModel(load.model) !== null)?.model) ??
-        servedModel(this.sentModel) ??
-        firstOf(
-          models.map((model) => model.id),
-          order,
-        ),
+      defaultModelId: this.startModel,
       agent,
-      modes: { chat: this.modeState('chat'), work: this.modeState('work') },
+      modes: {
+        chat: this.modeState('chat'),
+        work: this.modeState('work'),
+        personal: this.modeState('personal'),
+      },
       providers: this.providers.summary(),
       gmail: this.opts.gmail?.state() ?? GMAIL_UNAVAILABLE,
       active,
@@ -5733,7 +6291,7 @@ function infoOf(detail: SessionDetailResponse, mode: ChatMode, hot: boolean): Co
   return {
     id: s.id,
     mode,
-    title: agentTitle(s.title),
+    title: mode === 'personal' ? PERSONAL_TITLE : agentTitle(s.title),
     cwd: mode === 'work' ? s.cwd : null,
     modelId: s.model ?? '',
     createdAt: epochOf(s.createdAt),

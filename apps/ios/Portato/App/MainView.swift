@@ -61,6 +61,8 @@ struct MainView: View {
       if isOpen { Keyboard.hide() }
       settle(isOpen)
     }
+    // The sidebar beside the page covers nothing.
+    .onChange(of: isWide, initial: true) { if isWide { navigator.isSidebarOpen = false } }
     .sensoryFeedback(.impact(weight: .light), trigger: navigator.isSidebarOpen)
     .environment(navigator)
     .environment(\.pageSpace, pageSpace)
@@ -135,6 +137,7 @@ struct MainView: View {
 
   @ViewBuilder private var content: some View {
     switch navigator.area {
+    case .personal: PersonalView(session: session)
     case .images: ImagesView(session: session)
     case .engine: EngineView(session: session)
     case .mode(let mode):
@@ -192,14 +195,15 @@ private nonisolated struct Shift: GeometryEffect {
   func effectValue(size: CGSize) -> ProjectionTransform { ProjectionTransform(CGAffineTransform(translationX: x, y: 0)) }
 }
 
-/// Opens the sidebar. Its dot says that another conversation waits for the person.
+/// Opens the sidebar. Its dot says that another conversation or Personal waits for the person.
 private struct MenuButton: View {
   let session: HostSession
   @Environment(Navigator.self) private var navigator
 
   private var isWaiting: Bool {
     let shown: Page? = if case .mode(let mode) = navigator.area { navigator.page(mode) } else { nil }
-    return session.state?.active.values.contains { $0.waiting && shown != .conversation($0.id) } ?? false
+    let isWaiting = session.state?.active.values.contains { $0.waiting && shown != .conversation($0.id) } ?? false
+    return isWaiting || (session.personal.needs > 0 && navigator.area != .personal)
   }
 
   var body: some View {
@@ -212,7 +216,7 @@ private struct MenuButton: View {
         }
     }
     .accessibilityLabel("Menu")
-    .accessibilityValue(isWaiting ? "A conversation needs you" : "")
+    .accessibilityValue(isWaiting ? "Something needs you" : "")
     .motion(Motion.snappy, value: isWaiting)
   }
 

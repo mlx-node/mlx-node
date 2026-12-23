@@ -1,18 +1,18 @@
 # iOS app
 
 `apps/ios` is the Portato app for iPhone and iPad. It is a client of the desktop app's Remote access feature: it pairs
-with a computer, and then shows that computer's Chat, Work, Images and engine. No model runs on the phone.
+with a computer, and then shows that computer's Personal, Chat, Work, Images and engine. No model runs on the phone.
 
 ```
 Portato (SwiftUI)          apps/ios/Portato            PortatoNotify  apps/ios/PortatoNotify
    │  views only                                          │  the words of one notification
 PortatoKit (Swift package) apps/ios/PortatoKit            │
-   ├─ Session    HostSession, ThreadStore, the event reducer, ImagesStore, Uploads
+   ├─ Session    HostSession, ThreadStore, the event reducer, PersonalStore, ImagesStore, Uploads
    ├─ Model      wire types, read from loose JSON         │
    ├─ Code       the colors of code blocks: a scanner, no grammar files
    ├─ Pairing    Bonjour list, request to pair, codes     │
    ├─ Demo       the computer of "Try the demo": no network, no Keychain
-   ├─ Push       the two switches, an address and a key for each computer
+   ├─ Push       the three switches, an address and a key for each computer
    │     └──────► PortatoPush ◄───────────────────────────┘  a second library of the package:
    │                                                         the push keys, opening the sealed words
    └─ Remote     pinned TLS, HTTP, RPC, relay, Keychain
@@ -75,7 +75,10 @@ extension cannot read them.
 - `ThreadState.apply` is the same reducer as `applyConversationEvent` in
   `packages/dashboard/ui/src/lib/chat-store.ts`. Change both together.
 - The host checks request bodies for exact fields. A new field in `InteractionAnswer.body` or `NewConversation` must
-  exist in `packages/dashboard/src/chat/route-input.ts` first.
+  exist in `packages/dashboard/src/chat/route-input.ts` first. The routes of Personal leave out a field that they do not
+  know (`packages/dashboard/src/personal/route-input.ts`).
+- `ChatMode.personal` is there to read a conversation, and `ChatMode.listed` has the two modes with a list. The routes of
+  Chat and Work refuse a session of Personal, except those of its stream, its cards and its queue.
 - A new Work conversation sends a `draft` id and the permission mode that the screen showed. Without them the host
   starts it in Ask, whatever the default in its Settings is.
 - A login card can be answered on the host only. The password never leaves it.
@@ -85,6 +88,7 @@ extension cannot read them.
 ```
 Sidebar (drag right, or the menu button)     Page
 ┌──────────────────────────┐                ┌──────────────────────────┐
+│ Personal                 │                │ Personal, or             │
 │ Chat · Work · Images ·   │   a tap on     │ the start page, or       │
 │ Engine                   │   a row ──►    │ the conversation, or     │
 │ conversations of Chat by │                │ the Images page, or      │
@@ -97,6 +101,8 @@ Sidebar (drag right, or the menu button)     Page
   older one loads again, and a message with files there can only be sent again without them.
 - `App/Navigator.swift` has the state. Each mode keeps its own page, and each paired computer has its own navigator, so
   a change of mode or of computer loses no draft. A wide iPad shows the sidebar as a fixed column.
+- The row of Personal has a number: how many things wait for the person. A dot says that a message came. The menu button
+  has a dot too when something waits there and another page is open.
 - The line "Connecting to …" or "… does not answer" comes only after 5 s without a link (`HostSession.tellsLinkIsDown`).
   The time in the background does not count, so a return to the app shows no line when the host answers in time. A
   problem that does not pass, such as "Sharing is off", shows at once.
@@ -136,6 +142,9 @@ Sidebar (drag right, or the menu button)     Page
 | An email draft                            | Edit, Send, Discard                                                                          |
 | Settings                                  | Max output tokens of the open computer, for Chat and Work                                    |
 | Web search ("+" menu or Settings)         | The search provider, Firecrawl on or off, a new API key for Exa, DeepSeek, Brave, Firecrawl  |
+| A card in Personal                        | Answer, Done, Later, Less of this, read the report. Turn on, Change or Not now a proposal    |
+| Today in Personal                         | Mark all done. Read messages, switch, run, change, delete a routine, notes with Undo, Pause  |
+| The "…" menu in Personal                  | New reminder, Pause, Export, Turn off                                                        |
 
 - Max output tokens is the computer's own setting (`GET` and `PUT /api/chat/work/settings`, `maxAnswerTokens`), so the
   desktop app shows the same number. The menu has five numbers, and the computer's own one when it is another. A computer
@@ -161,6 +170,81 @@ Sidebar (drag right, or the menu button)     Page
 - A file that cannot go inside a message goes to the computer first. See "Files that go to the computer".
 - `ThreadState.running`, `schedules` and `goal` (`Model/Background.swift`) follow `activity.ts` and `goal.ts` in
   `packages/dashboard/ui/src/lib`. Change both together.
+
+## Personal
+
+[personal-agent.md](personal-agent.md) has the design. This is the phone's side of it.
+
+```
+PersonalView ──► first run, off, "Update Portato", or the thread
+    │
+    ├─ PersonalThreadView   the sessions as one conversation, and the cards of messages between the turns
+    ├─ PersonalBar          the queue, what the message is about, the message box
+    └─ TodaySheet           today, then Messages, Routines and monitors, Memory
+          │
+PersonalStore ──► /api/personal/*  and the event `personal` of the computer
+    ├─ PersonalThread       the parts, from the newest back; only the live one has a stream (ThreadStore)
+    ├─ PersonalCopy         the last lists on this phone, for a computer that is away
+    └─ TellOutbox           the answers that no computer took yet
+```
+
+- A page names the lists that it shows (`PersonalStore.use`). The store loads a list again only while a page shows it and
+  its number in `PersonalState.rev` moved, Today at most once in 5 s.
+- `PersonalRow` in PortatoKit places the cards, as `ui/src/lib/personal/place-cards.ts` does. A card stands before the
+  first turn that began after it, so never inside a turn. Both sides test the same cases, and
+  `packages/dashboard/__test__/personal-ios.test.ts` compares the two files: change them together.
+- The row of a call that made a record comes from the first line of its result (`PersonalHead`), as
+  `src/chat/personal/result-text.ts` writes it, and never from the words of the model. The newest proposal of a job that
+  waits is a card with the whole plan. An older one on the page is a line, also from another part.
+- Turn on sends `seen`, the time of the version on the card. When the job changed meanwhile, the computer refuses, and the
+  card shows the new one. A plan with a value that this app does not know has no Turn on: the card says to update the
+  app.
+- The words of the person and of Personal go through `PlainText.words`, which keeps emoji and special spaces. An address,
+  a folder and a search of a monitor go through `PlainText.visible`, which shows them as codes.
+- A message has `pasted`: the parts that the person did not type. iOS does not say how a text came into the field, so
+  `PastedParts` compares each change with the text before it. More than 80 characters at once are pasted, but not a
+  dictation that repeats most of the words it replaces. The computer takes notes only from typed words.
+- What a routine does at a time is on the clock of the computer, whose zone is in `PersonalState.zone`. When the phone's
+  clock shows another time then, it stands behind it: "Friday 16:00 (10:00 here)" (`PersonalTimes.planned`). The time of a
+  message is the phone's own. The numbers of a date are of the Gregorian calendar, whatever calendar the phone has.
+- `PersonalPhrases` and `JobPlace` in PortatoKit have the rules for the sentences that the desktop makes too, for example
+  "When it rains" from the condition of a routine.
+- The editor and a proposal ask the computer for the next three times, and name the stored job (`jobId`). So the computer
+  does not look at what an agent wrote and nobody turned on yet.
+- A look of a monitor that found nothing moves no number of `rev`. While a page shows a monitor whose next look is over,
+  or Today counts one, the phone reads that list again once a minute (`PersonalStore.lookAgain`).
+- While Personal is paused, a routine and a monitor say so in place of their next time (`PersonalStore.next`). Reminders
+  and tasks still come and keep theirs.
+- A message that did not go comes back to the box. When the next one is in the box already, it stays above it with Try
+  again and Discard, until it goes or the person throws it away.
+- Each message that the person sends moves the thread to its end (`PersonalStore.sends`), also from an old card far up.
+- What the person typed in the small editor stays when a notification closes it, until they save, cancel, or the job
+  changes. A time that passed meanwhile becomes the next full hour.
+- A new time turns a job on that ended.
+- Done and Later work without a link. `TellOutbox` keeps 50 answers for a day, the newest one for each message, and "in
+  an hour" counts from the press. "This evening" and "tomorrow" are those of the computer's clock
+  (`PersonalTimes.hostCalendar`). They go with the next link or the next state of the computer, and the card shows them
+  until then. An answer that the computer can never take, because the message is gone, is dropped.
+- The copy has the state and the first page of each list, no transcript and no report of a message: its page says that
+  the report comes with the link. It is closed while the phone is locked and in no backup. Every page says from when it
+  is, the thread says that the conversation comes with the link, and the search in Memory looks at the saved notes. A
+  note that the person deletes leaves the copy at once. Forget deletes the copy and the file of the last export.
+- An answer that comes after a delete, a new start or a change of the search counts for nothing (`round` and `filter` in
+  the stores), so it brings nothing back.
+- A card counts as read after one second on the screen, not under a sheet, the sidebar or a kept page, and not after two
+  minutes in which nobody touched the phone (`Presence`). VoiceOver and Switch Control count as somebody.
+- VoiceOver says a card that comes while the page is open. The hand feels it at the end of the thread, where no
+  notification shows.
+- The computer sends no end of an answer to a phone that reads the stream of the live part. So the page ends the stream
+  while Today covers the thread.
+- Personal draws no views: a button of a view speaks as the person, and here only the person's own words count. So its
+  stream does not ask for views (`ThreadStore.hasViews`), its rows have no `UiAct`, and a `ui` fence is a code block that
+  Copy keeps.
+- The computer can have trouble with the data of Personal. The page then says it, and Turn off still works.
+- `GET /api/personal/state` answers 404 on an older computer, and the page says to update Portato there.
+- What the phone does not have: the settings of Personal, the Activity page, a search in the thread, new routines,
+  monitors and tasks without words, and Delete everything, which the computer refuses to every paired device. A new
+  reminder has a form, in the menu of the thread: it needs no model, so it works when none can answer.
 
 ## Files that go to the computer
 
@@ -251,8 +335,15 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
             opens the words
 ```
 
+- Settings has three rows: Needs you, Finished, and Messages of Personal with their words, without them, or off. A
+  registration has `tells`, also `off`, for each computer whose ping has it: without the field such a computer takes the
+  app for one from before Personal. An older computer refuses the field.
+- A message of Personal has the buttons Done and Later (in an hour), from the category `tell`. iOS starts the app for
+  them without a window, and `TellOutbox.press` opens a connection of its own for at most 20 s. An answer that does not go
+  waits for the next link. Several messages of a night have the category `tells` and no buttons.
 - Everything is off until the person turns a switch on. The first switch asks iOS. The line above the message box offers
-  it once, after the first message from this phone. The demo never registers.
+  it once, after the first message from this phone; in Personal it says that the notification shows the words of a message.
+  A reminder says when this phone does not notify, with the button that changes it. The demo never registers.
 - `PushRegistration` has the rules: a new address for each computer, after 7 days, with another token, after a new
   pairing, and when the computer lost it. The computer gets the new address first, and then the old one ends. After the
   service gave no answer, it rests until the app starts or comes back, or until a switch changes.
@@ -261,11 +352,15 @@ a push ──► PortatoNotify ──► iOS ──► Notifications (App/Notifi
 - `PortatoNotify` keeps the generic words when anything fails. iOS gives it 24 MB of memory, so it links only
   `PortatoPush`.
 - While the app is on the screen, the open conversation shows nothing, a request of another one shows a banner with
-  sound, and an end goes only to the list.
+  sound, and an end goes only to the list. The computer sends every message of Personal, also while the phone shows its
+  thread, and `PushNotice.showing` decides: nothing when the end of the thread of that computer is on the screen,
+  nothing covers it and somebody is there (`Presence`), else a banner with sound. A reminder, a problem or a question
+  has its sound also there.
 - A tap opens the computer and the page, also over Settings or the pairing sheet. A finished download opens the Engine
   page. A computer that was forgotten meanwhile opens nothing.
 - The app removes a notification when its conversation is open, when the computer says that it no longer waits, when its
-  computer is not paired any more, and when a `clear` comes. iOS does not start the app for a `clear` when the person
+  computer is not paired any more, and when a `clear` comes. One message of Personal goes when its card
+  was read. iOS does not start the app for a `clear` when the person
   closed it in the app switcher or turned off Background App Refresh. Then the next start cleans up.
 
 | Entitlement                                            | App                                                       | `PortatoNotify`              |
@@ -307,6 +402,7 @@ PairView ── Try the demo ──► Portato.openDemo ──► HostSession(is
 | `DemoScript.swift`        | The answers to the person's own messages                                     |
 | `DemoThread.swift`        | One conversation, and the steps that its answer still has to do              |
 | `DemoEngine.swift`        | The readings of the Engine page: the same minute again and again             |
+| `DemoPersonal.swift`      | The messages, jobs and notes of Personal, and what its routes do to them     |
 | `DemoImages.swift`        | The pictures, runs and downloads of the Images page                          |
 | `DemoPainter.swift`       | Draws the demo's pictures: paper hills, and no model                         |
 | `DemoChannel.swift`       | The host's routes and streams on this data                                   |
@@ -436,8 +532,9 @@ The website, its guide and the README give the public link to everyone. A new li
 Review notes to copy:
 
 > Portato is a client for the Portato desktop app, and it needs a paired computer. To review it without one, tap "Try the
-> demo" at the end of the first page. The demo has conversations, an approval request (Work > Fix the watering reminder),
-> the Images page with pictures that the app draws itself, and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page. Notifications come only from a paired computer, so the demo sends none.
+> demo" at the end of the first page. The demo has the personal agent with its messages, reminders and notes (Personal),
+> conversations, an approval request (Work > Fix the watering reminder), the Images page with pictures that the app draws
+> itself, and the Engine page. It uses no account and no network. "Leave" at the top goes back to the pairing page. Notifications come only from a paired computer, so the demo sends none.
 
 The workflow sends builds to the internal group only. Add each build for outside testers to the external group by hand.
 
@@ -489,7 +586,8 @@ switches of each phone.
 
 - It never starts `PortatoNotify`, so the notification keeps the generic words. The app opens the words itself after a
   tap. To see the words of the computer, push a payload as the extension leaves it: `title` and `body` in `aps.alert`,
-  `category` (`request` or `end`) and `thread-id` (the host id) in `aps`, and `host`, `subject`, `id`, `kind` and `mode`
+  `category` (`request`, `end`, `tell` or `tells`) and `thread-id` (the host id) in `aps`, and `host`, `subject`, `id`,
+  `kind` and `mode`
   beside `aps`.
 - It has no collapse id, so a later push of a conversation does not replace the older one.
 - It does not give a `clear` to the app. The app removes the old notification when it opens.
@@ -508,6 +606,17 @@ finished upload and one that runs, and `chat-upload` has a video that only Work 
 views, settled; `chat-ui-live` plays one while it streams; `chat-ui-broken` has views that did not draw. `sidebar-offline` opens the
 sidebar with kept pages while the computer does not answer. They look like
 a real paired computer. They are not the demo that people open with "Try the demo".
+
+Personal has these screens:
+
+| `-demoScreen`                                                             | What it shows                                                |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `personal`                                                                | The thread with cards, a proposal and a monitor that runs    |
+| `personal-first`, `personal-off`, `personal-old`                          | The first run, Personal that is off, a computer without it   |
+| `personal-empty`                                                          | The first message, and things to say                         |
+| `personal-draft`, `personal-unset`, `personal-paused`                     | A change that waits, "Nothing was set", the pause            |
+| `personal-today`, `personal-messages`, `personal-jobs`, `personal-memory` | The sheet and its lists                                      |
+| `personal-job`, `personal-editor`                                         | One monitor with its last runs, the editor of a new reminder |
 
 The views come from the engine's recordings in `crates/mlx-genui/fixtures`. After they change, run
 `oxnode packages/dashboard/scripts/dev/ui-fixtures.ts`: it writes the event lists of

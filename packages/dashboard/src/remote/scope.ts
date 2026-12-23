@@ -4,8 +4,9 @@
  * Remote clients may operate the host's dashboard and browse host folders (`/api/remote/fs`), but cannot mutate
  * or inspect the host's own remote-access configuration, open Finder on the host, initiate interactive Gmail OAuth
  * on the host, reach the host's 1Password at all (not by a Check of a web search key linked from 1Password, nor by Chat
- * work they start or send words into, which uses such a key only when the host already read it and fills no login), or
- * receive the host's private `{ type: 'remote' }` live state (such as active pairing PINs).
+ * work they start or send words into, which uses such a key only when the host already read it and fills no login),
+ * delete the data of Personal (its reset route refuses a peer itself), or receive the host's private
+ * `{ type: 'remote' }` live state (such as active pairing PINs).
  */
 
 import { splitSegments } from '../api/dispatch.js';

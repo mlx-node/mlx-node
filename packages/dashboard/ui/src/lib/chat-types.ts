@@ -3,11 +3,16 @@
 import type { UiEntry, UiOp } from '@mlx-node/genui/types';
 
 import type { UserAttachment } from '../../../src/chat/attachment-rule.js';
+import type { PersonalState } from '../../../src/personal/types.js';
 import type { GmailState } from './gmail-types';
 import type { FetchProviderId, KeyCheck, ProviderId, SearchProviderId } from './providers-types';
 import type { TranscriptEntry, TurnMetric } from './types';
 
-export type ChatMode = 'chat' | 'work';
+export const CHAT_MODES = ['chat', 'work', 'personal'] as const;
+export type ChatMode = (typeof CHAT_MODES)[number];
+/** The modes with a list of conversations, and with a side of their own on the Chat page. */
+export const LISTED_MODES = ['chat', 'work'] as const;
+export type ListedMode = (typeof LISTED_MODES)[number];
 
 export type ChatFailureCode =
   | 'inference-stopped'
@@ -1172,7 +1177,7 @@ export interface ChatHostState {
     /** False when in-app agent installation/updates are unavailable in this build. */
     canInstall?: boolean;
   };
-  modes: { chat: AgentModeState; work: AgentModeState };
+  modes: Record<ChatMode, AgentModeState>;
   providers: {
     search: SearchProviderId | null;
     searchCheck: KeyCheck | null;
@@ -1189,7 +1194,7 @@ export interface ChatHostState {
    */
   active: Array<{
     conversationId: string;
-    mode: ChatMode;
+    mode: ListedMode;
     busy: boolean;
     /** When the typed turn that runs now started (epoch ms); null when none runs. */
     promptedAt: number | null;
@@ -1241,4 +1246,8 @@ export interface AppEnd {
   convs: string[];
   cancelled: string[] | null;
 }
-export type ChatHostEvent = { type: 'state'; state: ChatHostState } | { type: 'conversations-changed' };
+export type ChatHostEvent =
+  | { type: 'state'; state: ChatHostState }
+  | { type: 'conversations-changed' }
+  /** After the first `state` of a stream, and on each change. */
+  | { type: 'personal'; state: PersonalState };

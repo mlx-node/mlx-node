@@ -1,0 +1,430 @@
+{
+  "about": "Where the cards of Personal stand between the entries of one part of the thread. `rows` is the result: a number is the entry at that index, a string is the message with that id. The page (packages/dashboard/ui) and PortatoKit (apps/ios) both read this file; the two copies are the same.",
+  "cases": [
+    {
+      "name": "before the first session the thread is the messages alone",
+      "entries": [],
+      "messages": [
+        {
+          "id": "b",
+          "at": 200
+        },
+        {
+          "id": "a",
+          "at": 100
+        }
+      ],
+      "rows": ["a", "b"]
+    },
+    {
+      "name": "a card goes before the next turn, never inside one",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "tool",
+          "ts": 110,
+          "id": "c1",
+          "title": "use_tool",
+          "status": "completed"
+        },
+        {
+          "kind": "assistant",
+          "ts": 120,
+          "text": "First"
+        },
+        {
+          "kind": "user",
+          "ts": 300,
+          "text": "Two",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 310,
+          "text": "Second"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 115
+        }
+      ],
+      "rows": [0, 1, 2, "a", 3, 4]
+    },
+    {
+      "name": "a card after the last turn stands at the end",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 120,
+          "text": "First"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 110
+        },
+        {
+          "id": "b",
+          "at": 500
+        }
+      ],
+      "rows": [0, 1, "a", "b"]
+    },
+    {
+      "name": "a card older than the first message stands on top",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 120,
+          "text": "First"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 50
+        }
+      ],
+      "rows": ["a", 0, 1]
+    },
+    {
+      "name": "a card of the same moment goes after that message's turn",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 120,
+          "text": "First"
+        },
+        {
+          "kind": "user",
+          "ts": 200,
+          "text": "Two",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 210,
+          "text": "Second"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 100
+        },
+        {
+          "id": "b",
+          "at": 200
+        }
+      ],
+      "rows": [0, 1, "a", 2, 3, "b"]
+    },
+    {
+      "name": "a message into the running answer and a note on a refused call start no turn",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 110,
+          "text": "Fir"
+        },
+        {
+          "kind": "user",
+          "ts": 120,
+          "text": "Also this",
+          "promptIndex": null,
+          "interjection": true
+        },
+        {
+          "kind": "user",
+          "ts": 130,
+          "text": "Not that one",
+          "promptIndex": null,
+          "note": true
+        },
+        {
+          "kind": "assistant",
+          "ts": 140,
+          "text": "st"
+        },
+        {
+          "kind": "user",
+          "ts": 300,
+          "text": "Two",
+          "promptIndex": null
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 105
+        }
+      ],
+      "rows": [0, 1, 2, 3, 4, "a", 5]
+    },
+    {
+      "name": "a wake starts a turn",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 110,
+          "text": "First"
+        },
+        {
+          "kind": "wake",
+          "ts": 200,
+          "cause": "task",
+          "text": "Done"
+        },
+        {
+          "kind": "assistant",
+          "ts": 210,
+          "text": "It is done"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 150
+        }
+      ],
+      "rows": [0, 1, "a", 2, 3]
+    },
+    {
+      "name": "the hidden continue starts a turn",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 110,
+          "text": "Fir"
+        },
+        {
+          "kind": "user",
+          "ts": 200,
+          "text": "continue",
+          "promptIndex": null,
+          "continued": true
+        },
+        {
+          "kind": "assistant",
+          "ts": 210,
+          "text": "st"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 150
+        }
+      ],
+      "rows": [0, 1, "a", 2, 3]
+    },
+    {
+      "name": "an entry without a time holds no place",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 0,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 0,
+          "text": "First"
+        },
+        {
+          "kind": "user",
+          "ts": 200,
+          "text": "Two",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 0,
+          "text": "Second"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 50
+        },
+        {
+          "id": "b",
+          "at": 300
+        }
+      ],
+      "rows": [0, 1, "a", 2, 3, "b"]
+    },
+    {
+      "name": "with no time at all the cards stand at the end",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 0,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 0,
+          "text": "First"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 50
+        }
+      ],
+      "rows": [0, 1, "a"]
+    },
+    {
+      "name": "cards of one place stand by their time, and equal times keep the order of the list",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 110,
+          "text": "First"
+        },
+        {
+          "kind": "user",
+          "ts": 900,
+          "text": "Two",
+          "promptIndex": null
+        }
+      ],
+      "messages": [
+        {
+          "id": "c",
+          "at": 400
+        },
+        {
+          "id": "a",
+          "at": 200
+        },
+        {
+          "id": "b",
+          "at": 200
+        }
+      ],
+      "rows": [0, 1, "a", "b", "c", 2]
+    },
+    {
+      "name": "cards of the same moment stand by the number of the message",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 100,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "user",
+          "ts": 300,
+          "text": "Two",
+          "promptIndex": null
+        }
+      ],
+      "messages": [
+        {
+          "id": "m_10",
+          "at": 200
+        },
+        {
+          "id": "m_9",
+          "at": 200
+        },
+        {
+          "id": "m_2",
+          "at": 250
+        }
+      ],
+      "rows": [0, "m_9", "m_10", "m_2", 1]
+    },
+    {
+      "name": "a turn that comes later in the file with an earlier time does not take a card back",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 500,
+          "text": "One",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 510,
+          "text": "First"
+        },
+        {
+          "kind": "user",
+          "ts": 400,
+          "text": "Two",
+          "promptIndex": null
+        },
+        {
+          "kind": "assistant",
+          "ts": 410,
+          "text": "Second"
+        }
+      ],
+      "messages": [
+        {
+          "id": "a",
+          "at": 450
+        }
+      ],
+      "rows": ["a", 0, 1, 2, 3]
+    }
+  ]
+}

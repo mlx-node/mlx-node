@@ -1076,7 +1076,7 @@ describe('main/index.ts single-instance ownership and handoff invariants', () =>
     expect(relaunchBody).toContain('launchVisibility.takeHandoffTarget()');
     expect(relaunchBody).not.toContain('resolveHandoffTarget(');
     expect(relaunchBody).toContain('app.relaunch({ execPath: approvedTarget.execPath, args: [] })');
-    expect(relaunchBody).toContain('app.relaunch();');
+    expect(relaunchBody).toContain('app.relaunch({ args: argsAfterRestart(process.argv) })');
 
     const exitBlockedLine = indexSource.slice(relaunchEnd, relaunchEnd + 220);
     expect(exitBlockedLine).toContain('exitBlocked: () => pendingHandoffProbes > 0');

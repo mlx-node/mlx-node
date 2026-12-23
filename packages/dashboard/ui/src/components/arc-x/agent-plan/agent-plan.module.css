@@ -1,0 +1,317 @@
+/* Adapted from the Arc Pro component agent-plan (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md.
+   One card: a head, the facts of the plan, and a footer that follows the state. Every row shares one grid (a 20px lead
+   for the glyph or the icon, then the text), so marks and text line up from head to footer. */
+.root {
+  --ap-pad: 20px;
+  --ap-lead: 20px;
+  --ap-gap: 12px;
+  position: relative;
+  container-type: inline-size;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: 20px;
+  letter-spacing: var(--tracking-body);
+}
+
+.root p,
+.root dl,
+.root dd {
+  margin: 0;
+}
+
+.header {
+  padding: 16px var(--ap-pad) 14px;
+}
+
+.headRow {
+  display: grid;
+  grid-template-columns: var(--ap-lead) minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: var(--ap-gap);
+}
+
+.mark {
+  display: grid;
+  width: var(--ap-lead);
+  height: 20px;
+  place-items: center;
+}
+
+.glyph {
+  display: grid;
+  width: 16px;
+  height: 16px;
+  grid-area: 1 / 1;
+  place-items: center;
+}
+
+.glyph svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  overflow: visible;
+}
+
+/* A ring waits, a disc with a check is on, a dashed ring was put away. */
+.ring {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.doneDisc {
+  fill: var(--success);
+}
+
+.ink {
+  fill: none;
+  stroke: var(--surface);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.skipRing {
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+  stroke-dasharray: 2.45 2.45;
+}
+
+.skipDash {
+  fill: none;
+  stroke: var(--text-muted);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.heading {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+  letter-spacing: var(--tracking-body);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  transition: color var(--duration-standard) var(--ease-standard);
+}
+
+/* A plan that was put away steps back, so the eye goes to what is next. */
+.root[data-state='discarded'] .heading,
+.root[data-state='replaced'] .heading {
+  color: var(--text-secondary);
+}
+
+.headText {
+  min-width: 0;
+}
+
+/* What counts now, under what the change would make of it. */
+.was {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.wasLabel {
+  font-weight: 500;
+}
+
+.task .was {
+  margin-top: 4px;
+}
+
+.kind {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.collapse {
+  overflow: hidden;
+}
+
+.task {
+  padding: 0 var(--ap-pad) 14px calc(var(--ap-pad) + var(--ap-lead) + var(--ap-gap));
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+  white-space: pre-wrap;
+}
+
+.facts {
+  display: grid;
+  padding: 14px var(--ap-pad) 16px;
+  border-top: 1px solid var(--border-subtle);
+  gap: 8px;
+}
+
+.row {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: calc(var(--ap-lead) + var(--ap-gap) + 72px) minmax(0, 1fr);
+  align-items: start;
+  column-gap: var(--ap-gap);
+}
+
+.label {
+  display: grid;
+  grid-template-columns: var(--ap-lead) minmax(0, 1fr);
+  column-gap: var(--ap-gap);
+  color: var(--text-secondary);
+}
+
+.lead {
+  display: grid;
+  height: 20px;
+  place-items: center;
+  color: var(--text-muted);
+}
+
+.value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.times {
+  display: flex;
+  margin: 0;
+  padding: 0;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  gap: 0 16px;
+  line-height: 18px;
+  list-style: none;
+}
+
+.time {
+  white-space: nowrap;
+}
+
+/* The height follows the footer's state on a spring; what is inside crossfades. */
+.autoHeight[data-moving] {
+  overflow: clip;
+}
+
+/* A block formatting context, so its height counts the margins of what it holds. */
+.autoHeightInner {
+  display: flow-root;
+}
+
+.foot {
+  position: relative;
+  padding: 12px var(--ap-pad);
+  border-top: 1px solid var(--border);
+}
+
+.phase {
+  display: grid;
+  gap: 12px;
+}
+
+.notice {
+  display: grid;
+  grid-template-columns: var(--ap-lead) minmax(0, 1fr);
+  column-gap: var(--ap-gap);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.notice svg {
+  margin-top: 3px;
+  justify-self: center;
+}
+
+.note {
+  padding-left: calc(var(--ap-lead) + var(--ap-gap));
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.answers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settled {
+  display: flex;
+  min-height: var(--control-height-sm);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 8px;
+}
+
+.status {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@container (max-width: 420px) {
+  .header,
+  .foot,
+  .facts {
+    padding-inline: 16px;
+  }
+
+  .task {
+    padding-inline: calc(16px + var(--ap-lead) + var(--ap-gap)) 16px;
+  }
+
+  .row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .value {
+    padding-left: calc(var(--ap-lead) + var(--ap-gap));
+  }
+
+  .answers > * {
+    flex: 1 1 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .heading {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .doneDisc {
+    fill: CanvasText;
+  }
+
+  .ink {
+    stroke: Canvas;
+  }
+}

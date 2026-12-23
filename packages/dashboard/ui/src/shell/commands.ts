@@ -5,7 +5,10 @@ import {
   CodeXml,
   Download,
   Image,
+  Brain,
+  History,
   ImagePlus,
+  ListChecks,
   type LucideIcon,
   MessageCircle,
   MessageCirclePlus,
@@ -20,6 +23,7 @@ import {
   RotateCcw,
   Sparkles,
   Scale,
+  SlidersHorizontal,
   SquareTerminal,
   Sun,
   Type,
@@ -40,6 +44,8 @@ import { LICENSES } from '../lib/licenses-strings';
 import { parseModelDisplay } from '../lib/model-display';
 import { tildePath } from '../lib/paths';
 import { folderName } from '../lib/permission-text';
+import { SETTINGS_PERSONAL } from '../lib/personal/personal-settings-strings';
+import { PERSONAL } from '../lib/personal/personal-strings';
 import { isoMs, sessionTitle } from '../lib/sessions';
 import { SETTINGS } from '../lib/settings-strings';
 import type { LocalModel, SessionRow } from '../lib/types';
@@ -47,7 +53,7 @@ import { WHATS_NEW } from '../lib/whats-new-strings';
 import { pinOpenWorkFolder } from '../pages/chat/drafts';
 import { composerRequestCell } from '../pages/images/draft';
 import type { ThemePreference } from '../theme/theme';
-import { NAV_ROUTES } from './routes';
+import { navRoutes } from './routes';
 
 const glyph = (icon: LucideIcon): ReactNode => createElement(icon, { size: 16, strokeWidth: 1.75 });
 
@@ -101,6 +107,8 @@ export interface GlobalCommandDeps {
   device: string;
   /** Where Go to Chat leads; absent: the Chat start. */
   chatPath?: () => string;
+  /** False when the runtime has no Personal. Default true. */
+  hasPersonal?: boolean;
   refresh(): void | Promise<void>;
   /** Absent while the window is too narrow for an expanded sidebar. */
   toggleSidebar?: () => void;
@@ -120,18 +128,38 @@ const THEMES: ReadonlyArray<{ value: ThemePreference; label: string }> = [
 
 /** The shell's own groups: Go to and Actions. */
 export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
-  const goTo: AppCommand[] = NAV_ROUTES.map((route, index) => ({
+  const hasPersonal = deps.hasPersonal !== false;
+  const goTo: AppCommand[] = navRoutes(hasPersonal).map((route, index) => ({
     id: `go:${route.id}`,
     label: route.label,
     group: 'Go to',
     keywords: [
       ...(route.section === undefined || route.section === 'top' ? [] : [route.section]),
+      ...(route.id === 'personal' ? PERSONAL.goTo.personal : []),
       ...(route.id === 'system-one' ? ['clairic', 'clef', 'extract', 'forecast', 'decide'] : []),
     ],
     shortcut: route.id === 'settings' ? '⌘ ,' : index < 9 ? `⌘ ${index + 1}` : undefined,
     icon: route.icon === undefined ? undefined : glyph(route.icon),
     run: () => deps.navigate(route.id === 'chat' && deps.chatPath !== undefined ? deps.chatPath() : route.path),
   }));
+  if (hasPersonal) {
+    const parts = [
+      { id: 'routines', words: PERSONAL.goTo.routines, icon: ListChecks },
+      { id: 'memory', words: PERSONAL.goTo.memory, icon: Brain },
+      { id: 'activity', words: PERSONAL.goTo.activity, icon: History },
+    ] as const;
+    for (const { id, words, icon } of parts) {
+      goTo.push({
+        id: `go:personal-${id}`,
+        label: words.label,
+        description: words.description,
+        group: 'Go to',
+        keywords: ['personal', ...words.keywords],
+        icon: glyph(icon),
+        run: () => deps.navigate(`/personal/${id}`),
+      });
+    }
+  }
   goTo.push({
     id: 'go:welcome',
     label: 'Choose a model',
@@ -150,6 +178,17 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     icon: glyph(Type),
     run: () => deps.navigate('/settings'),
   });
+  if (hasPersonal) {
+    goTo.push({
+      id: 'go:personal-settings',
+      label: SETTINGS_PERSONAL.goTo.label,
+      description: SETTINGS_PERSONAL.goTo.description,
+      group: 'Go to',
+      keywords: ['personal', ...SETTINGS_PERSONAL.goTo.keywords],
+      icon: glyph(SlidersHorizontal),
+      run: () => deps.navigate('/settings?section=personal'),
+    });
+  }
   goTo.push({
     id: 'go:notification-settings',
     label: SETTINGS.goToNotifications.label,

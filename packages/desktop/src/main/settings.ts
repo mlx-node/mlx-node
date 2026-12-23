@@ -35,12 +35,17 @@ export interface WindowBounds {
 /** `needs`: only for a notice that needs the person. */
 export type NoticeSound = 'needs' | 'all' | 'off';
 
+/** A message of Personal. `words`: its own words. `fixed`: only that there is one. */
+export type TellWords = 'words' | 'fixed' | 'off';
+
 /** What this computer tells the person (docs/notifications.md). Each phone has its own switches. */
 export interface NotificationSettings {
   /** When Portato needs the person. */
   needs: boolean;
   /** When work is finished. */
   finished: boolean;
+  /** Messages of Personal. The two switches above do not count for them. */
+  tells: TellWords;
   sound: NoticeSound;
 }
 
@@ -67,6 +72,8 @@ export interface DesktopSettings {
   modelsDir: string | null;
   controlPanelWindow: WindowBounds;
   notifications: NotificationSettings;
+  /** Personal was on when the Control Panel last said so: MAIN then starts the Control Panel without a window. */
+  personalOn: boolean;
 }
 
 /**
@@ -83,7 +90,8 @@ export const DEFAULT_SETTINGS: DesktopSettings = Object.freeze({
   showStatusIcon: true,
   modelsDir: null,
   controlPanelWindow: Object.freeze({ width: 1180, height: 800, x: null, y: null }),
-  notifications: Object.freeze({ needs: true, finished: true, sound: 'needs' }),
+  notifications: Object.freeze({ needs: true, finished: true, tells: 'words', sound: 'needs' }),
+  personalOn: false,
 });
 
 export interface NormalizedSettings {
@@ -146,25 +154,32 @@ function isNoticeSound(value: unknown): value is NoticeSound {
   return value === 'needs' || value === 'all' || value === 'off';
 }
 
+function isTellWords(value: unknown): value is TellWords {
+  return value === 'words' || value === 'fixed' || value === 'off';
+}
+
 function normalizeNotifications(raw: unknown, repaired: string[]): NotificationSettings {
   const source = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
   if (raw !== undefined && (typeof raw !== 'object' || raw === null)) repaired.push('notifications');
   const fallback = DEFAULT_SETTINGS.notifications;
-  const { sound } = source;
+  const { sound, tells } = source;
+  if (tells !== undefined && !isTellWords(tells)) repaired.push('notifications.tells');
   if (sound !== undefined && !isNoticeSound(sound)) repaired.push('notifications.sound');
   return {
     needs: bool(source.needs, fallback.needs, 'notifications.needs', repaired),
     finished: bool(source.finished, fallback.finished, 'notifications.finished', repaired),
+    tells: isTellWords(tells) ? tells : fallback.tells,
     sound: isNoticeSound(sound) ? sound : fallback.sound,
   };
 }
 
 /** The page's notification settings with exactly their keys, copied; null for anything else. */
 export function readNotificationSettings(value: unknown): NotificationSettings | null {
-  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 3) return null;
-  const { needs, finished, sound } = value as Record<string, unknown>;
-  if (typeof needs !== 'boolean' || typeof finished !== 'boolean' || !isNoticeSound(sound)) return null;
-  return { needs, finished, sound };
+  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 4) return null;
+  const { needs, finished, tells, sound } = value as Record<string, unknown>;
+  if (typeof needs !== 'boolean' || typeof finished !== 'boolean') return null;
+  if (!isTellWords(tells) || !isNoticeSound(sound)) return null;
+  return { needs, finished, tells, sound };
 }
 
 /**
@@ -194,6 +209,7 @@ export function normalizeSettings(raw: unknown): NormalizedSettings {
       modelsDir: optionalString(source.modelsDir, 'modelsDir', repaired),
       controlPanelWindow: normalizeBounds(source.controlPanelWindow, repaired),
       notifications: normalizeNotifications(source.notifications, repaired),
+      personalOn: bool(source.personalOn, DEFAULT_SETTINGS.personalOn, 'personalOn', repaired),
     },
     repaired,
   };

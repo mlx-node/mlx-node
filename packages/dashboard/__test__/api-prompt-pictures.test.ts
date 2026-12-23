@@ -16,6 +16,7 @@ import { failure, type ApiResponse } from '../src/api/errors.js';
 import { answerPromptPictures, type LivePicture, parsePictureKeys } from '../src/api/handlers/sessions.js';
 import { pictureKey } from '../src/chat/attachment-rule.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
+import { createRemoteScopedRuntime } from '../src/remote/scope.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import { type EventLine, userLine, writeSession } from './helpers/agent-session-files.js';
 import { createTestClient, type TestClient } from './helpers/api-client.js';
@@ -209,6 +210,50 @@ describe('GET /api/sessions/:id/prompt-pictures', () => {
       read: { pictures: [{ key: 'p1.0', mediaType: 'image/png', data: b64('chat-1') }] },
     });
     expect(routeThreadFor('GET', `/api/sessions/${CHAT}/prompt-pictures`)).toBe('worker');
+  });
+
+  it('both picture routes read a session of Personal, from a paired device too, and its page does not', async () => {
+    const read = (toolCallId: string, result: Record<string, unknown>): EventLine => ({
+      at: T0 + 2,
+      update: { toolCallId, ...result },
+    });
+    writeSession(join(base, 'chat', 'personal', 'agent'), {
+      id: CHAT,
+      cwd: join(base, 'chat', 'personal', 'workspace'),
+      lines: [
+        userLine(T0, 'look', 0),
+        picture(T0 + 1, b64('sent-0'), 0),
+        read('call_1', { sessionUpdate: 'tool_call', title: 'read_file', rawInput: { target_file: 'a.png' } }),
+        read('call_1', {
+          sessionUpdate: 'tool_call_update',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'image', data: b64('read-0'), mimeType: 'image/png' } }],
+        }),
+      ],
+    });
+    runtime.context.chat!.livePicture = (id, _ref, block) =>
+      id === CHAT ? { mediaType: 'image/png', data: b64(`held-${block}`) } : null;
+    const device = createRemoteScopedRuntime(runtime);
+    const keys = encodeURIComponent(`p0.0,${LIVE}.1`);
+    for (const from of [runtime, device]) {
+      const ask = (path: string) => from.call({ method: 'GET', path: `/api/sessions/${CHAT}${path}` });
+      expect(await ask(`/prompt-pictures?keys=${keys}`)).toEqual({
+        ok: true,
+        status: 200,
+        body: {
+          pictures: [
+            { key: 'p0.0', mediaType: 'image/png', data: b64('sent-0') },
+            { key: `${LIVE}.1`, mediaType: 'image/png', data: b64('held-1') },
+          ],
+        },
+      });
+      expect(await ask('/pictures/call_1/0')).toEqual({
+        ok: true,
+        status: 200,
+        body: { mediaType: 'image/png', data: b64('read-0') },
+      });
+      expect(await ask('')).toMatchObject({ ok: false, status: 404 });
+    }
   });
 
   // Mutation: forward live keys to the worker as they are → the held picture is no-key → red.

@@ -5,7 +5,7 @@
  * and every failure is a code: no error text, header or body of a provider is ever passed on.
  */
 
-import { fetchDirectText, type DirectLookup, nodeDirectText } from './direct-transport.js';
+import { type DirectHeaders, type DirectRequestOptions, fetchDirectText, nodeDirectText } from './direct-transport.js';
 import type { WebErrorCode, WebSearchProvider } from './result-text.js';
 
 export const PROVIDER_ORIGINS: Readonly<Record<WebSearchProvider | 'firecrawl', string>> = {
@@ -92,7 +92,7 @@ export type HttpReply =
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' };
 
 export type HttpTextReply =
-  | { kind: 'response'; status: number; text: string; contentType: string }
+  | { kind: 'response'; status: number; text: string; contentType: string; headers?: DirectHeaders }
   | { kind: 'failed'; code: 'timeout' | 'offline' | 'provider-error' | 'blocked' };
 
 export interface HttpTextRequest extends Omit<HttpRequest, 'body'> {
@@ -225,27 +225,17 @@ export function providerJson(reply: HttpReply, override?: (status: number) => We
 }
 
 /**
- * A direct approved URL, not a provider API endpoint. No redirect is followed. Node requests resolve and validate
- * every DNS answer and pin the connection to those answers. `fetch` is accepted only for existing adapter fakes.
+ * A direct approved URL, not a provider API endpoint. No redirect is followed: with `wantHeaders` the reply names its
+ * target, and the caller checks that address before it asks again. Node requests resolve and validate every DNS answer
+ * and pin the connection to those answers. `fetch` is accepted only for existing adapter fakes.
  */
-export async function httpDirectText(request: {
-  fetch?: typeof fetch;
-  url: URL;
-  timeoutMs: number;
-  lookup?: DirectLookup;
-  /** Test-only socket mapping after a validated public DNS response. */
-  dialAddress?: string;
-}): Promise<HttpTextReply> {
+export async function httpDirectText(request: DirectRequestOptions & { fetch?: typeof fetch }): Promise<HttpTextReply> {
   if (request.url.protocol !== 'http:' && request.url.protocol !== 'https:') return { kind: 'failed', code: 'blocked' };
   if (request.url.username !== '' || request.url.password !== '') return { kind: 'failed', code: 'blocked' };
-  return request.fetch === undefined
-    ? nodeDirectText({
-        url: request.url,
-        timeoutMs: request.timeoutMs,
-        lookup: request.lookup,
-        dialAddress: request.dialAddress,
-      })
-    : fetchDirectText({ fetch: request.fetch, url: request.url, timeoutMs: request.timeoutMs });
+  const { fetch: fake, lookup, dialAddress, ...rest } = request;
+  return fake === undefined
+    ? nodeDirectText({ ...rest, lookup, dialAddress })
+    : fetchDirectText({ ...rest, fetch: fake });
 }
 
 export function record(value: unknown): Record<string, unknown> | null {

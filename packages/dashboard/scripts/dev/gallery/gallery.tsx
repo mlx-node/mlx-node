@@ -63,6 +63,22 @@ import { GenUiRouteSection } from './genui-route-sections';
 import { GenUiSettledSection, GenUiStatesSection, GenUiStreamingSection } from './genui-sections';
 import { GenUiTravelSection } from './genui-travel-sections';
 import {
+  ActivityFeedSection,
+  AgentPlanSection,
+  AgentRoutinesSection,
+  AgentStatusSection,
+  CatchUpSection,
+  FormPartsSection,
+  MemoryLearnedSection,
+  MemoryNotesSection,
+  NotificationPreferencesSection,
+  OnboardingSurveySection,
+  RoutineFormSection,
+  SourceCardsSection,
+  StarterPromptsSection,
+  UndoToastSection,
+} from './personal-sections';
+import {
   AgentMarkSection,
   ChoiceSection,
   DownloadSection,
@@ -667,6 +683,54 @@ function Gallery(): ReactElement {
         note="Three closed turns and a live trailing turn: thinking grows then ends, the running tool ends, the answer arrives; live look ends at 6 s."
       >
         <TranscriptSection />
+      </Section>
+      <Section
+        title="AgentRoutines"
+        note="Rows open in place, arrow keys move between them; running, waiting, paused, with a fault, long, empty."
+      >
+        <AgentRoutinesSection />
+      </Section>
+      <Section title="RoutineForm" note="One sentence of editable parts for four kinds, then the next three times.">
+        <RoutineFormSection />
+      </Section>
+      <Section
+        title="Memory notes"
+        note="Add a note: a copy flies to its row. A row turns into its editor. Filter, search, pin, delete."
+      >
+        <MemoryNotesSection />
+      </Section>
+      <Section title="MemoryLearned" note="Undo works on each line; the nightly tidy refuses on purpose.">
+        <MemoryLearnedSection />
+      </Section>
+      <Section title="UndoToast" note="Several removals share one toast, and the ring starts again with each.">
+        <UndoToastSection />
+      </Section>
+      <Section title="CatchUp" note="The words of a fresh brief come in once; the report opens in place.">
+        <CatchUpSection />
+      </Section>
+      <Section title="SourceCards" note="The last card counts the others and opens them. No picture is loaded.">
+        <SourceCardsSection />
+      </Section>
+      <Section title="AgentStatus" note="Stop and Resume are busy for 0.6 s; the action of a waiting line fails.">
+        <AgentStatusSection />
+      </Section>
+      <Section title="ActivityFeed" note="Undo of the note works, Undo of the tidy fails on purpose.">
+        <ActivityFeedSection />
+      </Section>
+      <Section title="AgentPlan" note="Turn on and Not now answer after 0.6 s; Undo brings the question back.">
+        <AgentPlanSection />
+      </Section>
+      <Section title="StarterPrompts" note="Tabs pick a group, Shuffle shows the prompts that were not on yet.">
+        <StarterPromptsSection />
+      </Section>
+      <Section title="OnboardingSurvey" note="Number keys pick, Enter goes on; Skip goes back to the default.">
+        <OnboardingSurveySection />
+      </Section>
+      <Section title="NotificationPreferences" note="A tick rises beside the row that was saved.">
+        <NotificationPreferencesSection />
+      </Section>
+      <Section title="TimePicker, ToggleGroup, Textarea" note="Free Arc items of the forms.">
+        <FormPartsSection />
       </Section>
     </main>
   );

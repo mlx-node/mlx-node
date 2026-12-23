@@ -57,6 +57,8 @@ export const NSIS_MANIFEST_HEADER = '# portato-manifest-v1';
  */
 export const NSIS_UNINSTALL_REG_KEY = `Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}`;
 export const NSIS_AUMID_REG_KEY = `Software\\Classes\\AppUserModelId\\${APP_ID}`;
+/** Where Windows keeps what starts at login. */
+export const NSIS_RUN_REG_KEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 export const WINDOWS_EXECUTABLE_NAME = `${APP_NAME}.exe`;
 /** Legacy Windows executable name shipped by v0.0.21..v0.0.24 before the Portato rename. */
 export const LEGACY_WINDOWS_EXECUTABLE_NAME = 'mlx-node.exe';
@@ -466,6 +468,7 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
     `!define APP_VERSION_QUAD "${escapeNsisString(versionQuad)}"`,
     `!define UNINSTALL_KEY "${escapeNsisString(NSIS_UNINSTALL_REG_KEY)}"`,
     `!define AUMID_KEY "${escapeNsisString(NSIS_AUMID_REG_KEY)}"`,
+    `!define RUN_KEY "${escapeNsisString(NSIS_RUN_REG_KEY)}"`,
     `!define MANIFEST_FILE "${escapeNsisString(NSIS_MANIFEST_FILENAME)}"`,
     '',
     'Name "${APP_NAME}"',
@@ -764,6 +767,8 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
       '    Delete "$DESKTOP\\${APP_NAME}.lnk"',
       '    DeleteRegKey HKCU "${AUMID_KEY}"',
       '    DeleteRegKey HKCU "${UNINSTALL_KEY}"',
+      '    ; Start at login (src/main/login-item.ts): Electron names the entry after the AppUserModelID.',
+      '    DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"',
       '  ${EndIf}',
       '',
       "  ; The launcher already exited 0, so a leftover Uninstall.exe must show in this copy's exit code.",

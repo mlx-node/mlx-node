@@ -962,9 +962,9 @@ The Remote scope blocks only named endpoints (`remote/scope.ts:1-8`, `:38-40`), 
 | Line                                                  | Change                                                                                                                                                                                                     |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `chat/agent/agent-host.ts:2383-2389` `startTurn` opts | Add `uiNote?: string`                                                                                                                                                                                      |
-| `chat/agent/agent-host.ts:5028-5036` `runTurn`        | New param `uiNote`                                                                                                                                                                                         |
+| `chat/agent/agent-host.ts:5028-5036` `runTurn`        | Read `uiNote` of its options (`TurnOptions`)                                                                                                                                                               |
 | `chat/agent/agent-host.ts:5146-5155`                  | Send `uiNote` on the first prompt only (`turn.continues === 0`), as the model note. When `running.embeddedContext !== true` (`:1255`, checked as at `:5204`), append the fallback line to the text instead |
-| `chat/agent/profiles.ts:835-860` `promptParams`       | New last param `uiNote?: string`. Push `resource(UI_NOTE_NAME, uiNote)` before the model note (`:858`)                                                                                                     |
+| `chat/agent/profiles.ts:835-860` `promptParams`       | New: `uiNote` in the last param, `PromptExtras`. Push `resource(UI_NOTE_NAME, uiNote)` before the model note (`:858`)                                                                                      |
 | `chat/attachment-rule.ts:73`                          | Add `UI_NOTE_MARKER = 'Portato ui event 1'`                                                                                                                                                                |
 | `chat/attachment-rule.ts:746-750`                     | Add `isUiNoteText`                                                                                                                                                                                         |
 | `chat/route-input.ts:162`                             | Refuse a text file that starts with the ui marker too                                                                                                                                                      |
@@ -1026,6 +1026,11 @@ Changed in K3:
   a key learned while a pass round runs stays in that round's text until the next key change or reload; a rewound
   note can come back after a failed composer write and a restart.
 - `ConversationUiFeed` takes one more option, `onClosed`. S2 is unchanged. `ChatService.uiAvailable()` is new.
+- Personal draws no views ([personal-agent.md](personal-agent.md), "No views"). `uiReady` gives no feed for a
+  conversation of the mode `personal`, so it has no trees, no pass, no ui-state file and no note, also when a client
+  asks with `ui: 1`. Its profiles have no `UI_CHAT_PROMPT`. `ui/input`, `ui/pass` and a prompt with a `uiEvent` answer
+  409 `personal-session`. The now block of Personal is the last block of a prompt, after every note;
+  `isHiddenNoteBlock` (`agent-sessions/transcript.ts`) hides all three notes: model, ui and now.
 
 ## 9. Wire protocol (E)
 
@@ -1235,7 +1240,7 @@ New files: `components/arc-x/gen-ui/` (`gen-ui-block.tsx`, `parts.tsx`, `inputs.
 `UiAct = { send(text, event): void; input(ref, name, value): void; pass(ref): void }`. `input` and `pass` post to the
 routes of 8.5 and show a notice on the fence on failure.
 
-Only the Chat thread passes `ui`. Sessions (`components/transcript.tsx:533`, `:537`, `:588`), run blocks, reasoning,
+Only the Chat thread passes `ui`. The thread of Personal, Sessions (`components/transcript.tsx:533`, `:537`, `:588`), run blocks, reasoning,
 permission cards, What's new and the font page keep the code panel. This differs from the components doc
 ("In Sessions … inputs and buttons draw disabled with their saved values"). See section 19.
 
@@ -1690,6 +1695,10 @@ Changed in K3:
   400 `bad-input`. `…/ui/pass` gives 202 `{}`, or 409 `ui-stale`, 409 `ui-busy` (that marker runs now).
   `…/prompt` gives 400 for a bad `uiEvent` shape and no error for a stale key.
 - An Option or Button in a fence with no `<State>` gets no note, only the sent mark. Fix always carries a note.
+
+A pass is work for the user, and no list of turns shows it. So the runner says which conversation it works on
+(`workingOn`) and calls `onWork` when a pass begins and when one ends and none follows. The background runs of Personal
+wait for that, or give way as they do for a turn ([personal-agent.md](personal-agent.md), "Jobs").
 
 ## 15. Prompts (H)
 

@@ -235,6 +235,8 @@ export interface UiPassRunnerDeps {
   busy(conversationId: string): boolean;
   /** The transcript's redaction needles (`needleList`): the pass text is redacted as an answer is. */
   needles?: () => readonly string[];
+  /** {@link UiPassRunner.workingOn} changed: a pass began, or none follows the one that ended. */
+  onWork?: () => void;
   now?: () => number;
   log?: (message: string) => void;
   feedMs?: number;
@@ -274,6 +276,11 @@ export class UiPassRunner {
     this.roundMaxMs = deps.roundMaxMs ?? PASS_ROUND_MAX_MS;
   }
 
+  /** The conversation whose view the model builds now; null while no pass runs. */
+  get workingOn(): string | null {
+    return this.running?.job.conversationId ?? null;
+  }
+
   /** The marker's pass runs now. */
   isRunning(conversationId: string, key: string): boolean {
     return this.running !== null && sameJob(this.running.job, conversationId, key);
@@ -311,6 +318,7 @@ export class UiPassRunner {
     const [job] = this.queue.splice(at, 1);
     const running: Running = { job: job!, abort: new AbortController(), again: false };
     this.running = running;
+    this.deps.onWork?.();
     void this.run(running);
   }
 
@@ -338,7 +346,10 @@ export class UiPassRunner {
       hold?.release();
       if (this.running === running) this.running = null;
       if (running.again && !this.closed) this.queue.unshift(job);
-      queueMicrotask(() => this.kick());
+      queueMicrotask(() => {
+        this.kick();
+        if (this.running === null && !this.closed) this.deps.onWork?.();
+      });
     }
   }
 

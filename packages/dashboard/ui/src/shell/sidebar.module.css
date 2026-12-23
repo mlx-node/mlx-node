@@ -243,6 +243,20 @@
   font-variant-numeric: tabular-nums;
 }
 
+.count[data-needs] {
+  color: var(--accent-strong);
+  font-weight: 500;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* The update card sits on the footer's top border; empty, it takes no room. */
 .update {
   display: flex;

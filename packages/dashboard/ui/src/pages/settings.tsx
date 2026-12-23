@@ -17,14 +17,16 @@ import { DataTab } from './settings/data';
 import { IntegrationsTab } from './settings/integrations';
 import { LicensesTab } from './settings/licenses';
 import { NotificationsTab } from './settings/notifications';
+import { PersonalTab } from './settings/personal';
 import { RemoteSection } from './settings/remote';
 import styles from './settings/settings.module.css';
 import { UpdatesRow } from './settings/updates';
 
-type Section = 'appearance' | 'notifications' | 'coding' | 'integrations' | 'remote' | 'data' | 'licenses';
+type Section = 'appearance' | 'personal' | 'notifications' | 'coding' | 'integrations' | 'remote' | 'data' | 'licenses';
 
 const SECTIONS: ReadonlyArray<{ value: Section; label: string }> = [
   { value: 'appearance', label: SETTINGS.tabs.appearance },
+  { value: 'personal', label: SETTINGS.tabs.personal },
   { value: 'notifications', label: SETTINGS.tabs.notifications },
   { value: 'coding', label: SETTINGS.tabs.coding },
   { value: 'integrations', label: SETTINGS.tabs.integrations },
@@ -38,6 +40,7 @@ const ZONE_STYLE = stockTypeProperties() as CSSProperties;
 function isSection(value: string): value is Section {
   return (
     value === 'appearance' ||
+    value === 'personal' ||
     value === 'notifications' ||
     value === 'coding' ||
     value === 'integrations' ||
@@ -51,6 +54,8 @@ function SectionBody({ section }: { section: Section }): ReactElement {
   switch (section) {
     case 'appearance':
       return <AppearanceTab />;
+    case 'personal':
+      return <PersonalTab />;
     case 'notifications':
       return <NotificationsTab />;
     case 'coding':
@@ -67,7 +72,7 @@ function SectionBody({ section }: { section: Section }): ReactElement {
 }
 
 /**
- * `/settings`: Appearance (no `?section=`), Notifications, Coding, Integrations, Remote, Data and Licenses. Every
+ * `/settings`: Appearance (no `?section=`), Personal, Notifications, Coding, Integrations, Remote, Data and Licenses. Every
  * setting applies at once.
  */
 export default function Settings(): ReactElement {

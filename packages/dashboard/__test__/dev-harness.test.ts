@@ -177,6 +177,7 @@ describe('dev harness plugin', () => {
     socket.emit(DEV_PICK_FOLDER, { requestId: 'r-1', purpose: 'work', path: '/etc' }, client);
     socket.emit(DEV_PICK_FOLDER, { requestId: 'r-m', purpose: 'model' }, client);
     socket.emit(DEV_PICK_FOLDER, { requestId: 'r-a', purpose: 'attach' }, client);
+    socket.emit(DEV_PICK_FOLDER, { requestId: 'r-w', purpose: 'watch' }, client);
     socket.emit(DEV_PICK_FOLDER, { requestId: 'r-x', purpose: 'Work' }, client);
     for (const requestId of ['', 'x'.repeat(65), 7, undefined]) {
       socket.emit(DEV_PICK_FOLDER, { requestId, purpose: 'work' }, client);
@@ -186,12 +187,13 @@ describe('dev harness plugin', () => {
       { event: DEV_FOLDER, payload: { requestId: 'r-1', path: '/fixture/work' } },
       { event: DEV_FOLDER, payload: { requestId: 'r-m', path: '/fixture/lmstudio/models' } },
       { event: DEV_FOLDER, payload: { requestId: 'r-a', path: '/fixture/attach' } },
+      { event: DEV_FOLDER, payload: { requestId: 'r-w', path: '/fixture/attach' } },
       { event: DEV_FOLDER, payload: { requestId: 'r-x', path: null } },
     ]);
     expect(other.sent).toEqual([]);
     detach();
     socket.emit(DEV_PICK_FOLDER, { requestId: 'r-2', purpose: 'work' }, client);
-    expect(client.sent).toHaveLength(4);
+    expect(client.sent).toHaveLength(5);
 
     const bare = new FakeSocket();
     attachHarness(bare, fakeRuntime());

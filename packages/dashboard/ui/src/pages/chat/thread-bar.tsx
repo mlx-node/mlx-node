@@ -20,7 +20,7 @@ import { Button } from '../../components/arc/button/button';
 import SegmentedControl, { type Segment } from '../../components/arc/segmented-control/segmented-control';
 import { Tooltip } from '../../components/arc/tooltip/tooltip';
 import { CHAT, fill } from '../../lib/chat-strings';
-import type { ChatHostState, ChatMode } from '../../lib/chat-types';
+import { LISTED_MODES, type ChatHostState, type ChatMode } from '../../lib/chat-types';
 import { titleWhileCut } from '../../lib/hover-title';
 
 /** The other workspace's attention: a dot on its segment, with the words in its name. */
@@ -44,7 +44,7 @@ export function ModeSwitch(props: {
   active: ChatHostState['active'];
   onChange: (mode: ChatMode) => void;
 }): ReactElement {
-  const options: Segment[] = (['chat', 'work'] as const).map((value) => ({
+  const options: Segment[] = LISTED_MODES.map((value) => ({
     value,
     label: value === 'work' ? CHAT.modeWork : CHAT.modeChat,
     accessory: value === props.mode ? undefined : accessory(value, props.active),

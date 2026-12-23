@@ -51,7 +51,7 @@ import { type Hotkey, focusPageSearch, useHotkeys } from './hotkeys';
 import { LinkBar } from './link-bar';
 import { type LiveLocation, readLiveLocation } from './live-location';
 import { PairRequestDialog } from './pair-request-dialog';
-import { NAV_ROUTES } from './routes';
+import { frameOf, navRoutes } from './routes';
 import { CoverContext, ScrollRootContext, useScrollMemory } from './scroll-root';
 import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
@@ -140,11 +140,11 @@ function sameLiveLocation(a: LiveLocation, b: LiveLocation): boolean {
  * and drops `replace` calls from an exiting, unmounted, or pre-commit stale subtree so late responses cannot overwrite
  * the destination route.
  */
-function FrozenLocation({ pathname, children }: { pathname: string; children: ReactNode }): ReactElement {
+function FrozenLocation({ frame, children }: { frame: string; children: ReactNode }): ReactElement {
   const current = useContext(UNSAFE_LocationContext);
   const navigation = useContext(UNSAFE_NavigationContext);
   const [held, setHeld] = useState(current);
-  const active = current.location.pathname === pathname;
+  const active = frameOf(current.location.pathname) === frame;
   if (active && held !== current) {
     setHeld(current);
   }
@@ -216,14 +216,14 @@ function FrozenLocation({ pathname, children }: { pathname: string; children: Re
         }
         baseNavigator.replace(to, state, opts);
         const after = readLiveLocation(baseNavigator, basenameRef.current);
-        if (after !== null && after.pathname === pathname) {
+        if (after !== null && frameOf(after.pathname) === frame) {
           acceptedReplaceRef.current = { from: committedLocRef.current, location: after };
         } else {
           acceptedReplaceRef.current = null;
         }
       },
     }),
-    [baseNavigator, pathname],
+    [baseNavigator, frame],
   );
   const guardedNavigation = useMemo(
     () => ({ ...navigation, navigator: guardedNavigator }),
@@ -245,17 +245,19 @@ function FrozenLocation({ pathname, children }: { pathname: string; children: Re
 function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void }): ReactElement {
   const outlet = useOutlet();
   const still = useStaticMotion();
+  const frame = frameOf(pathname);
   if (still) {
     return (
-      <div key={pathname} className={styles.pageFrame}>
-        <FrozenLocation pathname={pathname}>{outlet}</FrozenLocation>
+      <div key={frame} className={styles.pageFrame}>
+        <FrozenLocation frame={frame}>{outlet}</FrozenLocation>
       </div>
     );
   }
   const { in: enter, out } = motionX.page;
   return (
-    <AnimatePresence mode="wait" initial={false} onExitComplete={onSwap}>
-      <TimedExit key={pathname} seconds={out.duration}>
+    // One page stands here at a time, so no beat of the engine has to draw every moving part of it again.
+    <AnimatePresence mode="wait" initial={false} presenceAffectsLayout={false} onExitComplete={onSwap}>
+      <TimedExit key={frame} seconds={out.duration}>
         <motion.div
           className={styles.pageFrame}
           initial={{ opacity: 0, y: enter.y }}
@@ -268,7 +270,7 @@ function PageFrame({ pathname, onSwap }: { pathname: string; onSwap: () => void 
           }}
           transition={{ duration: enter.duration, ease: [...enter.ease] }}
         >
-          <FrozenLocation pathname={pathname}>{outlet}</FrozenLocation>
+          <FrozenLocation frame={frame}>{outlet}</FrozenLocation>
         </motion.div>
       </TimedExit>
     </AnimatePresence>
@@ -326,12 +328,14 @@ export function AppShell(): ReactElement {
   }, []);
 
   const device = deviceKindNoun(status.remote?.deviceKind);
+  const hasPersonal = status.personal?.isMissing !== true;
   const commands = useMemo(
     () =>
       globalCommands({
         navigate: (to) => void navigate(to),
         device,
         chatPath: () => chatEntryPath(chatHostSnapshot(), pathnameRef.current),
+        hasPersonal,
         refresh,
         toggleSidebar: narrow ? undefined : toggleSidebar,
         theme: theme.preference,
@@ -340,7 +344,7 @@ export function AppShell(): ReactElement {
         resetFonts: resetFontsWithToast,
         openWhatsNew,
       }),
-    [navigate, device, refresh, narrow, toggleSidebar, theme.preference, theme.setPreference],
+    [navigate, device, hasPersonal, refresh, narrow, toggleSidebar, theme.preference, theme.setPreference],
   );
   const navigateTo = useCallback((to: string) => void navigate(to), [navigate]);
 
@@ -348,13 +352,15 @@ export function AppShell(): ReactElement {
   const hotkeys = useMemo<Hotkey[]>(
     () => [
       { key: 'k', meta: true, allowInInput: true, run: () => setPaletteOpen((open) => !open) },
-      ...NAV_ROUTES.slice(0, 9).map((route, index) => ({
-        key: String(index + 1),
-        meta: true,
-        allowInInput: true,
-        run: () =>
-          void navigate(route.id === 'chat' ? chatEntryPath(chatHostSnapshot(), pathnameRef.current) : route.path),
-      })),
+      ...navRoutes(hasPersonal)
+        .slice(0, 9)
+        .map((route, index) => ({
+          key: String(index + 1),
+          meta: true,
+          allowInInput: true,
+          run: () =>
+            void navigate(route.id === 'chat' ? chatEntryPath(chatHostSnapshot(), pathnameRef.current) : route.path),
+        })),
       {
         key: 'o',
         meta: true,
@@ -378,7 +384,7 @@ export function AppShell(): ReactElement {
       },
       { key: '/', run: () => focusPageSearch() },
     ],
-    [navigate, narrow, toggleSidebar, onSettings],
+    [navigate, narrow, toggleSidebar, onSettings, hasPersonal],
   );
   useHotkeys(hotkeys);
 
@@ -398,9 +404,18 @@ export function AppShell(): ReactElement {
     setSwaps((count) => count + 1);
   }, [scroll, main]);
 
-  const actions = useRef({ remember: scroll.remember, afterSwap });
+  /** Between the addresses of one page: the focus stays on the tab that was pressed. */
+  const afterTurn = useCallback(() => {
+    if (main !== null && main !== document.activeElement && main.contains(document.activeElement)) {
+      scroll.settle(latest.current.pop ? 'pop' : 'push', latest.current.key);
+    } else {
+      afterSwap();
+    }
+  }, [scroll, main, afterSwap]);
+
+  const actions = useRef({ remember: scroll.remember, afterSwap, afterTurn });
   useLayoutEffect(() => {
-    actions.current = { remember: scroll.remember, afterSwap };
+    actions.current = { remember: scroll.remember, afterSwap, afterTurn };
   });
 
   const { key, pathname } = location;
@@ -412,9 +427,11 @@ export function AppShell(): ReactElement {
       return;
     }
     actions.current.remember(shownKey.current);
+    const isSamePage = frameOf(shownPath.current) === frameOf(pathname);
     shownPath.current = pathname;
     shownKey.current = key;
-    if (still) actions.current.afterSwap();
+    if (isSamePage) actions.current.afterTurn();
+    else if (still) actions.current.afterSwap();
   }, [key, pathname, pop, still]);
 
   useEffect(() => {

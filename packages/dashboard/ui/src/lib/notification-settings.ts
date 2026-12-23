@@ -13,11 +13,14 @@ export const NOTIFICATIONS_SET_MESSAGE = 'mlx:notifications-set';
 export const NOTIFICATIONS_MESSAGE = 'mlx:notifications';
 
 export type NoticeSound = 'needs' | 'all' | 'off';
+/** Messages of Personal: with their own words, with fixed words that say nothing about them, or none. */
+export type TellWords = 'words' | 'fixed' | 'off';
 
 /** `needs`: when Portato needs the person. `finished`: when work is finished. */
 export interface NotificationSettings {
   needs: boolean;
   finished: boolean;
+  tells: TellWords;
   sound: NoticeSound;
 }
 
@@ -30,11 +33,16 @@ export function isNoticeSound(value: unknown): value is NoticeSound {
   return value === 'needs' || value === 'all' || value === 'off';
 }
 
+export function isTellWords(value: unknown): value is TellWords {
+  return value === 'words' || value === 'fixed' || value === 'off';
+}
+
 function readSettings(value: unknown): NotificationSettings | null {
   if (typeof value !== 'object' || value === null) return null;
-  const { needs, finished, sound } = value as Record<string, unknown>;
-  if (typeof needs !== 'boolean' || typeof finished !== 'boolean' || !isNoticeSound(sound)) return null;
-  return { needs, finished, sound };
+  const { needs, finished, tells, sound } = value as Record<string, unknown>;
+  if (typeof needs !== 'boolean' || typeof finished !== 'boolean') return null;
+  if (!isTellWords(tells) || !isNoticeSound(sound)) return null;
+  return { needs, finished, tells, sound };
 }
 
 function keep(next: NotificationSettings): void {

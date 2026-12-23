@@ -48,6 +48,7 @@ import {
 import { ZipTooLargeError } from '../../export/zip.js';
 import { requireBody, type ApiRequest, type MainApiContext, type WorkerApiContext } from '../context.js';
 import { ApiError } from '../errors.js';
+import { refusePersonalSession } from './sessions.js';
 
 /** The patterns `routePatternFor` gives the two session routes. */
 export const EXPORT_SCAN_ROUTE = 'POST /api/sessions/:id/export/scan';
@@ -677,6 +678,7 @@ export async function handleExportScan(
   const id = sessionIdParam(req.params.id);
   const host = readHostInput(requireBody(req));
   if (host === null) throw ApiError.badRequest('This request takes no body.');
+  refusePersonalSession(ctx, id);
   const store = ctx.exportSnapshots;
   if (store === undefined) throw ApiError.unavailable('Export for debug is not available.');
   let snapshot;

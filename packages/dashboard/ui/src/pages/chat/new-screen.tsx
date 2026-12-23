@@ -34,7 +34,8 @@ export interface NewScreenProps {
   noFolder?: { root: string } | null;
 }
 
-function BlockedPanel({
+/** A state that stops every message, with the buttons that end it. */
+export function BlockedPanel({
   panel,
   onAction,
 }: {

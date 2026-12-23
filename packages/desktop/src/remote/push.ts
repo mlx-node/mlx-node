@@ -10,7 +10,7 @@ import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 
 import type { Notice } from '@mlx-node/dashboard';
 
-import type { PushSender, PushTarget } from './push-types.js';
+import { fixedWords, type PushSender, type PushTarget, wantsPush } from './push-types.js';
 import { isBase64UrlChar } from './relay/address.js';
 
 export const PUSH_ENDPOINT = 'https://portato.si/push/send';
@@ -41,6 +41,8 @@ export interface PushRegistration {
   key: string;
   needsPerson: boolean;
   finished: boolean;
+  /** Messages of Personal: with their words, with fixed ones, or none. Absent: an app from before Personal. */
+  tells?: PushTarget['tells'];
 }
 
 export interface DevicePush extends PushRegistration {
@@ -99,7 +101,7 @@ interface Task {
 interface SubjectState {
   /** The last notice of the subject that was handed over for this phone. */
   lastId: string;
-  /** The request that the phone may show now. */
+  /** The request or the message that the phone may show now. */
   shown: { id: string; tag: string } | null;
 }
 
@@ -128,21 +130,34 @@ function isPushAddress(value: unknown): value is string {
   );
 }
 
-/** `{v: 1, address, key, needsPerson, finished}`, or null unless it is exactly that. */
+/** A request or a message leaves the phone once it is over. An end stays: what `clear` says there is wrong for it. */
+function isTakenBack(notice: Notice): boolean {
+  return notice.needsPerson || notice.kind === 'tell';
+}
+
+function isTells(value: unknown): value is PushTarget['tells'] {
+  return value === undefined || value === 'words' || value === 'fixed' || value === 'off';
+}
+
+/**
+ * `{v: 1, address, key, needsPerson, finished, tells}`, or null unless it is exactly that. An app from before Personal
+ * sends no `tells`, and then the answer has none.
+ */
 export function parsePushRegistration(value: unknown): PushRegistration | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const { v, address, key, needsPerson, finished } = value as Record<string, unknown>;
+  const { v, address, key, needsPerson, finished, tells } = value as Record<string, unknown>;
   if (
     v !== 1 ||
-    Object.keys(value).length !== 5 ||
+    Object.keys(value).length !== ('tells' in value ? 6 : 5) ||
     !isPushAddress(address) ||
     !isBase64Url(key, KEY_CHARS, KEY_CHARS) ||
     typeof needsPerson !== 'boolean' ||
-    typeof finished !== 'boolean'
+    typeof finished !== 'boolean' ||
+    !isTells(tells)
   ) {
     return null;
   }
-  return { address, key, needsPerson, finished };
+  return { address, key, needsPerson, finished, ...(tells === undefined ? {} : { tells }) };
 }
 
 /** The words as JSON, with the title cut where the rest of it does not fit; null when even no title would fit. */
@@ -215,8 +230,7 @@ export function createPushSender(deps: PushSenderDeps): OwnedPushSender {
     });
 
   /** The person can turn a switch off while a push waits. What already arrived is still taken back. */
-  const wants = (target: DevicePush, job: Job): boolean =>
-    job.op === 'clear' || (job.notice.needsPerson ? target.needsPerson : target.finished);
+  const wants = (target: DevicePush, job: Job): boolean => job.op === 'clear' || wantsPush(target, job.notice);
 
   /** What goes to the service, or null when the phone needs no push any more. */
   const compose = (job: Job, state: SubjectState, target: DevicePush): { body: string; tag: string } | null => {
@@ -226,7 +240,8 @@ export function createPushSender(deps: PushSenderDeps): OwnedPushSender {
     const host = deps.hostName();
     let words: PushWords;
     if (job.op === 'show') {
-      const { id, kind, mode, needsPerson, title, body, at } = job.notice;
+      const { id, kind, mode, needsPerson, at } = job.notice;
+      const { title, body } = kind === 'tell' && target.tells === 'fixed' ? fixedWords(job.notice) : job.notice;
       words = { v: 1, op: 'show', id, subject, kind, mode, needsPerson, title, body, host, at };
     } else {
       // With another tag, a new key of the phone, it would be one more notification and take nothing away.
@@ -306,7 +321,7 @@ export function createPushSender(deps: PushSenderDeps): OwnedPushSender {
       try {
         const tag = await deliver(deviceId, lane.task, state);
         if (tag === null) continue;
-        state.shown = job.op === 'show' && job.notice.needsPerson ? { id: job.notice.id, tag } : null;
+        state.shown = job.op === 'show' && isTakenBack(job.notice) ? { id: job.notice.id, tag } : null;
       } catch {
         deps.report('A push failed on this computer.');
       }
@@ -327,7 +342,7 @@ export function createPushSender(deps: PushSenderDeps): OwnedPushSender {
     targets: (): PushTarget[] =>
       last !== null
         ? []
-        : reachable().map(({ deviceId, needsPerson, finished }) => ({ deviceId, needsPerson, finished })),
+        : reachable().map(({ deviceId, needsPerson, finished, tells }) => ({ deviceId, needsPerson, finished, tells })),
 
     send(deviceId, notice) {
       if (last !== null || reach(deviceId) === null) return;

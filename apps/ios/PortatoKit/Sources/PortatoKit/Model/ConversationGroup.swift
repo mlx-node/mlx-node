@@ -24,7 +24,7 @@ public struct ConversationGroup: Sendable, Equatable, Identifiable {
     let sorted = all.sorted { $0.updatedAt > $1.updatedAt }
     let first = sorted.filter { waiting.contains($0.id) }
     let rest = sorted.filter { !waiting.contains($0.id) }
-    let groups = mode == .chat ? byDay(rest, now: now, calendar: calendar) : byFolder(rest, calendar: calendar)
+    let groups = mode == .work ? byFolder(rest, calendar: calendar) : byDay(rest, now: now, calendar: calendar)
     return (first.isEmpty ? [] : [ConversationGroup(kind: .waiting, items: first)]) + groups
   }
 

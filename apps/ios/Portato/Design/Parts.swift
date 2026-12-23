@@ -43,6 +43,32 @@ extension View {
   func iconColumn(_ width: CGFloat) -> some View { modifier(IconColumn(width)) }
 }
 
+/// Parts beside each other. With a large type they stand under each other.
+struct SideBySide<Content: View>: View {
+  var spacing: CGFloat = 10
+  @ViewBuilder let content: Content
+  @Environment(\.dynamicTypeSize) private var type
+
+  var body: some View {
+    let layout =
+      type.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+      : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: spacing))
+    layout { content }
+  }
+}
+
+private struct Lines: ViewModifier {
+  let most: Int
+  @Environment(\.dynamicTypeSize) private var type
+  func body(content: Content) -> some View { content.lineLimit(type.isAccessibilitySize ? nil : most) }
+}
+
+extension View {
+  /// The most lines of a text in a list. A large type gets as many as it takes.
+  func lines(_ most: Int) -> some View { modifier(Lines(most: most)) }
+}
+
 /// A title with a small word beside it, or under it when the line is too short.
 struct TaggedTitle: View {
   let title: String
@@ -280,5 +306,21 @@ struct FlowLayout: Layout {
     }
     center()
     return (CGSize(width: widest, height: y + line), frames)
+  }
+}
+
+/// A number on a bar button, drawn and not a text: a folded iPhone Duo keeps only buttons without text in its side bar.
+/// A button that gets a text later does not find its new place and covers the page.
+struct CountBadge: View {
+  let count: Int
+
+  var body: some View {
+    Canvas { context, size in
+      context.fill(Capsule().path(in: CGRect(origin: .zero, size: size)), with: .color(Theme.accentStrong))
+      let number = Text("\(count)").font(.ui(.caption2, .medium)).monospacedDigit().foregroundStyle(Theme.background)
+      context.draw(number, at: CGPoint(x: size.width / 2, y: size.height / 2))
+    }
+    .frame(width: count > 9 ? 22 : 16, height: 16)
+    .dynamicTypeSize(.large)
   }
 }

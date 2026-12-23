@@ -62,7 +62,7 @@ struct DemoThread: Sendable {
   var seq = 1
   /// Fields of `sync` that no conversation of the demo has.
   var more: [String: JSON] = [:]
-  /// The views of the answers. The demo is a host that builds them, so every stream gets them.
+  /// The views of the answers. The demo is a host that builds them, so every stream gets them. Personal has none.
   var ui = UiTrees()
 
   init(_ id: String, _ mode: ChatMode, _ title: String, ago: Double = 0) {

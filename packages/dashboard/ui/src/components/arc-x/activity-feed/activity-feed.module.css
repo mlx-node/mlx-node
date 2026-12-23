@@ -1,0 +1,539 @@
+/* Adapted from the Arc Pro component activity-feed (uiarc.dev). Arc Pro source, not MIT; see components/arc/PROVENANCE.md. */
+.root {
+  container-type: inline-size;
+  position: relative;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.root *,
+.root *::before,
+.root *::after {
+  box-sizing: border-box;
+}
+
+.frame {
+  min-width: 0;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+
+.filters {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: var(--space-3) var(--space-4);
+}
+
+.segment.segment {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.count {
+  color: var(--text-muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+/* New entries land in their own row above the list, so no entry is ever covered. */
+.incoming {
+  overflow: clip;
+}
+
+.incomingInner {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) var(--space-4) 0;
+}
+
+.pill {
+  display: inline-flex;
+  height: 32px;
+  align-items: center;
+  gap: var(--space-1-5);
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 0 14px 0 var(--space-2-5);
+  background: var(--accent);
+  color: var(--accent-foreground);
+  cursor: pointer;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.pill:active {
+  transform: scale(0.97);
+}
+
+.list {
+  padding: var(--space-1) 0 var(--space-3);
+}
+
+.day {
+  margin: 0;
+  padding: var(--space-4) var(--space-6) var(--space-1-5);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.dayDate {
+  margin-inline-start: var(--space-1);
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.items {
+  position: relative;
+  margin: 0;
+  padding: 0 var(--space-3);
+  list-style: none;
+}
+
+/* Clipped while it opens; the margin leaves room for the rail and the focus ring. */
+.item {
+  overflow: clip;
+  overflow-clip-margin: 8px;
+  outline: none;
+}
+
+.row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 0 var(--space-3);
+  border-radius: var(--radius-panel);
+  padding: 10px var(--space-3);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+/* A quiet rail joins the marks of one day. */
+.item:not(:last-child) > .row::after {
+  position: absolute;
+  top: 46px;
+  bottom: -6px;
+  left: 28px;
+  width: 1px;
+  background: var(--border-subtle);
+  content: '';
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:has(> .body > .top > button.head:hover) {
+    background: var(--row-hover);
+  }
+
+  .pill:hover {
+    background: var(--accent-strong);
+  }
+
+  button.head:hover .chevron {
+    color: var(--foreground);
+    opacity: 1;
+  }
+}
+
+.mark {
+  position: relative;
+  display: grid;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  place-items: center;
+}
+
+.badge {
+  position: absolute;
+  right: -5px;
+  bottom: -4px;
+  display: grid;
+  width: 17px;
+  height: 17px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  box-shadow:
+    0 0 0 2px var(--surface),
+    inset 0 0 0 1px var(--border);
+  color: var(--text-secondary);
+  place-items: center;
+}
+
+.badge[data-tone='accent'] {
+  color: var(--accent-strong);
+}
+
+.badge[data-tone='success'] {
+  color: var(--success);
+}
+
+.badge[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.badge[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.badge[data-spin] > svg {
+  animation: activity-feed-spin var(--duration-spin) linear infinite;
+}
+
+.body {
+  min-width: 0;
+}
+
+.top {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.head {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  flex: 1 1 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-3);
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+
+button.head {
+  --focus-outline-offset: 4px;
+  border-radius: var(--radius-chip);
+  cursor: pointer;
+}
+
+.headText {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+/* One line stands level with the mark; two lines start at its top. */
+.head:has(.sentence:only-child) {
+  padding-top: 6px;
+}
+
+.sentence {
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sentence strong {
+  margin-inline-end: 2px;
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.words {
+  display: inline-block;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.reason {
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.reason[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.side {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: 1px;
+}
+
+.time {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-standard) var(--ease-standard);
+}
+
+.head[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+
+.action {
+  display: inline-flex;
+  flex: none;
+}
+
+.undo.undo {
+  min-width: 68px;
+}
+
+.undoDone.undoDone {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.undone {
+  display: inline-flex;
+  min-width: 68px;
+  min-height: var(--control-height-sm);
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.error {
+  margin: var(--space-1) 0 0;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.detailWrap {
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+.detail {
+  display: grid;
+  min-width: 0;
+  max-width: 720px;
+  gap: var(--space-3);
+  padding: var(--space-2-5) 0 var(--space-1);
+}
+
+.steps {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
+}
+
+.facts {
+  display: grid;
+  margin: 0;
+  gap: var(--space-1-5);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
+  padding: var(--space-2-5) var(--space-3);
+  background: var(--surface-muted);
+  font-size: var(--text-xs);
+}
+
+.facts > div {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.facts dt {
+  color: var(--text-secondary);
+}
+
+.facts dd {
+  min-width: 0;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.diff {
+  overflow: clip;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
+  background: var(--surface-muted);
+}
+
+.diffLine {
+  display: grid;
+  margin: 0;
+  grid-template-columns: 14px minmax(0, 1fr);
+  padding: var(--space-1-5) var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.diffLine > span:first-child {
+  color: var(--text-muted);
+}
+
+.diffLine[data-kind='add'] {
+  background: color-mix(in oklab, var(--success) 10%, transparent);
+}
+
+.diffLine[data-kind='add'] > span:first-child {
+  color: var(--success);
+}
+
+.diffLine[data-kind='remove'] {
+  background: color-mix(in oklab, var(--danger) 9%, transparent);
+}
+
+.diffLine[data-kind='remove'] > span:first-child {
+  color: var(--danger);
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.foot {
+  display: flex;
+  margin: 0;
+  justify-content: center;
+  padding: var(--space-4) var(--space-4) var(--space-2);
+}
+
+.end {
+  color: var(--text-muted);
+  outline: none;
+}
+
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: 56px var(--space-5);
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.problem {
+  padding: var(--space-3) var(--space-4) 0;
+}
+
+.empty > p {
+  margin: 0;
+}
+
+.bone {
+  min-height: 60px;
+}
+
+.boneMark {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+}
+
+.boneText {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  padding-top: 5px;
+}
+
+.bar {
+  display: block;
+  width: min(44%, 200px);
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+}
+
+.barLong {
+  width: min(82%, 420px);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@container (max-width: 520px) {
+  .count {
+    display: none;
+  }
+
+  .top {
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .head {
+    flex-basis: 100%;
+  }
+
+  .words {
+    display: block;
+    margin: 0;
+  }
+
+  .head:has(.words) {
+    padding-top: 0;
+  }
+
+  .undone {
+    min-width: 0;
+  }
+}
+
+@container (max-width: 440px) {
+  .filters {
+    padding-inline: var(--space-3);
+  }
+
+  .day {
+    padding-inline: var(--space-4);
+  }
+
+  .items {
+    padding-inline: var(--space-1);
+  }
+}
+
+@keyframes activity-feed-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .badge[data-spin] > svg {
+    animation: none;
+  }
+
+  .row,
+  .pill,
+  .chevron {
+    transition: none;
+  }
+}

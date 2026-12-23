@@ -21,6 +21,7 @@ const STATUS_BY_CODE = {
   E_CONFLICT: 409,
   E_PAYLOAD_TOO_LARGE: 413,
   E_UNSUPPORTED_MEDIA_TYPE: 415,
+  E_UNPROCESSABLE: 422,
   E_INTERNAL: 500,
   E_UNAVAILABLE: 503,
   E_TIMEOUT: 504,
@@ -76,6 +77,11 @@ export class ApiError extends Error {
 
   static payloadTooLarge(message: string): ApiError {
     return new ApiError('E_PAYLOAD_TOO_LARGE', message);
+  }
+
+  /** The request reads well, but what it asks for cannot work. `message` tells the user why. */
+  static unprocessable(message: string): ApiError {
+    return new ApiError('E_UNPROCESSABLE', message);
   }
 
   static internal(message: string): ApiError {

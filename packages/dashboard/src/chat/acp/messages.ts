@@ -341,6 +341,8 @@ export interface PromptResultFacts {
   /** The last model call's prompt (cache hits included) and output. */
   inputTokens: number | null;
   outputTokens: number | null;
+  /** With an `outputSchema` in the request: the value that fits it; undefined when the turn ended without one. */
+  structuredOutput: unknown;
 }
 
 export function readPromptResult(result: unknown): PromptResultFacts {
@@ -354,6 +356,7 @@ export function readPromptResult(result: unknown): PromptResultFacts {
     totalTokens: count(meta.totalTokens),
     inputTokens: count(meta.inputTokens),
     outputTokens: count(meta.outputTokens),
+    structuredOutput: meta.structuredOutput,
   };
 }
 

@@ -11,6 +11,16 @@ import { QUEUE_MAX, type QueueHold, type QueueState } from './types.js';
 
 export const QUEUE_FULL_MESSAGE = '5 messages wait. Remove one to queue more.';
 
+/** What a message to Personal carries beside its text and files. */
+export interface ThreadExtras {
+  /** Parts of the text that were pasted. */
+  pasted: string[];
+  /** `message:<id>` or `job:<id>`. */
+  about: string | null;
+  /** The model to answer with; null: the one the session has. */
+  modelId: string | null;
+}
+
 /** A queued message as the host keeps it (and `composer/<id>.json` stores it). */
 export interface QueueRow {
   id: string;
@@ -29,10 +39,34 @@ export interface QueueRow {
    * `LoadInput`), so it asks 1Password for nothing. Stored with the row.
    */
   unlinkedOnly?: true;
+  /** Personal. */
+  thread?: ThreadExtras;
   /** The hidden note of the view event that sent it (`UiDocs.sent`). Stored with the row; never in the page's view. */
   uiNote?: string;
   /** The view entry of the fence whose event made {@link uiNote}: a rewind that cuts it drops the note. */
   uiEntry?: number;
+}
+
+/** A piece of a pasted part that proves the part still stands in a text, changed by hand. */
+const PASTED_PIECE = 24;
+/** A text this long without a list of its pasted parts counts as pasted. */
+const TYPED_MAX = 1_000;
+const PASTED_MIN = 80;
+
+/**
+ * The pasted parts of an edited message; the edit names none itself. Only typed words can allow something, so when a
+ * part was changed, or a long text got longer by what may be a paste, all of the text counts as pasted.
+ */
+function pastedAfterEdit(thread: ThreadExtras, before: string, text: string): string[] {
+  const whole = thread.pasted.filter((part) => text.includes(part));
+  const isChanged = (part: string): boolean => {
+    for (let at = 0; at + PASTED_PIECE <= part.length; at += PASTED_PIECE) {
+      if (text.includes(part.slice(at, at + PASTED_PIECE))) return true;
+    }
+    return false;
+  };
+  const grew = text.length > TYPED_MAX && text.length > before.length + PASTED_MIN;
+  return grew || thread.pasted.some((part) => !whole.includes(part) && isChanged(part)) ? [text] : whole;
 }
 
 /** Characters of a queued row's ui note at most. */
@@ -113,6 +147,7 @@ export class ConversationQueue {
   edit(id: string, text: string, peer = false): boolean {
     const row = this.row(id);
     if (row === undefined) return false;
+    if (row.thread !== undefined) row.thread = { ...row.thread, pasted: pastedAfterEdit(row.thread, row.text, text) };
     if (text !== row.text) dropUiNote(row);
     row.text = text;
     if (peer) row.unlinkedOnly = true;

@@ -33,6 +33,13 @@ public struct ThreadState: Sendable, Equatable {
 
   public init() {}
 
+  /// What a file holds of a conversation. A stream's first event takes its place.
+  init(entries: [TranscriptEntry], metrics: [TurnMetric], transcriptError: String?) {
+    self.entries = entries
+    self.metrics = metrics
+    self.transcriptError = transcriptError
+  }
+
   public var isLoaded: Bool { conversation != nil }
   public var isBusy: Bool { turn != nil }
   public var isCompacting: Bool { compacting != nil }

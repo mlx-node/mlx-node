@@ -1,0 +1,224 @@
+/* What needs the user today, as the rail of the thread or as a sheet over it. */
+.root {
+  display: grid;
+  align-content: start;
+  padding: var(--space-3) var(--space-2) var(--space-6);
+  font-size: var(--text-sm);
+  gap: var(--space-4);
+}
+
+/* The sheet has its own margins. */
+.root[data-in-sheet] {
+  padding: 0 0 var(--space-4);
+  margin: 0 calc(-1 * var(--space-2));
+}
+
+.root:focus {
+  outline: none;
+}
+
+.top {
+  padding: 0 var(--space-2);
+}
+
+.title,
+.day {
+  margin: 0;
+}
+
+.title {
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.day {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.loading,
+.sections {
+  display: grid;
+  min-width: 0;
+}
+
+.loading {
+  padding: 0 var(--space-2);
+  gap: var(--space-2);
+}
+
+.sections {
+  gap: var(--space-4);
+}
+
+.section {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.heading {
+  display: flex;
+  min-height: var(--control-height-sm);
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--space-2);
+  gap: var(--space-2);
+}
+
+.heading > h3 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.end {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.rows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: 1px;
+  list-style: none;
+}
+
+/* One column for all the times. */
+.times {
+  display: grid;
+  padding: 0;
+  margin: 0;
+  gap: 1px;
+  grid-template-columns: minmax(auto, max-content) minmax(0, 1fr);
+  list-style: none;
+}
+
+.times > li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.row,
+.coming {
+  --focus-outline-offset: -2px;
+
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: var(--radius-control);
+  padding: var(--space-1-5) var(--space-2);
+  background: transparent;
+  color: var(--foreground);
+  column-gap: var(--space-2);
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.row {
+  align-items: start;
+  grid-template-columns: 14px minmax(0, 1fr) 14px;
+}
+
+.coming {
+  align-items: baseline;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+@media (hover: hover) {
+  .row:hover,
+  .coming:hover {
+    background: var(--row-hover);
+  }
+}
+
+.icon {
+  display: inline-grid;
+  height: calc(1em * var(--leading-body));
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  place-items: center;
+}
+
+.icon[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.text {
+  display: grid;
+  min-width: 0;
+  line-height: var(--leading-body);
+}
+
+.line,
+.detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lines {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow-wrap: anywhere;
+}
+
+.detail[data-wrap] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  text-wrap: pretty;
+}
+
+.detail {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.go {
+  align-self: center;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.row:is(:hover, :focus-visible) .go {
+  opacity: 1;
+}
+
+.time {
+  min-width: 2.75rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.time::first-letter {
+  text-transform: uppercase;
+}
+
+.all.all {
+  justify-self: start;
+  padding-inline: calc(var(--space-2) - 1px);
+  color: var(--text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row,
+  .coming,
+  .go {
+    transition: none;
+  }
+}

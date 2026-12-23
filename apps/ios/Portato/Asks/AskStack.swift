@@ -127,3 +127,24 @@ extension Interaction {
     }
   }
 }
+
+/// The room of a page for a request card.
+nonisolated struct CardRoom: Equatable {
+  var screen: CGFloat = 874
+  /// Between the title bar and the home indicator or the keyboard.
+  var free: CGFloat = 700
+
+  /// The most height a card may take: more with large text, less while the keyboard is open.
+  func most(isLarge: Bool) -> CGFloat { min(screen * (isLarge ? 0.75 : 0.55), free - (isLarge ? 160 : 130)) }
+}
+
+extension View {
+  func measuresCards(into room: Binding<CardRoom>) -> some View {
+    onGeometryChange(for: CardRoom.self) { geometry in
+      let insets = geometry.safeAreaInsets
+      return CardRoom(screen: insets.top + geometry.size.height + insets.bottom, free: geometry.size.height)
+    } action: {
+      room.wrappedValue = $0
+    }
+  }
+}

@@ -35,6 +35,16 @@ import Testing
     #expect(state.live.stoppedByPerson.isEmpty)
   }
 
+  @Test func aStoredEndSaysThatTheAgentStoppedTheModel() {
+    func mark(_ more: [String: JSON]) -> TurnEndMark? {
+      let end: [String: JSON] = ["kind": "turn-end", "ts": 1, "stopReason": "end_turn"]
+      guard case .turnEnd(let mark) = TranscriptEntry(.object(end.merging(more) { $1 })).body else { return nil }
+      return mark
+    }
+    #expect(mark(["agentStopped": true])?.agentStopped == true)
+    #expect(mark([:])?.agentStopped == false)
+  }
+
   @Test func commandsGoWithTheAgent() {
     #expect(state([]).commands?.map(\.name) == ["goal"])
     #expect(state([["type": "commands", "commands": nil]]).commands == nil)
